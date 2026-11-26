@@ -35,9 +35,9 @@ import org.robolectric.shadows.ShadowLooper
     shadows = [ServiceStateOsShadow::class, ShuttleEndpointAudioTrackShadow::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class ShuttleNearUnityWorkerTest {
-    @Test fun rangeKeepsFreshOverlapAndTheWallFrameBudgetAtPoint99() = verifyPlayback(saved = false)
+    @Test fun rangeKeepsFreshOverlapAndTheWallFrameBudgetThroughHandJitter() = verifyPlayback(saved = false)
 
-    @Test fun savedLibraryKeepsFreshOverlapAndTheWallFrameBudgetAtPoint99() = verifyPlayback(saved = true)
+    @Test fun savedLibraryKeepsFreshOverlapAndTheWallFrameBudgetThroughHandJitter() = verifyPlayback(saved = true)
 
     @Test fun isolatedUnityReadingsDoNotChatterAcrossTheGrainBoundary() {
         for (direction in listOf(1, -1)) {
@@ -154,8 +154,18 @@ class ShuttleNearUnityWorkerTest {
             assertTrue("Expected $wallFrames output frames at wall tempo, got $delivered",
                 abs(delivered - wallFrames) <= frames(32))
 
-            val nearbyRates = floatArrayOf(.99f, .995f, 1.005f, 1.01f, 1.005f, .995f)
-            repeat(18) { advance(nearbyRates[it % nearbyRates.size]) }
+            // Cross both sides of the old 2% cutoff while the target keeps moving.
+            // Leave exact-unity mode changes to the separate handoff tests.
+            val nearbyRates = floatArrayOf(
+                .99f, .981f, .979f, .96f, .94f, .92f, .9f, .92f, .94f, .96f, .979f, .981f, .99f,
+                1.01f, 1.019f, 1.021f, 1.04f, 1.06f, 1.08f, 1.1f, 1.08f, 1.06f, 1.04f, 1.021f, 1.019f, 1.01f, .99f,
+            )
+            val beforeVariation = track.frameCount
+            for (rate in nearbyRates) advance(rate)
+            val variationWallFrames = frames(nearbyRates.size * TICK_MS)
+            val variationDelivered = track.frameCount - beforeVariation
+            assertTrue("Expected $variationWallFrames output frames during rate variation, got $variationDelivered",
+                abs(variationDelivered - variationWallFrames) <= frames(32))
             assertSame(track, ShuttleEndpointAudioTrackShadow.single())
             val beforeStall = track.frameCount
             val beforeStallWrites = track.acceptedWrites
