@@ -124,8 +124,7 @@ class NativeMainLibraryScrollbarGestureTest {
     }
 
     @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = Fixture(incidents = true).use { f ->
-        val thumb = f.wakeThumb()
-        val (checkbox, checkPress) = f.alignedIncidentCheckboxPress(thumb.x)
+        val (checkbox, checkPress) = f.alignedIncidentCheckboxPress(f.wakeThumb().x)
         val checkboxRight = f.point(checkbox, checkbox.width.toFloat(), checkbox.height / 2f)
         assertEquals(f.point((f.viewport.width - f.viewport.paddingRight).toFloat(), 0f).x, checkboxRight.x, 1f)
         val expected = f.boundIncident(checkbox)
@@ -137,6 +136,9 @@ class NativeMainLibraryScrollbarGestureTest {
         f.touch(MotionEvent.ACTION_UP, checkPress)
         f.assertAcknowledged(expected)
 
+        // The acknowledgement can rebind and lay out the list. Sample the new frame for DOWN.
+        f.place()
+        val thumb = f.wakeThumb()
         val center = f.point(f.viewport.width / 2f, 200f)
         val movedCenter = center - Offset(0f, 100f)
         val initial = f.offset
@@ -148,19 +150,22 @@ class NativeMainLibraryScrollbarGestureTest {
         f.touch(pointerUp, thumb, movedCenter)
         f.touch(MotionEvent.ACTION_UP, thumb)
 
+        f.place()
         val freshThumb = f.wakeThumb()
+        val freshCenter = f.point(f.viewport.width / 2f, 200f)
         val beforeList = f.offset
-        f.touch(MotionEvent.ACTION_DOWN, center)
-        f.touch(pointerDown, center, freshThumb)
+        f.touch(MotionEvent.ACTION_DOWN, freshCenter)
+        f.touch(pointerDown, freshCenter, freshThumb)
         assertFalse(f.viewport.isScrollIndicatorDragging)
         val movedThumb = freshThumb + Offset(0f, 160f)
-        f.touch(MotionEvent.ACTION_MOVE, center, movedThumb)
-        f.touch(pointerUp, center, movedThumb)
+        f.touch(MotionEvent.ACTION_MOVE, freshCenter, movedThumb)
+        f.touch(pointerUp, freshCenter, movedThumb)
         f.place()
         assertEquals(beforeList, f.offset)
-        f.touch(MotionEvent.ACTION_MOVE, movedCenter)
+        val freshMovedCenter = freshCenter - Offset(0f, 100f)
+        f.touch(MotionEvent.ACTION_MOVE, freshMovedCenter)
         assertTrue(f.offset > beforeList)
-        f.touch(MotionEvent.ACTION_UP, movedCenter)
+        f.touch(MotionEvent.ACTION_UP, freshMovedCenter)
     }
 
     private class Fixture(incidents: Boolean = false) : AutoCloseable {
@@ -304,7 +309,10 @@ class NativeMainLibraryScrollbarGestureTest {
             } }
             val event = MotionEvent.obtain(downTime, eventTime, action, points.size, properties, coordinates,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-            try { assertTrue(root.dispatchTouchEvent(event)) } finally { event.recycle() }
+            try {
+                assertTrue("Main rejected ${MotionEvent.actionToString(action)} at $first " +
+                    "with viewport ${viewport.width}x${viewport.height}", root.dispatchTouchEvent(event))
+            } finally { event.recycle() }
             if (idleAfter) shadowOf(Looper.getMainLooper()).idle()
         }
 
