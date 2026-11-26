@@ -197,6 +197,8 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
     val acceptedWrites: Int get() = synchronized(sink) { writeCount }
     @Volatile var playing = false
         private set
+    @Volatile var playCalls = 0
+        private set
     @Volatile var released = false
         private set
     @Volatile var gain = Float.NaN
@@ -206,6 +208,7 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
 
     @Implementation fun setStartThresholdInFrames(threshold: Int): Int {
         synchronized(tracks) { tracks += this }
+        onTrackSetup?.invoke()
         return threshold
     }
 
@@ -228,7 +231,10 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
         return length
     }
 
-    @Implementation override fun play() { playing = true }
+    @Implementation override fun play() {
+        playCalls++
+        playing = true
+    }
     @Implementation fun pause() { playing = false }
     @Implementation override fun flush() = Unit
     @Implementation fun release() { released = true }
@@ -237,11 +243,13 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
 
     companion object {
         private val tracks = mutableListOf<ShuttleEndpointAudioTrackShadow>()
+        @Volatile var onTrackSetup: (() -> Unit)? = null
         lateinit var firstWrite: CountDownLatch
         lateinit var allowFirstWrite: CountDownLatch
         fun single(): ShuttleEndpointAudioTrackShadow = synchronized(tracks) { tracks.single() }
         fun reset() {
             synchronized(tracks) { tracks.clear() }
+            onTrackSetup = null
             firstWrite = CountDownLatch(1)
             allowFirstWrite = CountDownLatch(1)
         }

@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -18,6 +19,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +30,9 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowLooper
 
+private typealias OrdinaryPlay = (TimelineAudioPreviewController, AtomicBoolean, ConcurrentLinkedQueue<Throwable>) -> Boolean
+private typealias ShuttleStart = (TimelineAudioPreviewController, Float, ConcurrentLinkedQueue<Throwable>, () -> Unit) -> Unit
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class,
     shadows = [ServiceStateOsShadow::class, ShuttleEndpointAudioTrackShadow::class])
@@ -37,30 +42,159 @@ class ShuttlePlaybackLevelTest {
 
     @Test fun savedScrubPcmLevelTracksOrdinaryTrimPlayFromTheFirstWrite() = comparePlayback(saved = true)
 
-    private fun comparePlayback(saved: Boolean) {
+    @Test fun verySlowNonzeroRangeGestureAuditionsOnceWithoutReplayingTheStoppedTarget() =
+        withSource(saved = false, durationSeconds = 10) { _, startShuttle ->
+            val clock = AtomicLong(1_000_000_000L)
+            val waits = AtomicInteger()
+            withController(clock::get, { waits.incrementAndGet() }) { owner, errors ->
+                ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+                startShuttle(owner, .003f, errors) {}
+                await("0.003x initial audition", errors) { waits.get() == 1 }
+                val track = ShuttleEndpointAudioTrackShadow.single()
+                assertEquals(1, track.playCalls)
+                assertTrue("A real nonzero gesture must produce audible PCM", capture(track).level(1, 4, 12).rms > 10_000)
+                clock.addAndGet(40_000_000L)
+                await("0.003x stale target settled", errors) { waits.get() == 2 }
+                val settledFrames = track.frameCount
+                assertSingleGrain(track, settledFrames)
+                clock.addAndGet(16_000_000L)
+                owner.updateShuttle(CUE, .003f, LOWER, UPPER)
+                await("unchanged target observed again", errors) { waits.get() == 3 }
+                assertEquals("Freshness alone cannot replay an already consumed grain", settledFrames, track.frameCount)
+                assertEquals(1, track.playCalls)
+            }
+        }
+
+    @Test fun activeSavedGestureStillPrimesOnceAfterTrackSetupOutlastsFreshness() = delayedSavedStartup(null)
+
+    @Test fun cancelDuringDelayedSetupKeepsTheAcquiredTrackSilent() = delayedSavedStartup(StartupChange.CANCEL)
+
+    @Test fun reversalDuringDelayedSetupKeepsTheAcquiredTrackSilent() = delayedSavedStartup(StartupChange.REVERSE)
+
+    @Test fun contractionDuringDelayedSetupKeepsTheAcquiredTrackSilent() = delayedSavedStartup(StartupChange.CONTRACT)
+
+    private enum class StartupChange { CANCEL, REVERSE, CONTRACT }
+
+    private fun delayedSavedStartup(change: StartupChange?) = withSource(saved = true) { _, startShuttle ->
+        val clock = AtomicLong(1_000_000_000L)
+        val enteredSetup = CountDownLatch(1)
+        val finishSetup = CountDownLatch(1)
+        val waits = AtomicInteger()
+        val handoffs = AtomicInteger()
+        withController(clock::get, { waits.incrementAndGet() }, releaseWait = { finishSetup.countDown() },
+            onTrackSetup = {
+                enteredSetup.countDown()
+                check(finishSetup.await(5, TimeUnit.SECONDS)) { "Test failed to release track setup" }
+            }) { owner, errors ->
+            ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+            startShuttle(owner, .91f, errors) { handoffs.incrementAndGet() }
+            await("track configuration reached before grain admission", errors) { enteredSetup.count == 0L }
+            val first = ShuttleEndpointAudioTrackShadow.single()
+            assertEquals(0, first.acceptedWrites)
+            assertEquals(0, first.playCalls)
+            clock.addAndGet(40_000_000L)
+            when (change) {
+                StartupChange.CANCEL -> owner.stopShuttle()
+                StartupChange.REVERSE -> owner.updateShuttle(CUE, -.91f, LOWER, UPPER)
+                StartupChange.CONTRACT -> owner.updateShuttle(CUE, .91f, LOWER, .600)
+                null -> Unit
+            }
+            finishSetup.countDown()
+            if (change == null) {
+                await("aged active command considered by worker", errors) { waits.get() == 1 }
+                assertEquals("Active gesture must hand off after first accepted PCM", 1, handoffs.get())
+                assertEquals(1, first.playCalls)
+                assertEquals(1, first.acceptedWrites)
+                val primedFrames = first.frameCount
+                assertSingleGrain(first, primedFrames)
+                assertTrue("Delayed prime must include real audio", capture(first).level(1, 4, 12).rms > 10_000)
+                clock.addAndGet(16_000_000L)
+                owner.updateShuttle(CUE, .91f, LOWER, UPPER)
+                await("unchanged late-prime target observed again", errors) { waits.get() == 2 }
+                assertEquals(primedFrames, first.frameCount)
+                assertEquals(1, handoffs.get())
+            } else {
+                await("invalidated track release after delayed setup", errors) { first.released }
+                assertEquals("Invalidated setup must never write", 0, first.acceptedWrites)
+                assertEquals("Invalidated setup must never play", 0, first.playCalls)
+                if (change == StartupChange.CANCEL) {
+                    assertEquals(0, handoffs.get())
+                    assertNull(owner.observeTrack())
+                }
+            }
+        }
+    }
+
+    @Test fun separatedGrainsHaveOrdinaryLevelAndQuietSmoothEdges() = withSource(saved = false) { play, startShuttle ->
+        val ordinary = captureOrdinary(play)
+        val clock = AtomicLong(1_000_000_000L)
+        val waits = AtomicInteger()
+        val grains = withController(clock::get, { waits.incrementAndGet() }) { owner, errors ->
+            ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+            startShuttle(owner, .25f, errors) {}
+            await("first intermittent target observed", errors) { waits.get() == 1 }
+            val track = ShuttleEndpointAudioTrackShadow.single()
+            clock.addAndGet(40_000_000L)
+            await("first grain settled at stale command", errors) { waits.get() == 2 }
+            val firstFrames = track.frameCount
+            assertSingleGrain(track, firstFrames)
+            val first = capture(track)
+            // 96 ms of 0.25x movement advances 24 ms of source, to the consumed edge.
+            clock.addAndGet(56_000_000L)
+            owner.updateShuttle(CUE + .024, .25f, LOWER, UPPER)
+            await("second intermittent target observed", errors) { waits.get() == 3 }
+            clock.addAndGet(40_000_000L)
+            await("second grain settled at stale command", errors) { waits.get() == 4 }
+            assertSingleGrain(track, track.frameCount - firstFrames)
+            first to capture(track, firstFrames)
+        }
+        for ((index, grain) in listOf(grains.first, grains.second).withIndex()) {
+            for (channel in 0..1) {
+                val body = ordinary.level(channel, 8, 16)
+                val label = "grain ${index + 1} channel $channel"
+                assertLevel(body, grain.level(channel, 0, STARTUP_MS), "$label entrance")
+                assertLevel(body, grain.lastLevel(channel, STARTUP_MS), "$label exit")
+                assertTrue("$label starts or ends away from silence", grain.endpointPeak(channel) <= body.peak * .02 + 1)
+                // The hotter fixture tone is 750 Hz. Allow its steepest adjacent change
+                // plus 4% of the reference peak for the gain ramp and frame rounding.
+                val maximumStep = body.peak * (2 * PI * 750 / grain.sampleRate + .04) + 2
+                assertTrue("$label abrupt adjacent sample step", grain.maximumStep(channel) <= maximumStep)
+            }
+        }
+    }
+
+    private fun assertSingleGrain(track: ShuttleEndpointAudioTrackShadow, frames: Int) {
+        val nominal = track.formatRate() * 24 / 1_000
+        assertTrue("One interior audition should deliver 24 ms, got $frames frames", abs(frames - nominal) <= 1)
+    }
+
+    private fun comparePlayback(saved: Boolean) = withSource(saved) { play, startShuttle -> compare(play, startShuttle) }
+
+    private fun withSource(saved: Boolean, durationSeconds: Int = 1, block: (OrdinaryPlay, ShuttleStart) -> Unit) {
         val root = Files.createTempDirectory("scrub-playback-level-")
         val previousRoot = ServiceStateOsShadow.fixtureRoot
         ServiceStateOsShadow.fixtureRoot = root
         ShadowAudioTrack.setMinBufferSize(256)
         try {
-            val pcm = fixturePcm()
+            val pcm = fixturePcm(durationSeconds)
             if (saved) {
                 val wav = File(root.toFile(), "level.wav").apply {
                     writeBytes(buildWavHeaderBytes(SOURCE_RATE, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
                 }
                 val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
-                    1_000L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
+                    durationSeconds * 1_000L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
                 val app = RuntimeEnvironment.getApplication()
-                compare(
-                    play = { owner, finished, errors ->
+                block(
+                    { owner, finished, errors ->
                         val prepared = AtomicBoolean()
                         owner.prepareRecording(app, recording, { prepared.set(true) }, { errors += it }, { errors += it })
                         await("ordinary Trim reader preparation", errors) { prepared.get() }
                         owner.playRecording(app, recording, CUE_MS, CUE_MS + 400,
                             onProgress = {}, onStarted = {}, onFinished = { finished.set(true) }, onError = { errors += it })
                     },
-                    startShuttle = { owner, rate, errors ->
+                    { owner, rate, errors, onStarted ->
                         owner.startRecordingShuttle(app, recording, CUE, rate, fromSeconds = LOWER, untilSeconds = UPPER,
+                            onStarted = onStarted,
                             onFailureAfterStart = { errors += AssertionError("Saved shuttle failed after first write") },
                             onSourceCloseFailure = { errors += it })
                     },
@@ -70,13 +204,13 @@ class ShuttlePlaybackLevelTest {
                     store.configure(RetentionMode.SIZE, 2_000_000L, SOURCE_RATE, 2, PcmSampleFormat.PCM_16)
                     assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
                     store.sealActiveChunk()
-                    ReverbService.TimelineSnapshot(requireNotNull(store.acquireRange(0.0, 1.0))).use { snapshot ->
-                        compare(
-                            play = { owner, finished, errors ->
+                    ReverbService.TimelineSnapshot(requireNotNull(store.acquireRange(0.0, durationSeconds.toDouble()))).use { snapshot ->
+                        block(
+                            { owner, finished, errors ->
                                 owner.play(snapshot, CUE, CUE + .400, onStarted = {},
                                     onFinished = { finished.set(true) }, onError = { errors += it })
                             },
-                            startShuttle = { owner, rate, _ ->
+                            { owner, rate, _, _ ->
                                 owner.startShuttle(snapshot, CUE, rate, LOWER, UPPER)
                             },
                         )
@@ -89,17 +223,16 @@ class ShuttlePlaybackLevelTest {
         }
     }
 
-    private fun compare(
-        play: (TimelineAudioPreviewController, AtomicBoolean, ConcurrentLinkedQueue<Throwable>) -> Boolean,
-        startShuttle: (TimelineAudioPreviewController, Float, ConcurrentLinkedQueue<Throwable>) -> Unit,
-    ) {
-        val ordinary = withController { owner, errors ->
-            val finished = AtomicBoolean()
-            ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
-            assertTrue(play(owner, finished, errors))
-            await("ordinary playback finished", errors) { finished.get() }
-            capture(ShuttleEndpointAudioTrackShadow.single())
-        }
+    private fun captureOrdinary(play: OrdinaryPlay): PcmPort = withController { owner, errors ->
+        val finished = AtomicBoolean()
+        ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+        assertTrue(play(owner, finished, errors))
+        await("ordinary playback finished", errors) { finished.get() }
+        capture(ShuttleEndpointAudioTrackShadow.single())
+    }
+
+    private fun compare(play: OrdinaryPlay, startShuttle: ShuttleStart) {
+        val ordinary = captureOrdinary(play)
         // Exact unity provides a control. Both nearby rates exercise the grain path across
         // cache refills. An isolated slow gesture checks the first audition, including its
         // entrance, without requiring continuous output at intentionally sparse rates.
@@ -112,7 +245,7 @@ class ShuttlePlaybackLevelTest {
                 { _ -> waits.incrementAndGet(); continueWorker.acquire() }
             } else null
             val scrub = withController(clock::get, onWait, releaseWait = { continueWorker.release() }) { owner, errors ->
-                startShuttle(owner, rate, errors)
+                startShuttle(owner, rate, errors) {}
                 await("${rate}x first AudioTrack write", errors) { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
                 val track = ShuttleEndpointAudioTrackShadow.single()
                 ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
@@ -148,9 +281,11 @@ class ShuttlePlaybackLevelTest {
     }
 
     private fun assertLevel(ordinary: PcmPort, scrub: PcmPort, rate: Float, channel: Int, fromMs: Int, untilMs: Int) {
-        val reference = ordinary.level(channel, fromMs, untilMs)
-        val actual = scrub.level(channel, fromMs, untilMs)
-        val label = "${rate}x channel $channel ${fromMs}–${untilMs}ms"
+        assertLevel(ordinary.level(channel, fromMs, untilMs), scrub.level(channel, fromMs, untilMs),
+            "${rate}x channel $channel ${fromMs}–${untilMs}ms")
+    }
+
+    private fun assertLevel(reference: Level, actual: Level, label: String) {
         // A 3 dB startup allowance leaves room for a short click-prevention taper.
         // Raw clipping and excessive peak gain remain failures regardless of RMS.
         assertTrue("$label RMS ${actual.rms} vs ordinary ${reference.rms}",
@@ -161,13 +296,27 @@ class ShuttlePlaybackLevelTest {
 
     private data class Level(val rms: Double, val peak: Double, val clipped: Boolean)
 
-    private class PcmPort(bytes: ByteArray, private val rate: Int, val gain: Float) {
+    private class PcmPort(bytes: ByteArray, val sampleRate: Int, val gain: Float) {
         val samples = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        private val frames: Int get() = samples.limit() / 2
 
-        fun level(channel: Int, fromMs: Int, untilMs: Int): Level {
-            val first = fromMs * rate / 1_000
-            val end = untilMs * rate / 1_000
-            assertTrue("Missing PCM for window $fromMs–${untilMs}ms at ${rate}Hz", end <= samples.limit() / 2)
+        fun level(channel: Int, fromMs: Int, untilMs: Int): Level =
+            levelFrames(channel, fromMs * sampleRate / 1_000, untilMs * sampleRate / 1_000)
+
+        fun lastLevel(channel: Int, ms: Int): Level = levelFrames(channel, frames - ms * sampleRate / 1_000, frames)
+
+        fun endpointPeak(channel: Int): Double = maxOf(abs(sample(0, channel)), abs(sample(frames - 1, channel)))
+
+        fun maximumStep(channel: Int): Double {
+            var largest = 0.0
+            for (frame in 1 until frames) largest = maxOf(largest, abs(sample(frame, channel) - sample(frame - 1, channel)))
+            return largest
+        }
+
+        private fun sample(frame: Int, channel: Int): Double = samples.get(frame * 2 + channel).toDouble() * gain
+
+        private fun levelFrames(channel: Int, first: Int, end: Int): Level {
+            assertTrue("Missing PCM for frames $first–$end at ${sampleRate}Hz", first >= 0 && end > first && end <= frames)
             var squares = 0.0
             var peak = 0.0
             var clipped = false
@@ -182,20 +331,24 @@ class ShuttlePlaybackLevelTest {
         }
     }
 
-    private fun capture(track: ShuttleEndpointAudioTrackShadow): PcmPort {
+    private fun capture(track: ShuttleEndpointAudioTrackShadow, firstFrame: Int = 0): PcmPort {
         assertEquals(2, track.formatChannels())
         assertTrue("Missing AudioTrack gain", track.gain.isFinite() && track.gain > 0f)
-        return PcmPort(track.bytes(), track.formatRate(), track.gain)
+        val bytes = track.bytes()
+        val pcm = if (firstFrame == 0) bytes else bytes.copyOfRange(firstFrame * 4, bytes.size)
+        return PcmPort(pcm, track.formatRate(), track.gain)
     }
 
     private fun <T> withController(
         shuttleClock: () -> Long = { 1_000_000_000L },
         onWait: ((Float) -> Unit)? = null,
         releaseWait: () -> Unit = {},
+        onTrackSetup: (() -> Unit)? = null,
         block: (TimelineAudioPreviewController, ConcurrentLinkedQueue<Throwable>) -> T,
     ): T {
         val errors = ConcurrentLinkedQueue<Throwable>()
         ShuttleEndpointAudioTrackShadow.reset()
+        ShuttleEndpointAudioTrackShadow.onTrackSetup = onTrackSetup
         val owner = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it },
             shuttleNowNanos = shuttleClock, onShuttleTargetWait = onWait)
         return withOwnedResource(owner, release = { controller ->
@@ -222,14 +375,15 @@ class ShuttlePlaybackLevelTest {
         assertTrue(label, ready())
     }
 
-    private fun fixturePcm(): ByteArray = ByteBuffer.allocate(SOURCE_RATE * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
-        repeat(SOURCE_RATE) { frame ->
-            val phase = 2 * PI * frame / SOURCE_RATE
-            // Low-level signal on the left, hot signal with little headroom on the right.
-            putShort((2_400 * sin(500 * phase + .73)).roundToInt().toShort())
-            putShort((30_000 * sin(750 * phase + .47)).roundToInt().toShort())
-        }
-    }.array()
+    private fun fixturePcm(durationSeconds: Int): ByteArray =
+        ByteBuffer.allocate(SOURCE_RATE * 4 * durationSeconds).order(ByteOrder.LITTLE_ENDIAN).apply {
+            repeat(SOURCE_RATE * durationSeconds) { frame ->
+                val phase = 2 * PI * frame / SOURCE_RATE
+                // Low-level signal on the left, hot signal with little headroom on the right.
+                putShort((2_400 * sin(500 * phase + .73)).roundToInt().toShort())
+                putShort((30_000 * sin(750 * phase + .47)).roundToInt().toShort())
+            }
+        }.array()
 
     private companion object {
         const val SOURCE_RATE = 44_100
