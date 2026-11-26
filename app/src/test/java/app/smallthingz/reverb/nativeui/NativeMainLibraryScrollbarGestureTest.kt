@@ -16,8 +16,9 @@ import androidx.activity.OnBackPressedDispatcher
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.IncidentHistoryLoadStatus
-import app.smallthingz.reverb.IncidentHistoryUiState
+import app.smallthingz.reverb.IncidentHistoryAccess
+import app.smallthingz.reverb.IncidentHistoryController
+import app.smallthingz.reverb.IncidentPresentation
 import app.smallthingz.reverb.NativeIncidentsScreenOwner
 import app.smallthingz.reverb.NativeMainSavedNavigation
 import app.smallthingz.reverb.NativeMainScreenInput
@@ -27,9 +28,12 @@ import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.RecordingIncident
 import app.smallthingz.reverb.RecordingStorageType
 import app.smallthingz.reverb.prepareIncidentHistory
+import app.smallthingz.reverb.recordingIncidentPresentationKey
+import app.smallthingz.reverb.toggleRecordingIncidentAcknowledgement
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -48,6 +52,7 @@ import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
 import smallthingz.ui.input.phase.nativePointerHitPath
 import smallthingz.ui.input.pointer.PointerType
 import smallthingz.ui.platform.AndroidUiFrameClock
+import smallthingz.ui.reverb.ReverbIncidentCardView
 import smallthingz.ui.text.font.createFontFamilyResolver
 import smallthingz.ui.text.view.NativeTextSemanticsClip
 import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
@@ -122,14 +127,14 @@ class NativeMainLibraryScrollbarGestureTest {
         val (checkbox, checkPress) = f.alignedIncidentCheckboxPress(thumb.x)
         val checkboxRight = f.point(checkbox, checkbox.width.toFloat(), checkbox.height / 2f)
         assertEquals(f.point((f.viewport.width - f.viewport.paddingRight).toFloat(), 0f).x, checkboxRight.x, 1f)
-        var clicks = 0
-        checkbox.setOnClickListener { clicks++ }
+        val expected = f.boundIncident(checkbox)
+        assertFalse(expected.acknowledged)
         // A queued window traversal must not replace the sampled row between DOWN and UP.
         f.touch(MotionEvent.ACTION_DOWN, checkPress, idleAfter = false)
         assertFalse(f.viewport.isScrollIndicatorDragging)
         assertTrue("The actual DOWN must be admitted by the checkbox's click controller", f.hasCheckboxPress(checkbox))
         f.touch(MotionEvent.ACTION_UP, checkPress)
-        assertEquals(1, clicks)
+        f.assertAcknowledged(expected)
 
         val center = f.point(f.viewport.width / 2f, 200f)
         val movedCenter = center - Offset(0f, 100f)
@@ -164,8 +169,11 @@ class NativeMainLibraryScrollbarGestureTest {
         private val lifecycle = object : LifecycleOwner {
             override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
         }
-        private val scope = CoroutineScope(Dispatchers.Main.immediate + AndroidUiFrameClock(Choreographer.getInstance()) +
+        // Queue Main's first history read so the fixture can install its store before observation.
+        private val dispatcher = if (incidents) Dispatchers.Main else Dispatchers.Main.immediate
+        private val scope = CoroutineScope(dispatcher + AndroidUiFrameClock(Choreographer.getInstance()) +
             object : MotionDurationScale { override val scaleFactor = 0f })
+        private val incidentAccess = if (incidents) FixtureIncidentHistory(context) else null
         private val environment = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context),
             ReverbPalette.fallback(false))
         private val root = NativeMainScreenView.create(context, environment, NativeMainScreenInput(false, false),
@@ -175,6 +183,7 @@ class NativeMainLibraryScrollbarGestureTest {
                 showIncidents = incidents)), {}, {},
             registerDirectoryResult = { error("Library fixture never enters Settings") }, releaseInputFocus = {})
         val viewport: ReverbLibraryRecyclerView
+        private val incidentHistory get() = field<NativeIncidentsScreenOwner>(root, "incidentsOwner").history
         val pull get() = field<NativeLibraryPullRefreshOwner>(field<ReverbLibraryScreenContent>(root, "library"), "pull")
         val libraryOpen get() = root.saveState().navigation.showLibrary
         val offset get() = viewport.computeVerticalScrollOffset()
@@ -182,8 +191,11 @@ class NativeMainLibraryScrollbarGestureTest {
         private var eventTime = downTime
 
         init {
-            // Seed the catalog snapshot Main supplies on first open.
-            if (!incidents) {
+            if (incidentAccess != null) {
+                IncidentHistoryController::class.java.getDeclaredField("access").apply { isAccessible = true }
+                    .set(incidentHistory, incidentAccess)
+            } else {
+                // Seed the catalog snapshot Main supplies on first open.
                 NativeMainScreenView::class.java.getDeclaredField("librarySnapshot").apply { isAccessible = true }
                     .set(root, List(40) { index ->
                         RecordingEntity("/synthetic-scroll/$index.wav", "Recording $index", "audio/wav",
@@ -194,16 +206,11 @@ class NativeMainLibraryScrollbarGestureTest {
             context.setContentView(board)
             root.start()
             viewport = if (incidents) {
-                // Deliver a prepared revision through the real renderer and park disk observation.
-                val historyOwner = field<NativeIncidentsScreenOwner>(root, "incidentsOwner")
-                field<CoroutineScope>(historyOwner, "scope").cancel()
-                val pane = field<NativeIncidentsScreenView>(root, "incidents")
-                val history = prepareIncidentHistory(List(25) { index ->
-                    RecordingIncident(occurredAtMillis = 1_700_000_000_000L + index * 1_000L, pid = index + 1)
-                }, resources = context.resources)
-                pane.historyChanged(IncidentHistoryUiState(history, IncidentHistoryLoadStatus.READY))
                 shadowOf(Looper.getMainLooper()).idle()
-                checkNotNull(pane.pointerContent?.pointerList)
+                check(incidentHistory.state.canMutate && incidentHistory.state.history.rows.isNotEmpty()) {
+                    "The real Incidents controller must publish the fixture's history"
+                }
+                checkNotNull(field<NativeIncidentsScreenView>(root, "incidents").pointerContent?.pointerList)
             } else {
                 checkNotNull(field<ReverbLibraryScreenContent>(root, "library").listViewport)
             }
@@ -255,6 +262,18 @@ class NativeMainLibraryScrollbarGestureTest {
         fun hasCheckboxPress(checkbox: View): Boolean =
             field<Any?>(field<Any>(checkbox, "input"), "pointer") != null
 
+        fun boundIncident(checkbox: View): RecordingIncident {
+            val card = generateSequence(checkbox) { it.parent as? View }
+                .filterIsInstance<ReverbIncidentCardView>().first()
+            return field<IncidentPresentation>(field<Any>(card, "binding"), "row").incident
+        }
+
+        fun assertAcknowledged(expected: RecordingIncident) {
+            val key = recordingIncidentPresentationKey(expected)
+            assertEquals(listOf(key), checkNotNull(incidentAccess).acknowledgements)
+            assertEquals(listOf(key), incidentHistory.state.history.rows.filter { it.acknowledged }.map { it.key })
+        }
+
         private fun descendants(view: View): Sequence<View> = sequence {
             yield(view)
             if (view is ViewGroup) repeat(view.childCount) { yieldAll(descendants(view.getChildAt(it))) }
@@ -293,6 +312,27 @@ class NativeMainLibraryScrollbarGestureTest {
                 try { scope.cancel() } finally { activity.pause().stop().destroy() }
             }
         }
+    }
+
+    private class FixtureIncidentHistory(private val context: Context) : IncidentHistoryAccess {
+        override val revisions = MutableStateFlow(0L)
+        val acknowledgements = mutableListOf<String>()
+        private var incidents = List(25) { index ->
+            RecordingIncident(occurredAtMillis = 1_700_000_000_000L + index * 1_000L, pid = index + 1)
+        }
+
+        override suspend fun readHistory() = prepareIncidentHistory(incidents, resources = context.resources)
+
+        override fun toggleAcknowledgedInBackground(incident: RecordingIncident) {
+            val key = recordingIncidentPresentationKey(incident)
+            acknowledgements += key
+            incidents = incidents.map {
+                if (recordingIncidentPresentationKey(it) == key) toggleRecordingIncidentAcknowledgement(it, 1L) else it
+            }
+            revisions.value++
+        }
+
+        override fun deleteInBackground(incidents: List<RecordingIncident>) = error("The gesture fixture never deletes")
     }
 
     private companion object {
