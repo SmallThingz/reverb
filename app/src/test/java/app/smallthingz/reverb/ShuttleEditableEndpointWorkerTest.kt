@@ -91,8 +91,8 @@ class ShuttleEditableEndpointWorkerTest {
 
                         await("first native write") { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
                         val track = ShuttleEndpointAudioTrackShadow.single()
-                        assertEquals(sampleRate, track.sampleRate)
-                        assertEquals(2, track.channelCount)
+                        assertEquals(sampleRate, track.formatRate())
+                        assertEquals(2, track.formatChannels())
                         assertEquals(1f, track.gain, 0f)
                         assertEquals(0, handoffs.get())
                         assertFalse(track.playing)
@@ -191,9 +191,9 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
     @RealObject lateinit var track: AudioTrack
     private val sink = ByteArrayOutputStream()
     private var writeCount = 0
-    val sampleRate: Int get() = track.sampleRate
-    val channelCount: Int get() = track.channelCount
-    val frameCount: Int get() = synchronized(sink) { sink.size() / (channelCount * 2) }
+    fun formatRate(): Int = track.sampleRate
+    fun formatChannels(): Int = track.channelCount
+    val frameCount: Int get() = synchronized(sink) { sink.size() / (formatChannels() * 2) }
     val acceptedWrites: Int get() = synchronized(sink) { writeCount }
     @Volatile var playing = false
         private set
@@ -216,7 +216,7 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
 
     @Implementation fun write(bytes: ByteArray, offset: Int, length: Int, mode: Int): Int {
         check(mode == AudioTrack.WRITE_BLOCKING || mode == AudioTrack.WRITE_NON_BLOCKING)
-        check(length > 0 && length % (channelCount * 2) == 0)
+        check(length > 0 && length % (formatChannels() * 2) == 0)
         if (frameCount == 0) {
             firstWrite.countDown()
             check(allowFirstWrite.await(5, TimeUnit.SECONDS))

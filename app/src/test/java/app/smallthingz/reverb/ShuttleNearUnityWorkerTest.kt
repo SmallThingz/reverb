@@ -114,8 +114,8 @@ class ShuttleNearUnityWorkerTest {
             start(worker, handoffs, errors)
             await("first native write") { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
             val track = ShuttleEndpointAudioTrackShadow.single()
-            assertEquals(SAMPLE_RATE, track.sampleRate)
-            assertEquals(2, track.channelCount)
+            assertEquals(SAMPLE_RATE, track.formatRate())
+            assertEquals(2, track.formatChannels())
             assertEquals(1f, track.gain, 0f)
             assertEquals(0, handoffs.get())
             assertFalse(track.playing)
