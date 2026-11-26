@@ -42,6 +42,10 @@ class ShuttlePlaybackLevelTest {
 
     @Test fun savedScrubPcmLevelTracksOrdinaryTrimPlayFromTheFirstWrite() = comparePlayback(saved = true)
 
+    @Test fun monoCaptureScrubMatchesRangePlayAtAndNearUnityAcrossRefills() = comparePlayback(saved = false, channels = 1)
+
+    @Test fun monoWavScrubMatchesTrimPlayAtAndNearUnityAcrossRefills() = comparePlayback(saved = true, channels = 1)
+
     @Test fun verySlowNonzeroRangeGestureAuditionsOnceWithoutReplayingTheStoppedTarget() =
         withSource(saved = false, durationSeconds = 10) { _, startShuttle ->
             val clock = AtomicLong(1_000_000_000L)
@@ -168,18 +172,21 @@ class ShuttlePlaybackLevelTest {
         assertTrue("One interior audition should deliver 24 ms, got $frames frames", abs(frames - nominal) <= 1)
     }
 
-    private fun comparePlayback(saved: Boolean) = withSource(saved) { play, startShuttle -> compare(play, startShuttle) }
+    private fun comparePlayback(saved: Boolean, channels: Int = 2) = withSource(saved, channels = channels) { play, startShuttle ->
+        compare(play, startShuttle, channels)
+    }
 
-    private fun withSource(saved: Boolean, durationSeconds: Int = 1, block: (OrdinaryPlay, ShuttleStart) -> Unit) {
+    private fun withSource(saved: Boolean, durationSeconds: Int = 1, channels: Int = 2,
+                           block: (OrdinaryPlay, ShuttleStart) -> Unit) {
         val root = Files.createTempDirectory("scrub-playback-level-")
         val previousRoot = ServiceStateOsShadow.fixtureRoot
         ServiceStateOsShadow.fixtureRoot = root
         ShadowAudioTrack.setMinBufferSize(256)
         try {
-            val pcm = fixturePcm(durationSeconds)
+            val pcm = fixturePcm(durationSeconds, channels)
             if (saved) {
                 val wav = File(root.toFile(), "level.wav").apply {
-                    writeBytes(buildWavHeaderBytes(SOURCE_RATE, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                    writeBytes(buildWavHeaderBytes(SOURCE_RATE, channels, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
                 }
                 val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
                     durationSeconds * 1_000L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
@@ -201,7 +208,7 @@ class ShuttlePlaybackLevelTest {
                 )
             } else {
                 PersistentAudioChunkStore(root.toFile(), overwriteOldest = false, directorySync = {}).use { store ->
-                    store.configure(RetentionMode.SIZE, 2_000_000L, SOURCE_RATE, 2, PcmSampleFormat.PCM_16)
+                    store.configure(RetentionMode.SIZE, 2_000_000L, SOURCE_RATE, channels, PcmSampleFormat.PCM_16)
                     assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
                     store.sealActiveChunk()
                     ReverbService.TimelineSnapshot(requireNotNull(store.acquireRange(0.0, durationSeconds.toDouble()))).use { snapshot ->
@@ -223,28 +230,33 @@ class ShuttlePlaybackLevelTest {
         }
     }
 
-    private fun captureOrdinary(play: OrdinaryPlay): PcmPort = withController { owner, errors ->
+    private fun captureOrdinary(play: OrdinaryPlay, channels: Int = 2): PcmPort = withController { owner, errors ->
         val finished = AtomicBoolean()
         ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
         assertTrue(play(owner, finished, errors))
         await("ordinary playback finished", errors) { finished.get() }
-        capture(ShuttleEndpointAudioTrackShadow.single())
+        capture(ShuttleEndpointAudioTrackShadow.single(), channels = channels)
     }
 
-    private fun compare(play: OrdinaryPlay, startShuttle: ShuttleStart) {
-        val ordinary = captureOrdinary(play)
+    private fun compare(play: OrdinaryPlay, startShuttle: ShuttleStart, channels: Int) {
+        val ordinary = captureOrdinary(play, channels)
+        val mono = channels == 1
         // Exact unity provides a control. Both nearby rates exercise the grain path across
         // cache refills. An isolated slow gesture checks the first audition, including its
         // entrance, without requiring continuous output at intentionally sparse rates.
-        for (rate in listOf(1f, .91f, 1.09f, .35f)) {
-            val continuous = rate == .91f || rate == 1.09f
+        // The mono case drives exact unity as well, starting at .141 s = 6218.1 source frames.
+        val rates = if (mono) listOf(1f, .99f, 1.01f) else listOf(1f, .91f, 1.09f, .35f)
+        for (rate in rates) {
+            val grainCadence = rate != 1f && rate != .35f
+            val sustained = mono || grainCadence
             val clock = AtomicLong(1_000_000_000L)
             val waits = AtomicInteger()
             val continueWorker = Semaphore(0)
-            val onWait: ((Float) -> Unit)? = if (continuous) {
+            val onWait: ((Float) -> Unit)? = if (grainCadence) {
                 { _ -> waits.incrementAndGet(); continueWorker.acquire() }
             } else null
-            val scrub = withController(clock::get, onWait, releaseWait = { continueWorker.release() }) { owner, errors ->
+            val scrub = withController(clock::get, onWait, releaseWait = { continueWorker.release() },
+                collectTimings = mono) { owner, errors ->
                 startShuttle(owner, rate, errors) {}
                 await("${rate}x first AudioTrack write", errors) { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
                 val track = ShuttleEndpointAudioTrackShadow.single()
@@ -252,27 +264,46 @@ class ShuttlePlaybackLevelTest {
                 await("${rate}x startup packet", errors) {
                     track.playing && track.frameCount >= track.formatRate() * STARTUP_MS / 1_000
                 }
-                if (continuous) {
-                    await("initial shuttle target wait", errors) { waits.get() == 1 }
+                if (sustained) {
+                    if (grainCadence) await("initial shuttle target wait", errors) { waits.get() == 1 }
                     repeat(18) { step ->
                         val elapsedMs = (step + 1) * 16
+                        val priorFrames = track.frameCount
                         clock.addAndGet(16_000_000L)
                         owner.updateShuttle(CUE + rate.toDouble() * elapsedMs / 1_000.0, rate, LOWER, UPPER)
-                        continueWorker.release()
-                        await("rate ${rate}x command at ${elapsedMs}ms", errors) { waits.get() == step + 2 }
+                        if (grainCadence) {
+                            continueWorker.release()
+                            await("rate ${rate}x command at ${elapsedMs}ms", errors) { waits.get() == step + 2 }
+                        } else {
+                            // Exact unity has no grain-wait callback. Hold the fake clock
+                            // until this command advances the persistent track's PCM.
+                            await("unity PCM at ${elapsedMs}ms", errors) {
+                                track.frameCount - priorFrames >= track.formatRate() * 12 / 1_000
+                            }
+                        }
                     }
                 }
-                capture(track)
+                if (mono) {
+                    val timings = owner.drainShuttleTimings()
+                    assertEquals(0, timings.dropped)
+                    val reads = timings.records.count {
+                        it.stage == PreviewShuttleStage.READ_NORMALIZE && it.completed &&
+                            it.currentAtEnd && (it.outputBytes ?: 0) > 0
+                    }
+                    assertTrue("${rate}x must normalize the initial window and at least two refills, got $reads reads", reads >= 3)
+                }
+                capture(track, channels = channels)
             }
-            for (channel in 0..1) {
+            for (channel in 0 until channels) {
                 val expectedPeak = ordinary.level(channel, 0, 80).peak
                 assertTrue("Ordinary reference channel $channel is silent", expectedPeak > 1_000)
                 assertTrue("${rate}x entry must still begin quietly on channel $channel",
                     abs(scrub.samples.get(channel).toInt() * scrub.gain) <= expectedPeak * .02 + 1)
                 assertLevel(ordinary, scrub, rate, channel, 0, STARTUP_MS)
-                if (continuous) {
+                if (sustained) {
                     // Probe inward body windows before and after the normalized cache refills.
-                    for (startMs in listOf(32, 144, 240)) {
+                    val starts = if (mono) (16..240 step 16).toList() else listOf(32, 144, 240)
+                    for (startMs in starts) {
                         assertLevel(ordinary, scrub, rate, channel, startMs, startMs + 32)
                     }
                 }
@@ -296,9 +327,9 @@ class ShuttlePlaybackLevelTest {
 
     private data class Level(val rms: Double, val peak: Double, val clipped: Boolean)
 
-    private class PcmPort(bytes: ByteArray, val sampleRate: Int, val gain: Float) {
+    private class PcmPort(bytes: ByteArray, val sampleRate: Int, val gain: Float, private val channels: Int) {
         val samples = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        private val frames: Int get() = samples.limit() / 2
+        private val frames: Int get() = samples.limit() / channels
 
         fun level(channel: Int, fromMs: Int, untilMs: Int): Level =
             levelFrames(channel, fromMs * sampleRate / 1_000, untilMs * sampleRate / 1_000)
@@ -313,7 +344,7 @@ class ShuttlePlaybackLevelTest {
             return largest
         }
 
-        private fun sample(frame: Int, channel: Int): Double = samples.get(frame * 2 + channel).toDouble() * gain
+        private fun sample(frame: Int, channel: Int): Double = samples.get(frame * channels + channel).toDouble() * gain
 
         private fun levelFrames(channel: Int, first: Int, end: Int): Level {
             assertTrue("Missing PCM for frames $first–$end at ${sampleRate}Hz", first >= 0 && end > first && end <= frames)
@@ -321,7 +352,7 @@ class ShuttlePlaybackLevelTest {
             var peak = 0.0
             var clipped = false
             for (frame in first until end) {
-                val raw = samples.get(frame * 2 + channel).toInt()
+                val raw = samples.get(frame * channels + channel).toInt()
                 clipped = clipped || raw == Short.MIN_VALUE.toInt() || raw == Short.MAX_VALUE.toInt()
                 val value = raw.toDouble() * gain
                 squares += value * value
@@ -331,12 +362,12 @@ class ShuttlePlaybackLevelTest {
         }
     }
 
-    private fun capture(track: ShuttleEndpointAudioTrackShadow, firstFrame: Int = 0): PcmPort {
-        assertEquals(2, track.formatChannels())
+    private fun capture(track: ShuttleEndpointAudioTrackShadow, firstFrame: Int = 0, channels: Int = 2): PcmPort {
+        assertEquals(channels, track.formatChannels())
         assertTrue("Missing AudioTrack gain", track.gain.isFinite() && track.gain > 0f)
         val bytes = track.bytes()
-        val pcm = if (firstFrame == 0) bytes else bytes.copyOfRange(firstFrame * 4, bytes.size)
-        return PcmPort(pcm, track.formatRate(), track.gain)
+        val pcm = if (firstFrame == 0) bytes else bytes.copyOfRange(firstFrame * channels * 2, bytes.size)
+        return PcmPort(pcm, track.formatRate(), track.gain, channels)
     }
 
     private fun <T> withController(
@@ -344,12 +375,13 @@ class ShuttlePlaybackLevelTest {
         onWait: ((Float) -> Unit)? = null,
         releaseWait: () -> Unit = {},
         onTrackSetup: (() -> Unit)? = null,
+        collectTimings: Boolean = false,
         block: (TimelineAudioPreviewController, ConcurrentLinkedQueue<Throwable>) -> T,
     ): T {
         val errors = ConcurrentLinkedQueue<Throwable>()
         ShuttleEndpointAudioTrackShadow.reset()
         ShuttleEndpointAudioTrackShadow.onTrackSetup = onTrackSetup
-        val owner = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it },
+        val owner = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it }, collectShuttleTimings = collectTimings,
             shuttleNowNanos = shuttleClock, onShuttleTargetWait = onWait)
         return withOwnedResource(owner, release = { controller ->
             ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
@@ -375,13 +407,18 @@ class ShuttlePlaybackLevelTest {
         assertTrue(label, ready())
     }
 
-    private fun fixturePcm(durationSeconds: Int): ByteArray =
-        ByteBuffer.allocate(SOURCE_RATE * 4 * durationSeconds).order(ByteOrder.LITTLE_ENDIAN).apply {
+    private fun fixturePcm(durationSeconds: Int, channels: Int): ByteArray =
+        ByteBuffer.allocate(SOURCE_RATE * channels * 2 * durationSeconds).order(ByteOrder.LITTLE_ENDIAN).apply {
             repeat(SOURCE_RATE * durationSeconds) { frame ->
                 val phase = 2 * PI * frame / SOURCE_RATE
-                // Low-level signal on the left, hot signal with little headroom on the right.
-                putShort((2_400 * sin(500 * phase + .73)).roundToInt().toShort())
-                putShort((30_000 * sin(750 * phase + .47)).roundToInt().toShort())
+                val quiet = 2_400 * sin(500 * phase + .73)
+                if (channels == 1) {
+                    putShort((quiet + 900 * sin(1_250 * phase + .29)).roundToInt().toShort())
+                } else {
+                    // Preserve the stereo fixture's low-level left and hot right channels.
+                    putShort(quiet.roundToInt().toShort())
+                    putShort((30_000 * sin(750 * phase + .47)).roundToInt().toShort())
+                }
             }
         }.array()
 
