@@ -3461,6 +3461,11 @@ open class ReverbService : Service() {
                     appendCapturedAudio(bytes, offset, count, slot,
                         recordingTimestampWithOffset(batchStartedAtMillis, sourceFrame * 1000L / rate), silenceGateDrainOwner)
                 }
+                override fun audioRun(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long, hopFrames: Int) {
+                    if (!captureGateOutputMayCommit(epoch, persistenceInterruptedCaptureEpoch)) return
+                    val timestamps = KeptHopTimestamps(batchStartedAtMillis, sourceFrame, rate, hopFrames)
+                    appendCapturedAudio(bytes, offset, count, slot, timestamps.atFrame(0), silenceGateDrainOwner, timestamps)
+                }
                 override fun gap() {
                     if (!captureGateOutputMayCommit(epoch, persistenceInterruptedCaptureEpoch)) return
                     forEachAudioStore(PersistentAudioChunkStore::sealCaptureGap)
@@ -3472,7 +3477,7 @@ open class ReverbService : Service() {
         // first read's stale command version after a harmless destination change.
         silenceGateDrainOwner = drainOwner
         silenceGateDelivering = true
-        try { requireNotNull(silenceGateStream).accept(bytes, offset, count) }
+        try { requireNotNull(silenceGateStream).accept(bytes, offset, count, coalesceKeptHops = true) }
         finally { silenceGateDelivering = false }
         if (state != STATE_LISTENING || epoch != captureContinuityGeneration.get()) finishSilenceGate()
     }
@@ -3612,17 +3617,19 @@ open class ReverbService : Service() {
         captureBufferSlot: BufferSlot = activeBufferSlot,
         startedAtMillis: Long? = null,
         drainOwner: AcceptedCaptureReadOwner? = null,
+        keptHopTimestamps: KeptHopTimestamps? = null,
     ) {
+        val chunkStartMillisAtFrame = keptHopTimestamps?.let { it::atFrame }
         when (captureBufferSlot) {
             BufferSlot.LOOPING -> {
                 if (loopingBufferEnabled) {
-                    appendToCaptureSink(array, offset, count, BufferSlot.LOOPING, startedAtMillis)
+                    appendToCaptureSink(array, offset, count, BufferSlot.LOOPING, startedAtMillis, chunkStartMillisAtFrame)
                 }
             }
 
             BufferSlot.ONE_SHOT -> {
                 val writtenToOneShot = if (oneShotBufferEnabled && !oneShotAudioChunkStore.isFull()) {
-                    appendToCaptureSink(array, offset, count, BufferSlot.ONE_SHOT, startedAtMillis)
+                    appendToCaptureSink(array, offset, count, BufferSlot.ONE_SHOT, startedAtMillis, chunkStartMillisAtFrame)
                 } else {
                     0
                 }
@@ -3638,9 +3645,14 @@ open class ReverbService : Service() {
                         val overflow = count - writtenToOneShot
                         if (overflow > 0 && (oneShotOverflowMayUseLoopingFallback(alreadyOnLooping, handoffAccepted) ||
                                 queuedOverflowMayDrainWithoutHandoff(drainOwner))) {
+                            val firstOverflowFrame = writtenToOneShot / (channelMode.channelCount * pcmSampleFormat.bytesPerSample)
+                            val overflowChunkStart = keptHopTimestamps?.let { timestamps ->
+                                { frame: Int -> timestamps.atOverflowFrame(firstOverflowFrame, frame) }
+                            }
+                            val overflowStartMillis = keptHopTimestamps?.atFrame(firstOverflowFrame)
+                                ?: startedAtMillis?.let { recordingTimestampWithOffset(it, firstOverflowFrame * 1000L / sampleRate) }
                             appendToCaptureSink(array, offset + writtenToOneShot, overflow, BufferSlot.LOOPING,
-                                startedAtMillis?.let { recordingTimestampWithOffset(it,
-                                    writtenToOneShot / (channelMode.channelCount * pcmSampleFormat.bytesPerSample) * 1000L / sampleRate) })
+                                overflowStartMillis, overflowChunkStart)
                         }
                     } else {
                         publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
@@ -3670,6 +3682,7 @@ open class ReverbService : Service() {
         count: Int,
         slot: BufferSlot,
         startedAtMillis: Long?,
+        chunkStartMillisAtFrame: ((Int) -> Long)? = null,
     ): Int {
         check(audioHandler.looper == Looper.myLooper())
         if (count <= 0) return 0
@@ -3683,7 +3696,7 @@ open class ReverbService : Service() {
             chunkStore(slot).sealActiveChunk()
             lastCaptureSinkSlot = slot
         }
-        val written = chunkStore(slot).appendCapturedAt(array, offset, count, startedAtMillis)
+        val written = chunkStore(slot).appendCapturedAt(array, offset, count, startedAtMillis, chunkStartMillisAtFrame)
         if (sinkChanged) scheduleRetentionMaintenanceIfNeeded()
         return written
     }
