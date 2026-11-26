@@ -148,6 +148,7 @@ class NativeSettingsPersistenceRecoveryTest {
             override fun hasWindowFocus(): Boolean = true
         }.also { activity.get().setContentView(it) }
         private var activeOwner: NativeSettingsOwner? = null
+        private var observedPersistence = false
         val owner get() = checkNotNull(activeOwner)
         var navigations = 0
             private set
@@ -164,7 +165,7 @@ class NativeSettingsPersistenceRecoveryTest {
             activeOwner = NativeSettingsOwner(context, window, lifecycle, scope, true,
                 isPanelActive = { true }, onThemePreview = {}, releaseInputFocus = {},
                 launchDirectory = { error("Unexpected directory launch") }, onBack = { navigations++ })
-            owner.start {}
+            owner.start { if (owner.state.persisting) observedPersistence = true }
             await { owner.state.interactionReady }
         }
 
@@ -175,8 +176,11 @@ class NativeSettingsPersistenceRecoveryTest {
         }
 
         suspend fun done() {
+            assertTrue(owner.state.hasUnsavedChanges)
+            assertFalse(owner.settingsCommitBlocked)
+            observedPersistence = false
             owner.done(owner.state.activation)
-            assertTrue(owner.state.persisting)
+            assertTrue("Done did not publish a persistence attempt", observedPersistence)
             await { !owner.state.persisting }
         }
 
