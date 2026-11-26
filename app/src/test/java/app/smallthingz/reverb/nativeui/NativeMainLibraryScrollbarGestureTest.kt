@@ -42,6 +42,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import smallthingz.ui.MotionDurationScale
 import smallthingz.ui.geometry.Offset
+import smallthingz.ui.input.phase.NativeViewPhasePointerNode
+import smallthingz.ui.input.phase.NativeViewPointerHitLayout
+import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
+import smallthingz.ui.input.phase.nativePointerHitPath
+import smallthingz.ui.input.pointer.PointerType
 import smallthingz.ui.platform.AndroidUiFrameClock
 import smallthingz.ui.text.font.createFontFamilyResolver
 import smallthingz.ui.text.view.NativeTextSemanticsClip
@@ -114,14 +119,15 @@ class NativeMainLibraryScrollbarGestureTest {
 
     @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = Fixture(incidents = true).use { f ->
         val thumb = f.wakeThumb()
-        val checkbox = f.alignedIncidentCheckbox(thumb.x)
+        val (checkbox, checkPress) = f.alignedIncidentCheckboxPress(thumb.x)
         val checkboxRight = f.point(checkbox, checkbox.width.toFloat(), checkbox.height / 2f)
         assertEquals(f.point((f.viewport.width - f.viewport.paddingRight).toFloat(), 0f).x, checkboxRight.x, 1f)
         var clicks = 0
         checkbox.setOnClickListener { clicks++ }
-        val checkPress = checkboxRight - Offset(3f, 0f)
-        f.touch(MotionEvent.ACTION_DOWN, checkPress)
+        // A queued window traversal must not replace the sampled row between DOWN and UP.
+        f.touch(MotionEvent.ACTION_DOWN, checkPress, idleAfter = false)
         assertFalse(f.viewport.isScrollIndicatorDragging)
+        assertTrue("The actual DOWN must be admitted by the checkbox's click controller", f.hasCheckboxPress(checkbox))
         f.touch(MotionEvent.ACTION_UP, checkPress)
         assertEquals(1, clicks)
 
@@ -196,6 +202,7 @@ class NativeMainLibraryScrollbarGestureTest {
                     RecordingIncident(occurredAtMillis = 1_700_000_000_000L + index * 1_000L, pid = index + 1)
                 }, resources = context.resources)
                 pane.historyChanged(IncidentHistoryUiState(history, IncidentHistoryLoadStatus.READY))
+                shadowOf(Looper.getMainLooper()).idle()
                 checkNotNull(pane.pointerContent?.pointerList)
             } else {
                 checkNotNull(field<ReverbLibraryScreenContent>(root, "library").listViewport)
@@ -223,14 +230,30 @@ class NativeMainLibraryScrollbarGestureTest {
             return point(x, y)
         }
 
-        fun alignedIncidentCheckbox(thumbX: Float): View {
+        fun alignedIncidentCheckboxPress(thumbX: Float): Pair<View, Offset> {
             val listOrigin = point(0f, 0f)
-            return descendants(viewport).first { candidate ->
-                candidate.javaClass.simpleName == "IncidentCheckTarget" &&
-                    viewport.canStartScrollIndicatorDrag(thumbX - listOrigin.x,
-                        point(candidate, 0f, candidate.height / 2f).y - listOrigin.y)
+            val pointer = field<Any>(root, "pointer")
+            val geometry = field<NativeWindowPointerCoordinates>(pointer, "coordinates")
+            val layout = field<NativeViewPointerHitLayout>(pointer, "layout")
+            val aligned = descendants(viewport).filter { it.javaClass.simpleName == "IncidentCheckTarget" }
+                .map { it to point(it, it.width - 3f, it.height / 2f) }
+                .filter { (_, point) ->
+                    viewport.canStartScrollIndicatorDrag(thumbX - listOrigin.x, point.y - listOrigin.y)
+                }.toList()
+            for ((checkbox, point) in aligned) {
+                val probe = MotionEvent.obtain(eventTime, eventTime, MotionEvent.ACTION_DOWN, point.x, point.y, 0)
+                val leaf = try {
+                    geometry.begin(probe)
+                    nativePointerHitPath(layout, Offset(probe.rawX, probe.rawY), PointerType.Touch)
+                        .lastOrNull() as? NativeViewPhasePointerNode
+                } finally { probe.recycle() }
+                if (leaf?.view === checkbox) return checkbox to point
             }
+            error("None of ${aligned.size} thumb-aligned checkbox edge points hit their checkbox in Main")
         }
+
+        fun hasCheckboxPress(checkbox: View): Boolean =
+            field<Any?>(field<Any>(checkbox, "input"), "pointer") != null
 
         private fun descendants(view: View): Sequence<View> = sequence {
             yield(view)
@@ -245,7 +268,7 @@ class NativeMainLibraryScrollbarGestureTest {
             return Offset(x + location[0] - rootLocation[0], y + location[1] - rootLocation[1])
         }
 
-        fun touch(action: Int, first: Offset, second: Offset? = null, firstId: Int = 0) {
+        fun touch(action: Int, first: Offset, second: Offset? = null, firstId: Int = 0, idleAfter: Boolean = true) {
             eventTime += 16L
             if (action == MotionEvent.ACTION_DOWN) downTime = eventTime
             val points = listOfNotNull(first, second)
@@ -262,7 +285,7 @@ class NativeMainLibraryScrollbarGestureTest {
             val event = MotionEvent.obtain(downTime, eventTime, action, points.size, properties, coordinates,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
             try { assertTrue(root.dispatchTouchEvent(event)) } finally { event.recycle() }
-            shadowOf(Looper.getMainLooper()).idle()
+            if (idleAfter) shadowOf(Looper.getMainLooper()).idle()
         }
 
         override fun close() {
