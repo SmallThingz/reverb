@@ -186,7 +186,7 @@ class LibraryScrubTrackBuilderShadow {
         val attributes = ReflectionHelpers.getField<AudioAttributes>(builder, "mAttributes")
         val mode = ReflectionHelpers.getField<Int>(builder, "mPerformanceMode")
         requests.add(Request(format.sampleRate, attributes.usage, attributes.contentType, mode))
-        return Shadow.directlyOn<AudioTrack>(builder, AudioTrack.Builder::class.java, "build")
+        return Shadow.directlyOn<AudioTrack, AudioTrack.Builder>(builder, AudioTrack.Builder::class.java, "build")
     }
 
     companion object {
