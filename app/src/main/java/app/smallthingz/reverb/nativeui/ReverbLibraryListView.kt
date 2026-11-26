@@ -184,6 +184,7 @@ internal class ReverbLibraryListView(
         itemAnimator = null
         isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
+        scrollIndicatorPresentationActive = false
         bindScrollIndicator(initialEnvironment.appearance.scrollIndicator, initialEnvironment.palette.muted)
         setHasFixedSize(false)
         addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -247,6 +248,7 @@ internal class ReverbLibraryListView(
     /** One main-thread immutable presentation update; no operation, playback or Undo side effects. */
     fun submit(value: LibraryNativeListState) {
         if (disposed || clearingListComposition) return
+        list.scrollIndicatorPresentationActive = value.screenActive
         expansionReveal.update(if (value.screenActive && value.renameRecordingId == null)
             value.infoRecordingId ?: value.expandedOwner?.recordingId else null, value.infoRecordingId != null)
         val update = rowUpdates.submit((value.items as? LibraryListSnapshot)?.structure ?: value.items, NativeLibraryRowState(
@@ -348,6 +350,7 @@ internal class ReverbLibraryListView(
         if (clearingListComposition) return
         clearingListComposition = true
         try {
+            list.scrollIndicatorPresentationActive = false
             expansionReveal.update(null, false)
             removeCallbacks(revealExpansion)
             expansionRevealPosted = false

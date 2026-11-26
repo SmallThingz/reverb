@@ -47,11 +47,13 @@ class NativeLibraryScrollIndicatorTest {
         val light = f.light.palette.muted
         val appearance = f.light.appearance
         val defaultColumn = f.view.thumbColumn(checkNotNull(appearance.scrollIndicator))
+        assertFalse(viewport.scrollIndicatorPresentationActive)
         assertFalse(f.view.hasColorInColumn(defaultColumn, light))
 
         val rows = List(20, f::recording)
         f.submit(rows)
         f.place()
+        assertTrue(viewport.scrollIndicatorPresentationActive)
         assertEquals(View.LAYOUT_DIRECTION_RTL, viewport.layoutDirection)
         assertTrue(viewport.canScrollVertically(1))
         assertTrue(viewport.childCount in 1 until rows.size)
@@ -97,9 +99,14 @@ class NativeLibraryScrollIndicatorTest {
 
         viewport.scrollBy(0, 31)
         assertNotEquals(anchor, f.view.savePosition())
+        f.submit(rows, screenActive = false)
+        assertFalse(viewport.scrollIndicatorPresentationActive)
+        f.submit(rows)
+        assertTrue(viewport.scrollIndicatorPresentationActive)
         f.view.clearListComposition()
         f.place()
         assertSame(viewport, f.view.scrollView)
+        assertFalse(viewport.scrollIndicatorPresentationActive)
         assertEquals(0, adapter.itemCount)
         assertFalse(viewport.canScrollVertically(1))
         assertFalse(f.view.hasColorInColumn(reboundColumn, dark.palette.muted))
@@ -184,9 +191,9 @@ class NativeLibraryScrollIndicatorTest {
             startedAtMillis = 1_700_000_000_000L, durationMillis = 1_000L, sizeBytes = 32_044L,
             codecSummary = "PCM", storageType = RecordingStorageType.FILE, directoryId = "/synthetic-scroll-indicator"))
 
-        fun submit(items: List<LibraryListItem>, infoId: String? = null) {
+        fun submit(items: List<LibraryListItem>, infoId: String? = null, screenActive: Boolean = true) {
             view.submit(LibraryNativeListState(items, emptySet(), false, emptySet(), emptySet(),
-                null, null, true, infoRecordingId = infoId))
+                null, null, screenActive, infoRecordingId = infoId))
         }
 
         fun place() {
