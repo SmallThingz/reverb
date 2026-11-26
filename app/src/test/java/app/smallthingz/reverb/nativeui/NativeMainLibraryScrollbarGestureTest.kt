@@ -1,0 +1,282 @@
+package app.smallthingz.reverb.nativeui
+
+import android.app.Activity
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Choreographer
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedDispatcher
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import app.smallthingz.reverb.IncidentHistoryLoadStatus
+import app.smallthingz.reverb.IncidentHistoryUiState
+import app.smallthingz.reverb.NativeIncidentsScreenOwner
+import app.smallthingz.reverb.NativeMainSavedNavigation
+import app.smallthingz.reverb.NativeMainScreenInput
+import app.smallthingz.reverb.NativeMainScreenSavedState
+import app.smallthingz.reverb.NativeMainScreenView
+import app.smallthingz.reverb.RecordingEntity
+import app.smallthingz.reverb.RecordingIncident
+import app.smallthingz.reverb.RecordingStorageType
+import app.smallthingz.reverb.prepareIncidentHistory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import smallthingz.ui.MotionDurationScale
+import smallthingz.ui.geometry.Offset
+import smallthingz.ui.platform.AndroidUiFrameClock
+import smallthingz.ui.text.font.createFontFamilyResolver
+import smallthingz.ui.text.view.NativeTextSemanticsClip
+import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
+import smallthingz.ui.unit.Density
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "mdpi", application = Application::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class NativeMainLibraryScrollbarGestureTest {
+    @Test fun heldThumbExcludesSecondFingerEdgeDismissAndPullRefresh() = Fixture().use { f ->
+        val thumb = f.wakeThumb()
+        val edge = f.point(8f, 100f)
+        val center = f.point(f.viewport.width / 2f, 100f)
+        val initial = f.offset
+
+        f.touch(MotionEvent.ACTION_DOWN, thumb)
+        assertTrue(f.viewport.isScrollIndicatorDragging)
+        f.touch(pointerDown, thumb, edge)
+        f.touch(MotionEvent.ACTION_MOVE, thumb, edge + Offset(0f, 200f))
+        f.touch(pointerUp, thumb, edge + Offset(0f, 200f))
+        assertTrue(f.libraryOpen)
+
+        f.touch(pointerDown, thumb, center)
+        f.touch(MotionEvent.ACTION_MOVE, thumb, center + Offset(0f, 220f))
+        assertEquals(initial, f.offset)
+        assertEquals(0f, f.pull.distanceFraction, 0f)
+
+        val movedThumb = thumb + Offset(0f, 160f)
+        f.touch(MotionEvent.ACTION_MOVE, movedThumb, center + Offset(0f, 220f))
+        f.place() // A distant thumb seek places its anchor in the next traversal.
+        assertTrue(f.offset > initial)
+        f.touch(MotionEvent.ACTION_POINTER_UP, movedThumb, center + Offset(0f, 220f))
+        val afterThumb = f.offset
+        // The remaining pointer's retained path must still end at Scaffold after thumb UP.
+        f.touch(MotionEvent.ACTION_MOVE, center, firstId = 1)
+        f.touch(MotionEvent.ACTION_UP, center, firstId = 1)
+        assertEquals(afterThumb, f.offset)
+        assertFalse(f.pull.isRefreshing)
+        assertTrue(f.libraryOpen)
+    }
+
+    @Test fun aSecondFingerOnTheThumbCannotTakeOverAnExistingBodyReservation() {
+        for (atEdge in listOf(true, false)) Fixture().use { f ->
+            val thumb = f.wakeThumb()
+            val body = f.point(if (atEdge) 8f else f.viewport.width / 2f, 170f)
+            val initial = f.offset
+
+            // Reserve the body with DOWN alone, before either edge or scroll has crossed slop.
+            f.touch(MotionEvent.ACTION_DOWN, body)
+            f.touch(pointerDown, body, thumb)
+            assertFalse(f.viewport.isScrollIndicatorDragging)
+            val draggedThumb = thumb + Offset(0f, 160f)
+            f.touch(MotionEvent.ACTION_MOVE, body, draggedThumb)
+            f.touch(pointerUp, body, draggedThumb)
+            f.place()
+            assertEquals(initial, f.offset)
+
+            val movedBody = body + Offset(0f, if (atEdge) 140f else -140f)
+            f.touch(MotionEvent.ACTION_MOVE, movedBody)
+            f.touch(MotionEvent.ACTION_UP, movedBody)
+            if (atEdge) {
+                assertFalse(f.libraryOpen)
+            } else {
+                assertTrue(f.libraryOpen)
+                assertTrue(f.offset > initial)
+            }
+        }
+    }
+
+    @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = Fixture(incidents = true).use { f ->
+        val thumb = f.wakeThumb()
+        val checkbox = f.alignedIncidentCheckbox(thumb.x)
+        val checkboxRight = f.point(checkbox, checkbox.width.toFloat(), checkbox.height / 2f)
+        assertEquals(f.point((f.viewport.width - f.viewport.paddingRight).toFloat(), 0f).x, checkboxRight.x, 1f)
+        var clicks = 0
+        checkbox.setOnClickListener { clicks++ }
+        val checkPress = checkboxRight - Offset(3f, 0f)
+        f.touch(MotionEvent.ACTION_DOWN, checkPress)
+        assertFalse(f.viewport.isScrollIndicatorDragging)
+        f.touch(MotionEvent.ACTION_UP, checkPress)
+        assertEquals(1, clicks)
+
+        val center = f.point(f.viewport.width / 2f, 200f)
+        val movedCenter = center - Offset(0f, 100f)
+        val initial = f.offset
+        f.touch(MotionEvent.ACTION_DOWN, thumb)
+        assertTrue(f.viewport.isScrollIndicatorDragging)
+        f.touch(pointerDown, thumb, center)
+        f.touch(MotionEvent.ACTION_MOVE, thumb, movedCenter)
+        assertEquals(initial, f.offset)
+        f.touch(pointerUp, thumb, movedCenter)
+        f.touch(MotionEvent.ACTION_UP, thumb)
+
+        val freshThumb = f.wakeThumb()
+        val beforeList = f.offset
+        f.touch(MotionEvent.ACTION_DOWN, center)
+        f.touch(pointerDown, center, freshThumb)
+        assertFalse(f.viewport.isScrollIndicatorDragging)
+        val movedThumb = freshThumb + Offset(0f, 160f)
+        f.touch(MotionEvent.ACTION_MOVE, center, movedThumb)
+        f.touch(pointerUp, center, movedThumb)
+        f.place()
+        assertEquals(beforeList, f.offset)
+        f.touch(MotionEvent.ACTION_MOVE, movedCenter)
+        assertTrue(f.offset > beforeList)
+        f.touch(MotionEvent.ACTION_UP, movedCenter)
+    }
+
+    private class Fixture(incidents: Boolean = false) : AutoCloseable {
+        private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        private val context = activity.get()
+        private val board = FrameLayout(context)
+        private val lifecycle = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
+        }
+        private val scope = CoroutineScope(Dispatchers.Main.immediate + AndroidUiFrameClock(Choreographer.getInstance()) +
+            object : MotionDurationScale { override val scaleFactor = 0f })
+        private val environment = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context),
+            ReverbPalette.fallback(false))
+        private val root = NativeMainScreenView.create(context, environment, NativeMainScreenInput(false, false),
+            lifecycle, OnBackPressedDispatcher(), scope, null, board,
+            NativeWindowTextAccessibilityOwner(board, NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped }),
+            NativeMainScreenSavedState(navigation = NativeMainSavedNavigation(showLibrary = !incidents,
+                showIncidents = incidents)), {}, {},
+            registerDirectoryResult = { error("Library fixture never enters Settings") }, releaseInputFocus = {})
+        val viewport: ReverbLibraryRecyclerView
+        val pull get() = field<NativeLibraryPullRefreshOwner>(field<ReverbLibraryScreenContent>(root, "library"), "pull")
+        val libraryOpen get() = root.saveState().navigation.showLibrary
+        val offset get() = viewport.computeVerticalScrollOffset()
+        private var downTime = SystemClock.uptimeMillis()
+        private var eventTime = downTime
+
+        init {
+            // Seed the catalog snapshot Main supplies on first open.
+            if (!incidents) {
+                NativeMainScreenView::class.java.getDeclaredField("librarySnapshot").apply { isAccessible = true }
+                    .set(root, List(40) { index ->
+                        RecordingEntity("/synthetic-scroll/$index.wav", "Recording $index", "audio/wav",
+                            1_700_000_000_000L, 1_000L, 32_044L, "PCM", RecordingStorageType.FILE, "/synthetic-scroll")
+                    })
+            }
+            board.addView(root, FrameLayout.LayoutParams(-1, -1))
+            context.setContentView(board)
+            root.start()
+            viewport = if (incidents) {
+                // Deliver a prepared revision through the real renderer and park disk observation.
+                val historyOwner = field<NativeIncidentsScreenOwner>(root, "incidentsOwner")
+                field<CoroutineScope>(historyOwner, "scope").cancel()
+                val pane = field<NativeIncidentsScreenView>(root, "incidents")
+                val history = prepareIncidentHistory(List(25) { index ->
+                    RecordingIncident(occurredAtMillis = 1_700_000_000_000L + index * 1_000L, pid = index + 1)
+                }, resources = context.resources)
+                pane.historyChanged(IncidentHistoryUiState(history, IncidentHistoryLoadStatus.READY))
+                checkNotNull(pane.pointerContent?.pointerList)
+            } else {
+                checkNotNull(field<ReverbLibraryScreenContent>(root, "library").listViewport)
+            }
+            place()
+        }
+
+        fun place() {
+            board.requestLayout()
+            board.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY))
+            board.layout(0, 0, 400, 600)
+        }
+
+        fun wakeThumb(): Offset {
+            assertTrue(viewport.canScrollVertically(1))
+            viewport.scrollBy(0, 1)
+            val bitmap = Bitmap.createBitmap(viewport.width, viewport.height, Bitmap.Config.ARGB_8888)
+            try { viewport.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
+            val style = checkNotNull(environment.appearance.scrollIndicator)
+            val x = viewport.width - viewport.paddingRight / 2f
+            val y = style.minThumbHeightDp / 2f
+            assertTrue("The right gutter must admit a press aligned with the painted thumb",
+                viewport.canStartScrollIndicatorDrag(x, y))
+            return point(x, y)
+        }
+
+        fun alignedIncidentCheckbox(thumbX: Float): View {
+            val listOrigin = point(0f, 0f)
+            return descendants(viewport).first { candidate ->
+                candidate.javaClass.simpleName == "IncidentCheckTarget" &&
+                    viewport.canStartScrollIndicatorDrag(thumbX - listOrigin.x,
+                        point(candidate, 0f, candidate.height / 2f).y - listOrigin.y)
+            }
+        }
+
+        private fun descendants(view: View): Sequence<View> = sequence {
+            yield(view)
+            if (view is ViewGroup) repeat(view.childCount) { yieldAll(descendants(view.getChildAt(it))) }
+        }
+
+        fun point(x: Float, y: Float): Offset = point(viewport, x, y)
+
+        fun point(view: View, x: Float, y: Float): Offset {
+            val rootLocation = IntArray(2).also(root::getLocationOnScreen)
+            val location = IntArray(2).also(view::getLocationOnScreen)
+            return Offset(x + location[0] - rootLocation[0], y + location[1] - rootLocation[1])
+        }
+
+        fun touch(action: Int, first: Offset, second: Offset? = null, firstId: Int = 0) {
+            eventTime += 16L
+            if (action == MotionEvent.ACTION_DOWN) downTime = eventTime
+            val points = listOfNotNull(first, second)
+            val properties = Array(points.size) { index -> MotionEvent.PointerProperties().apply {
+                id = if (index == 0) firstId else 1
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            } }
+            val coordinates = Array(points.size) { index -> MotionEvent.PointerCoords().apply {
+                x = points[index].x
+                y = points[index].y
+                pressure = 1f
+                size = 1f
+            } }
+            val event = MotionEvent.obtain(downTime, eventTime, action, points.size, properties, coordinates,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try { assertTrue(root.dispatchTouchEvent(event)) } finally { event.recycle() }
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        override fun close() {
+            try { root.close() } finally {
+                try { scope.cancel() } finally { activity.pause().stop().destroy() }
+            }
+        }
+    }
+
+    private companion object {
+        val pointerDown = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        val pointerUp = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+
+        inline fun <reified T> field(owner: Any, name: String): T =
+            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner) as T
+    }
+}

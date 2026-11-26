@@ -32,6 +32,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import smallthingz.ui.MotionDurationScale
 import smallthingz.ui.platform.AndroidUiFrameClock
+import smallthingz.ui.scroll.NativeScrollIndicatorStyle
 import smallthingz.ui.text.font.createFontFamilyResolver
 import smallthingz.ui.unit.Density
 
@@ -44,8 +45,9 @@ class NativeLibraryScrollIndicatorTest {
         viewport.layoutDirection = View.LAYOUT_DIRECTION_RTL
         f.place()
         val light = f.light.palette.muted
-        val defaultColumn = viewport.width - 3
-        assertFalse(viewport.hasColorInColumn(defaultColumn, light))
+        val appearance = f.light.appearance
+        val defaultColumn = f.view.thumbColumn(checkNotNull(appearance.scrollIndicator))
+        assertFalse(f.view.hasColorInColumn(defaultColumn, light))
 
         val rows = List(20, f::recording)
         f.submit(rows)
@@ -53,8 +55,9 @@ class NativeLibraryScrollIndicatorTest {
         assertEquals(View.LAYOUT_DIRECTION_RTL, viewport.layoutDirection)
         assertTrue(viewport.canScrollVertically(1))
         assertTrue(viewport.childCount in 1 until rows.size)
-        assertTrue(viewport.hasColorInColumn(defaultColumn, light))
-        assertFalse(viewport.hasColorInColumn(2, light))
+        viewport.scrollBy(0, 1)
+        assertTrue(f.view.hasColorInColumn(defaultColumn, light))
+        assertFalse(f.view.hasColorInColumn(f.view.width - 1 - defaultColumn, light))
 
         val anchor = NativeListSavedPosition(6, 17)
         f.view.restorePosition(anchor)
@@ -62,15 +65,17 @@ class NativeLibraryScrollIndicatorTest {
         assertEquals(anchor, f.view.savePosition())
         val rowId = rows[anchor.firstVisibleItemIndex].recording.id
         val rowBounds = checkNotNull(f.view.attachedRecordingAnchor(rowId)).bounds()
-        val expectedViewportBounds = Rect(16, 0, 384, 500)
+        val expectedViewportBounds = Rect(0, 0, 400, 500)
+        val expectedRowInsets = Rect(16, 0, 16, 0)
         assertEquals(expectedViewportBounds, viewport.bounds())
-        assertEquals(Rect(), viewport.padding())
+        assertEquals(expectedRowInsets, viewport.padding())
+        assertEquals(16, rowBounds.left)
+        assertEquals(384, rowBounds.right)
         val adapter = checkNotNull(viewport.adapter)
         val layoutManager = checkNotNull(viewport.layoutManager)
         val onUserScroll = checkNotNull(viewport.sourceOnUserScroll)
 
-        val appearance = f.light.appearance
-        val inset = appearance.scrollIndicator.copy(rightInsetDp = 8f)
+        val inset = checkNotNull(appearance.scrollIndicator).copy(rightInsetDp = 8f)
         val dark = ReverbViewEnvironment.withTestAppearance(f.light.textDensity, f.light.sharedFontResolver,
             ReverbPalette.fallback(true), appearance.copy(scrollIndicator = inset))
         f.view.setEnvironment(dark)
@@ -79,15 +84,16 @@ class NativeLibraryScrollIndicatorTest {
         assertSame(adapter, viewport.adapter)
         assertSame(layoutManager, viewport.layoutManager)
         assertSame(onUserScroll, viewport.sourceOnUserScroll)
-        assertFalse(viewport.isVerticalScrollBarEnabled)
+        assertTrue(viewport.isVerticalScrollBarEnabled)
         assertEquals(expectedViewportBounds, viewport.bounds())
-        assertEquals(Rect(), viewport.padding())
+        assertEquals(expectedRowInsets, viewport.padding())
         assertEquals(anchor, f.view.savePosition())
         assertEquals(rowBounds, checkNotNull(f.view.attachedRecordingAnchor(rowId)).bounds())
-        val reboundColumn = viewport.width - 9
-        assertTrue(viewport.hasColorInColumn(reboundColumn, dark.palette.muted))
-        assertFalse(viewport.hasColorInColumn(defaultColumn, dark.palette.muted))
-        assertFalse(viewport.hasColorInColumn(defaultColumn, light))
+        val reboundColumn = f.view.thumbColumn(inset)
+        viewport.scrollBy(0, 1)
+        assertTrue(f.view.hasColorInColumn(reboundColumn, dark.palette.muted))
+        assertFalse(f.view.hasColorInColumn(defaultColumn, dark.palette.muted))
+        assertFalse(f.view.hasColorInColumn(defaultColumn, light))
 
         viewport.scrollBy(0, 31)
         assertNotEquals(anchor, f.view.savePosition())
@@ -96,7 +102,7 @@ class NativeLibraryScrollIndicatorTest {
         assertSame(viewport, f.view.scrollView)
         assertEquals(0, adapter.itemCount)
         assertFalse(viewport.canScrollVertically(1))
-        assertFalse(viewport.hasColorInColumn(reboundColumn, dark.palette.muted))
+        assertFalse(f.view.hasColorInColumn(reboundColumn, dark.palette.muted))
     }
 
     @Test fun inlineInfoCanCreateAndRemoveOverflowInTheSameRow() = Fixture().use { f ->
@@ -107,16 +113,17 @@ class NativeLibraryScrollIndicatorTest {
         f.settle()
         val viewport = f.view.scrollView
         val row = checkNotNull(f.view.attachedRecordingAnchor(id))
-        val column = viewport.width - 3
+        val column = f.view.thumbColumn(checkNotNull(f.light.appearance.scrollIndicator))
         val color = f.light.palette.muted
         assertFalse(viewport.canScrollVertically(1))
-        assertFalse(viewport.hasColorInColumn(column, color))
+        assertFalse(f.view.hasColorInColumn(column, color))
 
         f.submit(items, infoId = id)
         f.settle()
         assertSame(row, f.view.attachedRecordingAnchor(id))
         assertTrue(viewport.canScrollVertically(1))
-        assertTrue(viewport.hasColorInColumn(column, color))
+        viewport.scrollBy(0, 1)
+        assertTrue(f.view.hasColorInColumn(column, color))
         checkNotNull(viewport.sourceOnUserScroll).invoke()
         viewport.scrollBy(0, viewport.height)
         assertTrue(viewport.canScrollVertically(-1))
@@ -126,7 +133,7 @@ class NativeLibraryScrollIndicatorTest {
         assertSame(viewport, f.view.scrollView)
         assertFalse(viewport.canScrollVertically(-1))
         assertFalse(viewport.canScrollVertically(1))
-        assertFalse(viewport.hasColorInColumn(column, color))
+        assertFalse(f.view.hasColorInColumn(column, color))
     }
 
     private fun View.hasColorInColumn(x: Int, color: Int): Boolean {
@@ -141,6 +148,8 @@ class NativeLibraryScrollIndicatorTest {
 
     private fun View.bounds() = Rect(left, top, right, bottom)
     private fun View.padding() = Rect(paddingLeft, paddingTop, paddingRight, paddingBottom)
+    private fun View.thumbColumn(style: NativeScrollIndicatorStyle) =
+        (width - (style.rightInsetDp + style.widthDp / 2f) * resources.displayMetrics.density).toInt()
 
     private class Fixture : AutoCloseable {
         private val activity = Robolectric.buildActivity(Activity::class.java).setup()

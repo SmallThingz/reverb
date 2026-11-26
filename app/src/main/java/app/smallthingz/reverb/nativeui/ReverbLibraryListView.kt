@@ -414,8 +414,8 @@ internal class ReverbLibraryListView(
 
     private fun admit(id: String) = rowAdapter.containsRecording(id) && id !in blockedRecordingIds
     private fun updateInsets() {
-        // Source modifier.padding(horizontal=16.dp) shrinks the viewport; it is not scroll content padding.
-        ReverbLibraryLayout.applyListInsets(this, environment.textDensity.density)
+        // The thumb uses the full safe viewport; the rows retain the source horizontal inset.
+        ReverbLibraryLayout.applyListInsets(list, environment.textDensity.density)
     }
     private inline fun forEachRecordingHolder(block: (RecordingHolder) -> Unit) {
         for (index in 0 until list.childCount) {
