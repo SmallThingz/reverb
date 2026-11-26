@@ -726,16 +726,41 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                     controller.startShuttle(parent, .4, .5f, .30, .70)
                 }
                 val initial = awaitShuttleHead("Initial shuttle") { it.playbackHeadFrames > 0L }
-                // This interior +0.5x command admits one 24ms output grain: its body plus
-                // the once-emitted pending tail. Drain ALL of it before testing new output.
+                // At +0.5x, 24 ms of projection gives 12 ms of source motion. The first
+                // 8 ms source hop needs 4 ms of progress with overlap lead, and the
+                // second needs 12 ms (allowing the scheduler's boundary tolerance).
+                // Each additional grain contributes a 16 ms body and shares one final tail.
+                val projectionMs = 24L
+                val maxProjectedHops = 2
                 val initialGrainFrames = initial.sampleRate.toLong() * 24L / 1_000L
-                val drained = awaitShuttleHead("Initial shuttle grain drain") {
+                val hopFrames = initial.sampleRate.toLong() * 16L / 1_000L
+                // Independently rounded slice edges can shift each full grain by one frame.
+                val maxInitialFrames = initialGrainFrames + maxProjectedHops * hopFrames + maxProjectedHops + 1L
+                var lastDrainedFrames = -1L
+                var drainedSinceMs = 0L
+                val drained = awaitShuttleHead("Initial shuttle bounded drain") {
                     check(it.identity === initial.identity && it.epoch == initial.epoch)
-                    check(it.playbackHeadFrames <= initialGrainFrames) { "Unchanged initial target replayed audio" }
-                    it.playbackHeadFrames == initialGrainFrames
+                    val accepted = it.acceptedWriteFrames
+                    check(accepted <= maxInitialFrames && it.playbackHeadFrames <= maxInitialFrames) {
+                        "Unchanged initial target exceeded its projected frame budget"
+                    }
+                    val includesTail = (0..maxProjectedHops).any { hops ->
+                        kotlin.math.abs(accepted - (initialGrainFrames + hops * hopFrames)) <= hops + 1L
+                    }
+                    // A temporarily empty queue can precede a projected hop or its tail.
+                    val drainedFrames = if (includesTail && it.playbackHeadFrames == accepted) accepted else -1L
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (drainedFrames != lastDrainedFrames) {
+                        lastDrainedFrames = drainedFrames
+                        drainedSinceMs = nowMs
+                    }
+                    drainedFrames >= 0L && nowMs - drainedSinceMs >= projectionMs
                 }
                 val initialHead = drained.playbackHeadFrames
                 result.put("initial_grain_output_frame_budget", initialGrainFrames)
+                    .put("initial_projected_output_frame_ceiling", maxInitialFrames)
+                    .put("initial_drain_stability_ms", projectionMs)
+                    .put("initial_drained_accepted_frames", drained.acceptedWriteFrames)
                     .put("initial_drained_head_frames", initialHead)
                 repeat(4) { index ->
                     phase = "expand-$index"; phaseCommandAt = SystemClock.elapsedRealtime()
