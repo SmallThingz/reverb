@@ -201,6 +201,8 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
         private set
     @Volatile var released = false
         private set
+    @Volatile var releaseCalls = 0
+        private set
     @Volatile var gain = Float.NaN
         private set
 
@@ -237,7 +239,10 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
     }
     @Implementation fun pause() { playing = false }
     @Implementation override fun flush() = Unit
-    @Implementation fun release() { released = true }
+    @Implementation fun release() {
+        releaseCalls++
+        released = true
+    }
     @Implementation override fun getPlaybackHeadPosition(): Int = if (playing) frameCount else 0
     @Implementation fun getUnderrunCount(): Int = 0
 
@@ -247,6 +252,7 @@ class ShuttleEndpointAudioTrackShadow : ShadowAudioTrack() {
         lateinit var firstWrite: CountDownLatch
         lateinit var allowFirstWrite: CountDownLatch
         fun single(): ShuttleEndpointAudioTrackShadow = synchronized(tracks) { tracks.single() }
+        fun acquiredTracks(): List<ShuttleEndpointAudioTrackShadow> = synchronized(tracks) { tracks.toList() }
         fun reset() {
             synchronized(tracks) { tracks.clear() }
             onTrackSetup = null
