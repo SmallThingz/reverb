@@ -3376,7 +3376,7 @@ open class ReverbService : Service() {
                 }
                 override fun gap() {
                     if (!captureGateOutputMayCommit(epoch, persistenceInterruptedCaptureEpoch)) return
-                    forEachAudioStore(PersistentAudioChunkStore::sealActiveChunk)
+                    forEachAudioStore(PersistentAudioChunkStore::sealCaptureGap)
                     scheduleRetentionMaintenanceIfNeeded()
                 }
             })
