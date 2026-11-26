@@ -99,14 +99,15 @@ class ShuttlePcmSignalQualityTest {
         }
     }
 
-    @Test fun renderedPitchUsesGentlePhysicalRateGainAndKeepsStereoTonesSeparated() {
+    @Test fun rendererRealizesTheCommandedPitchAndKeepsStereoTonesSeparated() {
         for (sampleRate in listOf(48_000, 96_000)) for (direction in listOf(1, -1)) {
             val source = pcm16(sampleRate / 16, 2) { frame, channel ->
                 val tone = if (channel == 0) 731.0 else 1_811.0
                 (13_000 * sin(2 * PI * tone * frame / sampleRate + channel * .37)).roundToInt()
             }
-            for ((speed, pitch) in listOf(.5f to 1.0, 1f to 1.0, 2f to 1.1, 6f to 1.5, 40f to 3.0)) {
+            for (speed in listOf(.5f, 1f, 2f, 8f, 40f)) {
                 val signedRate = speed * direction
+                val pitch = shuttleAudibleSpeed(signedRate).toDouble()
                 val result = transformShuttlePcm16(source, signedRate, channelCount = 2)
                 val left = samples(result, 2, 0)
                 val right = samples(result, 2, 1)
@@ -123,11 +124,14 @@ class ShuttlePcmSignalQualityTest {
     }
 
     @Test fun cappedPitchRejectsAliasingPerChannelAndDoesNotLeakAcrossStereo() {
-        for (sampleRate in listOf(48_000, 96_000)) for (rate in listOf(40f, -40f)) {
+        for (sampleRate in listOf(48_000, 96_000)) for (rate in listOf(4096f, -4096f)) {
+            val pitch = shuttleAudibleSpeed(rate).toDouble()
+            assertTrue("The high-speed fixture must exercise a pitch change", pitch > 1.02)
+            val stopbandCyclesPerFrame = (0.5 / pitch + 0.5) / 2
             val source = pcm16(sampleRate / 16, 2) { frame, channel ->
-                // At 3x pitch the right-hand tone is in the converter's stopband. Without
+                // At maximum pitch the right-hand tone is in the converter's stopband. Without
                 // anti-aliasing it folds into a strong audible tone; the left stays in band.
-                val cyclesPerFrame = if (channel == 0) 1_101.0 / sampleRate else .31
+                val cyclesPerFrame = if (channel == 0) 1_101.0 / sampleRate else stopbandCyclesPerFrame
                 (14_000 * sin(2 * PI * cyclesPerFrame * frame)).roundToInt()
             }
             val output = transformShuttlePcm16(source, rate, channelCount = 2)

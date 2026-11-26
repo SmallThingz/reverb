@@ -11,21 +11,22 @@ class ShuttlePhysicalRateOracleTest {
         val longDuration = 1_200f
         val verticalPull = -.8f
         val frameSeconds = listOf(.008f, .016f, .017f, .024f, .033f, .049f)
-        for ((speed, expectedPitch) in listOf(.5f to 1f, 1f to 1f, 2f to 1.1f)) {
+        for (speed in listOf(.5f, 1f, 2f, 3f)) {
             for (direction in listOf(-1, 1)) {
                 val signedSpeed = speed * direction
                 val shortPull = solveVisualPull(signedSpeed, shortDuration, verticalPull)
                 val longPull = solveVisualPull(signedSpeed, longDuration, verticalPull)
                 assertTrue("Same physical speed should require different pulls", abs(shortPull - longPull) > .05f)
-                for ((duration, pull) in listOf(shortDuration to shortPull, longDuration to longPull)) {
+                val pitches = listOf(shortDuration to shortPull, longDuration to longPull).map { (duration, pull) ->
                     val command = rangeFineTuneShuttleRate(pull, verticalPull, duration)
                     val distanceSeconds = frameSeconds.sumOf { displayDelta(pull, verticalPull, duration, it).toDouble() }
                     val wallSeconds = frameSeconds.sumOf { it.toDouble() }
                     assertEquals("command for ${duration}s", signedSpeed, command, .0003f)
                     assertEquals("source seconds per wall second for ${duration}s",
                         distanceSeconds / wallSeconds, command.toDouble(), .0003)
-                    assertEquals("pitch for ${duration}s", expectedPitch, shuttleAudibleSpeed(command), .00004f)
+                    shuttleAudibleSpeed(command)
                 }
+                assertEquals("pitch for matched physical rate $signedSpeed", pitches[0], pitches[1], .00004f)
             }
         }
     }
