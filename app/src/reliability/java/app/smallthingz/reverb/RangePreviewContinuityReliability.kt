@@ -402,14 +402,22 @@ internal fun verifyRangePreviewCase(
 }
 
 /** Explicit short selectors only; the original three 16-second cases are never called here. */
-internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: StringBuilder, selector: String) {
+internal fun verifyShortRangePreview(
+    instrumentation: Instrumentation,
+    report: StringBuilder,
+    selector: String,
+    previewObservation: String?,
+) {
     val context = instrumentation.targetContext
     check(context.packageName == "app.smallthingz.reverb.uitheme.reliability" &&
         context.applicationContext.javaClass == Application::class.java) {
         "Short preview fixtures require the isolated current-QA package with plain Application"
     }
-    val samplingOnly = selector == "range_preview_normalization_sampling"
-    check(samplingOnly || selector in setOf("range_preview_short_end", "range_preview_short_controls", "range_preview_short_retirement"))
+    val continuousOnly = selector == "range_preview_normalization_sampling"
+    val unityObservation = previewObservation != null
+    val samplingOnly = continuousOnly && !unityObservation
+    val collectTimings = continuousOnly || selector == "range_preview_short_controls"
+    check(continuousOnly || selector in setOf("range_preview_short_end", "range_preview_short_controls", "range_preview_short_retirement"))
     check(Looper.myLooper() != Looper.getMainLooper())
     val evidence = File(context.filesDir, "$selector-${UUID.randomUUID()}")
     check(evidence.mkdir())
@@ -422,6 +430,8 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
         .put("microphone_or_capture_service", "NOT_USED")
         .put("audible_quality", "UNVERIFIED").put("hardware_pipeline_latency", "UNMEASURED")
         .put("source_directory", root.absolutePath).put("source_pcm_preserved", false)
+    if (unityObservation) result.put("preview_observation", previewObservation).put("art_sampling_enabled", false)
+    val savedWav = if (previewObservation == "unity_saved") File(root, "unity-saved.wav") else null
     val samplingTraces = JSONArray()
     if (samplingOnly) result.put("normalization_sampling", JSONObject()
         .put("diagnostic_only", true).put("process_pid", android.os.Process.myPid())
@@ -478,6 +488,8 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
     val postCloseNullObserved = CountDownLatch(1)
     var failure: Throwable? = null
     var sourceDigest: ByteArray? = null
+    var savedRecording: RecordingEntity? = null
+    var savedWavDigest: ByteArray? = null
     try {
         val pcm = ByteArray(48_000 * 2)
         val encoded = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
@@ -485,16 +497,28 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
         val expectedDigest = MessageDigest.getInstance("SHA-256").digest(pcm)
         sourceDigest = expectedDigest
         result.put("source_pcm_sha256", expectedDigest.toHexString())
-        val store = PersistentAudioChunkStore(root, overwriteOldest = false)
-        source = store
-        store.configure(RetentionMode.SIZE, 2_097_152L, 48_000, 1, PcmSampleFormat.PCM_16)
-        check(store.append(pcm, 0, pcm.size) == pcm.size)
-        store.sealActiveChunk()
-        check(kotlin.math.abs(store.durationSeconds() - 1.0) < 1.0 / 48_000)
-        val parent = ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 1.0)), ::callbackFailure)
+        val parent = if (savedWav == null) {
+            val store = PersistentAudioChunkStore(root, overwriteOldest = false)
+            source = store
+            store.configure(RetentionMode.SIZE, 2_097_152L, 48_000, 1, PcmSampleFormat.PCM_16)
+            check(store.append(pcm, 0, pcm.size) == pcm.size)
+            store.sealActiveChunk()
+            check(kotlin.math.abs(store.durationSeconds() - 1.0) < 1.0 / 48_000)
+            ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 1.0)), ::callbackFailure)
+        } else {
+            val wav = buildWavHeaderBytes(48_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+            savedWav.writeBytes(wav)
+            val identity = resolveFileIdentity(savedWav)
+            check(identity.startsWith("stat:") && savedWav.length() == wav.size.toLong())
+            savedRecording = RecordingEntity(savedWav.absolutePath, savedWav.name, "audio/wav", 1L,
+                1_000L, wav.size.toLong(), "PCM", RecordingStorageType.FILE, root.absolutePath, identity)
+            val digest = MessageDigest.getInstance("SHA-256").digest(wav)
+            savedWavDigest = digest
+            result.put("saved_wav_sha256", digest.toHexString()).put("saved_wav_bytes", wav.size)
+            null
+        }
         snapshot = parent
-        val controller = TimelineAudioPreviewController(::callbackFailure,
-            collectShuttleTimings = samplingOnly || selector == "range_preview_short_controls")
+        val controller = TimelineAudioPreviewController(::callbackFailure, collectShuttleTimings = collectTimings)
         preview = controller
         // Executor reflection exposes only QA fences, never an AudioTrack or its native lifetime.
         fun executor(name: String) = TimelineAudioPreviewController::class.java.getDeclaredField(name)
@@ -604,7 +628,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
             onMain {
                 currentRun.get()?.retired?.set(true)
                 currentRun.set(run)
-                check(controller.play(parent, start, end,
+                check(controller.play(checkNotNull(parent), start, end,
                     onStarted = { callback { run.started.incrementAndGet(); run.startedAt.set(SystemClock.elapsedRealtime()) } },
                     onFinished = { callback { run.finished.incrementAndGet() } },
                     onError = { error -> callback { run.errors.incrementAndGet(); callbackFailure(error) } },
@@ -663,7 +687,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
             }
             "range_preview_short_controls", "range_preview_normalization_sampling" -> {
                 var fastSampleRate = 0
-                if (!samplingOnly) {
+                if (!continuousOnly) {
                 val first = launch("play-before-pause", .05, .95)
                 awaitRunning(first)
                 onMain { first.retired.set(true); controller.stop(); currentRun.set(null) }
@@ -723,7 +747,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                 }
                 onMain {
                     tiny.retired.set(true); currentRun.set(null)
-                    controller.startShuttle(parent, .4, .5f, .30, .70)
+                    controller.startShuttle(checkNotNull(parent), .4, .5f, .30, .70)
                 }
                 val initial = awaitShuttleHead("Initial shuttle") { it.playbackHeadFrames > 0L }
                 // At +0.5x, 24 ms of projection gives 12 ms of source motion. The first
@@ -833,7 +857,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                     shuttleCommands.put(JSONObject().put("phase", phase).put("elapsed_ms", phaseCommandAt)
                         .put("kind", "start").put("rate", rate).put("target_seconds", startTarget)
                         .put("start_seconds", .36).put("end_seconds", .64))
-                    onMain { controller.startShuttle(parent, startTarget, rate, .36, .64) }
+                    onMain { controller.startShuttle(checkNotNull(parent), startTarget, rate, .36, .64) }
                     val fastOwner = awaitShuttleHead("$label initial body") { it.playbackHeadFrames > 0L }
                     check(fastOwner.identity !== previousFastOwner) { "Direction restart retained its retired native owner" }
                     previousFastOwner = fastOwner.identity
@@ -892,7 +916,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                 val continuousOverflow = AtomicBoolean(false)
                 val continuousWindows = ArrayList<ContinuousWindow>()
                 val continuousRuns = JSONArray()
-                result.put("continuous_fast_runs", continuousRuns)
+                result.put(if (unityObservation) "continuous_unity_runs" else "continuous_fast_runs", continuousRuns)
                     .put("continuous_observer_requested_interval_ns", 8_000_000L)
                     .put("continuous_observer_limit", 4_096)
                     .put("continuous_scope", "fixed requested bounds and observed output progress; no queued-source-span or audible-quality proof")
@@ -927,7 +951,11 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                     var priorOwner: Any? = null
                     for ((runIndex, direction) in listOf(1, -1).withIndex()) {
                         val phaseId = runIndex + 1
-                        val rate = direction * 2f
+                        val rate = if (unityObservation) direction.toFloat() else direction * 2f
+                        val cue = if (direction > 0) .12 else .88
+                        val sourceHop = if (unityObservation) .016 else .032
+                        val startTarget = if (unityObservation) cue - direction * sourceHop
+                            else if (direction > 0) .088 else .912
                         val commands = JSONArray()
                         val skipped = JSONArray()
                         val continuous = JSONObject().put("direction", direction).put("rate", rate)
@@ -939,8 +967,12 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                         continuousRuns.put(continuous)
                         continuousPhase.set(phaseId)
                         val workerBefore = if (samplingOnly) samplingWorkerIdentity() else null
+                        val recording = savedRecording
                         val startCompleted = onMain {
-                            controller.startShuttle(parent, if (direction > 0) .088 else .912, rate, .05, .95)
+                            if (recording == null) controller.startShuttle(checkNotNull(parent), startTarget, rate, .05, .95)
+                            else controller.startRecordingShuttle(context, recording, startTarget, rate,
+                                onFailureAfterStart = { callbackFailure(IllegalStateException("Saved shuttle failed after first write")) },
+                                onSourceCloseFailure = ::callbackFailure, fromSeconds = .05, untilSeconds = .95)
                             SystemClock.elapsedRealtimeNanos()
                         }
                         continuous.put("start_completed_elapsed_ns", startCompleted)
@@ -953,7 +985,12 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                             check(SystemClock.elapsedRealtimeNanos() < startupDeadline) { "Continuous startup did not advance" }
                             if (startup == null) Thread.sleep(4L)
                         }
-                        val owner = checkNotNull(checkNotNull(startup).sample)
+                        val startupRead = checkNotNull(startup)
+                        val owner = checkNotNull(startupRead.sample)
+                        if (unityObservation) continuous.put("start_target_seconds", startTarget)
+                            .put("requested_source_hop_seconds", sourceHop)
+                            .put("first_positive_head_read_begin_ns", startupRead.began)
+                            .put("first_positive_head_read_end_ns", startupRead.ended)
                         check(owner.identity !== priorOwner) { "Continuous reversal retained retired owner" }
                         priorOwner = owner.identity
                         continuous.put("epoch", owner.epoch).put("sample_rate", owner.sampleRate)
@@ -977,7 +1014,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                             while (index < minOf(due, 25)) skipSlot()
                             if (index == 25) break
                             val deadline = clockStart + index * 16_000_000L
-                            val target = (if (direction > 0) .12 else .88) + direction * index * .032
+                            val target = cue + direction * index * sourceHop
                             val executed = onMain {
                                 val began = SystemClock.elapsedRealtimeNanos()
                                 controller.updateShuttle(target, rate, .05, .95)
@@ -1102,7 +1139,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                 checkNotNull(controlWorker).submit {}.get(15, TimeUnit.SECONDS)
                 checkNotNull(releaseWorker).submit {}.get(15, TimeUnit.SECONDS)
                 onMain {}
-                if (!samplingOnly) {
+                if (!continuousOnly) {
                 qualifyNativeShuttlePcm(result)
                 val helperCosts = JSONArray()
                 val combinedCosts = JSONArray()
@@ -1202,7 +1239,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                 val pendingStarts = AtomicInteger()
                 onMain {
                     stable.retired.set(true)
-                    check(controller.play(parent, .1, .9, onStarted = { pendingStarts.incrementAndGet() },
+                    check(controller.play(checkNotNull(parent), .1, .9, onStarted = { pendingStarts.incrementAndGet() },
                         onFinished = { pendingStarts.incrementAndGet() }, onError = ::callbackFailure))
                     controller.stop()
                     currentRun.set(null)
@@ -1250,7 +1287,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
                     sample.playbackHeadFrames
                 }
                 check(!controller.playbackActive && controller.observeTrack() == null)
-                check(!onMain { controller.play(parent, .1, .9,
+                check(!onMain { controller.play(checkNotNull(parent), .1, .9,
                     onStarted = { callbackFailure(IllegalStateException("Closed preview started")) },
                     onFinished = { callbackFailure(IllegalStateException("Closed preview finished")) },
                     onError = ::callbackFailure) }) { "Closed preview accepted new playback" }
@@ -1287,7 +1324,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
         cleanup { controlDrained = controlWorker?.awaitTermination(15, TimeUnit.SECONDS) ?: true; check(controlDrained) }
         cleanup { releaseDrained = releaseWorker?.awaitTermination(15, TimeUnit.SECONDS) ?: true; check(releaseDrained) }
         cleanup { onMain {}; mainDrained = true }
-        if (samplingOnly || selector == "range_preview_short_controls") cleanup {
+        if (collectTimings) cleanup {
             // close()/quiet acknowledgement alone cannot finish a canceled worker's last read.
             // Drain after the original executor's termination fence, preserving its old epochs.
             val timings = preview?.drainShuttleTimings() ?: PreviewShuttleTimingBatch(emptyList(), 0)
@@ -1344,7 +1381,25 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
             }
             cleanup { snapshot?.close() }
             cleanup { source?.close() }
-        } else cleanup { error("Preview quiescence unknown; synthetic parent/store retained") }
+            if (savedWav != null) {
+                cleanup {
+                    savedRecording?.let { recording ->
+                        check(savedWav.length() == recording.sizeBytes &&
+                            fileIdentityMatches(recording.fileIdentity, resolveFileIdentity(savedWav)))
+                        val digest = MessageDigest.getInstance("SHA-256").digest(savedWav.readBytes())
+                        check(digest.contentEquals(checkNotNull(savedWavDigest)))
+                        result.put("source_pcm_preserved", true)
+                    }
+                }
+                cleanup {
+                    check(!savedWav.exists() || savedWav.delete()) { "Could not remove private shuttle WAV" }
+                    result.put("saved_wav_removed", true)
+                }
+            }
+        } else cleanup {
+            error(if (savedWav != null) "Preview quiescence unknown; private WAV retained"
+                else "Preview quiescence unknown; synthetic parent/store retained")
+        }
         while (true) { val error = failures.poll() ?: break; cleanup { throw error } }
         val runResults = JSONArray()
         if (mainDrained) for (run in runs) {
@@ -1366,6 +1421,7 @@ internal fun verifyShortRangePreview(instrumentation: Instrumentation, report: S
     failure?.let { throw it }
     report.append("PASS ").append(selector)
         .append(if (samplingOnly) " diagnostic trace collection only; attribution and runtime quality unverified\n"
+            else if (unityObservation) " $previewObservation queue observation only; audible quality and pipeline latency unverified\n"
             else " bounded native-head/callback/retirement evidence; audible quality and pipeline latency unverified\n")
 }
 

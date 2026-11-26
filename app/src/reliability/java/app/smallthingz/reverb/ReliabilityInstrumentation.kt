@@ -14,6 +14,7 @@ private class ProviderFixtureAbort : RuntimeException(null, null, false, false)
 /** Standalone runner: no production/test framework dependency and a separate installed package. */
 class ReliabilityInstrumentation : Instrumentation() {
     private var requestedTest: String? = null
+    private var previewObservation: String? = null
     private var bootResumeScenario = "retry"
     private var consentFixtureManifest: String? = null
     private var consentFixtureManifestSha256: String? = null
@@ -44,6 +45,8 @@ class ReliabilityInstrumentation : Instrumentation() {
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         requestedTest = arguments?.getString("test")
+        previewObservation = arguments?.takeIf { it.containsKey("preview_observation") }
+            ?.let { it.getString("preview_observation") ?: "" }
         bootResumeScenario = arguments?.getString("boot_resume_mode") ?: "retry"
         consentFixtureManifest = arguments?.getString("fixture_manifest")
         consentFixtureManifestSha256 = arguments?.getString("fixture_manifest_sha256")
@@ -80,6 +83,10 @@ class ReliabilityInstrumentation : Instrumentation() {
         try {
             check(targetContext.packageName.endsWith(".reliability")) {
                 "Reliability tests must never run against a user's Reverb installation"
+            }
+            check(previewObservation == null || requestedTest == "range_preview_normalization_sampling" &&
+                previewObservation in setOf("unity_range", "unity_saved")) {
+                "preview_observation must be unity_range or unity_saved with range_preview_normalization_sampling"
             }
             val currentUiSmoke = targetContext.packageName == "app.smallthingz.reverb.uitheme.reliability"
             val currentUiBrandGeometry = currentUiSmoke && requestedTest == "brand_geometry"
@@ -328,7 +335,7 @@ class ReliabilityInstrumentation : Instrumentation() {
                 verifyRangePreviewContinuity(this, report)
             } else if (requestedTest in setOf("range_preview_short_end", "range_preview_short_controls", "range_preview_short_retirement", "range_preview_normalization_sampling")) {
                 executed++
-                verifyShortRangePreview(this, report, checkNotNull(requestedTest))
+                verifyShortRangePreview(this, report, checkNotNull(requestedTest), previewObservation)
             } else if (requestedTest == "native_ui_consistency_current") {
                 executed++
                 verifyNativeUiConsistencyCurrent(this, report)
