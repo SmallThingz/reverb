@@ -29,6 +29,7 @@
     <application
         android:name=".ReverbApplication"
         android:allowBackup="false"
+        android:testOnly="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
         android:fullBackupContent="@xml/full_backup_rules"
@@ -58,6 +59,12 @@
             android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.Reverb.QuickTileAction" />
+
+        <!-- Present only in the separately signed private session experiment. -->
+        <receiver
+            android:name=".PrivateLibraryScrubExperimentReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
 
         <receiver android:name=".BootCompletedReceiver" android:exported="false">
             <intent-filter>

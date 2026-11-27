@@ -383,6 +383,28 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
         }
 
     @Test
+    fun scrubAuthorityCarriesOnlyTheMatchingPreparedPlayerSession() {
+        ShadowMediaPlayer.setCreateListener { player, _ -> player.audioSessionId = 273 }
+        withPlaybackService(startPosition = 300) { media, _, _, _ ->
+            val row = checkNotNull(RecordingPlayback.state.value.recording)
+            assertNull(RecordingPlayback.acquireScrub(row))
+            media.setSeekDelay(-1)
+            media.invokePreparedListener()
+            val authority = checkNotNull(RecordingPlayback.acquireScrub(row))
+            assertEquals(273, authority.playbackAudioSessionId)
+            assertNull(RecordingPlayback.acquireScrub(row.copy(fileIdentity = row.fileIdentity + "-different")))
+
+            RecordingPlayback.pause(row)
+            assertFalse(authority.active)
+            val paused = checkNotNull(RecordingPlayback.acquireScrub(row))
+            assertEquals(273, paused.playbackAudioSessionId)
+            RecordingPlayback.stop(row)
+            assertFalse(paused.active)
+            assertNull(RecordingPlayback.acquireScrub(row))
+        }
+    }
+
+    @Test
     fun matchingScrubAcknowledgesSuppressedPendingSeekResume() =
         withPlaybackService(startPosition = 300) { media, _, _, _ ->
             val audio = checkNotNull(RuntimeEnvironment.getApplication().getSystemService(AudioManager::class.java))

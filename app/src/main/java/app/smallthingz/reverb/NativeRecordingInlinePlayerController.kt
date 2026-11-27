@@ -495,6 +495,9 @@ internal class NativeRecordingInlinePlayerController(
             // a silent source-open gap while keeping logical playback state unchanged for release.
             isScrubbing = true
             playbackBookkeeping.fineSeekShuttleActive = true
+            val privateExperiment = ordinaryScrubAuthority?.takeIf {
+                !trimMode && hostView.isAttachedToWindow && hostView.isShown && hostView.hasWindowFocus()
+            }?.let { PrivateLibraryScrubExperiment.bind(recording, it, fineSeekPreviewController) }
             fineSeekPreviewController.startRecordingShuttle(
                 context = appContext,
                 recording = recording,
@@ -503,6 +506,8 @@ internal class NativeRecordingInlinePlayerController(
                 fromSeconds = if (trimMode) trimStartMillis / 1_000.0 else 0.0,
                 untilSeconds = if (trimMode) trimEndMillis / 1_000.0 else Double.POSITIVE_INFINITY,
                 ordinaryAuthority = if (trimMode) null else checkNotNull(ordinaryScrubAuthority),
+                libraryPlaybackAudioSessionId = privateExperiment?.requestedSessionId,
+                privateExperiment = privateExperiment,
                 onStarted = {
                     if (!trimMode && !ordinaryScrubStillCurrent()) {
                         fineSeekPreviewController.stopShuttle()

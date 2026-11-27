@@ -17,6 +17,7 @@ internal class RecordingScrubAuthority internal constructor(
     val key: RecordingScrubKey,
     /** Playback intent at admission; gesture-induced suspension must not overwrite it. */
     val resumePlayback: Boolean = false,
+    val playbackAudioSessionId: Int? = null,
 ) {
     private val lock = Any()
     private var handle: RecordingScrubQuietHandle? = null
@@ -28,6 +29,11 @@ internal class RecordingScrubAuthority internal constructor(
     /** The matching service paused playback or suppressed an accepted seek resume for this gesture. */
     fun acknowledgePlaybackSuspended() = synchronized(lock) {
         if (active) playbackSuspended = true
+    }
+
+    // Publish a private observation before or after revocation, never across it.
+    internal fun <T> whileActiveForPrivateFence(observe: () -> T): T? = synchronized(lock) {
+        if (active) observe() else null
     }
 
     fun attach(next: RecordingScrubQuietHandle): Boolean {
@@ -63,9 +69,13 @@ internal class RecordingScrubAuthority internal constructor(
 internal class RecordingScrubAuthorities {
     private var current: RecordingScrubAuthority? = null
 
-    fun acquire(key: RecordingScrubKey, resumePlayback: Boolean = false): RecordingScrubAuthority {
+    fun acquire(
+        key: RecordingScrubKey,
+        resumePlayback: Boolean = false,
+        playbackAudioSessionId: Int? = null,
+    ): RecordingScrubAuthority {
         revoke()
-        return RecordingScrubAuthority(key, resumePlayback).also { current = it }
+        return RecordingScrubAuthority(key, resumePlayback, playbackAudioSessionId).also { current = it }
     }
 
     fun published(key: RecordingScrubKey?) {

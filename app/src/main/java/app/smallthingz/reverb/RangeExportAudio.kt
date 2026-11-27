@@ -777,7 +777,11 @@ internal fun shuttleSampleRateCandidates(preferredMinBufferBytes: Int): List<Int
         listOf(SHUTTLE_FALLBACK_SAMPLE_RATE)
     }
 
-private data class ShuttleTrackRequest(val sampleRate: Int, val useLibraryOutput: Boolean = false)
+private data class ShuttleTrackRequest(
+    val sampleRate: Int,
+    val useLibraryOutput: Boolean = false,
+    val audioSessionId: Int? = null,
+)
 
 internal fun <T> createShuttleWithSampleRateFallback(
     preferredMinBufferBytes: Int,
@@ -791,10 +795,15 @@ private inline fun <T> createShuttleTrackWithFallback(
     preferredMinBufferBytes: Int,
     noinline onConfigurationReleaseFailure: (Throwable) -> Unit,
     libraryPlaybackRate: Int? = null,
+    libraryPlaybackAudioSessionId: Int? = null,
     create: (ShuttleTrackRequest, (Throwable) -> Unit) -> T,
 ): Pair<T, Int> {
     val requests = buildList {
-        libraryPlaybackRate?.let { add(ShuttleTrackRequest(it, useLibraryOutput = true)) }
+        libraryPlaybackRate?.let { rate ->
+            // Try the ordinary session on the matching output before the existing independent path.
+            libraryPlaybackAudioSessionId?.let { add(ShuttleTrackRequest(rate, useLibraryOutput = true, audioSessionId = it)) }
+            add(ShuttleTrackRequest(rate, useLibraryOutput = true))
+        }
         shuttleSampleRateCandidates(preferredMinBufferBytes).forEach { add(ShuttleTrackRequest(it)) }
     }
     var earlierFailure: Exception? = null
@@ -804,6 +813,7 @@ private inline fun <T> createShuttleTrackWithFallback(
             // must be reported before a later success discards that primary exception.
             return create(request, onConfigurationReleaseFailure) to request.sampleRate
         } catch (error: Exception) {
+            if (error is PrivateLibraryScrubPrewriteFence.Stopped) throw error
             val previous = earlierFailure
             if (previous != null) error.addSuppressed(previous)
             earlierFailure = error
@@ -1396,6 +1406,8 @@ internal class TimelineAudioPreviewController(
         fromSeconds: Double = 0.0,
         untilSeconds: Double = Double.POSITIVE_INFINITY,
         ordinaryAuthority: RecordingScrubAuthority? = null,
+        libraryPlaybackAudioSessionId: Int? = ordinaryAuthority?.playbackAudioSessionId,
+        privateExperiment: PrivateLibraryScrubExperiment.Run? = null,
     ) {
         val appContext = context.applicationContext
         val reportSourceCloseFailure: (Throwable) -> Unit = onSourceCloseFailure ?: { error ->
@@ -1430,8 +1442,19 @@ internal class TimelineAudioPreviewController(
             onFailureAfterStart = onFailureAfterStart,
             onSourceCloseFailure = reportSourceCloseFailure,
             ordinaryAuthority = ordinaryAuthority,
+            libraryPlaybackAudioSessionId = libraryPlaybackAudioSessionId,
+            privateExperiment = privateExperiment,
         )
     }
+
+    private val privatePrewriteFence = PrivateLibraryScrubPrewriteFence()
+
+    internal fun armPrivateLibraryScrubPrewriteFence(
+        key: RecordingScrubKey, requestedSessionId: Int?,
+    ): PrivateLibraryScrubPrewriteFence.Ticket = privatePrewriteFence.arm(key, requestedSessionId)
+
+    internal fun disarmPrivateLibraryScrubPrewriteFence(ticket: PrivateLibraryScrubPrewriteFence.Ticket) =
+        privatePrewriteFence.disarm(ticket)
 
     private fun startShuttleInternal(
         atSeconds: Double,
@@ -1443,11 +1466,18 @@ internal class TimelineAudioPreviewController(
         onFailureAfterStart: (() -> Unit)?,
         onSourceCloseFailure: (Throwable) -> Unit,
         ordinaryAuthority: RecordingScrubAuthority? = null,
+        libraryPlaybackAudioSessionId: Int? = null,
+        privateExperiment: PrivateLibraryScrubExperiment.Run? = null,
     ) {
         if (closed || ordinaryAuthority?.active == false) return
         cancelCurrent()
-        val token = generation.incrementAndGet()
-        activeShuttleToken.set(token)
+        val (token, privateFenceAttempt) = synchronized(privatePrewriteFence) {
+            if (closed || ordinaryAuthority?.active == false) return
+            val epoch = generation.incrementAndGet()
+            activeShuttleToken.set(epoch)
+            privateExperiment?.admit(epoch)
+            epoch to privatePrewriteFence.admit(ordinaryAuthority, epoch, libraryPlaybackAudioSessionId)
+        }
         shuttleCommand.set(
             ShuttleCommand(
                 positionSeconds = sanitizedShuttlePositionSeconds(atSeconds),
@@ -1461,7 +1491,8 @@ internal class TimelineAudioPreviewController(
         )
         restartShuttle = { command ->
             startShuttleInternal(command.positionSeconds, command.rate, command.startSeconds, command.endSeconds,
-                sourceFactory, onStarted, onFailureAfterStart, onSourceCloseFailure, ordinaryAuthority)
+                sourceFactory, onStarted, onFailureAfterStart, onSourceCloseFailure, ordinaryAuthority,
+                libraryPlaybackAudioSessionId, privateExperiment)
         }
         enqueueLatest {
             if (!isShuttleCurrent(token, ordinaryAuthority)) return@enqueueLatest
@@ -1479,6 +1510,9 @@ internal class TimelineAudioPreviewController(
                 onFailureAfterStart = onFailureAfterStart,
                 onSourceCloseFailure = onSourceCloseFailure,
                 ordinaryAuthority = ordinaryAuthority,
+                privateFenceAttempt = privateFenceAttempt,
+                libraryPlaybackAudioSessionId = libraryPlaybackAudioSessionId,
+                privateExperiment = privateExperiment,
             )
         }
     }
@@ -1512,8 +1546,11 @@ internal class TimelineAudioPreviewController(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        synchronized(privatePrewriteFence) {
+            if (closed) return
+            closed = true
+            privatePrewriteFence.invalidate()
+        }
         cancelCurrent()
         executeIfAccepted(executor, Runnable {
             closePreparedReader()
@@ -1531,7 +1568,10 @@ internal class TimelineAudioPreviewController(
     }
 
     private fun cancelCurrent(): Unit = timeShuttleStage(activeShuttleToken.get(), { PreviewShuttleStage.CANCEL_REQUEST }) {
-        generation.incrementAndGet()
+        synchronized(privatePrewriteFence) {
+            privatePrewriteFence.invalidate()
+            generation.incrementAndGet()
+        }
         playbackRuns.cancel()
         activeShuttleToken.set(0L)
         shuttleCommand.set(null)
@@ -1573,6 +1613,9 @@ internal class TimelineAudioPreviewController(
         onFailureAfterStart: (() -> Unit)?,
         onSourceCloseFailure: (Throwable) -> Unit,
         ordinaryAuthority: RecordingScrubAuthority?,
+        privateFenceAttempt: PrivateLibraryScrubPrewriteFence.Attempt?,
+        libraryPlaybackAudioSessionId: Int?,
+        privateExperiment: PrivateLibraryScrubExperiment.Run?,
     ) {
         var track: AudioTrack? = null
         var authorityHandle: PreviewTrackScrubHandle? = null
@@ -1592,6 +1635,7 @@ internal class TimelineAudioPreviewController(
             val libraryPlaybackRate = source.nativeSampleRate?.takeIf {
                 ordinaryAuthority != null && (it == 44_100 || it == SHUTTLE_FALLBACK_SAMPLE_RATE)
             }
+            var successfulRequest: ShuttleTrackRequest? = null
             val (shuttleTrack, shuttleSampleRate) = timeShuttleStage(token, { PreviewShuttleStage.CREATE_TRACK }) {
                 val preferredMinBufferBytes = runCatching {
                     AudioTrack.getMinBufferSize(
@@ -1604,7 +1648,9 @@ internal class TimelineAudioPreviewController(
                     preferredMinBufferBytes = preferredMinBufferBytes,
                     onConfigurationReleaseFailure = ::reportTrackReleaseFailure,
                     libraryPlaybackRate = libraryPlaybackRate,
-                ) { (sampleRate, useLibraryOutput), onConfigurationReleaseFailure ->
+                    libraryPlaybackAudioSessionId = libraryPlaybackAudioSessionId,
+                ) { request, onConfigurationReleaseFailure ->
+                    val (sampleRate, useLibraryOutput, audioSessionId) = request
                     val grainBufferBytes = (SHUTTLE_GRAIN_OUTPUT_SECONDS * sampleRate).roundToInt() * frameBytes
                     createTrack(
                         token = token,
@@ -1616,11 +1662,18 @@ internal class TimelineAudioPreviewController(
                         contentType = if (useLibraryOutput) AudioAttributes.CONTENT_TYPE_MUSIC
                             else AudioAttributes.CONTENT_TYPE_SPEECH,
                         onConfigurationReleaseFailure = onConfigurationReleaseFailure,
+                        audioSessionId = audioSessionId,
+                        privateFenceAttempt = if (useLibraryOutput) privateFenceAttempt else null,
                         checkAdmission = ::checkShuttleCurrent,
-                    )
+                    ).also { successfulRequest = request }
                 }
             }
             track = shuttleTrack
+            if (privateExperiment != null) {
+                val request = checkNotNull(successfulRequest)
+                privateExperiment.configured(token, request.audioSessionId, shuttleTrack.audioSessionId,
+                    shuttleTrack.sampleRate, request.useLibraryOutput)
+            }
             if (ordinaryAuthority != null) {
                 val handle = PreviewTrackScrubHandle(quietOwner(shuttleTrack), shuttleTrack, controlExecutor)
                 authorityHandle = handle
@@ -1689,6 +1742,7 @@ internal class TimelineAudioPreviewController(
                     // queued. Opening/normalizing a saved WAV can block; firing this callback
                     // before the first successful write creates a silent handoff gap on slow I/O.
                     if (!startedCallbackSent) {
+                        privateExperiment?.firstWrite(token, written / frameBytes)
                         startedCallbackSent = true
                         // Prime one grain, then acknowledge the normal-player pause before
                         // this track can sound. A delayed UI callback cannot mix both owners.
@@ -1698,10 +1752,12 @@ internal class TimelineAudioPreviewController(
                             action = onStarted,
                         )
                         checkShuttleCurrent()
+                        privateExperiment?.handoff(token, ordinaryAuthority?.playbackSuspended == true)
                         if (!quietOwner(shuttleTrack).play {
                                 playPrimedPreviewTrack(Build.VERSION.SDK_INT, written / frameBytes,
                                     shuttleTrack::setBufferSizeInFrames, shuttleTrack::play)
                             }) throw PreviewCancelled()
+                        privateExperiment?.playReturned(token)
                     }
                 }
             }
@@ -2259,6 +2315,8 @@ internal class TimelineAudioPreviewController(
         sampleRate: Int = PREVIEW_SAMPLE_RATE,
         contentType: Int = AudioAttributes.CONTENT_TYPE_SPEECH,
         onConfigurationReleaseFailure: (Throwable) -> Unit,
+        audioSessionId: Int? = null,
+        privateFenceAttempt: PrivateLibraryScrubPrewriteFence.Attempt? = null,
         checkAdmission: () -> Unit = {},
     ): AudioTrack {
         while (!trackSlots.tryAcquire(16L, TimeUnit.MILLISECONDS)) {
@@ -2270,7 +2328,10 @@ internal class TimelineAudioPreviewController(
         try {
             checkCurrent(token)
             checkAdmission()
-            return createConfiguredTrack(volume, channelCount, minimumBufferBytes, lowLatency, sampleRate, contentType) { error ->
+            return createConfiguredTrack(
+                volume, channelCount, minimumBufferBytes, lowLatency, sampleRate, contentType, audioSessionId,
+                privateFenceAttempt, checkAdmission,
+            ) { error ->
                 releaseFailed = true
                 failedTrackReleases.incrementAndGet()
                 onConfigurationReleaseFailure(error)
@@ -2288,6 +2349,9 @@ internal class TimelineAudioPreviewController(
         lowLatency: Boolean,
         sampleRate: Int,
         contentType: Int,
+        audioSessionId: Int?,
+        privateFenceAttempt: PrivateLibraryScrubPrewriteFence.Attempt?,
+        checkAdmission: () -> Unit,
         onConfigurationReleaseFailure: (Throwable) -> Unit,
     ): AudioTrack {
         val channelMask = playbackChannelMask(channelCount)
@@ -2317,13 +2381,25 @@ internal class TimelineAudioPreviewController(
             .setBufferSizeInBytes(minBuffer)
             .apply {
                 if (lowLatency) setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                if (audioSessionId != null) setSessionId(audioSessionId)
             }
             .build()
+        var heldFence: PrivateLibraryScrubPrewriteFence.Ticket? = null
         return configureRangePreviewTrackOrRelease(
             owner = track,
-            release = { it.release() },
+            release = {
+                it.release()
+                heldFence?.markReleased()
+            },
             onReleaseFailure = onConfigurationReleaseFailure,
         ) { configured ->
+            if (privateFenceAttempt != null) {
+                val ticket = privatePrewriteFence.enter(privateFenceAttempt, audioSessionId, configured, checkAdmission)
+                if (ticket != null) {
+                    heldFence = ticket
+                    ticket.hold(checkAdmission)
+                }
+            }
             check(configured.state == AudioTrack.STATE_INITIALIZED) {
                 "AudioTrack failed to initialize"
             }

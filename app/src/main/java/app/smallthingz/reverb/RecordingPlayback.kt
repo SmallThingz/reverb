@@ -97,12 +97,21 @@ internal object RecordingPlayback {
         return recordingScrubAdmission(value, value.matches(recording),
             service?.ownsRecording(recording) == true, pending != null)
     }
+    internal fun privateExperimentPlayerSession(recording: RecordingEntity): Pair<RecordingScrubKey, Int>? {
+        val key = currentScrubKey(recording) ?: return null
+        val session = service?.scrubAudioSessionId(recording, key) ?: return null
+        return key to session
+    }
+
     fun canScrub(recording: RecordingEntity): Boolean = currentScrubKey(recording) != null
     fun acquireScrub(recording: RecordingEntity): RecordingScrubAuthority? {
         val key = currentScrubKey(recording) ?: return null
         val value = mutableState.value
-        return scrubAuthorities.acquire(key,
-            resumePlayback = !key.retainedIdle && (value.playing || value.wantsPlayback))
+        return scrubAuthorities.acquire(
+            key,
+            resumePlayback = !key.retainedIdle && (value.playing || value.wantsPlayback),
+            playbackAudioSessionId = service?.scrubAudioSessionId(recording, key),
+        )
     }
     fun isScrubCurrent(recording: RecordingEntity, authority: RecordingScrubAuthority): Boolean =
         scrubAuthorities.owns(authority) && currentScrubKey(recording) == authority.key
