@@ -678,14 +678,14 @@ open class ReverbService : Service() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        postCaptureWork post@ {
+        postCaptureWork(failCaptureOnFull = false) {
             if (!serviceDestroying && captureStoresAdmitted) checkpointPersistentStore("trim-memory checkpoint")
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        postCaptureWork post@ {
+        postCaptureWork(failCaptureOnFull = false) {
             if (!serviceDestroying && captureStoresAdmitted) checkpointPersistentStore("low-memory checkpoint")
         }
     }
@@ -1913,7 +1913,7 @@ open class ReverbService : Service() {
         }
     }
 
-    private fun innerStopListening() {
+    private fun scheduleKnownStopReadUnblock() {
         synchronized(listeningIntentLock) {
             val pending = pendingKnownCaptureStop
             if (pending != null && pending.readUnblock == null && pending.input?.storage?.ring?.status()?.reading == true) {
@@ -1921,6 +1921,10 @@ open class ReverbService : Service() {
                     STOP_NATIVE_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
             }
         }
+    }
+
+    private fun innerStopListening() {
+        scheduleKnownStopReadUnblock()
         // Pending pair admission has no store or microphone work to wait for. Readiness is
         // otherwise unrelated to terminal ownership: even a READY/failed store can own input.
         if (!captureStoresAdmitted && audioRecord == null) {
@@ -3808,7 +3812,7 @@ open class ReverbService : Service() {
             result
         }
         when (disposition) {
-            AutomaticCaptureStopDisposition.KNOWN_STOP -> Unit
+            AutomaticCaptureStopDisposition.KNOWN_STOP -> scheduleKnownStopReadUnblock()
             AutomaticCaptureStopDisposition.PERSISTENCE_FAILURE -> {
                 val error = IOException("Unable to persist automatic capture stop")
                 reportTerminalCaptureStoreFailure("persist automatic stop", error)

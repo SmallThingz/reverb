@@ -97,6 +97,10 @@ class ActualServiceLifecycleTest {
         lifecycle(capture = true, stopEntry = StopEntry.HOME)
     @Test fun quickSettingsStopCommitsBeforeHeldReadAndUnblocksOlderSnapshotFence() =
         lifecycle(capture = true, stopEntry = StopEntry.QUICK_SETTINGS)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun automaticOneShotStopReleasesStalledReadAndSealsCompletedPcm() =
+        lifecycle(capture = true, automaticFullStop = true)
     @Test fun notificationQuickSaveKeepsMainResponsiveDuringNonRecordingBufferClear() =
         lifecycle(capture = true, quickSaveAcrossClear = true)
     // This case records a real Save rejection incident and initializes the process marker.
@@ -105,6 +109,11 @@ class ActualServiceLifecycleTest {
         "app.smallthingz.reverb.quicksaveisolated"])
     @Test fun fullCaptureMailboxRejectsQuickSaveWithoutPausingCaptureOrBlockingMain() =
         lifecycle(capture = true, quickSaveFullMailbox = true)
+    // Keep the baseline emergency admission failure's process incident in an isolated sandbox.
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated", "app.smallthingz.reverb.quicksaveisolated"])
+    @Test fun fullCaptureMailboxDropsMemoryCheckpointsAndRetainsContinuedPcm() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true)
     @Test fun startUsesRolledBackRecorderSettingsWhenAFailedCommitOverlapsIt() =
         lifecycle(capture = true, settingsRollbackDuringStart = true)
     @Test fun retiredFalseWakePreferenceDoesNotCreateCaptureLock() = lifecycle(true, legacyWake = false)
@@ -158,11 +167,13 @@ class ActualServiceLifecycleTest {
 
     private enum class StopTimeout { DRAIN, SEAL_FAILURE, QUEUED_RESTART, LATE_PLATFORM_START }
     private enum class StopEntry { HOME, QUICK_SETTINGS }
+    // Leave a partial final chunk so the Stop seal has durable work to do.
+    private val automaticOneShotBytes = 508
 
     private fun lifecycle(capture: Boolean, rejectedStartThrows: Boolean? = null,
         rejectNotificationQuickSave: Boolean = false, legacyWake: Any? = null, stopTimeout: StopTimeout? = null,
         stopEntry: StopEntry? = null, quickSaveAcrossClear: Boolean = false, settingsRollbackDuringStart: Boolean = false,
-        quickSaveFullMailbox: Boolean = false) {
+        quickSaveFullMailbox: Boolean = false, automaticFullStop: Boolean = false, memoryPressureFullMailbox: Boolean = false) {
         val app = RuntimeEnvironment.getApplication()
         val noBackup = app.noBackupFilesDir
         val appRoot = requireNotNull(app.filesDir.parentFile).canonicalFile
@@ -246,6 +257,7 @@ class ActualServiceLifecycleTest {
         var ownsPid = false
         val pcm = ByteArray(512) { (it * 13 + 1).toByte() }
         val loopRoot = File(noBackup, BUFFER_CACHE_FOLDER_NAME)
+        val expectedCaptureReads = if (quickSaveFullMailbox || memoryPressureFullMailbox) 3 else 2
         var controller: org.robolectric.android.controller.ServiceController<NoMicService>? = null
         var service: ReverbService? = null
         var thread: HandlerThread? = null
@@ -287,7 +299,11 @@ class ActualServiceLifecycleTest {
                 .putInt(PrefKey.AUDIO_SOURCE, AudioSourceMode.VOICE_RECOGNITION.storageCode.toInt())
                 .putInt(PrefKey.INPUT_ROUTE, InputRouteMode.AUTO.storageCode.toInt())
                 .putInt(PrefKey.PCM_SAMPLE_FORMAT, PcmSampleFormat.PCM_16.storageCode.toInt()).commit())
-            check(restoreRetentionConfigurationToPreferences(prefs, defaultRetentionConfiguration()))
+            val retention = defaultRetentionConfiguration().let {
+                if (automaticFullStop) it.copy(oneShotSizeBytes = automaticOneShotBytes.toLong(), loopingSizeBytes = 0L)
+                else it
+            }
+            check(restoreRetentionConfigurationToPreferences(prefs, retention))
             PersistentAudioChunkStore(loopRoot).use { seed ->
                 seed.configure(RetentionMode.SIZE, 4096, 8_000, 1, PcmSampleFormat.PCM_16)
                 if (!capture) assertEquals(pcm.size, seed.append(pcm, 0, pcm.size))
@@ -401,12 +417,19 @@ class ActualServiceLifecycleTest {
                 // Quick Save selects the live Looping destination, which has no retained audio.
                 val first = if (quickSaveAcrossClear) ByteArray(0) else ByteArray(512) { (it * 31 + 9).toByte() }
                 val rejected = ByteArray(512) { (it * 7 + 71).toByte() }
-                val packet = PacketInput(first, rejected, holdFirst = quickSaveAcrossClear,
-                    holdStopCleanup = stopEntry == StopEntry.QUICK_SETTINGS, holdThird = quickSaveFullMailbox)
+                val expectedPcm = when {
+                    automaticFullStop -> first.copyOf(automaticOneShotBytes)
+                    memoryPressureFullMailbox -> first + rejected
+                    else -> first
+                }
+                val packet = PacketInput(first, rejected, holdFirst = quickSaveAcrossClear || automaticFullStop,
+                    holdStopCleanup = stopEntry == StopEntry.QUICK_SETTINGS || automaticFullStop,
+                    holdThird = expectedCaptureReads == 3, emptySecond = quickSaveFullMailbox)
                 packetInput = packet
                 actual.syntheticInput = packet
-                exercisePublicCapture(actual, handler, retained, packet, first, stopTimeout,
-                    stopEntry, quickSaveAcrossClear, settingsRollbackDuringStart, quickSaveFullMailbox) { ownedFeedback = it }
+                exercisePublicCapture(actual, handler, retained, packet, expectedPcm, stopTimeout, stopEntry,
+                    quickSaveAcrossClear, settingsRollbackDuringStart, quickSaveFullMailbox, automaticFullStop,
+                    memoryPressureFullMailbox) { ownedFeedback = it }
                 captureEpoch = incidentEpochField.get(RecordingIncidentStore)
                 check(captureEpoch !== priorIncidentEpoch) { "Capture session was never armed" }
                 assertEquals(1, actual.inputAttempts.get())
@@ -419,16 +442,18 @@ class ActualServiceLifecycleTest {
                 ShadowLooper.idleMainLooper()
                 joinNewChildren(snapshotCleanupScope, snapshotChildrenBefore)
                 assertEquals(0, leaseCount(actual))
-                assertEquals(if (quickSaveFullMailbox) 3 else 2, packet.reads.get())
+                assertEquals(expectedCaptureReads, packet.reads.get())
                 assertEquals(1, packet.releases.get())
                 assertFalse(RecordingIncidentStore.beginKnownCaptureStop(actual).armed)
-                PersistentAudioChunkStore(loopRoot).use { reopened ->
-                    reopened.configure(RetentionMode.SIZE, 4096, 8_000, 1, PcmSampleFormat.PCM_16)
-                    if (first.isEmpty()) {
+                val capturedRoot = if (automaticFullStop) File(noBackup, ONE_SHOT_BUFFER_CACHE_FOLDER_NAME) else loopRoot
+                PersistentAudioChunkStore(capturedRoot, overwriteOldest = !automaticFullStop).use { reopened ->
+                    val capacity = if (automaticFullStop) automaticOneShotBytes.toLong() else 4096L
+                    reopened.configure(RetentionMode.SIZE, capacity, 8_000, 1, PcmSampleFormat.PCM_16)
+                    if (expectedPcm.isEmpty()) {
                         assertEquals(0L, reopened.countFilledBytes())
                     } else {
                         requireNotNull(reopened.acquireRange(0.0, reopened.durationSeconds())).use {
-                            assertArrayEquals(first, readStoreTestPcm16Mono8Khz(it))
+                            assertArrayEquals(expectedPcm, readStoreTestPcm16Mono8Khz(it))
                         }
                     }
                 }
@@ -574,7 +599,7 @@ class ActualServiceLifecycleTest {
             } catch (error: Throwable) { failCleanup(error) }
             if (!ownerDrainFailed && collectorJoined && capture && packetInput != null) try {
                 ShadowLooper.idleMainLooper()
-                assertEquals(if (quickSaveFullMailbox) 3 else 2, packetInput!!.reads.get())
+                assertEquals(expectedCaptureReads, packetInput!!.reads.get())
                 assertEquals(1, packetInput!!.stops.get())
                 assertEquals(1, packetInput!!.releases.get())
                 assertFalse(getRecorderPreferences(service!!).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
@@ -731,7 +756,8 @@ class ActualServiceLifecycleTest {
     }
 
     private class PacketInput(private val first: ByteArray, private val rejected: ByteArray,
-        holdFirst: Boolean = false, holdStopCleanup: Boolean = false, private val holdThird: Boolean = false) : CaptureAudioInput {
+        holdFirst: Boolean = false, holdStopCleanup: Boolean = false, private val holdThird: Boolean = false,
+        private val emptySecond: Boolean = holdThird) : CaptureAudioInput {
         val firstEntered = CountDownLatch(1)
         val allowFirst = CountDownLatch(if (holdFirst) 1 else 0)
         val secondEntered = CountDownLatch(1)
@@ -754,7 +780,7 @@ class ActualServiceLifecycleTest {
             val bytes = when (number) {
                 1 -> { firstEntered.countDown(); check(allowFirst.await(8, TimeUnit.SECONDS)); first }
                 2 -> { secondEntered.countDown(); check(allowSecond.await(8, TimeUnit.SECONDS))
-                    if (holdThird) ByteArray(0) else rejected }
+                    if (emptySecond) ByteArray(0) else rejected }
                 3 -> { check(holdThird); thirdEntered.countDown(); check(allowThird.await(8, TimeUnit.SECONDS)); rejected }
                 else -> throw AssertionError("Input read after Stop")
             }
@@ -775,9 +801,9 @@ class ActualServiceLifecycleTest {
 
     private fun exercisePublicCapture(actual: NoMicService, handler: Handler,
         retained: MutableList<ReverbService.TimelineSnapshot>,
-        packet: PacketInput, first: ByteArray, stopTimeout: StopTimeout?, stopEntry: StopEntry?,
+        packet: PacketInput, expectedPcm: ByteArray, stopTimeout: StopTimeout?, stopEntry: StopEntry?,
         quickSaveAcrossClear: Boolean, settingsRollbackDuringStart: Boolean, quickSaveFullMailbox: Boolean,
-        ownFeedback: (FeedbackEvent) -> Unit) {
+        automaticFullStop: Boolean, memoryPressureFullMailbox: Boolean, ownFeedback: (FeedbackEvent) -> Unit) {
         val wrapperField = android.content.ContextWrapper::class.java.getDeclaredField("mBase").apply { isAccessible = true }
         val oldBase = wrapperField.get(actual) as android.content.Context
         val starts = mutableListOf<Intent>()
@@ -799,18 +825,27 @@ class ActualServiceLifecycleTest {
                 android.content.ComponentName(actual, NoMicService::class.java)
         })
         var failure: Throwable? = null
+        val binding = if (automaticFullStop) Intent(actual, NoMicService::class.java) else null
         try {
-            assertTrue(actual.enableListening(ReverbService.BufferSlot.LOOPING).accepted)
+            binding?.let { assertNotNull(actual.onBind(it)) }
+            val slot = if (automaticFullStop) ReverbService.BufferSlot.ONE_SHOT else ReverbService.BufferSlot.LOOPING
+            assertTrue(actual.enableListening(slot).accepted)
             assertNull(ShadowPowerManager.getLatestWakeLock())
             assertTrue(getRecorderPreferences(actual).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false))
             assertEquals(1, starts.size)
             assertEquals(android.content.ComponentName(actual, NoMicService::class.java), starts.single().component)
             assertEquals(Service.START_STICKY, actual.onStartCommand(starts.single(), 0, 37))
             assertNotNull(Shadow.extract<ShadowService>(actual).lastForegroundNotification)
+            if (automaticFullStop) {
+                exerciseAutomaticFullStop(actual, handler, packet, expectedPcm)
+                return
+            }
             settingsRace?.failAndRollBackSettings(actual)
             if (quickSaveAcrossClear) exerciseQuickSaveWhileClear(actual, packet)
             assertTrue(packet.secondEntered.await(8, TimeUnit.SECONDS))
             if (quickSaveFullMailbox) exerciseQuickSaveWithFullMailbox(actual, handler, packet, ownFeedback)
+            if (memoryPressureFullMailbox) exerciseMemoryPressureWithFullMailbox(actual, handler, packet, expectedPcm.size)
+            val holdsThirdRead = quickSaveFullMailbox || memoryPressureFullMailbox
             if (settingsRace != null) {
                 val published = actual.getConfigurationSnapshot()
                 assertEquals(8_000, published.sampleRate)
@@ -822,7 +857,7 @@ class ActualServiceLifecycleTest {
             }
             assertNull(ShadowPowerManager.getLatestWakeLock())
             assertEquals(8_000, field(actual, "sampleRate"))
-            assertEquals(if (quickSaveFullMailbox) 3 else 2, packet.reads.get())
+            assertEquals(if (holdsThirdRead) 3 else 2, packet.reads.get())
             val armed = RecordingIncidentStore.beginKnownCaptureStop(actual)
             assertTrue(armed.armed)
             assertEquals(47_191, requireNotNull(armed.marker).pid)
@@ -865,7 +900,7 @@ class ActualServiceLifecycleTest {
             // acknowledges it explicitly after proving that listening=false is durable.
             if (stopEntry == StopEntry.QUICK_SETTINGS) {
                 exerciseRestartWhileWatchdogReleases(actual, handler, packet)
-            } else { packet.allowSecond.countDown(); if (quickSaveFullMailbox) packet.allowThird.countDown() }
+            } else { packet.allowSecond.countDown(); if (holdsThirdRead) packet.allowThird.countDown() }
             assertTrue(packet.released.await(8, TimeUnit.SECONDS))
             assertEquals(1, packet.stops.get())
             assertEquals(1, packet.releases.get())
@@ -913,10 +948,10 @@ class ActualServiceLifecycleTest {
             ShadowLooper.idleMainLooper()
             val snapshot = requireNotNull(snapshots.single())
             requireNotNull(snapshot.acquireRange(0.0, snapshot.durationSeconds)).use {
-                assertArrayEquals(first, readStoreTestPcm16Mono8Khz(it))
+                assertArrayEquals(expectedPcm, readStoreTestPcm16Mono8Khz(it))
             }
             snapshot.close(); retained.remove(snapshot)
-            assertEquals(if (quickSaveFullMailbox) 3 else 2, packet.reads.get())
+            assertEquals(if (holdsThirdRead) 3 else 2, packet.reads.get())
             val expectedStarts = when {
                 latePlatformStart -> 3
                 queueRestart || stopEntry == StopEntry.QUICK_SETTINGS || quickSaveFullMailbox -> 2
@@ -932,11 +967,137 @@ class ActualServiceLifecycleTest {
             packet.allowSecond.countDown()
             packet.allowThird.countDown()
             packet.allowStopCleanup.countDown()
-            try { wrapperField.set(actual, oldBase) } catch (error: Throwable) {
+            try {
+                try { binding?.let { actual.onUnbind(it) } } finally { wrapperField.set(actual, oldBase) }
+            } catch (error: Throwable) {
                 val firstFailure = failure
                 if (firstFailure == null) throw error
                 if (firstFailure !== error) firstFailure.addSuppressed(error)
             }
+        }
+    }
+
+    private fun exerciseAutomaticFullStop(service: NoMicService, handler: Handler,
+        packet: PacketInput, expectedPcm: ByteArray) {
+        assertTrue(packet.firstEntered.await(8, TimeUnit.SECONDS))
+        val armed = RecordingIncidentStore.beginKnownCaptureStop(service)
+        assertTrue(armed.armed)
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val input = requireNotNull(io.currentInput())
+        val oneShot = field(service, "oneShotAudioChunkStore") as PersistentAudioChunkStore
+        assertEquals(false, field(service, "loopingBufferEnabled"))
+        withCaptureWriterHeld(handler) {
+            packet.allowFirst.countDown()
+            // The writer cannot fill One-shot before the next native read is admitted.
+            assertTrue(packet.secondEntered.await(8, TimeUnit.SECONDS))
+            assertTrue(io.inputIsReading())
+        }
+
+        awaitCaptureWriter(handler, "Automatic Stop did not revoke capture") {
+            field(service, "durableListeningIntentEnabled") == false
+        }
+        assertTrue(oneShot.isFull())
+        assertFalse(getRecorderPreferences(service).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
+        assertEquals(armed.marker, RecordingIncidentStore.beginKnownCaptureStop(service).marker)
+        assertTrue("Automatic Stop watchdog did not release the held read", packet.stopEntered.await(6, TimeUnit.SECONDS))
+        awaitCaptureWriter(handler, "Revoked native read did not acknowledge return") { !io.inputIsReading() }
+        // Native stop has unblocked the read, but release still owns the seal fence.
+        assertSame(input, io.currentInput())
+        assertEquals(0, packet.releases.get())
+        assertEquals(armed.marker, RecordingIncidentStore.beginKnownCaptureStop(service).marker)
+        assertEquals(expectedPcm.size.toLong(), oneShot.countFilledBytes())
+
+        packet.allowStopCleanup.countDown()
+        assertTrue(packet.released.await(8, TimeUnit.SECONDS))
+        awaitCaptureWriter(handler, "Automatic Stop did not finish its seal and release") { io.currentInput() == null }
+        assertEquals(1, packet.stops.get())
+        assertEquals(1, packet.releases.get())
+        assertEquals(2, packet.reads.get())
+        assertFalse(RecordingIncidentStore.beginKnownCaptureStop(service).armed)
+        assertTrue(captureHistory(service.noBackupFilesDir).isEmpty())
+        assertEquals(false, field(service, "serviceDestroying"))
+        requireNotNull(oneShot.acquireRange(0.0, oneShot.durationSeconds())).use {
+            assertArrayEquals(expectedPcm, readStoreTestPcm16Mono8Khz(it))
+        }
+    }
+
+    private fun exerciseMemoryPressureWithFullMailbox(service: NoMicService, handler: Handler,
+        packet: PacketInput, expectedBytes: Int) {
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val input = requireNotNull(io.currentInput())
+        val continuity = field(service, "captureContinuityGeneration") as AtomicLong
+        val before = continuity.get()
+        val completed = CountDownLatch(64)
+        val rejected = AtomicInteger()
+        val feedback = AppFeedbackCenter.events.value
+        fun assertCaptureIntact() {
+            assertEquals("Memory-pressure checkpoint rejection revoked capture", before, continuity.get())
+            assertSame(input, io.currentInput())
+            assertSame(packet, field(service, "audioRecord"))
+            assertEquals(ReverbService.STATE_LISTENING, field(service, "state"))
+            assertTrue(getRecorderPreferences(service).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false))
+            assertEquals(true, field(service, "durableListeningIntentEnabled"))
+            assertEquals(false, field(service, "persistenceFailureBlocked"))
+            assertFalse((field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+            assertEquals(0, packet.stops.get())
+            assertEquals(0, packet.releases.get())
+        }
+        withCaptureWriterHeld(handler) { writerGate ->
+            assertCaptureIntact()
+            repeat(64) {
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, io.post(pauseInput = false,
+                    rejected = { rejected.incrementAndGet(); completed.countDown() }, work = { completed.countDown() }))
+            }
+            fun probeNormalAdmission() = io.post(pauseInput = false,
+                rejected = { rejected.incrementAndGet() }, work = { rejected.incrementAndGet() })
+            assertEquals(CaptureControlMailbox.Admission.FULL, probeNormalAdmission())
+            val mainTurn = FutureTask {
+                service.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+                service.onLowMemory()
+            }
+            check(Handler(Looper.getMainLooper()).post(mainTurn))
+            ShadowLooper.idleMainLooper()
+            mainTurn.get(8, TimeUnit.SECONDS)
+            assertFalse("Memory callbacks blocked Main until the writer was released", writerGate.isDone)
+            assertCaptureIntact()
+            assertEquals(64L, completed.count)
+            assertEquals(CaptureControlMailbox.Admission.FULL, probeNormalAdmission())
+        }
+        packet.allowSecond.countDown()
+        assertTrue(completed.await(8, TimeUnit.SECONDS))
+        assertTrue(packet.thirdEntered.await(8, TimeUnit.SECONDS))
+        val looping = field(service, "loopingAudioChunkStore") as PersistentAudioChunkStore
+        awaitCaptureWriter(handler, "PCM returned after memory pressure did not reach the buffer") {
+            looping.countFilledBytes() == expectedBytes.toLong()
+        }
+        assertCaptureIntact()
+        assertEquals(0, rejected.get())
+        assertEquals(feedback, AppFeedbackCenter.events.value)
+        assertTrue(captureHistory(service.noBackupFilesDir).isEmpty())
+    }
+
+    private fun withCaptureWriterHeld(handler: Handler, action: (FutureTask<Unit>) -> Unit) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val gate = FutureTask<Unit> {
+            entered.countDown()
+            check(release.await(8, TimeUnit.SECONDS))
+        }
+        check(handler.post(gate))
+        try {
+            assertTrue(entered.await(8, TimeUnit.SECONDS))
+            action(gate)
+        } finally {
+            release.countDown()
+            gate.get(8, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun awaitCaptureWriter(handler: Handler, message: String, reached: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!reached()) {
+            check(System.nanoTime() < deadline) { message }
+            fence(handler)
         }
     }
 
