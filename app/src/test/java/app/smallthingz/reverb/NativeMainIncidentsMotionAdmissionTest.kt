@@ -16,12 +16,18 @@ import androidx.lifecycle.LifecycleRegistry
 import app.smallthingz.reverb.nativeui.NativeIncidentsScreenView
 import app.smallthingz.reverb.nativeui.NativeWindowTextAccessibilityOwner
 import app.smallthingz.reverb.nativeui.ReverbViewEnvironment
+import java.time.Duration
 import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,7 +37,10 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowSystemClock
 import smallthingz.ui.MotionDurationScale
+import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.reverb.ReverbIncidentsContentView
 import smallthingz.ui.reverb.ReverbPalette
@@ -192,12 +201,81 @@ class NativeMainIncidentsMotionAdmissionTest {
             assertFalse(main.admitsSurfaceInput(panel))
         }
         override fun close() {
-            try { main.close() } finally {
-                try { scope.cancel() } finally {
-                    lifecycle.currentState = Lifecycle.State.DESTROYED
-                    activity.pause().stop().destroy()
+            var failure: Throwable? = null
+            fun retire(action: () -> Unit) {
+                try { action() } catch (error: Throwable) {
+                    val first = failure
+                    if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
                 }
             }
+            val fixtureJob = checkNotNull(scope.coroutineContext[Job])
+            var sheetJob: Job? = null
+            // Main.close clears pointerContent/clearSheet. Retain the exact independent
+            // dialog lifetime first; the fixture scope does not parent this runtime's Job.
+            retire {
+                sheetJob = screen.pointerContent?.let(::clearSheet)?.let { sheet ->
+                    val dialog = field(sheet, "dialog") as NativeActionSheet
+                    checkNotNull(dialog.contentContext.runtime.scope.coroutineContext[Job])
+                }
+            }
+            val paused = ShadowChoreographer.isPaused()
+            val frameDelay = ShadowChoreographer.getFrameDelay()
+            try {
+                retire { ShadowChoreographer.setPaused(true) }
+                retire { ShadowChoreographer.setFrameDelay(Duration.ofMillis(16)) }
+                retire(main::close) // The real disposal path must cancel the sheet runtime.
+                retire {
+                    sheetJob?.let { job ->
+                        assertTrue("Main.close must initiate owned Clear sheet cancellation: $job", job.isCancelled)
+                    }
+                }
+                retire { scope.cancel() }
+                retire { lifecycle.currentState = Lifecycle.State.DESTROYED }
+                retire { activity.pause() }
+                retire { activity.stop() }
+                retire { activity.destroy() }
+                retire {
+                    awaitRetiredJobs(listOf("fixture" to fixtureJob) +
+                        listOfNotNull(sheetJob?.let { "Clear sheet runtime" to it }))
+                }
+            } finally {
+                retire { ShadowChoreographer.setFrameDelay(frameDelay) }
+                retire { ShadowChoreographer.setPaused(paused) }
+            }
+            failure?.let { throw it }
+        }
+
+        private fun awaitRetiredJobs(jobs: List<Pair<String, Job>>) {
+            fun diagnostic() = jobs.joinToString { (name, job) ->
+                "$name=$job children=${job.children.toList()}"
+            }
+            val mainLooper = shadowOf(Looper.getMainLooper())
+            fun platformFrame() {
+                // Pump the real window clock, not this fixture's independent panel clock.
+                ShadowSystemClock.advanceBy(Duration.ofMillis(16))
+                repeat(128) {
+                    if (mainLooper.isIdle) return
+                    mainLooper.runOneTask()
+                }
+                assertTrue("Main did not quiesce during fixture retirement; ${diagnostic()}", mainLooper.isIdle)
+            }
+            try {
+                runBlocking {
+                    withTimeout(5_000) {
+                        do {
+                            platformFrame()
+                            delay(1) // Let admitted background work deliver its terminal continuation.
+                        } while (jobs.any { (_, job) -> !job.isCompleted })
+                        // Completion can precede the queued dispatcher/frame callback's tail.
+                        // Drain one further platform frame before Robolectric resets its queues.
+                        platformFrame()
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                throw AssertionError("Fixture owners did not retire; ${diagnostic()}", timeout)
+            }
+            assertTrue("Fixture owners must be terminal; ${diagnostic()}",
+                jobs.all { (_, job) -> job.isCompleted })
         }
     }
 
