@@ -65,7 +65,8 @@ unsigned APK produced by F-Droid job 16753289709 yields a byte-identical APK wit
 
 ## Screenshot refresh: 29 November 2026
 
-The current README and F-Droid gallery replace the September set with full-screen captures
+On 17 November 2026, commit `6d989fcc6f821b8351d7001fb8acc87b6d43f45a` refreshed the PNG gallery.
+The current README and F-Droid gallery replace that PNG set with full-screen captures
 from the installed normal Reverb 0.1.3-rc5 app (`app.smallthingz.reverb`). The images retain
 their native 1080 × 2400 dimensions and are compressed as JPEGs. They show Capture,
 saved recordings in Library, buffer range selection/export, and Settings, using the
