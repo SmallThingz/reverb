@@ -78,8 +78,18 @@ private fun decodeRecordingWaveformBytes(data: String): ByteArray? {
     return bytes
 }
 
-internal fun isValidRecordingWaveformData(data: String): Boolean =
-    decodeRecordingWaveformBytes(data) != null
+internal fun isValidRecordingWaveformData(data: String): Boolean {
+    if (data.length != RECORDING_WAVEFORM_ENCODED_LENGTH) return false
+    // At this exact unpadded length, the basic Base64 alphabet always decodes to the
+    // required bucket count. The decoder also accepts unused bits in the final sextet.
+    for (index in data.indices) {
+        when (data[index]) {
+            in 'A'..'Z', in 'a'..'z', in '0'..'9', '+', '/' -> Unit
+            else -> return false
+        }
+    }
+    return true
+}
 
 internal fun decodeRecordingWaveform(data: String): FloatArray? {
     val bytes = decodeRecordingWaveformBytes(data) ?: return null

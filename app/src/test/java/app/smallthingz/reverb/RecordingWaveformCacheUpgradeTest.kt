@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import com.sun.management.ThreadMXBean
+import java.lang.management.ManagementFactory
 import java.util.Base64
 import java.util.Random
 import org.junit.Assert.assertEquals
@@ -7,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class RecordingWaveformCacheUpgradeTest {
@@ -48,6 +51,39 @@ class RecordingWaveformCacheUpgradeTest {
             assertEmptyCache(mergeObservedRecording(cached, source, 20L))
             assertEmptyCache(rebindRecordingWaveformCache(cached, movedTarget(source)))
         }
+    }
+
+    @Test
+    fun fixedLengthValidationAgreesWithBasicDecoderOnAlphabetAndTail() {
+        val encoder = Base64.getEncoder().withoutPadding()
+        val decoder = Base64.getDecoder()
+        val encoded = encoder.encodeToString(ByteArray(RANGE_WAVEFORM_DETAIL_BUCKETS))
+        val characterValues = (0..255) + listOf(0x100, 0xff21)
+        for (index in (0..3) + (encoded.length - 4 until encoded.length)) {
+            for (value in characterValues) {
+                val candidate = encoded.replaceRange(index, index + 1, value.toChar().toString())
+                val acceptedByDecoder =
+                    runCatching { decoder.decode(candidate).size == RANGE_WAVEFORM_DETAIL_BUCKETS }.getOrDefault(false)
+                assertEquals("character $value at $index", acceptedByDecoder, isValidRecordingWaveformData(candidate))
+            }
+        }
+    }
+
+    @Test
+    fun validatingCachedWaveformsDoesNotAllocateDecodedBuffers() {
+        val bean = ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)
+        assumeTrue("Host JVM must report thread allocations", bean?.isThreadAllocatedMemoryEnabled == true)
+        val allocations = checkNotNull(bean)
+        val encoded = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { it % 17 / 16f })
+        repeat(64) { assertTrue(isValidRecordingWaveformData(encoded)) }
+        val count = 128
+        var accepted = 0
+        val before = allocations.currentThreadAllocatedBytes
+        repeat(count) { if (isValidRecordingWaveformData(encoded)) accepted++ }
+        val allocated = allocations.currentThreadAllocatedBytes - before
+        assertEquals(count, accepted)
+        // Leave room for incidental JVM allocations while detecting one decoded array per check.
+        assertTrue("Allocated $allocated bytes for $count validations", allocated in 0L until count * 32L)
     }
 
     @Test
