@@ -980,7 +980,7 @@ internal fun recoverDurableSavePublication(
         }
         RecordingStorageType.DOCUMENT -> {
             val observed = readStableDocumentPublicationObservation(context, target.directoryId.toUri(),
-                requireNotNull(target.uri), target.displayName, expected.providerIdentity)
+                requireNotNull(target.uri), target.displayName, expected.providerIdentity, allowNativeRevisionDrift = true)
             if (documentPublicationMatchesExpected(target.displayName, expected, observed?.state)) {
                 return target.copy(id = requireNotNull(observed).uri.toString(), uri = observed.uri, staging = false,
                     publishedIdentity = requireNotNull(observed.state.fingerprint.providerIdentity))
@@ -1007,7 +1007,7 @@ private fun requireCurrentOutputFingerprint(
         onFailure = { observationFailure = it },
     ) ?: throw (observationFailure as? IOException
         ?: IOException("Unable to bind output staging to a stable object", observationFailure))
-    if (!stableOutputFingerprintMatches(target.storageType, expectedFingerprint, current)) {
+    if (!verifiedSaveOutputFingerprintMatches(target.storageType, expectedFingerprint, current)) {
         throw IOException("Output staging changed after verification")
     }
 }
@@ -1073,12 +1073,13 @@ private fun readStableMediaStorePublicationObservation(
     onUnstable: (String) -> Unit = {},
 ): MediaStorePublicationObservation? {
     // Clearing IS_PENDING can trigger provider metadata scanning. Retry only observation,
-    // never update/create. Each accepted attempt still reads the entire payload with stable
-    // provider and descriptor revisions; this is not permission to accept a changing object.
+    // never update/create. Every accepted attempt still reads the entire payload and proves
+    // provider identity and the published name/state. Native metadata only controls cache reuse.
     repeat(3) {
         val before = queryMediaStorePublicationMetadata(context, uri)
         if (before == null) { onUnstable("metadata before payload unavailable"); return@repeat }
-        val fingerprint = readStableOutputFingerprint(context, RecordingStorageType.MEDIASTORE, uri.toString())
+        val fingerprint = readStableOutputFingerprint(context, RecordingStorageType.MEDIASTORE, uri.toString(),
+            allowNativeRevisionDrift = true)
         if (fingerprint == null) { onUnstable("payload identity/content observation unstable or unavailable"); return@repeat }
         val after = queryMediaStorePublicationMetadata(context, uri)
         if (after == null) { onUnstable("metadata after payload unavailable"); return@repeat }
@@ -1467,6 +1468,7 @@ private fun readStableDocumentPublicationObservation(
     sourceUri: Uri,
     finalDisplayName: String,
     preferredIdentity: String? = null,
+    allowNativeRevisionDrift: Boolean = false,
 ): ObservedDocumentPublication? {
     fun candidate(): DocumentTreeEntry? = queryDocumentTreeEntries(context, treeUri)
         .singleOrNull { entry -> entry.isFile && entry.name == finalDisplayName }
@@ -1477,6 +1479,7 @@ private fun readStableDocumentPublicationObservation(
         RecordingStorageType.DOCUMENT,
         before.uri.toString(),
         preferredIdentity,
+        allowNativeRevisionDrift = allowNativeRevisionDrift,
     ) ?: return null
     val after = candidate() ?: return null
     if (before.uri != after.uri) return null
@@ -1567,7 +1570,8 @@ private fun finalizeDocumentOutputTarget(
     val renamedUri = treeScopedDirectRenamedUri ?: run {
         val failure = requireNotNull(renameFailure)
         val observed = runCatching {
-            readStableDocumentPublicationObservation(context, treeUri, sourceUri, finalName, expectedFingerprint.providerIdentity)
+            readStableDocumentPublicationObservation(context, treeUri, sourceUri, finalName,
+                expectedFingerprint.providerIdentity, allowNativeRevisionDrift = true)
         }.onFailure { error ->
             Log.w(TAG, "Unable to resolve ambiguous document publication $sourceUri", error)
         }.getOrNull()
@@ -1594,6 +1598,7 @@ private fun finalizeDocumentOutputTarget(
     val published = recoveredPublication?.state?.fingerprint
         ?: readStableOutputFingerprint(
             context, RecordingStorageType.DOCUMENT, renamedUri.toString(), expectedFingerprint.providerIdentity,
+            allowNativeRevisionDrift = true,
         )
     if (published == null) {
         // renameDocument() already returned a publication URI. If later provider reads lose
@@ -1693,11 +1698,11 @@ fun buildRecordingEntity(
     durationMillis: Long,
     codecSummary: String,
     knownSizeBytes: Long? = null,
+    knownIdentity: String? = null,
 ): RecordingEntity {
     val sizeBytes = knownSizeBytes?.takeIf { it > 0L } ?: resolveOutputTargetSize(context, target)
-    // Publication already proved the exact object. A later path/URI lookup can race replacement;
-    // never let that second observation retarget the just-published catalog row.
-    val identity = recordingIdentityForPublishedTarget(target) {
+    // Keep the identity already proved by verification or publication through later I/O.
+    val identity = knownIdentity ?: recordingIdentityForPublishedTarget(target) {
         when (target.storageType) {
             RecordingStorageType.FILE -> target.file?.let(::resolveFileIdentity).orEmpty()
             RecordingStorageType.DOCUMENT,
@@ -2470,6 +2475,7 @@ fun copyRecordingToDirectory(
             resolvedTarget.stagingIdentity,
             reuseVerifiedProviderRevision = false,
             expectedByteCount = copiedBytes,
+            allowNativeRevisionDrift = true,
         ) ?: throw IOException("Unable to bind copied recording to a stable output object")
         if (!stagingFingerprintMatchesCreatedObject(resolvedTarget, targetFingerprint)) {
             throw IOException("Copied recording no longer matches the created staging object")
@@ -2866,7 +2872,7 @@ internal fun verifyWavOutputTargetAndDigest(
         RecordingStorageType.MEDIASTORE,
         -> {
             val verified = verifyProviderOutputRead(context, target.storageType, requireNotNull(target.uri),
-                target.stagingIdentity, retryNativeInstability = true, checkActive = checkCancelled,
+                target.stagingIdentity, allowNativeRevisionDrift = true, checkActive = checkCancelled,
             ) { source, _ ->
                 verifyWavOutputStreamAndDigest(
                     input = source,
@@ -2878,7 +2884,7 @@ internal fun verifyWavOutputTargetAndDigest(
                     checkCancelled = checkCancelled,
                 )
             }
-            providerRevision = verified.nativeBefore
+            providerRevision = verified.reusableRevision
             verified.fingerprint
         }
     }
@@ -4382,12 +4388,14 @@ internal fun mediaStoreRenameObservationMatchesExpected(
 internal fun readStableMediaStoreRenameObservation(
     context: Context,
     uri: Uri,
+    allowNativeRevisionDrift: Boolean = false,
 ): MediaStoreRenameObservation? {
     val beforeName = queryContentDisplayName(context, uri)?.takeIf { it.isNotBlank() } ?: return null
     val fingerprint = readStableOutputFingerprint(
         context,
         RecordingStorageType.MEDIASTORE,
         uri.toString(),
+        allowNativeRevisionDrift = allowNativeRevisionDrift,
     ) ?: return null
     val afterName = queryContentDisplayName(context, uri)?.takeIf { it.isNotBlank() } ?: return null
     if (beforeName != afterName) return null
@@ -4434,7 +4442,7 @@ private fun renameMediaStoreRecording(
             // provider may even report zero rows after doing so. Re-observe the exact selected
             // object and accept only a byte-identical same-object result under the requested name.
             val observed = verifyProviderRenamePostcondition(recording.id) {
-                readStableMediaStoreRenameObservation(context, uri)
+                readStableMediaStoreRenameObservation(context, uri, allowNativeRevisionDrift = true)
             }
             if (mediaStoreRenameObservationMatchesExpected(
                     expectedDisplayName = uniqueName,
@@ -4603,6 +4611,7 @@ private fun renameDocumentRecording(
                     sourceUri = sourceUri,
                     finalDisplayName = uniqueName,
                     preferredIdentity = recording.fileIdentity,
+                    allowNativeRevisionDrift = true,
                 )
             }.onFailure { error ->
                 Log.w(TAG, "Unable to resolve ambiguous document rename $sourceUri", error)
@@ -4698,6 +4707,7 @@ internal data class NewlyCreatedOutputObservation(
     val isFile: Boolean,
     val pending: Boolean?,
     val directoryMatches: Boolean,
+    val providerIdentity: String = "",
 )
 
 internal fun newlyCreatedOutputMayBeWritten(
@@ -4804,12 +4814,12 @@ private fun requireWritableStagingTargetStillEmpty(
         RecordingStorageType.DOCUMENT,
         RecordingStorageType.MEDIASTORE,
         -> if (target.stagingIdentity.isNotBlank()) {
-            val current = resolveProviderRecordingIdentity(
-                context,
-                target.storageType,
-                requireNotNull(target.uri),
-                target.stagingIdentity,
-            )
+            val current = if (target.storageType == RecordingStorageType.MEDIASTORE) {
+                observation?.providerIdentity.orEmpty()
+            } else {
+                resolveProviderRecordingIdentity(context, target.storageType, requireNotNull(target.uri),
+                    target.stagingIdentity)
+            }
             if (!sameProviderObjectAcrossMutation(target.stagingIdentity, current)) {
                 throw IOException("Output staging provider identity changed before write: ${target.id}")
             }
@@ -4821,13 +4831,15 @@ private fun queryCreatedMediaStoreOutput(
     context: Context,
     uri: Uri,
 ): NewlyCreatedOutputObservation? {
+    val useGeneration = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val projection = arrayOf(
         MediaStore.MediaColumns.DISPLAY_NAME,
         MediaStore.MediaColumns.MIME_TYPE,
         MediaStore.MediaColumns.SIZE,
         MediaStore.MediaColumns.IS_PENDING,
         MediaStore.MediaColumns.RELATIVE_PATH,
-    )
+        MediaStore.MediaColumns.DATE_MODIFIED,
+    ).let { if (useGeneration) it + MediaStore.MediaColumns.GENERATION_MODIFIED else it }
     val cursor = try {
         context.contentResolver.query(uri, projection, null, null, null)
     } catch (error: Exception) {
@@ -4840,8 +4852,14 @@ private fun queryCreatedMediaStoreOutput(
         val sizeIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
         val pendingIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)
         val pathIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
+        val modifiedIndex = rows.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+        val generationIndex = if (useGeneration) {
+            rows.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)
+        } else -1
         val mimeType = if (rows.isNull(mimeIndex)) null else rows.getString(mimeIndex)
         val reportedSize = if (rows.isNull(sizeIndex)) -1L else rows.getLong(sizeIndex)
+        val modifiedKnown = modifiedIndex >= 0 && !rows.isNull(modifiedIndex)
+        val generationKnown = generationIndex >= 0 && !rows.isNull(generationIndex)
         NewlyCreatedOutputObservation(
             displayName = if (rows.isNull(nameIndex)) null else rows.getString(nameIndex),
             sizeBytes = reportedSize.coerceAtLeast(0L),
@@ -4849,6 +4867,16 @@ private fun queryCreatedMediaStoreOutput(
             isFile = !mimeType.isNullOrBlank(),
             pending = if (rows.isNull(pendingIndex)) null else rows.getInt(pendingIndex) != 0,
             directoryMatches = !rows.isNull(pathIndex) && rows.getString(pathIndex) == MEDIA_STORE_RELATIVE_PATH,
+            // Keep the exact row's revision with the staging metadata at this handoff.
+            providerIdentity = mediaStoreProviderIdentityFromMetadata(
+                id = uri.toString(),
+                sizeKnown = reportedSize >= 0L,
+                sizeBytes = reportedSize,
+                modifiedKnown = modifiedKnown,
+                modifiedSeconds = if (modifiedKnown) rows.getLong(modifiedIndex) else 0L,
+                generationKnown = generationKnown,
+                generationModified = if (generationKnown) rows.getLong(generationIndex) else 0L,
+            ),
         )
     }
 }
@@ -4894,7 +4922,7 @@ private fun createMediaStoreOutputTarget(
         uri = uri,
         staging = true,
         stagingDisplayName = stagingName,
-        stagingIdentity = resolveProviderRecordingIdentity(context, RecordingStorageType.MEDIASTORE, uri),
+        stagingIdentity = observation?.providerIdentity.orEmpty(),
     )
 }
 

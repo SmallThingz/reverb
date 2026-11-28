@@ -34,6 +34,7 @@ class JournalHostIoShadow {
         private val fdNumber = FileDescriptor::class.java.getDeclaredField("fd").apply { isAccessible = true }
         var failDirectorySyncs: Int = 0
         var directorySyncAttempts: Int = 0
+        var beforeFstat: (FileDescriptor) -> Unit = {}
         val outstandingOwners: Int get() = synchronized(owners) { owners.size }
 
         private fun owned(path: Path): Path {
@@ -43,7 +44,10 @@ class JournalHostIoShadow {
         }
 
         @JvmStatic @Implementation fun lstat(path: String): StructStat = ServiceStateOsShadow.lstat(path)
-        @JvmStatic @Implementation fun fstat(descriptor: FileDescriptor): StructStat = ServiceStateOsShadow.fstat(descriptor)
+        @JvmStatic @Implementation fun fstat(descriptor: FileDescriptor): StructStat {
+            beforeFstat(descriptor)
+            return ServiceStateOsShadow.fstat(descriptor)
+        }
 
         @JvmStatic @Implementation fun dup(source: FileDescriptor): FileDescriptor {
             val before = fstat(source)
@@ -123,6 +127,7 @@ class JournalHostIoShadow {
 
         fun reset() {
             check(outstandingOwners == 0) { "Journal descriptor owner leaked" }
+            beforeFstat = {}
             failDirectorySyncs = 0
             directorySyncAttempts = 0
         }

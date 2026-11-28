@@ -394,25 +394,61 @@ private fun removePublishedDocumentSaveSuppression(
 ): Boolean {
     val selected = pendingOutputCleanupRawEntries(context, target.id)
     if (selected.isEmpty()) return true
-    if (publishedProviderSaveSuppressionEntries(selected, target.storageType, target.id, fingerprint.digest) == null) return false
-    val uri = target.uri ?: return false
-    if (uri.toString() != target.id || !documentRecordingBelongsToTree(target.id, target.directoryId)) return false
+    val proof = readPublishedSaveCompletionProof(context, target, fingerprint, selected) ?: return false
+    val current = target.copy(publishedIdentity = requireNotNull(proof.fingerprint.providerIdentity))
+    return proof.retireSuppression(context, current)
+}
 
-    // Re-read every byte from the current provider object, including when it is delivered through a pipe.
-    val current = readStableOutputFingerprint(context, target.storageType, target.id, target.publishedIdentity,
-        expectedByteCount = fingerprint.digest.byteCount)
-    if (current == null || !stableOutputFingerprintMatches(target.storageType, fingerprint, current)) return false
-    val metadata = resolveProviderCatalogObservation(context, target.storageType, uri, target.publishedIdentity)
-    if (metadata == null || metadata.displayName != target.displayName ||
-        !providerRecordingIdentityMatches(target.publishedIdentity, metadata.identity)
-    ) return false
-
-    return synchronized(outputCleanupJournalLock) {
-        // The provider read ran outside the journal lock. Retire only this unchanged, suppression-only receipt.
-        val entries = pendingOutputCleanupEntriesLocked(context)
-        if (pendingOutputCleanupRawEntriesForId(entries, target.id) != selected) return@synchronized false
-        writePendingOutputCleanupEntriesLocked(context, entries - selected)
+internal class PublishedSaveCompletionProof(
+    val fingerprint: StableOutputFingerprint,
+    private val documentSuppression: Set<String>?,
+) {
+    fun retireSuppression(context: Context, target: RecordingOutputTarget): Boolean {
+        val selected = documentSuppression ?: return removePublishedMediaStoreSaveSuppression(context, target, fingerprint)
+        if (target.staging || !providerRecordingIdentityMatches(target.publishedIdentity, fingerprint.providerIdentity.orEmpty())) {
+            return false
+        }
+        return synchronized(outputCleanupJournalLock) {
+            val entries = pendingOutputCleanupEntriesLocked(context)
+            if (pendingOutputCleanupRawEntriesForId(entries, target.id) != selected) return@synchronized false
+            writePendingOutputCleanupEntriesLocked(context, entries - selected)
+        }
     }
+}
+
+/** Snapshot the suppression record before the single fresh read used for terminal save proof. */
+internal fun readPublishedSaveCompletionProof(
+    context: Context,
+    target: RecordingOutputTarget,
+    expected: StableOutputFingerprint,
+): PublishedSaveCompletionProof? = readPublishedSaveCompletionProof(context, target, expected,
+    if (target.storageType == RecordingStorageType.DOCUMENT) pendingOutputCleanupRawEntries(context, target.id) else null)
+
+private fun readPublishedSaveCompletionProof(
+    context: Context,
+    target: RecordingOutputTarget,
+    expected: StableOutputFingerprint,
+    documentSuppression: Set<String>?,
+): PublishedSaveCompletionProof? {
+    if (documentSuppression != null &&
+        publishedProviderSaveSuppressionEntries(documentSuppression, target.storageType, target.id, expected.digest) == null
+    ) return null
+
+    val current = readStableOutputFingerprint(context, target.storageType, target.id, expected.providerIdentity,
+        expectedByteCount = expected.digest.byteCount, allowNativeRevisionDrift = true)
+    if (current == null || !verifiedSaveOutputFingerprintMatches(target.storageType, expected, current)) return null
+    if (!documentSuppression.isNullOrEmpty()) {
+        val uri = target.uri ?: return null
+        if (target.staging || uri.toString() != target.id || !documentRecordingBelongsToTree(target.id, target.directoryId)) {
+            return null
+        }
+        val identity = current.providerIdentity ?: return null
+        val metadata = resolveProviderCatalogObservation(context, target.storageType, uri, identity)
+        if (metadata == null || metadata.displayName != target.displayName ||
+            !providerRecordingIdentityMatches(identity, metadata.identity)
+        ) return null
+    }
+    return PublishedSaveCompletionProof(current, documentSuppression)
 }
 
 internal fun verifiedExportStagingRecordMatches(
@@ -482,6 +518,22 @@ internal fun stableOutputFingerprintMatches(
             actual.providerIdentity?.let { providerRecordingIdentityMatches(expectedIdentity, it) } == true
         }
     }
+}
+
+/** A new ctime is an updated revision of this known document object, only with matching full bytes. */
+internal fun verifiedSaveOutputFingerprintMatches(
+    storageType: RecordingStorageType,
+    expected: StableOutputFingerprint,
+    actual: StableOutputFingerprint,
+): Boolean = stableOutputFingerprintMatches(storageType, expected, actual) ||
+    (storageType == RecordingStorageType.DOCUMENT && copyDigestMatches(expected.digest, actual.digest) &&
+        sameDocumentOutputObjectAndSize(expected.providerIdentity, actual.providerIdentity))
+
+private fun sameDocumentOutputObjectAndSize(before: String?, after: String?): Boolean {
+    val first = before?.let(::parseDocumentNativeIdentity) ?: return false
+    val second = after?.let(::parseDocumentNativeIdentity) ?: return false
+    return first.id == second.id && first.device == second.device && first.inode == second.inode &&
+        first.sizeBytes == second.sizeBytes
 }
 
 internal fun requireVerifiedOutputRecoveryMarker(
@@ -911,6 +963,7 @@ internal fun readStableOutputFingerprint(
     reuseVerifiedProviderRevision: Boolean = false,
     requiredProviderObject: ProviderPayloadRevision? = null,
     expectedByteCount: Long? = null,
+    allowNativeRevisionDrift: Boolean = false,
     onFailure: (Throwable) -> Unit = {},
 ): StableOutputFingerprint? = runCatching {
     require(expectedByteCount == null || !reuseVerifiedProviderRevision)
@@ -922,15 +975,15 @@ internal fun readStableOutputFingerprint(
             val verified = verifyProviderOutputRead(context, storageType, id.toUri(), preferredIdentity,
                 reuseVerifiedProviderRevision = reuseVerifiedProviderRevision,
                 requiredProviderObject = requiredProviderObject,
-                // Only the live staging recheck opts in. Generic/destructive reads and
-                // empty-output cleanup must continue to require one stable observation.
-                retryNativeInstability = reuseVerifiedProviderRevision && requiredProviderObject == null,
+                // Ordinary publication uses fresh content proof. Generic/destructive reads
+                // and required-object cleanup keep the strict native revision guard.
+                allowNativeRevisionDrift = allowNativeRevisionDrift || reuseVerifiedProviderRevision,
             ) { source, retryByteCount ->
                 val exactByteCount = retryByteCount ?: expectedByteCount
                 if (exactByteCount == null) sha256(source) else sha256Exact(source, exactByteCount)
             }
             // The descriptor must also close successfully before the proof can be reused.
-            VerifiedProviderDigestCache.remember(storageType, id, verified.fingerprint, verified.nativeBefore)
+            VerifiedProviderDigestCache.remember(storageType, id, verified.fingerprint, verified.reusableRevision)
             verified.fingerprint
         }
     }
@@ -938,11 +991,10 @@ internal fun readStableOutputFingerprint(
 
 internal data class ProviderOutputVerification(
     val fingerprint: StableOutputFingerprint,
-    val nativeBefore: ProviderPayloadRevision?,
-    val nativeAfter: ProviderPayloadRevision?,
+    val reusableRevision: ProviderPayloadRevision?,
 )
 
-/** A retry starts from byte zero and must independently stabilize the same provider and native object. */
+/** Unstable optional native metadata prevents cache reuse. Known object changes still invalidate the proof. */
 internal fun verifyProviderOutputRead(
     context: Context,
     storageType: RecordingStorageType,
@@ -950,67 +1002,79 @@ internal fun verifyProviderOutputRead(
     preferredIdentity: String?,
     reuseVerifiedProviderRevision: Boolean = false,
     requiredProviderObject: ProviderPayloadRevision? = null,
-    retryNativeInstability: Boolean = false,
+    allowNativeRevisionDrift: Boolean = false,
     checkActive: () -> Unit = {},
     readDigest: (InputStream, Long?) -> CopyDigest,
 ): ProviderOutputVerification {
-    fun observe(previous: ProviderOutputVerification? = null): ProviderOutputVerification {
-        checkActive()
-        val previousIdentity = previous?.fingerprint?.providerIdentity
-        val before = resolveProviderRecordingIdentity(context, storageType, uri, previousIdentity ?: preferredIdentity)
-            .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
-        if (previousIdentity != null && !providerRecordingIdentityMatches(previousIdentity, before)) {
-            throw IOException("Exported provider identity changed before re-verification")
+    checkActive()
+    val before = resolveProviderRecordingIdentity(context, storageType, uri, preferredIdentity)
+        .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
+    val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
+        ?: throw IOException("Unable to reopen exported recording")
+    val input = openChildOrCloseOwner(descriptor) { ParcelFileDescriptor.AutoCloseInputStream(it) }
+    return input.use { source ->
+        val allowDocumentRevisionDrift = storageType == RecordingStorageType.DOCUMENT &&
+            allowNativeRevisionDrift && requiredProviderObject == null
+        fun identityMatches(observed: String): Boolean = providerRecordingIdentityMatches(before, observed) ||
+            (allowDocumentRevisionDrift && sameDocumentOutputObjectAndSize(before, observed))
+        fun descriptorMatches(identity: String, native: ProviderPayloadRevision?): Boolean {
+            val document = if (allowDocumentRevisionDrift) parseDocumentNativeIdentity(identity) else null
+            return if (document == null) providerDescriptorMatchesIdentity(identity, source.fd)
+            else native != null && document.device == native.device && document.inode == native.inode &&
+                document.sizeBytes == native.sizeBytes
         }
-        val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("Unable to reopen exported recording")
-        val input = openChildOrCloseOwner(descriptor) { ParcelFileDescriptor.AutoCloseInputStream(it) }
-        return input.use { source ->
-            val afterOpen = resolveProviderRecordingIdentity(context, storageType, uri, before)
-            if (!providerRecordingIdentityMatches(before, afterOpen) ||
-                !providerDescriptorMatchesIdentity(before, source.fd)
-            ) throw IOException("Exported provider object changed while opening verification")
 
-            val nativeBefore = nativeProviderPayloadRevision(source.fd)
-            val required = previous?.nativeBefore ?: requiredProviderObject
-            if (required != null && !providerPayloadObjectMatches(required, nativeBefore)) {
-                throw providerDescriptorChange(required, nativeBefore, "before verification")
-            }
-            val cached = if (previous == null && reuseVerifiedProviderRevision) {
-                VerifiedProviderDigestCache.read(storageType, uri.toString(), before, nativeBefore)
-            } else null
-            val digest = cached ?: readDigest(source, previous?.fingerprint?.digest?.byteCount)
-            if (previous != null && !copyDigestMatches(previous.fingerprint.digest, digest)) {
-                throw IOException("Exported provider payload changed during re-verification")
-            }
+        val afterOpen = resolveProviderRecordingIdentity(context, storageType, uri, before)
+        if (!identityMatches(afterOpen)) {
+            throw IOException("Exported provider object changed while opening verification")
+        }
+        val nativeBefore = nativeProviderPayloadRevision(source.fd)
+        if (!descriptorMatches(afterOpen, nativeBefore)) {
+            throw IOException("Exported provider object changed while opening verification")
+        }
+        if (requiredProviderObject != null && !providerPayloadObjectMatches(requiredProviderObject, nativeBefore)) {
+            throw providerDescriptorChange(requiredProviderObject, nativeBefore, "before verification")
+        }
+        fun finish(digest: CopyDigest, phase: String, completedPayloadRead: Boolean = true): ProviderOutputVerification {
             val afterRead = resolveProviderRecordingIdentity(context, storageType, uri, before)
-            if (!providerReadRemainsStable(before, afterOpen, afterRead) ||
-                !providerDescriptorMatchesIdentity(before, source.fd)
-            ) throw IOException("Exported provider object changed while verifying")
-
-            ProviderOutputVerification(StableOutputFingerprint(digest, fileKey = null, providerIdentity = before),
-                nativeBefore, nativeProviderPayloadRevision(source.fd))
+            if (!identityMatches(afterRead)) {
+                throw IOException("Exported provider object changed $phase")
+            }
+            val nativeAfter = nativeProviderPayloadRevision(source.fd)
+            if (!descriptorMatches(afterRead, nativeAfter)) {
+                throw IOException("Exported provider object changed $phase")
+            }
+            // Opening geometry corroborated the bytes we read. A different positive
+            // closing length on that same object disproves this completed payload.
+            if (completedPayloadRead && nativeBefore != null && nativeAfter != null &&
+                nativeBefore.device == nativeAfter.device && nativeBefore.inode == nativeAfter.inode &&
+                nativeBefore.sizeBytes == digest.byteCount && nativeAfter.sizeBytes > 0L &&
+                nativeAfter.sizeBytes != digest.byteCount
+            ) throw providerDescriptorChange(nativeBefore, nativeAfter, phase)
+            if (nativeBefore != null && nativeBefore != nativeAfter &&
+                (!allowNativeRevisionDrift || requiredProviderObject != null)
+            ) throw providerDescriptorChange(nativeBefore, nativeAfter, phase)
+            val providerRevisionStayedExact = providerReadRemainsStable(before, afterOpen, afterRead)
+            val reusableRevision = nativeBefore.takeIf { it == nativeAfter && providerRevisionStayedExact }
+            val identity = if (providerRevisionStayedExact) before else afterRead
+            return ProviderOutputVerification(StableOutputFingerprint(digest, fileKey = null, providerIdentity = identity),
+                reusableRevision)
         }
-    }
 
-    val first = observe()
-    val nativeBefore = first.nativeBefore ?: return first
-    if (nativeBefore == first.nativeAfter) return first
-    val firstFailure = providerDescriptorChange(nativeBefore, first.nativeAfter, "while verifying")
-    if (!retryNativeInstability || requiredProviderObject != null || nativeBefore.sizeBytes != first.fingerprint.digest.byteCount ||
-        (first.nativeAfter != null && !providerPayloadObjectMatches(nativeBefore, first.nativeAfter))
-    ) throw firstFailure
+        val cached = if (reuseVerifiedProviderRevision) {
+            VerifiedProviderDigestCache.read(storageType, uri.toString(), before, nativeBefore)
+        } else null
+        if (cached == null) return@use finish(readDigest(source, null), "while verifying")
+        val cachedProof = finish(cached, "while checking cached verification", completedPayloadRead = false)
+        if (cachedProof.reusableRevision != null) return@use cachedProof
 
-    return try {
-        val second = observe(first)
-        val retryBefore = checkNotNull(second.nativeBefore)
-        if (retryBefore != second.nativeAfter) {
-            throw providerDescriptorChange(retryBefore, second.nativeAfter, "during re-verification")
+        // The open descriptor has not consumed any bytes. If a cache hit lost its native
+        // proof, verify its full contents from byte zero on that same descriptor.
+        val digest = readDigest(source, cached.byteCount)
+        if (!copyDigestMatches(cached, digest)) {
+            throw IOException("Exported provider payload changed during re-verification")
         }
-        second
-    } catch (failure: Exception) {
-        failure.addSuppressed(firstFailure)
-        throw failure
+        finish(digest, "during re-verification").copy(reusableRevision = null)
     }
 }
 

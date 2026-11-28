@@ -112,6 +112,34 @@ class ProviderPublicationBoundaryTest {
         }
     }
 
+    @Config(shadows = [VerificationStatShadow::class])
+    @Test fun ambiguousMediaStoreRenameRebindsVerifiedBytesWhenOptionalNativeStatChanges() = runBlocking {
+        try {
+            fixture { app, provider, target, fingerprint, bytes, dao ->
+                val selected = registerPublishedSelection(app, provider, target, fingerprint, bytes)
+                provider.expectedNameQuery = "renamed.wav"
+                provider.throwAfterCommit = true
+                provider.beforeReadOpen = {
+                    if (provider.updated) VerificationStatShadow.script(StatFault.STABLE, StatFault.DEVICE)
+                }
+                val renamed = requireNotNull(RecordingRepository.rename(app, selected, "renamed"))
+                assertTrue(provider.didThrow)
+                provider.assertRenameRequest()
+                assertEquals(1, provider.publishedOpens)
+                assertEquals(2, VerificationStatShadow.calls)
+                val (before, after) = VerificationStatShadow.observed
+                assertEquals(requireNotNull(before).device + 1, requireNotNull(after).device)
+                assertEquals("renamed.wav", renamed.displayName)
+                assertEquals(selected.id, renamed.id)
+                assertEquals(selected.fileIdentity, renamed.fileIdentity)
+                assertEquals(renamed, dao.findById(selected.id))
+                assertArrayEquals(bytes, provider.payload.readBytes())
+            }
+        } finally {
+            VerificationStatShadow.script()
+        }
+    }
+
     @Test fun renameZeroStatusWithUnchangedProviderIsDefiniteFailureAndKeepsCatalog() = runBlocking {
         fixture { app, provider, target, fingerprint, bytes, dao ->
             val selected = registerPublishedSelection(app, provider, target, fingerprint, bytes)

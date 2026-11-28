@@ -4,7 +4,7 @@
 
 - Preserve PCM16 samples in previews and exports; improve trim playback and fine scrubbing near normal speed.
 - Improve capture handling during slow writes, stop cleanly after stalled input, and preserve recording under memory pressure.
-- Retry full verification once after transient storage metadata changes and require the same file and a matching content hash.
+- Avoid rejecting verified saves because optional storage metadata changes. Reuse cached verification only while its metadata remains valid. Keep playback working when only an optional provider timestamp changes.
 - Allow new recording after interrupted save setup while retaining buffered audio. Reveal verified recovered files and avoid duplicate completion results.
 - Keep Quick Save responsive during buffer clearing and preserve capture when a save cannot be queued.
 - Fix Home/End keys scrolling the Library while renaming.

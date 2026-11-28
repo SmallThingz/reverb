@@ -257,6 +257,33 @@ class SafRepositoryReconciliationTest {
         }
     }
 
+    @Config(shadows = [VerificationStatShadow::class])
+    @Test fun ambiguousSafRenameRebindsVerifiedBytesWhenOptionalNativeStatChanges() = runBlocking {
+        try {
+            fixture(expectedRenames = 1) { f ->
+                f.provider.renameSupported = true
+                f.provider.throwAfterRenameCommit = true
+                f.provider.onPostRenameOpen = {
+                    VerificationStatShadow.script(StatFault.STABLE, StatFault.DEVICE)
+                }
+                val renamed = requireNotNull(renameRecordingAsset(f.context, f.selected, "renamed"))
+                assertEquals(SAF_SELECTED, renamed.id)
+                assertEquals("renamed.wav", renamed.displayName)
+                assertEquals(2, f.provider.selectedOpens)
+                assertEquals(2, VerificationStatShadow.calls)
+                val (before, after) = VerificationStatShadow.observed
+                assertEquals(requireNotNull(before).device + 1, requireNotNull(after).device)
+                val current = resolveProviderRecordingIdentity(f.context, RecordingStorageType.DOCUMENT,
+                    Uri.parse(SAF_SELECTED))
+                assertEquals(current, renamed.fileIdentity)
+                assertNotEquals(f.selected.fileIdentity, renamed.fileIdentity)
+                f.assertOwnedBytes()
+            }
+        } finally {
+            VerificationStatShadow.script()
+        }
+    }
+
     @Test fun renameWithWrongBlankOrUnavailableObservedNameStaysUncertainAndPreservesCatalog() = runBlocking {
         for (name in listOf("other.wav", "", null)) fixture(expectedRenames = 1) { f ->
             f.provider.renameSupported = true
@@ -661,6 +688,7 @@ private class SafRefreshProvider(val payload: File, val sentinel: File) : Conten
     var revision = 100_000L
     var selectedName = "clip.wav"
     var renameSupported = false
+    var throwAfterRenameCommit = false
     var nameAfterRename: String? = null
     var onPostRenameOpen: (() -> Unit)? = null
     var readPublishedThroughPipe = false
@@ -778,6 +806,7 @@ private class SafRefreshProvider(val payload: File, val sentinel: File) : Conten
         item = itemAfterRename
         revision = 100_001L
         trace += "rename:selected"
+        if (throwAfterRenameCommit) throw IllegalStateException("rename committed before transport failure")
         return Bundle().apply { putParcelable("uri", source) }
     }
     override fun insert(uri: Uri, values: ContentValues?): Uri? { mutations++; error("refresh cannot insert provider audio") }

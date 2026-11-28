@@ -1,11 +1,11 @@
 Improve scrubbing and end stalled provider playback.
 Fix rename Home/End and canceled Library gestures.
-Retry full verification after transient metadata changes.
+Keep verified saves when optional metadata changes.
 Recover interrupted save setup and retain buffered audio.
 Avoid duplicate save results.
 Keep Quick Save responsive while clearing.
 Keep capture under pressure. Stop on stalled input.
 Allow Back while clean Settings load.
-Reduce waveform and preview work.
+Reduce redundant checks and preview work.
 Group save alerts. Remove CPU-awake setting.
 Fix light-theme calibration grain.

@@ -5,6 +5,9 @@
 - Provider digest reuse is limited to the redundant pre-publication recheck, keyed by exact URI, provider identity and
   a current regular-file descriptor's device/inode/size/nanosecond-ctime. Initial verification, final publication and
   destructive cleanup still read the whole payload. Missing native proof means re-read, not rejected normal output.
+  Ordinary save verification must not repeat a full payload read or reject verified bytes solely because optional
+  native metadata changed. Unstable native metadata disables caching; an invalidated cache hit requires a fresh
+  payload read. Keep selected-object identity, corruption checks and destructive cleanup authority separate.
 
 # Reverb UI invariants
 

@@ -28,6 +28,29 @@ class RecordingMoveFingerprintTest {
         }
     }
 
+    @Config(shadows = [VerificationStatShadow::class])
+    @Test fun copyDestinationAcceptsVerifiedBytesWhenOptionalNativeStatChanges() {
+        try {
+            fixture(reportedSize = null, nativeReads = true) { move ->
+                move.onTargetRead = { read ->
+                    if (read == 1) VerificationStatShadow.script(StatFault.STABLE, StatFault.DEVICE)
+                    if (read == 2) {
+                        val (before, after) = VerificationStatShadow.observed
+                        assertEquals(requireNotNull(before).device + 1, requireNotNull(after).device)
+                    }
+                }
+                val copied = requireNotNull(move.copy())
+                assertEquals(move.provider.uri.toString(), copied.id)
+                assertEquals(move.bytes.size.toLong(), copied.sizeBytes)
+                assertEquals(listOf(0, 0, 1), move.updatesAtTargetRead)
+                assertArrayEquals(move.bytes, move.output.readBytes())
+                assertArrayEquals(move.bytes, move.sourceFile.readBytes())
+            }
+        } finally {
+            VerificationStatShadow.script()
+        }
+    }
+
     @Test fun initialReadRejectsShortExtraAndSameLengthChangedBytes() {
         val changes: List<(ByteArray) -> ByteArray> = listOf(
             { it.copyOf(it.size - 1) },

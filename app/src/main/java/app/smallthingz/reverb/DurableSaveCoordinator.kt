@@ -324,29 +324,55 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             if (record.stage != DurableSaveStage.PUBLISHED && record.stage != DurableSaveStage.COMPLETE) {
                 throw IOException("Save cannot materialize from ${record.stage}")
             }
-            val target = record.output ?: throw IOException("Published save identity is missing")
-            val fingerprint = record.fingerprint ?: throw IOException("Published save proof is missing")
+            var target = record.output ?: throw IOException("Published save identity is missing")
+            var fingerprint = record.fingerprint ?: throw IOException("Published save proof is missing")
             reservePublishedOutput(target)
             val request = record.request
-            val recording = buildRecordingEntity(context, target, record.materializedDurationMillis,
+            var recording = buildRecordingEntity(context, target, record.materializedDurationMillis,
                 buildCodecSummary(context, request.format, request.sampleRate, request.channelCount, request.sampleFormat,
                     request.flacCompression), knownSizeBytes = fingerprint.digest.byteCount)
-            val registered = try {
+            fun verifyPublishedOutput(): StableOutputFingerprint {
+                val current = readStableOutputFingerprint(context, target.storageType, target.id, fingerprint.providerIdentity,
+                    allowNativeRevisionDrift = true)
+                if (current == null || !verifiedSaveOutputFingerprintMatches(target.storageType, fingerprint, current)) {
+                    throw IOException("Published save changed before releasing source pins")
+                }
+                return current
+            }
+            fun adoptVerifiedRevision(current: StableOutputFingerprint): Boolean {
+                if (stableOutputFingerprintMatches(target.storageType, fingerprint, current)) return false
+                val identity = requireNotNull(current.providerIdentity)
+                target = target.copy(publishedIdentity = identity)
+                fingerprint = current
+                recording = recording.copy(fileIdentity = identity)
+                commit(record.copy(output = target, fingerprint = fingerprint))
+                return true
+            }
+            fun registerPublishedOutput(): RecordingEntity = try {
                 runBlocking { RecordingRepository.registerFromAcceptedOperation(context, recording) }
             } catch (failure: Exception) {
                 if (!catalogRegistrationFailureAllowsVerifiedSaveSuccess(failure)) throw failure
                 reportUnexpectedRecordingOperationFailure(context, "Save recording catalog", failure)
                 recording
             }
+            var registered = try {
+                registerPublishedOutput()
+            } catch (failure: RecordingCatalogIdentityChangedException) {
+                // Crash recovery can carry an older native revision. Rebind exactly once,
+                // after a fresh full read of the same object, then use ordinary catalog proof.
+                if (fingerprint.providerIdentity?.let(::parseDocumentNativeIdentity) == null ||
+                    !adoptVerifiedRevision(verifyPublishedOutput())
+                ) throw failure
+                registerPublishedOutput()
+            }
             DurableSaveFaultHooks.reached(id, "AFTER_CATALOG")
             publishProgress(0.96f, force = true)
             commit(record.copy(stage = DurableSaveStage.COMPLETE, error = ""))
             DurableSaveFaultHooks.reached(id, "COMPLETE_DURABLE")
-            val current = readStableOutputFingerprint(context, target.storageType, target.id, fingerprint.providerIdentity)
-            if (current == null || !stableOutputFingerprintMatches(target.storageType, fingerprint, current)) {
-                throw IOException("Published save changed before releasing source pins")
-            }
-            if (!removePublishedMediaStoreSaveSuppression(context, target, current)) {
+            val completion = readPublishedSaveCompletionProof(context, target, fingerprint)
+                ?: throw IOException("Published save proof or suppression cleanup is pending")
+            if (adoptVerifiedRevision(completion.fingerprint)) registered = registerPublishedOutput()
+            if (!completion.retireSuppression(context, target)) {
                 throw IOException("Published save suppression cleanup is pending")
             }
             publishProgress(0.98f, force = true)

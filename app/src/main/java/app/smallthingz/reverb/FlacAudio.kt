@@ -322,7 +322,8 @@ internal class FlacAudioFileWriter(
         val fingerprint = verifyWavOutputTargetAndDigest(context, target, totalFileBytesWritten, header,
             header.size.toLong(), encodedBytes, requireNotNull(finalEncodedDigest), checkCancelled = checkCancelled)
         val identity = fingerprint.fileKey ?: fingerprint.providerIdentity.orEmpty()
-        val provisional = buildRecordingEntity(context, target, 1, "FLAC", totalFileBytesWritten).copy(fileIdentity = identity)
+        val provisional = buildRecordingEntity(context, target, 1, "FLAC", totalFileBytesWritten,
+            knownIdentity = identity)
         val info = withRecordingWavChannel(context, provisional, RecordingReadCleanup.Propagate) { channel ->
             verifyFlacPcm(channel, expectedPcmMd5 = header.copyOfRange(26, 42), checkCancelled = checkCancelled)
         }

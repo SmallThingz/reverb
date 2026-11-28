@@ -116,9 +116,12 @@ internal fun readDocumentCatalogObservation(
     ) { opened ->
         val native = documentNativeIdentity(uri.toString(), opened.fileDescriptor) ?: return@use null
         if (before.sizeBytes != null && before.sizeBytes != native.sizeBytes) return@use null
-        if (before != queryDocumentIdentityMetadata(context, uri, cancellationSignal) ||
-            native != documentNativeIdentity(uri.toString(), opened.fileDescriptor)
-        ) return@use null
+        val after = queryDocumentIdentityMetadata(context, uri, cancellationSignal) ?: return@use null
+        // The descriptor revision is authoritative for native-bound reads. Provider mtime is optional.
+        val expected = if (preferNative) before.copy(modifiedMillis = after.modifiedMillis) else before
+        if (expected != after || native != documentNativeIdentity(uri.toString(), opened.fileDescriptor)) {
+            return@use null
+        }
         ProviderCatalogObservation(before.displayName, native.encode())
     }
 }.getOrNull()

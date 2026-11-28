@@ -8,9 +8,11 @@ import org.robolectric.shadows.ShadowContentResolver
 import android.content.ContextWrapper
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.nio.file.Path
 import android.app.NotificationManager
 import android.app.Application
 import kotlinx.coroutines.CoroutineScope
@@ -1115,6 +1117,94 @@ class DurableSaveCoordinatorAdmissionTest {
                     if (first == null) cleanupFailure = error else if (first !== error) first.addSuppressed(error)
                 }
                 if (primary == null) cleanupFailure?.let { throw it }
+            }
+        }
+    }
+
+    @Test fun terminalMediaStoreAppendRetainsSavePinsAndSuppression() = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            val coordinator = coordinator(context)
+            val handle = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                coordinator.admit(it, managedWavRequest())
+            }
+            provider.ownedJobIds += handle.id
+            val journal = DurableSaveJournal(durableSaveJournalRoot(context))
+            val accepted = journal.read(handle.id)
+            val wav = expectedWav(pcm)
+            val prefs = getRecorderPreferences(context)
+            val descriptorNumber = FileDescriptor::class.java.getDeclaredField("fd").apply { isAccessible = true }
+            var terminalReader: FileDescriptor? = null
+            var samples = 0
+            var appended = false
+            var suppressed = emptySet<String>()
+            var staging = emptySet<String>()
+
+            DurableSaveFaultHooks.onBoundary = { id, boundary ->
+                if (id == handle.id && boundary == "COMPLETE_DURABLE") {
+                    val terminal = journal.read(id)
+                    val fingerprint = requireNotNull(terminal.fingerprint)
+                    assertTrue(suppressProviderOutputWithoutDeletion(
+                        context, RecordingStorageType.MEDIASTORE, provider.uri.toString(), fingerprint.digest,
+                    ))
+                    suppressed = prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP)
+                    staging = prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING)
+                    assertTrue(pendingOutputCleanupRawEntriesForId(suppressed, provider.uri.toString()).isNotEmpty())
+                    assertTrue(staging.any { decodeVerifiedExportStagingRecord(it)?.jobId == id })
+                    provider.copiedOutputReportedSize = wav.size.toLong()
+                    provider.wrapReadDescriptor = { uri, descriptor ->
+                        assertEquals(provider.uri, uri)
+                        assertNull(terminalReader)
+                        terminalReader = descriptor.fileDescriptor
+                        descriptor
+                    }
+                }
+            }
+            JournalHostIoShadow.beforeFstat = { descriptor ->
+                if (descriptor === terminalReader && ++samples == 2) {
+                    val fd = descriptorNumber.getInt(descriptor)
+                    val offset = Files.readAllLines(Path.of("/proc/self/fdinfo/$fd"))
+                        .first { it.startsWith("pos:") }.substringAfter(':').trim().toLong()
+                    val payload = provider.output(provider.uri)
+                    assertEquals(wav.size.toLong(), offset)
+                    assertTrue(Files.isSameFile(Path.of("/proc/self/fd/$fd"), payload.toPath()))
+                    payload.appendBytes(byteArrayOf(0x7f))
+                    appended = true
+                }
+            }
+            try {
+                var failures = 0
+                var successes = 0
+                val failure = assertThrows(IOException::class.java) {
+                    coordinator.materialize(handle.id, onFailurePublished = { failures++ },
+                        onReady = { successes++ }, checkActive = {})
+                }
+                assertEquals("Published save proof or suppression cleanup is pending", failure.message)
+                assertTrue(appended)
+                assertEquals(2, samples)
+                assertEquals(1, failures)
+                assertEquals(0, successes)
+                assertEquals(1, coordinator.pendingCount())
+                val retained = journal.read(handle.id)
+                assertEquals(DurableSaveStage.COMPLETE, retained.stage)
+                assertTrue(retained.error.isNotBlank())
+                assertEquals(accepted.source.objects, retained.source.objects)
+                assertTrue(retained.source.objects.isNotEmpty())
+                assertTrue(retained.source.objects.all { DurablePcmPins.isProtected(File(it.sourcePath)) })
+                assertArrayEquals(pcm, readPcm(retained))
+                assertEquals(suppressed, prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+                assertEquals(staging, prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING))
+                assertArrayEquals(wav + byteArrayOf(0x7f), provider.output(provider.uri).readBytes())
+                assertTrue(provider.attemptedDeleteUris.isEmpty())
+                provider.assertClosed()
+            } finally {
+                JournalHostIoShadow.beforeFstat = {}
+                DurableSaveFaultHooks.onBoundary = null
+                provider.wrapReadDescriptor = null
+                if (appended) RandomAccessFile(provider.output(provider.uri), "rw").use { it.setLength(wav.size.toLong()) }
+                DurableSaveJobs.state.value.singleOrNull { it.id == handle.id && it.phase == SavePhase.FAILED }?.let {
+                    DurableSaveJobs.publish(it.copy(publishedRecordingId = null, publishedRecordingIdentity = null))
+                    DurableSaveJobs.remove(it.id)
+                }
             }
         }
     }
