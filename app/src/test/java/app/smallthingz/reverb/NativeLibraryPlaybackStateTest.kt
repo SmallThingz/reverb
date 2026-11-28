@@ -10,6 +10,7 @@ import androidx.lifecycle.LifecycleRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -25,6 +26,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowLooper
 import smallthingz.ui.runtime.MonotonicFrameClock
+import smallthingz.ui.util.closePreservingPrimaryFailure
 import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -721,37 +723,55 @@ class NativeLibraryPlaybackStateTest {
         assertEquals(directory.absolutePath, File(target.id).parent)
         val waveform = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { 0.4f })
         val survivor = a.copy(waveformData = waveform, waveformRevision = recordingWaveformRevision(a))
+        val catalogSurvivor = a.copy(displayName = "renamed-survivor.wav")
+        val corrupt = recording("corrupt-survivor")
+        val corruptCache = corrupt.copy(
+            waveformData = waveform.dropLast(1) + "?",
+            waveformRevision = recordingWaveformRevision(corrupt),
+        )
         val previous = b.copy(waveformData = waveform, waveformRevision = recordingWaveformRevision(b))
         val replacement = b.copy(fileIdentity = "replacement-b", displayName = "replacement.wav")
         val catalogReplacement = replacement.copy(
             waveformData = waveform,
             waveformRevision = recordingWaveformRevision(replacement),
         )
+        @Suppress("UNCHECKED_CAST")
+        val saveReadiness = DurableSaveJobs::class.java.getDeclaredField("mutableReadiness")
+            .apply { isAccessible = true }.get(DurableSaveJobs) as MutableStateFlow<DurableSaveJobs.Readiness>
+        val previousReadiness = saveReadiness.value
         ServiceStateOsShadow.fixtureRoot = directory.canonicalFile.toPath()
         try {
-            Fixture(listOf(target, survivor, previous)).use { f ->
+            // This fixture uses a plain Application, so startup recovery never publishes readiness.
+            DurableSaveJobs.recovered()
+            val activeRows = listOf(target, survivor, previous, corruptCache)
+            Fixture(activeRows).use { f ->
                 f.open()
-                f.publishRefreshResult(listOf(target, survivor, previous))
-                assertTrue(f.latest.hasLoaded)
+                f.publishRefreshResult(activeRows)
+                assertTrue("Expected a loaded presentation after catalog and save recovery",
+                    f.latest.hasLoaded)
                 assertEquals(survivor, f.latest.recordings.single { it.id == survivor.id })
+                assertEquals(corruptCache, f.latest.recordings.single { it.id == corrupt.id })
 
                 f.controller.deleteRecordings(listOf(target))
                 f.settle()
                 assertNotNull(f.latest.undo)
                 // Model a target already removed before commit. Production foreground settlement
                 // checks durable absence in the repository and takes its successful catalog path.
-                f.replaceCatalog(listOf(survivor, catalogReplacement))
+                f.replaceCatalog(listOf(catalogSurvivor, catalogReplacement, corruptCache))
                 runBlocking { f.controller.finalizeDeletions() }
                 f.settle()
 
                 assertTrue(f.latest.hasLoaded)
                 assertFalse(f.latest.loadFailed)
                 val rows = f.latest.recordings.associateBy { it.id }
-                assertEquals(setOf(survivor.id, replacement.id), rows.keys)
+                assertEquals(setOf(survivor.id, replacement.id, corrupt.id), rows.keys)
                 assertEquals(replacement, rows[replacement.id])
-                assertEquals("An unchanged survivor keeps its trusted waveform", survivor, rows[survivor.id])
+                assertEquals("An exact revision cannot retain malformed data", corrupt, rows[corrupt.id])
+                assertEquals("The current metadata keeps the exact survivor's trusted waveform",
+                    survivor.copy(displayName = catalogSurvivor.displayName), rows[survivor.id])
             }
         } finally {
+            saveReadiness.value = previousReadiness
             ServiceStateOsShadow.fixtureRoot = previousRoot
             if (createdDirectory) assertTrue(directory.delete())
         }
@@ -872,10 +892,12 @@ class NativeLibraryPlaybackStateTest {
         prompt: (List<RecordingDeletionConsentTarget>) -> kotlinx.coroutines.Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
         private val ownsCatalog: Boolean = true,
     ) : LifecycleOwner, AutoCloseable {
+        private val previousFeedback = AppFeedbackCenter.events.value.toList()
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
         val context: Application = RuntimeEnvironment.getApplication()
         private val dispatcher = OwnerDispatcher()
         private val parent = CoroutineScope(dispatcher)
+        private val parentJob = checkNotNull(parent.coroutineContext[Job])
         private val frames = HeldFrames()
         private val playback = MutableStateFlow(initialPlayback)
         private val deletionReceipt = CompletableDeferred<RecordingDeletionBatchResult>()
@@ -949,15 +971,61 @@ class NativeLibraryPlaybackStateTest {
             error("Library owner did not settle within twenty dispatch turns")
         }
         override fun close() {
-            try { controller.close() } finally {
-                parent.cancel()
-                deletionReceipt.cancel()
-                settle()
+            var failure: Throwable? = null
+            fun cleanup(action: () -> Unit) {
+                failure = closePreservingPrimaryFailure(failure, action)
+            }
+            cleanup { controller.close() }
+            cleanup { parent.cancel() }
+            cleanup { deletionReceipt.cancel() }
+            cleanup(::awaitOwnerCompletion)
+            if (parentJob.isCompleted) {
+                cleanup(::acknowledgeOwnedFeedback)
                 if (ownsCatalog) {
-                    runBlocking { dao.applyChanges(emptyList(), dao.listAll().map { it.id }) }
-                    RecordingDatabase.resetAfterCorruption()
+                    cleanup {
+                        runBlocking { dao.applyChanges(emptyList(), dao.listAll().map { it.id }) }
+                        RecordingDatabase.resetAfterCorruption()
+                    }
                 }
             }
+            failure?.let { throw it }
+        }
+
+        private fun awaitOwnerCompletion() {
+            // NativeLibraryController's scope is a child of this exact fixture Job. Cancellation
+            // can still be returning from IO; an empty dispatcher queue alone is not completion.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!parentJob.isCompleted) {
+                settle()
+                if (parentJob.isCompleted) break
+                val remaining = deadline - System.nanoTime()
+                check(remaining > 0) {
+                    "Library owner did not complete: parent=$parentJob; children=${parentJob.children.toList()}; " +
+                        "queued=${dispatcher.tasks.size}; feedback=${AppFeedbackCenter.events.value}"
+                }
+                dispatcher.tasks.poll(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(10)), TimeUnit.NANOSECONDS)?.run()
+            }
+            settle()
+            assertEquals("Library fixture retained a frame waiter after owner completion", 0, frames.pending.get())
+        }
+
+        private fun acknowledgeOwnedFeedback() {
+            val previousIds = previousFeedback.map { it.id }.toSet()
+            val ownedIds = AppFeedbackCenter.events.value.map { it.id }.filterNot { it in previousIds }.toSet()
+            // Rejected notification requests publish real feedback without a feedback host in
+            // this fixture. Retire only its new events after the controller owner has completed.
+            for (ignored in ownedIds) {
+                val head = AppFeedbackCenter.events.value.firstOrNull() ?: break
+                if (head.id !in ownedIds) break
+                AppFeedbackCenter.acknowledge(head.id)
+            }
+            check(AppFeedbackCenter.events.value.none { it.id in ownedIds }) {
+                "Library feedback remains behind a foreign queue head; unrelated feedback was preserved; " +
+                    "previousFeedback=$previousFeedback; ownedIds=$ownedIds; " +
+                    "currentFeedback=${AppFeedbackCenter.events.value}; parent=$parentJob"
+            }
+            assertEquals("Library cleanup must preserve the exact pre-fixture feedback queue",
+                previousFeedback, AppFeedbackCenter.events.value)
         }
     }
 

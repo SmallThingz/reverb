@@ -65,7 +65,6 @@ import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowMediaPlayer
-import org.robolectric.shadows.ShadowPausedMessageQueue
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 /** Exercises registered service callbacks on their real Handler; platform routing is not qualified. */
@@ -637,6 +636,67 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
             assertEquals(1_100, RecordingPlayback.state.value.positionMillis)
         }
 
+    @Test fun naturalCompletionBeforeShuttleHandoffKeepsTheInwardSeekAndResume() =
+        withPlayingScrubAtNaturalCompletion { media, row, scrub ->
+            assertTrue("Natural completion must preserve the gesture awaiting its first write",
+                RecordingPlayback.isScrubCurrent(row, scrub))
+            assertEquals(scrub.key.transportIntentRevision, RecordingPlayback.state.value.transportIntentRevision)
+            assertFalse(RecordingPlayback.state.value.wantsPlayback)
+
+            // The shuttle's first-write callback and normal release use these same facade calls.
+            RecordingPlayback.suspendForGesture(row, scrub)
+            assertTrue(scrub.playbackSuspended)
+            RecordingPlayback.finishScrub(scrub)
+            RecordingPlayback.seek(row, 1_100, resume = scrub.resumePlayback)
+            assertEquals(1_100, media.pendingSeek)
+            assertFalse(media.isReallyPlaying)
+            // Android's inward seek clears native EOS. Robolectric 4.15.1 leaves its
+            // completion state after seek and otherwise rewinds the next start to zero.
+            media.state = ShadowMediaPlayer.State.PAUSED
+            media.invokeSeekCompleteListener()
+            ShadowLooper.idleMainLooper()
+            assertTrue(media.isReallyPlaying)
+            assertEquals(1_100, media.currentPositionRaw)
+            assertEquals(1_100, RecordingPlayback.state.value.positionMillis)
+        }
+
+    @Test fun externalPauseAfterNaturalCompletionRevokesTheUnprimedShuttle() =
+        withPlayingScrubAtNaturalCompletion { media, row, scrub ->
+            assertTrue(RecordingPlayback.isScrubCurrent(row, scrub))
+            RecordingPlayback.pause(row)
+            assertFalse(scrub.active)
+            assertFalse(RecordingPlayback.isScrubCurrent(row, scrub))
+            RecordingPlayback.suspendForGesture(row, scrub)
+            RecordingPlayback.finishScrub(scrub)
+            ShadowLooper.idleMainLooper()
+            assertFalse(scrub.playbackSuspended)
+            assertFalse(RecordingPlayback.state.value.wantsPlayback)
+            assertFalse(media.isReallyPlaying)
+        }
+
+    private fun withPlayingScrubAtNaturalCompletion(
+        exercise: (ShadowMediaPlayer, RecordingEntity, RecordingScrubAuthority) -> Unit,
+    ) = withPlaybackService(prepareDelay = 180_000) { media, _, _, _ ->
+        val audio = checkNotNull(RuntimeEnvironment.getApplication().getSystemService(AudioManager::class.java))
+        Shadows.shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        media.setSeekDelay(-1)
+        media.invokePreparedListener()
+        ShadowLooper.idleMainLooper()
+        assertTrue(media.isReallyPlaying)
+        val row = checkNotNull(RecordingPlayback.state.value.recording)
+        val scrub = checkNotNull(RecordingPlayback.acquireScrub(row))
+        try {
+            assertTrue(scrub.resumePlayback)
+            assertFalse(scrub.playbackSuspended)
+            ShadowLooper.idleMainLooper(2_000L, TimeUnit.MILLISECONDS)
+            assertFalse(media.isReallyPlaying)
+            assertEquals(2_000, RecordingPlayback.state.value.positionMillis)
+            exercise(media, row, scrub)
+        } finally {
+            RecordingPlayback.finishScrub(scrub)
+        }
+    }
+
     @Test fun deferredIdleDeadlineRetiresInactiveScrubWithoutTransportCommand() =
         withPlaybackService(prepareDelay = 240_000) { media, _, callback, _ ->
             val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
@@ -984,7 +1044,18 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
     @Test fun blockedPostOpenVerificationRetiresDescriptorAcrossServiceRecreation() =
         exerciseBlockedProvider(blockInVerification = true)
 
-    private fun exerciseBlockedProvider(blockInVerification: Boolean) {
+    @Test fun heldProviderOpenStopsBufferingBeforeCancellationReturns() =
+        exerciseBlockedProvider(blockInVerification = true, expiry = ProviderExpiry.OPEN)
+
+    @Test fun replacementProviderStopsBufferingWhileRetiredProviderStillOwnsTheLane() =
+        exerciseBlockedProvider(blockInVerification = true, expiry = ProviderExpiry.WAITER)
+
+    @Test fun pausedProviderOpenRetiresQuietlyAndRetainsTheSelectedPosition() =
+        exerciseBlockedProvider(blockInVerification = true, expiry = ProviderExpiry.PAUSED)
+
+    private enum class ProviderExpiry { OPEN, WAITER, PAUSED }
+
+    private fun exerciseBlockedProvider(blockInVerification: Boolean, expiry: ProviderExpiry? = null) {
         val app = RuntimeEnvironment.getApplication()
         val file = File.createTempFile("playback-open", ".wav", app.cacheDir)
         val provider = BlockingPlaybackDocuments(file, blockInVerification)
@@ -1007,11 +1078,17 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
             assertTrue(RecordingPlayback.play(app, row))
             controller.withIntent(checkNotNull(Shadows.shadowOf(app).nextStartedService)).startCommand(0, ++startId)
         }
+        fun recreate() {
+            controller.destroy()
+            controller = createService()
+        }
+        val feedbackBefore = AppFeedbackCenter.events.value.map { it.id }.toSet()
         try {
             writePcm16Wav(file, sampleRate = 48_000, durationMillis = 2_000)
             ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(2_000, 60_000) }
             ShadowMediaPlayer.setCreateListener { _, media -> players.add(media) }
-            start(provider.recording("first"))
+            val first = provider.recording("first")
+            start(first)
             assertTrue("First open did not reach the held provider call", provider.entered.await(8, TimeUnit.SECONDS))
             // Before replacement the opening job has exactly one live branch, ending at
             // the IO worker held inside the provider. Observe its actual Job completion.
@@ -1019,10 +1096,13 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
             val worker = generateSequence(opening) { it.children.singleOrNull() }.last()
             val workerDone = CountDownLatch(1)
             worker.invokeOnCompletion { workerDone.countDown() }
+            if (expiry != null) {
+                exerciseProviderExpiry(expiry, first, provider, file, players, workerDone, ::start, ::recreate) { controller.get() }
+                return
+            }
             start(provider.recording("second"))
             if (blockInVerification) {
-                controller.destroy()
-                controller = createService()
+                recreate()
                 PlaybackSessionOsShadow.targetPath = file.absolutePath
                 val local = fileRecording(file)
                 start(local)
@@ -1072,10 +1152,104 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
             provider.finishCancel.countDown()
             controller.destroy()
             jobs.forEach(::awaitServiceCompletion)
+            // Retire only feedback emitted by this fixture when it reaches the expected deadline.
+            val failure = AppFeedbackCenter.events.value.firstOrNull()
+            if (expiry != null && failure != null && failure.id !in feedbackBefore &&
+                failure.message.contains(app.getString(R.string.recording_playback_failed))) {
+                AppFeedbackCenter.acknowledge(failure.id)
+            }
             ShadowMediaPlayer.resetStaticState()
             PlaybackSessionOsShadow.targetPath = ""
             check(file.delete())
         }
+    }
+
+    private fun exerciseProviderExpiry(
+        expiry: ProviderExpiry,
+        first: RecordingEntity,
+        provider: BlockingPlaybackDocuments,
+        file: File,
+        players: List<ShadowMediaPlayer>,
+        workerDone: CountDownLatch,
+        start: (RecordingEntity) -> Unit,
+        recreate: () -> Unit,
+        currentService: () -> RecordingPlaybackService,
+    ) {
+        val app = RuntimeEnvironment.getApplication()
+        val feedbackBefore = AppFeedbackCenter.events.value.map { it.id }.toSet()
+        fun newFeedback() = AppFeedbackCenter.events.value.filter { it.id !in feedbackBefore }
+
+        val expiring = when (expiry) {
+            ProviderExpiry.WAITER -> {
+                recreate()
+                // FILE must still open while the old generation holds both provider IO operations.
+                PlaybackSessionOsShadow.targetPath = file.absolutePath
+                val local = fileRecording(file)
+                start(local)
+                awaitPlayer(currentService())
+                assertTrue(RecordingPlayback.state.value.matches(local))
+                provider.recording("waiting").also(start)
+            }
+            ProviderExpiry.PAUSED -> first.also {
+                RecordingPlayback.seek(it, 620, resume = false)
+                assertFalse(RecordingPlayback.state.value.wantsPlayback)
+            }
+            ProviderExpiry.OPEN -> first
+        }
+        val before = RecordingPlayback.state.value
+        assertTrue(before.matches(expiring))
+        assertEquals(expiry != ProviderExpiry.PAUSED, before.wantsPlayback)
+        assertFalse(before.prepared)
+        var mainRan = false
+        assertTrue(Handler(Looper.getMainLooper()).post { mainRan = true })
+        // Only the virtual Main clock advances. Both provider latches remain held.
+        ShadowLooper.idleMainLooper(30_000L, TimeUnit.MILLISECONDS)
+        assertTrue(mainRan)
+        val service = currentService()
+        assertFalse("A held provider must leave buffering before physical cleanup", RecordingPlayback.state.value.wantsPlayback)
+        assertFalse(service.ownsRecording(expiring))
+        assertNull(readField(service, "session"))
+        assertNull(readField(service, "player"))
+        assertEquals(false, readField(service, "foreground"))
+        val notices = checkNotNull(service.getSystemService(NotificationManager::class.java))
+        assertTrue(notices.activeNotifications.none { it.id == 7391 })
+        assertEquals(1L, provider.release.count)
+        assertEquals(1L, provider.finishCancel.count)
+        assertTrue("Cancellation must be dispatched off Main", provider.cancelled.await(8, TimeUnit.SECONDS))
+        assertEquals(listOf("first"), provider.opens.toList())
+        assertEquals(setOf("first"), provider.queries.toSet())
+        assertEquals(1, provider.peak.get())
+        val terminal = RecordingPlayback.state.value
+        val feedback = newFeedback()
+        if (expiry == ProviderExpiry.PAUSED) {
+            assertEquals(first, terminal.recording)
+            assertEquals(620, terminal.positionMillis)
+            assertTrue(feedback.isEmpty())
+        } else {
+            assertNull(terminal.recording)
+            assertEquals(FeedbackTone.ERROR, feedback.single().tone)
+            assertTrue(feedback.single().message.contains(app.getString(R.string.recording_playback_failed)))
+        }
+
+        val playerCount = players.size
+        provider.release.countDown()
+        assertTrue("Late descriptor must close while cancellation is still held", workerDone.await(8, TimeUnit.SECONDS))
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, provider.closes.getValue("first").get())
+        assertEquals(terminal, RecordingPlayback.state.value)
+        assertEquals(feedback, newFeedback())
+        assertEquals(playerCount, players.size)
+
+        provider.finishCancel.countDown()
+        val fresh = provider.recording("fresh")
+        start(fresh)
+        awaitPlayer(service)
+        assertTrue(RecordingPlayback.state.value.matches(fresh))
+        assertEquals(playerCount + 1, players.size)
+        assertEquals(listOf("first", "fresh"), provider.opens.toList())
+        assertEquals(1, provider.peak.get())
+        RecordingPlayback.stop(fresh)
+        assertEquals(1, provider.closes.getValue("fresh").get())
     }
 
     private fun fileRecording(source: File) = RecordingEntity(
@@ -1177,17 +1351,13 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
     private fun awaitPlayer(service: RecordingPlaybackService): MediaPlayer {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
         while (System.nanoTime() < deadline) {
+            ShadowLooper.idleMainLooper()
             val player = readField(service, "player") as? MediaPlayer
             if (player != null) return player
-            if (mainQueueSize() > 0) ShadowLooper.runMainLooperOneTask() else Thread.sleep(5)
+            Thread.sleep(5)
         }
         throw AssertionError("RecordingPlaybackService did not create its MediaPlayer")
     }
-
-    private fun mainQueue(): ShadowPausedMessageQueue =
-        Shadow.extract(Looper.getMainLooper().queue)
-
-    private fun mainQueueSize(): Int = mainQueue().internalGetSize()
 
     // ShadowPausedMessageQueue.getHead() explicitly rejects PAUSED mode. Inspect the
     // actual platform queue field that the paused shadow itself uses; never replace it.

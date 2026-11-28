@@ -26,6 +26,8 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +37,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,6 +53,7 @@ class RecordingPlaybackService : Service() {
     private var player: MediaPlayer? = null
     private var source: InlinePlayerMediaSource? = null
     private var opening: Job? = null
+    private var providerOpenDeadline: Runnable? = null
     private var quietStart: Job? = null
     private var quietStartPending = false
     private var prepared = false
@@ -66,9 +70,7 @@ class RecordingPlaybackService : Service() {
     private val idleRelease = object : Runnable {
         override fun run() {
             if (!ownership.idleRetirementAllowed || playing) return
-            val key = scrubAdmission
-            if (prepared && key != null && key.hasLiveLease &&
-                ownership.currentGesture(key.generation, key.transportIntentRevision)) {
+            if (hasCurrentScrub()) {
                 // Keep a deadline armed even if the gesture ends without a transport command.
                 main.postDelayed(this, PAUSED_IDLE_TIMEOUT_MILLIS)
             } else {
@@ -200,13 +202,12 @@ class RecordingPlaybackService : Service() {
         // Establish the exact token before rendering controls, still before opening any source.
         if (promote) ensureForeground()
         publish()
+        if (next.storageType != RecordingStorageType.FILE) armProviderOpenDeadline(token)
         opening = scope.launch {
-            val opened = AtomicReference<InlinePlayerMediaSource?>(null)
             try {
-                openPlaybackSource(next, opened)
+                openPlaybackSource(next, token)
                 if (!ownership.current(token) || destroyed) return@launch
-                val pinned = opened.getAndSet(null) ?: return@launch
-                source = pinned
+                val pinned = source ?: return@launch
                 val created = configureOwnedResourceOrRelease(MediaPlayer(), { it.release() }) { media ->
                     media.setAudioAttributes(attributes)
                     media.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
@@ -245,6 +246,12 @@ class RecordingPlaybackService : Service() {
                             if (externalCommandPending) {
                                 main.removeCallbacks(progress)
                                 publish()
+                            } else if (hasCurrentScrub()) {
+                                // Natural EOF stopped the platform player while the gesture was priming.
+                                // Preserve its key, focus and original resume intent for the inward seek.
+                                clockEpoch++
+                                ownership.suspendForGesture()
+                                pauseTransport(releaseFocus = false)
                             } else pauseCurrent()
                         }
                     }
@@ -260,32 +267,84 @@ class RecordingPlaybackService : Service() {
                 throw cancelled
             } catch (error: Exception) {
                 if (ownership.current(token)) fail(error)
-            } finally {
-                cleanup { opened.getAndSet(null)?.close() }
             }
         }
     }
 
-    private suspend fun openPlaybackSource(next: RecordingEntity, opened: AtomicReference<InlinePlayerMediaSource?>) {
-        // Replacements cancel their predecessor on Main, including any waiter for this lane.
-        fun open(signal: CancellationSignal?) {
-            opened.set(openInlinePlayerMediaSource(applicationContext, next, RecordingReadCleanup(::reportCleanup), signal))
-        }
-        if (next.storageType == RecordingStorageType.FILE) {
-            fileOpenLane.withLock { withContext(Dispatchers.IO) { open(null) } }
-            return
-        }
-        providerOpenLane.withLock {
-            coroutineScope {
-                val signal = CancellationSignal()
-                val worker = launch(Dispatchers.IO) { open(signal) }
-                try {
-                    worker.join()
-                } finally {
-                    // A provider may block in its cancellation callback, or ignore it altogether.
-                    // Keep both operations off Main and hold admission until both have returned.
-                    if (!worker.isCompleted) withContext(NonCancellable + Dispatchers.IO) { signal.cancel() }
+    private fun armProviderOpenDeadline(token: Long) {
+        val deadline = object : Runnable {
+            override fun run() {
+                if (providerOpenDeadline !== this || destroyed || !ownership.current(token)) return
+                guarded {
+                    when {
+                        !ownership.wantsPlayback -> finishPlayback(retainPosition = true)
+                        RecordingPlayback.hasPendingStart() -> finishPlayback()
+                        else -> {
+                            val error = IOException("Recording provider did not respond in time")
+                            reportUnexpectedRecordingOperationFailure(applicationContext, "Saved recording playback", error)
+                            fail(error)
+                        }
+                    }
                 }
+            }
+        }
+        providerOpenDeadline = deadline
+        check(main.postDelayed(deadline, PROVIDER_OPEN_TIMEOUT_MILLIS)) { "Playback source deadline dispatch was rejected" }
+    }
+
+    private fun clearProviderOpenDeadline() {
+        providerOpenDeadline?.let(main::removeCallbacks)
+        providerOpenDeadline = null
+    }
+
+    private suspend fun openPlaybackSource(next: RecordingEntity, token: Long) {
+        val opened = AtomicReference<InlinePlayerMediaSource?>(null)
+        fun open(signal: CancellationSignal?) =
+            openInlinePlayerMediaSource(applicationContext, next, RecordingReadCleanup(::reportCleanup), signal)
+
+        val isFile = next.storageType == RecordingStorageType.FILE
+        val lane = if (isFile) fileOpenLane else providerOpenLane
+        lane.withLock {
+            try {
+                if (isFile) {
+                    withContext(Dispatchers.IO) { opened.set(open(null)) }
+                } else {
+                    coroutineScope {
+                        val signal = CancellationSignal()
+                        val retired = AtomicBoolean()
+                        val worker = launch(Dispatchers.IO) {
+                            opened.set(open(signal))
+                            if (retired.get()) cleanup { opened.getAndSet(null)?.close() }
+                        }
+                        try {
+                            worker.join()
+                        } finally {
+                            if (!isActive) {
+                                // The worker and retirement compete for the FD. Once retirement is
+                                // visible, a later publication is closed by the worker itself.
+                                retired.set(true)
+                                val rejected = opened.getAndSet(null)
+                                if (rejected != null || !worker.isCompleted) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
+                                        cleanup { rejected?.close() }
+                                        // A cancellation callback can hang after the worker returns.
+                                        // Keep the lane, but close every losing FD before waiting for it.
+                                        if (!worker.isCompleted) signal.cancel()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!destroyed && ownership.current(token)) {
+                    opened.getAndSet(null)?.let { pinned ->
+                        source = pinned
+                        clearProviderOpenDeadline()
+                    }
+                }
+            } finally {
+                val unclaimed = opened.getAndSet(null)
+                if (unclaimed != null) withContext(NonCancellable + Dispatchers.IO) { cleanup(unclaimed::close) }
             }
         }
     }
@@ -295,6 +354,10 @@ class RecordingPlaybackService : Service() {
 
     internal fun ownsRecording(expected: RecordingEntity): Boolean = ownership.active &&
         recording?.let { samePlaybackRecording(it, expected) } == true
+
+    private fun hasCurrentScrub(): Boolean = scrubAdmission?.let { key ->
+        prepared && key.hasLiveLease && ownership.currentGesture(key.generation, key.transportIntentRevision)
+    } == true
 
     internal fun scrubAudioSessionId(expected: RecordingEntity, key: RecordingScrubKey): Int? {
         if (key.retainedIdle || destroyed || !prepared || !ownsRecording(expected) ||
@@ -414,8 +477,9 @@ class RecordingPlaybackService : Service() {
         val key = authority.key
         if (!authority.active || !ownsRecording(expected) ||
             !ownership.currentGesture(key.generation, key.transportIntentRevision)) return@guarded
-        val suspendsPlayback = prepared && player != null &&
-            (playing || (ownership.seeks.pending && ownership.seeks.resume && ownership.wantsPlayback))
+        val suspendsPlayback = prepared && player != null && (playing ||
+            (ownership.seeks.pending && ownership.seeks.resume && ownership.wantsPlayback) ||
+            (authority.resumePlayback && position == duration))
         ownership.suspendForGesture()
         // The gesture AudioTrack owns audible playback; keep focus until it resumes or is cancelled.
         pauseTransport(releaseFocus = false)
@@ -571,6 +635,7 @@ class RecordingPlaybackService : Service() {
         externalCommandPending = false
         main.removeCallbacks(idleRelease)
         ownership.retire()
+        clearProviderOpenDeadline()
         opening?.cancel()
         opening = null
         main.removeCallbacks(progress)
@@ -639,6 +704,7 @@ class RecordingPlaybackService : Service() {
         private const val ACTION_STOP = "app.smallthingz.reverb.playback.STOP"
         private val CHANNEL = ReverbNotificationChannel.PLAYBACK.id
         private const val NOTIFICATION_ID = 7391
+        private const val PROVIDER_OPEN_TIMEOUT_MILLIS = 15_000L
         private const val PAUSED_IDLE_TIMEOUT_MILLIS = 60_000L
     }
 }

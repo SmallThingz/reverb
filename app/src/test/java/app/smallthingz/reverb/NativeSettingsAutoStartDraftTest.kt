@@ -354,6 +354,7 @@ class NativeSettingsAutoStartDraftTest {
         private val scope: CoroutineScope,
         overlayGranted: Boolean = true,
     ) : LifecycleOwner, AutoCloseable {
+        private val previousFeedback = AppFeedbackCenter.events.value.toList()
         private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         private val root = Files.createTempDirectory("settings-auto-start-draft-").toFile()
@@ -526,11 +527,31 @@ class NativeSettingsAutoStartDraftTest {
             cleanup { activity.pause().stop().destroy() }
             cleanup { ShadowSettings.setCanDrawOverlays(false) }
             if (settingsSettled) {
+                cleanup(::acknowledgeOwnedFeedback)
                 cleanup { JournalHostIoShadow.finishFixture()?.let { throw it } }
                 ServiceStateOsShadow.fixtureRoot = null
                 cleanup { assertTrue(root.deleteRecursively()) }
             }
             failure?.let { throw it }
+        }
+
+        private fun acknowledgeOwnedFeedback() {
+            val previousIds = previousFeedback.map { it.id }.toSet()
+            val ownedIds = AppFeedbackCenter.events.value.map { it.id }.filterNot { it in previousIds }.toSet()
+            // Failed commits publish through the real persistence path, but this fixture has no
+            // feedback host. Retire only its new events after every Settings owner has completed.
+            for (ignored in ownedIds) {
+                val head = AppFeedbackCenter.events.value.firstOrNull() ?: break
+                if (head.id !in ownedIds) break
+                AppFeedbackCenter.acknowledge(head.id)
+            }
+            check(AppFeedbackCenter.events.value.none { it.id in ownedIds }) {
+                "Auto-start Settings feedback remains behind a foreign queue head; unrelated feedback was preserved; " +
+                    "previousFeedback=$previousFeedback; ownedIds=$ownedIds; " +
+                    "currentFeedback=${AppFeedbackCenter.events.value}; settingsJobs=$settingsJobs"
+            }
+            assertEquals("Auto-start Settings cleanup must preserve the exact pre-fixture feedback queue",
+                previousFeedback, AppFeedbackCenter.events.value)
         }
 
         private fun resetFixtureDatabase() = synchronized(RecordingDatabase) {

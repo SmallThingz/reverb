@@ -267,9 +267,12 @@ class NativeSettingsPersistenceRecoveryTest {
                 AppFeedbackCenter.acknowledge(head.id)
             }
             check(AppFeedbackCenter.events.value.none { it.id in ownedIds }) {
-                "Settings feedback remains behind a foreign queue head; unrelated feedback was preserved"
+                "Settings feedback remains behind a foreign queue head; unrelated feedback was preserved; " +
+                    "previousFeedback=$previousFeedback; ownedIds=$ownedIds; " +
+                    "currentFeedback=${AppFeedbackCenter.events.value}; settingsJobs=$settingsJobs"
             }
-            assertEquals(previousFeedback, AppFeedbackCenter.events.value)
+            assertEquals("Settings cleanup must preserve the exact pre-fixture feedback queue",
+                previousFeedback, AppFeedbackCenter.events.value)
         }
     }
 }
