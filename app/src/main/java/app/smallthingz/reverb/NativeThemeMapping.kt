@@ -32,6 +32,7 @@ internal fun AppThemeMode.toApplicationNightMode(sdkInt: Int, hasIndependentSyst
 
 /** Only durable commits and serialized startup repair call this own-package starting-window mirror. */
 internal fun applyLaunchThemeMode(context: Context, mode: AppThemeMode) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S_V2) return
     val application = context.applicationContext as? ReverbApplication
     val nightMode = mode.toApplicationNightMode(Build.VERSION.SDK_INT,
         application?.displayNightObserver != null) ?: return

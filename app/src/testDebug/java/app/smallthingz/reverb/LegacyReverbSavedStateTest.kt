@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import android.app.Application
+import android.os.Parcel
+import androidx.compose.runtime.ParcelableSnapshotMutableIntState
+import androidx.compose.runtime.ParcelableSnapshotMutableState
 import app.smallthingz.reverb.nativeui.NativeLibrarySavedScrollPosition
 import app.smallthingz.reverb.nativeui.NativeLibraryScrollRestoration
 import app.smallthingz.reverb.nativeui.NativeListSavedPosition
@@ -7,6 +11,9 @@ import app.smallthingz.reverb.nativeui.SettingsListSavedPosition
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 class LegacyReverbSavedStateTest {
     private fun mutableStateOf(value: Any?) =
@@ -312,5 +319,37 @@ class LegacyReverbSavedStateTest {
         assertFalse(result.remainingGroups.containsKey(Released012SavedUiKeys.LIBRARY_LIST))
         assertTrue(result.remainingGroups.containsKey(Released012SavedUiKeys.LIBRARY_EMPTY))
         assertNull(result.remainingGroups[Released012SavedUiKeys.LIBRARY_EMPTY])
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class LegacyReverbSavedStateParcelTest {
+    @Suppress("DEPRECATION")
+    @Test fun releasedPayloadResolvesBothProductionParcelableCreators() {
+        val written = Parcel.obtain()
+        val restored = Parcel.obtain()
+        try {
+            // Write the released class names and fields independently of the production readers.
+            written.writeString("androidx.compose.runtime.ParcelableSnapshotMutableState")
+            written.writeValue(ReverbService.BufferSlot.LOOPING)
+            written.writeInt(1) // Released structural equality policy.
+            written.writeString("androidx.compose.runtime.ParcelableSnapshotMutableIntState")
+            written.writeInt(37)
+
+            val payload = written.marshall()
+            restored.unmarshall(payload, 0, payload.size)
+            restored.setDataPosition(0)
+
+            val appLoader = requireNotNull(ReverbService.BufferSlot::class.java.classLoader)
+            val buffer = requireNotNull(restored.readParcelable<ParcelableSnapshotMutableState>(appLoader))
+            val intState = requireNotNull(restored.readParcelable<ParcelableSnapshotMutableIntState>(appLoader))
+            assertSame(ReverbService.BufferSlot.LOOPING, buffer.savedValue)
+            assertEquals(37, intState.savedValue)
+            assertEquals(0, restored.dataAvail())
+        } finally {
+            restored.recycle()
+            written.recycle()
+        }
     }
 }
