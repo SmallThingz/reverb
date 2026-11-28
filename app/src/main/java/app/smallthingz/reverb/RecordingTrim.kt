@@ -107,7 +107,7 @@ private fun writeTrimmedRecordingCopy(
     val format = getConfiguredOutputFormat(context)
     if (recordingTrimFrameRounding(format, recording.displayName) == RecordingFrameRounding.FLOOR) {
         return writeConvertedRecordingCopy(context, recording, format, getConfiguredFlacCompression(context),
-            startMillis.toLong(), endMillis.toLong(), " trim")
+            startMillis.toLong(), endMillis.toLong(), " trim", useDisplayedEnd = true)
     }
     if (!recordingHasStableTrimIdentity(recording)) {
         throw IOException("Recording identity is unavailable for trim")
@@ -117,7 +117,7 @@ private fun writeTrimmedRecordingCopy(
         val layout = readWavTrimLayoutOrNull(source) ?: return@withRecordingWavChannelIdentityGuard null
         val startFrame = recordingFrameAtMillis(startMillis.toLong(), layout.sampleRate, RecordingFrameRounding.NEAREST)
             .coerceIn(0L, layout.frameCount - 1L)
-        val endFrame = recordingFrameAtMillis(endMillis.toLong(), layout.sampleRate, RecordingFrameRounding.NEAREST)
+        val endFrame = recordingTrimEndFrame(endMillis.toLong(), layout.sampleRate, layout.frameCount, RecordingFrameRounding.NEAREST)
             .coerceIn(startFrame + 1L, layout.frameCount)
         val selectedFrames = endFrame - startFrame
         if (selectedFrames <= 0L) throw IOException("Trim range contains no audio")
@@ -142,7 +142,7 @@ private fun writeTrimmedRecordingCopy(
     // selected recording. Conversion retains its own final source/publication checks.
     return trimmedWav ?: writeConvertedRecordingCopy(
         context, recording, format, getConfiguredFlacCompression(context),
-        startMillis.toLong(), endMillis.toLong(), " trim",
+        startMillis.toLong(), endMillis.toLong(), " trim", useDisplayedEnd = true,
     )
 }
 

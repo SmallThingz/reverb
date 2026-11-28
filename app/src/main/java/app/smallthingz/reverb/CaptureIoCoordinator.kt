@@ -112,8 +112,10 @@ internal class CaptureIoCoordinator(
     fun post(pauseInput: Boolean, allowTerminal: Boolean = false, emergency: Boolean = false,
         terminalClose: Boolean = false, stop: StopFence? = null,
         deferPauseUntilPrefixDrained: Boolean = false,
+        rejectIfDeferredPause: Boolean = false,
         rejected: () -> Unit, work: () -> Unit): CaptureControlMailbox.Admission {
         require(!deferPauseUntilPrefixDrained || (pauseInput && stop == null && !terminalClose && !emergency))
+        require(!rejectIfDeferredPause || (!pauseInput && stop == null && !terminalClose && !emergency))
         val kind = when {
             terminalClose -> CaptureControlMailbox.Kind.TERMINAL
             emergency -> CaptureControlMailbox.Kind.EMERGENCY
@@ -128,6 +130,8 @@ internal class CaptureIoCoordinator(
             val ring = current?.storage?.ring
             val fence = if (stop != null && current === stop.input && ring != null) {
                 ring.reserveStopFence(stop.onlyIfReading).also { stop.usesStopBoundary = !it.waitForNativeReturn }
+            } else if (rejectIfDeferredPause && ring != null) {
+                ring.tryReserveOptionalFence() ?: return@offer null
             } else ring?.reserveFence(pauseInput, deferPauseUntilPrefixDrained = deferPauseUntilPrefixDrained)
             Boundary(current, fence, allowTerminal)
         }, work = work, rejected = rejected)

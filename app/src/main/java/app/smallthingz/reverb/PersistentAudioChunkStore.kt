@@ -724,6 +724,11 @@ internal class PersistentAudioChunkStore internal constructor(
         return totalDurationSecondsLocked()
     }
 
+    /** The callback only selects and acquires a range; preparation and export stay outside. */
+    @Synchronized
+    fun acquireRangeFromCurrentDuration(acquire: (Double) -> RangeLease?): RangeLease? =
+        acquire(durationSeconds())
+
     /**
      * Acquires a chronological range where offsets are measured from the oldest retained sample.
      * Referenced chunks cannot be physically deleted until the lease closes.

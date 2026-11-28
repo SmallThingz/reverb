@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -68,6 +69,171 @@ class ActualServiceInputRecoveryTest {
         instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
             "app.smallthingz.reverb.actualserviceisolated", "app.smallthingz.reverb.captureboundaryisolated"])
     @Test fun failedReplacementWorkerPreservesPrefixAndCannotReportSuccessfulRestart() = exercise(Outcome.QUEUE_FAILURE)
+
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
+        "app.smallthingz.reverb.retentionreloadisolated"])
+    @Test fun consecutiveRestartsWithoutPositivePcmFailAfterThreeReplacements() = exerciseRestartBudget(false)
+
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
+        "app.smallthingz.reverb.retentionreloadisolated", "app.smallthingz.reverb.actualserviceisolated"])
+    @Test fun consumedReplacementPcmResetsTheConsecutiveRestartBudget() = exerciseRestartBudget(true)
+
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
+        "app.smallthingz.reverb.retentionreloadisolated", "app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun stopBeforeReplacementPcmDisarmsWithoutReportingRestart() {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            fixture.create()
+            fixture.startCapture()
+            val marker = File(fixture.app.noBackupFilesDir, "recording-session.bin")
+            val armed = java.io.DataInputStream(marker.inputStream()).use(RecordingIncidentStore::readSessionPayload)
+            fixture.input.returnFirstRead.countDown()
+            fixture.replacement.firstReadEntered.awaitOrFail("Replacement read did not start")
+            assertTrue(fixture.service.disableListening().accepted)
+            fixture.replacement.returnFirstRead.countDown()
+            fixture.awaitWriter("Known Stop did not finish") {
+                fixture.captureIo.currentInput() == null && serviceField(fixture.service, "pendingKnownCaptureStop") == null
+            }
+            assertArrayEquals(packet(0) + packet(256), readPcm(fixture.store))
+            assertTrue("A stopped unproven replacement is not a successful restart", fixture.history().isEmpty())
+            assertEquals(2, fixture.service.inputCreations)
+            assertEquals(1, fixture.input.releases)
+            assertEquals(1, fixture.replacement.releases)
+            assertFalse(getRecorderPreferences(fixture.app).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
+            assertEquals(armed.copy(armed = false),
+                java.io.DataInputStream(marker.inputStream()).use(RecordingIncidentStore::readSessionPayload))
+        }
+    }
+
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
+        "app.smallthingz.reverb.incidentcontextisolated"])
+    @Test fun completedReplacementPcmStillReportsRestartDuringStopDrain() {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            fixture.create()
+            fixture.startCapture()
+            val original = checkNotNull(fixture.captureIo.currentInput())
+            fixture.input.returnFirstRead.countDown()
+            fixture.replacement.firstReadEntered.awaitOrFail("Replacement read did not start")
+            val replacement = checkNotNull(fixture.captureIo.currentInput())
+            val writerEntered = CountDownLatch(1)
+            val returnWriter = CountDownLatch(1)
+            try {
+                check((serviceField(fixture.service, "audioHandler") as Handler).post {
+                    writerEntered.countDown()
+                    check(returnWriter.await(30, TimeUnit.SECONDS)) { "Stop-drain writer was not released" }
+                })
+                writerEntered.awaitOrFail("Writer did not park before replacement PCM")
+                fixture.replacement.returnFirstRead.countDown()
+                fixture.replacement.endReadEntered.awaitOrFail("Replacement PCM did not complete")
+                assertTrue(replacement.storage.ring.hasQueuedPackets())
+                assertEquals(0L, replacement.processedFrames)
+                assertTrue("Native return alone must not report recovery before writer consumption",
+                    fixture.history(awaitWriterFence = false).isEmpty())
+                assertTrue(fixture.service.disableListening().accepted)
+            } finally {
+                fixture.replacement.releaseReads()
+                returnWriter.countDown()
+            }
+            fixture.awaitWriter("Stop did not drain replacement PCM") {
+                fixture.captureIo.currentInput() == null && serviceField(fixture.service, "pendingKnownCaptureStop") == null
+            }
+            assertArrayEquals(packet(0) + packet(256) + packet(512), readPcm(fixture.store))
+            assertEquals(256L, replacement.processedFrames)
+            val restart = fixture.history().single()
+            assertEquals(CaptureInputObservationReason.INPUT_RESTARTED.description, restart.description)
+            assertEquals((original.failure as NativeReadFailure).observedAtMillis, restart.occurredAtMillis)
+            assertEquals(2, fixture.service.inputCreations)
+            assertEquals(1, fixture.replacement.releases)
+            assertFalse(getRecorderPreferences(fixture.app).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
+            assertFalse(java.io.DataInputStream(File(fixture.app.noBackupFilesDir,
+                "recording-session.bin").inputStream()).use(RecordingIncidentStore::readSessionPayload).armed)
+        }
+    }
+
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.inputrecoveryisolated",
+        "app.smallthingz.reverb.retentionreloadisolated", "app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun recoveryRetiresAlreadyWitnessedPolicyDropoutBeforeDelayedDelivery() {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val policy = HeldPolicy()
+            fixture.input.policy = policy
+            fixture.create()
+            fixture.startCapture()
+            fixture.fenceWriter() // Start activation completes after the reader is kicked.
+            val callback = FutureTask { policy.emitSilenced() }
+            val callbackThread = Thread(callback, "held-policy-callback")
+            callbackThread.start()
+            var primaryFailure: Throwable? = null
+            try {
+                policy.witnessed.awaitOrFail("Policy callback did not retain its witness")
+                fixture.input.returnFirstRead.countDown()
+                fixture.replacement.firstReadEntered.awaitOrFail("Recovery did not replace the old input")
+                policy.closed.awaitOrFail("Recovery did not close the old subscription")
+            } catch (error: Throwable) {
+                primaryFailure = error
+                throw error
+            } finally {
+                policy.deliver.countDown()
+                var cleanupFailure: Throwable? = null
+                try { callback.get(WAIT_MILLIS, TimeUnit.MILLISECONDS) }
+                catch (error: Throwable) { cleanupFailure = error }
+                try { joinThread(callbackThread) }
+                catch (error: Throwable) {
+                    val earlier = cleanupFailure
+                    if (earlier == null) cleanupFailure = error else if (earlier !== error) earlier.addSuppressed(error)
+                }
+                cleanupFailure?.let { error ->
+                    val primary = primaryFailure
+                    if (primary == null) throw error else if (primary !== error) primary.addSuppressed(error)
+                }
+            }
+            val history = fixture.history()
+            val observation = history.single()
+            assertEquals(CaptureInputObservationReason.POLICY_SILENCED.description, observation.description)
+            assertEquals(HeldPolicy.WALL_MILLIS, observation.occurredAtMillis)
+            assertEquals(-1L, observation.resumedAtMillis)
+            assertArrayEquals(packet(0) + packet(256), readPcm(fixture.store))
+            // Retired callback delivery cannot duplicate the witness or invent restoration.
+            assertEquals(history, fixture.history())
+        }
+    }
+
+    private fun exerciseRestartBudget(withProgress: Boolean) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            fun emptyFailure() = ReadSequence(listOf(ByteArray(0)), failAtEnd = true)
+            val replacements = if (withProgress) listOf(emptyFailure(), emptyFailure(),
+                ReadSequence(listOf(packet(512)), failAtEnd = true), emptyFailure(), emptyFailure(), emptyFailure())
+                else List(3) { emptyFailure() }
+            fixture.useReplacements(replacements)
+            fixture.create()
+            fixture.startCapture()
+            val original = checkNotNull(fixture.captureIo.currentInput())
+            replacements.forEach { it.returnFirstRead.countDown() }
+            fixture.input.returnFirstRead.countDown()
+            fixture.awaitWriter("No-progress recovery did not fail closed", advanceEmptyReadRetries = true) {
+                serviceField(fixture.service, "durableListeningIntentEnabled") == false &&
+                    serviceField(fixture.service, "audioRecord") == null
+            }
+            assertEquals(1 + replacements.size, fixture.service.inputCreations)
+            assertTrue(original.storage.ring.isDrained())
+            assertEquals(512L, original.processedFrames)
+            assertEquals(1, fixture.input.releases)
+            replacements.forEach { assertEquals(1, it.releases) }
+            assertArrayEquals(packet(0) + packet(256) + if (withProgress) packet(512) else ByteArray(0),
+                readPcm(fixture.store))
+            assertFalse(getRecorderPreferences(fixture.app).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
+            val history = fixture.history()
+            val restarts = history.filter { it.description == CaptureInputObservationReason.INPUT_RESTARTED.description }
+            assertEquals(if (withProgress) 1 else 0, restarts.size)
+            if (withProgress) assertEquals((original.failure as NativeReadFailure).observedAtMillis,
+                restarts.single().occurredAtMillis)
+            assertEquals("Capture stopped after audio input failure",
+                history.single { it.kind == RecordingIncidentKind.UNEXPECTED_SHUTDOWN }.description)
+            val marker = File(fixture.app.noBackupFilesDir, "recording-session.bin")
+            if (marker.exists()) assertFalse(java.io.DataInputStream(marker.inputStream()).use(
+                RecordingIncidentStore::readSessionPayload).armed)
+            assertEquals(history, fixture.history())
+        }
+    }
 
     private enum class Outcome { RESTART, FAIL, STOP, QUEUE_FAILURE }
 
@@ -123,6 +289,9 @@ class ActualServiceInputRecoveryTest {
             }
             val durableHistory: List<RecordingIncident>
             if (outcome == Outcome.RESTART) {
+                fixture.replacement.firstReadEntered.awaitOrFail("Replacement native read did not start")
+                assertArrayEquals(prefix, readPcm(fixture.store))
+                assertTrue("Installing a replacement without PCM must not report recovery", fixture.history().isEmpty())
                 fixture.replacement.returnFirstRead.countDown()
                 fixture.replacement.endReadEntered.awaitOrFail("Replacement did not deliver PCM")
                 fixture.awaitWriter("Replacement PCM did not reach the actual store") {
@@ -190,6 +359,7 @@ class ActualServiceInputRecoveryTest {
         internal lateinit var input: ReadSequence
         internal lateinit var replacement: ReadSequence
         internal var beforeReplacement: () -> Unit = {}
+        internal var replacementFactory: ((Int) -> ReadSequence)? = null
         @Volatile internal var inputCreations = 0
             private set
         internal var captureStart: Intent? = null
@@ -206,7 +376,9 @@ class ActualServiceInputRecoveryTest {
         }
 
         override fun createAudioRecord(): CaptureAudioInput {
-            return when (++inputCreations) {
+            val attempt = ++inputCreations
+            if (attempt > 1 && replacementFactory != null) return checkNotNull(replacementFactory).invoke(attempt - 2)
+            return when (attempt) {
                 1 -> input
                 2 -> { beforeReplacement(); replacement }
                 else -> error("Recovery unexpectedly created a third input")
@@ -215,6 +387,7 @@ class ActualServiceInputRecoveryTest {
     }
 
     internal class ReadSequence(private val packets: List<ByteArray>, private val failAtEnd: Boolean) : CaptureAudioInput {
+        var policy: HeldPolicy? = null
         val firstReadEntered = CountDownLatch(1)
         val returnFirstRead = CountDownLatch(1)
         val endReadEntered = CountDownLatch(1)
@@ -230,6 +403,10 @@ class ActualServiceInputRecoveryTest {
         override val recordingState: Int get() = if (recording) AudioRecord.RECORDSTATE_RECORDING
             else AudioRecord.RECORDSTATE_STOPPED
         override fun startRecording() { recording = true }
+        override fun observeClientSilencing(onState: (Boolean?, Long) -> Unit,
+            onFailure: (Exception) -> Unit, onCallbackStateChanged: () -> Unit,
+            onDropoutsAvailable: () -> Unit): CapturePolicySubscription? =
+            policy?.subscribe(onState, onFailure, onCallbackStateChanged, onDropoutsAvailable)
         override fun read(buffer: ByteBuffer, sizeInBytes: Int, readMode: Int): Int {
             reader = Thread.currentThread()
             check(readMode == AudioRecord.READ_BLOCKING)
@@ -255,6 +432,36 @@ class ActualServiceInputRecoveryTest {
         fun releaseReads() { finishRead.countDown(); returnFirstRead.countDown() }
     }
 
+    /** Pause only callback delivery; the production witness has already accepted the mute. */
+    internal class HeldPolicy {
+        val witnessed = CountDownLatch(1)
+        val deliver = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        private lateinit var witnesses: CapturePolicyWitnesses
+        fun subscribe(onState: (Boolean?, Long) -> Unit, onFailure: (Exception) -> Unit,
+            onCallbackStateChanged: () -> Unit, onDropoutsAvailable: () -> Unit): CapturePolicySubscription {
+            witnesses = CapturePolicyWitnesses(execute = { it() }, snapshot = { false to 1L },
+                deliver = { onState(true, it) }, failed = onFailure,
+                callbackStateChanged = onCallbackStateChanged,
+                dropoutsAvailable = {
+                    if (witnesses.callbackSilenced == true) {
+                        witnessed.countDown()
+                        check(deliver.await(30, TimeUnit.SECONDS)) { "Policy callback was not released" }
+                    }
+                    onDropoutsAvailable()
+                })
+            return object : CapturePolicySubscription {
+                override val callbackSilenced: Boolean? get() = witnesses.callbackSilenced
+                override fun pollDropout(): CapturePolicyDropout? = witnesses.pollDropout()
+                override fun sealDropouts(endedAtElapsedMillis: () -> Long) = witnesses.sealDropouts(endedAtElapsedMillis)
+                override fun activate() = witnesses.activate()
+                override fun close() { witnesses.close(); closed.countDown() }
+            }
+        }
+        fun emitSilenced() = witnesses.observe(true, WALL_MILLIS, 100L)
+        companion object { const val WALL_MILLIS = 10_000L }
+    }
+
     private class Fixture(val app: Application) : AutoCloseable {
         private val noBackup = app.noBackupFilesDir
         private val root = checkNotNull(app.filesDir.parentFile).toPath().toAbsolutePath().normalize()
@@ -263,12 +470,26 @@ class ActualServiceInputRecoveryTest {
         private val controller = Robolectric.buildService(SyntheticService::class.java)
         val input = ReadSequence(listOf(packet(0), packet(256)), failAtEnd = true)
         val replacement = ReadSequence(listOf(packet(512)), failAtEnd = false)
+        private var extraInputs = emptyList<ReadSequence>()
         val service = controller.get().apply {
             input = this@Fixture.input
             replacement = this@Fixture.replacement
         }
         private var ownsFixture = false
         private var createCalled = false
+
+        fun useReplacements(inputs: List<ReadSequence>) {
+            check(!createCalled)
+            extraInputs = inputs
+            service.replacementFactory = { index -> inputs.getOrNull(index)
+                ?: throw IOException("Recovery exceeded the fixture replacement budget") }
+        }
+
+        fun startCapture() {
+            assertTrue(service.enableListening(ReverbService.BufferSlot.LOOPING).accepted)
+            assertEquals(Service.START_STICKY, service.onStartCommand(checkNotNull(service.captureStart), 0, 1))
+            input.firstReadEntered.awaitOrFail("Initial native read did not start")
+        }
 
         fun create() {
             check(noBackup.toPath().toAbsolutePath().normalize().parent == root)
@@ -303,27 +524,45 @@ class ActualServiceInputRecoveryTest {
 
         fun fenceWriter() = onWriter { Unit }
 
-        private fun <T> onWriter(work: () -> T): T {
+        private fun <T> onWriter(timeoutNanos: Long = TimeUnit.MILLISECONDS.toNanos(WAIT_MILLIS), work: () -> T): T {
             val handler = serviceField(service, "audioHandler") as Handler
             val task = FutureTask(java.util.concurrent.Callable { work() })
             check(handler.post(task)) { "Service writer rejected the fixture fence" }
-            return task.get(WAIT_MILLIS, TimeUnit.MILLISECONDS)
+            try {
+                return task.get(timeoutNanos, TimeUnit.NANOSECONDS)
+            } finally {
+                if (!task.isDone) {
+                    task.cancel(false)
+                    handler.removeCallbacks(task)
+                }
+            }
         }
 
-        fun awaitWriter(message: String, done: () -> Boolean) {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MILLIS)
-            do {
-                if (onWriter(done)) return
-            } while (System.nanoTime() < deadline)
-            error(message)
+        fun awaitWriter(message: String, advanceEmptyReadRetries: Boolean = false, done: () -> Boolean) {
+            val deadline = hostNanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MILLIS)
+            val pause = CountDownLatch(1)
+            while (true) {
+                val remaining = deadline - hostNanoTime()
+                if (remaining <= 0L) throw AssertionError(message)
+                try {
+                    if (onWriter(remaining, done)) return
+                } catch (error: TimeoutException) {
+                    throw AssertionError(message, error)
+                }
+                // PAUSED mode also freezes delayed native zero-read retries. Drive only
+                // those cases; never idle a reader looper into its blocking fake read.
+                if (advanceEmptyReadRetries) org.robolectric.shadows.ShadowSystemClock.advanceBy(20L, TimeUnit.MILLISECONDS)
+                pause.await(minOf(TimeUnit.MILLISECONDS.toNanos(10L),
+                    (deadline - hostNanoTime()).coerceAtLeast(0L)), TimeUnit.NANOSECONDS)
+            }
         }
 
         val captureIo: CaptureIoCoordinator get() = serviceField(service, "captureIo") as CaptureIoCoordinator
         val store: PersistentAudioChunkStore get() =
             serviceField(service, "loopingAudioChunkStore") as PersistentAudioChunkStore
 
-        fun history(): List<RecordingIncident> {
-            fenceWriter()
+        fun history(awaitWriterFence: Boolean = true): List<RecordingIncident> {
+            if (awaitWriterFence) fenceWriter()
             runBlocking {
                 withTimeout(WAIT_MILLIS) {
                     children(RecordingIncidentStore, "observationMutationScope").forEach { it.join() }
@@ -359,6 +598,7 @@ class ActualServiceInputRecoveryTest {
             } finally {
                 input.releaseReads()
                 replacement.releaseReads()
+                extraInputs.forEach { it.releaseReads() }
             }
 
             var drained = true
@@ -373,6 +613,10 @@ class ActualServiceInputRecoveryTest {
                 drain { joinThread(reader) }
                 drain { joinThread(input.reader) }
                 drain { joinThread(replacement.reader) }
+                extraInputs.forEach { owned ->
+                    drain { joinThread(owned.reader) }
+                    cleanup { if (owned.reader != null) check(owned.releases == 1) }
+                }
                 cleanup { if (input.reader != null) check(input.releases == 1) { "Original input release count: ${input.releases}" } }
                 cleanup {
                     if (replacement.reader != null) check(replacement.releases == 1) {
@@ -431,6 +675,10 @@ class ActualServiceInputRecoveryTest {
 
     private companion object {
         const val WAIT_MILLIS = 8_000L
+        // Reflection reaches the JDK native clock without Robolectric rewriting a direct
+        // System.nanoTime() call to its frozen PAUSED clock.
+        private val hostNanoTimeMethod = System::class.java.getMethod("nanoTime")
+        fun hostNanoTime(): Long = hostNanoTimeMethod.invoke(null) as Long
         fun packet(firstFrame: Int): ByteArray = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN).apply {
             repeat(256) { putShort((firstFrame + it).toShort()) }
         }.array()

@@ -660,6 +660,7 @@ internal class SilenceGateStream(
     private val minimumThresholdPower = 10.0.pow(config.points.minOf { it.db } / 10.0)
     private var frames = 0
     private var sourceFrame = 0L
+    private var atAnalysisStart = true
     private var holdFrames = 0L
     private val holdFrameCount = sampleRate.toLong() * SILENCE_HOLD_MILLIS / 1000
     private val continuationFrameCount = sampleRate.toLong() * SILENCE_CONTINUATION_MILLIS / 1000
@@ -722,9 +723,9 @@ internal class SilenceGateStream(
         return config.enabled && spectrum.exceeds(thresholds, config)
     }
 
-    private fun emit(count: Int, runLimit: Int = 0) {
+    private fun emit(count: Int, runLimit: Int = 0, atAnalysisEnd: Boolean = false) {
         spectrum.analyze(buffer, frames,
-            observeBoundaries = (config.enabled || onSpectrum != null) && (sourceFrame == 0L || finished))
+            observeBoundaries = (config.enabled || onSpectrum != null) && (atAnalysisStart || atAnalysisEnd))
         onSpectrum?.invoke(spectrum, count)
         // Only a true baseline crossing arms this clock. Softer continuation cannot reset it,
         // and a closed gate cannot reopen below baseline. The power ramp is precomputed once.
@@ -733,16 +734,17 @@ internal class SilenceGateStream(
         val decision = if (config.enabled) spectrum.classify(thresholds, config, continuationScale)
             else SilenceGateDecision.QUIET
         var triggered = decision == SilenceGateDecision.BASELINE
-        // A localized onset/tail has no overlapping neighbour outside the stream.
+        // A localized onset/tail has no overlapping neighbour outside the analysis segment.
+        // A snapshot ends that segment without resetting the gate's hold/continuation clock.
         // Move only eligible transient channels to the window centre; stationary
         // channels must not gain artificial extension sidelobes. Require an actual
         // observed amplitude above the minimum cutoff as well as a strong energy
         // concentration before this extra observation can retain audio.
         // Snapshot both masks before the extra analysis replaces spectrum state.
         if (config.enabled || onSpectrum != null) {
-            val startChannels = if (sourceFrame == 0L)
+            val startChannels = if (atAnalysisStart)
                 spectrum.boundaryTransientChannels(atStart = true, minimumThresholdPower) else 0
-            val endChannels = if (finished)
+            val endChannels = if (atAnalysisEnd)
                 spectrum.boundaryTransientChannels(atStart = false, minimumThresholdPower) else 0
             if (startChannels != 0) triggered = boundaryExceeds(atStart = true, startChannels) || triggered
             if (endChannels != 0) triggered = boundaryExceeds(atStart = false, endChannels) || triggered
@@ -773,6 +775,7 @@ internal class SilenceGateStream(
         }
         lastKept = keptCount == count
         sourceFrame += count
+        atAnalysisStart = false
         val bytes = count * spectrum.frameBytes
         buffer.copyInto(buffer, 0, bytes, frames * spectrum.frameBytes)
         frames -= count
@@ -801,13 +804,26 @@ internal class SilenceGateStream(
         retainedFrames += byteCount / spectrum.frameBytes
     }
 
-    /** Flush already accepted PCM once at Stop/export/config/destination boundaries. */
+    /** Publish accepted PCM for a snapshot without retiring the gate's source clock or release history. */
+    fun flush() {
+        if (finished || failed) return
+        flushPending()
+    }
+
+    private fun flushPending() {
+        // The held window is a single emission, even when it contains more than one full hop.
+        if (frames > 0) try {
+            emit(frames, atAnalysisEnd = true)
+            atAnalysisStart = true
+        } catch (error: Throwable) { failed = true; throw error }
+    }
+
+    /** Flush already accepted PCM once at Stop/config/destination boundaries. */
     fun finish() {
         if (finished) return
         finished = true
         if (failed) return // An uncertain append cannot be replayed.
-        // The held window is a single emission, even when it contains more than one full hop.
-        if (frames > 0) try { emit(frames) } catch (error: Throwable) { failed = true; throw error }
+        flushPending()
     }
 }
 

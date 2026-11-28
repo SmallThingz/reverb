@@ -19,6 +19,7 @@ internal fun writeConvertedRecordingCopy(
     startMillis: Long = 0,
     endMillis: Long? = null,
     suffix: String = " recompressed",
+    useDisplayedEnd: Boolean = false,
     checkCancelled: () -> Unit = {},
     beforePublish: () -> Unit = {},
 ): RecordingEntity {
@@ -31,7 +32,7 @@ internal fun writeConvertedRecordingCopy(
         if (format == ExportFormat.FLAC && layout.sampleFormat == PcmSampleFormat.PCM_FLOAT) {
             throw IOException(context.getString(R.string.flac_float_recompression_unsupported))
         }
-        withAdmittedRecordingConversion(layout, format, startMillis, endMillis) { plan ->
+        withAdmittedRecordingConversion(layout, format, startMillis, endMillis, useDisplayedEnd = useDisplayedEnd) { plan ->
             checkCancelled()
             writeVerifiedRecordingFrameCopy(context, channel, layout, isFlac, plan,
                 generatedRecordingDisplayName(recording.displayName.substringBeforeLast('.', recording.displayName),

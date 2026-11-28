@@ -8,6 +8,22 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Expected refusal before optional capture work owns a prefix or receiver callback. */
+internal class OptionalCaptureAdmissionRefusedException(val admission: CaptureControlMailbox.Admission) :
+    RejectedExecutionException(when (admission) {
+        CaptureControlMailbox.Admission.BUSY -> "Recorder is applying settings. Try saving again when it finishes."
+        CaptureControlMailbox.Admission.FULL -> "Recorder is busy. Try saving again."
+        CaptureControlMailbox.Admission.CLOSED -> "Recorder is stopping. Reopen Reverb and try saving again."
+        else -> error("Admission $admission is not an expected optional refusal")
+    })
+
+internal fun capturePreparationAdmissionFailure(admission: CaptureControlMailbox.Admission): Exception = when (admission) {
+    CaptureControlMailbox.Admission.BUSY, CaptureControlMailbox.Admission.FULL,
+    CaptureControlMailbox.Admission.CLOSED -> OptionalCaptureAdmissionRefusedException(admission)
+    CaptureControlMailbox.Admission.DISPATCH_FAILED -> RejectedExecutionException("Capture writer dispatch failed")
+    CaptureControlMailbox.Admission.ACCEPTED -> error("Accepted preparation retains its asynchronous owner")
+}
+
 /** One worker admission owns an audio-queue preparation and its eventual lease, including cancellation. */
 internal class BufferedExportWork internal constructor(
     val task: FutureTask<Unit>,
@@ -58,7 +74,7 @@ internal fun <C : Closeable> createBufferedExportWork(
 
     fun failed(error: Exception) {
         synchronized(lock) {
-            if (!retired) preparationFailure = error
+            if (!retired && preparationFailure == null) preparationFailure = error
         }
         ready.countDown()
     }

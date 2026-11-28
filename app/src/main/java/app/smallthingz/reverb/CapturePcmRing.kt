@@ -147,6 +147,12 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         return token
     }
 
+    /** Optional observations cannot freeze a pending cutover. Check and reserve under the same ring lock. */
+    @Synchronized fun tryReserveOptionalFence(): Fence? {
+        if (deferredPause != null) return null
+        return reserveFence(pauseAdmission = false)
+    }
+
     /** The head keeps its ticket while any reads admitted during its older prefix drain settle. */
     @Synchronized fun prepareFenceForExecution(token: Fence): Boolean {
         if (!prefixDrained(token)) return false

@@ -125,10 +125,13 @@ internal fun previewFrameRange(
     sampleRate: Int,
     sourceFrames: Long,
     rounding: RecordingFrameRounding = RecordingFrameRounding.FLOOR,
+    useDisplayedEnd: Boolean = false,
 ): PcmPreviewFrameRange {
     require(sampleRate > 0 && sourceFrames >= 0L)
     val first = recordingFrameAtMillis(startMillis.coerceAtLeast(0).toLong(), sampleRate, rounding).coerceAtMost(sourceFrames)
-    val end = recordingFrameAtMillis(endMillis.coerceAtLeast(0).toLong(), sampleRate, rounding).coerceIn(first, sourceFrames)
+    val end = (if (useDisplayedEnd && endMillis > startMillis)
+        recordingTrimEndFrame(endMillis.coerceAtLeast(0).toLong(), sampleRate, sourceFrames, rounding)
+        else recordingFrameAtMillis(endMillis.coerceAtLeast(0).toLong(), sampleRate, rounding)).coerceIn(first, sourceFrames)
     return PcmPreviewFrameRange(first, end)
 }
 

@@ -69,6 +69,14 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         }
     }
 
+    /** Late binding notifications cannot revoke completed PCM; recorder cleanup still uses fail. */
+    fun failIfRunning(message: String) {
+        mutableState.update {
+            if (it.complete || it.cancelled || cancelled.get() || it.error != null) it
+            else it.copy(error = message)
+        }
+    }
+
     fun running(): Boolean = !cancelled.get() && !mutableState.value.complete && mutableState.value.error == null
 
     fun remainingTimeoutMillis(nowNanos: Long = System.nanoTime()): Long =

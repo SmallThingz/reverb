@@ -2,7 +2,7 @@ package app.smallthingz.reverb
 
 /** Bounded control ownership, including the command currently waiting for its PCM prefix. */
 internal class CaptureControlMailbox<B> {
-    enum class Admission { ACCEPTED, CLOSED, FULL, DISPATCH_FAILED }
+    enum class Admission { ACCEPTED, CLOSED, FULL, DISPATCH_FAILED, BUSY }
     enum class Kind { NORMAL, EMERGENCY, TERMINAL }
     internal enum class Phase { WAITING, CLAIMED, RUNNING, REJECT_READY, REJECT_RUNNING, FINISHED }
     class Ticket<B> internal constructor(
@@ -27,8 +27,8 @@ internal class CaptureControlMailbox<B> {
         return true
     }
 
-    /** Boundary reservation and command acceptance share this lock; the factory must not perform I/O. */
-    @Synchronized fun offer(kind: Kind, boundary: () -> B, work: () -> Unit, rejected: () -> Unit): Admission {
+    /** A null boundary declines as BUSY without owning a ticket or callback. The factory must not perform I/O. */
+    @Synchronized fun offer(kind: Kind, boundary: () -> B?, work: () -> Unit, rejected: () -> Unit): Admission {
         if (failed) return Admission.DISPATCH_FAILED
         if (terminalAccepted) return Admission.CLOSED
         if (closed && kind != Kind.TERMINAL) return Admission.CLOSED
@@ -36,7 +36,8 @@ internal class CaptureControlMailbox<B> {
         val capacity = when (kind) { Kind.NORMAL -> 64; Kind.EMERGENCY -> 65; Kind.TERMINAL -> 66 }
         if (occupied >= capacity) return Admission.FULL
         check(sequence < Long.MAX_VALUE)
-        val ticket = Ticket(boundary(), kind, work, rejected, ++sequence)
+        val reserved = boundary() ?: return Admission.BUSY
+        val ticket = Ticket<B>(reserved, kind, work, rejected, ++sequence)
         tickets[tickets.indexOfFirst { it == null }] = ticket
         pending.addLast(ticket)
         if (kind == Kind.TERMINAL) { closed = true; terminalAccepted = true }

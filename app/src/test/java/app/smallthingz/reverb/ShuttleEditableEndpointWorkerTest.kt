@@ -18,6 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,6 +46,88 @@ class ShuttleEditableEndpointWorkerTest {
 
     @Test fun savedRowCanReturnFromFastGrainsToUnityWithoutASilentOrClippedSeam() =
         runEndpoint(saved = true, grow = true, changeModes = true)
+
+    @Test fun savedTrimDisplayedEofQueuesTheSameFractionalTailAsExactEof() {
+        val root = Files.createTempDirectory("shuttle-displayed-eof-")
+        val previousRoot = ServiceStateOsShadow.fixtureRoot
+        ServiceStateOsShadow.fixtureRoot = root
+        ShadowAudioTrack.setMinBufferSize(256)
+        try {
+            for (rate in listOf(44_100, 48_000)) {
+                val frames = rate / 20 + 1 // 50 displayed ms, with one additional source frame.
+                val pcm = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    repeat(frames) { frame ->
+                        putShort((8_000 + frame * 3).toShort())
+                        putShort((-9_000 - frame * 2).toShort())
+                    }
+                }.array()
+                val wav = File(root.toFile(), "$rate.wav").apply {
+                    writeBytes(buildWavHeaderBytes(rate, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                }
+                val row = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
+                    50L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
+                fun render(end: Double): ByteArray {
+                    ShuttleEndpointAudioTrackShadow.reset()
+                    ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+                    val errors = ConcurrentLinkedQueue<Throwable>()
+                    val clock = AtomicLong(1_000_000_000L)
+                    val handoffs = AtomicInteger()
+                    val controller = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it },
+                        shuttleNowNanos = clock::get)
+                    fun waitFor(label: String, ready: () -> Boolean) {
+                        // A bounded host wait also terminates when Robolectric's clock is frozen.
+                        repeat(2_500) {
+                            ShadowLooper.idleMainLooper()
+                            assertTrue(errors.toString(), errors.isEmpty())
+                            if (ready()) return
+                            Thread.sleep(2L)
+                        }
+                        throw AssertionError(label)
+                    }
+                    try {
+                        controller.startRecordingShuttle(RuntimeEnvironment.getApplication(), row,
+                            atSeconds = .040, rate = 1f, fromSeconds = 0.0, untilSeconds = end,
+                            onStarted = { handoffs.incrementAndGet() },
+                            onFailureAfterStart = { errors += AssertionError("EOF shuttle failed") },
+                            onSourceCloseFailure = { errors += it })
+                        waitFor("EOF shuttle did not play") {
+                            ShuttleEndpointAudioTrackShadow.acquiredTracks().singleOrNull()?.playing == true
+                        }
+                        val track = ShuttleEndpointAudioTrackShadow.single()
+                        assertEquals(96_000, track.formatRate()) // Existing trim output policy resamples.
+                        assertEquals(2, track.formatChannels())
+                        clock.addAndGet(26_000_000L) // Settle an interior endpoint's held taper too.
+                        waitFor("EOF shuttle did not finish its terminal taper") {
+                            val output = track.bytes()
+                            output.size >= 4 && output.takeLast(4).all { it == 0.toByte() }
+                        }
+                        assertEquals(1, handoffs.get())
+                        return track.bytes()
+                    } finally {
+                        controller.close()
+                        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
+                            val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name)
+                                .apply { isAccessible = true }.get(controller) as ExecutorService
+                            assertTrue("$name did not terminate", worker.awaitTermination(5, TimeUnit.SECONDS))
+                        }
+                        ShadowLooper.idleMainLooper()
+                        assertTrue(errors.toString(), errors.isEmpty())
+                        assertEquals(1, ShuttleEndpointAudioTrackShadow.single().releaseCalls)
+                    }
+                }
+                val exact = render(frames.toDouble() / rate)
+                val displayed = render(.050)
+                // Independent output geometry: [40ms, source EOF), on the 96kHz output lattice.
+                val expectedFrames = frames.toLong() * 96_000 / rate - 3_840L
+                assertEquals(expectedFrames * 4, exact.size.toLong())
+                assertArrayEquals("Displayed EOF lost/replayed PCM at $rate Hz", exact, displayed)
+                assertTrue("Explicit interior end expanded to EOF", render(.049).size < displayed.size)
+            }
+        } finally {
+            ServiceStateOsShadow.fixtureRoot = previousRoot
+            root.toFile().deleteRecursively()
+        }
+    }
 
     private fun runEndpoint(saved: Boolean, grow: Boolean, changeModes: Boolean = false) {
         val sampleRate = 96_000

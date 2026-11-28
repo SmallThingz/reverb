@@ -19,13 +19,17 @@ internal class SilenceSampleOwner(
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             if (released || !request.running()) return
             val service = (binder as? ReverbService.BackgroundRecorderBinder)?.service
-            if (service == null) request.fail(context.getString(R.string.failure_sampling_connection))
+            if (service == null) failConnection()
             // The audio queue owns initialization and requested/operational configuration.
             else service.sampleSilence(request, expectedInput)
         }
-        override fun onServiceDisconnected(name: ComponentName) { request.fail(context.getString(R.string.failure_sampling_connection)) }
-        override fun onNullBinding(name: ComponentName) { request.fail(context.getString(R.string.failure_sampling_connection)); release() }
-        override fun onBindingDied(name: ComponentName) { request.fail(context.getString(R.string.failure_sampling_connection)); release() }
+        override fun onServiceDisconnected(name: ComponentName) { failConnection() }
+        override fun onNullBinding(name: ComponentName) { failConnection(); release() }
+        override fun onBindingDied(name: ComponentName) { failConnection(); release() }
+    }
+
+    private fun failConnection() {
+        if (!released) request.failIfRunning(context.getString(R.string.failure_sampling_connection))
     }
 
     override fun start() {

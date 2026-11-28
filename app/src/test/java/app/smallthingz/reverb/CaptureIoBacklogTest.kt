@@ -27,6 +27,63 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class CaptureIoBacklogTest {
+    @Test fun optionalAcceptedDispatchFailureRemainsUnexpectedAndRejectsOnce() {
+        val thread = HandlerThread("optional-dispatch-failure-test")
+        thread.start()
+        val rejected = CountDownLatch(1)
+        val rejectionCalls = AtomicInteger()
+        val dispatchFailures = AtomicInteger()
+        val terminalCalls = AtomicInteger()
+        val terminal = AtomicReference<Exception>()
+        val refusalCallbacks = AtomicInteger()
+        val dispatchError = java.util.concurrent.RejectedExecutionException("Capture export fence was rejected")
+        val work = createBufferedExportWork<Closeable>(
+            started = java.util.concurrent.atomic.AtomicBoolean(), beforeAcquire = {},
+            acquire = { error("Failed dispatcher executed preparation") },
+            releaseUnclaimed = { error("Failed dispatcher acquired a lease") },
+            onReleaseFailure = { throw it }, onEmpty = { error("Dispatch failure became empty audio") },
+            onFailure = { terminal.set(it); terminalCalls.incrementAndGet(); Unit },
+            export = { _, _ -> error("Failed dispatcher exported audio") },
+        )
+        val coordinator = CaptureIoCoordinator(Handler(thread.looper),
+            onPacket = { _, _, _ -> error("No native input installed") },
+            onInputFailure = { _, _ -> error("No native input installed") },
+            onWriterFailure = { error("No writer packet ran") },
+            onDispatchFailure = { dispatchFailures.incrementAndGet(); Unit },
+            dispatchWriter = { false },
+        )
+        try {
+            work.queuePreparation { preparation ->
+                val admission = coordinator.post(pauseInput = false, rejectIfDeferredPause = true,
+                    rejected = {
+                        rejectionCalls.incrementAndGet()
+                        work.rejectQueuedPreparation(dispatchError)
+                        rejected.countDown()
+                    }, work = { preparation.run() })
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, admission)
+                true // Acceptance retains the async rejection owner even though dispatch failed.
+            }
+            assertTrue(rejected.await(5, TimeUnit.SECONDS))
+            work.task.run()
+            work.task.get(5, TimeUnit.SECONDS)
+            assertSame(dispatchError, terminal.get())
+            assertTrue(unexpectedRecordingOperationFailure(requireNotNull(terminal.get())))
+            assertEquals(1, dispatchFailures.get())
+            assertEquals(1, rejectionCalls.get())
+            assertEquals(1, terminalCalls.get())
+            assertEquals(CaptureControlMailbox.Admission.DISPATCH_FAILED, coordinator.post(
+                pauseInput = false, rejectIfDeferredPause = true,
+                rejected = { refusalCallbacks.incrementAndGet(); Unit },
+                work = { refusalCallbacks.incrementAndGet(); Unit }))
+            assertEquals(0, refusalCallbacks.get())
+        } finally {
+            work.task.cancel(true)
+            thread.quitSafely()
+            thread.join(5_000)
+            check(!thread.isAlive)
+        }
+    }
+
     @Test fun settingsAdmissionKeepsReadingWhileOlderWriterIsBlocked() {
         val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), ByteArray(8) { (it + 5).toByte() })
         withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true) { f ->
@@ -79,7 +136,11 @@ class CaptureIoBacklogTest {
         }
     }
 
-    @Test fun laterSnapshotRetainsItsExactPcmPrefixWhenSettingsReleasesItsPause() {
+    @Test fun laterSnapshotRetainsItsExactPcmPrefixWhenSettingsReleasesItsPause() = exerciseSnapshotPrefix(false)
+
+    @Test fun optionalSnapshotAcceptedAfterCutoverPreservesExactPrefix() = exerciseSnapshotPrefix(true)
+
+    private fun exerciseSnapshotPrefix(optional: Boolean) {
         val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), ByteArray(8) { (it + 5).toByte() })
         withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true) { f ->
             f.source.holdSecondRead = true
@@ -100,8 +161,15 @@ class CaptureIoBacklogTest {
                     f.await(f.source.extraReadEntered)
                     settings.countDown()
                 }))
+            if (optional) {
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                    pauseInput = false, rejected = { error("mandatory control rejected") }, work = {
+                        assertEquals(2, f.delivered.size)
+                        order.add("mandatory")
+                    }))
+            }
             assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
-                pauseInput = false, rejected = { error("snapshot rejected") }, work = {
+                pauseInput = false, rejectIfDeferredPause = optional, rejected = { error("snapshot rejected") }, work = {
                     assertEquals(2, f.delivered.size)
                     order.add("snapshot")
                     snapshot.countDown()
@@ -117,10 +185,178 @@ class CaptureIoBacklogTest {
             f.source.releaseExtraRead.countDown()
             f.onReader { Unit }
             f.awaitDrained()
-            assertEquals(listOf("settings", "snapshot"), order)
+            assertEquals(if (optional) listOf("settings", "mandatory", "snapshot") else listOf("settings", "snapshot"), order)
             packets.indices.forEach { assertArrayEquals(packets[it], f.delivered[it]) }
             assertEquals(0, f.failures.get())
             assertNull(f.unexpected.get())
+            f.detach()
+        }
+    }
+
+    @Test fun optionalSnapshotBusyKeepsReadsFlowingAndAcceptedSnapshotRetainsItsPrefix() {
+        val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), byteArrayOf(5, 6))
+        withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true,
+            heldReadBytes = byteArrayOf(7, 8)) { f ->
+            f.source.holdSecondRead = true
+            f.source.holdReadAfterExtra = true
+            f.start()
+            f.await(f.source.secondReadEntered)
+            val settings = CountDownLatch(1)
+            val snapshot = CountDownLatch(1)
+            val order = mutableListOf<String>()
+            val refusedCallbacks = AtomicInteger()
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, deferPauseUntilPrefixDrained = true,
+                rejected = { error("Settings rejected") }, work = {
+                    assertEquals(4, f.delivered.size)
+                    assertTrue(f.storage.ring.isDrained())
+                    order.add("settings")
+                    settings.countDown()
+                }))
+            repeat(2) {
+                assertEquals(CaptureControlMailbox.Admission.BUSY, f.coordinator.post(
+                    pauseInput = false, rejectIfDeferredPause = true,
+                    rejected = { refusedCallbacks.incrementAndGet(); Unit },
+                    work = { refusedCallbacks.incrementAndGet(); Unit }))
+            }
+            f.source.releaseSecondRead.countDown()
+            f.await(f.source.extraReadEntered)
+            assertEquals(4, f.source.reads.get())
+            assertEquals(1L, f.releaseWriter.count)
+            assertTrue(f.storage.ring.status().occupiedBytes < f.storage.budget.ringBytes)
+            assertNull(f.storage.ring.status().terminal)
+
+            // A mandatory control still freezes Settings. An optional observation is now
+            // safe to admit: it cannot introduce a pause or expand this fourth-read prefix.
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = false, rejected = { error("Mandatory control rejected") }, work = {
+                    assertEquals(4, f.delivered.size)
+                    order.add("mandatory")
+                }))
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = false, rejectIfDeferredPause = true,
+                rejected = { error("Snapshot rejected") }, work = {
+                    assertEquals(4, f.delivered.size)
+                    order.add("snapshot")
+                    snapshot.countDown()
+                }))
+            f.releaseWriter.countDown()
+            f.source.releaseExtraRead.countDown()
+            f.await(settings)
+            f.await(snapshot)
+            f.await(f.source.readAfterExtraEntered)
+            f.onWriter {
+                assertEquals(listOf("settings", "mandatory", "snapshot"), order)
+                val expected = packets + listOf(byteArrayOf(7, 8))
+                assertEquals(expected.size, f.delivered.size)
+                expected.indices.forEach { assertArrayEquals(expected[it], f.delivered[it]) }
+                assertEquals(5, f.source.reads.get())
+                assertEquals(0, refusedCallbacks.get())
+                assertFalse(f.storage.ring.status().fence)
+                assertNull(f.storage.ring.status().terminal)
+            }
+            f.coordinator.stopInput(preserveInFlight = false)
+            f.source.releaseReadAfterExtra.countDown()
+            f.onReader { Unit }
+            f.awaitDrained()
+            f.onWriter {
+                assertEquals(4, f.delivered.size)
+                assertEquals(0, refusedCallbacks.get())
+                assertEquals(0, f.failures.get())
+                assertNull(f.unexpected.get())
+                assertFalse(f.storage.ring.status().fence)
+            }
+            f.detach()
+        }
+    }
+
+    @Test fun fullMailboxRefusalDoesNotFreezeDeferredSettingsOrLeakItsPause() {
+        val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), ByteArray(8) { (it + 5).toByte() })
+        val heldBytes = byteArrayOf(13, 14)
+        withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true,
+            heldReadBytes = heldBytes) { f ->
+            f.source.holdSecondRead = true
+            f.source.holdReadAfterExtra = true
+            f.start()
+            f.await(f.writerEntered)
+            f.await(f.source.secondReadEntered)
+            val olderControls = CountDownLatch(63)
+            val settings = CountDownLatch(1)
+            val snapshot = CountDownLatch(1)
+            val refusedWork = AtomicInteger()
+            val refusedRejections = AtomicInteger()
+            val order = mutableListOf<String>()
+            repeat(63) { index ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                    pauseInput = false, rejected = { error("Older control $index rejected") }, work = {
+                        assertEquals(2, f.delivered.size)
+                        order.add("control:$index")
+                        olderControls.countDown()
+                    }))
+            }
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, deferPauseUntilPrefixDrained = true,
+                rejected = { error("Settings rejected") }, work = {
+                    assertEquals(4, f.delivered.size)
+                    assertTrue(f.storage.ring.isDrained())
+                    order.add("settings")
+                    settings.countDown()
+                }))
+
+            // Only the real mailbox is full: the PCM ring still has ample space. Refusal
+            // must not reserve a fence, which would freeze the preceding deferred Settings.
+            assertEquals(CaptureControlMailbox.Admission.FULL, f.coordinator.post(
+                pauseInput = false, rejected = { refusedRejections.incrementAndGet(); Unit },
+                work = { refusedWork.incrementAndGet(); Unit }))
+            f.source.releaseSecondRead.countDown()
+            f.await(f.source.extraReadEntered)
+            assertEquals(4, f.source.reads.get())
+            assertEquals(1L, f.releaseWriter.count)
+            assertEquals(63L, olderControls.count)
+            assertEquals(1L, settings.count)
+            assertTrue(f.storage.ring.status().occupiedBytes < f.storage.budget.ringBytes)
+            assertNull(f.storage.ring.status().terminal)
+
+            f.releaseWriter.countDown()
+            f.await(olderControls)
+            // Now a slot is free. This accepted later control must retain the fourth
+            // read in its prefix, unlike the refused attempt which owned no boundary.
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = false, rejected = { error("Snapshot rejected") }, work = {
+                    assertEquals(4, f.delivered.size)
+                    order.add("snapshot")
+                    snapshot.countDown()
+                }))
+            f.source.releaseExtraRead.countDown()
+            f.await(settings)
+            f.await(snapshot)
+            // Keep the next native return gated: observing its entry proves the Settings
+            // pause was released without manufacturing another PCM packet or exhaustion.
+            f.await(f.source.readAfterExtraEntered)
+            f.onWriter {
+                assertEquals((0 until 63).map { "control:$it" } + listOf("settings", "snapshot"), order)
+                val expected = packets + listOf(heldBytes)
+                assertEquals(expected.size, f.delivered.size)
+                expected.indices.forEach { assertArrayEquals(expected[it], f.delivered[it]) }
+                assertEquals(5, f.source.reads.get())
+                assertTrue(f.storage.ring.status().reading)
+                assertFalse(f.storage.ring.status().fence)
+                assertNull(f.storage.ring.status().terminal)
+                assertEquals(0, refusedWork.get())
+                assertEquals(0, refusedRejections.get())
+            }
+            f.coordinator.stopInput(preserveInFlight = false)
+            f.source.releaseReadAfterExtra.countDown()
+            f.onReader { Unit }
+            f.awaitDrained()
+            f.onWriter {
+                assertEquals(4, f.delivered.size) // Stop discards only the fifth, still-held read.
+                assertTrue(f.storage.ring.isDrained())
+                assertFalse(f.storage.ring.status().fence)
+                assertEquals(0, f.failures.get())
+                assertEquals(0, f.writerFailures.get())
+                assertNull(f.unexpected.get())
+            }
             f.detach()
         }
     }
@@ -579,6 +815,7 @@ class CaptureIoBacklogTest {
             if (!owner.thread.isAlive) return
             releaseWriter.countDown()
             source.releaseExtraRead.countDown()
+            source.releaseReadAfterExtra.countDown()
             var failure: Throwable? = null
             fun attempt(work: () -> Unit) {
                 try { work() } catch (error: Throwable) {
@@ -601,6 +838,7 @@ class CaptureIoBacklogTest {
             source.releaseSecondRead.countDown()
             releaseWriter.countDown()
             source.releaseExtraRead.countDown()
+            source.releaseReadAfterExtra.countDown()
             var failure: Throwable? = null
             fun attempt(work: () -> Unit) {
                 try { work() } catch (error: Throwable) {
@@ -636,11 +874,14 @@ class CaptureIoBacklogTest {
         private val heldReadBytes: ByteArray, private val writerEntered: CountDownLatch) : CaptureAudioInput {
         var heldReadStatus: Int? = null
         var holdSecondRead = false
+        var holdReadAfterExtra = false
         val secondReadEntered = CountDownLatch(1)
         val releaseSecondRead = CountDownLatch(1)
         val reads = AtomicInteger()
         val extraReadEntered = CountDownLatch(1)
         val releaseExtraRead = CountDownLatch(1)
+        val readAfterExtraEntered = CountDownLatch(1)
+        val releaseReadAfterExtra = CountDownLatch(1)
         override val state = 1
         override val recordingState = 1
         override fun startRecording() = Unit
@@ -657,6 +898,10 @@ class CaptureIoBacklogTest {
             check(holdNextRead) { "unexpected read after accepted packets" }
             extraReadEntered.countDown()
             check(releaseExtraRead.await(5, TimeUnit.SECONDS)) { "input release timed out" }
+            if (holdReadAfterExtra && index > packets.size) {
+                readAfterExtraEntered.countDown()
+                check(releaseReadAfterExtra.await(5, TimeUnit.SECONDS)) { "following read release timed out" }
+            }
             check(heldReadBytes.size <= sizeInBytes) { "held read exceeds requested capacity" }
             buffer.put(heldReadBytes)
             return heldReadStatus ?: heldReadBytes.size

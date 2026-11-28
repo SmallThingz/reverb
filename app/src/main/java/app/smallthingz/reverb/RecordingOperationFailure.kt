@@ -11,6 +11,9 @@ internal fun unexpectedRecordingOperationFailure(error: Throwable): Boolean {
     repeat(32) {
         val failure = current ?: return true
         if (visited.put(failure, true) != null) return true
+        if (failure is OptionalCaptureAdmissionRefusedException) {
+            return failure.cause != null || failure.suppressed.isNotEmpty()
+        }
         if (failure is DurableSaveLifetimeRejectedException) return failure.suppressed.isNotEmpty()
         if (failure is CancellationException ||
             (failure is RecordingRenameDefiniteFailure && failure.expectedConsentRejection != null) ||

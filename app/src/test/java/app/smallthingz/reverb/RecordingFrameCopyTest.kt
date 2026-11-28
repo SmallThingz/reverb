@@ -4,6 +4,8 @@ import android.content.Context
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -22,6 +24,40 @@ class RecordingFrameCopyTest {
         override fun close() { events += "close"; closeFailure?.let { throw it } }
         override fun verify(context: Context, checkCancelled: () -> Unit): StableOutputFingerprint =
             error("Copying must not acquire verification/publication authority")
+    }
+
+    @Test fun repeatedFullTrimAndCopyKeepEveryFrameAtTheDisplayedEnd() {
+        for (rate in listOf(44_100, 48_000)) for (frames in listOf(1, 17, 400, 44_145, 48_001)) {
+            val original = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+                repeat(frames) { putInt((it * 0x045d9f3b) xor 0x5a1234ef) }
+            }.array()
+            for (format in ExportFormat.entries) {
+                var current = original
+                repeat(3) { pass ->
+                    withSource(current) { source ->
+                        val layout = WavPcmLayout(rate, 2, PcmSampleFormat.PCM_16, 0L, current.size.toLong())
+                        val displayedEnd = (layout.durationSeconds * 1_000.0).toLong().coerceAtLeast(1L)
+                        val plan = if (pass == 1) {
+                            withAdmittedRecordingConversion(layout, format, 0L, null) { it }
+                        } else if (format == ExportFormat.WAV) {
+                            val end = recordingTrimEndFrame(displayedEnd, rate, layout.frameCount, RecordingFrameRounding.NEAREST)
+                            withAdmittedRecordingFrameRange(layout, format, 0L, end) { it }
+                        } else withAdmittedRecordingConversion(layout, format, 0L, displayedEnd,
+                            useDisplayedEnd = true) { it }
+                        val writer = Writer()
+                        source.inputStream().channel.use { channel ->
+                            // Exercise the exact PCM handed to either encoder, without a platform codec.
+                            copyRecordingFrames(channel, layout, false, plan, writer)
+                        }
+                        assertEquals(frames.toLong(), plan.frameCount)
+                        assertArrayEquals(original, writer.bytes.toByteArray())
+                        assertEquals(1, writer.events.count { it == "close" })
+                        assertArrayEquals(current, source.readBytes())
+                        current = writer.bytes.toByteArray()
+                    }
+                }
+            }
+        }
     }
 
     @Test fun actualCopyPreservesSelectedBytesAcrossBufferBoundaryAndFormats() {

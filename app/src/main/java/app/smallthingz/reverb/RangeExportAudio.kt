@@ -1092,6 +1092,8 @@ internal class TimelineAudioPreviewController(
 
         fun unityBounds(start: Double, end: Double): Pair<Double, Double> = start to end
 
+        fun selectionEndSeconds(start: Double, end: Double): Double = end
+
         fun readUnityPcm16(
             start: Double, end: Double, targetRate: Int, lower: Double, upper: Double, checkAdmission: () -> Unit,
         ): ByteArray? = readPcm16(start, end, targetRate, lower, upper, checkAdmission)
@@ -1123,10 +1125,15 @@ internal class TimelineAudioPreviewController(
         private val reader: RecordingPcm16Reader,
         private val ownsReader: Boolean,
         private val trimRounding: RecordingFrameRounding,
+        private val useDisplayedEnd: Boolean,
     ) : ShuttlePcmSource {
         override val durationSeconds: Double get() = reader.durationSeconds
         override val channelCount: Int get() = reader.channelCount
         override val nativeSampleRate: Int get() = reader.layout.sampleRate
+
+        override fun selectionEndSeconds(start: Double, end: Double): Double =
+            if (useDisplayedEnd && end > start)
+                recordingTrimEndSeconds(end, reader.layout.sampleRate, reader.layout.frameCount) else end
 
         override fun unityBounds(start: Double, end: Double): Pair<Double, Double> {
             val rate = reader.layout.sampleRate
@@ -1195,7 +1202,8 @@ internal class TimelineAudioPreviewController(
                     preparedRecording = recording
                     preparedReaderCleanup = onSourceCloseFailure
                 }
-                val millis = (checkNotNull(preparedReader).durationSeconds * 1_000.0).toLong()
+                val layout = checkNotNull(preparedReader).layout
+                val millis = recordingDisplayedDurationMillis(layout.sampleRate, layout.frameCount)
                     .coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
                 postIfCurrent(token) { onPrepared(millis) }
             } catch (_: PreviewCancelled) {
@@ -1235,7 +1243,8 @@ internal class TimelineAudioPreviewController(
                 check(preparedRecording?.let { samePlaybackRecording(it, recording) } == true)
                 val reader = checkNotNull(preparedReader)
                 val rounding = recordingTrimFrameRounding(getConfiguredOutputFormat(appContext), recording.displayName, reader.isFlac)
-                val range = previewFrameRange(fromMillis, untilMillis, reader.layout.sampleRate, reader.layout.frameCount, rounding)
+                val range = previewFrameRange(fromMillis, untilMillis, reader.layout.sampleRate, reader.layout.frameCount,
+                    rounding, useDisplayedEnd = true)
                 check(range.frameCount > 0L) { "No audio available for preview" }
                 object : PreviewPcmStream {
                     override val sampleRate = reader.layout.sampleRate
@@ -1433,7 +1442,9 @@ internal class TimelineAudioPreviewController(
                 val cached = preparedReader.takeIf { preparedRecording?.let { samePlaybackRecording(it, recording) } == true }
                 val reader = cached ?: RecordingPcm16Reader.open(appContext, recording, sourceCleanup)
                 RecordingShuttlePcmSource(reader, cached == null,
-                    recordingTrimFrameRounding(trimFormat, recording.displayName, reader.isFlac))
+                    recordingTrimFrameRounding(trimFormat, recording.displayName, reader.isFlac),
+                    // Only trim supplies UI boundaries without an ordinary-playback authority.
+                    useDisplayedEnd = ordinaryAuthority == null)
             },
             onStarted = onStarted,
             onFailureAfterStart = onFailureAfterStart,
@@ -1840,7 +1851,7 @@ internal class TimelineAudioPreviewController(
 
                 val direction = if (rate >= 0f) 1 else -1
                 val lower = command.startSeconds.coerceIn(0.0, source.durationSeconds)
-                val upper = command.endSeconds.coerceIn(lower, source.durationSeconds)
+                val upper = source.selectionEndSeconds(command.startSeconds, command.endSeconds).coerceIn(lower, source.durationSeconds)
                 val target = command.positionSeconds.coerceIn(lower, upper)
                 if (previousDirection != 0 && previousDirection != direction) {
                     // Crossing direction at arbitrary waveform phase sounds like chorus when the

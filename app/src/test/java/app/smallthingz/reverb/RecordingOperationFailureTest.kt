@@ -7,6 +7,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecordingOperationFailureTest {
+    @Test fun modeledCaptureRefusalsStayExpectedButAttachedFailuresRemainIncidents() {
+        for (admission in listOf(CaptureControlMailbox.Admission.BUSY, CaptureControlMailbox.Admission.FULL,
+                CaptureControlMailbox.Admission.CLOSED)) {
+            val refusal = OptionalCaptureAdmissionRefusedException(admission)
+            assertFalse(unexpectedRecordingOperationFailure(refusal))
+            assertFalse(unexpectedRecordingOperationFailure(IOException("Save refused", refusal)))
+            refusal.addSuppressed(IOException("actual cleanup failure"))
+            assertTrue(unexpectedRecordingOperationFailure(refusal))
+            val caused = OptionalCaptureAdmissionRefusedException(admission)
+            caused.initCause(RejectedExecutionException("actual dispatcher failure"))
+            assertTrue(unexpectedRecordingOperationFailure(caused))
+        }
+        assertTrue(unexpectedRecordingOperationFailure(
+            capturePreparationAdmissionFailure(CaptureControlMailbox.Admission.DISPATCH_FAILED)))
+    }
+
     @Test fun programmingFailuresSurviveUncertainOutputWrappers() {
         for (failure in listOf(NullPointerException("filename"), IllegalStateException("save invariant"),
                 IllegalArgumentException("invalid internal output name"), ArithmeticException("duration"))) {
