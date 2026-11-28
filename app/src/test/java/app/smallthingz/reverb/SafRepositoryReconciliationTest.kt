@@ -13,12 +13,16 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.system.OsConstants
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileDescriptor
+import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.Pipe
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Base64
@@ -39,6 +43,142 @@ import org.robolectric.shadows.ShadowContentResolver
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [JournalHostIoShadow::class])
 class SafRepositoryReconciliationTest {
+    @Test fun recoveredDurableSaveRevealsOnlyItsVerifiedDocument() = runBlocking {
+        assertRecoveredSaveVisible(pipeBacked = false)
+    }
+
+    @Test fun recoveredPipeBackedDurableSaveRevealsVerifiedDocument() = runBlocking {
+        assertRecoveredSaveVisible(pipeBacked = true)
+    }
+
+    private suspend fun assertRecoveredSaveVisible(pipeBacked: Boolean) {
+        fixture(expectedRenames = 1) { f ->
+            f.provider.readPublishedThroughPipe = pipeBacked
+            val recovered = recoverSuppressedDurablePublication(f)
+            if (pipeBacked) assertTrue(f.provider.pipeOpens > 0)
+            val mutation = checkNotNull(recordingMutations.tryBegin(recovered.id))
+            val pipeOpensBeforeRetirement: Int
+            val registered = try {
+                val recording = buildRecordingEntity(f.context, recovered, 100L, "WAV",
+                    knownSizeBytes = f.original.size.toLong())
+                val row = RecordingRepository.registerFromAcceptedOperation(f.context, recording)
+                assertEquals(row, f.dao.findById(SAF_SELECTED))
+                assertFalse(RecordingRepository.listKnown(f.context).any { it.id == SAF_SELECTED })
+                val current = checkNotNull(readStableOutputFingerprint(f.context, recovered.storageType,
+                    recovered.id, recovered.publishedIdentity))
+                pipeOpensBeforeRetirement = f.provider.pipeOpens
+                assertTrue(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                row
+            } finally {
+                recordingMutations.finish(mutation)
+            }
+
+            val visible = RecordingRepository.listKnown(f.context)
+            assertEquals(registered, visible.singleOrNull { it.id == SAF_SELECTED })
+            if (pipeBacked) assertTrue(f.provider.pipeOpens > pipeOpensBeforeRetirement)
+            assertFalse(visible.any { it.id == SAF_SENTINEL })
+            assertEquals(registered.fileIdentity,
+                RecordingRepository.refresh(f.context).single { it.id == SAF_SELECTED }.fileIdentity)
+            assertEquals(setOf(SAF_SENTINEL), pendingOutputCleanupIds(f.context))
+            f.assertOwnedBytes()
+        }
+    }
+
+    @Test fun recoveredDocumentSuppressionRequiresFreshProofAndPreservesConflictingEntries() = runBlocking {
+        fixture(expectedRenames = 1, expectSelectedSuppressed = true) { f ->
+            val recovered = recoverSuppressedDurablePublication(f)
+            val mutation = checkNotNull(recordingMutations.tryBegin(recovered.id))
+            try {
+                val row = buildRecordingEntity(f.context, recovered, 100L, "WAV",
+                    knownSizeBytes = f.original.size.toLong())
+                RecordingRepository.registerFromAcceptedOperation(f.context, row)
+                val current = checkNotNull(readStableOutputFingerprint(f.context, recovered.storageType,
+                    recovered.id, recovered.publishedIdentity))
+                val preferences = getRecorderPreferences(f.context)
+                val before = preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP)
+                f.provider.onPostRenameOpen = { throw FileNotFoundException("Fresh suppression read unavailable") }
+                assertFalse(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                assertEquals(before, preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+
+                val revision = f.provider.revision
+                try {
+                    f.provider.revision = revision + 1L
+                    assertFalse(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                } finally {
+                    f.provider.revision = revision
+                }
+                val conflictingBytes = wav(24)
+                try {
+                    f.provider.payload.writeBytes(conflictingBytes)
+                    assertFalse(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                } finally {
+                    f.provider.payload.writeBytes(f.original)
+                }
+                assertEquals(before, preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+
+                val conflict = CopyDigest(conflictingBytes.size.toLong(),
+                    MessageDigest.getInstance("SHA-256").digest(conflictingBytes))
+                f.provider.onPostRenameOpen = {
+                    assertTrue(suppressProviderOutputWithoutDeletion(f.context, recovered.storageType, recovered.id, conflict))
+                }
+                assertFalse(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                val withConflict = preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP)
+                assertEquals(before.size + 1, withConflict.size)
+                assertFalse(removePublishedMediaStoreSaveSuppression(f.context, recovered, current))
+                assertEquals(withConflict, preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+                assertFalse(RecordingRepository.listKnown(f.context).any { it.id == SAF_SELECTED })
+                f.assertOwnedBytes()
+                assertTrue(preferences.commitDurableStringSetReplacement(PrefKey.PENDING_OUTPUT_CLEANUP, withConflict, before))
+            } finally {
+                recordingMutations.finish(mutation)
+            }
+        }
+    }
+
+    private suspend fun recoverSuppressedDurablePublication(f: Fixture): RecordingOutputTarget {
+        f.dao.deleteById(SAF_SELECTED)
+        val uri = Uri.parse(SAF_SELECTED)
+        val stagedName = "reverb-partial-copy__old-session__token__Y2xpcC53YXY.wav"
+        f.provider.selectedName = stagedName
+        f.provider.renameSupported = true
+        val original = checkNotNull(readStableOutputFingerprint(f.context, RecordingStorageType.DOCUMENT, SAF_SELECTED))
+        val target = RecordingOutputTarget(SAF_SELECTED, "clip.wav", "audio/wav", RecordingStorageType.DOCUMENT,
+            SAF_TREE, 1L, uri = uri, staging = true, stagingDisplayName = stagedName,
+            stagingIdentity = checkNotNull(original.providerIdentity))
+        val jobId = UUID.randomUUID().toString()
+        assertTrue(putVerifiedExportStaging(f.context, target, original, jobId))
+        val inode = Files.getAttribute(f.provider.payload.toPath(), "unix:ino")
+        var publishing: RecordingOutputTarget? = null
+        val failure = try {
+            f.provider.onPostRenameOpen = { throw FileNotFoundException("First post-rename read unavailable") }
+            finalizeOutputTarget(f.context, target, original, beforePublish = { publishing = it })
+            null
+        } catch (error: IOException) { error }
+        assertEquals("Unable to verify published document recording", failure?.message)
+        assertEquals(listOf(uri to "clip.wav"), f.provider.renameRequests)
+        assertEquals("clip.wav", f.provider.selectedName)
+        val preferences = getRecorderPreferences(f.context)
+        assertTrue(preferences.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING).isEmpty())
+        val cleanup = preferences.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP)
+        val record = checkNotNull(decodePendingOutputCleanupRecord(cleanup.single {
+            pendingOutputCleanupSuppressedId(it) == SAF_SELECTED
+        }))
+        assertEquals(RecordingStorageType.DOCUMENT, record.storageType)
+        assertEquals(original.digest.sha256.toHexString(), record.sha256Hex)
+        assertNull(record.providerIdentity)
+        assertNull(record.fileKey)
+        assertFalse(RecordingRepository.refresh(f.context).any { it.id == SAF_SELECTED })
+        assertNull(f.dao.findById(SAF_SELECTED))
+
+        val recovered = checkNotNull(recoverDurableSavePublication(f.context, checkNotNull(publishing), original))
+        assertEquals(uri, recovered.uri)
+        assertEquals("clip.wav", recovered.displayName)
+        assertFalse(recovered.staging)
+        assertEquals(inode, Files.getAttribute(f.provider.payload.toPath(), "unix:ino"))
+        f.assertOwnedBytes()
+        return recovered
+    }
+
     @Test fun legacyExportStagingStaysHiddenWithoutRenameThenPublishesExactlyOnce() = runBlocking {
         fixture(expectedRenames = 1) { f ->
             f.dao.deleteById(SAF_SELECTED)
@@ -379,6 +519,7 @@ class SafRepositoryReconciliationTest {
     private suspend fun fixture(
         expectedRenames: Int = 0,
         expectRenameIncident: Boolean = false,
+        expectSelectedSuppressed: Boolean = false,
         body: suspend (Fixture) -> Unit,
     ) {
         val app = RuntimeEnvironment.getApplication()
@@ -441,7 +582,11 @@ class SafRepositoryReconciliationTest {
             body(Fixture(context, provider, dao, selected, sentinel, original, sentinelBytes))
             assertEquals(sentinel, dao.findById(SAF_SENTINEL))
             assertArrayEquals(sentinelBytes, sentinelFile.readBytes())
-            assertEquals(suppression, preferences.getStringSet(PrefKey.PENDING_OUTPUT_CLEANUP.name, emptySet()))
+            val expectedSuppression = if (expectSelectedSuppressed) suppression + encodePendingOutputCleanupRecord(
+                checkNotNull(suppressionOnlyProviderOutputRecord(RecordingStorageType.DOCUMENT, SAF_SELECTED,
+                    CopyDigest(original.size.toLong(), MessageDigest.getInstance("SHA-256").digest(original))))
+            ) else suppression
+            assertEquals(expectedSuppression, preferences.getStringSet(PrefKey.PENDING_OUTPUT_CLEANUP.name, emptySet()))
             assertEquals(0, provider.mutations)
             assertEquals(List(expectedRenames) { "android:renameDocument" }, provider.callMethods)
             assertEquals(expectedRenames, provider.renameRequests.size)
@@ -518,6 +663,9 @@ private class SafRefreshProvider(val payload: File, val sentinel: File) : Conten
     var renameSupported = false
     var nameAfterRename: String? = null
     var onPostRenameOpen: (() -> Unit)? = null
+    var readPublishedThroughPipe = false
+    var pipeOpens = 0
+        private set
     var itemAfterRename = "present"
     val postRenameProjections = mutableListOf<List<String>>()
     val capabilityObservations = mutableListOf<Boolean>()
@@ -589,8 +737,32 @@ private class SafRefreshProvider(val payload: File, val sentinel: File) : Conten
                 replaceOnOpen = null
             }
         }
-        return ParcelFileDescriptor.open(if (selected) payload else sentinel, ParcelFileDescriptor.MODE_READ_ONLY).also {
-            descriptors += it to it.fileDescriptor
+        val descriptor = if (selected && readPublishedThroughPipe && renameRequests.isNotEmpty()) {
+            openPublishedPipe().also { pipeOpens++ }
+        } else ParcelFileDescriptor.open(if (selected) payload else sentinel, ParcelFileDescriptor.MODE_READ_ONLY)
+        return descriptor.also { descriptors += it to it.fileDescriptor }
+    }
+
+    private fun openPublishedPipe(): ParcelFileDescriptor {
+        val bytes = ByteBuffer.wrap(payload.readBytes())
+        check(bytes.remaining() <= 4096) // Keep the fixture write within one Linux pipe buffer.
+        // Robolectric's ParcelFileDescriptor.createPipe() uses a temporary regular file.
+        val pipe = Pipe.open()
+        return pipe.source().use { source ->
+            pipe.sink().use { sink ->
+                val sourceFd = source.javaClass.getDeclaredField("fd").apply { isAccessible = true }.get(source)
+                val number = FileDescriptor::class.java.getDeclaredField("fd").apply { isAccessible = true }.getInt(sourceFd)
+                val path = File("/proc/self/fd/$number")
+                check(OsConstants.S_ISFIFO(Files.getAttribute(path.toPath(), "unix:mode") as Int))
+                while (bytes.hasRemaining()) sink.write(bytes)
+                // Reopen the read end while both channels are live, with its own close owner.
+                val input = FileInputStream(path)
+                object : ParcelFileDescriptor(null) {
+                    override fun getFileDescriptor(): FileDescriptor = input.fd
+                    override fun getStatSize(): Long = -1L
+                    override fun close() = input.close()
+                }
+            }
         }
     }
     override fun getType(uri: Uri) = "audio/wav"

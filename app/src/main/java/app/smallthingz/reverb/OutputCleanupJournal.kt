@@ -345,32 +345,70 @@ internal fun publishedMediaStoreSaveSuppressionEntries(
     entries: Set<String>,
     id: String,
     digest: CopyDigest,
+): Set<String>? = publishedProviderSaveSuppressionEntries(entries, RecordingStorageType.MEDIASTORE, id, digest)
+
+private fun publishedProviderSaveSuppressionEntries(
+    entries: Set<String>,
+    storageType: RecordingStorageType,
+    id: String,
+    digest: CopyDigest,
 ): Set<String>? {
     val selected = pendingOutputCleanupRawEntriesForId(entries, id)
     if (selected.isEmpty()) return entries
     val hash = digest.sha256.toHexString()
     for (raw in selected) {
         val record = decodePendingOutputCleanupRecord(raw) ?: return null
-        if (record.storageType != RecordingStorageType.MEDIASTORE || record.byteCount != digest.byteCount ||
+        if (record.storageType != storageType || record.byteCount != digest.byteCount ||
             !record.sha256Hex.equals(hash, ignoreCase = true) || record.fileKey != null || record.providerIdentity != null
         ) return null
     }
     return entries - selected
 }
 
-/** Caller holds the recording mutation owner and has just rechecked full bytes and current published identity. */
+/** The durable save completion hook runs after catalog registration and the full output recheck. */
 internal fun removePublishedMediaStoreSaveSuppression(
     context: Context,
     target: RecordingOutputTarget,
     fingerprint: StableOutputFingerprint,
 ): Boolean {
-    if (target.storageType != RecordingStorageType.MEDIASTORE) return true
+    if (target.storageType == RecordingStorageType.FILE) return true
     if (target.staging || !providerRecordingIdentityMatches(target.publishedIdentity, fingerprint.providerIdentity.orEmpty())) return false
+    if (target.storageType == RecordingStorageType.DOCUMENT) {
+        return removePublishedDocumentSaveSuppression(context, target, fingerprint)
+    }
     return synchronized(outputCleanupJournalLock) {
         val current = pendingOutputCleanupEntriesLocked(context)
         val updated = publishedMediaStoreSaveSuppressionEntries(current, target.id, fingerprint.digest)
             ?: return@synchronized false
         writePendingOutputCleanupEntriesLocked(context, updated)
+    }
+}
+
+private fun removePublishedDocumentSaveSuppression(
+    context: Context,
+    target: RecordingOutputTarget,
+    fingerprint: StableOutputFingerprint,
+): Boolean {
+    val selected = pendingOutputCleanupRawEntries(context, target.id)
+    if (selected.isEmpty()) return true
+    if (publishedProviderSaveSuppressionEntries(selected, target.storageType, target.id, fingerprint.digest) == null) return false
+    val uri = target.uri ?: return false
+    if (uri.toString() != target.id || !documentRecordingBelongsToTree(target.id, target.directoryId)) return false
+
+    // Re-read every byte from the current provider object, including when it is delivered through a pipe.
+    val current = readStableOutputFingerprint(context, target.storageType, target.id, target.publishedIdentity,
+        expectedByteCount = fingerprint.digest.byteCount)
+    if (current == null || !stableOutputFingerprintMatches(target.storageType, fingerprint, current)) return false
+    val metadata = resolveProviderCatalogObservation(context, target.storageType, uri, target.publishedIdentity)
+    if (metadata == null || metadata.displayName != target.displayName ||
+        !providerRecordingIdentityMatches(target.publishedIdentity, metadata.identity)
+    ) return false
+
+    return synchronized(outputCleanupJournalLock) {
+        // The provider read ran outside the journal lock. Retire only this unchanged, suppression-only receipt.
+        val entries = pendingOutputCleanupEntriesLocked(context)
+        if (pendingOutputCleanupRawEntriesForId(entries, target.id) != selected) return@synchronized false
+        writePendingOutputCleanupEntriesLocked(context, entries - selected)
     }
 }
 
