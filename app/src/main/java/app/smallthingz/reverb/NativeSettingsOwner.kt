@@ -185,6 +185,21 @@ internal class NativeSettingsOwner(
     fun acceptsInput(renderedActivation: Any = state.activation): Boolean =
         scope.isActive && draft.acceptsInput(renderedActivation, isPanelActive())
 
+    val ownsHydrationBack: Boolean
+        get() = scope.isActive && state.hydrationPending && isPanelActive()
+
+    fun canNavigateWhileHydrating(renderedActivation: Any): Boolean {
+        val current = state
+        // Saved drafts and directory results may still be waiting behind the durable read.
+        return ownsHydrationBack && current.activation === renderedActivation &&
+            !current.persisting && !current.hasUnsavedChanges && !quickTileEditorState.editorOpen &&
+            !notificationDurationInteraction.pending && !calibration.running &&
+            !draft.directoryPicker.hasPendingSelection && (current.hydrated || draft.saveDraft().isEmpty())
+    }
+
+    fun canUseHydrationToolbarBack(renderedActivation: Any = state.activation): Boolean =
+        view.isAttachedToWindow && view.hasWindowFocus() && canNavigateWhileHydrating(renderedActivation)
+
     fun featureOwnerReady(renderedActivation: Any = state.activation): Boolean = acceptsInput(renderedActivation) && !state.persisting &&
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && view.isAttachedToWindow
 
@@ -295,7 +310,10 @@ internal class NativeSettingsOwner(
     }
 
     fun navigateBack(renderedActivation: Any) {
-        if (!acceptsInput(renderedActivation)) return
+        if (!acceptsInput(renderedActivation)) {
+            if (canNavigateWhileHydrating(renderedActivation)) leaveSettings()
+            return
+        }
         when {
             state.persisting || notificationDurationInteraction.pending -> resetBackConfirmation()
             quickTileEditorState.editorOpen -> {
@@ -305,24 +323,31 @@ internal class NativeSettingsOwner(
             state.hasUnsavedChanges -> {
                 if (backConfirmation.confirm(SystemClock.uptimeMillis(), state.editRevision)) {
                     undo()
-                    releaseInputFocus()
-                    onBack()
+                    leaveSettings()
                 } else {
                     backHint = Any()
                     notifyChanged()
                     view.announceForAccessibility(context.getString(R.string.settings_back_discard_hint))
                 }
             }
-            else -> { releaseInputFocus(); onBack() }
+            else -> leaveSettings()
         }
+    }
+
+    private fun leaveSettings() {
+        releaseInputFocus()
+        onBack()
     }
 
     /** The visible Undo action is explicit; it never arms the system-Back confirmation. */
     fun navigationAction(renderedActivation: Any) {
-        if (!acceptsInput(renderedActivation)) return
-        if (quickTileEditorState.editorOpen || calibration.running || state.persisting ||
-            notificationDurationInteraction.pending || !state.hasUnsavedChanges) navigateBack(renderedActivation)
-        else undo()
+        if (!acceptsInput(renderedActivation)) {
+            if (canUseHydrationToolbarBack(renderedActivation)) leaveSettings()
+            return
+        }
+        if (state.hasUnsavedChanges && !state.persisting &&
+            !quickTileEditorState.editorOpen && !calibration.running && !notificationDurationInteraction.pending
+        ) undo() else navigateBack(renderedActivation)
     }
 
     private fun resetBackConfirmation() {
@@ -511,12 +536,12 @@ internal class NativeSettingsOwner(
     fun receiveDirectoryResult(treeUri: Uri?) {
         if (!isPanelActive()) draft.directoryPicker.setPanelActive(false)
         if (treeUri == null || !draft.directoryPicker.acceptsResult) {
-            draft.receiveDirectoryResult(null)
+            applyDirectoryResult(null)
             return
         }
         val canonicalTree = canonicalDocumentTreeId(treeUri.toString())?.let(Uri::parse)
         if (canonicalTree == null) {
-            draft.receiveDirectoryResult(null)
+            applyDirectoryResult(null)
             feedback(R.string.failure_folder_result)
             return
         }
@@ -525,11 +550,16 @@ internal class NativeSettingsOwner(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         }
         if (permissionTaken.isFailure) {
-            draft.receiveDirectoryResult(null)
+            applyDirectoryResult(null)
             feedback(R.string.cant_access_folder, permissionTaken.exceptionOrNull())
             return
         }
-        draft.receiveDirectoryResult(canonicalTree.toString())
+        applyDirectoryResult(canonicalTree.toString())
+    }
+
+    private fun applyDirectoryResult(canonicalTree: String?) {
+        draft.receiveDirectoryResult(canonicalTree)
+        if (ownsHydrationBack) notifyChanged()
     }
 
     fun reviewAllFilesAccess(owner: Any) {

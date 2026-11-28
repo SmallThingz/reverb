@@ -32,8 +32,10 @@ internal data class SettingsTopBarBinding(
     val onDone: () -> Unit,
     val backHint: Any? = null,
     val autoStartPermissionPending: Boolean = false,
+    val navigationEnabled: Boolean = true,
+    val editorsEnabled: Boolean = true,
 ) {
-    val doneEnabled get() = hasUnsavedChanges && !settingsPersisting && !calibrationRunning &&
+    val doneEnabled get() = editorsEnabled && hasUnsavedChanges && !settingsPersisting && !calibrationRunning &&
         !quickTileEditorOpen && !notificationDurationPending && !autoStartPermissionPending
 }
 
@@ -117,7 +119,7 @@ internal class ReverbSettingsTopBarView private constructor(
             title.setText(context.getString(R.string.settings_title))
             navigation.bindIcon(if (state.hasUnsavedChanges) ReverbIcon.Undo else ReverbIcon.Back,
                 context.getString(if (state.hasUnsavedChanges) R.string.undo else R.string.onboarding_back))
-            navigation.bind(value, true, NativeToolbarActionTone.MUTED, state.onNavigation)
+            navigation.bind(value, state.navigationEnabled, NativeToolbarActionTone.MUTED, state.onNavigation)
             done.bind(value, state.doneEnabled, NativeToolbarActionTone.MUTED, state.onDone)
         }
     }

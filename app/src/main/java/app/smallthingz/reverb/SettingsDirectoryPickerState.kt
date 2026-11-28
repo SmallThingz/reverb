@@ -14,6 +14,7 @@ internal class SettingsDirectoryPickerState private constructor(
     constructor(panelActive: Boolean) : this(panelActive, false, false, null)
 
     val acceptsResult: Boolean get() = panelActive && awaitingResult && !retired
+    val hasPendingSelection: Boolean get() = acceptsResult || pendingTreeUri != null
 
     fun setPanelActive(active: Boolean) {
         panelActive = active

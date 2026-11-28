@@ -10,6 +10,7 @@ import android.content.ServiceConnection
 import android.view.View
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedDispatcher
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -42,6 +43,30 @@ import kotlin.coroutines.CoroutineContext
     shadows = [SettingsPublicationEnvironmentShadow::class])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeMainSettingsRetainedShellTest {
+    @Test fun cleanLoadingKeepsMainPredictiveBack() = Fixture().use { f ->
+        f.openAction()
+        f.settle() // The controlled dispatcher advances panel motion while hydration stays queued.
+        val owner = f.settings.owner
+        val activation = owner.state.activation
+        assertTrue(owner.state.hydrationPending)
+        assertTrue(f.settings.topBar.navigation.visual.isEnabled)
+
+        fun event(progress: Float) = BackEventCompat(0f, 0f, progress, BackEventCompat.EDGE_LEFT)
+        f.back.dispatchOnBackStarted(event(0f))
+        f.back.dispatchOnBackProgressed(event(.5f))
+        f.settle()
+        assertTrue(f.motion.backPreviewActive)
+        assertTrue(f.motion.panelProgress < 1f)
+        assertTrue(f.main.saveState().navigation.showSettings)
+        assertSame(activation, owner.state.activation)
+
+        f.back.onBackPressed()
+        f.settle()
+        assertFalse(f.main.saveState().navigation.showSettings)
+        assertNotSame(activation, owner.state.activation)
+        assertFalse(owner.state.hydrated)
+    }
+
     @Test fun fixedCloseSequenceRetainsOneShellAndRetiresItsOwnersAtMainTeardown() = Fixture().use { f ->
         f.open()
         val shell = f.settings

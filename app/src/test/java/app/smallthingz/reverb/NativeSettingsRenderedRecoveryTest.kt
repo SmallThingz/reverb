@@ -10,8 +10,13 @@ import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
+import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -62,6 +67,10 @@ import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.components.NativeSegmentedChoice
 import smallthingz.ui.components.NativeThemeMode
 import smallthingz.ui.components.NativeThemeSelector
+import smallthingz.ui.geometry.Offset
+import smallthingz.ui.input.phase.NativeViewPointerHitLayout
+import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
+import smallthingz.ui.input.phase.PhasePointerRoot
 import smallthingz.ui.runtime.MonotonicFrameClock
 import smallthingz.ui.scroll.NativeVerticalNestedHost
 import smallthingz.ui.scroll.NativeVerticalScrollSource
@@ -99,6 +108,154 @@ class NativeSettingsRenderedRecoveryTest {
         ShadowChoreographer.setPaused(vsyncWasPaused)
     }
 
+    @Test fun pointerBackClosesCleanLoadingAndRetiredReadCannotApplyOnReopen() = runBlocking {
+        withFixture { f ->
+            f.closePanelOnBack = true
+            val oldRead = f.context.arm()
+            f.screen.start()
+            f.await { oldRead.entered.isCompleted }
+            f.render()
+            f.assertLoading(retained = false)
+            val retired = f.owner.state.activation
+
+            f.tapBack()
+
+            assertEquals(1, f.navigations)
+            assertFalse(f.owner.state.active)
+            assertFalse(f.navigation.isEnabled)
+            val newRead = f.context.arm()
+            f.screen.bind(NativeSettingsScreenInput(active = true))
+            f.owner.navigationAction(retired)
+            assertEquals(1, f.navigations)
+            oldRead.release()
+            f.await { newRead.entered.isCompleted }
+            assertFalse(f.owner.state.hydrated)
+            assertFalse(f.screen.inputAllowed)
+            newRead.release()
+            f.await { f.screen.inputAllowed }
+            assertEquals(AppThemeMode.LIGHT, f.owner.snapshot.themeMode)
+        }
+    }
+
+    @Test fun accessibleBackClosesCleanPanelWhileFailedHydrationIsRetrying() = runBlocking {
+        withFixture { f ->
+            f.closePanelOnBack = true
+            val failed = f.context.arm(IOException("controlled Back hydration error"))
+            f.screen.start()
+            f.await { failed.entered.isCompleted }
+            val retry = f.context.arm()
+            failed.release()
+            f.await { retry.entered.isCompleted }
+            f.render()
+            f.assertLoading(retained = false)
+            f.assertErrorVisible("controlled Back hydration error")
+            assertFalse(f.done.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+
+            assertTrue(f.navigation.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+
+            assertEquals(1, f.navigations)
+            assertFalse(f.owner.state.active)
+            retry.release()
+            assertFalse(f.owner.state.hydrated)
+            assertEquals(AppThemeMode.LIGHT, getConfiguredThemeMode(f.context))
+        }
+    }
+
+    @Test fun loadingBackLosesActionWithWindowFocusAndRegainsItBeforeHydration() = runBlocking {
+        withFixture { f ->
+            f.closePanelOnBack = true
+            val read = f.context.arm()
+            f.screen.start()
+            f.await { read.entered.isCompleted }
+            f.render()
+            f.assertLoading(retained = false)
+            val activation = f.owner.state.activation
+
+            f.setWindowFocus(false)
+            assertFalse(f.navigation.isEnabled)
+            assertNull(f.navigation.createAccessibilityNodeInfo())
+            assertFalse(f.navigation.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            f.owner.navigationAction(activation)
+            assertEquals(0, f.navigations)
+            assertSame(activation, f.owner.state.activation)
+
+            f.setWindowFocus(true)
+            f.render()
+            f.assertLoading(retained = false)
+            assertTrue(f.navigation.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertEquals(1, f.navigations)
+        }
+    }
+
+    @Test fun retainedEditorRejectsDirectSourceFocusAndRawAccessibilityUntilHydrationFinishes() = runBlocking {
+        withFixture { f ->
+            f.open()
+            f.showSection(SettingsSectionKey.RETENTION)
+            val list = checkNotNull(f.screen.sectionContent)
+            val editor = descendants(list).filterIsInstance<SettingsRetentionInputView>().first()
+            f.assertPlaced(editor)
+            assertNotNull(editor.createAccessibilityNodeInfo())
+            assertTrue(editor.requestFocus())
+            assertSame(editor, list.findFocus())
+
+            f.screen.bind(NativeSettingsScreenInput(active = false))
+            val reopen = f.context.arm()
+            f.screen.bind(NativeSettingsScreenInput(active = true))
+            f.await { reopen.entered.isCompleted }
+            f.render()
+            f.assertLoading(retained = true)
+            assertSame(list, f.screen.sectionContent)
+            f.assertPlaced(editor)
+            assertNull(list.findFocus())
+            f.requestSourceFocusToward(editor)
+            assertNull("The window focus policy must skip the retained list", list.findFocus())
+            assertFalse(editor.requestFocus())
+            assertNull(editor.createAccessibilityNodeInfo())
+            assertFalse(editor.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
+            val raw = editor.text.toString()
+            val replacement = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "321")
+            }
+            assertFalse(editor.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, replacement))
+            assertEquals(raw, editor.text.toString())
+
+            reopen.release()
+            f.await { f.screen.inputAllowed }
+            assertNotNull(editor.createAccessibilityNodeInfo())
+            assertTrue(editor.requestFocus())
+        }
+    }
+
+    @Test fun backWaitsForPendingRestoredDraftThenUsesDiscardConfirmation() = runBlocking {
+        val saved = SettingsUiDraft.normalized(SettingsSnapshot(themeMode = AppThemeMode.DARK)).save(null)
+        withFixture(savedDraft = saved) { f ->
+            f.closePanelOnBack = true
+            val read = f.context.arm()
+            f.screen.start()
+            f.await { read.entered.isCompleted }
+            f.render()
+            assertFalse(f.screen.inputAllowed)
+            assertFalse(f.navigation.isEnabled)
+            assertFalse(f.navigation.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            f.capture("settings-recovery-restored-draft-loading")
+
+            f.back.onBackPressed()
+
+            assertEquals(0, f.navigations)
+            assertEquals(saved, f.owner.saveDraft())
+            read.release()
+            f.await { f.screen.inputAllowed }
+            assertEquals(AppThemeMode.DARK, f.owner.snapshot.themeMode)
+            assertTrue(f.owner.state.hasUnsavedChanges)
+            f.capture("settings-recovery-restored-draft")
+            f.back.onBackPressed()
+            assertEquals(0, f.navigations)
+            f.back.onBackPressed()
+            assertEquals(1, f.navigations)
+            assertEquals(AppThemeMode.LIGHT, getConfiguredThemeMode(f.context))
+        }
+    }
+
     @Test fun hydrationFailureRendersLoadingAndFeedbackThenReopenRejectsStaleChoice() = runBlocking {
         withFixture { f ->
             val first = f.context.arm(IOException("controlled hydration read"))
@@ -106,6 +263,7 @@ class NativeSettingsRenderedRecoveryTest {
             f.await { first.entered.isCompleted }
             f.render()
             f.assertLoading(retained = false)
+            f.capture("settings-recovery-loading")
             val revision = f.owner.state.editRevision
             assertFalse(f.done.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             assertEquals(revision, f.owner.state.editRevision)
@@ -120,6 +278,7 @@ class NativeSettingsRenderedRecoveryTest {
             assertEquals(0, f.navigations)
             assertEquals(AppThemeMode.LIGHT, getConfiguredThemeMode(f.context))
             f.await { retry.entered.isCompleted } // Production bounded-backoff retry, no test-driven hydrate.
+            f.capture("settings-recovery-retry")
             retry.release()
             f.await { f.owner.state.interactionReady }
             f.showTheme()
@@ -141,8 +300,10 @@ class NativeSettingsRenderedRecoveryTest {
             f.render()
             assertSame(retained, f.screen.sectionContent)
             f.assertLoading(retained = true)
+            f.capture("settings-recovery-retained-loading")
             val before = f.owner.snapshot
             assertFalse(oldDark.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            f.tap(oldDark)
             assertEquals(before, f.owner.snapshot)
             reopen.release()
             f.await { f.owner.state.interactionReady }
@@ -267,11 +428,12 @@ class NativeSettingsRenderedRecoveryTest {
 
     private suspend fun withFixture(
         fontScale: Float = 1f,
+        savedDraft: List<Any> = emptyList(),
         beforeWindowFocus: (Fixture) -> Unit = {},
         block: suspend (Fixture) -> Unit,
     ) = coroutineScope {
         // Construction is inert; every acquired Android/global/IO resource is now inside finally.
-        val fixture = Fixture(this, fontScale)
+        val fixture = Fixture(this, fontScale, savedDraft)
         var primary: Throwable? = null
         try {
             fixture.initialize(beforeWindowFocus)
@@ -336,7 +498,8 @@ class NativeSettingsRenderedRecoveryTest {
         }
     }
 
-    private class Fixture(private val parent: CoroutineScope, private val fontScale: Float) : LifecycleOwner {
+    private class Fixture(private val parent: CoroutineScope, private val fontScale: Float,
+                          private val savedDraft: List<Any>) : LifecycleOwner {
         private lateinit var activity: ActivityController<Activity>
         override lateinit var lifecycle: LifecycleRegistry
             private set
@@ -346,7 +509,8 @@ class NativeSettingsRenderedRecoveryTest {
             private set
         lateinit var preferences: SharedPreferences
             private set
-        private lateinit var board: FrameLayout
+        private lateinit var board: PhasePointerRoot
+        private lateinit var pointer: NativeSettingsPointerBinding
         private lateinit var job: Job
         private val clock = FrameClock()
         private lateinit var scope: CoroutineScope
@@ -355,6 +519,8 @@ class NativeSettingsRenderedRecoveryTest {
         private var retired = false
         var navigations = 0
             private set
+        var closePanelOnBack = false
+        val back = OnBackPressedDispatcher { leaveSettings() }
         lateinit var owner: NativeSettingsOwner
             private set
         private var accessibility: NativeSettingsAccessibilityBinding? = null
@@ -364,6 +530,12 @@ class NativeSettingsRenderedRecoveryTest {
         private lateinit var scrollEvents: NativeWindowScrollAccessibilityEvents
         private lateinit var feedback: NativeAppFeedbackHostView
         val done get() = screen.topBar.done.visual
+        val navigation get() = screen.topBar.navigation.visual
+
+        private fun leaveSettings() {
+            navigations++
+            if (closePanelOnBack) screen.bind(NativeSettingsScreenInput(active = false))
+        }
 
         fun initialize(beforeWindowFocus: (Fixture) -> Unit) {
             activity = Robolectric.buildActivity(Activity::class.java)
@@ -385,19 +557,30 @@ class NativeSettingsRenderedRecoveryTest {
             preferences = getRecorderPreferences(context)
             check(preferences.edit().clear().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true)
                 .putInt(PrefKey.THEME_MODE, AppThemeMode.LIGHT.storageCode.toInt()).commit())
-            board = FrameLayout(context) // Real AttachInfo/window focus; no focus override.
+            val geometry = NativeWindowPointerCoordinates { board }
+            val hitLayout = object : NativeViewPointerHitLayout {
+                override val placed get() = pointer.layout.placed
+                override val size get() = pointer.layout.size
+                override val minimumTouchTarget get() = pointer.layout.minimumTouchTarget
+                override val nodes get() = pointer.layout.nodes
+                override val childrenInHitOrder get() = pointer.layout.childrenInHitOrder
+                override fun screenToLocal(screen: Offset) = pointer.layout.screenToLocal(screen)
+                override fun withinLayerBounds(local: Offset) = pointer.layout.withinLayerBounds(local)
+            }
+            board = PhasePointerRoot(context, geometry::rootToScreen, geometry::coordinates, hitLayout, geometry::begin)
             job = Job(parent.coroutineContext[Job])
             scope = CoroutineScope(parent.coroutineContext + job + clock + object : MotionDurationScale {
                 override val scaleFactor = 0f // Settle decoration only; real durability/backoff still executes.
             })
             environment = ReverbViewEnvironment(Density(1f, fontScale),
                 createFontFamilyResolver(context), ReverbPalette.fallback(false))
-            owner = NativeSettingsOwner(context, board, lifecycle, scope, true,
+            owner = NativeSettingsOwner(context, board, lifecycle, scope, true, savedDraft,
                 isPanelActive = { true }, onThemePreview = {}, releaseInputFocus = { board.clearFocus() },
-                launchDirectory = { error("Unexpected picker launch") }, onBack = { navigations++ })
+                launchDirectory = { error("Unexpected picker launch") }, onBack = ::leaveSettings)
             screen = NativeSettingsScreenContent(context, owner, NativeSettingsScreenInput(active = true),
-                environment, this, OnBackPressedDispatcher(), board, clock, scope, NoNestedScroll,
+                environment, this, back, board, clock, scope, NoNestedScroll,
                 parentInterested = { false }, changedNodes = { accessibility?.refresh() })
+            pointer = NativeSettingsPointerBinding(screen, geometry, clock, scope, parentInterested = { false })
             textWindow = NativeWindowTextAccessibilityOwner(board,
                 NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped })
             scrollEvents = textWindow.openScrollEvents(scope, { accessibility?.refresh() }, {})
@@ -413,13 +596,7 @@ class NativeSettingsRenderedRecoveryTest {
             board.addView(screen, FrameLayout.LayoutParams(-1, -1))
             board.addView(feedback, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
             beforeWindowFocus(this)
-            activity.windowFocusChanged(true)
-            // ActivityController dispatches resize/focus then idles due work. API 35 can defer
-            // focus until a future traversal; use the real frame/predicate sequence from
-            // NativeCaptureRangeHandoffTest, not another immediate drain or fake focus bit.
-            awaitWindowState("Settings must receive real window focus after attachment") {
-                decor.hasWindowFocus() && board.hasWindowFocus() && screen.hasWindowFocus()
-            }
+            setWindowFocus(true)
             assertTrue("Settings must receive real window focus after attachment", screen.hasWindowFocus())
             accessibility = NativeSettingsAccessibilityBinding(screen, textWindow,
                 NativeSourceAccessibilityNode::fromView, scrollEvents).also { it.refresh() }
@@ -432,6 +609,16 @@ class NativeSettingsRenderedRecoveryTest {
             showTheme()
         }
 
+        fun setWindowFocus(focused: Boolean) {
+            activity.windowFocusChanged(focused)
+            // API 35 can defer real ViewRoot focus changes to a later traversal.
+            val decor = activity.get().window.decorView
+            awaitWindowState("Settings window focus must become $focused") {
+                decor.hasWindowFocus() == focused && board.hasWindowFocus() == focused &&
+                    screen.hasWindowFocus() == focused
+            }
+        }
+
         suspend fun await(complete: () -> Boolean) = withTimeout(5_000) {
             while (!complete()) {
                 shadowOf(Looper.getMainLooper()).idle()
@@ -439,7 +626,13 @@ class NativeSettingsRenderedRecoveryTest {
             }
         }
 
-        suspend fun render() {
+        suspend fun capture(name: String) {
+            val directory = System.getProperty("reverb.settings.visual.output")?.let(::File) ?: return
+            check(directory.isDirectory || directory.mkdirs()) { "Could not create $directory" }
+            render(File(directory, "$name.png"))
+        }
+
+        suspend fun render(png: File? = null) {
             // Ordinary Settings has no About/Library-Undo suppression. Match Main's public
             // bind contract; true-to-true deliberately does not force admission to resample.
             feedback.bind(true, environment)
@@ -459,16 +652,33 @@ class NativeSettingsRenderedRecoveryTest {
                 clock.frame()
             }
             delay(1)
-            val bitmap = Bitmap.createBitmap(199, 421, Bitmap.Config.ARGB_8888)
-            try { board.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
+            val bitmap = Bitmap.createBitmap(board.width, board.height, Bitmap.Config.ARGB_8888)
+            try {
+                board.draw(Canvas(bitmap))
+                png?.let { file ->
+                    file.outputStream().use { stream ->
+                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) { "Could not write $file" }
+                    }
+                }
+            } finally { bitmap.recycle() }
         }
 
-        suspend fun showTheme() {
+        suspend fun showTheme() = showSection(SettingsSectionKey.THEME)
+
+        suspend fun showSection(section: SettingsSectionKey) {
             val restricted = owner.batteryOptimizationRestricted || owner.resumeNotificationBlocked || owner.restartAccessMissing
-            val index = SettingsSectionKey.visible(restricted).indexOf(SettingsSectionKey.THEME)
+            val index = SettingsSectionKey.visible(restricted).indexOf(section)
             val viewport = checkNotNull(screen.listViewport)
             (viewport.layoutManager as androidx.recyclerview.widget.LinearLayoutManager).scrollToPositionWithOffset(index, 0)
             render()
+        }
+
+        fun requestSourceFocusToward(view: View) {
+            val justAbove = Rect(0, -2, view.width, -1)
+            board.offsetDescendantRectToMyCoords(view, justAbove)
+            NativeSourceFocusPolicy(board, takeOwnerFocus = { false }, clearOwnerFocus = board::clearFocus).use {
+                it.requestFocus(View.FOCUS_DOWN, justAbove)
+            }
         }
 
         fun choice(mode: NativeThemeMode): NativeChip {
@@ -478,6 +688,27 @@ class NativeSettingsRenderedRecoveryTest {
         }
 
         fun node(view: View): AccessibilityNodeInfo = checkNotNull(view.createAccessibilityNodeInfo())
+        fun tapBack() = tap(navigation)
+
+        fun tap(view: View) {
+            assertPlaced(view)
+            val target = IntArray(2).also(view::getLocationOnScreen)
+            val origin = IntArray(2).also(board::getLocationOnScreen)
+            val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            val position = MotionEvent.PointerCoords().apply {
+                x = target[0] - origin[0] + view.width / 2f
+                y = target[1] - origin[1] + view.height / 2f
+                pressure = 1f
+                size = 1f
+            }
+            val now = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(now, now, action, 1, arrayOf(pointer), arrayOf(position),
+                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                try { assertTrue(board.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+        }
+
         fun assertPlaced(view: View) {
             assertTrue(view.isAttachedToWindow && view.isShown)
             assertTrue(view.width > 0 && view.height > 0)
@@ -491,10 +722,14 @@ class NativeSettingsRenderedRecoveryTest {
             assertEquals("android.widget.ProgressBar", info.className.toString())
             assertEquals(context.getString(smallthingz.ui.R.string.in_progress), info.stateDescription.toString())
             assertNull(info.rangeInfo)
-            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, screen.topBar.importantForAccessibility)
+            val back = node(navigation)
+            assertTrue(back.isVisibleToUser)
+            assertTrue(back.isEnabled)
+            assertTrue(back.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+            assertNavigationLabel(R.string.onboarding_back)
             val focusable = arrayListOf<View>()
             screen.addFocusables(focusable, View.FOCUS_FORWARD, View.FOCUSABLES_ALL)
-            assertTrue(focusable.isEmpty())
+            assertEquals(listOf(navigation), focusable)
             if (retained) {
                 assertEquals(.38f, checkNotNull(screen.sectionContent).alpha, 0f)
             } else {
@@ -571,6 +806,8 @@ class NativeSettingsRenderedRecoveryTest {
             if (::feedback.isInitialized) retire(feedback::close)
             retire { accessibility?.close() }
             if (::scrollEvents.isInitialized) retire(scrollEvents::close)
+            if (::board.isInitialized) retire(board::cancelPointerInput)
+            if (::pointer.isInitialized) retire(pointer::close)
             if (::screen.isInitialized) retire(screen::close)
             if (::owner.isInitialized) retire(owner::close) // Also covers a failed screen constructor.
             if (::lifecycle.isInitialized) retire { lifecycle.currentState = Lifecycle.State.DESTROYED }

@@ -49,7 +49,7 @@ internal class NativeSettingsScreenContent(
     restoredPosition:SettingsListSavedPosition?=null,
     private val changedNodes:()->Unit,
 ):ReverbSettingsScreenLayout(context, initialEnvironment.forSettings(), frames, animationScope),
-    AutoCloseable, NativeSourceFocusEntryBoundary {
+    AutoCloseable, NativeSourceFocusEntryBoundary, NativeSurfaceInputAdmission {
     private val lifecycle=lifecycleOwner.lifecycle
     private var input=initial
     private var sourceEnvironment=initialEnvironment
@@ -62,6 +62,7 @@ internal class NativeSettingsScreenContent(
     private var lastTopBar:TopBarValues?=null
     private val tileEditorPublication=SettingsTileEditorPublication()
     private var list:SettingsSectionListView?=null
+    private var listGateNodes=emptyList<NativeViewPhasePointerNode>()
     private var savedPosition=restoredPosition
     private var pendingRetentionFocus=false
     private var focusKeyInitialized=false
@@ -79,14 +80,24 @@ internal class NativeSettingsScreenContent(
     val sectionContent:SettingsSectionListView? get()=list
     val listViewport:ReverbLibraryRecyclerView? get()=list?.viewport
     val inputAllowed:Boolean get()=owner.acceptsInput()
-    override val sourceFocusEntryAllowed:Boolean get()=inputAllowed
-    val gateNode=object:NativeViewPhasePointerNode {
-        override val view:View get()=this@NativeSettingsScreenContent
-        override fun dispatch(event:NativeDragPointerEvent,pass:NativePointerPass) {
-            if(pass==NativePointerPass.INITIAL&&!inputAllowed)event.changes.forEach {it.consume()}
-        }
-        override fun cancel()=Unit
+    private val hydrationBackAllowed:Boolean get()=owner.canUseHydrationToolbarBack()
+    override val sourceFocusEntryAllowed:Boolean get()=inputAllowed||hydrationBackAllowed
+    val gateNode=inputGate(this) {sourceFocusEntryAllowed}
+
+    override fun admitsSurfaceInput(descendant: View): Boolean {
+        if (inputAllowed) return true
+        val back = topBar.navigation.visual
+        return (descendant === back || descendant.parent === back) && hydrationBackAllowed
     }
+
+    private fun inputGate(target:View,allowed:()->Boolean):NativeViewPhasePointerNode =
+        object:NativeViewPhasePointerNode {
+            override val view:View get()=target
+            override fun dispatch(event:NativeDragPointerEvent,pass:NativePointerPass) {
+                if(pass==NativePointerPass.INITIAL&&!allowed())event.changes.forEach {it.consume()}
+            }
+            override fun cancel()=Unit
+        }
 
     init { installTopBar(topBar) }
 
@@ -112,6 +123,11 @@ internal class NativeSettingsScreenContent(
     fun savePosition():SettingsListSavedPosition = list?.savePosition()
         ?:savedPosition?:SettingsListSavedPosition(0,0)
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (started && owner.ownsHydrationBack) publish()
+    }
+
     private fun publish() {
         if(closed)return
         if(publishing) {republish=true;return}
@@ -125,8 +141,12 @@ internal class NativeSettingsScreenContent(
     }
     private fun render() {
         val state=owner.state
-        if(!inputAllowed||!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))dismissAudioChoices()
-        editorBack.isEnabled=state.active&&(state.hasUnsavedChanges||state.persisting||
+        val editorsEnabled=inputAllowed
+        val loadingBack=hydrationBackAllowed
+        if(!editorsEnabled||!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))dismissAudioChoices()
+        // Clean loading keeps Main's predictive Back. Pending restored work waits for hydration.
+        editorBack.isEnabled=(owner.ownsHydrationBack&&!owner.canNavigateWhileHydrating(state.activation))||
+            state.active&&(state.hasUnsavedChanges||state.persisting||
             owner.quickTileEditorState.editorOpen||owner.calibration.running||
             owner.notificationDurationInteraction.pending)
         val focusBuffer=input.focusRetention
@@ -138,16 +158,17 @@ internal class NativeSettingsScreenContent(
         val bar=TopBarValues(state.activation,state.hasUnsavedChanges,state.persisting,
             owner.calibration.running,owner.quickTileEditorState.editorOpen,
             owner.notificationDurationInteraction.pending,owner.backHint,environment,
-            owner.autoStartPermissionPending)
+            owner.autoStartPermissionPending,editorsEnabled,editorsEnabled||loadingBack)
         if(lastTopBar!=bar) {
             lastTopBar=bar
             topBar.bind(environment,SettingsTopBarBinding(bar.changed,bar.persisting,bar.calibrating,
                 bar.tileOpen,bar.durationPending,{owner.navigationAction(bar.activation)},{owner.done(bar.activation)},
-                bar.backHint,bar.autoStartPermissionPending))
+                bar.backHint,bar.autoStartPermissionPending,bar.navigationEnabled,bar.editorsEnabled))
         }
         val insets = NativeTopBarInsets(input.insets.left,input.insets.top,input.insets.right)
         topBar.setRemainingWindowInsets(insets)
-        bindSettingsSurface(environment, insets, input.insets.bottom, inputAllowed, state.hydrationPending)
+        bindSettingsSurface(environment, insets, input.insets.bottom, inputAllowed = editorsEnabled,
+            pending = state.hydrationPending, loadingBackAllowed = loadingBack)
         if(!state.hydrated) {
             list?.let {
                 savedPosition = it.savePosition()
@@ -155,6 +176,7 @@ internal class NativeSettingsScreenContent(
                 it.close()
             }
             list=null
+            listGateNodes=emptyList()
             lastSections=null
             tileEditorPublication.reset()
             structureChanged()
@@ -162,6 +184,8 @@ internal class NativeSettingsScreenContent(
         }
         val currentList=list?:SettingsSectionListView(context,sections,environment,
             true,savedPosition,::structureChanged).also {
+            // The whole list stays locked even when the panel gate admits toolbar Back.
+            listGateNodes=listOf(inputGate(it) {inputAllowed})
             list=it;setSettingsList(it);lastSections=null;structureChanged()
         }
         val sectionValues=SectionValues(state,owner.errors,owner.exportPathText,owner.canMove,
@@ -189,16 +213,19 @@ internal class NativeSettingsScreenContent(
         if(closed)return
         changedNodes()
     }
-    fun pointerNodes(view:View):List<NativeViewPhasePointerNode> = sections.pointerNodes(view)
+    fun pointerNodes(view:View):List<NativeViewPhasePointerNode> =
+        if(view===list)listGateNodes else sections.pointerNodes(view)
     fun sourceClip(view: View): NativeTextSemanticsClip = topBar.sourceClip(view) ?: settingsSourceClip(view)
 
     override fun onSettingsLayoutChanged() = structureChanged()
 
     override fun addFocusables(views:ArrayList<View>,direction:Int,focusableMode:Int) {
         if(inputAllowed)super.addFocusables(views,direction,focusableMode)
+        else if(hydrationBackAllowed)topBar.navigation.addFocusables(views,direction,focusableMode)
     }
     override fun onRequestFocusInDescendants(direction:Int,previouslyFocusedRect:Rect?):Boolean =
-        inputAllowed&&super.onRequestFocusInDescendants(direction,previouslyFocusedRect)
+        if(inputAllowed)super.onRequestFocusInDescendants(direction,previouslyFocusedRect)
+        else hydrationBackAllowed&&topBar.navigation.visual.requestFocus(direction)
 
     override fun close() {
         if(closed)return
@@ -210,6 +237,7 @@ internal class NativeSettingsScreenContent(
         }}
         retire(deleteSheet::close)
         retire { list?.close() };list=null
+        listGateNodes=emptyList()
         retire(topBar::close)
         retire(::releaseSettingsSurface)
         retire(owner::close)
@@ -223,5 +251,6 @@ internal class NativeSettingsScreenContent(
         val focus:ReverbService.BufferSlot?)
     private data class TopBarValues(val activation:Any,val changed:Boolean,val persisting:Boolean,
         val calibrating:Boolean,val tileOpen:Boolean,val durationPending:Boolean,val backHint:Any?,
-        val environment:ReverbViewEnvironment,val autoStartPermissionPending:Boolean)
+        val environment:ReverbViewEnvironment,val autoStartPermissionPending:Boolean,
+        val editorsEnabled:Boolean,val navigationEnabled:Boolean)
 }

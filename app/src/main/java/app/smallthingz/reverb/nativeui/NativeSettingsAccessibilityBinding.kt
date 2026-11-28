@@ -20,7 +20,9 @@ internal class NativeSettingsAccessibilityBinding(
     private val availableNode:(View)->NativeSourceAccessibilityNode={view->
         if(content.inputAllowed)sourceNode(view) else NativeSourceAccessibilityNode.absent()
     }
-    private val topBar=window.bindSettingsTopBar(content.topBar,content,clips,availableNode)
+    private val topBar=window.bindSettingsTopBar(content.topBar,content,clips) {view->
+        if(content.admitsSurfaceInput(view))sourceNode(view) else NativeSourceAccessibilityNode.absent()
+    }
     private var sectionView:SettingsSectionListView?=null
     private var sections:NativePageTextAccessibilityOwner?=null
     private var listViewport:ReverbLibraryRecyclerView?=null
