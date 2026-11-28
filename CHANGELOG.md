@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.1.3 — 2026-11-29
+## 0.1.3 — 2026-11-28
 
 - Preserve PCM16 samples in previews and exports; improve trim playback and fine scrubbing near normal speed.
 - Improve capture handling during slow writes, stop cleanly after stalled input, and preserve recording under memory pressure.
-- Improve save recovery, reveal verified recovered files, and avoid duplicate completion results.
+- Retry full verification once after transient storage metadata changes and require the same file and a matching content hash.
+- Allow new recording after interrupted save setup while retaining buffered audio. Reveal verified recovered files and avoid duplicate completion results.
 - Keep Quick Save responsive during buffer clearing and preserve capture when a save cannot be queued.
 - Fix Home/End keys scrolling the Library while renaming.
 - Keep canceled Library edge gestures from closing the panel.

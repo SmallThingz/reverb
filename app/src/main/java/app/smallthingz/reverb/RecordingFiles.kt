@@ -1000,11 +1000,13 @@ private fun requireCurrentOutputFingerprint(
     target: RecordingOutputTarget,
     expectedFingerprint: StableOutputFingerprint,
 ) {
+    var observationFailure: Throwable? = null
     val current = readStableOutputFingerprint(
         context, target.storageType, target.id, expectedFingerprint.providerIdentity,
         reuseVerifiedProviderRevision = true,
-    )
-        ?: throw IOException("Unable to bind output staging to a stable object")
+        onFailure = { observationFailure = it },
+    ) ?: throw (observationFailure as? IOException
+        ?: IOException("Unable to bind output staging to a stable object", observationFailure))
     if (!stableOutputFingerprintMatches(target.storageType, expectedFingerprint, current)) {
         throw IOException("Output staging changed after verification")
     }
@@ -2863,24 +2865,10 @@ internal fun verifyWavOutputTargetAndDigest(
         RecordingStorageType.DOCUMENT,
         RecordingStorageType.MEDIASTORE,
         -> {
-            val uri = requireNotNull(target.uri)
-            val before = resolveProviderRecordingIdentity(context, target.storageType, uri, target.stagingIdentity)
-                .takeIf { it.isNotBlank() }
-                ?: throw IOException("Unable to identify exported provider object")
-            val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
-                ?: throw IOException("Unable to reopen exported recording")
-            val input = openChildOrCloseOwner(descriptor) { opened ->
-                ParcelFileDescriptor.AutoCloseInputStream(opened)
-            }
-            input.use { source ->
-                val afterOpen = resolveProviderRecordingIdentity(context, target.storageType, uri, before)
-                if (!providerRecordingIdentityMatches(before, afterOpen) ||
-                    !providerDescriptorMatchesIdentity(before, source.fd)
-                ) {
-                    throw IOException("Exported provider object changed while opening verification")
-                }
-                val nativeBefore = nativeProviderPayloadRevision(source.fd)
-                val digest = verifyWavOutputStreamAndDigest(
+            val verified = verifyProviderOutputRead(context, target.storageType, requireNotNull(target.uri),
+                target.stagingIdentity, retryNativeInstability = true, checkActive = checkCancelled,
+            ) { source, _ ->
+                verifyWavOutputStreamAndDigest(
                     input = source,
                     expectedFileBytes = expectedFileBytes,
                     expectedPrefix = expectedPrefix,
@@ -2889,19 +2877,9 @@ internal fun verifyWavOutputTargetAndDigest(
                     expectedPayloadSha256 = expectedPayloadSha256,
                     checkCancelled = checkCancelled,
                 )
-                val afterRead = resolveProviderRecordingIdentity(context, target.storageType, uri, before)
-                if (!providerReadRemainsStable(before, afterOpen, afterRead) ||
-                    !providerDescriptorMatchesIdentity(before, source.fd)
-                ) {
-                    throw IOException("Exported provider object changed while verifying")
-                }
-                val nativeAfter = nativeProviderPayloadRevision(source.fd)
-                if (nativeBefore != null && nativeBefore != nativeAfter) {
-                    throw IOException("Exported provider descriptor changed while verifying")
-                }
-                providerRevision = nativeBefore
-                StableOutputFingerprint(digest, fileKey = null, providerIdentity = before)
             }
+            providerRevision = verified.nativeBefore
+            verified.fingerprint
         }
     }
     checkCancelled()

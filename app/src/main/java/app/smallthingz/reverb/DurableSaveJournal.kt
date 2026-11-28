@@ -208,6 +208,22 @@ internal class DurableSaveJournal(
         return read(directory)
     }
 
+    /** Cold store recovery may read a pin plan without publishing or retiring journal state. */
+    fun readInterruptedPinPlan(id: String): List<DurablePcmPins.ObjectProof>? {
+        val directory = directory(id)
+        val rootIdentity = requireDirectory(root)
+        val directoryIdentity = requireDirectory(directory)
+        val temporary = File(directory, "manifest.new")
+        if (storagePathState(temporary) != StoragePathState.MISSING) return null
+        val record = read(directory)
+        if (record.stage !in setOf(DurableSaveStage.PINNING, DurableSaveStage.CANCELLED) ||
+            record.creationName.isNotEmpty() ||
+            storagePathState(temporary) != StoragePathState.MISSING ||
+            !fileIdentityMatches(rootIdentity, resolveDirectoryIdentity(root)) ||
+            !fileIdentityMatches(directoryIdentity, resolveDirectoryIdentity(directory))) return null
+        return record.source.objects
+    }
+
     private fun recoverPublication(directory: File) {
         val temporary = File(directory, "manifest.new")
         if (storagePathState(temporary) == StoragePathState.MISSING) return

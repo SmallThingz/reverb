@@ -1,10 +1,11 @@
-Improve playback and fine scrubbing; end stalled provider requests.
-Fix rename Home/End keys and canceled Library gestures.
-Recover verified saved files without duplicate results.
-Keep Quick Save responsive during clearing; preserve capture under queue and memory pressure.
-Stop cleanly after stalled input.
+Improve scrubbing and end stalled provider playback.
+Fix rename Home/End and canceled Library gestures.
+Retry full verification after transient metadata changes.
+Recover interrupted save setup and retain buffered audio.
+Avoid duplicate save results.
+Keep Quick Save responsive while clearing.
+Keep capture under pressure. Stop on stalled input.
 Allow Back while clean Settings load.
-Reduce waveform allocations and preview work.
-Group save notifications.
-Remove CPU-awake setting.
-Fix light-theme calibration texture.
+Reduce waveform and preview work.
+Group save alerts. Remove CPU-awake setting.
+Fix light-theme calibration grain.

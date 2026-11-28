@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.content.Context
+import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -8,6 +9,8 @@ import android.util.Log
 import androidx.core.net.toUri
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
@@ -908,6 +911,7 @@ internal fun readStableOutputFingerprint(
     reuseVerifiedProviderRevision: Boolean = false,
     requiredProviderObject: ProviderPayloadRevision? = null,
     expectedByteCount: Long? = null,
+    onFailure: (Throwable) -> Unit = {},
 ): StableOutputFingerprint? = runCatching {
     require(expectedByteCount == null || !reuseVerifiedProviderRevision)
     when (storageType) {
@@ -915,46 +919,114 @@ internal fun readStableOutputFingerprint(
         RecordingStorageType.DOCUMENT,
         RecordingStorageType.MEDIASTORE,
         -> {
-            val uri = id.toUri()
-            val before = resolveProviderRecordingIdentity(context, storageType, uri, preferredIdentity)
-                .takeIf { it.isNotBlank() } ?: return@runCatching null
-            val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
-                ?: return@runCatching null
-            val input = openChildOrCloseOwner(descriptor) { opened ->
-                ParcelFileDescriptor.AutoCloseInputStream(opened)
-            }
-            var reusableRevision: ProviderPayloadRevision? = null
-            val fingerprint = input.use { source ->
-                val afterOpen = resolveProviderRecordingIdentity(context, storageType, uri, before)
-                if (!providerRecordingIdentityMatches(before, afterOpen) ||
-                    !providerDescriptorMatchesIdentity(before, source.fd)
-                ) return@use null
-                val nativeBefore = nativeProviderPayloadRevision(source.fd)
-                if (requiredProviderObject != null &&
-                    !providerPayloadObjectMatches(requiredProviderObject, nativeBefore)) return@use null
-                val cached = if (reuseVerifiedProviderRevision) {
-                    VerifiedProviderDigestCache.read(storageType, id, before, nativeBefore)
-                } else null
-                val digest = cached ?: if (expectedByteCount == null) {
-                    sha256(source)
-                } else {
-                    sha256Exact(source, expectedByteCount)
-                }
-                val afterRead = resolveProviderRecordingIdentity(context, storageType, uri, before)
-                if (!providerReadRemainsStable(before, afterOpen, afterRead) ||
-                    !providerDescriptorMatchesIdentity(before, source.fd)
-                ) return@use null
-                val nativeAfter = nativeProviderPayloadRevision(source.fd)
-                if (nativeBefore != null && nativeBefore != nativeAfter) return@use null
-                reusableRevision = nativeBefore
-                StableOutputFingerprint(digest, fileKey = null, providerIdentity = before)
+            val verified = verifyProviderOutputRead(context, storageType, id.toUri(), preferredIdentity,
+                reuseVerifiedProviderRevision = reuseVerifiedProviderRevision,
+                requiredProviderObject = requiredProviderObject,
+                // Only the live staging recheck opts in. Generic/destructive reads and
+                // empty-output cleanup must continue to require one stable observation.
+                retryNativeInstability = reuseVerifiedProviderRevision && requiredProviderObject == null,
+            ) { source, retryByteCount ->
+                val exactByteCount = retryByteCount ?: expectedByteCount
+                if (exactByteCount == null) sha256(source) else sha256Exact(source, exactByteCount)
             }
             // The descriptor must also close successfully before the proof can be reused.
-            if (fingerprint != null) VerifiedProviderDigestCache.remember(storageType, id, fingerprint, reusableRevision)
-            fingerprint
+            VerifiedProviderDigestCache.remember(storageType, id, verified.fingerprint, verified.nativeBefore)
+            verified.fingerprint
         }
     }
-}.getOrNull()
+}.onFailure(onFailure).getOrNull()
+
+internal data class ProviderOutputVerification(
+    val fingerprint: StableOutputFingerprint,
+    val nativeBefore: ProviderPayloadRevision?,
+    val nativeAfter: ProviderPayloadRevision?,
+)
+
+/** A retry starts from byte zero and must independently stabilize the same provider and native object. */
+internal fun verifyProviderOutputRead(
+    context: Context,
+    storageType: RecordingStorageType,
+    uri: Uri,
+    preferredIdentity: String?,
+    reuseVerifiedProviderRevision: Boolean = false,
+    requiredProviderObject: ProviderPayloadRevision? = null,
+    retryNativeInstability: Boolean = false,
+    checkActive: () -> Unit = {},
+    readDigest: (InputStream, Long?) -> CopyDigest,
+): ProviderOutputVerification {
+    fun observe(previous: ProviderOutputVerification? = null): ProviderOutputVerification {
+        checkActive()
+        val previousIdentity = previous?.fingerprint?.providerIdentity
+        val before = resolveProviderRecordingIdentity(context, storageType, uri, previousIdentity ?: preferredIdentity)
+            .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
+        if (previousIdentity != null && !providerRecordingIdentityMatches(previousIdentity, before)) {
+            throw IOException("Exported provider identity changed before re-verification")
+        }
+        val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
+            ?: throw IOException("Unable to reopen exported recording")
+        val input = openChildOrCloseOwner(descriptor) { ParcelFileDescriptor.AutoCloseInputStream(it) }
+        return input.use { source ->
+            val afterOpen = resolveProviderRecordingIdentity(context, storageType, uri, before)
+            if (!providerRecordingIdentityMatches(before, afterOpen) ||
+                !providerDescriptorMatchesIdentity(before, source.fd)
+            ) throw IOException("Exported provider object changed while opening verification")
+
+            val nativeBefore = nativeProviderPayloadRevision(source.fd)
+            val required = previous?.nativeBefore ?: requiredProviderObject
+            if (required != null && !providerPayloadObjectMatches(required, nativeBefore)) {
+                throw providerDescriptorChange(required, nativeBefore, "before verification")
+            }
+            val cached = if (previous == null && reuseVerifiedProviderRevision) {
+                VerifiedProviderDigestCache.read(storageType, uri.toString(), before, nativeBefore)
+            } else null
+            val digest = cached ?: readDigest(source, previous?.fingerprint?.digest?.byteCount)
+            if (previous != null && !copyDigestMatches(previous.fingerprint.digest, digest)) {
+                throw IOException("Exported provider payload changed during re-verification")
+            }
+            val afterRead = resolveProviderRecordingIdentity(context, storageType, uri, before)
+            if (!providerReadRemainsStable(before, afterOpen, afterRead) ||
+                !providerDescriptorMatchesIdentity(before, source.fd)
+            ) throw IOException("Exported provider object changed while verifying")
+
+            ProviderOutputVerification(StableOutputFingerprint(digest, fileKey = null, providerIdentity = before),
+                nativeBefore, nativeProviderPayloadRevision(source.fd))
+        }
+    }
+
+    val first = observe()
+    val nativeBefore = first.nativeBefore ?: return first
+    if (nativeBefore == first.nativeAfter) return first
+    val firstFailure = providerDescriptorChange(nativeBefore, first.nativeAfter, "while verifying")
+    if (!retryNativeInstability || requiredProviderObject != null || nativeBefore.sizeBytes != first.fingerprint.digest.byteCount ||
+        (first.nativeAfter != null && !providerPayloadObjectMatches(nativeBefore, first.nativeAfter))
+    ) throw firstFailure
+
+    return try {
+        val second = observe(first)
+        val retryBefore = checkNotNull(second.nativeBefore)
+        if (retryBefore != second.nativeAfter) {
+            throw providerDescriptorChange(retryBefore, second.nativeAfter, "during re-verification")
+        }
+        second
+    } catch (failure: Exception) {
+        failure.addSuppressed(firstFailure)
+        throw failure
+    }
+}
+
+private fun providerDescriptorChange(
+    before: ProviderPayloadRevision,
+    after: ProviderPayloadRevision?,
+    phase: String,
+): IOException {
+    val detail = if (after == null) "native stat unavailable" else buildList {
+        if (before.device != after.device) add("device")
+        if (before.inode != after.inode) add("inode")
+        if (before.sizeBytes != after.sizeBytes) add("size")
+        if (before.changedSeconds != after.changedSeconds || before.changedNanos != after.changedNanos) add("ctime")
+    }.joinToString(", ")
+    return IOException("Exported provider descriptor changed $phase ($detail)")
+}
 
 internal fun readStableFileOutputFingerprint(file: File): StableOutputFingerprint? =
     readStableFileOutputFingerprint(file, expectedByteCount = null)

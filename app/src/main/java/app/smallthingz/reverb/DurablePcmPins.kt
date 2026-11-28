@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import java.io.File
@@ -7,6 +11,7 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.lang.ref.WeakReference
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
@@ -460,8 +465,124 @@ internal object DurablePcmPins {
         }
     }
 
-    /** Unknown/orphan partial markers veto mutation; exact live writers protect frozen membership. */
+    internal class RecoveredTornBatches internal constructor(
+        internal val batches: Map<String, RecoveredTornBatch>,
+    )
+
+    internal class RecoveredTornBatch internal constructor(
+        private val marker: File,
+        private val revision: TornBatchRevision,
+        private val storeIdentity: String,
+        private val chunksIdentity: String,
+        private val sourceIds: IntArray,
+    ) {
+        fun protects(file: File): Boolean {
+            val id = file.name.toUIntOrNull() ?: return true
+            if (sourceIds.binarySearch(id.toInt()) >= 0) return true
+            val chunks = requireNotNull(file.parentFile)
+            return livePublications.containsKey(marker.absolutePath) ||
+                !fileIdentityMatches(chunksIdentity, resolveDirectoryIdentity(chunks)) ||
+                !fileIdentityMatches(storeIdentity, resolveDirectoryIdentity(requireNotNull(chunks.parentFile))) ||
+                tornBatchRevision(marker) != revision
+        }
+    }
+
+    internal data class TornBatchRevision(
+        val device: Long,
+        val inode: Long,
+        val size: Long,
+        val changedSeconds: Long,
+        val changedNanos: Long,
+    )
+
+    private fun regularBatchRevision(stat: StructStat): TornBatchRevision? =
+        if (OsConstants.S_ISREG(stat.st_mode) && stat.st_ino != 0L) {
+            TornBatchRevision(stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec)
+        } else null
+
+    private fun tornBatchRevision(marker: File): TornBatchRevision? = try {
+        regularBatchRevision(Os.lstat(marker.path))
+    } catch (_: ErrnoException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
+
+    /**
+     * Cold store open resolves the only kind of torn batch whose full membership can be
+     * recovered: an exact unpublished prefix of its durable job's pin plan. This read
+     * grants no release authority and leaves the marker and journal unchanged.
+     */
+    fun recoverTornBatches(store: File): RecoveredTornBatches? {
+        val storeRoot = store.absoluteFile
+        val parent = requireNotNull(storeRoot.parentFile)
+        val refs = File(storeRoot, "durable-pcm-refs")
+        if (storageDirectoryState(refs) != StoragePathState.PRESENT) return null
+        val candidates = try {
+            Files.newDirectoryStream(refs.toPath()).use { entries ->
+                entries.asSequence().map { it.toFile() }.filter { file ->
+                    file.name.endsWith(".pending") && DurablePcmBatchReferences.isBatchName(file.name.removeSuffix(".pending"))
+                }.take(DurableSaveJournal.MAX_JOBS + 1).toList()
+            }
+        } catch (_: IOException) {
+            return null
+        } catch (_: DirectoryIteratorException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
+        if (candidates.isEmpty() || candidates.size > DurableSaveJournal.MAX_JOBS) return null
+        val journal = DurableSaveJournal(File(parent, "durable-saves"))
+        val chunks = File(storeRoot, BUFFER_CHUNKS_FOLDER_NAME)
+        val batches = candidates.mapNotNull { marker ->
+            val proof = try {
+                recoverTornBatch(journal, chunks, marker)
+            } catch (_: IOException) {
+                null
+            } catch (_: ErrnoException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            }
+            proof?.let { marker.absolutePath to it }
+        }.toMap()
+        return if (batches.isEmpty()) null else RecoveredTornBatches(batches)
+    }
+
+    private fun recoverTornBatch(journal: DurableSaveJournal, chunks: File, marker: File): RecoveredTornBatch? {
+        val committed = File(marker.parentFile, marker.name.removeSuffix(".pending"))
+        if (storagePathState(committed) != StoragePathState.MISSING) return null
+        val revision = tornBatchRevision(marker) ?: return null
+        val id = committed.name.removePrefix("batch-")
+        // The prefix must at least identify the batch: magic, version, UTF UUID and count.
+        if (revision.size < 8 + 2 + id.length + 4) return null
+        val plan = journal.readInterruptedPinPlan(id) ?: return null
+        val batch = plan.filter { it.sourcePath.isNotEmpty() && checkedSourcePath(it.sourcePath).parentFile == chunks }
+        if (batch.isEmpty()) return null
+        validateBatchSourceAuthority(journal.directory(id), batch)
+        val expected = DurablePcmBatchReferences.encode(id, batch)
+        if (revision.size >= expected.size.toLong()) return null
+        RandomAccessFile(marker, "r").use { input ->
+            if (regularBatchRevision(Os.fstat(input.fd)) != revision) return null
+            val prefix = ByteArray(revision.size.toInt())
+            input.readFully(prefix)
+            if (prefix.indices.any { prefix[it] != expected[it] } ||
+                regularBatchRevision(Os.fstat(input.fd)) != revision ||
+                tornBatchRevision(marker) != revision ||
+                storagePathState(committed) != StoragePathState.MISSING) return null
+        }
+        val sourceIds = batch.map { checkedSourcePath(it.sourcePath).name.toUInt().toInt() }.toIntArray()
+        sourceIds.sort()
+        return RecoveredTornBatch(marker, revision, batch.first().storeDirectoryIdentity,
+            batch.first().sourceDirectoryIdentity, sourceIds)
+    }
+
+    /** Unknown/orphan partial markers veto mutation; owned writers and recovered prefixes protect exact membership. */
     fun isProtected(file: File,
+        descriptorMatches: (String, FileDescriptor) -> Boolean = ::descriptorMatches): Boolean =
+        isProtected(file, recoveredTornBatches = null, descriptorMatches = descriptorMatches)
+
+    fun isProtected(file: File, recoveredTornBatches: RecoveredTornBatches?,
         descriptorMatches: (String, FileDescriptor) -> Boolean = ::descriptorMatches): Boolean = synchronized(mutationLock) {
         val root = referenceRoot(file)
         if (batchRemovalBarriers.values.any { it == root }) return@synchronized true
@@ -471,8 +592,9 @@ internal object DurablePcmPins {
             StoragePathState.PRESENT -> {
                 requireDirectory(root)
                 val liveTarget = if (livePublications.keys.any { File(it).parentFile == root }) file else null
-                val membership = referenceRootCheck(root, liveTarget)
+                val membership = referenceRootCheck(root, liveTarget, recoveredTornBatches)
                 if (membership.unknown) return@synchronized true
+                if (membership.tornBatches.any { it.protects(file) }) return@synchronized true
                 for (batch in membership.batches) {
                     val proofs = try { DurablePcmBatchReferences.read(batch, descriptorMatches) }
                     catch (_: IOException) { return@synchronized true }
@@ -490,16 +612,21 @@ internal object DurablePcmPins {
             }
         }
     }
-    private data class ReferenceRootCheck(val revision: String?, val unknown: Boolean, val batches: List<File>)
+    private data class ReferenceRootCheck(
+        val revision: String?, val unknown: Boolean, val batches: List<File>,
+        val recovered: RecoveredTornBatches?, val tornBatches: List<RecoveredTornBatch>,
+    )
     private val referenceRootChecks = mutableMapOf<String, ReferenceRootCheck>()
-    private fun referenceRootCheck(root: File, liveTarget: File?): ReferenceRootCheck {
+    private fun referenceRootCheck(root: File, liveTarget: File?, recovered: RecoveredTornBatches?): ReferenceRootCheck {
         val identity = resolveDirectoryIdentity(root)
         val revision = referenceRootRevision(root, identity)
         val cached = referenceRootChecks[root.absolutePath]
         // A live writer can retire without changing the directory (failed sync). Never
         // reuse or publish a cache result that depended on that process-local exception.
-        if (liveTarget == null && revision != null && cached != null && cached.revision == revision) return cached
+        if (liveTarget == null && revision != null && cached != null && cached.revision == revision &&
+            cached.recovered === recovered) return cached
         val batches = ArrayList<File>()
+        val tornBatches = ArrayList<RecoveredTornBatch>()
         var batchEntries = 0
         val unknown = Files.newDirectoryStream(root.toPath()).use { entries ->
             entries.any { entry ->
@@ -507,10 +634,16 @@ internal object DurablePcmPins {
                 if (DurablePcmBatchReferences.isBatchName(name)) {
                     batches += entry.toFile()
                     ++batchEntries > DurableSaveJournal.MAX_JOBS || resolveFileIdentity(entry.toFile()).isBlank()
-                } else if (liveTarget != null && name.endsWith(".pending") &&
-                    DurablePcmBatchReferences.isBatchName(name.removeSuffix(".pending")) &&
-                    livePublicationExcludes(entry.toFile(), liveTarget)) ++batchEntries > DurableSaveJournal.MAX_JOBS
-                else name.toUIntOrNull()?.toString() != name || resolveDirectoryIdentity(entry.toFile()).isBlank()
+                } else if (name.endsWith(".pending") && DurablePcmBatchReferences.isBatchName(name.removeSuffix(".pending"))) {
+                    val marker = entry.toFile()
+                    val known = recovered?.batches?.get(marker.absolutePath)
+                    if (liveTarget != null && livePublicationExcludes(marker, liveTarget)) {
+                        ++batchEntries > DurableSaveJournal.MAX_JOBS
+                    } else if (known != null && !livePublications.containsKey(marker.absolutePath)) {
+                        tornBatches += known
+                        ++batchEntries > DurableSaveJournal.MAX_JOBS
+                    } else true
+                } else name.toUIntOrNull()?.toString() != name || resolveDirectoryIdentity(entry.toFile()).isBlank()
             }
         }
         if (!fileIdentityMatches(identity, resolveDirectoryIdentity(root)) ||
@@ -518,7 +651,7 @@ internal object DurablePcmPins {
             throw IOException("PCM reference membership changed")
         }
         if (referenceRootChecks.size >= DurableSaveJournal.MAX_JOBS && root.absolutePath !in referenceRootChecks) referenceRootChecks.clear()
-        val result = ReferenceRootCheck(revision, unknown, batches)
+        val result = ReferenceRootCheck(revision, unknown, batches, recovered, tornBatches)
         if (liveTarget == null) referenceRootChecks[root.absolutePath] = result
         return result
     }

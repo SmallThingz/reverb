@@ -8,6 +8,8 @@ import org.robolectric.shadows.ShadowContentResolver
 import android.content.ContextWrapper
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import android.app.NotificationManager
 import android.app.Application
@@ -101,6 +103,200 @@ class DurableSaveCoordinatorAdmissionTest {
         retireQueued(journal, handle.id)
         DurableSaveJobs.remove(handle.id)
     }
+
+    @Test fun failedProviderSavePinsSurviveClearAndReopenWhileFreshPcmAppends() = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            val owner = coordinator(context)
+            val handle = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                owner.admit(it, managedWavRequest())
+            }
+            provider.ownedJobIds += handle.id
+            val expectedOutput = expectedWav(pcm)
+            val verificationFailure = IOException("fixture provider verification interrupted")
+            var verificationOpened = false
+            provider.beforeOpenRead = { uri ->
+                if (uri == provider.uri && provider.output(uri).length() == expectedOutput.size.toLong()) {
+                    verificationOpened = true
+                }
+            }
+            try {
+                assertSame(verificationFailure, assertThrows(IOException::class.java) {
+                    owner.materialize(handle.id) {
+                        if (verificationOpened) throw verificationFailure
+                    }
+                })
+            } finally {
+                provider.beforeOpenRead = null
+            }
+            assertTrue("Output verification must reach the completed staging payload", verificationOpened)
+            assertArrayEquals(expectedOutput, provider.output(provider.uri).readBytes())
+            val journal = DurableSaveJournal(File(root, "durable-saves"))
+            val failed = journal.read(handle.id)
+            assertEquals(DurableSaveStage.WRITING, failed.stage)
+            assertEquals(provider.uri.toString(), requireNotNull(failed.output).id)
+            assertTrue(failed.error.contains(verificationFailure.message.orEmpty()))
+            assertEquals(SavePhase.FAILED, DurableSaveJobs.state.value.single { it.id == handle.id }.phase)
+            val sources = failed.source.objects.map { File(it.sourcePath) }
+            assertTrue(sources.all { DurablePcmPins.isProtected(it) })
+            store.clear()
+            store.close()
+
+            val fresh = ByteArray(96) { (it * 11 + 5).toByte() }
+            reopenStore(root).use { reopened ->
+                assertFalse(reopened.hasData())
+                assertEquals(fresh.size, reopened.append(fresh, 0, fresh.size))
+                reopened.sealActiveChunk()
+                assertArrayEquals(fresh, readStoreTestPcm16(reopened))
+            }
+            assertTrue(sources.all { DurablePcmPins.isProtected(it) })
+            val retained = journal.read(handle.id)
+            assertEquals(DurableSaveStage.WRITING, retained.stage)
+            assertArrayEquals(pcm, readPcm(retained))
+            assertArrayEquals(expectedOutput, provider.output(provider.uri).readBytes())
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+        }
+    }
+
+    // The failed recovery publishes an incident using process-local identity.
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun tornPendingSaveRecoveryPreservesOldPcmAndRestartsFreshCaptureTwice() = withFixture { context, root, store, pcm ->
+        val journal = DurableSaveJournal(File(root, "durable-saves"))
+        val storeRoot = File(root, "store")
+        val refsRoot = File(storeRoot, "durable-pcm-refs")
+        var interruptedId: String? = null
+        lateinit var tornBytes: ByteArray
+        lateinit var pending: File
+        DurableSaveFaultHooks.onBoundary = { id, boundary ->
+            if (boundary == "PIN_PLAN_DURABLE") {
+                interruptedId = id
+                val plan = journal.read(id)
+                assertEquals(DurableSaveStage.PINNING, plan.stage)
+                val complete = DurablePcmBatchReferences.encode(id, plan.source.objects)
+                tornBytes = complete.copyOf(complete.size / 2)
+                check(refsRoot.mkdir())
+                pending = File(refsRoot, DurablePcmBatchReferences.file(refsRoot, id).name + ".pending")
+                check(pending.createNewFile())
+                RandomAccessFile(pending, "rw").use {
+                    it.write(tornBytes)
+                    it.fd.sync()
+                }
+                forceRecordingDirectoryDurable(refsRoot)
+                forceRecordingDirectoryDurable(storeRoot)
+                throw SimulatedProcessDeath()
+            }
+        }
+        try {
+            requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use { lease ->
+                assertThrows(SimulatedProcessDeath::class.java) { coordinator(context).admit(lease, request()) }
+            }
+        } finally {
+            DurableSaveFaultHooks.onBoundary = null
+        }
+        val id = requireNotNull(interruptedId)
+        val plan = journal.read(id)
+        assertEquals(DurableSaveStage.PINNING, plan.stage)
+        assertArrayEquals(pcm, readPcm(plan))
+        assertArrayEquals(tornBytes, pending.readBytes())
+        assertThrows(IOException::class.java) { DurablePcmBatchReferences.decode(tornBytes, id) }
+        val oldChunks = plan.source.objects.associate { proof ->
+            File(proof.sourcePath).let { it to it.readBytes() }
+        }
+        store.clear()
+        store.close()
+        val oldRetirements = oldChunks.keys.associate { chunk ->
+            File(storeRoot, "retired/${chunk.name}").let { it to it.readBytes() }
+        }
+        val chunksDirectory = oldChunks.keys.first().parentFile
+        fun assertOldEvidence() {
+            for ((chunk, bytes) in oldChunks) {
+                assertTrue("Interrupted save source lost protection: ${chunk.name}", DurablePcmPins.isProtected(chunk))
+                assertArrayEquals(bytes, chunk.readBytes())
+            }
+            for ((marker, bytes) in oldRetirements) assertArrayEquals(bytes, marker.readBytes())
+            assertTrue("Torn batch evidence was lost", root.walkTopDown().any {
+                it.isFile && it.length() == tornBytes.size.toLong() && it.readBytes().contentEquals(tornBytes)
+            })
+        }
+
+        val activeAccess = PersistentAudioChunkStore::class.java.getDeclaredField("activeAccess")
+            .apply { isAccessible = true }
+        val restarted = reopenStore(root)
+        try {
+            assertFalse(restarted.hasData())
+            val incidentScope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")
+                .apply { isAccessible = true }.get(RecordingIncidentStore) as CoroutineScope
+            val incidentParent = requireNotNull(incidentScope.coroutineContext[Job])
+            val previousIncidents = incidentParent.children.toSet()
+            val scan = try {
+                coordinator(context).scanForRecovery(emptySet())
+            } finally {
+                runBlocking {
+                    withTimeout(8_000) { (incidentParent.children.toSet() - previousIncidents).forEach { it.join() } }
+                }
+            }
+            if (id in scan.presentOrOwnedIds) {
+                val receipt = scan.rows.single { it.id == id }
+                assertEquals(SavePhase.FAILED, receipt.phase)
+                assertTrue(receipt.error.orEmpty().contains("PCM reference"))
+                println("Torn PCM batch recovery for $id before append: ${receipt.error}")
+            } else {
+                assertTrue("Recovery forgot the interrupted job", id in scan.retiredIds)
+                println("Torn PCM batch recovery for $id before append: retired the interrupted job")
+            }
+            assertOldEvidence()
+
+            val fresh = ByteArray(96) { (it * 13 + 7).toByte() }
+            assertEquals(fresh.size, restarted.append(fresh, 0, fresh.size))
+            val newChunk = chunksDirectory.listFiles().orEmpty().single { file ->
+                file.name.toUIntOrNull() != null && file !in oldChunks
+            }
+            assertTrue("Fresh allocation reused retired numbering",
+                newChunk.name.toUInt() > oldChunks.keys.maxOf { it.name.toUInt() })
+            assertEquals(fresh.size.toLong(), restarted.syncActivePayloadToDisk())
+            assertOldEvidence()
+
+            // Model abrupt process loss: close only the raw descriptor, leaving its ACTIVE header.
+            (activeAccess.get(restarted) as RandomAccessFile).close()
+            activeAccess.set(restarted, null)
+            reopenStore(root).use { reopened ->
+                assertArrayEquals(fresh, readStoreTestPcm16(reopened))
+                val later = ByteArray(96) { (it * 29 + 1).toByte() }
+                assertEquals(later.size, reopened.append(later, 0, later.size))
+                reopened.sealActiveChunk()
+                reopened.performRetentionMaintenanceStep()
+                assertArrayEquals(fresh + later, readStoreTestPcm16(reopened))
+                // Change the marker in place without changing reference-root membership.
+                // A store that cached the original scope must reject the next allocation.
+                val nextId = chunksDirectory.listFiles().orEmpty().mapNotNull { it.name.toUIntOrNull() }.max() + 1u
+                val referenceDirectoryRevision = android.system.Os.lstat(refsRoot.path).st_ctim
+                RandomAccessFile(pending, "rw").use { marker ->
+                    val originalSize = tornBytes.size.toLong()
+                    try {
+                        marker.seek(originalSize)
+                        marker.write(0)
+                        marker.fd.sync()
+                        val after = android.system.Os.lstat(refsRoot.path).st_ctim
+                        assertEquals(referenceDirectoryRevision.tv_sec, after.tv_sec)
+                        assertEquals(referenceDirectoryRevision.tv_nsec, after.tv_nsec)
+                        val rejected = assertThrows(IOException::class.java) { reopened.append(later, 0, later.size) }
+                        assertEquals("Audio is retained by a durable save: $nextId", rejected.message)
+                        assertFalse(File(chunksDirectory, nextId.toString()).exists())
+                    } finally {
+                        marker.setLength(originalSize)
+                        marker.fd.sync()
+                    }
+                }
+                assertOldEvidence()
+            }
+        } finally {
+            // Closing the crashed instance would checkpoint its retired in-memory view over recovery.
+            (activeAccess.get(restarted) as? RandomAccessFile)?.close()
+            activeAccess.set(restarted, null)
+        }
+    }
+
+    private fun readStoreTestPcm16(store: PersistentAudioChunkStore): ByteArray =
+        requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use(::readStoreTestPcm16Mono8Khz)
 
     @Test fun overlappingAcceptedJobsRetireIndependently() = withFixture { context, root, store, pcm ->
         val admission = coordinator(context)

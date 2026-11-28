@@ -305,6 +305,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
     private var loaded = false
     private var closed = false
+    private var recoveredTornBatches: DurablePcmPins.RecoveredTornBatches? = null
     private var indexGeneration = 0L
     private var captureGapIndexPending = false
     private var nextChunkId = 0u
@@ -1033,7 +1034,8 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private fun durableSaveProtectsLocked(file: File): Boolean = DurablePcmPins.isProtected(file)
+    private fun durableSaveProtectsLocked(file: File): Boolean =
+        DurablePcmPins.isProtected(file, recoveredTornBatches = recoveredTornBatches)
 
     private fun rangeProtectedLocked(record: ChunkRecord): Boolean =
         record.refCount > 0 || durableSaveProtectsLocked(record.file)
@@ -1720,6 +1722,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val firstIndex = readIndex(indexA)
         val secondIndex = readIndex(indexB)
         val restoredIndex = listOfNotNull(firstIndex, secondIndex).maxByOrNull { it.generation }
+        recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
         val retirementTombstones = readRetirementTombstonesLocked()
         val scanned = scanChunkFilesLocked(retirementTombstones)
         cleanupAbsentRetirementTombstonesLocked(retirementTombstones)
