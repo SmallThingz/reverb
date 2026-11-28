@@ -1,0 +1,203 @@
+package app.smallthingz.reverb
+
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.util.zip.CRC32
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PersistentAudioChunkStoreRecoveryIndexTest {
+    @Test
+    fun indexExcludedAudio_isPreservedAndReportedWithoutResurrection() {
+        for (excludedId in 0..2) withRoot { root ->
+            val parts = seed(root)
+            val excluded = chunk(root, excludedId)
+            val originalFile = excluded.readBytes()
+            assertFalse(File(root, "retired/$excludedId").exists())
+            // Supply a valid, newer index that excludes an existing chunk. This is an
+            // ambiguous recovery state, not a claim that healthy append creates it.
+            excludeFromIndexes(root, excludedId)
+            val reports = mutableListOf<String>()
+            open(root) { detail ->
+                // The callback must follow successful preservation, before load returns.
+                assertFalse(excluded.exists())
+                assertArrayEquals(originalFile, preserved(root).single().readBytes())
+                reports += detail
+            }.use { recovered ->
+                configure(recovered)
+                assertArrayEquals(join(parts.filterIndexed { id, _ -> id != excludedId }), readAll(recovered))
+                assertEquals(listOf("Recovered index-excluded audio chunk $excludedId"), reports)
+                assertArrayEquals(originalFile, preserved(root).single().readBytes())
+            }
+
+            // Both ordinary restart and total index loss must leave quarantined bytes out
+            // of the timeline and must not report that same artifact again.
+            for (loseIndexes in listOf(false, true)) {
+                if (loseIndexes) deleteIndexes(root)
+                open(root, reports::add).use { recovered ->
+                    configure(recovered)
+                    assertArrayEquals(join(parts.filterIndexed { id, _ -> id != excludedId }), readAll(recovered))
+                }
+                assertEquals(1, reports.size)
+                assertArrayEquals(originalFile, preserved(root).single().readBytes())
+            }
+        }
+    }
+
+    @Test
+    fun incrementalClear_missingIndexedPrefixIsExpectedAndNotReported() = withRoot { root ->
+        val parts = seed(root)
+        val reports = mutableListOf<String>()
+        val interrupted = open(root, reports::add)
+        configure(interrupted)
+        val oldIndexes = indexes(root).associate { it.name to it.readBytes() }
+        val step = interrupted.clearOneChunk()
+        assertFalse(step.complete)
+        assertEquals(parts.first().size.toLong(), step.removedPayloadBytes)
+        assertFalse(chunk(root, 0).exists())
+        assertFalse(File(root, "retired/0").exists())
+        oldIndexes.forEach { (name, bytes) -> assertArrayEquals(bytes, File(root, name).readBytes()) }
+
+        // Do not close/checkpoint the interrupted store: Clear has legitimately removed
+        // both bytes and marker, while the still-valid index continues to name that chunk.
+        open(root, reports::add).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(join(parts.drop(1)), readAll(recovered))
+        }
+        assertTrue(reports.isEmpty())
+        assertTrue(preserved(root).isEmpty())
+    }
+
+    @Test
+    fun deferredOneShotShrink_missingIndexedSuffixIsExpectedAndNotReported() = withRoot { root ->
+        val parts = seed(root, overwriteOldest = false)
+        val reports = mutableListOf<String>()
+        val interrupted = open(root, overwriteOldest = false, onRecovery = reports::add)
+        configure(interrupted)
+        val oldIndexes = indexes(root).associate { it.name to it.readBytes() }
+        interrupted.configure(RetentionMode.SIZE, parts.first().size.toLong(), 8_000, 1,
+            deferRetentionCleanup = true)
+        val step = interrupted.performRetentionMaintenanceStep()
+        assertTrue(step.progressed)
+        assertTrue(step.needsMore)
+        assertFalse(chunk(root, 2).exists())
+        assertFalse(File(root, "retired/2").exists())
+        oldIndexes.forEach { (name, bytes) -> assertArrayEquals(bytes, File(root, name).readBytes()) }
+
+        open(root, overwriteOldest = false, onRecovery = reports::add).use { recovered ->
+            // Grow again to inspect exactly what survived the one completed retirement.
+            configure(recovered)
+            assertArrayEquals(join(parts.take(2)), readAll(recovered))
+        }
+        assertTrue(reports.isEmpty())
+        assertTrue(preserved(root).isEmpty())
+    }
+
+    @Test
+    fun clearedLeaseChunks_areNotReportedOrResurrectedWithOrWithoutIndexes() {
+        for (loseIndexes in listOf(false, true)) withRoot { root ->
+            val parts = seed(root)
+            val reports = mutableListOf<String>()
+            val interrupted = open(root, reports::add)
+            configure(interrupted)
+            val abandonedLease = requireNotNull(interrupted.acquireRange(0.0, interrupted.durationSeconds()))
+            interrupted.clear()
+            assertArrayEquals(join(parts), readStoreTestPcm16Mono8Khz(abandonedLease))
+            interrupted.close()
+            assertTrue(chunk(root, 0).exists())
+            assertTrue(File(root, "retired/0").isFile)
+            if (loseIndexes) deleteIndexes(root)
+
+            open(root, reports::add).use { recovered ->
+                configure(recovered)
+                assertFalse(recovered.hasData())
+            }
+            assertFalse(chunk(root, 0).exists())
+            assertTrue(reports.isEmpty())
+            assertTrue(preserved(root).isEmpty())
+            // As with real process death, the old in-memory lease must not run cleanup.
+        }
+    }
+
+    @Test
+    fun unindexedNewTail_isRecoveredWithoutReportingOrPreservation() = withRoot { root ->
+        val parts = seed(root)
+        val reports = mutableListOf<String>()
+        val interrupted = open(root, reports::add)
+        configure(interrupted)
+        val oldIndexes = indexes(root).associate { it.name to it.readBytes() }
+        val tail = ByteArray(320) { (it * 19 + 7).toByte() }
+        assertEquals(tail.size, interrupted.appendCapturedAt(tail, 0, tail.size, 4_000L))
+        interrupted.sealCaptureGap()
+        oldIndexes.forEach { (name, bytes) -> assertArrayEquals(bytes, File(root, name).readBytes()) }
+        open(root, reports::add).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(join(parts) + tail, readAll(recovered))
+        }
+        assertTrue(reports.isEmpty())
+        assertTrue(preserved(root).isEmpty())
+    }
+
+    private fun open(root: File, onRecovery: (String) -> Unit = {}) =
+        open(root, overwriteOldest = true, onRecovery = onRecovery)
+
+    private fun open(root: File, overwriteOldest: Boolean, onRecovery: (String) -> Unit) =
+        PersistentAudioChunkStore(root, legacyDirectory = null, overwriteOldest = overwriteOldest,
+            onUnexpectedRecovery = onRecovery)
+
+    private fun configure(store: PersistentAudioChunkStore) =
+        store.configure(RetentionMode.SIZE, 512 * 1024L, 8_000, 1)
+
+    private fun seed(root: File, overwriteOldest: Boolean = true): List<ByteArray> {
+        val parts = (0..2).map { id -> ByteArray(320) { (it * 29 + id * 47).toByte() } }
+        open(root, overwriteOldest, {}).use { store ->
+            configure(store)
+            parts.forEachIndexed { id, pcm ->
+                assertEquals(pcm.size, store.appendCapturedAt(pcm, 0, pcm.size, (id + 1) * 1_000L))
+                store.sealActiveChunk()
+            }
+        }
+        assertTrue((0..2).all { chunk(root, it).isFile })
+        return parts
+    }
+
+    private fun excludeFromIndexes(root: File, id: Int) {
+        for (file in indexes(root)) {
+            val original = file.readBytes()
+            val input = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(3, input.getInt(20))
+            val records = (0 until 3).filter { input.getInt(24 + it * 48) != id }
+            assertEquals(2, records.size)
+            val edited = ByteArray(24 + records.size * 48 + 4)
+            original.copyInto(edited, endIndex = 24)
+            records.forEachIndexed { position, old ->
+                original.copyInto(edited, 24 + position * 48, 24 + old * 48, 24 + (old + 1) * 48)
+            }
+            val output = ByteBuffer.wrap(edited).order(ByteOrder.LITTLE_ENDIAN)
+            output.putInt(20, records.size)
+            val crc = CRC32().apply { update(edited, 0, edited.size - 4) }
+            output.putInt(edited.size - 4, crc.value.toInt())
+            file.writeBytes(edited)
+        }
+    }
+
+    private fun indexes(root: File) = listOf(BUFFER_INDEX_A_FILE_NAME, BUFFER_INDEX_B_FILE_NAME)
+        .map { File(root, it) }.filter { it.isFile }
+
+    private fun deleteIndexes(root: File) = indexes(root).forEach { Files.delete(it.toPath()) }
+    private fun chunk(root: File, id: Int) = File(File(root, BUFFER_CHUNKS_FOLDER_NAME), id.toString())
+    private fun preserved(root: File) = File(root, "preserved").listFiles().orEmpty().toList()
+    private fun join(parts: List<ByteArray>) = parts.fold(byteArrayOf()) { result, part -> result + part }
+    private fun readAll(store: PersistentAudioChunkStore) =
+        requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use(::readStoreTestPcm16Mono8Khz)
+
+    private inline fun withRoot(block: (File) -> Unit) {
+        val root = Files.createTempDirectory("store-recovery-index-").toFile()
+        try { block(root) } finally { root.deleteRecursively() }
+    }
+}

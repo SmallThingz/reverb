@@ -45,11 +45,13 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         val captureStartedAtNanos: Long?, val endedAtMillis: Long,
     )
     class Fence internal constructor(
-        internal val owner: CapturePcmRing, val afterSequence: Long, val pauseAdmission: Boolean,
-        internal val waitForNativeReturn: Boolean,
+        internal val owner: CapturePcmRing, afterSequence: Long, val pauseAdmission: Boolean,
+        internal val waitForNativeReturn: Boolean, deferPause: Boolean,
     ) {
+        @Volatile var afterSequence = afterSequence
+            internal set
         internal var completed = false
-        internal var admissionPaused = pauseAdmission
+        internal var admissionPaused = pauseAdmission && !deferPause
     }
     data class Status(val terminal: Terminal?, val occupiedBytes: Int, val highWaterBytes: Int,
         val occupiedPackets: Int, val highWaterPackets: Int, val reading: Boolean, val fence: Boolean)
@@ -66,6 +68,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     private var writerTransferred = false
     private var fenceCount = 0
     private var pausedFences = 0
+    private var deferredPause: Fence? = null
     private var terminal: Terminal? = null
     private var forcedStopReleasePending = false
     private var exhaustion: IOException? = null
@@ -127,12 +130,36 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     }
 
     /** Only the intent phase of an exact Stop can exclude an outstanding native reservation. */
-    @Synchronized fun reserveFence(pauseAdmission: Boolean, waitForNativeReturn: Boolean = true): Fence {
+    @Synchronized fun reserveFence(
+        pauseAdmission: Boolean, waitForNativeReturn: Boolean = true,
+        deferPauseUntilPrefixDrained: Boolean = false,
+    ): Fence {
         check(fenceCount < 66)
         check(waitForNativeReturn || pauseAdmission)
+        require(!deferPauseUntilPrefixDrained || (pauseAdmission && waitForNativeReturn))
+        // A later control freezes the preceding deferred cutover BEFORE taking its own
+        // prefix. Otherwise that cutover could expand past this control's PCM boundary.
+        activateDeferredPause()
         fenceCount++
-        if (pauseAdmission) pausedFences++
-        return Fence(this, sequence, pauseAdmission, waitForNativeReturn)
+        val token = Fence(this, sequence, pauseAdmission, waitForNativeReturn, deferPauseUntilPrefixDrained)
+        if (deferPauseUntilPrefixDrained) deferredPause = token
+        else if (pauseAdmission) pausedFences++
+        return token
+    }
+
+    /** The head keeps its ticket while any reads admitted during its older prefix drain settle. */
+    @Synchronized fun prepareFenceForExecution(token: Fence): Boolean {
+        if (!prefixDrained(token)) return false
+        if (deferredPause === token) activateDeferredPause()
+        return prefixDrained(token)
+    }
+
+    private fun activateDeferredPause() {
+        val token = deferredPause ?: return
+        deferredPause = null // Activation is once-only, even after the executing owner releases its pause.
+        token.afterSequence = sequence
+        token.admissionPaused = true
+        pausedFences++
     }
     @Synchronized fun reserveStopFence(onlyIfReading: Boolean): Fence =
         reserveFence(pauseAdmission = true, waitForNativeReturn = onlyIfReading && reading == null)
@@ -193,6 +220,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     @Synchronized fun completeFence(token: Fence) {
         require(token.owner === this && !token.completed)
         token.completed = true
+        if (deferredPause === token) deferredPause = null
         fenceCount--
         if (token.admissionPaused) pausedFences--
         check(fenceCount >= 0 && pausedFences >= 0)
@@ -200,7 +228,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     /** Keep the control's FIFO ownership while releasing only its native-admission pause. */
     @Synchronized fun releaseFencePause(token: Fence) {
         require(token.owner === this && !token.completed)
-        check(prefixDrained(token))
+        check(prefixDrained(token) && deferredPause !== token)
         if (token.admissionPaused) {
             token.admissionPaused = false
             pausedFences--

@@ -2470,6 +2470,7 @@ internal class PersistentAudioChunkStore internal constructor(
         // than delete; intentional retention cleanup only destroys chunks while the store is live.
         for (stale in scanned.values) {
             preserveUnrecognizedChunkLocked(stale.file, "stale-index")
+            onUnexpectedRecovery("Recovered index-excluded audio chunk ${stale.id}")
         }
 
         // Preservation is complete before publishing the timeline and its counters.

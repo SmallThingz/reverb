@@ -1834,7 +1834,7 @@ open class ReverbService : Service() {
         if (serviceDestroying || generation != listeningCommandGeneration.get() || state != STATE_LISTENING || !isListeningEnabled()) return
         lastDurabilitySyncRequestNanos = System.nanoTime()
         publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
-        startQueuedCapture()
+        if (!startQueuedCapture()) return
         activateCapturePolicyObservation(record)
     }
 
@@ -3251,7 +3251,9 @@ open class ReverbService : Service() {
                 }
             }
 
-            val posted = postCaptureWork(pauseInput = true, onRejected = { finishSettingsRuntimeLifetime() }) post@ {
+            // Drain the older prefix before pausing; a later control freezes this boundary early.
+            val posted = postCaptureWork(pauseInput = true, deferPauseUntilPrefixDrained = true,
+                onRejected = { finishSettingsRuntimeLifetime() }) post@ {
                 try {
                     applyConfiguredPreferencesOnAudioThread(retentionPublication)
                 } catch (error: Exception) {
@@ -4000,11 +4002,14 @@ open class ReverbService : Service() {
         stop: CaptureIoCoordinator.StopFence? = null,
         failCaptureOnFull: Boolean = true,
         onRejected: () -> Unit = {},
+        deferPauseUntilPrefixDrained: Boolean = false,
         work: () -> Unit,
     ): Boolean {
         if (!::captureIo.isInitialized) return audioHandler.post(work)
         val admission = captureIo.post(pauseInput, allowTerminal = true,
-            terminalClose = terminalClose, stop = stop, rejected = onRejected, work = work)
+            terminalClose = terminalClose, stop = stop,
+            deferPauseUntilPrefixDrained = deferPauseUntilPrefixDrained,
+            rejected = onRejected, work = work)
         if (admission == CaptureControlMailbox.Admission.DISPATCH_FAILED && terminalClose) {
             return captureIo.postTerminalAfterDispatchFailure(onRejected)
         }
@@ -4050,9 +4055,9 @@ open class ReverbService : Service() {
         }
     }
 
-    private fun startQueuedCapture() {
-        val record = audioRecord ?: return
-        if (captureIo.currentInput()?.record === record) { captureIo.resumeInput(); return }
+    private fun startQueuedCapture(): Boolean {
+        val record = audioRecord ?: return false
+        if (captureIo.currentInput()?.record === record) { captureIo.resumeInput(); return true }
         val storage = checkNotNull(preparedCaptureStorage)
         preparedCaptureStorage = null
         val release = audioRecordReleaseGeneration.get()
@@ -4083,11 +4088,12 @@ open class ReverbService : Service() {
         ) } catch (error: Exception) {
             failListeningOnAudioThread(getString(R.string.audio_input_init_failed), error,
                 listeningCommandGeneration.get())
-            return
+            return false
         }
         publishCaptureIngress()
         captureCommandAdmissionFailed.set(false)
         captureIo.resumeInput()
+        return true
     }
 
     private fun consumeQueuedCapture(input: CaptureIoCoordinator.Input, packet: CapturePcmRing.Packet, bytes: ByteArray) {
@@ -4251,7 +4257,7 @@ open class ReverbService : Service() {
                 return false
             }
             lastDurabilitySyncRequestNanos = System.nanoTime()
-            startQueuedCapture()
+            if (!startQueuedCapture()) return false
             activateCapturePolicyObservation(record)
             true
         } catch (error: Exception) {

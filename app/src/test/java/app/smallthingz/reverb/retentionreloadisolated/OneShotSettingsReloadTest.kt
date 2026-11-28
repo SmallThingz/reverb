@@ -133,12 +133,26 @@ class OneShotSettingsReloadTest {
             assertEquals(1L, fixture.input.resumedReadEntered.count)
             assertEquals("Settings journal publication", beforeSave + 1, JournalHostIoShadow.directorySyncAttempts)
 
-            // The first packet has already opened the One-shot chunk. The held packet can
-            // append to it without creating a directory entry while this fault is armed.
-            JournalHostIoShadow.failDirectorySyncs = 1
-            fixture.input.returnHeldRead.countDown()
-            fixture.awaitWriter("Settings runtime reload did not complete") { !lifetime.isActive() }
-            assertEquals("Reload consumed the injected directory failure", 1, JournalHostIoShadow.failDirectorySyncs)
+            // Deferred Settings pause may admit another read while the held packet drains.
+            // Park the fixture reader after read 2 acknowledges its lease, before read 3 can
+            // block on teardown. Front-of-queue also precedes any read the writer already queued.
+            val readerParked = CountDownLatch(1)
+            val resumeReader = CountDownLatch(1)
+            try {
+                check(original.handler.postAtFrontOfQueue {
+                    readerParked.countDown()
+                    check(resumeReader.await(30, TimeUnit.SECONDS)) { "Fixture never resumed the parked reader" }
+                }) { "Native reader rejected the fixture park" }
+                // The first packet already opened the chunk; the held packet only appends.
+                JournalHostIoShadow.failDirectorySyncs = 1
+                fixture.input.returnHeldRead.countDown()
+                readerParked.awaitOrFail("Native reader did not park after the held read")
+                fixture.awaitWriter("Settings runtime reload did not complete") { !lifetime.isActive() }
+                assertEquals("Reload consumed the injected directory failure", 1, JournalHostIoShadow.failDirectorySyncs)
+                assertEquals("Settings save and live reload together", beforeSave + 1, JournalHostIoShadow.directorySyncAttempts)
+            } finally {
+                resumeReader.countDown()
+            }
             fixture.input.resumedReadEntered.awaitOrFail("Original One-shot input did not resume after Settings reload")
             fixture.fenceWriter()
             assertSame(original, captureIo.currentInput())

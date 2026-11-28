@@ -249,6 +249,116 @@ class CapturePcmRingTest {
         assertFalse(q.status().fence)
     }
 
+    @Test fun deferredPauseKeepsReadsFlowingUntilOriginalWriterPrefixDrains() {
+        val q = ring()
+        append(q, byteArrayOf(1, 2))
+        val writer = requireNotNull(q.poll())
+        q.transferToWriter(writer, ByteArray(2))
+        val settings = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        append(q, byteArrayOf(3, 4))
+        val native = requireNotNull(q.reserve(identity(), 8))
+        assertFalse(q.prepareFenceForExecution(settings))
+        assertNull(q.status().terminal)
+        q.completePacket(writer)
+
+        assertFalse(q.prepareFenceForExecution(settings))
+        assertEquals(native.sequence, settings.afterSequence)
+        assertNull(q.reserve(identity(), 8))
+        assertArrayEquals(byteArrayOf(3, 4), consume(q))
+        assertFalse(q.prepareFenceForExecution(settings))
+        assertTrue(q.complete(native, ByteBuffer.wrap(byteArrayOf(5, 6)), 2, 4, null, 5))
+        assertArrayEquals(byteArrayOf(5, 6), consume(q))
+        assertTrue(q.prepareFenceForExecution(settings))
+        q.releaseFencePause(settings)
+        append(q, byteArrayOf(7, 8))
+        assertTrue(q.prepareFenceForExecution(settings)) // Must never reactivate the released pause.
+        val resumed = requireNotNull(q.reserve(identity(), 2))
+        q.completeFence(settings)
+        assertTrue(q.complete(resumed, ByteBuffer.wrap(byteArrayOf(9, 10)), 2, 4, null, 5))
+        assertArrayEquals(byteArrayOf(7, 8), consume(q))
+        assertArrayEquals(byteArrayOf(9, 10), consume(q))
+        assertTrue(q.isDrained())
+    }
+
+    @Test fun laterSnapshotFreezesDeferredSettingsBeforeSamplingItsOwnPrefix() {
+        val q = ring()
+        append(q, byteArrayOf(1, 2))
+        val settings = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        val native = requireNotNull(q.reserve(identity(), 8))
+        val snapshot = q.reserveFence(false)
+        assertEquals(native.sequence, settings.afterSequence)
+        assertEquals(settings.afterSequence, snapshot.afterSequence)
+        assertNull(q.reserve(identity(), 2))
+        assertTrue(q.complete(native, ByteBuffer.wrap(byteArrayOf(3, 4)), 2, 4, null, 5))
+        assertArrayEquals(byteArrayOf(1, 2), consume(q))
+        assertFalse(q.prepareFenceForExecution(settings))
+        assertArrayEquals(byteArrayOf(3, 4), consume(q))
+        assertTrue(q.prepareFenceForExecution(settings))
+        q.releaseFencePause(settings)
+        append(q, byteArrayOf(5, 6))
+        q.completeFence(settings)
+        assertTrue(q.prepareFenceForExecution(snapshot))
+        assertNull(q.poll(snapshot.afterSequence)) // The snapshot cannot consume post-boundary PCM.
+        q.completeFence(snapshot)
+        assertArrayEquals(byteArrayOf(5, 6), consume(q))
+    }
+
+    @Test fun overlappingDeferredSettingsAndMandatoryPauseKeepIndependentOwnership() {
+        val q = ring()
+        val first = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        val second = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        assertNull(q.reserve(identity(), 2)) // Second admission activated first.
+        assertTrue(q.prepareFenceForExecution(first))
+        q.releaseFencePause(first)
+        append(q, byteArrayOf(1, 2))
+        val mandatory = q.reserveFence(true) // Freezes second before taking its own prefix.
+        q.completeFence(first)
+        assertNull(q.reserve(identity(), 2))
+        assertArrayEquals(byteArrayOf(1, 2), consume(q))
+        assertTrue(q.prepareFenceForExecution(second))
+        q.releaseFencePause(second)
+        q.completeFence(second)
+        assertNull(q.reserve(identity(), 2)) // Never release the mandatory owner's pause.
+        q.stop(false)
+        q.completeFence(mandatory)
+        assertNull(q.reserve(identity(), 2))
+        assertEquals(CapturePcmRing.Terminal.STOP, q.status().terminal)
+    }
+
+    @Test fun stopCanUnblockNativeReadIncludedByLaterAdmission() {
+        val q = ring()
+        append(q, byteArrayOf(1, 2))
+        val settings = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        val native = requireNotNull(q.reserve(identity(), 8))
+        val stop = q.reserveStopFence(onlyIfReading = false)
+        assertEquals(native.sequence, settings.afterSequence)
+        assertFalse(q.stopCanUnblockFence(stop, settings))
+        assertArrayEquals(byteArrayOf(1, 2), consume(q))
+        assertTrue(q.stopCanUnblockFence(stop, settings))
+        q.stop(false)
+        assertTrue(q.beginForcedStopRelease())
+        assertFalse(q.complete(native, ByteBuffer.allocate(8), 8, 4, null, 5))
+        assertFalse(q.prepareFenceForExecution(settings))
+        q.finishForcedStopRelease()
+        assertTrue(q.prepareFenceForExecution(settings))
+        assertFalse(q.fenceMayExecute(settings))
+        q.completeFence(stop)
+        q.completeFence(settings)
+        assertTrue(q.isDrained())
+    }
+
+    @Test fun retiringUnactivatedDeferredFenceDoesNotPauseReplacementWork() {
+        val q = ring()
+        val settings = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        q.completeFence(settings)
+        val snapshot = q.reserveFence(false)
+        append(q, byteArrayOf(1, 2))
+        assertTrue(q.prepareFenceForExecution(snapshot))
+        q.completeFence(snapshot)
+        assertArrayEquals(byteArrayOf(1, 2), consume(q))
+        assertFalse(q.status().fence)
+    }
+
     @Test fun earlyPauseReleaseNeverReleasesAnotherControlOrTerminalBoundary() {
         for (terminal in listOf(false, true)) {
             val q = ring()
