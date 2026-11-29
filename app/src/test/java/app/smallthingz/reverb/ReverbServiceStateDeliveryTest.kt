@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.app.Application
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
@@ -14,6 +15,9 @@ import android.system.Os
 import android.system.OsConstants
 import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -46,6 +50,227 @@ import org.robolectric.shadow.api.Shadow
 @Config(sdk = [35], application = Application::class, shadows = [ServiceStateOsShadow::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class ReverbServiceStateDeliveryTest {
+    @Test
+    fun commandCompletionRetainsLifetimeUntilQueuedStopTailFinishes() = withFixture { f ->
+        f.withHeldCheckpointDispatch { io, drain ->
+            val admission = CaptureCommandAdmission()
+            val order = mutableListOf<String>()
+            val completion = ReverbService::class.java.getDeclaredMethod(
+                "postCaptureCommandCompletion", Runnable::class.java).apply { isAccessible = true }
+            f.onAudio {
+                assertTrue(admission.submit(
+                    retainLifetime = { true },
+                    enqueue = { completion.invoke(f.service, it) as Boolean },
+                    // Execute the accepted command while coordinator dispatch remains held.
+                    enqueueCommand = { it.run(); true },
+                    onIdle = { order.add("idle"); Unit },
+                ) {
+                    order.add("command")
+                    assertEquals(CaptureControlMailbox.Admission.ACCEPTED, io.post(
+                        pauseInput = true, allowTerminal = true, stopDrainOwner = Any(),
+                        onFinished = {
+                            assertTrue("Stop retirement still owns the command", admission.isActive())
+                            order.add("tail-finished")
+                        },
+                        rejected = { error("Stop tail rejected") },
+                        work = {
+                            assertTrue("Stop work lost its command lifetime", admission.isActive())
+                            order.add("tail")
+                        }))
+                })
+            }
+            // A direct Handler completion would execute at this fence, overtaking the
+            // coordinator's accepted Stop tail. Its FIFO ticket must remain held instead.
+            f.onAudio { assertTrue(admission.isActive()); assertEquals(listOf("command"), order) }
+            drain()
+            f.onAudio {
+                assertFalse(admission.isActive())
+                assertEquals(listOf("command", "tail", "tail-finished", "idle"), order)
+            }
+        }
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun cancelledCalibrationCloseDoesNotInterruptCaptureWhenMailboxIsFull() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.CANCELLED_CLOSE) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun completedCalibrationCloseDoesNotInterruptCaptureWhenMailboxIsFull() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.COMPLETED_CLOSE) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun fullMailboxRefusesInitialHeldCalibrationWithoutInterruptingCapture() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.INITIAL_HELD) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun fullMailboxRefusesInitialTimedCalibrationWithoutInterruptingCapture() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.INITIAL_TIMED) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun fullMailboxRefusesLiveCalibrationControlWithoutInterruptingCapture() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.TIMED_CONVERSION) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun bindingHealthyCaptureDoesNotInterruptItWhenMailboxIsFull() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.UI_BIND) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun rebindingHealthyCaptureDoesNotInterruptItWhenMailboxIsFull() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.UI_REBIND) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun foregroundingHealthyCaptureDoesNotInterruptItWhenMailboxIsFull() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.UI_FOREGROUND) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun acceptedSamplingDispatchRejectionSettlesRequestBeforeTimeout() =
+        withFixture { it.exerciseSamplingDispatchRejection(SamplingRejectionState.RUNNING) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun acceptedSamplingDispatchRejectionPreservesCompletedPcm() =
+        withFixture { it.exerciseSamplingDispatchRejection(SamplingRejectionState.COMPLETE) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun acceptedSamplingDispatchRejectionPreservesPendingRecorderCleanup() =
+        withFixture { it.exerciseSamplingDispatchRejection(SamplingRejectionState.CLEANUP_PENDING) }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun refusedForegroundRetryRetainsEligibilityUntilAWorkTicketExecutes() =
+        withFixture { it.exerciseFullOptionalMailbox(OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY) }
+
+    private enum class SamplingRejectionState { RUNNING, COMPLETE, CLEANUP_PENDING }
+
+    private enum class OptionalCaptureAdmissionEntry {
+        CANCELLED_CLOSE, COMPLETED_CLOSE, INITIAL_HELD, INITIAL_TIMED, TIMED_CONVERSION,
+        UI_BIND, UI_REBIND, UI_FOREGROUND, UI_RETRY_ELIGIBILITY,
+    }
+
+    @Test
+    fun queuedMemoryPressureCoalescesCheckpointsAndRearmsAfterDrain() = withFixture { f ->
+        f.proveHealthyThenReset()
+        f.onAudio { f.one.sealActiveChunk(); f.loop.sealActiveChunk() }
+        val sourceBefore = f.loopingSourceBytes()
+        f.withHeldCheckpointDispatch { _, drain ->
+            val before = f.persistedIndexGenerations()
+            repeat(4) {
+                f.service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+                f.service.onLowMemory()
+            }
+            // No wall-clock timing: the coordinator's dispatch is held until the entire burst
+            // is admitted. There are no PCM writes or other store mutations between requests.
+            assertEquals(before, f.persistedIndexGenerations())
+            drain()
+            assertEquals("One two-store checkpoint must cover the queued pressure burst",
+                before.map { it + 1L }, f.persistedIndexGenerations())
+
+            f.service.onLowMemory()
+            drain()
+            assertEquals("A later pressure callback must acquire a fresh checkpoint",
+                before.map { it + 2L }, f.persistedIndexGenerations())
+            assertEquals(sourceBefore, f.loopingSourceBytes())
+            f.proveHealthyThenReset()
+        }
+    }
+
+    @Test
+    fun refusedMemoryPressureCheckpointCanBeRequestedAfterMailboxDrains() = withFixture { f ->
+        f.proveHealthyThenReset()
+        f.onAudio { f.one.sealActiveChunk(); f.loop.sealActiveChunk() }
+        f.withHeldCheckpointDispatch { io, drain ->
+            val before = f.persistedIndexGenerations()
+            val completed = AtomicInteger()
+            repeat(64) {
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED,
+                    io.post(pauseInput = false, rejected = { error("Lost admitted control") },
+                        work = { completed.incrementAndGet() }))
+            }
+            f.service.onLowMemory()
+            drain()
+            assertEquals(64, completed.get())
+            assertEquals(before, f.persistedIndexGenerations())
+
+            f.service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            drain()
+            assertEquals("Refusal must not strand the pending checkpoint flag",
+                before.map { it + 1L }, f.persistedIndexGenerations())
+            f.proveHealthyThenReset()
+        }
+    }
+
+    @Test
+    fun memoryPressureDuringCheckpointQueuesExactlyOneFollowupAndRearms() {
+        val gate = CheckpointSyncGate()
+        withFixture(loopMutableSlotSync = gate::sync) { f ->
+            f.proveHealthyThenReset()
+            // The ordinary fixture range reads finalize their source. Open a new active chunk
+            // so the checkpoint must cross the real mutable-header durability seam.
+            f.onAudio { assertEquals(2, f.loop.append(byteArrayOf(31, 32), 0, 2)) }
+            val before = f.persistedIndexGenerations()
+            val io = f.installLiveCheckpointCoordinator()
+            gate.arm()
+            var failure: Throwable? = null
+            try {
+                f.service.onLowMemory()
+                gate.awaitEntered()
+                repeat(4) {
+                    f.service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+                    f.service.onLowMemory()
+                }
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                gate.release()
+                try { f.awaitCheckpointControls(io) } catch (cleanup: Throwable) {
+                    val first = failure
+                    if (first == null) failure = cleanup else if (first !== cleanup) first.addSuppressed(cleanup)
+                }
+            }
+            failure?.let { throw it }
+            assertEquals("The running checkpoint must admit exactly one pressure followup",
+                before.map { it + 2L }, f.persistedIndexGenerations())
+            assertEquals("Both checkpoints must reach real header synchronization", 2, gate.armedSyncs.get())
+
+            f.service.onLowMemory()
+            f.awaitCheckpointControls(io)
+            assertEquals(before.map { it + 3L }, f.persistedIndexGenerations())
+            assertEquals(3, gate.armedSyncs.get())
+            f.onAudio {
+                requireNotNull(f.loop.acquireRange(0.0, f.loop.durationSeconds())).use { lease ->
+                    assertArrayEquals(ByteArray(512) { (it * 13 + 1).toByte() } + byteArrayOf(31, 32),
+                        readStoreTestPcm16Mono8Khz(lease))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun acceptedCheckpointDispatchRejectionReleasesPendingRequest() = withFixture { f ->
+        f.proveHealthyThenReset()
+        f.onAudio { f.one.sealActiveChunk(); f.loop.sealActiveChunk() }
+        val before = f.persistedIndexGenerations()
+        f.rejectAcceptedCheckpointDispatch()
+        assertEquals("Rejected accepted work must not checkpoint storage", before, f.persistedIndexGenerations())
+        f.withHeldCheckpointDispatch { _, drain ->
+            f.service.onLowMemory()
+            drain()
+            assertEquals("Accepted dispatch rejection must release pending ownership",
+                before.map { it + 1L }, f.persistedIndexGenerations())
+            f.proveHealthyThenReset()
+        }
+    }
+
     @Test
     fun cleanDurabilitySyncLeavesFullCaptureMailboxListening() = withFixture { f ->
         f.withFullCaptureMailbox { sync, _ ->
@@ -439,6 +664,23 @@ class ReverbServiceStateDeliveryTest {
         fun awaitFinished() { task.get(8, TimeUnit.SECONDS) }
     }
 
+    private class CheckpointSyncGate {
+        private val armed = AtomicBoolean()
+        private val entered = CountDownLatch(1)
+        private val released = CountDownLatch(1)
+        val armedSyncs = AtomicInteger()
+        fun arm() { check(armed.compareAndSet(false, true)) }
+        fun sync(fd: FileDescriptor) {
+            if (armed.get() && armedSyncs.incrementAndGet() == 1) {
+                entered.countDown()
+                check(released.await(8, TimeUnit.SECONDS)) { "Checkpoint sync gate timed out" }
+            }
+            fd.sync()
+        }
+        fun awaitEntered() { check(entered.await(8, TimeUnit.SECONDS)) { "Checkpoint never reached storage sync" } }
+        fun release() { released.countDown() }
+    }
+
     private class Fixture(val service: ReverbService, private val audio: Handler,
         val one: PersistentAudioChunkStore, val loop: PersistentAudioChunkStore) {
         var beforeStoreClose: () -> Unit = {}
@@ -452,6 +694,389 @@ class ReverbServiceStateDeliveryTest {
             originalContext = null
         }
         private fun contextBase() = ContextWrapper::class.java.getDeclaredField("mBase").apply { isAccessible = true }
+        fun exerciseSamplingDispatchRejection(terminal: SamplingRejectionState) {
+            org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication())
+                .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+            val writer = HandlerThread("sampling-admission-rejection")
+            writer.start()
+            val handler = Handler(writer.looper)
+            val pause = AudioPause(handler)
+            val rejectionEntered = CountDownLatch(1)
+            val allowRejection = CountDownLatch(1)
+            val dispatches = AtomicInteger()
+            val dispatchFailures = AtomicInteger()
+            val request = SilenceSampleRequest()
+            val io = CaptureIoCoordinator(handler,
+                onPacket = { _, _, _ -> error("Unexpected sampling PCM transport") },
+                onInputFailure = { _, error -> throw AssertionError(error) },
+                onWriterFailure = { throw AssertionError(it) },
+                onDispatchFailure = {
+                    dispatchFailures.incrementAndGet()
+                    rejectionEntered.countDown()
+                    check(allowRejection.await(8, TimeUnit.SECONDS)) { "Sampling rejection gate timed out" }
+                },
+                dispatchWriter = { work ->
+                    if (dispatches.incrementAndGet() == 1) handler.post(work) else false
+                },
+            )
+            fun awaitRejectionSettlement() {
+                val settled = CountDownLatch(1)
+                io.afterDispatchFailure { settled.countDown() }
+                check(settled.await(8, TimeUnit.SECONDS)) { "Sampling rejection callback did not settle" }
+            }
+            var failure: Throwable? = null
+            fun record(error: Throwable) {
+                val first = failure
+                if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+            }
+            try {
+                pause.awaitEntered()
+                setField("audioHandler", handler)
+                setField("captureIo", io)
+                // Timed sampling queues its nonpausing control wake before initial admission.
+                // Hold the writer until BOTH tickets are accepted, then execute only that wake.
+                // The next dispatch fails, so the accepted initial ticket must reject asynchronously.
+                service.sampleSilence(request)
+                assertEquals(1, dispatches.get())
+                pause.release()
+                pause.awaitFinished()
+                check(rejectionEntered.await(8, TimeUnit.SECONDS)) { "Sampling admission was not rejected" }
+                assertEquals(2, dispatches.get())
+                assertTrue("Admission rejection has not delivered yet", request.running())
+                if (terminal != SamplingRejectionState.RUNNING) {
+                    onAudio {
+                        if (terminal == SamplingRejectionState.CLEANUP_PENDING) request.deferCompletionUntilRecorderCleanup()
+                        val pcm = ByteArray(8_000 * 4 * 2)
+                        request.accept(pcm, 0, pcm.size, 8_000, 1, PcmSampleFormat.PCM_16)
+                    }
+                }
+                val sampled = request.state.value
+                if (terminal == SamplingRejectionState.COMPLETE) assertTrue(sampled.complete)
+                if (terminal == SamplingRejectionState.CLEANUP_PENDING) assertTrue(sampled.awaitingRecorderCleanup)
+                assertTrue("No timer expiry may explain this terminal result", request.remainingTimeoutMillis() > 0L)
+                allowRejection.countDown()
+                awaitRejectionSettlement()
+                assertEquals(1, dispatchFailures.get())
+                if (terminal == SamplingRejectionState.RUNNING) {
+                    assertEquals(service.getString(R.string.silence_sample_failed), request.state.value.error)
+                    assertFalse(request.awaitingResult())
+                } else {
+                    assertEquals("A late admission rejection must not revoke finished PCM", sampled, request.state.value)
+                    if (terminal == SamplingRejectionState.CLEANUP_PENDING) {
+                        request.completeRecorderCleanup()
+                        assertTrue(request.state.value.complete)
+                        assertEquals(null, request.state.value.error)
+                    }
+                }
+                assertTrue(request.remainingTimeoutMillis() > 0L)
+            } catch (error: Throwable) {
+                record(error)
+            } finally {
+                allowRejection.countDown()
+                pause.release()
+                io.closeAdmission()
+                try {
+                    writer.quitSafely()
+                    writer.join(8_000)
+                    check(!writer.isAlive) { "Sampling rejection writer did not terminate" }
+                    if (dispatches.get() >= 2) awaitRejectionSettlement()
+                } catch (cleanup: Throwable) { record(cleanup) }
+                // No native input or store operation was admitted on this isolated writer.
+                setField("audioHandler", audio)
+                try { request.cancel() } catch (cleanup: Throwable) { record(cleanup) }
+                try { ShadowLooper.idleMainLooper() } catch (cleanup: Throwable) { record(cleanup) }
+            }
+            failure?.let { throw it }
+        }
+        fun exerciseFullOptionalMailbox(entry: OptionalCaptureAdmissionEntry) {
+            org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication())
+                .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+            val pendingDrain = AtomicReference<Runnable>()
+            val completedControls = AtomicInteger()
+            val inputStops = AtomicInteger()
+            val inputReleases = AtomicInteger()
+            val input = object : CaptureAudioInput {
+                override val state = android.media.AudioRecord.STATE_INITIALIZED
+                override val recordingState = android.media.AudioRecord.RECORDSTATE_RECORDING
+                override fun startRecording() = error("Calibration must borrow the running input")
+                override fun read(buffer: ByteBuffer, sizeInBytes: Int, readMode: Int): Int =
+                    error("This admission fixture supplies PCM explicitly")
+                override fun stop() { inputStops.incrementAndGet() }
+                override fun release() { inputReleases.incrementAndGet() }
+            }
+            val io = CaptureIoCoordinator(audio,
+                onPacket = { _, _, _ -> error("Unexpected queued PCM") },
+                onInputFailure = { _, error -> throw AssertionError(error) },
+                onWriterFailure = { throw AssertionError(it) },
+                onDispatchFailure = { throw AssertionError(it) },
+                dispatchWriter = { pendingDrain.compareAndSet(null, it) },
+            )
+            fun field(name: String) = ReverbService::class.java.getDeclaredField(name).apply { isAccessible = true }
+            val continuity = field("captureContinuityGeneration").get(service) as java.util.concurrent.atomic.AtomicLong
+            val beforeContinuity = continuity.get()
+            val command = field("listeningCommandGeneration").get(service) as java.util.concurrent.atomic.AtomicLong
+            val beforeCommand = command.get()
+            val scope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")
+                .apply { isAccessible = true }.get(RecordingIncidentStore) as CoroutineScope
+            val incidentOwner = requireNotNull(scope.coroutineContext[Job])
+            val priorJobs = incidentOwner.children.toSet()
+            val priorFeedbackIds = AppFeedbackCenter.events.value.map { it.id }.toSet()
+            val sampling = entry != OptionalCaptureAdmissionEntry.UI_BIND && entry != OptionalCaptureAdmissionEntry.UI_REBIND &&
+                entry != OptionalCaptureAdmissionEntry.UI_FOREGROUND && entry != OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY
+            val retryGate = field("foregroundCaptureRetryGate").get(service) as ForegroundCaptureRetryGate
+            val retryOwner = Any()
+            val foregroundStarts = AtomicInteger()
+            val initial = entry == OptionalCaptureAdmissionEntry.INITIAL_HELD || entry == OptionalCaptureAdmissionEntry.INITIAL_TIMED
+            val request = SilenceSampleRequest(held = entry != OptionalCaptureAdmissionEntry.COMPLETED_CLOSE &&
+                entry != OptionalCaptureAdmissionEntry.INITIAL_TIMED)
+            // Exercise the real sampler close/cancel path. Service admission is called directly;
+            // Android binding delivery itself is outside this fixture's ownership.
+            val sampler = SilenceSampleOwner(service, request = request)
+            fun drain() = onAudio {
+                repeat(70) { pendingDrain.getAndSet(null)?.run() }
+                check(pendingDrain.get() == null) { "Sampling admission controls did not settle" }
+            }
+            var failure: Throwable? = null
+            fun record(error: Throwable) {
+                val first = failure
+                if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+            }
+            var filled = false
+            try {
+                setField("captureIo", io)
+                setField("captureStoresAdmitted", true)
+                setField("state", ReverbService.STATE_LISTENING)
+                setField("durableListeningIntentEnabled", true)
+                setField("foregroundServiceTypes", ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                setField("audioRecord", input)
+                setField("configuredCaptureSnapshot", service.getConfigurationSnapshot())
+                if (entry == OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY) {
+                    retryGate.startFailed(foregroundAtAttempt = false)
+                    setField("foregroundStartBlocked", true)
+                    setField("foregroundServiceTimedOut", true)
+                    setField("state", ReverbService.STATE_PAUSED)
+                    setField("audioRecord", null)
+                    val prior = contextBase().get(service) as Context
+                    originalContext = prior
+                    contextBase().set(service, object : ContextWrapper(prior) {
+                        override fun startForegroundService(intent: Intent): ComponentName {
+                            foregroundStarts.incrementAndGet()
+                            return ComponentName(service, ReverbService::class.java)
+                        }
+                    })
+                }
+                if (sampling && !initial) {
+                    service.sampleSilence(request)
+                    drain()
+                    assertTrue("Calibration must be admitted before capacity is filled", request.running())
+                    assertTrue(field("silenceSampleRequest").get(service) === request)
+                }
+                repeat(64) {
+                    assertEquals(CaptureControlMailbox.Admission.ACCEPTED,
+                        io.post(pauseInput = false, rejected = { error("Lost admitted filler") },
+                            work = { completedControls.incrementAndGet() }))
+                }
+                filled = true
+                assertEquals(CaptureControlMailbox.Admission.FULL,
+                    io.post(pauseInput = false, rejected = {}, work = { error("Mailbox was not full") }))
+                when (entry) {
+                    OptionalCaptureAdmissionEntry.CANCELLED_CLOSE -> {
+                        request.cancel()
+                        sampler.close()
+                    }
+                    OptionalCaptureAdmissionEntry.COMPLETED_CLOSE -> {
+                        onAudio {
+                            val bytes = ByteArray(8_000 * 4 * 2)
+                            request.accept(bytes, 0, bytes.size, 8_000, 1, PcmSampleFormat.PCM_16)
+                        }
+                        assertTrue("Borrowed sampling must complete without releasing capture", request.state.value.complete)
+                        sampler.close()
+                    }
+                    OptionalCaptureAdmissionEntry.INITIAL_HELD, OptionalCaptureAdmissionEntry.INITIAL_TIMED ->
+                        service.sampleSilence(request)
+                    OptionalCaptureAdmissionEntry.TIMED_CONVERSION -> request.useTimedSample()
+                    OptionalCaptureAdmissionEntry.UI_BIND -> service.onBind(Intent(service, ReverbService::class.java))
+                    OptionalCaptureAdmissionEntry.UI_REBIND -> service.onRebind(Intent(service, ReverbService::class.java))
+                    OptionalCaptureAdmissionEntry.UI_FOREGROUND -> service.setAppUiForeground(Any(), true)
+                    OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY -> {
+                        service.setAppUiForeground(retryOwner, true)
+                        assertTrue("A refused observation must not spend retry eligibility", retryGate.retryAvailable)
+                        assertTrue(field("foregroundStartBlocked").getBoolean(service))
+                        assertTrue(field("foregroundServiceTimedOut").getBoolean(service))
+                        assertFalse(field("persistenceFailureBlocked").getBoolean(service))
+                        assertEquals(0, foregroundStarts.get())
+                        drain()
+                        assertEquals(64, completedControls.get())
+                        service.setAppUiForeground(retryOwner, false)
+                        service.setAppUiForeground(retryOwner, true)
+                        assertTrue("Admission alone must not spend retry eligibility", retryGate.retryAvailable)
+                        assertTrue(field("foregroundStartBlocked").getBoolean(service))
+                        assertTrue(field("foregroundServiceTimedOut").getBoolean(service))
+                        assertEquals(0, foregroundStarts.get())
+                        drain()
+                        assertFalse("Only the accepted audio callback consumes the retry", retryGate.retryAvailable)
+                        assertFalse(field("foregroundStartBlocked").getBoolean(service))
+                        assertFalse(field("foregroundServiceTimedOut").getBoolean(service))
+                        assertEquals("Accepted retry reaches the platform handoff without opening input", 1, foregroundStarts.get())
+                    }
+                }
+                assertEquals("Optional UI/calibration work must never pause healthy capture on a full queue",
+                    ReverbService.STATE_LISTENING, field("state").getInt(service))
+                assertFalse(field("persistenceFailureBlocked").getBoolean(service))
+                assertFalse((field("captureCommandAdmissionFailed").get(service) as AtomicBoolean).get())
+                assertEquals(beforeContinuity, continuity.get())
+                assertEquals(beforeCommand, command.get())
+                assertEquals(0, inputStops.get())
+                assertEquals(0, inputReleases.get())
+                if (sampling) {
+                    assertFalse("Refusal/close must settle calibration immediately", request.awaitingResult())
+                    if (entry == OptionalCaptureAdmissionEntry.CANCELLED_CLOSE || entry == OptionalCaptureAdmissionEntry.COMPLETED_CLOSE) {
+                        assertTrue(request.state.value.cancelled)
+                        assertEquals(null, request.state.value.error)
+                    } else {
+                        assertFalse(request.state.value.cancelled)
+                        assertTrue("A live optional refusal needs a terminal request error", request.state.value.error != null)
+                    }
+                }
+                assertEquals(priorFeedbackIds, AppFeedbackCenter.events.value.map { it.id }.toSet())
+            } catch (error: Throwable) {
+                record(error)
+            } finally {
+                // Red paths may own the reserved emergency ticket and asynchronous incident work.
+                // Close admission before cancellation; drain those exact owners before store close.
+                setField("serviceDestroying", true)
+                io.closeAdmission()
+                try { sampler.close() } catch (cleanup: Throwable) { record(cleanup) }
+                var drained = false
+                try {
+                    drain()
+                    if (filled) assertEquals(64, completedControls.get())
+                    drained = true
+                } catch (cleanup: Throwable) { record(cleanup) }
+                if (drained) {
+                    setField("audioRecord", null)
+                    setField("silenceSampleRequest", null)
+                    try { ShadowLooper.idleMainLooper() } catch (cleanup: Throwable) { record(cleanup) }
+                    var incidentsDrained = false
+                    try {
+                        runBlocking { withTimeout(8_000) { (incidentOwner.children.toSet() - priorJobs).forEach { it.join() } } }
+                        incidentsDrained = true
+                    } catch (cleanup: Throwable) { record(cleanup) }
+                    if (incidentsDrained) {
+                        AppFeedbackCenter.events.value.filter { it.id !in priorFeedbackIds }
+                            .forEach { AppFeedbackCenter.acknowledge(it.id) }
+                    }
+                } else {
+                    beforeStoreClose = { error("Sampling fixture still owns unsettled controls; preserve storage") }
+                }
+            }
+            failure?.let { throw it }
+        }
+        fun installLiveCheckpointCoordinator(): CaptureIoCoordinator {
+            val io = CaptureIoCoordinator(audio,
+                onPacket = { _, _, _ -> error("Unexpected PCM in checkpoint test") },
+                onInputFailure = { _, error -> throw AssertionError(error) },
+                onWriterFailure = { throw AssertionError(it) },
+                onDispatchFailure = { throw AssertionError(it) },
+            )
+            setField("captureIo", io)
+            setField("captureStoresAdmitted", true)
+            return io
+        }
+        fun awaitCheckpointControls(io: CaptureIoCoordinator) {
+            val settled = CountDownLatch(1)
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED,
+                io.post(pauseInput = false, rejected = { error("Checkpoint sentinel rejected") },
+                    work = { settled.countDown() }))
+            check(settled.await(8, TimeUnit.SECONDS)) { "Checkpoint controls did not reach their FIFO sentinel" }
+            onAudio { } // The sentinel's ticket retirement completes before this writer fence.
+        }
+        fun rejectAcceptedCheckpointDispatch() {
+            // A rejected coordinator quits its writer. Isolate that owner so the fixture's
+            // healthy storage writer remains available for the next request and terminal cleanup.
+            val rejectedWriter = HandlerThread("checkpoint-rejected-dispatch")
+            rejectedWriter.start()
+            val dispatches = AtomicInteger()
+            val failures = AtomicInteger()
+            val io = CaptureIoCoordinator(Handler(rejectedWriter.looper),
+                onPacket = { _, _, _ -> error("Unexpected PCM in rejected checkpoint") },
+                onInputFailure = { _, error -> throw AssertionError(error) },
+                onWriterFailure = { throw AssertionError(it) },
+                onDispatchFailure = { failures.incrementAndGet() },
+                dispatchWriter = { dispatches.incrementAndGet(); false },
+            )
+            var failure: Throwable? = null
+            try {
+                setField("captureIo", io)
+                setField("captureStoresAdmitted", true)
+                // CaptureIo.post returns ACCEPTED even when dispatch of that admitted ticket
+                // fails; its asynchronous rejected callback owns settlement, not !posted.
+                service.onLowMemory()
+                assertEquals(1, dispatches.get())
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                try {
+                    if (dispatches.get() > 0) {
+                        val settled = CountDownLatch(1)
+                        io.afterDispatchFailure { settled.countDown() }
+                        check(settled.await(8, TimeUnit.SECONDS)) { "Accepted rejection did not settle" }
+                    }
+                } catch (cleanup: Throwable) {
+                    val first = failure
+                    if (first == null) failure = cleanup else if (first !== cleanup) first.addSuppressed(cleanup)
+                }
+                try {
+                    rejectedWriter.quitSafely()
+                    rejectedWriter.join(8_000)
+                    check(!rejectedWriter.isAlive) { "Rejected checkpoint writer did not terminate" }
+                } catch (cleanup: Throwable) {
+                    val first = failure
+                    if (first == null) failure = cleanup else if (first !== cleanup) first.addSuppressed(cleanup)
+                }
+            }
+            failure?.let { throw it }
+            assertEquals(1, failures.get())
+        }
+        fun persistedIndexGenerations(): List<Long> = onAudio {
+            val root = requireNotNull(ServiceStateOsShadow.fixtureRoot)
+            listOf("one", "loop").map { directory ->
+                listOf(BUFFER_INDEX_A_FILE_NAME, BUFFER_INDEX_B_FILE_NAME).mapNotNull { name ->
+                    val file = root.resolve(directory).resolve(name).toFile()
+                    if (!file.exists()) null else {
+                        val bytes = file.readBytes()
+                        check(bytes.size >= 24) { "Truncated fixture index: $file" }
+                        // Read the persisted index sequence, not a Service scheduling counter.
+                        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getLong(8)
+                    }
+                }.maxOrNull() ?: error("Missing fixture index for $directory")
+            }
+        }
+        fun withHeldCheckpointDispatch(body: (io: CaptureIoCoordinator, drain: () -> Unit) -> Unit) {
+            val pendingDrain = AtomicReference<Runnable>()
+            val io = CaptureIoCoordinator(audio,
+                onPacket = { _, _, _ -> error("Unexpected PCM in stopped checkpoint test") },
+                onInputFailure = { _, error -> throw AssertionError(error) },
+                onWriterFailure = { throw AssertionError(it) },
+                onDispatchFailure = { throw AssertionError(it) },
+                dispatchWriter = { pendingDrain.compareAndSet(null, it) },
+            )
+            setField("captureIo", io)
+            setField("captureStoresAdmitted", true)
+            val drain = {
+                onAudio {
+                    repeat(65) { pendingDrain.getAndSet(null)?.run() }
+                    check(pendingDrain.get() == null) { "Checkpoint controls did not settle" }
+                }
+            }
+            try { body(io, drain) } catch (error: Throwable) {
+                try { drain() } catch (cleanup: Throwable) {
+                    if (cleanup !== error) error.addSuppressed(cleanup)
+                }
+                throw error
+            }
+            drain()
+        }
         fun installSettingsLifetime(response: () -> ComponentName?): List<Intent> {
             val starts = mutableListOf<Intent>()
             val prior = contextBase().get(service) as Context
@@ -623,14 +1248,101 @@ class ReverbServiceStateDeliveryTest {
         }
     }
 
-    private fun withFixture(onLoopMaintenanceNeeded: () -> Unit = {}, body: (Fixture) -> Unit) {
+    @Test
+    fun acceptedCommandCompletionDispatchRejectionSettlesAfterCleanupExactlyOnce() = withFixture { f ->
+        // Dispatch failure owns/quits its writer; keep the fixture's storage writer healthy.
+        val writer = HandlerThread("command-completion-rejection")
+        writer.start()
+        val cleanupEntered = CountDownLatch(1)
+        val releaseCleanup = CountDownLatch(1)
+        val cleanupFinished = AtomicBoolean()
+        val dispatches = AtomicInteger()
+        val failures = AtomicInteger()
+        val commands = AtomicInteger()
+        val commandRejections = AtomicInteger()
+        val idle = AtomicInteger()
+        val admission = CaptureCommandAdmission()
+        val acceptedCompletion = AtomicReference<Runnable>()
+        val post = ReverbService::class.java.getDeclaredMethod(
+            "postCaptureCommandCompletion", Runnable::class.java).apply { isAccessible = true }
+        val io = CaptureIoCoordinator(Handler(writer.looper),
+            onPacket = { _, _, _ -> error("No input installed") },
+            onInputFailure = { _, error -> throw AssertionError(error) },
+            onWriterFailure = { throw AssertionError(it) },
+            onDispatchFailure = {
+                failures.incrementAndGet()
+                cleanupEntered.countDown()
+                check(releaseCleanup.await(8, TimeUnit.SECONDS)) { "Dispatch cleanup gate timed out" }
+                cleanupFinished.set(true)
+            },
+            dispatchWriter = { dispatches.incrementAndGet(); false },
+        )
+        var failure: Throwable? = null
+        fun attempt(work: () -> Unit) {
+            try { work() } catch (error: Throwable) {
+                val first = failure
+                if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+            }
+        }
+        try {
+            f.setField("captureIo", io)
+            f.onAudio {
+                assertTrue(admission.submit(
+                    retainLifetime = { true },
+                    enqueue = {
+                        acceptedCompletion.set(it)
+                        (post.invoke(f.service, it) as Boolean).also { accepted ->
+                            assertTrue("Dispatch failure follows accepted ownership", accepted)
+                        }
+                    },
+                    enqueueCommand = { it.run(); true },
+                    onIdle = {
+                        assertTrue("Completion overtook failed-writer cleanup", cleanupFinished.get())
+                        idle.incrementAndGet(); Unit
+                    },
+                    onRejected = { commandRejections.incrementAndGet(); Unit },
+                ) { commands.incrementAndGet() })
+            }
+            assertTrue(cleanupEntered.await(8, TimeUnit.SECONDS))
+            assertTrue(admission.isActive())
+            assertEquals(0, idle.get())
+            assertEquals(1, commands.get())
+        } catch (error: Throwable) {
+            failure = error
+        } finally {
+            releaseCleanup.countDown()
+            attempt {
+                if (dispatches.get() > 0) {
+                    val settled = CountDownLatch(1)
+                    io.afterDispatchFailure { settled.countDown() }
+                    check(settled.await(8, TimeUnit.SECONDS)) { "Command rejection did not settle" }
+                }
+            }
+            attempt { writer.quitSafely(); writer.join(8_000); check(!writer.isAlive) }
+            attempt { f.installLiveCheckpointCoordinator() }
+        }
+        failure?.let { throw it }
+        assertFalse(admission.isActive())
+        assertEquals(1, failures.get())
+        assertEquals(1, dispatches.get())
+        assertEquals(0, commandRejections.get())
+        assertEquals(1, idle.get())
+        // Late delivery cannot claim the already rejected completion a second time.
+        requireNotNull(acceptedCompletion.get()).run()
+        rejectCaptureCommandWork(requireNotNull(acceptedCompletion.get()))
+        assertEquals(1, idle.get())
+        assertFalse(admission.isActive())
+    }
+
+    private fun withFixture(onLoopMaintenanceNeeded: () -> Unit = {},
+        loopMutableSlotSync: (FileDescriptor) -> Unit = { it.sync() }, body: (Fixture) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
         check(ServiceStateOsShadow.fixtureRoot == null) { "Prior Service fixture still owns its OS shadow" }
         val root = Files.createTempDirectory(app.cacheDir.toPath(), "service-state-delivery-").toFile()
         ServiceStateOsShadow.fixtureRoot = root.toPath().toAbsolutePath().normalize()
         val one = PersistentAudioChunkStore(File(root, "one"), overwriteOldest = false, directorySync = {})
         val loop = PersistentAudioChunkStore(File(root, "loop"), directorySync = {},
-            onMaintenanceNeeded = onLoopMaintenanceNeeded)
+            onMaintenanceNeeded = onLoopMaintenanceNeeded, mutableSlotSync = loopMutableSlotSync)
         val thread = HandlerThread("service-state-test-audio")
         var fixture: Fixture? = null
         var failure: Throwable? = null

@@ -262,10 +262,13 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     @Synchronized fun status() = Status(terminal, outstandingBytes(), highWaterBytes,
         outstandingPackets(), highWaterPackets, reading != null, fenceCount != 0)
     @Synchronized fun exhaustionFailure() = if (terminal == Terminal.EXHAUSTED) exhaustion else null
+    // Native completion or the last pause release owns resumption. Capacity remains an
+    // admission check so a full ring still reports exhaustion instead of silently parking.
+    @Synchronized fun canScheduleRead(): Boolean = terminal == null && pausedFences == 0 && reading == null
     @Synchronized fun shouldRescheduleRead(): Boolean {
         if (terminal != null) return false
         check(reading == null) { "Native acknowledgement left its lease owned" }
-        return true
+        return pausedFences == 0
     }
     @Synchronized fun hasQueuedPackets(): Boolean = eventCount != 0
     @Synchronized fun isDrained() = reading == null && writing == null && eventCount == 0 && !forcedStopReleasePending

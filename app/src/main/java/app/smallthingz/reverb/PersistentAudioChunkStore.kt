@@ -2005,6 +2005,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val claim = File(chunksDirectory, ".reverb-$reason-${UUID.randomUUID()}.pending")
         var moved = false
         try {
+            invalidateChunkHeaderCache(file)
             Files.move(file.toPath(), claim.toPath(), StandardCopyOption.ATOMIC_MOVE)
             moved = true
             val durabilityFailure = try {
@@ -2281,6 +2282,7 @@ internal class PersistentAudioChunkStore internal constructor(
         pendingRecoveryPreservationCommit = PendingRecoveryPreservationCommit(file, movedTarget, originalIdentity)
         var moveFailure: Exception? = null
         try {
+            invalidateChunkHeaderCache(file)
             preservationMove(file, movedTarget)
         } catch (error: Exception) {
             moveFailure = error
@@ -3088,6 +3090,7 @@ internal class PersistentAudioChunkStore internal constructor(
             closing.close()
             val replacementFileDigest = FileInputStream(temp).use(::sha256)
             try {
+                invalidateChunkHeaderCache(record.file)
                 atomicChunkReplace(temp, record.file)
             } catch (moveError: Exception) {
                 val observedTarget = runCatching { FileInputStream(record.file).use(::sha256) }.getOrNull()
@@ -3528,6 +3531,8 @@ internal class PersistentAudioChunkStore internal constructor(
             return false
         }
         val claim = pendingClaim.file
+        invalidateChunkHeaderCache(claim)
+        invalidateChunkHeaderCache(File(chunksDirectory, record.id.toString()))
         when (storagePathState(claim)) {
             StoragePathState.MISSING -> {
                 val absenceDurable = try {
@@ -3846,6 +3851,12 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     private data class CachedChunkHeader(val stamp: ChunkHeaderStamp, val snapshot: ChunkHeaderSnapshot)
+
+    /** A failed mutation may lose a cache hit, never storage or retirement authority. */
+    private fun invalidateChunkHeaderCache(file: File) {
+        val key = file.absolutePath
+        synchronized(chunkHeaderCache) { chunkHeaderCache.remove(key) }
+    }
 
     // Destructive verification deliberately bypasses the startup cache.
     private fun readChunkHeader(file: File): ParsedHeader? =

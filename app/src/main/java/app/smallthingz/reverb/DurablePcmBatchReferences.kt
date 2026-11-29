@@ -23,6 +23,11 @@ internal object DurablePcmBatchReferences {
     private val cache = LinkedHashMap<String, Cached>(16, 0.75f, true)
     private var cachedObjects = 0
 
+    /** Caller holds DurablePcmPins.mutationLock. */
+    fun invalidate(file: File) {
+        cache.remove(file.absolutePath)?.let { cachedObjects -= it.proofs.size }
+    }
+
     fun file(root: File, jobId: String): File {
         requireJobId(jobId)
         return File(root, "batch-$jobId")

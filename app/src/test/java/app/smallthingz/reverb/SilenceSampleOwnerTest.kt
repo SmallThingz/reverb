@@ -19,9 +19,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -44,6 +48,160 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class SilenceSampleOwnerTest {
+    @Test(timeout = 5_000)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest", "app.smallthingz.reverb.SilenceCalibrationKt"])
+    fun collectorIgnoresSelectedStartupTimeoutAfterFirstPcmExtendsDeadline() {
+        CollectorDeadlineFixture().use { fixture ->
+            fixture.dispatcher.drain()
+            assertEquals(1, fixture.starts)
+            val startupTimeout = fixture.dispatcher.onlyTimeout()
+            assertEquals(fixture.pressNanos + 3_250_000_000L, startupTimeout.atNanos)
+            // The timeout is due, but neither it nor the deadline-flow continuation
+            // has been delivered. First PCM wins before the collector's local decision.
+            fixture.dispatcher.advanceTo(startupTimeout.atNanos)
+            assertEquals(0L, fixture.request.remainingTimeoutMillis())
+            fixture.admitFirstPcm()
+            assertEquals(6_750L, fixture.request.remainingTimeoutMillis())
+            fixture.dispatcher.fire(startupTimeout)
+            fixture.dispatcher.drain()
+
+            assertNull("Expired startup continuation ignored the newly published deadline", fixture.failure)
+            assertFalse(fixture.job.isCompleted)
+            assertEquals(0, fixture.closes)
+            assertEquals(fixture.pressNanos + 10_250_000_000L, fixture.dispatcher.onlyTimeout().atNanos)
+
+            fixture.dispatcher.advanceTo(fixture.dispatcher.nowNanos + 4_000_000_000L)
+            val rest = ByteArray(8_000 * 4 * 2 - 16)
+            fixture.request.accept(rest, 0, rest.size, 8_000, 1, PcmSampleFormat.PCM_16,
+                readEndedAtNanos = fixture.dispatcher.nowNanos)
+            fixture.dispatcher.drain()
+            assertNull(fixture.failure)
+            assertTrue(fixture.job.isCompleted)
+            assertDigitalQuietResult(requireNotNull(fixture.result))
+            assertEquals(1, fixture.closes)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest", "app.smallthingz.reverb.SilenceCalibrationKt"])
+    fun collectorGenuineStartupExpiryStillTimesOutAndClosesOnce() {
+        CollectorDeadlineFixture().use { fixture ->
+            fixture.dispatcher.drain()
+            val timeout = fixture.dispatcher.onlyTimeout()
+            assertEquals(fixture.pressNanos + 3_250_000_000L, timeout.atNanos)
+            fixture.dispatcher.advanceTo(timeout.atNanos - 1_000_000L)
+            fixture.dispatcher.drain()
+            assertFalse(fixture.job.isCompleted)
+            assertEquals(0, fixture.closes)
+            fixture.dispatcher.advanceTo(timeout.atNanos)
+            fixture.dispatcher.fire(timeout)
+            fixture.dispatcher.drain()
+            assertTrue(fixture.failure is SilenceCalibrationTimedOut)
+            assertNull(fixture.result)
+            assertTrue(fixture.job.isCompleted)
+            assertEquals(1, fixture.closes)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest", "app.smallthingz.reverb.SilenceCalibrationKt"])
+    fun collectorFixedTimeoutDoesNotGainRequestExtensionOrGrace() {
+        CollectorDeadlineFixture(fixedTimeoutMillis = 100L).use { fixture ->
+            fixture.dispatcher.drain()
+            val timeout = fixture.dispatcher.onlyTimeout()
+            assertEquals(fixture.pressNanos + 100_000_000L, timeout.atNanos)
+            fixture.dispatcher.advanceTo(timeout.atNanos - 1_000_000L)
+            fixture.dispatcher.drain()
+            assertFalse(fixture.job.isCompleted)
+            fixture.dispatcher.advanceTo(timeout.atNanos)
+            fixture.admitFirstPcm()
+            assertEquals(9_900L, fixture.request.remainingTimeoutMillis())
+            fixture.dispatcher.fire(timeout)
+            fixture.dispatcher.drain()
+            assertTrue(fixture.failure is SilenceCalibrationTimedOut)
+            assertNull(fixture.result)
+            assertTrue(fixture.job.isCompleted)
+            assertEquals(1, fixture.closes)
+        }
+    }
+
+    private class CollectorDeadlineFixture(fixedTimeoutMillis: Long? = null) : java.io.Closeable {
+        val request = SilenceSampleRequest()
+        val pressNanos = request.deadlineNanos.value - 3_000_000_000L
+        val dispatcher = CollectorDeadlineDispatcher(pressNanos)
+        private val owner = Job()
+        var starts = 0
+        var closes = 0
+        var result: SilenceCalibrationResult? = null
+        var failure: Throwable? = null
+        val job = CoroutineScope(owner + dispatcher).launch {
+            try {
+                result = calibrateSilence({ object : SilenceSampler {
+                    override val request = this@CollectorDeadlineFixture.request
+                    override fun start() { starts++ }
+                    override fun close() { closes++; request.cancel() }
+                } }, {}, samplingTimeoutMillis = fixedTimeoutMillis)
+            } catch (error: Throwable) { failure = error }
+        }
+
+        fun admitFirstPcm() {
+            val bytes = ByteArray(16)
+            request.acceptCaptured(bytes, 0, bytes.size, 8_000, 1, PcmSampleFormat.PCM_16,
+                captureStartedAtNanos = dispatcher.nowNanos - 1_000_000L,
+                readEndedAtNanos = dispatcher.nowNanos)
+        }
+
+        override fun close() {
+            owner.cancel()
+            dispatcher.drain()
+            assertTrue("Collector must terminate even after the regression assertion fails", job.isCompleted)
+            assertFalse(owner.children.any())
+            assertEquals("Sampler cleanup must execute exactly once", 1, closes)
+            assertTrue(request.cancelled.get())
+            assertEquals(0, dispatcher.liveTimeoutCount())
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    private class CollectorDeadlineDispatcher(var nowNanos: Long) : CoroutineDispatcher(), Delay {
+        private val pending = java.util.ArrayDeque<Runnable>()
+        private val timeouts = mutableListOf<Timeout>()
+        class Timeout(val atNanos: Long, val block: Runnable) : DisposableHandle {
+            var disposed = false
+            var fired = false
+            override fun dispose() { disposed = true }
+        }
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) { pending.addLast(block) }
+        override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle =
+            Timeout(nowNanos + timeMillis * 1_000_000L, block).also { timeouts += it }
+        override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
+            throw AssertionError("Collector unexpectedly requested a suspending delay")
+        }
+
+        fun onlyTimeout(): Timeout = timeouts.filter { !it.disposed && !it.fired }.single()
+        fun liveTimeoutCount(): Int = timeouts.count { !it.disposed && !it.fired }
+        fun advanceTo(targetNanos: Long) {
+            val delta = targetNanos - nowNanos
+            require(delta >= 0L && delta % 1_000_000L == 0L)
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(delta, TimeUnit.NANOSECONDS)
+            nowNanos = targetNanos
+        }
+        fun fire(timeout: Timeout) {
+            check(nowNanos >= timeout.atNanos && !timeout.disposed && !timeout.fired)
+            timeout.fired = true
+            timeout.block.run()
+        }
+        fun drain() {
+            val deadline = HostTestDeadline(3_000)
+            var turns = 0
+            while (pending.isNotEmpty()) {
+                check(++turns <= 10_000 && deadline.hasTimeLeft()) { "Collector failed to reach runnable quiescence" }
+                pending.removeFirst().run()
+            }
+        }
+    }
+
     @Test(timeout = 5_000) fun completedPcmSurvivesBindingCallbacksBeforeCalibrationCollectsIt() = runBlocking {
         for (callback in Callback.entries) {
             val context = BindingContext()
@@ -255,6 +413,91 @@ class SilenceSampleOwnerTest {
             val completed = request.state.value
             request.completeRecorderCleanup()
             assertEquals(completed, request.state.value)
+        }
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun expiredStartupObservationCannotFailPcmThatExtendedTheDeadlineBeforeTimeoutPublication() {
+        for (held in listOf(false, true)) {
+            val request = SilenceSampleRequest(held = held)
+            val startupDeadline = request.deadlineNanos.value
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(3_000L, TimeUnit.MILLISECONDS)
+            assertEquals(0L, request.remainingTimeoutMillis())
+
+            // sampleSilence's main timer has observed expiry, but has not acquired
+            // controlLock in failSamplingTimeout yet. The audio owner, which passed
+            // its own admission check before expiry, wins that lock with first PCM.
+            val bytes = ByteArray(16)
+            request.acceptCaptured(bytes, 0, bytes.size, 8_000, 1, PcmSampleFormat.PCM_16,
+                captureStartedAtNanos = startupDeadline - 1_000_000L,
+                readEndedAtNanos = startupDeadline)
+            assertEquals(if (held) 57_000L else 7_000L, request.remainingTimeoutMillis())
+            val admitted = request.state.value
+
+            assertEquals(if (held) 57_000L else 7_000L, request.failSamplingTimeout("stale startup expiry"))
+
+            assertEquals("A stale timer observation cannot revoke newly admitted PCM", admitted, request.state.value)
+            assertTrue(request.running())
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(
+                if (held) 57_000L else 7_000L, TimeUnit.MILLISECONDS)
+            assertEquals(0L, request.remainingTimeoutMillis())
+            assertEquals(0L, request.failSamplingTimeout("current sampling expiry"))
+            assertEquals("current sampling expiry", request.state.value.error)
+            assertFalse(request.awaitingResult())
+        }
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun serviceStartupTimeoutRearmsAfterPcmExtendsAnAlreadyObservedExpiry() {
+        for (held in listOf(false, true)) {
+            val service = Robolectric.buildService(IdleSamplingService::class.java).get()
+            val audioHandler = Handler(Looper.getMainLooper())
+            setServiceField(service, "audioHandler", audioHandler)
+            val request = SilenceSampleRequest(held = held)
+            val startupDeadline = request.deadlineNanos.value
+            val main = shadowOf(Looper.getMainLooper())
+            var extensions = 0
+            try {
+                service.sampleSilence(request)
+                // Replace audio admission only; the Service's distinct main handler
+                // retains the actual startup timer and every subsequent reschedule.
+                audioHandler.removeCallbacksAndMessages(null)
+                main.idle()
+                assertEquals(3_000L, request.remainingTimeoutMillis())
+
+                // getString obtains resources between the timer's expiry observation
+                // and failSamplingTimeout. This test-only platform seam models the
+                // audio owner winning controlLock there, without a production hook.
+                service.beforeResourcesRead = {
+                    assertEquals(0L, request.remainingTimeoutMillis())
+                    val bytes = ByteArray(16)
+                    request.acceptCaptured(bytes, 0, bytes.size, 8_000, 1, PcmSampleFormat.PCM_16,
+                        captureStartedAtNanos = startupDeadline - 1_000_000L,
+                        readEndedAtNanos = startupDeadline)
+                    extensions++
+                }
+                main.idleFor(java.time.Duration.ofMillis(3_000))
+                assertEquals("The actual startup timer must reach the interleaving", 1, extensions)
+                assertTrue(request.running())
+                assertNull(request.state.value.error)
+                val remaining = if (held) 57_000L else 7_000L
+                assertEquals(remaining, request.remainingTimeoutMillis())
+
+                main.idleFor(java.time.Duration.ofMillis(remaining - 1L))
+                assertEquals(1L, request.remainingTimeoutMillis())
+                assertTrue(request.running())
+                main.idleFor(java.time.Duration.ofMillis(1))
+                assertEquals(0L, request.remainingTimeoutMillis())
+                assertEquals("Suppressing stale failure alone must not lose the timer",
+                    service.getString(R.string.silence_sample_failed), request.state.value.error)
+                assertFalse(request.awaitingResult())
+            } finally {
+                service.beforeResourcesRead = null
+                request.cancel()
+                main.idle()
+            }
         }
     }
 
@@ -596,6 +839,13 @@ class SilenceSampleOwnerTest {
     class IdleSamplingService : ReverbService() {
         internal lateinit var input: CaptureAudioInput
         internal var creations = 0
+        internal var beforeResourcesRead: (() -> Unit)? = null
+        override fun getResources(): android.content.res.Resources {
+            val callback = beforeResourcesRead
+            beforeResourcesRead = null
+            callback?.invoke()
+            return super.getResources()
+        }
         override fun loadConfiguration() = Unit
         override fun createAudioRecord(): CaptureAudioInput { creations++; return input }
     }

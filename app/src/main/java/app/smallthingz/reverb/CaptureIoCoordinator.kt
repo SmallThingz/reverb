@@ -147,6 +147,14 @@ internal class CaptureIoCoordinator(
         return admission
     }
 
+    /** Lifetime bookkeeping follows accepted controls, but owns no PCM prefix or pause. */
+    fun postCompletion(rejected: () -> Unit, work: () -> Unit): CaptureControlMailbox.Admission {
+        val admission = commands.offer(CaptureControlMailbox.Kind.NORMAL,
+            boundary = { Boundary(null, null, allowTerminal = true) }, work = work, rejected = rejected)
+        if (admission == CaptureControlMailbox.Admission.ACCEPTED) wakeWriter()
+        return admission
+    }
+
     /** Restart already sealed/released this input; retire its queued drain before arming another. */
     fun retireQueuedStopDrain(owner: Any): Boolean {
         check(Looper.myLooper() == writer.looper)
@@ -220,6 +228,7 @@ internal class CaptureIoCoordinator(
         // commands before admitting the first read in that new epoch.
         if (!current.started && commands.hasPending()) return
         current.started = true
+        if (!current.storage.ring.canScheduleRead()) return
         if (!current.readPosted.compareAndSet(false, true)) return
         if (!current.handler.post(current.read)) {
             current.readPosted.set(false)

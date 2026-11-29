@@ -686,15 +686,25 @@ open class ReverbService : Service() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true) {
-            if (!serviceDestroying && captureStoresAdmitted) checkpointPersistentStore("trim-memory checkpoint")
-        }
+        requestMemoryPressureCheckpoint()
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true) {
-            if (!serviceDestroying && captureStoresAdmitted) checkpointPersistentStore("low-memory checkpoint")
+        requestMemoryPressureCheckpoint()
+    }
+
+    private val memoryPressureCheckpointPending = AtomicBoolean()
+
+    private fun requestMemoryPressureCheckpoint() {
+        if (serviceDestroying || !memoryPressureCheckpointPending.compareAndSet(false, true)) return
+        if (!postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true,
+                onRejected = { memoryPressureCheckpointPending.set(false) }) {
+            // Coalesce queued callbacks, but allow one follow-up during this checkpoint's IO.
+            memoryPressureCheckpointPending.set(false)
+            if (!serviceDestroying && captureStoresAdmitted) checkpointPersistentStore("memory-pressure checkpoint")
+        }) {
+            memoryPressureCheckpointPending.set(false)
         }
     }
 
@@ -716,7 +726,8 @@ open class ReverbService : Service() {
         if (serviceDestroying || !::audioHandler.isInitialized) return
         // Bind, focus and lifecycle callbacks only enqueue. Clear may own the intent lock
         // across durable retirement; sampling and consuming retry flags belongs off main.
-        postCaptureWork post@ {
+        // A refused observation has not consumed retry intent and must not interrupt capture.
+        postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true) post@ {
             val retryGeneration = synchronized(listeningIntentLock) {
                 if (
                     shouldRetrySuspendedListeningWithForegroundUi(
@@ -940,9 +951,13 @@ open class ReverbService : Service() {
             stopCommand = stop != null, failCaptureOnFull = false,
             onRejected = { rejectCaptureCommandWork(work) }) { work.run() }
 
-    private fun postCaptureCommandCompletion(work: Runnable): Boolean =
-        postCaptureWork(failCaptureOnFull = false,
-            onRejected = { rejectCaptureCommandWork(work) }) { work.run() }
+    private fun postCaptureCommandCompletion(work: Runnable): Boolean {
+        if (!::captureIo.isInitialized) return audioHandler.post(work)
+        // Keep the command alive behind its Stop seal/release tail without freezing
+        // a deferred Settings pause or acquiring another PCM prefix.
+        return captureIo.postCompletion(rejected = { rejectCaptureCommandWork(work) },
+            work = { work.run() }) == CaptureControlMailbox.Admission.ACCEPTED
+    }
 
     private fun executeCaptureStop(
         target: CaptureStopTarget, bufferSlot: BufferSlot, control: Long, tap: Long,
@@ -2094,6 +2109,10 @@ open class ReverbService : Service() {
                 armedCaptureSession?.let(RecordingIncidentStore::discardUnadmittedCapture)
                 awaitingCaptureReleaseGeneration = Long.MIN_VALUE
             }
+            // This guarded release owns the borrowed sample too. Retire it before native
+            // callbacks can install a replacement; completed PCM remains a valid result.
+            silenceSampleRequest?.failIfRunning(getString(R.string.silence_sample_failed))
+            silenceSampleRequest = null
             audioRecord = null
             // A failed native creation/start never transfers this allocation to CaptureIo.
             // Retire it with its input attempt; installed PCM remains owned by the drained input.
@@ -3581,35 +3600,41 @@ open class ReverbService : Service() {
         val timeoutCheck = object : Runnable {
             override fun run() {
                 if (!request.awaitingResult()) return
-                val remaining = request.remainingTimeoutMillis()
-                if (remaining == 0L) request.failSamplingTimeout(getString(R.string.silence_sample_failed))
-                else mainHandler.postDelayed(this, remaining)
+                // First PCM can extend the deadline concurrently with this timer. Observe
+                // expiry and publish failure under the request's admission lock.
+                val remaining = request.failSamplingTimeout(getString(R.string.silence_sample_failed))
+                if (remaining > 0L && request.awaitingResult()) mainHandler.postDelayed(this, remaining)
             }
         }
         val rearmTimeout = Runnable {
             mainHandler.removeCallbacks(timeoutCheck)
             if (request.awaitingResult()) timeoutCheck.run()
         }
+        val rejectSampling = { request.failIfRunning(getString(R.string.silence_sample_failed)) }
         request.setControlWakeup {
             // Serialize re-arming with timeout dispatch so a short tap replaces the
             // already-running held deadline, including a stalled audio queue.
             mainHandler.post(rearmTimeout)
-            postCaptureWork post@ {
+            // Terminal cleanup still removes its timer, but needs no capture control ticket.
+            if (!request.running()) return@setControlWakeup
+            if (!postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true, onRejected = rejectSampling) post@ {
                 // The idle loop may have completed sampling before this queued wakeup runs.
                 if (!request.running()) return@post
                 try {
                     if (calibrationMicrophoneAvailable(request, audioRecord)) request.processPendingControl()
                 }
                 catch (error: Exception) { request.fail(getString(R.string.silence_sample_failed), error) }
-            }
+            }) rejectSampling()
         }
         mainHandler.post(rearmTimeout)
-        if (serviceDestroying || !postCaptureWork post@ {
+        if (!request.running()) return request
+        if (serviceDestroying || !postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true, onRejected = rejectSampling) post@ {
                 // onCreate posts initialization first. Admission must stay on this queue: a
                 // main-thread bind may observe invented defaults or a valid operational fallback.
-                if (serviceDestroying || !request.running() || request.remainingTimeoutMillis() == 0L ||
+                if (!request.running()) return@post
+                if (serviceDestroying || request.remainingTimeoutMillis() == 0L ||
                     !captureStoresAdmitted || !captureStoresReady) {
-                    request.fail(getString(R.string.silence_sample_failed))
+                    rejectSampling()
                     return@post
                 }
                 if (!silenceSampleInputIsCurrent(expectedInput)) {
@@ -3621,7 +3646,7 @@ open class ReverbService : Service() {
                 if (audioRecord != null && state == STATE_LISTENING) {
                     silenceSampleRequest = request
                 } else sampleSilenceWhileIdle(request, expectedInput)
-            }) request.fail(getString(R.string.silence_sample_failed))
+            }) rejectSampling()
         return request
     }
 

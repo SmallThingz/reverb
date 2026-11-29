@@ -1318,6 +1318,8 @@ class DurableSaveCoordinatorAdmissionTest {
         var store: PersistentAudioChunkStore? = null
         var parent: Job? = null
         var priorChildren: Set<Job> = emptySet()
+        var incidentParent: Job? = null
+        var priorIncidentChildren: Set<Job> = emptySet()
         var startedField: java.lang.reflect.Field? = null
         var readiness: MutableStateFlow<DurableSaveJobs.Readiness>? = null
         var priorReadiness: DurableSaveJobs.Readiness? = null
@@ -1334,6 +1336,12 @@ class DurableSaveCoordinatorAdmissionTest {
                 override fun getApplicationContext(): Context = this
                 override fun getNoBackupFilesDir(): File = root
             }
+            // Catalog/recovery failures can return before their incident writer finishes.
+            // Snapshot before any fixture operation can enqueue that background work.
+            val incidentScope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")
+                .apply { isAccessible = true }.get(RecordingIncidentStore) as CoroutineScope
+            incidentParent = requireNotNull(incidentScope.coroutineContext[Job])
+            priorIncidentChildren = incidentParent!!.children.toSet()
             check(DurableSaveJobs.state.value.isEmpty()) { "Other save jobs own process state" }
             ownsJobs = true
             manager = checkNotNull(context.getSystemService(NotificationManager::class.java))
@@ -1388,11 +1396,23 @@ class DurableSaveCoordinatorAdmissionTest {
                 if (joined) try { readiness!!.value = priorReadiness!! } catch (error: Throwable) { record(error) }
             }
             try { store?.close() } catch (error: Throwable) { record(error) }
-            try { JournalHostIoShadow.finishFixture()?.let(::record) } catch (error: Throwable) { record(error) }
-            if (failure == null) {
-                try { check(root.deleteRecursively()) } catch (error: Throwable) { record(error) }
+            var incidentJobsJoined = true
+            try {
+                incidentParent?.let { owner ->
+                    val owned = owner.children.toSet() - priorIncidentChildren
+                    // Await real terminal close; cancellation could hide unfinished incident IO.
+                    runBlocking { withTimeout(8_000) { owned.forEach { it.join() } } }
+                }
+            } catch (error: Throwable) { incidentJobsJoined = false; record(error) }
+            // A failed join keeps the root/descriptor owners intact for diagnosis. Once
+            // writers terminate, the unchanged assertion still rejects every genuine leak.
+            if (incidentJobsJoined) {
+                try { JournalHostIoShadow.finishFixture()?.let(::record) } catch (error: Throwable) { record(error) }
+                if (failure == null) {
+                    try { check(root.deleteRecursively()) } catch (error: Throwable) { record(error) }
+                }
+                ServiceStateOsShadow.fixtureRoot = null
             }
-            ServiceStateOsShadow.fixtureRoot = null
         }
         failure?.let { throw it }
     }

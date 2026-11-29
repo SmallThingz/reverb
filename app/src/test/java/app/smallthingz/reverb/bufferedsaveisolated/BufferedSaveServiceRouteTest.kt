@@ -9,6 +9,7 @@ import android.os.HandlerThread
 import app.smallthingz.reverb.*
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -52,6 +53,90 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
     instrumentedPackages = ["app.smallthingz.reverb.bufferedsaveisolated"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class BufferedSaveServiceRouteTest {
+    @Test
+    fun failedRemovalBarrierRetainsCachedProofsUntilMissingFileRetry() =
+        exerciseFailedBatchRetirement(removeBeforeRelease = false)
+
+    @Test
+    fun recoveredMissingBatchBarrierFailureRetainsCachedProofsUntilRetry() =
+        exerciseFailedBatchRetirement(removeBeforeRelease = true)
+
+    private fun exerciseFailedBatchRetirement(removeBeforeRelease: Boolean) = withFixture { fixture ->
+        fixture.service.dumpRecording(5f, fixture.receiver, "cached-retry")
+        fixture.finishAdmission()
+        val id = fixture.receiver.queued.single()
+        val record = fixture.journal.read(id)
+        val directory = File(fixture.root, "durable-saves/$id")
+        val proof = record.source.objects.first()
+        val marker = DurablePcmPins.referenceFile(directory, proof)
+        // Real verification populates the native-identity cache; no injected cache entry.
+        DurablePcmPins.verify(directory, proof)
+        assertEquals(listOf(record.source.objects.size), cachedProofCounts(listOf(marker.absolutePath)))
+        fixture.rejectMaterializationAndDrain()
+        val cancelled = fixture.journal.read(id).copy(stage = DurableSaveStage.CANCELLED)
+        fixture.journal.write(cancelled)
+        if (removeBeforeRelease) assertTrue(marker.delete())
+
+        val failure = IOException("batch retirement directory sync failed")
+        assertSame(failure, assertThrows(IOException::class.java) {
+            DurablePcmPins.release(directory, cancelled.source.objects, syncDirectory = { throw failure })
+        })
+        assertFalse(marker.exists())
+        assertTrue(DurablePcmPins.hasReference(directory, proof))
+        assertTrue(cancelled.source.objects.all { DurablePcmPins.isProtected(File(it.sourcePath)) })
+        assertEquals("Uncertain retirement must retain the cached batch", listOf(record.source.objects.size),
+            cachedProofCounts(listOf(marker.absolutePath)))
+
+        DurablePcmPins.release(directory, cancelled.source.objects)
+        assertFalse(DurablePcmPins.hasReference(directory, proof))
+        assertTrue(cancelled.source.objects.none { DurablePcmPins.isProtected(File(it.sourcePath)) })
+        assertEquals(listOf(0), cachedProofCounts(listOf(marker.absolutePath)))
+        // Journal retirement repeats the missing-file release: accounting stays idempotent.
+        fixture.journal.retire(cancelled)
+        DurableSaveJobs.remove(id)
+        assertEquals(listOf(0), cachedProofCounts(listOf(marker.absolutePath)))
+    }
+
+    @Test
+    fun repeatedSaveRetirementDropsOnlyRetiredBatchProofs() = withFixture { fixture ->
+        repeat(3) { index ->
+            fixture.service.dumpRecording(5f, fixture.receiver, "cached-save-$index")
+            fixture.finishAdmission()
+        }
+        val records = fixture.receiver.queued.map(fixture.journal::read)
+        assertEquals(3, records.size)
+        assertEquals(0, leaseCount(fixture.store))
+        // This is the same membership query used by retention while admitted saves
+        // still own their PCM. Each job has a distinct batch even for overlapping PCM.
+        val markers = records.map { record ->
+            val directory = File(fixture.root, "durable-saves/${record.id}")
+            val proof = record.source.objects.first()
+            assertTrue(DurablePcmPins.isProtected(File(proof.sourcePath)))
+            val marker = DurablePcmPins.referenceFile(directory, proof)
+            // Explicitly visit every batch: isProtected may return after the first
+            // overlapping owner. Verification is another real production cache reader.
+            DurablePcmPins.verify(directory, proof)
+            marker.absolutePath
+        }
+        assertEquals(records.map { it.source.objects.size }, cachedProofCounts(markers))
+
+        fixture.rejectMaterializationAndDrain()
+        assertEquals("Service failure preserves recoverable pin metadata", records.map { it.source.objects.size },
+            cachedProofCounts(markers))
+        records.forEachIndexed { index, record ->
+            // Exercise the real terminal journal/reference retirement without an
+            // Android encoder. Both cancellation recovery and success use this release.
+            val cancelled = fixture.journal.read(record.id).copy(stage = DurableSaveStage.CANCELLED)
+            fixture.journal.write(cancelled)
+            fixture.journal.retire(cancelled)
+            DurableSaveJobs.remove(record.id)
+            assertFalse(File(markers[index]).exists())
+            assertEquals("Retired job must release its decoded proof graph; other jobs keep theirs",
+                records.indices.map { if (it <= index) 0 else records[it].source.objects.size },
+                cachedProofCounts(markers))
+        }
+    }
+
     @Test
     fun publicSaveAdmitsExactNewestFiveSecondsAcrossRetention() = withFixture { fixture ->
         val entered = CountDownLatch(1)
@@ -356,14 +441,19 @@ class BufferedSaveServiceRouteTest {
                 fixture?.let { owned ->
                     cleanup {
                         val ids = File(root, "durable-saves").listFiles().orEmpty().map { it.name }.toSet()
+                        val sources = linkedSetOf<File>()
                         ids.forEach { id ->
-                            val cancelled = owned.journal.read(id).copy(stage = DurableSaveStage.CANCELLED)
-                            val sources = cancelled.source.objects.map { File(it.sourcePath) }
-                            owned.journal.write(cancelled)
-                            owned.journal.retire(cancelled)
-                            check(sources.none(DurablePcmPins::isProtected)) { "Retired job retained PCM pins" }
-                            DurableSaveJobs.remove(id)
+                            cleanup {
+                                val cancelled = owned.journal.read(id).copy(stage = DurableSaveStage.CANCELLED)
+                                sources += cancelled.source.objects.map { File(it.sourcePath) }
+                                owned.journal.write(cancelled)
+                                owned.journal.retire(cancelled)
+                                DurableSaveJobs.remove(id)
+                            }
                         }
+                        // Overlapping saves legitimately protect one another's sources.
+                        // Drain every owner before checking physical pin retirement.
+                        check(sources.none(DurablePcmPins::isProtected)) { "Retired jobs retained PCM pins" }
                         check(DurableSaveJobs.state.value.isEmpty())
                     }
                     cleanup { owned.store.close() }
@@ -390,6 +480,17 @@ class BufferedSaveServiceRouteTest {
         fun leaseCount(store: PersistentAudioChunkStore): Int = synchronized(store) {
             PersistentAudioChunkStore::class.java.getDeclaredField("activeRangeLeases")
                 .apply { isAccessible = true }.getInt(store)
+        }
+        fun cachedProofCounts(paths: List<String>): List<Int> = synchronized(DurablePcmPins.mutationLock) {
+            val cache = DurablePcmBatchReferences::class.java.getDeclaredField("cache")
+                .apply { isAccessible = true }.get(DurablePcmBatchReferences) as Map<*, *>
+            fun proofCount(entry: Any?): Int =
+                if (entry == null) 0 else (entry.javaClass.getDeclaredField("proofs")
+                    .apply { isAccessible = true }.get(entry) as Map<*, *>).size
+            val accounted = DurablePcmBatchReferences::class.java.getDeclaredField("cachedObjects")
+                .apply { isAccessible = true }.getInt(DurablePcmBatchReferences)
+            assertEquals("Cache accounting must match retained proof maps", cache.values.sumOf(::proofCount), accounted)
+            paths.map { proofCount(cache[it]) }
         }
         fun readPcm(record: DurableSaveRecord): ByteArray = ByteArrayOutputStream().also { output ->
             record.source.range.readNormalized(RATE, 2, PcmSampleFormat.PCM_16, Long.MAX_VALUE) { bytes, offset, count ->

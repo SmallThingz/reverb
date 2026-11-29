@@ -4,8 +4,10 @@ import android.app.Application
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Looper
+import com.sun.management.ThreadMXBean
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.lang.management.ManagementFactory
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -32,6 +34,171 @@ import org.robolectric.shadows.ShadowAudioTrack
     shadows = [JournalHostIoShadow::class, PreviewBoundaryTrackShadow::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class PreviewAudioTrackBoundaryTest {
+    @Test fun timelineUnityRefillKeepsExactPcmIndependentOwnershipAndFailureBoundaries() =
+        withUnityRefillSnapshot { snapshot, pcm ->
+            fun read(first: Int, end: Int): ByteArray? = readTimelineUnityPcm16(
+                snapshot, first / 96_000.0, end / 96_000.0,
+                first / 96_000.0, end / 96_000.0, 96_000, 2, checkAdmission = {},
+            )
+            for ((first, end) in listOf(0 to 3_840, 0 to 11_520, 3_840 to 15_360, 23_999 to 24_000)) {
+                val expected = pcm.copyOfRange(first * 4, end * 4)
+                val output = checkNotNull(read(first, end))
+                assertArrayEquals("Exact source PCM [$first,$end)", expected, output)
+                output.fill(0)
+                assertArrayEquals("Returned buffer must not alias retained source storage", expected, read(first, end))
+            }
+            assertNull(read(3_840, 3_840))
+            assertThrows(IllegalStateException::class.java) { read(23_040, 24_960) }
+            val cancellation = java.util.concurrent.CancellationException("unity refill cancelled")
+            assertSame(cancellation, assertThrows(java.util.concurrent.CancellationException::class.java) {
+                readTimelineUnityPcm16(snapshot, 0.0, .120, 0.0, .120, 96_000, 2,
+                    checkAdmission = { throw cancellation })
+            })
+            // The failed read and cancellation must not poison or release the parent snapshot.
+            assertArrayEquals(pcm.copyOfRange(0, 46_080), read(0, 11_520))
+        }
+
+    @Test fun timelineUnityRefillAllocationScalesWithoutASecondOwnedOutputCopy() =
+        withUnityRefillSnapshot { snapshot, pcm ->
+            val bean = checkNotNull(ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)) {
+                "Host allocation measurement requires ThreadMXBean"
+            }
+            assertTrue("Host thread allocation accounting must be enabled", bean.isThreadAllocatedMemoryEnabled)
+            fun read(end: Double): ByteArray = checkNotNull(readTimelineUnityPcm16(
+                snapshot, 0.0, end, 0.0, end, 96_000, 2, checkAdmission = {},
+            ))
+            val smallBytes = 15_360 // 40 ms, 96 kHz stereo PCM16.
+            val largeBytes = 46_080 // 120 ms; still one normalization batch.
+            assertArrayEquals(pcm.copyOfRange(0, smallBytes), read(.040))
+            assertArrayEquals(pcm.copyOfRange(0, largeBytes), read(.120))
+            repeat(64) { read(.040); read(.120) }
+            val iterations = 64
+            var smallAllocated = 0L
+            var largeAllocated = 0L
+            var emittedBytes = 0L
+            var checksum = 0L
+            repeat(iterations) {
+                val beforeSmall = bean.currentThreadAllocatedBytes
+                val small = read(.040)
+                smallAllocated += bean.currentThreadAllocatedBytes - beforeSmall
+                emittedBytes += small.size
+                checksum += small[small.lastIndex].toLong()
+                val beforeLarge = bean.currentThreadAllocatedBytes
+                val large = read(.120)
+                largeAllocated += bean.currentThreadAllocatedBytes - beforeLarge
+                emittedBytes += large.size
+                checksum += large[large.lastIndex].toLong()
+            }
+            assertEquals(iterations.toLong() * (smallBytes + largeBytes), emittedBytes)
+            assertEquals(iterations.toLong() * (pcm[smallBytes - 1].toLong() + pcm[largeBytes - 1]), checksum)
+            val difference = largeAllocated - smallAllocated
+            // Both reads verify the SAME 96,000-byte source payload and use one batch.
+            // Only the verified source slice and owned output should scale with length:
+            // 2 * 30,720 bytes/read. A toByteArray copy raises this to 3 * 30,720.
+            // Allow 8 KiB/read for JVM/shadow overhead differences, not another PCM copy.
+            val budget = iterations * (2L * (largeBytes - smallBytes) + 8_192L)
+            println("Unity refill allocation: small=$smallAllocated large=$largeAllocated " +
+                "bytes/$iterations reads each; difference=$difference budget=$budget; " +
+                "output delta=${largeBytes - smallBytes} bytes/read")
+            assertTrue("Refill allocation difference $difference exceeds $budget bytes", difference in 0L..budget)
+        }
+
+    private fun withUnityRefillSnapshot(test: (ReverbService.TimelineSnapshot, ByteArray) -> Unit) =
+        fixture(false, prepareSource = false) { _, _ ->
+            val pcm = ByteArray(96_000) { ((it * 37) xor (it ushr 7)).toByte() }
+            val root = File(checkNotNull(ServiceStateOsShadow.fixtureRoot).toFile(), "unity-refill")
+            // No playback worker receives this store/snapshot. Synchronous use owns both
+            // until every read returns, and preserves primary errors through cleanup.
+            PersistentAudioChunkStore(root, overwriteOldest = false, directorySync = {}).use { store ->
+                store.configure(RetentionMode.SIZE, 2_000_000L, 96_000, 2, PcmSampleFormat.PCM_16)
+                assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
+                store.sealActiveChunk()
+                ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, .250))).use { snapshot ->
+                    test(snapshot, pcm)
+                }
+            }
+        }
+
+    @Test fun unityTailPartitionsExactPcmAcrossEmptyShortAndSteadyPackets() {
+        for (rate in listOf(44_100, 48_000, 96_000)) for (channels in 1..2) {
+            val frameBytes = channels * 2
+            // Independent integer rounding for the specified 2 ms retained tail.
+            val retainedBytes = ((rate * 2 + 500) / 1_000) * frameBytes
+            val tail = ShuttleUnityTail(rate, channels)
+            val source = ByteArrayOutputStream()
+            val delivered = ByteArrayOutputStream()
+            val sizes = listOf(0, frameBytes, retainedBytes / frameBytes / 2 * frameBytes,
+                0, retainedBytes, rate * 16 / 1_000 * frameBytes, frameBytes, 0)
+            sizes.forEachIndexed { index, size ->
+                val packet = ByteArray(size) { ((source.size() + it) * 37 + index * 11).toByte() }
+                val original = packet.copyOf()
+                source.write(packet)
+                val body = tail.append(packet, index.toLong())
+                delivered.write(body)
+                assertArrayEquals("Append mutated source PCM", original, packet)
+                val sourceBytes = source.toByteArray()
+                assertArrayEquals("Incorrect partition at $rate Hz/$channels channels, packet $index",
+                    sourceBytes.copyOf((sourceBytes.size - retainedBytes).coerceAtLeast(0)),
+                    delivered.toByteArray())
+            }
+            delivered.write(tail.takePending())
+            assertArrayEquals(source.toByteArray(), delivered.toByteArray())
+            assertEquals(0, tail.takePending().size)
+        }
+    }
+
+    @Test fun unityTailSeededOverlapBlendsWithoutDuplicatingSourceFrames() {
+        for (channels in 1..2) {
+            val tail = ShuttleUnityTail(48_000, channels)
+            val seed = ByteBuffer.allocate(2 * channels * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+                repeat(2 * channels) { putShort(1_080) }
+            }.array()
+            val packet = ByteArray(200 * channels * 2)
+            tail.seedOverlap(seed, 0L)
+            assertTrue(tail.overlapsNext)
+            val body = tail.append(packet, 1L)
+            val actual = body + tail.takePending()
+            val expected = ByteBuffer.allocate(packet.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                // Smoothstep at 1/3 and 2/3 leaves exactly 20/27 and 7/27 of 1080.
+                repeat(channels) { putShort(800) }
+                repeat(channels) { putShort(280) }
+            }.array()
+            assertArrayEquals(expected, actual)
+            assertEquals((200 - 96) * channels * 2, body.size)
+            assertFalse(tail.overlapsNext)
+            assertFalse(tail.needsFadeIn)
+        }
+    }
+
+    @Test fun steadyUnityTailAvoidsAFullJoinedPacketAllocation() {
+        val bean = checkNotNull(ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)) {
+            "Host allocation measurement requires ThreadMXBean"
+        }
+        assertTrue("Host thread allocation accounting must be enabled", bean.isThreadAllocatedMemoryEnabled)
+        val tail = ShuttleUnityTail(96_000, 2)
+        val packet = ByteArray(1_536 * 4) { (it * 37).toByte() }
+        repeat(128) { tail.append(packet, it.toLong()) }
+        val iterations = 256
+        var emittedBytes = 0
+        var checksum = 0
+        val before = bean.currentThreadAllocatedBytes
+        repeat(iterations) {
+            val output = tail.append(packet, it.toLong())
+            emittedBytes += output.size
+            checksum += output[0].toInt()
+        }
+        val allocated = bean.currentThreadAllocatedBytes - before
+        assertEquals(iterations * packet.size, emittedBytes)
+        assertEquals(iterations * packet[packet.size - 768].toInt(), checksum)
+        // Body + 2 ms tail require 6,912 payload bytes. Allow 1 KiB for headers and
+        // host instrumentation; the former joined copy alone adds another 6,912.
+        val budget = iterations * (packet.size + 768L + 1_024L)
+        println("Unity tail allocation: $allocated bytes/$iterations appends; budget=$budget bytes; " +
+            "bytes per append=${allocated.toDouble() / iterations}")
+        assertTrue("Allocated $allocated bytes for $iterations packets; budget $budget",
+            allocated in 0L..budget)
+    }
+
     @Test fun actualPreviewEmitsExactSelectedFramesThroughPartialNativeWritesAndReleasesOnce() = fixture(false) { controller, recording ->
         var started = 0
         var finished = 0

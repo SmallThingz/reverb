@@ -283,16 +283,28 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
     }
 
     fun append(packet: ByteArray, nowNanos: Long): ByteArray {
-        val joined = if (overlapsNext) {
+        val previous = pending
+        val previousBytes = if (overlapsNext) {
             blendShuttleEntrance(packet, pending, channelCount)
-            packet
-        } else if (pending.isEmpty()) packet else pending + packet
+            0
+        } else previous.size
         overlapsNext = false
         needsFadeIn = false
         appendedAt = nowNanos
-        val bodyBytes = (joined.size - retainedBytes).coerceAtLeast(0)
-        pending = joined.copyOfRange(bodyBytes, joined.size)
-        return joined.copyOf(bodyBytes)
+        val totalBytes = previousBytes + packet.size
+        val bodyBytes = (totalBytes - retainedBytes).coerceAtLeast(0)
+        val body = ByteArray(bodyBytes)
+        val tail = ByteArray(totalBytes - bodyBytes)
+        // Split the two source spans directly: a joined intermediate duplicates a full
+        // packet's allocation and copying on every steady 16 ms unity block.
+        val previousBodyBytes = minOf(previousBytes, bodyBytes)
+        val packetBodyBytes = bodyBytes - previousBodyBytes
+        previous.copyInto(body, 0, 0, previousBodyBytes)
+        packet.copyInto(body, previousBodyBytes, 0, packetBodyBytes)
+        previous.copyInto(tail, 0, previousBodyBytes, previousBytes)
+        packet.copyInto(tail, previousBytes - previousBodyBytes, packetBodyBytes, packet.size)
+        pending = tail
+        return body
     }
 
     fun finishWhenWaiting(nowNanos: Long, commandAgeNanos: Long): ByteArray =
@@ -498,7 +510,8 @@ internal fun readTimelineUnityPcm16(
     val endOutput = (endSeconds * targetSampleRate).roundToLong()
     if (endOutput <= firstOutput) return@withPcmConversionAdmission null
     val frameBytes = pcm16FrameBytes(channelCount)
-    val output = ByteArrayOutputStream(Math.multiplyExact(Math.toIntExact(endOutput - firstOutput), frameBytes))
+    val output = ByteArray(Math.multiplyExact(Math.toIntExact(endOutput - firstOutput), frameBytes))
+    var outputOffset = 0
     val scratch = PcmNormalizer.SegmentScratch()
     snapshot.readShuttleSegments(startSeconds - SHUTTLE_UNITY_EDGE_SECONDS,
         endSeconds + SHUTTLE_UNITY_EDGE_SECONDS) { segments ->
@@ -543,7 +556,14 @@ internal fun readTimelineUnityPcm16(
             PcmStreamNormalizer.normalize(
                 support, runFrames, 0L, channelCount, PcmSampleFormat.PCM_16,
                 batchBytes, { bytes, offset, count ->
-                    output.write(bytes, offset, count)
+                    check(offset >= 0 && count >= 0 && offset <= bytes.size - count) {
+                        "Invalid captured shuttle PCM slice"
+                    }
+                    check(count <= output.size - outputOffset) {
+                        "Captured shuttle PCM exceeds the admitted output"
+                    }
+                    bytes.copyInto(output, outputOffset, offset, offset + count)
+                    outputOffset += count
                     count
                 }, allowOutsideRangeContext = false, segmentScratch = scratch,
                 outputGrid = PcmStreamNormalizer.OutputGrid(step, firstPosition),
@@ -551,7 +571,8 @@ internal fun readTimelineUnityPcm16(
             emittedUntil = runEnd
         }
         check(emittedUntil == endOutput) { "Captured shuttle source does not cover the admitted output" }
-        output.toByteArray()
+        check(outputOffset == output.size) { "Captured shuttle PCM did not fill the admitted output" }
+        output
     }
 }
 

@@ -147,9 +147,8 @@ internal object DurablePcmPins {
             synchronized(mutationLock) { validateSourceAuthority(directory, batch.first()) }
             syncDirectory(refsRoot)
             syncDirectory(requireNotNull(refsRoot.parentFile))
-            batch.map { checkedSourcePath(it.sourcePath).parentFile }.distinct().forEach {
-                syncDirectory(it)
-            }
+            // Batch authority already proves one shared chunks directory.
+            syncDirectory(requireNotNull(checkedSourcePath(batch.first().sourcePath).parentFile))
         }
         return snapshot
     }
@@ -332,7 +331,16 @@ internal object DurablePcmPins {
                     }
                     requireDirectory(barrier)
                     val barrierIdentity = resolveDirectoryIdentity(barrier)
+                    // New-format jobs have no per-chunk legacy directories. Prove their
+                    // absence across this same parent barrier instead of syncing it once
+                    // per proof on an idempotent release or failed-unlink retry.
+                    val legacyAbsent = batchLegacyReferencesAbsent(root, directory.name, batch)
                     batchRemovalBarriers[marker.absolutePath] = root
+                    // A missing marker must not redirect a still-held batch verification
+                    // to an unrelated legacy key or retire its protection before close.
+                    if ((verificationHolds[marker.absolutePath] ?: 0) != 0) {
+                        throw IOException("PCM reference verification is still active; cleanup must retry")
+                    }
                     syncDirectory(barrier)
                     if (!fileIdentityMatches(barrierIdentity, resolveDirectoryIdentity(barrier)) ||
                         (rootState == StoragePathState.MISSING && storagePathState(root) != StoragePathState.MISSING) ||
@@ -340,8 +348,18 @@ internal object DurablePcmPins {
                         storagePathState(pending) != StoragePathState.MISSING) {
                         throw IOException("PCM batch references changed during absence proof")
                     }
+                    if (legacyAbsent) {
+                        // The per-proof legacy loop normally refreshes this authority.
+                        validateBatchSourceAuthority(directory, batch)
+                        if (!batchLegacyReferencesAbsent(root, directory.name, batch)) {
+                            throw IOException("PCM legacy references changed during absence proof")
+                        }
+                    }
                     batchRemovalBarriers.remove(marker.absolutePath)
-                    // Legacy markers still need their own exact ownership cleanup below.
+                    DurablePcmBatchReferences.invalidate(marker)
+                    DurablePcmBatchReferences.invalidate(pending)
+                    if (legacyAbsent) releasedBatches += root
+                    // Present or uncertain legacy directories retain exact per-proof cleanup.
                     return@synchronized
                 }
                 if ((verificationHolds[marker.absolutePath] ?: 0) != 0) {
@@ -367,6 +385,8 @@ internal object DurablePcmPins {
                 requireDirectory(root)
                 syncDirectory(root)
                 batchRemovalBarriers.remove(marker.absolutePath)
+                DurablePcmBatchReferences.invalidate(marker)
+                DurablePcmBatchReferences.invalidate(pending)
                 releasedBatches += root
             }
             for (proof in proofs) synchronized(mutationLock) {
@@ -429,6 +449,16 @@ internal object DurablePcmPins {
                 if (primaryFailure == null) throw notificationFailure
                 if (notificationFailure !== primaryFailure) primaryFailure.addSuppressed(notificationFailure)
             }
+        }
+    }
+
+    /** Caller holds mutationLock; neither unavailable paths nor live verification permit the fast path. */
+    private fun batchLegacyReferencesAbsent(root: File, jobId: String, proofs: List<ObjectProof>): Boolean {
+        if ((verificationHolds[DurablePcmBatchReferences.file(root, jobId).absolutePath] ?: 0) != 0) return false
+        return proofs.all { proof ->
+            val parent = File(root, checkedSourcePath(proof.sourcePath).name)
+            (verificationHolds[File(parent, jobId).absolutePath] ?: 0) == 0 &&
+                storagePathState(parent) == StoragePathState.MISSING
         }
     }
 

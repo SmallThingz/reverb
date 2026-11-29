@@ -55,6 +55,13 @@ internal suspend fun calibrateSilence(
         // while binding is pending. The small outer allowance covers terminal delivery/cleanup.
         val fixedDeadline = samplingTimeoutMillis?.let { System.nanoTime() + it * 1_000_000L }
         val request = sampler.request
+        fun currentTimeoutRemainingMillis(): Long {
+            // Sample time first so a completed PCM deadline extension cannot be paired
+            // with a later clock reading and mistaken for an expired startup window.
+            val now = System.nanoTime()
+            val deadline = fixedDeadline ?: (request.deadlineNanos.value + 250_000_000L)
+            return silenceSampleRemainingMillis(deadline, now)
+        }
         fun timeoutOrTerminal(): SilenceSampleState {
             val terminal = request.state.value
             if (terminal.complete || terminal.cancelled || terminal.error != null) return terminal
@@ -73,6 +80,7 @@ internal suspend fun calibrateSilence(
             val remaining = silenceSampleRemainingMillis(
                 fixedDeadline ?: (observedDeadline + 250_000_000L), System.nanoTime())
             if (remaining == 0L) {
+                if (currentTimeoutRemainingMillis() > 0L) continue
                 result = timeoutOrTerminal()
                 break
             }
@@ -83,6 +91,7 @@ internal suspend fun calibrateSilence(
                     }
             }
             if (event == null) {
+                if (currentTimeoutRemainingMillis() > 0L) continue
                 result = timeoutOrTerminal()
                 break
             }

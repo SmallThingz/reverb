@@ -117,12 +117,17 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     fun timeoutFailureMessage(fallback: String): String = mutableState.value.error ?:
         if (captureTimingUnavailable()) SILENCE_SAMPLE_TIMING_UNAVAILABLE_MESSAGE else fallback
 
-    fun failSamplingTimeout(fallback: String) = synchronized(controlLock) {
+    /** Recheck the live deadline atomically with first-PCM admission; return time to re-arm, or zero if terminal. */
+    fun failSamplingTimeout(fallback: String): Long = synchronized(controlLock) {
+        if (!awaitingResult()) return@synchronized 0L
+        val remaining = remainingTimeoutMillis()
+        if (remaining > 0L) return@synchronized remaining
         val message = timeoutFailureMessage(fallback)
         mutableState.update {
             if (it.complete || it.cancelled || it.error != null || cancelled.get()) it
             else it.copy(error = message, awaitingRecorderCleanup = false)
         }
+        0L
     }
 
     /** Capture the boundary here, before any delayed audio-handler callback. */

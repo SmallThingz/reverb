@@ -333,29 +333,32 @@ class SilenceSampleWindowTest {
     @Test
     fun samplingTimeoutClassifiesOnlyUnclockedPcmAndPreservesPriorTerminalOutcomes() {
         val bytes = pcm(8_000, 8_000)
-        fun unclocked() = SilenceSampleRequest(startedAtNanos = 5_000_000_000L).also {
+        val expiredPress = System.nanoTime() - SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS * 1_000_000L
+        fun unclocked() = SilenceSampleRequest(startedAtNanos = expiredPress).also {
             it.acceptCaptured(bytes, 0, bytes.size, 8_000, 1, PcmSampleFormat.PCM_16,
-                captureStartedAtNanos = null, readEndedAtNanos = 6_000_000_000L)
+                captureStartedAtNanos = null, readEndedAtNanos = expiredPress + 1_000_000_000L)
         }
         val timed = unclocked()
-        timed.failSamplingTimeout("deadline")
+        assertEquals(0L, timed.remainingTimeoutMillis())
+        assertEquals(0L, timed.failSamplingTimeout("deadline"))
         assertEquals(SILENCE_SAMPLE_TIMING_UNAVAILABLE_MESSAGE, timed.state.value.error)
         assertFalse(timed.state.value.complete)
 
-        val empty = SilenceSampleRequest()
-        empty.failSamplingTimeout("deadline")
+        val empty = SilenceSampleRequest(startedAtNanos = expiredPress)
+        assertEquals(0L, empty.remainingTimeoutMillis())
+        assertEquals(0L, empty.failSamplingTimeout("deadline"))
         assertEquals("deadline", empty.state.value.error)
 
         val failedRead = unclocked()
         failedRead.fail("microphone read failed")
         val failure = failedRead.state.value
-        failedRead.failSamplingTimeout("deadline")
+        assertEquals(0L, failedRead.failSamplingTimeout("deadline"))
         assertEquals(failure, failedRead.state.value)
 
         val cancelled = unclocked()
         cancelled.cancel()
         val cancellation = cancelled.state.value
-        cancelled.failSamplingTimeout("deadline")
+        assertEquals(0L, cancelled.failSamplingTimeout("deadline"))
         assertEquals(cancellation, cancelled.state.value)
         assertNull(cancelled.state.value.error)
 
@@ -363,7 +366,7 @@ class SilenceSampleWindowTest {
         feed(completed, pcm(8_000, 8_000 * 4), 8_000)
         val success = completed.state.value
         assertTrue(success.complete)
-        completed.failSamplingTimeout("deadline")
+        assertEquals(0L, completed.failSamplingTimeout("deadline"))
         assertEquals(success, completed.state.value)
     }
 
@@ -405,10 +408,12 @@ class SilenceSampleWindowTest {
             assertEquals(if (held) 58_000L else 8_000L,
                 request.remainingTimeoutMillis(press + 2_000_000_000L))
         }
-        val held = SilenceSampleRequest(held = true, startedAtNanos = press)
+        val expiredPress = System.nanoTime() - SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS * 1_000_000L
+        val held = SilenceSampleRequest(held = true, startedAtNanos = expiredPress)
         held.useTimedSample()
-        assertEquals(3_000L, held.remainingTimeoutMillis(press))
-        held.failSamplingTimeout("Microphone did not start")
+        assertEquals(3_000L, held.remainingTimeoutMillis(expiredPress))
+        assertEquals(0L, held.remainingTimeoutMillis())
+        assertEquals(0L, held.failSamplingTimeout("Microphone did not start"))
         held.accept(ByteArray(16), 0, 16, 8_000, 1, PcmSampleFormat.PCM_16)
         assertEquals("Microphone did not start", held.state.value.error)
         assertEquals(0, held.state.value.sampleRate)

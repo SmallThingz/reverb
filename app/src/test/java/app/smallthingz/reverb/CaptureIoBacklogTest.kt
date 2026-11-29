@@ -393,6 +393,165 @@ class CaptureIoBacklogTest {
         }
     }
 
+    @Test fun bindingDuringDeferredSettingsKeepsNativePcmFlowing() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.BIND)
+
+    @Test fun rebindingDuringDeferredSettingsKeepsNativePcmFlowing() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.REBIND)
+
+    @Test fun foregroundingDuringDeferredSettingsKeepsNativePcmFlowing() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.FOREGROUND)
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun initialHeldSamplingDuringDeferredSettingsFailsWithoutPausingNativePcm() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.INITIAL_HELD)
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun liveSamplingControlDuringDeferredSettingsFailsWithoutPausingNativePcm() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.TIMED_CONVERSION)
+
+    @Test fun commandCompletionDuringDeferredSettingsKeepsNativePcmFlowing() =
+        exerciseOptionalAdmissionDuringDeferredSettings(DeferredOptionalEntry.COMMAND_COMPLETION)
+
+    private enum class DeferredOptionalEntry { BIND, REBIND, FOREGROUND, INITIAL_HELD, TIMED_CONVERSION, COMMAND_COMPLETION }
+
+    private fun exerciseOptionalAdmissionDuringDeferredSettings(entry: DeferredOptionalEntry) {
+        val packets = listOf(byteArrayOf(11, 12), byteArrayOf(21, 22), ByteArray(8) { (31 + it).toByte() })
+        val sampling = entry == DeferredOptionalEntry.INITIAL_HELD || entry == DeferredOptionalEntry.TIMED_CONVERSION
+        val request = if (sampling) SilenceSampleRequest(held = true) else null
+        // Main timer cleanup follows the fixture's native/writer joins on both red and green paths.
+        Closeable {
+            request?.cancel()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }.use {
+            withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true) { f ->
+                val service = Robolectric.buildService(SettingsAdmissionService::class.java).get()
+                fun field(name: String) = ReverbService::class.java.getDeclaredField(name).apply { isAccessible = true }
+                field("audioHandler").set(service, f.writer)
+                field("captureIo").set(service, f.coordinator)
+                field("state").setInt(service, ReverbService.STATE_LISTENING)
+                field("durableCaptureIntentAuthorityValid").setBoolean(service, true)
+                field("durableListeningIntentEnabled").setBoolean(service, true)
+                field("audioRecord").set(service, f.source)
+                val lifetime = field("settingsRuntimeLifetime").get(service) as SettingsRuntimeLifetime
+                val continuity = field("captureContinuityGeneration").get(service) as java.util.concurrent.atomic.AtomicLong
+                val command = field("listeningCommandGeneration").get(service) as java.util.concurrent.atomic.AtomicLong
+                val beforeContinuity = continuity.get()
+                val beforeCommand = command.get()
+                val probeCallbacks = AtomicInteger()
+                val commandCompletions = AtomicInteger()
+                var failure: Throwable? = null
+                fun record(error: Throwable) {
+                    val first = failure
+                    if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+                }
+                fun cleanup(action: () -> Unit) { try { action() } catch (error: Throwable) { record(error) } }
+                try {
+                    if (entry == DeferredOptionalEntry.TIMED_CONVERSION) {
+                        // Admit the real Service request before installing/holding native input.
+                        // It borrows the same record; no temporary recorder or storage is opened.
+                        org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication())
+                            .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+                        field("configuredCaptureSnapshot").set(service, service.getConfigurationSnapshot())
+                        field("captureStoresAdmitted").setBoolean(service, true)
+                        field("captureStoresReady").setBoolean(service, true)
+                        service.sampleSilence(requireNotNull(request))
+                        f.onWriter {
+                            assertSame(request, field("silenceSampleRequest").get(service))
+                            assertTrue(request.running())
+                        }
+                        // This fixture checks real admission, not Settings disk/configuration IO.
+                        field("captureStoresAdmitted").setBoolean(service, false)
+                        field("captureStoresReady").setBoolean(service, false)
+                    }
+                    f.source.holdSecondRead = true
+                    f.start()
+                    f.await(f.writerEntered)
+                    f.await(f.source.secondReadEntered)
+                    assertSame(f.installed, f.coordinator.currentInput())
+                    assertEquals(2, f.source.reads.get())
+                    assertEquals(0, f.delivered.size)
+                    assertTrue(service.applyUpdatedPreferences())
+                    assertTrue(lifetime.isActive())
+                    assertEquals(1, service.starts)
+                    // FULL is checked before boundary acquisition. BUSY proves both spare mailbox
+                    // capacity and a still-deferred pause without changing its PCM boundary.
+                    assertEquals(CaptureControlMailbox.Admission.BUSY, f.coordinator.post(
+                        pauseInput = false, rejectIfDeferredPause = true,
+                        rejected = { probeCallbacks.incrementAndGet(); Unit },
+                        work = { probeCallbacks.incrementAndGet(); Unit }))
+                    when (entry) {
+                        DeferredOptionalEntry.BIND -> service.onBind(Intent(service, ReverbService::class.java))
+                        DeferredOptionalEntry.REBIND -> service.onRebind(Intent(service, ReverbService::class.java))
+                        DeferredOptionalEntry.FOREGROUND -> service.setAppUiForeground(Any(), true)
+                        DeferredOptionalEntry.COMMAND_COMPLETION -> {
+                            // This is the exact adapter called by UI/QS command finally.
+                            // Hold admission after Settings and before the old writer resumes.
+                            val post = ReverbService::class.java.getDeclaredMethod(
+                                "postCaptureCommandCompletion", Runnable::class.java).apply { isAccessible = true }
+                            assertTrue(post.invoke(service, Runnable { commandCompletions.incrementAndGet() }) as Boolean)
+                        }
+                        // Held initial admission has no registration-time control wake, isolating
+                        // the initial post. Conversion below isolates the already-live control post.
+                        DeferredOptionalEntry.INITIAL_HELD -> service.sampleSilence(requireNotNull(request))
+                        DeferredOptionalEntry.TIMED_CONVERSION -> requireNotNull(request).useTimedSample()
+                    }
+                    f.source.releaseSecondRead.countDown()
+                    assertTrue("$entry froze native admission behind deferred Settings with free capacity",
+                        f.source.extraReadEntered.await(2, TimeUnit.SECONDS))
+                    assertEquals("All three PCM packets must return before the next held read", 4, f.source.reads.get())
+                    assertEquals("Older writer must remain held throughout progression", 1L, f.releaseWriter.count)
+                    assertEquals(0, commandCompletions.get())
+                    assertEquals(0, f.delivered.size)
+                    assertEquals(packets.sumOf { it.size } + f.storage.budget.maxReadBytes,
+                        f.storage.ring.status().occupiedBytes)
+                    assertTrue(f.storage.ring.status().occupiedBytes < f.storage.budget.ringBytes)
+                    assertNull(f.storage.ring.status().terminal)
+                    assertEquals(beforeContinuity, continuity.get())
+                    assertEquals(beforeCommand, command.get())
+                    assertEquals(ReverbService.STATE_LISTENING, field("state").getInt(service))
+                    if (request != null) {
+                        assertTrue("BUSY settlement must precede timeout", request.remainingTimeoutMillis() > 0L)
+                        assertFalse("Live optional refusal must settle immediately", request.awaitingResult())
+                        assertEquals(service.getString(R.string.silence_sample_failed), request.state.value.error)
+                        assertFalse(request.state.value.cancelled)
+                    }
+                    f.releaseWriter.countDown()
+                    f.await(f.allDelivered)
+                    f.onWriter { assertTrue(lifetime.isActive()) }
+                    f.coordinator.stopInput(preserveInFlight = false)
+                    f.source.releaseExtraRead.countDown()
+                    f.onReader { Unit }
+                    f.awaitDrained()
+                    f.onWriter { assertFalse(lifetime.isActive()) }
+                    assertEquals(packets.size, f.delivered.size)
+                    packets.indices.forEach { assertArrayEquals(packets[it], f.delivered[it]) }
+                    assertEquals(0, probeCallbacks.get())
+                    assertEquals(if (entry == DeferredOptionalEntry.COMMAND_COMPLETION) 1 else 0,
+                        commandCompletions.get())
+                    assertEquals(0, f.failures.get())
+                    assertNull(f.unexpected.get())
+                    f.detach()
+                } catch (error: Throwable) {
+                    record(error)
+                } finally {
+                    cleanup { field("serviceDestroying").setBoolean(service, true) }
+                    cleanup { request?.cancel() }
+                    cleanup { f.coordinator.stopInput(preserveInFlight = false) }
+                    // Red stops at the third-read assertion: release every fixture gate before
+                    // its existing close path drains accepted controls and joins both workers.
+                    f.source.releaseSecondRead.countDown()
+                    f.releaseWriter.countDown()
+                    f.source.releaseExtraRead.countDown()
+                }
+                failure?.let { throw it }
+            }
+        }
+    }
+
+
     class SettingsAdmissionService : ReverbService() {
         var starts = 0
         override fun startService(intent: Intent): ComponentName {
@@ -886,6 +1045,43 @@ class CaptureIoBacklogTest {
         }
     }
 
+    @Test fun pausedNativeReturnDoesNotRetryAdmissionAndFenceCompletionResumesReader() {
+        val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4))
+        withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true) { f ->
+            f.source.holdSecondRead = true
+            f.start()
+            f.await(f.writerEntered)
+            f.await(f.source.secondReadEntered)
+            val admissionsAtControl = AtomicInteger(-1)
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, rejected = { f.unexpected.compareAndSet(null, AssertionError("Healthy pause rejected")) },
+                work = { admissionsAtControl.set(f.readAdmissions.get()) }))
+
+            f.source.releaseSecondRead.countDown()
+            // A continuation posted by native return may sit behind the first marker.
+            // The second marker observes that continuation without a timing-based sleep.
+            repeat(2) { f.onReader { Unit } }
+            assertEquals("A paused ring must not retry admission after native return", 2, f.readAdmissions.get())
+            assertFalse(f.storage.ring.status().reading)
+
+            f.releaseWriter.countDown()
+            f.await(f.source.extraReadEntered)
+            f.onWriter { Unit }
+            assertEquals("Draining paused packets must not schedule reader retries", 2, admissionsAtControl.get())
+            assertEquals("Fence completion must resume the next real read", 3, f.readAdmissions.get())
+            assertEquals(3, f.source.reads.get())
+            assertEquals(2, f.delivered.size)
+            packets.indices.forEach { assertArrayEquals(packets[it], f.delivered[it]) }
+            assertNull(f.unexpected.get())
+
+            f.coordinator.stopInput(preserveInFlight = false)
+            f.source.releaseExtraRead.countDown()
+            f.onReader { Unit }
+            f.awaitDrained()
+            f.detach()
+        }
+    }
+
     @Test fun drainedPacketDoesNotPostAnEmptyWriterTurnWhileNextReadBlocks() {
         val packet = byteArrayOf(1, 2)
         withFixture(CapturePcmBudget(2, 8, 32, 8), listOf(packet), holdNextRead = true) { f ->
@@ -1091,6 +1287,7 @@ class CaptureIoBacklogTest {
         val failures = AtomicInteger()
         val writerFailures = AtomicInteger()
         val writerDispatches = AtomicInteger()
+        val readAdmissions = AtomicInteger()
         val deliveredAtFailure = AtomicInteger(-1)
         val inputFailure = AtomicReference<Throwable>()
         val unexpected = AtomicReference<Throwable>()
@@ -1120,7 +1317,9 @@ class CaptureIoBacklogTest {
         fun start() = onWriter { installAndResume() }
         fun installAndResume() {
             installed = coordinator.install(source, 1, 2, storage,
-                admit = { ring -> ring.reserve(identity, storage.budget.maxReadBytes).also {
+                admit = { ring ->
+                    readAdmissions.incrementAndGet()
+                    ring.reserve(identity, storage.budget.maxReadBytes).also {
                     if (it == null && ring.status().terminal == CapturePcmRing.Terminal.EXHAUSTED) exhausted.countDown()
                 } }, mayComplete = { true }, captureClockRequested = { false })
             coordinator.resumeInput()
