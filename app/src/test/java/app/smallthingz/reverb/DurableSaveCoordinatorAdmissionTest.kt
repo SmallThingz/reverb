@@ -657,6 +657,155 @@ class DurableSaveCoordinatorAdmissionTest {
         }
     }
 
+    @Test fun completeSaveRetriesAfterBatchUnlinkBarrierFailureWithoutReencoding() = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            val first = coordinator(context)
+            val handle = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                first.admit(it, managedWavRequest())
+            }
+            provider.ownedJobIds += handle.id
+            val journal = DurableSaveJournal(File(root, "durable-saves"))
+            val accepted = journal.read(handle.id)
+            val proofs = accepted.source.objects
+            // The 4,096-byte retention fixture splits 512 bytes into two 256-byte chunks.
+            // Both proofs must share the one batch whose unlink barrier is faulted below.
+            assertEquals("Two fixture chunks, one retirement batch", 2, proofs.size)
+            val marker = proofs.map { DurablePcmPins.referenceFile(journal.directory(handle.id), it) }.distinct().single()
+            val sources = proofs.map { File(it.sourcePath) }
+            val sourceBytes = sources.associateWith { it.readBytes() }
+            val output = File(root, "provider-output.wav")
+            val dao = RecordingDatabase.getInstance(context).recordingDao()
+            var beforeRelease: DurableSaveRecord? = null
+            var publishedInode: Any? = null
+            var publishedRow: RecordingEntity? = null
+            var releaseBoundaries = 0
+            var failureCallbacks = 0
+            var successCallbacks = 0
+            DurableSaveFaultHooks.onBoundary = { id, boundary ->
+                if (id == handle.id && boundary == "BEFORE_PIN_RELEASE") {
+                    assertEquals(1, ++releaseBoundaries)
+                    beforeRelease = journal.read(id).also { assertEquals(DurableSaveStage.COMPLETE, it.stage) }
+                    assertTrue(marker.isFile)
+                    assertArrayEquals(expectedWav(pcm), output.readBytes())
+                    publishedInode = Files.getAttribute(output.toPath(), "unix:ino")
+                    publishedRow = requireNotNull(runBlocking { dao.findById(provider.uri.toString()) })
+                    assertEquals(0, JournalHostIoShadow.failDirectorySyncs)
+                    // The next directory fsync belongs to real batch unlink retirement.
+                    // Do not perform retirement or throw from this boundary hook.
+                    JournalHostIoShadow.failDirectorySyncs = 1
+                }
+            }
+            try {
+                val failure = assertThrows(android.system.ErrnoException::class.java) {
+                    first.materialize(handle.id, onFailurePublished = { failureCallbacks++ },
+                        onReady = { successCallbacks++ }, checkActive = {})
+                }
+                assertEquals(android.system.OsConstants.EIO, failure.errno)
+                assertTrue(failure.message.orEmpty().contains("fsync"))
+                assertEquals("The injected barrier must actually fail", 0, JournalHostIoShadow.failDirectorySyncs)
+            } finally {
+                DurableSaveFaultHooks.onBoundary = null
+                JournalHostIoShadow.failDirectorySyncs = 0
+            }
+            assertEquals(1, releaseBoundaries)
+            assertEquals(1, failureCallbacks)
+            assertEquals(0, successCallbacks)
+            assertEquals(1, first.pendingCount())
+            val retained = journal.read(handle.id)
+            val completed = requireNotNull(beforeRelease)
+            assertEquals(DurableSaveStage.COMPLETE, retained.stage)
+            assertTrue(retained.error.isNotBlank())
+            assertEquals(completed.output, retained.output)
+            assertEquals(completed.source.objects, retained.source.objects)
+            assertEquals(requireNotNull(completed.fingerprint).digest.byteCount,
+                requireNotNull(retained.fingerprint).digest.byteCount)
+            assertArrayEquals(completed.fingerprint!!.digest.sha256, retained.fingerprint!!.digest.sha256)
+            assertFalse("Unlink was visible before its failed directory barrier", marker.exists())
+            assertTrue(proofs.all { DurablePcmPins.hasReference(journal.directory(handle.id), it) })
+            assertTrue(sources.all { DurablePcmPins.isProtected(it) })
+            assertEquals(publishedRow, runBlocking { dao.findById(provider.uri.toString()) })
+            assertEquals(publishedInode, Files.getAttribute(output.toPath(), "unix:ino"))
+            assertArrayEquals(expectedWav(pcm), output.readBytes())
+            assertEquals(1, provider.inserts)
+            assertEquals(1, provider.updates)
+            assertEquals(0, provider.pending)
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            val failed = DurableSaveJobs.state.value.single { it.id == handle.id }
+            assertEquals(SavePhase.FAILED, failed.phase)
+            assertFalse(failed.terminallyRetired)
+
+            // Clear may retire the timeline, but the failed barrier still protects PCM.
+            store.clear()
+            assertEquals(0.0, store.durationSeconds(), 0.0)
+            assertTrue(proofs.all { DurablePcmPins.hasReference(journal.directory(handle.id), it) })
+            assertTrue(sources.all { DurablePcmPins.isProtected(it) })
+            sources.forEach { source -> assertArrayEquals(sourceBytes.getValue(source), source.readBytes()) }
+
+            val fresh = coordinator(context)
+            val sourceObjects = sources.map { source ->
+                ServiceStateOsShadow.lstat(source.absolutePath).let { it.st_dev to it.st_ino }
+            }.toSet()
+            var sourceDescriptorVisits = 0
+            var retryReleaseBoundaries = 0
+            JournalHostIoShadow.beforeFstat = { descriptor ->
+                val observed = try {
+                    // Call the delegate directly: Os.fstat would recurse through this hook.
+                    ServiceStateOsShadow.fstat(descriptor)
+                } catch (error: android.system.ErrnoException) {
+                    if (error.errno != android.system.OsConstants.EBADF) throw error
+                    // Let JournalHostIoShadow perform its normal invalid-fd handling.
+                    null
+                }
+                if (observed != null && (observed.st_dev to observed.st_ino) in sourceObjects) {
+                    sourceDescriptorVisits++
+                    throw AssertionError("COMPLETE recovery must not reopen source PCM")
+                }
+            }
+            DurableSaveFaultHooks.onBoundary = { id, boundary ->
+                if (id == handle.id) when (boundary) {
+                    "BEFORE_WRITER", "PCM_BATCH" -> fail("COMPLETE retry entered encoding: $boundary")
+                    "BEFORE_PIN_RELEASE" -> retryReleaseBoundaries++
+                }
+            }
+            val recording = try {
+                // A new coordinator reloads the manifest; process-local barrier ownership
+                // remains intact. This is recovery/retry, not a simulated process kill.
+                assertEquals(listOf(handle.id), fresh.recover().map { it.id })
+                fresh.materialize(handle.id, onFailurePublished = { failureCallbacks++ },
+                    onReady = { successCallbacks++ }, checkActive = {})
+            } finally {
+                DurableSaveFaultHooks.onBoundary = null
+                JournalHostIoShadow.beforeFstat = {}
+            }
+            assertEquals(0, sourceDescriptorVisits)
+            assertEquals(1, retryReleaseBoundaries)
+            assertEquals(1, failureCallbacks)
+            assertEquals(1, successCallbacks)
+            assertEquals(0, fresh.pendingCount())
+            assertEquals(provider.uri.toString(), recording.id)
+            assertEquals(requireNotNull(publishedRow).fileIdentity, recording.fileIdentity)
+            assertEquals(publishedRow!!.displayName, recording.displayName)
+            assertEquals(recording, runBlocking { dao.findById(recording.id) })
+            assertEquals(publishedInode, Files.getAttribute(output.toPath(), "unix:ino"))
+            assertArrayEquals(expectedWav(pcm), output.readBytes())
+            assertEquals(1, provider.inserts)
+            assertEquals(1, provider.updates)
+            assertEquals(0, provider.pending)
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            assertFalse(journal.directory(handle.id).exists())
+            assertTrue(proofs.none { DurablePcmPins.hasReference(journal.directory(handle.id), it) })
+            assertTrue(sources.none { DurablePcmPins.isProtected(it) })
+            assertTrue(DurableSaveJobs.state.value.single { it.id == handle.id }.terminallyRetired)
+            assertSame(recording, fresh.materialize(handle.id, onReady = { successCallbacks++ },
+                checkActive = { error("Retired result must not start another materialization") }))
+            assertEquals("Cached result must not replay success", 1, successCallbacks)
+            store.close()
+            assertTrue("Normal retention may reclaim PCM only after retry finishes", sources.none { it.exists() })
+            assertArrayEquals(expectedWav(pcm), output.readBytes())
+            provider.assertClosed()
+        }
+    }
+
     @Test fun failureAfterPinRetirementDoesNotResurrectCompletedSave() = withFixture { context, root, store, pcm ->
         withOwnedMedia(context, root) { provider ->
             val coordinator = coordinator(context)
