@@ -274,6 +274,8 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
     var needsFadeIn = false
         private set
 
+    val hasPending: Boolean get() = pending.isNotEmpty()
+
     fun seedOverlap(bytes: ByteArray, nowNanos: Long) {
         check(pending.isEmpty())
         pending = bytes
@@ -1002,6 +1004,30 @@ internal fun previewPlaybackDrainStalled(
     nowMillis >= lastAdvanceMillis &&
     nowMillis - lastAdvanceMillis >= timeoutMillis
 
+/** Worker-local stall state shared by ordinary preview and shuttle native writes. */
+private class PreviewWriteProgress(private val nowNanos: () -> Long) {
+    private var zeroSinceNanos: Long? = null
+
+    /** Account physical progress even when the write's transport was revoked in flight. */
+    fun record(written: Int): Boolean {
+        if (written > 0) zeroSinceNanos = null
+        if (written != 0) return false
+        val now = nowNanos()
+        val since = zeroSinceNanos ?: now.also { zeroSinceNanos = it }
+        return previewPlaybackDrainStalled(since / 1_000_000L, now / 1_000_000L)
+    }
+
+    fun settledIdle() { zeroSinceNanos = null }
+
+    /** Call after current-owner and stall checks, outside all native ownership gates. */
+    fun accepted(written: Int, operation: String): Boolean {
+        if (written < 0) throw IOException("$operation write failed: $written")
+        if (written > 0) return true
+        Thread.sleep(2L)
+        return false
+    }
+}
+
 internal fun ReverbService.TimelineSnapshot.readWaveformEnvelopeProgressive(
     pass: RangeWaveformPass,
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
@@ -1028,6 +1054,7 @@ internal class TimelineAudioPreviewController(
     collectShuttleTimings: Boolean = false,
     private val shuttleNowNanos: () -> Long = System::nanoTime,
     private val onShuttleTargetWait: ((Float) -> Unit)? = null,
+    private val onShuttleFailure: ((Throwable) -> Unit)? = null,
 ) : Closeable {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generation = AtomicLong(0L)
@@ -1714,17 +1741,22 @@ internal class TimelineAudioPreviewController(
             nativeScratchRun = ShuttlePcmNative.openRun()
             val shuttleOwner = quietOwner(shuttleTrack)
             val budget = ShuttleRenderBudget(shuttleSampleRate)
+            // A transport reset must not restart a physical owner's no-progress deadline.
+            val writeProgress = PreviewWriteProgress(shuttleNowNanos)
+            fun checkPhysicalCurrent() {
+                checkShuttleCurrent()
+                if (shuttleOwner.isRetired) {
+                    // A reset failure publishes its cause before retirement. Read it only
+                    // after observing terminal, so cancellation cannot hide the failure.
+                    shuttleOwner.transportFailure?.let { throw it }
+                    throw PreviewCancelled()
+                }
+            }
             fun renderTransport(transportEpoch: Long) {
                 // Flush breaks queue/underrun continuity, not established physical-track adaptation.
                 budget.discardUnityPressure()
                 fun checkTransportCurrent() {
-                    checkShuttleCurrent()
-                    if (shuttleOwner.isRetired) {
-                        // Read the cause AFTER observing terminal. A reset failure publishes
-                        // its cause before retirement; sampling it earlier can miss that race.
-                        shuttleOwner.transportFailure?.let { throw it }
-                        throw PreviewCancelled()
-                    }
+                    checkPhysicalCurrent()
                     if (shuttleCommand.get()?.transportEpoch != transportEpoch) throw ShuttleTransportChanged
                 }
                 var transportPrimed = false
@@ -1775,8 +1807,13 @@ internal class TimelineAudioPreviewController(
                                 if (transportPrimed) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
                         }
                     } ?: run { checkTransportCurrent(); throw PreviewCancelled() }
+                    val stalled = writeProgress.record(written)
+                    checkPhysicalCurrent()
+                    // Epoch changes cannot repeatedly hide zero native progress. Physical
+                    // cancellation/retirement still wins; obsolete PCM never advances or plays.
+                    if (stalled) throw IOException("Audio shuttle write stalled")
                     checkTransportCurrent()
-                    if (written <= 0) throw IOException("Audio shuttle write failed: $written")
+                    if (!writeProgress.accepted(written, "Audio shuttle")) continue
                     offset += written
                     // Do not pause the normal Library player until shuttle audio is actually
                     // queued. Opening/normalizing a saved WAV can block; firing this callback
@@ -1816,6 +1853,13 @@ internal class TimelineAudioPreviewController(
                 if (previousTail.isEmpty()) return
                 write(fadeOutShuttlePcm16(previousTail, channelCount, grainEdgeFrames))
                 previousTail = ByteArray(0)
+            }
+
+            fun settleWriteIdle() {
+                checkTransportCurrent()
+                // No source demand is idle only after every retained tail is submitted.
+                // Transport reset/readiness waits deliberately never clear the stall budget.
+                if (previousTail.isEmpty() && !unityTail.hasPending) writeProgress.settledIdle()
             }
 
             fun renderGrain(startSeconds: Double, endSeconds: Double, anchorSeconds: Double,
@@ -1924,6 +1968,7 @@ internal class TimelineAudioPreviewController(
                     unityPcm = null
                     budget.discardUnityPressure()
                     previousDirection = 0
+                    settleWriteIdle()
                     Thread.sleep(8L)
                     continue
                 }
@@ -1984,6 +2029,8 @@ internal class TimelineAudioPreviewController(
                     }
                     if (block == null) {
                         write(unityTail.finishWhenWaiting(now, commandAge))
+                        // A scheduling/lookahead wait is not proof that output is no longer owed.
+                        if (admittedUpper <= admittedLower) settleWriteIdle()
                         Thread.sleep(if (commandAge > SHUTTLE_UNITY_PROJECTION_NANOS) 8L else 2L)
                         continue
                     }
@@ -2107,6 +2154,7 @@ internal class TimelineAudioPreviewController(
                 if (end <= start) {
                     finishPendingTail()
                     previousAnchorSeconds = null
+                    if (upper <= lower) settleWriteIdle()
                     Thread.sleep(8L)
                     continue
                 }
@@ -2171,11 +2219,7 @@ internal class TimelineAudioPreviewController(
             }
             }
             while (isShuttleCurrent(token, ordinaryAuthority)) {
-                checkShuttleCurrent()
-                if (shuttleOwner.isRetired) {
-                    shuttleOwner.transportFailure?.let { throw it }
-                    throw PreviewCancelled()
-                }
+                checkPhysicalCurrent()
                 val epoch = shuttleCommand.get()?.transportEpoch ?: break
                 if (!shuttleOwner.transportReady(epoch)) {
                     Thread.sleep(8L)
@@ -2200,7 +2244,8 @@ internal class TimelineAudioPreviewController(
                 authorityHandle?.let { ordinaryAuthority?.detach(it) }
                 // Register proof ownership before a fallback can request normal playback.
                 failure?.let { error ->
-                    postShuttleFailureRecovery(token, ordinaryAuthority, onFailureAfterStart, error, startedCallbackSent)
+                    postShuttleFailureRecovery(token, ordinaryAuthority, onFailureAfterStart, error, startedCallbackSent,
+                        failureAlreadyReported = track?.let { quietOwner(it).transportFailure === error } == true)
                 }
                 // A retiring worker must not clear a newer gesture published by the UI thread.
                 activeShuttleToken.compareAndSet(token, 0L)
@@ -2224,13 +2269,21 @@ internal class TimelineAudioPreviewController(
         onFailureAfterStart: (() -> Unit)?,
         error: Exception,
         startedCallbackSent: Boolean = false,
+        failureAlreadyReported: Boolean = false,
     ) {
-        if (error is PreviewCancelled || error is CancellationException || error is InterruptedException ||
-            Thread.currentThread().isInterrupted || onFailureAfterStart == null ||
-            !(authority?.playbackSuspended ?: startedCallbackSent) || !isShuttleCurrent(token, authority)) return
-        // The same Library gesture can still own suspension after its AudioTrack is replaced.
+        if (error is PreviewCancelled || error === ShuttleTransportChanged ||
+            error is CancellationException || error is InterruptedException ||
+            Thread.currentThread().isInterrupted || !isShuttleCurrent(token, authority)) return
+        val recover = onFailureAfterStart?.takeIf { authority?.playbackSuspended ?: startedCallbackSent }
+        // Native reset failures already use the cleanup reporter. Do not duplicate
+        // its incident/feedback, but retain the same-gesture Library recovery callback.
+        val report = onShuttleFailure.takeUnless { failureAlreadyReported }
+        if (recover == null && report == null) return
         postIfCurrent(token) {
-            if (authority?.active != false) onFailureAfterStart()
+            if (authority?.active != false) {
+                report?.invoke(error)
+                recover?.invoke()
+            }
         }
     }
 
@@ -2250,6 +2303,7 @@ internal class TimelineAudioPreviewController(
         var playbackFailure: Throwable? = null
         var trackReleaseFailure: Throwable? = null
         var startedCallbackSent = false
+        val writeProgress = PreviewWriteProgress(shuttleNowNanos)
         try {
             checkCurrent(token)
             val opened = sourceFactory()
@@ -2311,7 +2365,10 @@ internal class TimelineAudioPreviewController(
                         track.write(array, position, requested,
                             if (startedCallbackSent) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
                     } ?: throw PreviewCancelled()
-                    if (written <= 0) throw IOException("Audio preview write failed: $written")
+                    val stalled = writeProgress.record(written)
+                    checkCurrent(token)
+                    if (stalled) throw IOException("Audio preview write stalled")
+                    if (!writeProgress.accepted(written, "Audio preview")) continue
                     position += written
                     submittedFrames += written / frameBytes
                     if (!startedCallbackSent) {

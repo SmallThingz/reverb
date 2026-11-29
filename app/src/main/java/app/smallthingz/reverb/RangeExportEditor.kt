@@ -423,6 +423,7 @@ internal class RangeExportEditorState(
 ) {
     private val previewController = TimelineAudioPreviewController(
         onTrackReleaseFailure = onPreviewReleaseFailure,
+        onShuttleFailure = { error -> if (playbackAllowed) onPreviewFailure(error) },
     )
 
     var snapshot by rangeUiState(mutableStateOf<ReverbService.TimelineSnapshot?>(null), notifyNativeUiChanged)
