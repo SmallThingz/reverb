@@ -338,7 +338,7 @@ private fun blendShuttleEntrance(current: ByteArray, previous: ByteArray, channe
     }
 }
 
-/** One track epoch owns its pressure evidence and its bounded recovery choices. */
+/** One physical track retains its bounded recovery choices across transport resets. */
 internal class ShuttleRenderBudget(sampleRate: Int) {
     private val lowWaterFrames = (SHUTTLE_UNITY_WINDOW_GUARD_SECONDS * sampleRate).roundToLong()
     private val extraFrames = (SHUTTLE_CROSSFADE_SECONDS * sampleRate).roundToInt()
@@ -1186,6 +1186,7 @@ internal class TimelineAudioPreviewController(
         val rate: Float,
         val admission: ShuttlePlaybackAdmission,
         val observedNanos: Long,
+        val transportEpoch: Long = 0L,
     ) {
         val startSeconds: Double get() = admission.startSeconds
         val endSeconds: Double get() = admission.endSeconds
@@ -1335,16 +1336,17 @@ internal class TimelineAudioPreviewController(
         val owned = synchronized(trackLock) { activeTrack?.let { it to activeTrackEpoch } } ?: return null
         val (track, epoch) = owned
         val owner = quietOwner(track)
-        val sample = owner.read {
+        val sample = owner.observeTransport { transportEpoch ->
             PreviewTrackObservation(epoch, owner.observationIdentity,
                 track.playbackHeadPosition.toLong() and 0xffff_ffffL, track.underrunCount, track.playState,
                 track.sampleRate, track.channelCount, track.bufferSizeInFrames,
                 track.bufferCapacityInFrames, track.audioSessionId,
                 owner.acceptedWriteBytes / pcm16FrameBytes(track.channelCount),
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) track.startThresholdInFrames else null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) track.startThresholdInFrames else null,
+                transportEpoch = transportEpoch)
         } ?: return null
         return sample.takeIf { isCurrent(epoch) && synchronized(trackLock) {
-            activeTrack === track && activeTrackEpoch == epoch
+            activeTrack === track && activeTrackEpoch == epoch && owner.transportReady(sample.transportEpoch)
         } }
     }
 
@@ -1533,13 +1535,20 @@ internal class TimelineAudioPreviewController(
         val admission = (previous?.admission ?: ShuttlePlaybackAdmission(0.0, 0.0, 0)).updated(
             fromSeconds.coerceAtLeast(0.0), untilSeconds.coerceAtLeast(fromSeconds), boundedRate,
         )
-        val next = ShuttleCommand(sanitizedShuttlePositionSeconds(atSeconds), boundedRate, admission, shuttleNowNanos())
-        if (previous != null && admission.requiresRetirementOf(previous.admission)) {
-            // Expanding the range preserves every queued source frame. Only exclusion or a
-            // direction reversal (including through zero) retires the physical queue.
-            // A blocked old write may return, but that track can never play again.
+        val revokesQueue = previous != null && admission.requiresRetirementOf(previous.admission)
+        val reverses = previous != null && previous.admission.direction != 0 &&
+            admission.direction != 0 && admission.direction != previous.admission.direction
+        val next = ShuttleCommand(sanitizedShuttlePositionSeconds(atSeconds), boundedRate, admission,
+            shuttleNowNanos(), (previous?.transportEpoch ?: 0L) + if (revokesQueue) 1L else 0L)
+        if (reverses) {
             restartShuttle?.invoke(next)
-        } else shuttleCommand.set(next)
+        } else synchronized(trackLock) {
+            shuttleCommand.set(next)
+            // Moving an edit boundary can contract every frame. Revoke the old queue,
+            // but keep its physical owner: control pauses, joins the old write, and flushes
+            // before the worker can prime this epoch. Expansion preserves queued support.
+            if (revokesQueue) activeTrack?.let { requestShuttleTransportReset(it, next.transportEpoch) }
+        }
     }
 
     fun stopShuttle() {
@@ -1607,6 +1616,27 @@ internal class TimelineAudioPreviewController(
         }
     }
 
+    private fun requestShuttleTransportReset(track: AudioTrack, epoch: Long) {
+        val owner = quietOwner(track)
+        if (!owner.revokeTransport(epoch)) return
+        val reset = Runnable {
+            try {
+                owner.resetTransport({ track.pause() }, { track.flush() })
+            } catch (error: Throwable) {
+                // A failed reusable reset cannot admit more PCM. Keep terminal release
+                // on its existing owner, including its quiet-proof and failure reporting.
+                owner.failTransport(error)
+                retireTrack(track)
+                reportTrackReleaseFailure(error)
+            }
+        }
+        if (executeIfAccepted(controlExecutor, reset)) return
+        runCleanupReportingThrowable(
+            { Thread(reset, "Reverb-range-preview-reset-fallback").apply { isDaemon = true }.start() },
+            { error -> owner.failTransport(error); owner.cleanupRejected(); reportTrackReleaseFailure(error) },
+        )
+    }
+
     private fun shuttle(
         token: Long,
         source: ShuttlePcmSource,
@@ -1623,6 +1653,7 @@ internal class TimelineAudioPreviewController(
             if (ordinaryAuthority?.active == false) throw PreviewCancelled()
         }
         var startedCallbackSent = false
+        val handoffCompleted = java.util.concurrent.atomic.AtomicBoolean(onStarted == null)
         var failure: Exception? = null
         try {
             checkShuttleCurrent()
@@ -1677,8 +1708,26 @@ internal class TimelineAudioPreviewController(
                 checkShuttleCurrent()
                 activeTrack = shuttleTrack
                 activeTrackEpoch = token
+                // Bounds may have changed while source/track creation was in flight.
+                shuttleCommand.get()?.let { requestShuttleTransportReset(shuttleTrack, it.transportEpoch) }
             }
             nativeScratchRun = ShuttlePcmNative.openRun()
+            val shuttleOwner = quietOwner(shuttleTrack)
+            val budget = ShuttleRenderBudget(shuttleSampleRate)
+            fun renderTransport(transportEpoch: Long) {
+                // Flush breaks queue/underrun continuity, not established physical-track adaptation.
+                budget.discardUnityPressure()
+                fun checkTransportCurrent() {
+                    checkShuttleCurrent()
+                    if (shuttleOwner.isRetired) {
+                        // Read the cause AFTER observing terminal. A reset failure publishes
+                        // its cause before retirement; sampling it earlier can miss that race.
+                        shuttleOwner.transportFailure?.let { throw it }
+                        throw PreviewCancelled()
+                    }
+                    if (shuttleCommand.get()?.transportEpoch != transportEpoch) throw ShuttleTransportChanged
+                }
+                var transportPrimed = false
             val overlapFrames = (SHUTTLE_CROSSFADE_SECONDS * shuttleSampleRate.toDouble())
                 .roundToInt()
                 .coerceAtLeast(1)
@@ -1699,18 +1748,18 @@ internal class TimelineAudioPreviewController(
             val unityMode = ShuttleUnityMode()
             var lastReportedWait: ShuttleCommand? = null
             var lastWaitWasFresh = false
-            val budget = ShuttleRenderBudget(shuttleSampleRate)
             val nativePlaybackHead = PlaybackHeadFrameCounter()
             var unityBlocksSinceObservation = 0
+            var unityBufferAdaptationApplied = false
             var priorUnityBounds: Pair<Double, Double>? = null
             var admittedUnityBounds: Pair<Double, Double>? = null
 
-            fun observeNativeQueue(action: (queuedFrames: Long, underruns: Int) -> Unit) {
+            fun observeNativeQueue(action: (queuedFrames: Long, underruns: Int, playedFrames: Long) -> Unit) {
                 val owner = quietOwner(shuttleTrack)
                 owner.read {
-                    checkShuttleCurrent()
+                    checkTransportCurrent()
                     val head = nativePlaybackHead.update(shuttleTrack.playbackHeadPosition)
-                    action((owner.acceptedWriteBytes / frameBytes - head).coerceAtLeast(0L), shuttleTrack.underrunCount)
+                    action((owner.acceptedWriteBytes / frameBytes - head).coerceAtLeast(0L), shuttleTrack.underrunCount, head)
                 }
             }
 
@@ -1718,38 +1767,45 @@ internal class TimelineAudioPreviewController(
                 if (bytes.isEmpty()) return
                 var offset = 0
                 while (offset < bytes.size) {
-                    checkShuttleCurrent()
+                    checkTransportCurrent()
                     val written = timeShuttleStage(if (startedCallbackSent) 0L else token, { PreviewShuttleStage.FIRST_WRITE }) {
-                        quietOwner(shuttleTrack).write {
-                            checkShuttleCurrent()
+                        quietOwner(shuttleTrack).write(transportEpoch) {
+                            checkTransportCurrent()
                             shuttleTrack.write(bytes, offset, bytes.size - offset,
-                                if (startedCallbackSent) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
+                                if (transportPrimed) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
                         }
-                    } ?: throw PreviewCancelled()
+                    } ?: run { checkTransportCurrent(); throw PreviewCancelled() }
+                    checkTransportCurrent()
                     if (written <= 0) throw IOException("Audio shuttle write failed: $written")
                     offset += written
                     // Do not pause the normal Library player until shuttle audio is actually
                     // queued. Opening/normalizing a saved WAV can block; firing this callback
                     // before the first successful write creates a silent handoff gap on slow I/O.
-                    if (!startedCallbackSent) {
+                    if (!transportPrimed) {
+                        transportPrimed = true
                         startedCallbackSent = true
                         // Prime one grain, then acknowledge the normal-player pause before
                         // this track can sound. A delayed UI callback cannot mix both owners.
-                        if (onStarted != null) awaitPreviewPlaybackHandoff(
-                            checkCurrent = ::checkShuttleCurrent,
+                        if (!handoffCompleted.get() && onStarted != null) awaitPreviewPlaybackHandoff(
+                            checkCurrent = ::checkTransportCurrent,
                             post = { action -> mainHandler.post { action() } },
-                            action = onStarted,
+                            action = {
+                                if (!handoffCompleted.get()) {
+                                    onStarted()
+                                    handoffCompleted.set(true)
+                                }
+                            },
                         )
-                        checkShuttleCurrent()
-                        if (!quietOwner(shuttleTrack).play {
+                        checkTransportCurrent()
+                        if (!quietOwner(shuttleTrack).play(transportEpoch) {
                                 playPrimedPreviewTrack(
                                     Build.VERSION.SDK_INT, written / frameBytes, shuttleTrack::setBufferSizeInFrames,
                                 ) {
                                     // Legacy buffer sizing can return after the scrub was retired.
-                                    checkShuttleCurrent()
+                                    checkTransportCurrent()
                                     shuttleTrack.play()
                                 }
-                            }) throw PreviewCancelled()
+                            }) { checkTransportCurrent(); throw PreviewCancelled() }
                     }
                 }
             }
@@ -1782,11 +1838,11 @@ internal class TimelineAudioPreviewController(
                     } else requestedCacheStart
                     val cacheEnd = (anchorSeconds + SHUTTLE_CACHE_HALF_SPAN_SECONDS)
                         .coerceAtMost(upper)
-                    checkShuttleCurrent()
+                    checkTransportCurrent()
                     val pcm = timeShuttleStage(token, { PreviewShuttleStage.READ_NORMALIZE }) {
-                        source.readPcm16(cacheStart, cacheEnd, shuttleSampleRate, lower, upper, ::checkShuttleCurrent)
+                        source.readPcm16(cacheStart, cacheEnd, shuttleSampleRate, lower, upper, ::checkTransportCurrent)
                     } ?: return null
-                    checkShuttleCurrent()
+                    checkTransportCurrent()
                     val actualDuration = pcm.size.toDouble() /
                         (shuttleSampleRate.toDouble() * frameBytes)
                     window = ShuttlePcmWindow(
@@ -1813,7 +1869,7 @@ internal class TimelineAudioPreviewController(
                     previousTail.isNotEmpty() && startSeconds > lower && endSeconds < upper
                 val renderStarted = if (measure) shuttleNowNanos() else 0L
                 val selected = timeShuttleStage(token, { PreviewShuttleStage.RENDER_GRAIN }) {
-                    withPcmConversionAdmission(::checkShuttleCurrent) {
+                    withPcmConversionAdmission(::checkTransportCurrent) {
                         renderShuttlePcm16(
                             input = activeWindow.pcm,
                             windowStartSeconds = activeWindow.startSeconds,
@@ -1840,7 +1896,7 @@ internal class TimelineAudioPreviewController(
                     val latest = shuttleCommand.get()
                     if (renderNanos >= SHUTTLE_RENDER_DEADLINE_NANOS && latest != null &&
                         (abs(latest.rate) > 1f || continuousShift != null && shuttleUsesContinuousGrains(latest.rate))) {
-                        observeNativeQueue { frames, _ ->
+                        observeNativeQueue { frames, _, _ ->
                             budget.observeGrainRender(now, now - latest.observedNanos, frames, renderNanos)
                         }
                     }
@@ -1849,7 +1905,9 @@ internal class TimelineAudioPreviewController(
             }
 
             while (isShuttleCurrent(token, ordinaryAuthority)) {
+                checkTransportCurrent()
                 val command = shuttleCommand.get() ?: break
+                if (command.transportEpoch != transportEpoch) throw ShuttleTransportChanged
                 val rate = command.rate
                 val magnitude = abs(rate)
                 val continuousGrains = shuttleUsesContinuousGrains(rate)
@@ -1933,24 +1991,33 @@ internal class TimelineAudioPreviewController(
                     val audibleBlock = if (unityTail.needsFadeIn && !block.fadeIn) block.copy(fadeIn = true) else block
                     val packet = timeShuttleStage(token, { PreviewShuttleStage.RENDER_GRAIN }) {
                         checkNotNull(unityPcm).render(audibleBlock, taperBoundary = false) { start, end ->
-                            checkShuttleCurrent()
+                            checkTransportCurrent()
                             timeShuttleStage(token, { PreviewShuttleStage.READ_NORMALIZE }) {
-                                source.readUnityPcm16(start, end, shuttleSampleRate, lower, upper, ::checkShuttleCurrent)
+                                source.readUnityPcm16(start, end, shuttleSampleRate, lower, upper, ::checkTransportCurrent)
                             }
                         }
                     }
-                    if (startedCallbackSent && !block.reachesBoundary && budget.extraUnityLookaheadFrames == 0 &&
+                    if (transportPrimed && !block.reachesBoundary &&
+                        (budget.extraUnityLookaheadFrames == 0 || !unityBufferAdaptationApplied) &&
                         ++unityBlocksSinceObservation >= 4) {
                         unityBlocksSinceObservation = 0
                         val sampledAt = shuttleNowNanos()
                         val latest = shuttleCommand.get()
                         if (latest != null && shuttleUsesUnityStream(latest.rate)) {
-                            observeNativeQueue { frames, underruns ->
-                                if (budget.observeUnity(sampledAt, sampledAt - latest.observedNanos, frames, underruns)) {
+                            observeNativeQueue { frames, underruns, playedFrames ->
+                                budget.observeUnity(sampledAt, sampledAt - latest.observedNanos, frames, underruns)
+                                if (budget.extraUnityLookaheadFrames > 0) {
                                     val requested = (SHUTTLE_GRAIN_OUTPUT_SECONDS * shuttleSampleRate).roundToInt() +
                                         budget.extraUnityLookaheadFrames
-                                    if (shuttleTrack.bufferSizeInFrames < requested) {
+                                    // Legacy re-prime shrinks the effective startup threshold.
+                                    // PLAYSTATE_PLAYING alone does not prove hardware consumption:
+                                    // restore only after head progress or enough queued startup PCM.
+                                    if (shuttleTrack.bufferSizeInFrames >= requested) {
+                                        unityBufferAdaptationApplied = true
+                                    } else if (Build.VERSION.SDK_INT >= 31 || playedFrames > 0L || frames >= requested) {
                                         shuttleTrack.setBufferSizeInFrames(requested)
+                                        // The platform may clamp to capacity; do not retry every hop.
+                                        unityBufferAdaptationApplied = true
                                     }
                                 }
                             }
@@ -2001,7 +2068,7 @@ internal class TimelineAudioPreviewController(
                 val anchor = when {
                     // Opening a decoder or track can outlast the projection window. The
                     // active gesture can still prime once at its last observed position.
-                    atSettledBoundary || (!fresh && startedCallbackSent) -> null
+                    atSettledBoundary || (!fresh && transportPrimed) -> null
                     transitionAnchor != null -> transitionAnchor.coerceIn(lower, upper)
                     settledEdge != null -> {
                         val lead = if (cadencedGrains) SHUTTLE_CROSSFADE_SECONDS * magnitude else 0.0
@@ -2100,6 +2167,25 @@ internal class TimelineAudioPreviewController(
                     // commands at the current boundary cannot prime the same audio again.
                     settledGrainEdge = grainTailEndSeconds?.coerceIn(lower, upper) ?: completedAnchor
                     finishPendingTail()
+                }
+            }
+            }
+            while (isShuttleCurrent(token, ordinaryAuthority)) {
+                checkShuttleCurrent()
+                if (shuttleOwner.isRetired) {
+                    shuttleOwner.transportFailure?.let { throw it }
+                    throw PreviewCancelled()
+                }
+                val epoch = shuttleCommand.get()?.transportEpoch ?: break
+                if (!shuttleOwner.transportReady(epoch)) {
+                    Thread.sleep(8L)
+                    continue
+                }
+                try {
+                    renderTransport(epoch)
+                } catch (_: ShuttleTransportChanged) {
+                    // Drop all old cursors, normalized windows, rendered PCM and tails.
+                    // The physical track/source/native scratch retain one terminal owner.
                 }
             }
         } catch (error: Exception) {
@@ -2443,5 +2529,6 @@ internal class TimelineAudioPreviewController(
         }
     }
 
+    private object ShuttleTransportChanged : RuntimeException(null, null, false, false)
     private class PreviewCancelled : RuntimeException()
 }

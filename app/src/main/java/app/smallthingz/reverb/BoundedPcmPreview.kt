@@ -49,6 +49,8 @@ internal data class PreviewTrackObservation(
     val audioSessionId: Int,
     val acceptedWriteFrames: Long,
     val startThresholdInFrames: Int?,
+    /** Head and accepted-write counters restart after a reusable queue reset. */
+    val transportEpoch: Long = 0L,
 )
 
 internal enum class PreviewShuttleStage {

@@ -75,7 +75,7 @@ class ShuttlePlaybackLevelTest {
 
     @Test fun reversalDuringDelayedSetupKeepsTheAcquiredTrackSilent() = delayedSavedStartup(StartupChange.REVERSE)
 
-    @Test fun contractionDuringDelayedSetupKeepsTheAcquiredTrackSilent() = delayedSavedStartup(StartupChange.CONTRACT)
+    @Test fun contractionDuringDelayedSetupReusesTrackAndPrimesOnlyLatestBounds() = delayedSavedStartup(StartupChange.CONTRACT)
 
     private enum class StartupChange { CANCEL, REVERSE, CONTRACT }
 
@@ -100,7 +100,9 @@ class ShuttlePlaybackLevelTest {
             when (change) {
                 StartupChange.CANCEL -> owner.stopShuttle()
                 StartupChange.REVERSE -> owner.updateShuttle(CUE, -.91f, LOWER, UPPER)
-                StartupChange.CONTRACT -> owner.updateShuttle(CUE, .91f, LOWER, .600)
+                // Move both edges away from CUE into a 10-ms interval. Keeping either old
+                // bound would allow the normal 24-ms audition and fail the frame bound below.
+                StartupChange.CONTRACT -> owner.updateShuttle(CUE, .91f, .600, .610)
                 null -> Unit
             }
             finishSetup.countDown()
@@ -117,6 +119,23 @@ class ShuttlePlaybackLevelTest {
                 await("unchanged late-prime target observed again", errors) { waits.get() == 2 }
                 assertEquals(primedFrames, first.frameCount)
                 assertEquals(1, handoffs.get())
+            } else if (change == StartupChange.CONTRACT) {
+                await("contracted command primes the retained track", errors) { waits.get() == 1 }
+                assertEquals("Contraction must retain one physical owner", 1,
+                    ShuttleEndpointAudioTrackShadow.acquiredTracks().size)
+                assertTrue(first === ShuttleEndpointAudioTrackShadow.single())
+                assertTrue("The reused owner must remain live", !first.released)
+                assertEquals("Latest admitted PCM owns one handoff", 1, handoffs.get())
+                assertEquals(1, first.playCalls)
+                assertEquals(1, first.acceptedWrites)
+                // 10 ms of source at 0.91x; allow four output frames for source/output
+                // frame rounding, but not a normal grain from either obsolete bound.
+                val maximumFrames = (first.formatRate() * .010 / .91).toInt() + 4
+                assertTrue("PCM must fit the latest contracted interval: ${first.frameCount}",
+                    first.frameCount in 1..maximumFrames)
+                val samples = ByteBuffer.wrap(first.bytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                assertTrue("Latest contracted selection must contain real audio",
+                    (0 until samples.limit()).any { samples.get(it).toInt() != 0 })
             } else {
                 await("invalidated track release after delayed setup", errors) { first.released }
                 assertEquals("Invalidated setup must never write", 0, first.acceptedWrites)

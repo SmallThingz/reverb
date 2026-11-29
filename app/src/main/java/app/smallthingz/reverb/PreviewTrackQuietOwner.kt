@@ -10,6 +10,11 @@ internal class PreviewTrackQuietOwner(private val coordinator: PreviewQuietCoord
     private val audioGate = Any()
     private val writeGate = Any()
     private var terminal = false
+    private var transportEpoch = 0L
+    private var readyTransportEpoch = 0L
+    private var transportResetDispatched = false
+    @Volatile var transportFailure: Throwable? = null
+        private set
     private var releaseClaimed = false
     private var ticket: PreviewQuietCoordinator.Ticket? = null
     private var quietAttempted = false
@@ -47,8 +52,8 @@ internal class PreviewTrackQuietOwner(private val coordinator: PreviewQuietCoord
     }
 
     /** Pause may interrupt a blocking write; terminal release waits for its return. */
-    fun write(action: () -> Int): Int? = synchronized(writeGate) {
-        if (synchronized(stateLock) { terminal }) null else action().also { written ->
+    fun write(epoch: Long = 0L, action: () -> Int): Int? = synchronized(writeGate) {
+        if (!transportAdmitted(epoch)) null else action().also { written ->
             if (written > 0) acceptedWriteBytes += written
         }
     }
@@ -58,15 +63,71 @@ internal class PreviewTrackQuietOwner(private val coordinator: PreviewQuietCoord
         if (synchronized(stateLock) { terminal }) null else action()
     }
 
+    /** A native sample belongs to one ready transport; revocation discards an in-flight sample. */
+    fun <T> observeTransport(action: (Long) -> T): T? = synchronized(writeGate) observation@{
+        val epoch = synchronized(stateLock) {
+            transportEpoch.takeIf { !terminal && it == readyTransportEpoch }
+        } ?: return@observation null
+        val sample = action(epoch)
+        if (transportAdmitted(epoch)) sample else null
+    }
+
     /** Called synchronously at UI retirement, before enqueueing native cleanup. */
     fun retire(): PreviewQuietCoordinator.Ticket = synchronized(stateLock) {
         terminal = true
         ticket ?: coordinator.register().also { ticket = it }
     }
 
+    /** Publish the real reset failure before terminal becomes visible to the audio worker. */
+    fun failTransport(error: Throwable) = synchronized(stateLock) {
+        if (transportFailure == null) transportFailure = error
+        retire()
+    }
+
+    val isRetired: Boolean get() = synchronized(stateLock) { terminal }
+
+    private fun transportAdmitted(epoch: Long): Boolean = synchronized(stateLock) {
+        !terminal && epoch == transportEpoch && epoch == readyTransportEpoch
+    }
+
+    fun transportReady(epoch: Long): Boolean = transportAdmitted(epoch)
+
+    /** UI-safe revocation. True transfers one coalesced reset to the control worker. */
+    fun revokeTransport(epoch: Long): Boolean = synchronized(stateLock) {
+        if (terminal || epoch <= transportEpoch) return@synchronized false
+        transportEpoch = epoch
+        if (transportResetDispatched) false else {
+            transportResetDispatched = true
+            true
+        }
+    }
+
+    /**
+     * A reusable queue must join the interrupted write BEFORE flushing: it can still
+     * return accepted old PCM after pause. No new epoch can write/play until this completes.
+     * Revocations during the join coalesce into the same empty queue. Terminal retirement
+     * wins throughout; this never clears terminal or reuses its quiet/release ticket.
+     */
+    fun resetTransport(pause: () -> Unit, flush: () -> Unit): Boolean = synchronized(audioGate) {
+        if (isRetired) return@synchronized false
+        pause()
+        synchronized(writeGate) write@{
+            if (isRetired) return@write false
+            flush()
+            synchronized(stateLock) {
+                if (terminal) false else {
+                    acceptedWriteBytes = 0L
+                    readyTransportEpoch = transportEpoch
+                    transportResetDispatched = false
+                    true
+                }
+            }
+        }
+    }
+
     /** Worker-only. A retired owner can never start or restart the native stream. */
-    fun play(start: () -> Unit): Boolean = synchronized(audioGate) {
-        if (synchronized(stateLock) { terminal }) false
+    fun play(epoch: Long = 0L, start: () -> Unit): Boolean = synchronized(audioGate) {
+        if (!transportAdmitted(epoch)) false
         else { start(); true }
     }
 
