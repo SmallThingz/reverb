@@ -862,7 +862,7 @@ open class ReverbService : Service() {
         val accepted = try {
             captureCommands.submit(
                 retainLifetime = ::retainUiCaptureCommandLifetime,
-                enqueue = { postCaptureCommand(it) },
+                enqueue = { postCaptureCommandCompletion(it) },
                 enqueueCommand = { postCaptureCommand(it, stop) },
                 onIdle = {
                     mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() }
@@ -931,8 +931,17 @@ open class ReverbService : Service() {
         }
     }
 
+    // FULL declines this public request before its command owns execution or changes
+    // durable intent. CaptureCommandAdmission releases the unaccepted request's lifetime;
+    // the existing capture stays healthy. Failures executing accepted work still use the
+    // command's normal failure handling, and dispatch failure still owns global cleanup.
     private fun postCaptureCommand(work: Runnable, stop: CaptureStopTarget? = null): Boolean =
         postCaptureWork(pauseInput = stop != null, stop = stop?.fence,
+            stopCommand = stop != null, failCaptureOnFull = false,
+            onRejected = { rejectCaptureCommandWork(work) }) { work.run() }
+
+    private fun postCaptureCommandCompletion(work: Runnable): Boolean =
+        postCaptureWork(failCaptureOnFull = false,
             onRejected = { rejectCaptureCommandWork(work) }) { work.run() }
 
     private fun executeCaptureStop(
@@ -1313,6 +1322,9 @@ open class ReverbService : Service() {
                     false
                 }
                 if (reserved) {
+                    // Publish lifetime ownership before disabled intent can make Main observe
+                    // an idle Service. The accepted drain, not its evidence token, owns release.
+                    if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
                     finishCapturePolicyAtKnownStop()
                     durableCaptureIntentAuthorityValid = true
                     durableListeningIntentEnabled = false
@@ -1337,6 +1349,9 @@ open class ReverbService : Service() {
                 captureControlFence.recordAcceptedControl(expectedControl)
             }
             publishCaptureIngress()
+            // Queue under the intent transaction: a newer Start cannot arm input before
+            // this accepted Stop has an explicit drain or terminal cleanup owner.
+            if (acceptedGeneration != null && !enabled) innerStopListening()
             acceptedGeneration
         }
         if (generation == null) {
@@ -1356,8 +1371,6 @@ open class ReverbService : Service() {
         }
         if (enabled) {
             innerStartListening(generation)
-        } else {
-            innerStopListening()
         }
         return ListeningCommandResult(accepted = true, generation = generation)
     }
@@ -1769,16 +1782,18 @@ open class ReverbService : Service() {
         try {
             if (synchronized(listeningIntentLock) { pendingKnownCaptureStop != null }) {
                 sealActiveChunks()
-                check(synchronized(listeningIntentLock) { pendingKnownCaptureStop == null }) {
-                    "Capture restart overtook pending Stop drain"
+                synchronized(listeningIntentLock) {
+                    if (serviceDestroying || generation != listeningCommandGeneration.get() || !durableListeningIntentEnabled) return
+                    check(pendingKnownCaptureStop == null) { "Capture restart overtook pending Stop drain" }
                 }
             }
+            releaseAudioRecord()
+            if (!retireKnownStopDrainBeforeRestart(generation)) return
         } catch (error: Exception) {
             reportPendingKnownCaptureStopDrainFailure(error)
             pauseListeningAfterPersistenceFailure("seal pending Stop before capture restart", error)
             return
         }
-        releaseAudioRecord()
         if (serviceDestroying || generation != listeningCommandGeneration.get() || state != STATE_LISTENING || !isListeningEnabled()) return
         // Binding the paused UI should not probe microphone hardware. Resolve the
         // requested configuration only when capture is actually about to start.
@@ -1872,13 +1887,18 @@ open class ReverbService : Service() {
         val input: CaptureIoCoordinator.Input?,
     ) {
         var readUnblock: ScheduledFuture<*>? = null // Guarded by listeningIntentLock.
+        var drainPosted = false // Guarded by listeningIntentLock.
     }
     // Protected by listeningIntentLock. It also retains an old input's drain proof through release.
     private var pendingKnownCaptureStop: PendingKnownCaptureStop? = null
+    // Main reads only this publication; it must never wait on the durability-held intent lock.
+    @Volatile private var knownStopDrainOwner: PendingKnownCaptureStop? = null
 
     private fun reserveKnownCaptureStopForDrain() {
         synchronized(listeningIntentLock) {
-            if (pendingKnownCaptureStop != null) return
+            if (pendingKnownCaptureStop != null || knownStopDrainOwner != null) return
+            // A concurrent duplicate Stop can arrive after seal but before native release.
+            // The existing drain still owns that exact input and its lifetime.
             val token = RecordingIncidentStore.beginKnownCaptureStop(this)
             val input = if (::captureIo.isInitialized) captureIo.currentInput() else null
             val status = input?.storage?.ring?.status()
@@ -1931,43 +1951,68 @@ open class ReverbService : Service() {
         }
     }
 
-    private fun innerStopListening() {
+    private fun innerStopListening(stoppedState: Int = STATE_READY): Unit = synchronized(listeningIntentLock) {
         scheduleKnownStopReadUnblock()
-        // Pending pair admission has no store or microphone work to wait for. Readiness is
-        // otherwise unrelated to terminal ownership: even a READY/failed store can own input.
-        if (!captureStoresAdmitted && audioRecord == null) {
-            postCaptureWork(pauseInput = true) {
-                try { completePendingKnownCaptureStopAfterSeal() }
-                catch (error: Exception) {
-                    reportPendingKnownCaptureStopDrainFailure(error)
-                    reportTerminalCaptureStoreFailure("retire idle Stop evidence", error)
+        val owner = knownStopDrainOwner ?: pendingKnownCaptureStop?.also { knownStopDrainOwner = it } ?: return@synchronized
+        if (owner.drainPosted) return@synchronized
+        owner.drainPosted = true
+        postCaptureWork(pauseInput = true, stopDrainOwner = owner,
+            onFinished = { if (!serviceDestroying) finishKnownStopDrain(owner) },
+            onDeclined = { admission ->
+                // CLOSED transfers to teardown; DISPATCH_FAILED transfers to writer-failure
+                // cleanup. Neither is permission to drop lifetime before that cleanup runs.
+                if (admission == CaptureControlMailbox.Admission.FULL) {
+                    reportPendingKnownCaptureStopDrainFailure(IOException("Stop drain reservation was already owned"))
+                } else if (admission == CaptureControlMailbox.Admission.DISPATCH_FAILED) {
+                    captureIo.afterDispatchFailure { finishKnownStopDrain(owner) }
                 }
-            }
-            state = STATE_READY
-            requestServiceStopWhenExportIdle()
-            return
-        }
-        postCaptureWork(pauseInput = true) post@ {
-            // A target switch may legitimately advance the state generation after Stop was
-            // requested. Only a newer durable Start intent should cancel teardown.
-            if (serviceDestroying || isListeningEnabled()) return@post
-
-            state = STATE_READY
+            }) drain@ {
+            if (serviceDestroying) return@drain // The accepted terminal task owns seal/release.
+            if (knownStopDrainOwner !== owner) return@drain
+            val current = captureIo.currentInput()
+            // A failed seal can leave evidence after its input was detached. Retry that
+            // seal with no current input, but never seal or release a replacement input.
+            if (current != null && current !== owner.input) return@drain
+            if (!durableListeningIntentEnabled) state = stoppedState
             try {
-                if (captureStoresAdmitted) sealActiveChunks()
+                if (captureStoresAdmitted) sealActiveChunks() else completePendingKnownCaptureStopAfterSeal()
             } catch (error: Exception) {
                 reportPendingKnownCaptureStopDrainFailure(error)
                 reportTerminalCaptureStoreFailure("seal while stopping", error)
             } finally {
-                releaseAudioRecord()
+                if (current === owner.input) releaseAudioRecord()
                 if (captureStoresReady) {
                     publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
                 }
-                mainHandler.post {
-                    if (durableListeningIntentEnabled || state == STATE_LISTENING) return@post
-                    requestServiceStopWhenExportIdle()
-                }
             }
+        }
+        Unit
+    }
+
+    private fun finishKnownStopDrain(owner: PendingKnownCaptureStop) {
+        synchronized(listeningIntentLock) {
+            if (knownStopDrainOwner !== owner) return
+            // The evidence may survive a failed seal, but this attempt no longer owns a
+            // ticket. A later explicit Stop must be able to schedule a fresh attempt.
+            owner.drainPosted = false
+            knownStopDrainOwner = null
+        }
+        mainHandler.post {
+            releaseCaptureCommandStartedLifetimeIfIdle()
+            requestServiceStopWhenExportIdle()
+        }
+    }
+
+    private fun retireKnownStopDrainBeforeRestart(generation: Long): Boolean {
+        check(Looper.myLooper() == audioHandler.looper)
+        return synchronized(listeningIntentLock) {
+            // A public Stop can win while the writer seals/releases the previous input.
+            // That is supersession, not a persistence failure, and its new drain stays owned.
+            if (serviceDestroying || generation != listeningCommandGeneration.get() || !durableListeningIntentEnabled) return@synchronized false
+            val owner = knownStopDrainOwner ?: return@synchronized true
+            check(pendingKnownCaptureStop == null) { "Capture restart overtook Stop evidence" }
+            check(captureIo.retireQueuedStopDrain(owner)) { "Capture restart overtook Stop drain ownership" }
+            true
         }
     }
 
@@ -2885,7 +2930,7 @@ open class ReverbService : Service() {
             mainHandler.post { requestServiceStopWhenExportIdle() }
             return
         }
-        if (serviceDestroying || captureCommands.isActive()) return
+        if (serviceDestroying || captureCommands.isActive() || knownStopDrainOwner != null) return
         // Durable mutations publish this volatile cache only at their accepted boundary.
         // Idle observation must not acquire the filesystem-held intent monitor on main.
         // A cold recompression can finish before audio initialization posts capture restoration.
@@ -3535,7 +3580,7 @@ open class ReverbService : Service() {
     ): SilenceSampleRequest {
         val timeoutCheck = object : Runnable {
             override fun run() {
-                if (!request.running()) return
+                if (!request.awaitingResult()) return
                 val remaining = request.remainingTimeoutMillis()
                 if (remaining == 0L) request.failSamplingTimeout(getString(R.string.silence_sample_failed))
                 else mainHandler.postDelayed(this, remaining)
@@ -3543,7 +3588,7 @@ open class ReverbService : Service() {
         }
         val rearmTimeout = Runnable {
             mainHandler.removeCallbacks(timeoutCheck)
-            if (request.running()) timeoutCheck.run()
+            if (request.awaitingResult()) timeoutCheck.run()
         }
         request.setControlWakeup {
             // Serialize re-arming with timeout dispatch so a short tap replaces the
@@ -3620,6 +3665,7 @@ open class ReverbService : Service() {
             if (!silenceSampleInputIsCurrent(expectedInput)) throw IOException(getString(R.string.silence_input_changed))
             val record = createAudioRecord() ?: throw IOException(getString(R.string.failure_microphone_unavailable))
             temporary = record
+            request.deferCompletionUntilRecorderCleanup()
             if (!request.running() || serviceDestroying) return
             record.startRecording()
             check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
@@ -3654,7 +3700,8 @@ open class ReverbService : Service() {
                     onReleaseFailure = ::reportAudioRecordReleaseFailure,
                 )
             }
-            failure?.let { request.fail(getString(R.string.silence_sample_failed), it) }
+            if (failure != null) request.fail(getString(R.string.silence_sample_failed), failure)
+            else request.completeRecorderCleanup()
         }
     }
 
@@ -3805,7 +3852,10 @@ open class ReverbService : Service() {
                 false
             }
             if (committed) {
-                if (incidentStopPersisted) finishCapturePolicyAtKnownStop()
+                if (incidentStopPersisted) {
+                    if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
+                    finishCapturePolicyAtKnownStop()
+                }
                 durableListeningIntentEnabled = false
             }
             if (!BootResumeNotification.captureFailed(BootResumeFailure.NO_WRITABLE_BUFFER, intentCleared = committed) && committed)
@@ -3828,7 +3878,10 @@ open class ReverbService : Service() {
             result
         }
         when (disposition) {
-            AutomaticCaptureStopDisposition.KNOWN_STOP -> scheduleKnownStopReadUnblock()
+            AutomaticCaptureStopDisposition.KNOWN_STOP -> {
+                innerStopListening(stoppedState = STATE_PAUSED)
+                return
+            }
             AutomaticCaptureStopDisposition.PERSISTENCE_FAILURE -> {
                 val error = IOException("Unable to persist automatic capture stop")
                 reportTerminalCaptureStoreFailure("persist automatic stop", error)
@@ -4028,6 +4081,9 @@ open class ReverbService : Service() {
         pauseInput: Boolean = false,
         terminalClose: Boolean = false,
         stop: CaptureIoCoordinator.StopFence? = null,
+        stopCommand: Boolean = false,
+        stopDrainOwner: Any? = null,
+        onFinished: (() -> Unit)? = null,
         failCaptureOnFull: Boolean = true,
         onRejected: () -> Unit = {},
         deferPauseUntilPrefixDrained: Boolean = false,
@@ -4042,6 +4098,7 @@ open class ReverbService : Service() {
         }
         val admission = captureIo.post(pauseInput, allowTerminal = true,
             terminalClose = terminalClose, stop = stop,
+            stopCommand = stopCommand, stopDrainOwner = stopDrainOwner, onFinished = onFinished,
             deferPauseUntilPrefixDrained = deferPauseUntilPrefixDrained,
             rejectIfDeferredPause = rejectIfDeferredPause,
             rejected = onRejected, work = work)
@@ -4548,7 +4605,7 @@ open class ReverbService : Service() {
                     }
                     true
                 },
-                enqueue = { postCaptureCommand(it) },
+                enqueue = { postCaptureCommandCompletion(it) },
                 enqueueCommand = { postCaptureCommand(it, stop) },
                 onIdle = { mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() } },
                 onRejected = {
@@ -4627,7 +4684,7 @@ open class ReverbService : Service() {
     private fun releaseQuickTileStartedLifetimeIfIdle(startId: Int) {
         // Pending UI and Quick Settings commands own lifetime until their FIFO tail completes.
         // Observe already-published intent; this main-thread arbiter must not wait for Clear I/O.
-        if (captureCommands.isActive()) return
+        if (captureCommands.isActive() || knownStopDrainOwner != null) return
         if (!quickTileStartedLifetimeMayStop(
                 serviceDestroying = serviceDestroying,
                 listeningIntentEnabled = durableListeningIntentEnabled,
@@ -6146,7 +6203,7 @@ open class ReverbService : Service() {
             },
         ) {
 
-            runTerminalStoreCleanup(
+            try { runTerminalStoreCleanup(
                 // Keep the accepted gate tail's input/state owner until it has drained. New
                 // reads and every public admission are already closed by serviceDestroying.
                 seal = {
@@ -6162,7 +6219,7 @@ open class ReverbService : Service() {
                     reportPendingKnownCaptureStopDrainFailure(error)
                     reportTerminalCaptureStoreFailure("seal/close stores during shutdown", error)
                 },
-            )
+            ) } finally { knownStopDrainOwner?.let(::finishKnownStopDrain) }
         }
         if (shouldCloseAudioStoresOffThread(waitResult)) {
             // Rejection means store-close ownership never transferred to the audio thread.
@@ -6176,6 +6233,7 @@ open class ReverbService : Service() {
                     reportTerminalCaptureStoreFailure("close stores after rejected shutdown", error)
                 },
             )
+            knownStopDrainOwner?.let(::finishKnownStopDrain)
         }
     }
 

@@ -51,7 +51,8 @@ internal class CaptureIoCoordinator(
         var usesStopBoundary = false // Set during mailbox admission, read by its accepted callback.
             internal set
     }
-    private class Boundary(var input: Input?, var fence: CapturePcmRing.Fence?, val allowTerminal: Boolean) {
+    private class Boundary(var input: Input?, var fence: CapturePcmRing.Fence?, val allowTerminal: Boolean,
+        val stopDrainOwner: Any? = null, val onFinished: (() -> Unit)? = null) {
         var healthy = true
     }
     private val commands = CaptureControlMailbox<Boundary>()
@@ -111,21 +112,28 @@ internal class CaptureIoCoordinator(
     /** ACCEPTED transfers exactly one terminal callback; other outcomes transfer no ownership. */
     fun post(pauseInput: Boolean, allowTerminal: Boolean = false, emergency: Boolean = false,
         terminalClose: Boolean = false, stop: StopFence? = null,
+        stopCommand: Boolean = false, stopDrainOwner: Any? = null,
+        onFinished: (() -> Unit)? = null,
         deferPauseUntilPrefixDrained: Boolean = false,
         rejectIfDeferredPause: Boolean = false,
         rejected: () -> Unit, work: () -> Unit): CaptureControlMailbox.Admission {
+        val specialOwners = (if (terminalClose) 1 else 0) + (if (emergency) 1 else 0) +
+            (if (stopCommand) 1 else 0) + (if (stopDrainOwner != null) 1 else 0)
+        require(specialOwners <= 1)
         require(!deferPauseUntilPrefixDrained || (pauseInput && stop == null && !terminalClose && !emergency))
         require(!rejectIfDeferredPause || (!pauseInput && stop == null && !terminalClose && !emergency))
         val kind = when {
             terminalClose -> CaptureControlMailbox.Kind.TERMINAL
             emergency -> CaptureControlMailbox.Kind.EMERGENCY
+            stopCommand -> CaptureControlMailbox.Kind.STOP_COMMAND
+            stopDrainOwner != null -> CaptureControlMailbox.Kind.STOP_DRAIN
             else -> CaptureControlMailbox.Kind.NORMAL
         }
         val admission = commands.offer(kind, boundary = {
             val current = input
             if (stop != null && !stop.onlyIfReading && current !== stop.input) {
                 // The stale intent still settles in FIFO order, without owning replacement PCM.
-                return@offer Boundary(null, null, allowTerminal)
+                return@offer Boundary(null, null, allowTerminal, stopDrainOwner, onFinished)
             }
             val ring = current?.storage?.ring
             val fence = if (stop != null && current === stop.input && ring != null) {
@@ -133,10 +141,21 @@ internal class CaptureIoCoordinator(
             } else if (rejectIfDeferredPause && ring != null) {
                 ring.tryReserveOptionalFence() ?: return@offer null
             } else ring?.reserveFence(pauseInput, deferPauseUntilPrefixDrained = deferPauseUntilPrefixDrained)
-            Boundary(current, fence, allowTerminal)
+            Boundary(current, fence, allowTerminal, stopDrainOwner, onFinished)
         }, work = work, rejected = rejected)
         if (admission == CaptureControlMailbox.Admission.ACCEPTED) wakeWriter()
         return admission
+    }
+
+    /** Restart already sealed/released this input; retire its queued drain before arming another. */
+    fun retireQueuedStopDrain(owner: Any): Boolean {
+        check(Looper.myLooper() == writer.looper)
+        val ticket = commands.claimWaiting(CaptureControlMailbox.Kind.STOP_DRAIN) { boundary ->
+            boundary.stopDrainOwner === owner &&
+                (boundary.fence?.let { boundary.input!!.storage.ring.prefixDrained(it) } != false)
+        } ?: return false
+        try { finishControl(ticket) } finally { wakeWriter() }
+        return true
     }
 
     fun stopInput(preserveInFlight: Boolean, writerFailed: Boolean = false) {
@@ -328,18 +347,37 @@ internal class CaptureIoCoordinator(
         val boundary = control.boundary
         val ring = boundary.input?.storage?.ring
         executingBoundary = boundary
+        var failure: Throwable? = null
         try {
             if (boundary.allowTerminal ||
                 (ring?.fenceMayExecute(checkNotNull(boundary.fence)) ?: boundary.healthy)) {
                 control.work()
             } else control.rejected()
+        } catch (error: Throwable) {
+            failure = error
+            throw error
         } finally {
             executingBoundary = null
-            boundary.fence?.let { checkNotNull(ring).completeFence(it) }
-            commands.finish(control)
-            if (control.kind == CaptureControlMailbox.Kind.TERMINAL) writer.looper.quitSafely()
-            else { input?.let(::kickReader); wakeWriter() }
+            try { finishControl(control) } catch (error: Throwable) {
+                val primary = failure
+                if (primary == null) throw error
+                if (primary !== error) primary.addSuppressed(error)
+            } finally {
+                if (control.kind == CaptureControlMailbox.Kind.TERMINAL) writer.looper.quitSafely()
+                else { input?.let(::kickReader); wakeWriter() }
+            }
         }
+    }
+
+    /** Settlement is outside mailbox/ring locks, after neither the ticket nor fence owns capacity. */
+    private fun finishControl(control: CaptureControlMailbox.Ticket<Boundary>, dispatchSettled: Boolean = false) {
+        val boundary = control.boundary
+        boundary.fence?.let { checkNotNull(boundary.input).storage.ring.completeFence(it) }
+        commands.finish(control)
+        val finished = boundary.onFinished ?: return
+        // A running callback survives failDispatch; its lifetime still belongs to the
+        // failed-writer cleanup until that owner has actually finished releasing input.
+        if (!dispatchSettled && commands.hasFailed()) afterDispatchFailure(finished) else finished()
     }
 
     private fun wakeWriter(): Boolean {
@@ -376,8 +414,10 @@ internal class CaptureIoCoordinator(
                 catch (error: Throwable) {
                     if (callbackError == null) callbackError = error else callbackError!!.addSuppressed(error)
                 } finally {
-                    ticket.boundary.fence?.let { ticket.boundary.input!!.storage.ring.completeFence(it) }
-                    commands.finish(ticket)
+                    try { finishControl(ticket, dispatchSettled = true) }
+                    catch (error: Throwable) {
+                        if (callbackError == null) callbackError = error else callbackError!!.addSuppressed(error)
+                    }
                 }
             }
             callbackError?.let { android.util.Log.e("CaptureIo", "Capture rejection callback failed", it) }

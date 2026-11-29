@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -14,6 +15,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -37,6 +39,7 @@ class FlacRawPcmSliceTest {
         }
         file.writeBytes(byteArrayOf(102, 76, 97, 67, -128, 0, 0, 34) + streamInfo.array())
         val original = ByteArray(32 * 4) { (it * 47 + 13).toByte() }
+        FlacRawExtractorShadow.channelCount = 2
         FlacRawExtractorShadow.sampleRate = 8_000
         FlacRawExtractorShadow.original = original
         FlacRawExtractorShadow.extractorArray = null
@@ -86,6 +89,7 @@ class FlacRawPcmSliceTest {
                 }.array()
                 val file = folder.newFile()
                 file.writeBytes(byteArrayOf(102, 76, 97, 67, -128, 0, 0, 34) + info)
+                FlacRawExtractorShadow.channelCount = 2
                 FlacRawExtractorShadow.sampleRate = rate
                 FlacRawExtractorShadow.original = current
                 val result = ByteArrayOutputStream()
@@ -113,6 +117,67 @@ class FlacRawPcmSliceTest {
             }
         }
     }
+
+    @Test fun oddRateNonzeroFlacTrimCopiesExactSelectedFramesAndRejectsMissingTail() {
+        data class Case(val rate: Int, val frames: Int, val first: Int, val interiorEnd: Int, val timedEnd: Int)
+        for (case in listOf(Case(22_051, 445, 154, 418, 441), Case(44_117, 883, 308, 838, 882))) {
+            for (channels in 1..2) {
+                val frameBytes = channels * 2
+                val original = ByteBuffer.allocate(case.frames * frameBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    repeat(case.frames) { frame ->
+                        repeat(channels) { channel -> putShort((frame * 37 + channel * 9_001 - 16_000).toShort()) }
+                    }
+                }.array()
+                val info = ByteBuffer.allocate(34).apply {
+                    putShort(16); putShort(16)
+                    putLong(10, (case.rate.toLong() shl 44) or ((channels - 1L) shl 41) or
+                        (15L shl 36) or case.frames.toLong())
+                    position(18); put(MessageDigest.getInstance("MD5").digest(original))
+                }.array()
+                val encodedFixture = byteArrayOf(102, 76, 97, 67, -128, 0, 0, 34) + info
+                val file = folder.newFile().apply { writeBytes(encodedFixture) }
+                for (format in ExportFormat.entries) for ((endMillis, displayed, endFrame) in listOf(
+                    Triple(20L, true, case.frames), Triple(19L, true, case.interiorEnd),
+                    Triple(20L, false, case.timedEnd),
+                )) for (missingTail in listOf(false, true)) {
+                    // Raw extractor output only: this does not exercise an Android native codec.
+                    FlacRawExtractorShadow.sampleRate = case.rate
+                    FlacRawExtractorShadow.channelCount = channels
+                    FlacRawExtractorShadow.original = if (missingTail) original.copyOf(original.size - frameBytes) else original
+                    FlacRawExtractorShadow.releases = 0
+                    val output = ByteArrayOutputStream()
+                    var closes = 0
+                    val writer = object : RecordingAudioWriter {
+                        override val totalSampleBytesWritten get() = output.size().toLong()
+                        override val totalFileBytesWritten get() = totalSampleBytesWritten
+                        override fun write(bytes: ByteArray, offset: Int, count: Int) = output.write(bytes, offset, count)
+                        override fun close() { closes++ }
+                        override fun verify(context: Context, checkCancelled: () -> Unit): StableOutputFingerprint =
+                            error("PCM copy does not publish")
+                    }
+                    RandomAccessFile(file, "r").use { source ->
+                        val layout = readFlacInfo(source.channel).pcmLayout
+                        fun copy() = withAdmittedRecordingConversion(layout, format, 7L, endMillis,
+                            maximumOutputFrames = (endFrame - case.first).toLong(), useDisplayedEnd = displayed) { plan ->
+                            copyRecordingFrames(source.channel, layout, true, plan, writer)
+                        }
+                        if (missingTail && endFrame == case.frames) {
+                            assertThrows(IOException::class.java) { copy() }
+                        } else {
+                            copy()
+                            assertEquals((endFrame - case.first) * channels * 2, output.size())
+                            assertArrayEquals("$case / $channels / $format / $endMillis / $displayed / $missingTail",
+                                original.copyOfRange(case.first * frameBytes, endFrame * frameBytes), output.toByteArray())
+                        }
+                        assertTrue("Decoder must leave its caller's source open", source.channel.isOpen)
+                    }
+                    assertEquals(1, closes)
+                    assertEquals(1, FlacRawExtractorShadow.releases)
+                    assertArrayEquals(encodedFixture, file.readBytes())
+                }
+            }
+        }
+    }
 }
 
 @Implements(MediaExtractor::class)
@@ -122,6 +187,7 @@ class FlacRawExtractorShadow {
         var extractorArray: ByteArray? = null
         var releases = 0
         var sampleRate = 8_000
+        var channelCount = 2
     }
 
     private var blockFirstFrame = 0
@@ -130,7 +196,7 @@ class FlacRawExtractorShadow {
     @Implementation fun setDataSource(source: MediaDataSource) = Unit
     @Implementation fun getTrackCount(): Int = 1
     @Implementation fun getTrackFormat(index: Int): MediaFormat =
-        MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, sampleRate, 2)
+        MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, sampleRate, channelCount)
     @Implementation fun selectTrack(index: Int) = Unit
     @Implementation fun seekTo(timeUs: Long, mode: Int) {
         check(mode == MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -140,13 +206,16 @@ class FlacRawExtractorShadow {
     @Implementation fun readSampleData(buffer: ByteBuffer, offset: Int): Int {
         extractorArray = buffer.array()
         buffer.position(offset)
-        val count = minOf(64, original.size - blockFirstFrame * 4)
-        buffer.put(original, blockFirstFrame * 4, count)
+        val frameBytes = channelCount * 2
+        val firstByte = blockFirstFrame * frameBytes
+        if (firstByte >= original.size) return -1
+        val count = minOf(16 * frameBytes, original.size - firstByte)
+        buffer.put(original, firstByte, count)
         return count
     }
     @Implementation fun advance(): Boolean {
         blockFirstFrame += 16
-        return blockFirstFrame < original.size / 4
+        return blockFirstFrame < original.size / (channelCount * 2)
     }
     @Implementation fun release() { releases++ }
 }

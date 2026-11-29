@@ -24,6 +24,7 @@ internal data class SilenceSampleState(
     val elapsedMillis: Long = 0L,
     val tooShort: Boolean = false,
     val errorCause: Throwable? = null,
+    val awaitingRecorderCleanup: Boolean = false,
 )
 
 /** UI signals control changes; only the audio owner touches the analyzer and PCM. */
@@ -48,6 +49,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private var analyzer: SilenceGateStream? = null
     private var sourceFormat: Triple<Int, Int, PcmSampleFormat>? = null
     private var heldAudio = held
+    private var recorderCleanupRequired = false // Audio owner only; active capture borrows its recorder.
     private var frames = 0L
     private var analyzedFrames = 0L
     private var lastPublishedFrames = 0L
@@ -58,26 +60,51 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
 
     fun cancel() {
         cancelled.set(true)
-        mutableState.update { it.copy(complete = false, cancelled = true) }
+        mutableState.update { it.copy(complete = false, cancelled = true, awaitingRecorderCleanup = false) }
         controlWakeup?.invoke()
     }
 
     fun fail(message: String, cause: Throwable? = null) {
         mutableState.update {
             if (it.cancelled || cancelled.get() || it.error != null) it
-            else it.copy(complete = false, error = message, errorCause = cause)
+            else it.copy(complete = false, error = message, errorCause = cause, awaitingRecorderCleanup = false)
         }
     }
 
     /** Late binding notifications cannot revoke completed PCM; recorder cleanup still uses fail. */
     fun failIfRunning(message: String) {
         mutableState.update {
-            if (it.complete || it.cancelled || cancelled.get() || it.error != null) it
+            if (it.complete || it.awaitingRecorderCleanup || it.cancelled || cancelled.get() || it.error != null) it
             else it.copy(error = message)
         }
     }
 
-    fun running(): Boolean = !cancelled.get() && !mutableState.value.complete && mutableState.value.error == null
+    /** PCM/control admission ends before an owned temporary recorder finishes cleanup. */
+    fun running(): Boolean {
+        val sample = mutableState.value
+        return !cancelled.get() && !sample.cancelled && !sample.complete &&
+            !sample.awaitingRecorderCleanup && sample.error == null
+    }
+
+    /** The timeout still owns a request whose PCM is finished but cleanup is pending. */
+    fun awaitingResult(): Boolean {
+        val sample = mutableState.value
+        return !cancelled.get() && !sample.cancelled && !sample.complete && sample.error == null
+    }
+
+    /** Audio-thread only, before this request's first PCM is admitted. */
+    fun deferCompletionUntilRecorderCleanup() {
+        check(!audioAdmitted)
+        recorderCleanupRequired = true
+    }
+
+    /** Publish success only after the owning Service has successfully stopped and released input. */
+    fun completeRecorderCleanup() {
+        mutableState.update {
+            if (!it.awaitingRecorderCleanup || it.cancelled || cancelled.get() || it.error != null) it
+            else it.copy(complete = true, awaitingRecorderCleanup = false)
+        }
+    }
 
     fun remainingTimeoutMillis(nowNanos: Long = System.nanoTime()): Long =
         silenceSampleRemainingMillis(deadlineNanos.value, nowNanos)
@@ -94,7 +121,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         val message = timeoutFailureMessage(fallback)
         mutableState.update {
             if (it.complete || it.cancelled || it.error != null || cancelled.get()) it
-            else it.copy(error = message)
+            else it.copy(error = message, awaitingRecorderCleanup = false)
         }
     }
 
@@ -322,8 +349,9 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         val duration = if (heldAudio) SILENCE_SAMPLE_EDGE_MILLIS * 2 + SILENCE_SAMPLE_MINIMUM_HELD_INTERIOR_MILLIS
             else SILENCE_SAMPLE_TIMED_MILLIS
         val progress = if (complete) 1f else (elapsed.toFloat() / duration).coerceIn(0f, 0.99f)
-        val observation = SilenceSampleState(progress, rate, peaks.toList(), complete,
-            held = heldAudio, elapsedMillis = elapsed)
+        val awaitingCleanup = complete && recorderCleanupRequired
+        val observation = SilenceSampleState(progress, rate, peaks.toList(), complete && !awaitingCleanup,
+            held = heldAudio, elapsedMillis = elapsed, awaitingRecorderCleanup = awaitingCleanup)
         mutableState.update { if (it.cancelled || it.error != null || cancelled.get()) it else observation }
     }
 }

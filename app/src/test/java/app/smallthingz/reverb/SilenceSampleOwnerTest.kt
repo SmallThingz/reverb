@@ -7,11 +7,29 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.ServiceConnection
+import android.media.AudioRecord
 import android.os.Binder
 import android.os.Handler
 import android.os.Looper
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,25 +44,466 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class SilenceSampleOwnerTest {
-    @Test fun completedPcmSurvivesBindingCallbacksBeforeCalibrationCollectsIt() = runBlocking {
+    @Test(timeout = 5_000) fun completedPcmSurvivesBindingCallbacksBeforeCalibrationCollectsIt() = runBlocking {
         for (callback in Callback.entries) {
             val context = BindingContext()
             val request = SilenceSampleRequest(startedAtNanos = 0L)
             val owner = SilenceSampleOwner(context, request = request)
-            var expected: SilenceCalibrationResult? = null
             val sampler = object : SilenceSampler by owner {
                 override fun start() {
                     owner.start()
                     feed(request)
                     val completed = request.state.value
-                    expected = silenceCalibrationResult(completed)
+                    assertTrue(completed.complete)
                     callback.deliver(context)
                     assertEquals(callback.name, completed, request.state.value)
                 }
             }
             val actual = calibrateSilence({ sampler }, {})
-            assertEquals(expected, actual)
+            assertDigitalQuietResult(actual)
             assertEquals(1, context.unbinds)
+            owner.close()
+            callback.deliver(context)
+            assertEquals(1, context.unbinds)
+        }
+    }
+
+    @Test(timeout = 5_000) fun queuedCompletionAndCancellationHaveOneBindingOwnerAndOnlyLiveCollectorPublishes() = runBlocking {
+        for ((completeFirst, cancel) in listOf(false to true, true to true, true to false)) {
+            val context = BindingContext()
+            val request = SilenceSampleRequest(startedAtNanos = 0L)
+            val owner = SilenceSampleOwner(context, request = request)
+            var closes = 0
+            var published: SilenceCalibrationResult? = null
+            val collecting = CompletableDeferred<Unit>()
+            val sampler = object : SilenceSampler by owner {
+                override fun close() { closes++; owner.close() }
+            }
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                // Fixed timeout avoids comparing this fixture's zero-based capture clock
+                // with host uptime while the real StateFlow collector is suspended.
+                published = calibrateSilence({ sampler }, {
+                    if (context.binds == 1 && !it.complete) collecting.complete(Unit)
+                }, samplingTimeoutMillis = 2_000)
+            }
+            try {
+                collecting.await()
+                assertEquals(1, context.binds)
+                assertTrue(request.running())
+                if (completeFirst) {
+                    feed(request)
+                    assertTrue(request.state.value.complete)
+                }
+                // No yield between publication and cancellation: the collector's queued
+                // continuation cannot consume the completed sample before cancellation.
+                if (cancel) job.cancelAndJoin() else job.join()
+                assertEquals(cancel, job.isCancelled)
+                assertEquals(1, closes)
+                assertEquals(1, context.unbinds)
+                if (cancel) assertNull(published) else assertDigitalQuietResult(requireNotNull(published))
+                val terminal = request.state.value
+                assertTrue(terminal.cancelled)
+                assertFalse(terminal.complete)
+                feed(request)
+                for (callback in Callback.entries) callback.deliver(context)
+                assertEquals(terminal, request.state.value)
+                if (cancel) assertNull(published) else assertDigitalQuietResult(requireNotNull(published))
+            } finally {
+                job.cancelAndJoin()
+                owner.close()
+            }
+            assertEquals(1, context.unbinds)
+        }
+    }
+
+    @Test(timeout = 5_000) fun staleCalibrationOwnerAtCompletedProgressCannotPublishAndStillUnbinds() = runBlocking {
+        val context = BindingContext()
+        val request = SilenceSampleRequest(startedAtNanos = 0L)
+        val owner = SilenceSampleOwner(context, request = request)
+        val revoked = CancellationException("Settings owner changed before result delivery")
+        var closes = 0
+        var completedProgress = 0
+        val sampler = object : SilenceSampler by owner {
+            override fun start() { owner.start(); feed(request) }
+            override fun close() { closes++; owner.close() }
+        }
+        try {
+            calibrateSilence({ sampler }, { state ->
+                if (state.complete) { completedProgress++; throw revoked }
+            })
+            fail("Revoked Settings ownership cannot receive a calibration result")
+        } catch (actual: CancellationException) {
+            assertSame(revoked, actual)
+        } finally { owner.close() }
+        assertEquals(1, completedProgress)
+        assertEquals(1, closes)
+        assertEquals(1, context.unbinds)
+        assertTrue(request.state.value.cancelled)
+    }
+
+    @Test fun serviceIdleSamplingCleanupOwnsCompletionCancellationAndReleaseFailure() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val incidentScope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")
+            .apply { isAccessible = true }.get(RecordingIncidentStore) as CoroutineScope
+        val incidentJob = requireNotNull(incidentScope.coroutineContext[Job])
+        val priorJobs = incidentJob.children.toSet()
+        val priorFeedback = AppFeedbackCenter.events.value.toList()
+        check(priorFeedback.isEmpty()) { "Another fixture owns feedback" }
+        try {
+            // Healthy cleanup is the negative control: a fixture that never reaches PCM
+            // completion must not make the failure variants pass accidentally.
+            for (failureAt in listOf<String?>(null, "stop", "release", "cancelled-release")) {
+                val request = SilenceSampleRequest()
+                val cleanup = IOException("injected $failureAt cleanup failure")
+                val input = CompletingInput(request, failureAt, cleanup)
+                val service = Robolectric.buildService(IdleSamplingService::class.java).get()
+                service.input = input
+                setServiceField(service, "audioHandler", Handler(Looper.getMainLooper()))
+                setServiceField(service, "sampleRate", 8_000)
+                setServiceField(service, "configuredCaptureSnapshot", ReverbService.RecorderConfigurationSnapshot(
+                    ExportFormat.WAV, ExportCodec.PCM_16, PcmSampleFormat.PCM_16, 8_000,
+                    AudioSourceMode.MIC, ChannelMode.MONO, InputRouteMode.AUTO,
+                ))
+                // Invoke the actual Service idle loop, substituting only config loading and
+                // native input construction. No request.fail handoff is supplied by the test.
+                ReverbService::class.java.getDeclaredMethod("sampleSilenceWhileIdle",
+                    SilenceSampleRequest::class.java, SilenceCalibrationInput::class.java)
+                    .apply { isAccessible = true }.invoke(service, request, null)
+                assertEquals(1, service.creations)
+                assertEquals(100, input.reads) // 100 x 320 mono frames = four seconds at 8 kHz.
+                assertEquals(listOf("start", "stop", "release"), input.lifecycle)
+                assertEquals("Four seconds of PCM reached native cleanup", 4_000L, input.elapsedAtStop)
+                if (failureAt == null) {
+                    assertDigitalQuietResult(silenceCalibrationResult(request.state.value))
+                    assertTrue(AppFeedbackCenter.events.value.isEmpty())
+                } else {
+                    assertFalse(request.state.value.complete)
+                    if (failureAt == "cancelled-release") {
+                        assertTrue(request.state.value.cancelled)
+                        assertNull(request.state.value.error)
+                    } else {
+                        assertSame(cleanup, request.state.value.errorCause)
+                        assertEquals(service.getString(R.string.silence_sample_failed), request.state.value.error)
+                    }
+                    assertThrows(IllegalArgumentException::class.java) {
+                        silenceCalibrationResult(request.state.value)
+                    }
+                    if (failureAt.endsWith("release")) {
+                        val feedback = AppFeedbackCenter.events.value.single()
+                        assertEquals(FeedbackTone.ERROR, feedback.tone)
+                        assertTrue(feedback.message.contains(service.getString(R.string.audio_input_release_failed)))
+                        AppFeedbackCenter.acknowledge(feedback.id)
+                    } else assertTrue(AppFeedbackCenter.events.value.isEmpty())
+                }
+                request.cancel()
+                // A terminal input belongs only to this idle invocation, never the main
+                // recorder field that later Service teardown would release a second time.
+                assertNull(ReverbService::class.java.getDeclaredField("audioRecord")
+                    .apply { isAccessible = true }.get(service))
+            }
+        } finally {
+            try {
+                withTimeout(3_000) { (incidentJob.children.toSet() - priorJobs).forEach { it.join() } }
+            } finally {
+                while (true) {
+                    val event = AppFeedbackCenter.events.value.firstOrNull() ?: break
+                    AppFeedbackCenter.acknowledge(event.id)
+                }
+                assertEquals(priorFeedback, AppFeedbackCenter.events.value)
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun idleCalibrationCannotPublishBeforeSuccessfulNativeRelease() =
+        idleCalibrationReleaseRace(failRelease = false, cancelBeforeCollection = false)
+
+    @Test(timeout = 15_000) fun idleCalibrationRejectsNativeReleaseFailureAfterPcmCompletion() =
+        idleCalibrationReleaseRace(failRelease = true, cancelBeforeCollection = false)
+
+    @Test(timeout = 15_000) fun cancelledIdleCalibrationStillReportsHeldNativeReleaseFailure() =
+        idleCalibrationReleaseRace(failRelease = true, cancelBeforeCollection = true)
+
+    @Test(timeout = 15_000) fun heldIdleCalibrationCannotPublishBeforeSuccessfulNativeRelease() =
+        idleCalibrationReleaseRace(failRelease = false, cancelBeforeCollection = false, held = true)
+
+    @Test fun finishedPcmIgnoresLateControlsAndBindingFailureWhileAwaitingCleanup() {
+        // Timed, released hold and held-to-tap conversion share the same publication barrier.
+        for (mode in listOf("timed", "held", "tap")) {
+            val request = SilenceSampleRequest(held = mode != "timed", startedAtNanos = 0L)
+            request.deferCompletionUntilRecorderCleanup()
+            feed(request)
+            if (mode == "held") request.finishHold(atNanos = 4_000_000_000L)
+            if (mode == "tap") request.useTimedSample()
+            request.processPendingControl()
+            val pending = request.state.value
+            assertEquals(4_000L, pending.elapsedMillis)
+            assertEquals(1f, pending.progress, 0f)
+            assertTrue(pending.awaitingRecorderCleanup)
+            assertFalse(pending.complete)
+            assertFalse(request.running())
+            assertTrue(request.awaitingResult())
+            request.failIfRunning("late binding callback")
+            request.finishHold(atNanos = 5_000_000_000L)
+            request.useTimedSample()
+            request.processPendingControl()
+            feed(request)
+            assertEquals("Finished PCM must not be reanalyzed or revoked by a binding callback", pending, request.state.value)
+            request.completeRecorderCleanup()
+            assertDigitalQuietResult(silenceCalibrationResult(request.state.value))
+            assertFalse(request.awaitingResult())
+            val completed = request.state.value
+            request.completeRecorderCleanup()
+            assertEquals(completed, request.state.value)
+        }
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.SilenceSampleRequest"])
+    fun serviceTimeoutStillOwnsFinishedPcmAwaitingRecorderCleanup() {
+        val service = Robolectric.buildService(ReverbService::class.java).get()
+        val audioHandler = Handler(Looper.getMainLooper())
+        setServiceField(service, "audioHandler", audioHandler)
+        val request = SilenceSampleRequest()
+        service.sampleSilence(request)
+        // Keep the real main-handler deadline; replace only queued audio admission/control.
+        audioHandler.removeCallbacksAndMessages(null)
+        request.deferCompletionUntilRecorderCleanup()
+        val silence = ByteArray(8_000 * 4 * 2)
+        request.accept(silence, 0, silence.size, 8_000, 1, PcmSampleFormat.PCM_16)
+        assertFalse(request.running())
+        assertTrue(request.awaitingResult())
+        try {
+            // The request's System.nanoTime calls must share the handler's virtual clock.
+            // Plain Kotlin classes are not automatically instrumented like Android classes.
+            assertEquals(10_000L, request.remainingTimeoutMillis())
+            val pending = request.state.value
+            assertTrue(pending.awaitingRecorderCleanup)
+            val main = shadowOf(Looper.getMainLooper())
+            main.idle() // Arm the actual Service timeout while PCM is already finished.
+            main.idleFor(java.time.Duration.ofMillis(9_999))
+            assertEquals(1L, request.remainingTimeoutMillis())
+            assertEquals("Cleanup remains pending before the deadline", pending, request.state.value)
+            main.idleFor(java.time.Duration.ofMillis(1))
+            assertEquals(0L, request.remainingTimeoutMillis())
+            val timedOut = request.state.value
+            assertEquals(service.getString(R.string.silence_sample_failed), timedOut.error)
+            assertFalse(timedOut.complete)
+            assertFalse(request.awaitingResult())
+            request.completeRecorderCleanup()
+            assertEquals("Late successful release cannot revive a timed-out result", timedOut, request.state.value)
+        } finally {
+            request.cancel()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test fun activeRecordingSamplingDoesNotWaitForBorrowedRecorderCleanup() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val service = Robolectric.buildService(IdleSamplingService::class.java).get()
+        val request = SilenceSampleRequest()
+        val input = CompletingInput(request, null, IOException("unused borrowed-input cleanup"))
+        setServiceField(service, "audioHandler", Handler(Looper.getMainLooper()))
+        setServiceField(service, "audioRecord", input)
+        setServiceField(service, "state", ReverbService.STATE_LISTENING)
+        setServiceField(service, "captureStoresAdmitted", true)
+        setServiceField(service, "captureStoresReady", true)
+        setServiceField(service, "configuredCaptureSnapshot", ReverbService.RecorderConfigurationSnapshot(
+            ExportFormat.WAV, ExportCodec.PCM_16, PcmSampleFormat.PCM_16, 8_000,
+            AudioSourceMode.MIC, ChannelMode.MONO, InputRouteMode.AUTO,
+        ))
+        try {
+            service.sampleSilence(request)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertSame(request, ReverbService::class.java.getDeclaredField("silenceSampleRequest")
+                .apply { isAccessible = true }.get(service))
+            val silence = ByteArray(8_000 * 4 * 2)
+            request.accept(silence, 0, silence.size, 8_000, 1, PcmSampleFormat.PCM_16)
+            assertDigitalQuietResult(silenceCalibrationResult(request.state.value))
+            assertFalse(request.state.value.awaitingRecorderCleanup)
+            assertEquals(0, service.creations)
+            assertTrue("Borrowed input must not be stopped or released by calibration", input.lifecycle.isEmpty())
+        } finally {
+            request.cancel()
+            shadowOf(Looper.getMainLooper()).idle()
+            ReverbService::class.java.getDeclaredField("audioRecord").apply { isAccessible = true }.set(service, null)
+        }
+    }
+
+    private fun idleCalibrationReleaseRace(failRelease: Boolean, cancelBeforeCollection: Boolean,
+        held: Boolean = false): Unit = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val context = BindingContext()
+        val request = SilenceSampleRequest(held = held)
+        val owner = SilenceSampleOwner(context, request = request)
+        val releaseEntered = CountDownLatch(1)
+        val allowRelease = CountDownLatch(1)
+        val workerFailure = AtomicReference<Throwable?>()
+        val releaseFailure = IOException("held native release failed")
+        val input = CompletingInput(request, if (failRelease) "release" else null, releaseFailure,
+            releaseHoldAtLastRead = held) {
+            releaseEntered.countDown()
+            check(allowRelease.await(5, TimeUnit.SECONDS)) { "Test did not relinquish native release" }
+        }
+        val service = Robolectric.buildService(IdleSamplingService::class.java).get()
+        service.input = input
+        setServiceField(service, "sampleRate", 8_000)
+        setServiceField(service, "configuredCaptureSnapshot", ReverbService.RecorderConfigurationSnapshot(
+            ExportFormat.WAV, ExportCodec.PCM_16, PcmSampleFormat.PCM_16, 8_000,
+            AudioSourceMode.MIC, ChannelMode.MONO, InputRouteMode.AUTO,
+        ))
+        val incidentScope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")
+            .apply { isAccessible = true }.get(RecordingIncidentStore) as CoroutineScope
+        val incidentJob = requireNotNull(incidentScope.coroutineContext[Job])
+        val priorJobs = incidentJob.children.toSet()
+        check(AppFeedbackCenter.events.value.isEmpty()) { "Another fixture owns feedback" }
+        val worker = Thread({
+            try {
+                Looper.prepare()
+                setServiceField(service, "audioHandler", Handler(requireNotNull(Looper.myLooper())))
+                ReverbService::class.java.getDeclaredMethod("sampleSilenceWhileIdle",
+                    SilenceSampleRequest::class.java, SilenceCalibrationInput::class.java)
+                    .apply { isAccessible = true }.invoke(service, request, null)
+            } catch (failure: Throwable) {
+                workerFailure.set((failure as? java.lang.reflect.InvocationTargetException)?.cause ?: failure)
+            } finally { Looper.myLooper()?.quit() }
+        }, "silence-calibration-release-race").apply { isDaemon = true }
+        var closes = 0
+        var published: SilenceCalibrationResult? = null
+        var collectionFailure: Throwable? = null
+        val sampler = object : SilenceSampler by owner {
+            override fun start() {
+                owner.start()
+                worker.start()
+                check(releaseEntered.await(3, TimeUnit.SECONDS)) {
+                    "Service did not reach native release: ${workerFailure.get()}"
+                }
+                // Revocation happens after all PCM arrived but before the collector can
+                // consume it, while the Service still owns its blocked native release.
+                if (cancelBeforeCollection) request.cancel()
+            }
+            override fun close() { closes++; owner.close() }
+        }
+        val dispatcher = QueuedCollectorDispatcher()
+        // An explicitly owned scope cannot strand runBlocking's structured parent if a
+        // broken collector fails to drain. Every descendant is checked during cleanup.
+        val collectorOwner = Job()
+        val collector = CoroutineScope(collectorOwner + dispatcher).launch {
+            try {
+                published = calibrateSilence({ sampler }, {}, samplingTimeoutMillis = 4_000)
+            } catch (failure: Throwable) {
+                collectionFailure = failure
+                if (failure is CancellationException) throw failure
+            }
+        }
+        var failure: Throwable? = null
+        var interrupted = false
+        fun recordFailure(error: Throwable) {
+            if (error is InterruptedException) interrupted = true
+            val primary = failure
+            if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
+        }
+        fun cleanup(block: () -> Unit) {
+            try { block() } catch (error: Throwable) { recordFailure(error) }
+        }
+        try {
+            // Includes the collector's combine/StateFlow children and their continuations.
+            // Removing calibrateSilence's synchronous terminal fast path must not evade
+            // this observation by postponing consumption until after native release.
+            dispatcher.drain()
+            assertEquals("The Service must reach release before collection is inspected", 0L, releaseEntered.count)
+            assertEquals(100, input.reads)
+            assertEquals("Real Service admitted all four seconds before cleanup", 4_000L, input.elapsedAtStop)
+            assertEquals(1L, allowRelease.count)
+            assertTrue("Native release is still owned by the Service", worker.isAlive)
+            val publishedBeforeRelease = published
+            val failedBeforeRelease = collectionFailure
+            allowRelease.countDown()
+            worker.join(3_000)
+            assertFalse("Idle-loop worker must terminate after its release is allowed", worker.isAlive)
+            workerFailure.getAndSet(null)?.let { throw AssertionError("Idle-loop worker failed", it) }
+            dispatcher.drain()
+            assertTrue("Cleanup terminal state must settle the collector", collector.isCompleted)
+            assertEquals(1, service.creations)
+            assertEquals(listOf("start", "stop", "release"), input.lifecycle)
+            assertEquals(1, closes)
+            assertEquals(1, context.unbinds)
+            if (failRelease) {
+                val feedback = AppFeedbackCenter.events.value.single()
+                assertEquals(FeedbackTone.ERROR, feedback.tone)
+                assertTrue(feedback.message.contains(service.getString(R.string.audio_input_release_failed)))
+            } else assertTrue(AppFeedbackCenter.events.value.isEmpty())
+            assertNull("Completed PCM must not escape before native release succeeds", publishedBeforeRelease)
+            if (cancelBeforeCollection) {
+                assertTrue(collectionFailure is CancellationException)
+                assertNull(published)
+                assertTrue(request.state.value.cancelled)
+                assertNull(request.state.value.error)
+            } else {
+                assertNull("Pending cleanup is not a calibration failure", failedBeforeRelease)
+                if (failRelease) {
+                    assertSame(releaseFailure, collectionFailure)
+                    assertNull(published)
+                } else {
+                    assertNull(collectionFailure)
+                    assertDigitalQuietResult(requireNotNull(published))
+                }
+            }
+        } catch (error: Throwable) {
+            recordFailure(error)
+        } finally {
+            interrupted = Thread.interrupted() || interrupted
+            allowRelease.countDown()
+            cleanup { request.cancel() }
+            cleanup { collectorOwner.cancel() }
+            cleanup { dispatcher.drain() }
+            cleanup { worker.join(3_000) }
+            if (worker.isAlive) {
+                cleanup { throw AssertionError("Native release worker exceeded its graceful join") }
+                cleanup { worker.interrupt() }
+                cleanup { worker.join(3_000) }
+            }
+            cleanup { check(!worker.isAlive) { "Native release worker survived interrupt/rejoin; preserving global evidence" } }
+            if (!worker.isAlive) workerFailure.getAndSet(null)?.let(::recordFailure)
+            cleanup { dispatcher.drain() }
+            cleanup { check(collectorOwner.isCompleted) { "Collector descendants did not terminate" } }
+            cleanup { owner.close() }
+            // A live worker can still report release failure. Never erase that evidence
+            // or clean shared state out from under an unfinished terminal owner.
+            if (!worker.isAlive && collectorOwner.isCompleted) {
+                var incidentsDrained = false
+                try {
+                    withContext(NonCancellable) {
+                        withTimeout(3_000) { (incidentJob.children.toSet() - priorJobs).forEach { it.join() } }
+                    }
+                    incidentsDrained = true
+                } catch (error: Throwable) { recordFailure(error) }
+                if (incidentsDrained) cleanup {
+                    while (true) {
+                        val event = AppFeedbackCenter.events.value.firstOrNull() ?: break
+                        AppFeedbackCenter.acknowledge(event.id)
+                    }
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+        failure?.let { throw it }
+    }
+
+    /** Real runnable quiescence, without advancing deadlines or yielding to a guessed scheduler turn. */
+    private class QueuedCollectorDispatcher : CoroutineDispatcher() {
+        private val pending = ConcurrentLinkedQueue<Runnable>()
+        override fun dispatch(context: CoroutineContext, block: Runnable) { pending.add(block) }
+        fun drain() {
+            val deadline = HostTestDeadline(3_000)
+            var turns = 0
+            while (true) {
+                if (pending.peek() == null) return
+                check(++turns <= 10_000 && deadline.hasTimeLeft()) { "Collector did not reach runnable quiescence" }
+                // Keep the task queued on a bound failure so cancellation can still drain it.
+                requireNotNull(pending.poll()).run()
+            }
         }
     }
 
@@ -116,32 +575,16 @@ class SilenceSampleOwnerTest {
         assertTrue(completed.complete)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(completed, request.state.value)
-        silenceCalibrationResult(request.state.value)
+        assertDigitalQuietResult(silenceCalibrationResult(request.state.value))
     }
 
-    @Test fun temporaryRecorderCleanupFailureStillInvalidatesCompletedPcm() {
-        for (failRelease in listOf(false, true)) {
-            val request = SilenceSampleRequest(startedAtNanos = 0L)
-            feed(request)
-            assertTrue(request.state.value.complete)
-            val cleanup = IOException(if (failRelease) "release failed" else "stop failed")
-            val reports = mutableListOf<Throwable>()
-            var releases = 0
-            val failure = releaseSilenceSampleRecorder(
-                primaryFailure = null,
-                stop = { if (!failRelease) throw cleanup },
-                release = { releases++; if (failRelease) throw cleanup },
-                onReleaseFailure = { reports += it },
-            )
-            // Same terminal cleanup path as sampleSilenceWhileIdle's finally block.
-            request.fail("Sampling failed", failure)
-            request.failIfRunning("late disconnect")
-            assertFalse(request.state.value.complete)
-            assertSame(cleanup, request.state.value.errorCause)
-            assertEquals("Sampling failed", request.state.value.error)
-            assertEquals(1, releases)
-            assertEquals(if (failRelease) listOf(cleanup) else emptyList<Throwable>(), reports)
-        }
+    private fun assertDigitalQuietResult(actual: SilenceCalibrationResult) {
+        // Independent fixture oracle: digital zero has a -120 dB graph floor. The
+        // measured band clamps to -96 dB; knots wholly above 4 kHz use -50 dB.
+        assertEquals(8_000, actual.sampleRate)
+        assertEquals(List(96) { -120f }, actual.peaks)
+        assertEquals(listOf(20, 40, 80, 160, 315, 630, 1250, 2500, 5000).map { SilencePoint(it, -96) } +
+            listOf(SilencePoint(10_000, -50), SilencePoint(20_000, -50)), actual.points)
     }
 
     private fun feed(request: SilenceSampleRequest) {
@@ -150,13 +593,63 @@ class SilenceSampleOwnerTest {
             captureStartedAtNanos = 0L, readEndedAtNanos = 4_000_000_000L)
     }
 
+    class IdleSamplingService : ReverbService() {
+        internal lateinit var input: CaptureAudioInput
+        internal var creations = 0
+        override fun loadConfiguration() = Unit
+        override fun createAudioRecord(): CaptureAudioInput { creations++; return input }
+    }
+
+    private class CompletingInput(
+        private val request: SilenceSampleRequest,
+        private val failureAt: String?,
+        private val cleanup: IOException,
+        private val releaseHoldAtLastRead: Boolean = false,
+        private val beforeRelease: () -> Unit = {},
+    ) : CaptureAudioInput {
+        val lifecycle = mutableListOf<String>()
+        var reads = 0
+        var elapsedAtStop = 0L
+        override val state: Int get() = AudioRecord.STATE_INITIALIZED
+        override val recordingState: Int get() = AudioRecord.RECORDSTATE_RECORDING
+        override fun startRecording() { lifecycle += "start" }
+        override fun read(buffer: ByteBuffer, sizeInBytes: Int, readMode: Int): Int {
+            check(++reads <= 100) { "Idle sampling did not terminate after four seconds of PCM" }
+            assertEquals(640, sizeInBytes)
+            assertEquals(AudioRecord.READ_NON_BLOCKING, readMode)
+            repeat(sizeInBytes) { buffer.put(0.toByte()) }
+            return sizeInBytes
+        }
+        override fun lastReadStartedAtNanos(readEndedAtNanos: Long): Long {
+            if (releaseHoldAtLastRead && reads == 100) request.finishHold(atNanos = readEndedAtNanos)
+            return readEndedAtNanos
+        }
+        override fun stop() {
+            lifecycle += "stop"
+            elapsedAtStop = request.state.value.elapsedMillis
+            if (failureAt == "cancelled-release") request.cancel()
+            if (failureAt == "stop") throw cleanup
+        }
+        override fun release() {
+            lifecycle += "release"
+            beforeRelease()
+            if (failureAt?.endsWith("release") == true) throw cleanup
+        }
+    }
+
+    private fun setServiceField(service: ReverbService, name: String, value: Any) {
+        ReverbService::class.java.getDeclaredField(name).apply { isAccessible = true }.set(service, value)
+    }
+
     private class BindingContext : ContextWrapper(RuntimeEnvironment.getApplication()) {
         lateinit var connection: ServiceConnection
+        var binds = 0
         var unbinds = 0
         val component = ComponentName(this, ReverbService::class.java)
         override fun getApplicationContext(): Context = this
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
             connection = conn
+            binds++
             return true
         }
         override fun unbindService(conn: ServiceConnection) {

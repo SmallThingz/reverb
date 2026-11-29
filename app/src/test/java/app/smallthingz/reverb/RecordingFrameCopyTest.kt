@@ -60,10 +60,60 @@ class RecordingFrameCopyTest {
         }
     }
 
+    @Test fun oddRateDisplayedEofAndInteriorCopyOnlySelectedPayloadAcrossLayouts() {
+        // Source bounds are tabulated, not obtained from another trim/conversion route.
+        data class Case(val rate: Int, val frames: Int, val first: Int, val interiorEnd: Int, val timedEnd: Int)
+        val cases = listOf(Case(22_051, 445, 154, 418, 441), Case(44_117, 883, 308, 838, 882))
+        for (case in cases) for (channels in 1..2) for (sampleFormat in PcmSampleFormat.entries) {
+            val frameBytes = channels * sampleFormat.bytesPerSample
+            val payload = ByteArray(case.frames * frameBytes) { index ->
+                ((index * 73) xor (index ushr 3) xor (index ushr 9)).toByte()
+            }
+            // An odd offset and readable trailing guards catch wrong origin and over-read.
+            val prefix = ByteArray(13) { 0x6d }
+            val suffix = ByteArray(3 * frameBytes) { 0x37 }
+            val original = prefix + payload + suffix
+            withSource(original) { source ->
+                val layout = WavPcmLayout(case.rate, channels, sampleFormat, 13L, payload.size.toLong())
+                val formats = if (sampleFormat == PcmSampleFormat.PCM_FLOAT) listOf(ExportFormat.WAV)
+                    else ExportFormat.entries
+                for (format in formats) for ((endMillis, displayed, endFrame) in listOf(
+                    Triple(20L, true, case.frames), Triple(19L, true, case.interiorEnd),
+                    Triple(20L, false, case.timedEnd),
+                )) {
+                    val selected = payload.copyOfRange(case.first * frameBytes, endFrame * frameBytes)
+                    val expected = if (format == ExportFormat.FLAC && sampleFormat == PcmSampleFormat.PCM_8) {
+                        // Unsigned PCM8 has a zero low byte and a sign-biased high byte in PCM16.
+                        ByteArray(selected.size * 2) { index ->
+                            if (index % 2 == 0) 0 else (selected[index / 2].toInt() xor 0x80).toByte()
+                        }
+                    } else selected
+                    val writer = Writer()
+                    source.inputStream().channel.use { channel ->
+                        withAdmittedRecordingConversion(layout, format, 7L, endMillis,
+                            maximumOutputFrames = (endFrame - case.first).toLong(),
+                            useDisplayedEnd = displayed) { plan ->
+                            copyRecordingFrames(channel, layout, false, plan, writer)
+                        }
+                        assertTrue("Copy must not close its caller's source", channel.isOpen)
+                    }
+                    val outputSampleBytes = if (format == ExportFormat.FLAC) 2 else sampleFormat.bytesPerSample
+                    assertEquals((endFrame - case.first) * channels * outputSampleBytes, writer.bytes.size())
+                    assertArrayEquals("$case / $channels / $sampleFormat / $format / $endMillis / $displayed",
+                        expected, writer.bytes.toByteArray())
+                    assertEquals(1, writer.events.count { it == "close" })
+                    assertArrayEquals(original, source.readBytes())
+                }
+            }
+        }
+    }
+
     @Test fun actualCopyPreservesSelectedBytesAcrossBufferBoundaryAndFormats() {
         for (format in PcmSampleFormat.entries) for (channels in 1..2) {
             val frameBytes = format.bytesPerSample * channels
-            val original = ByteArray(140_003 * frameBytes) { (it * 31).toByte() }
+            val original = ByteArray(140_003 * frameBytes) { index ->
+                ((index * 31) xor (index ushr 7) xor (index ushr 16)).toByte()
+            }
             withSource(original) { source ->
                 val writer = Writer()
                 source.inputStream().channel.use { channel ->

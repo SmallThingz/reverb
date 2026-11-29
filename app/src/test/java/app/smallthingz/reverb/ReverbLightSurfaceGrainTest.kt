@@ -81,8 +81,8 @@ class ReverbLightSurfaceGrainTest {
 
     private fun awaitTexture() {
         NoiseTexture.prepare()
-        val deadline = System.nanoTime() + 5_000_000_000L
-        while (NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND) == null && System.nanoTime() < deadline) Thread.sleep(5)
+        val deadline = HostTestDeadline(5_000)
+        while (NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND) == null && deadline.hasTimeLeft()) Thread.sleep(5)
         assertNotNull(NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND))
     }
     private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)

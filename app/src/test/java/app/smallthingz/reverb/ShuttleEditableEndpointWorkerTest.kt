@@ -9,7 +9,6 @@ import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -48,17 +47,20 @@ class ShuttleEditableEndpointWorkerTest {
         runEndpoint(saved = true, grow = true, changeModes = true)
 
     @Test fun savedTrimDisplayedEofQueuesTheSameFractionalTailAsExactEof() {
+        check(ServiceStateOsShadow.fixtureRoot == null)
         val root = Files.createTempDirectory("shuttle-displayed-eof-")
         val previousRoot = ServiceStateOsShadow.fixtureRoot
-        ServiceStateOsShadow.fixtureRoot = root
-        ShadowAudioTrack.setMinBufferSize(256)
+        val cleanup = PreviewFixtureCleanup()
+        var ownersDrained = true
         try {
-            for (rate in listOf(44_100, 48_000)) {
+            ServiceStateOsShadow.fixtureRoot = root
+            ShadowAudioTrack.setMinBufferSize(256)
+            for (rate in listOf(44_100, 48_000, 96_000)) {
                 val frames = rate / 20 + 1 // 50 displayed ms, with one additional source frame.
                 val pcm = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
                     repeat(frames) { frame ->
-                        putShort((8_000 + frame * 3).toShort())
-                        putShort((-9_000 - frame * 2).toShort())
+                        putShort((4_000 + frame).toShort())
+                        putShort((-7_000 - frame).toShort())
                     }
                 }.array()
                 val wav = File(root.toFile(), "$rate.wav").apply {
@@ -76,7 +78,8 @@ class ShuttleEditableEndpointWorkerTest {
                         shuttleNowNanos = clock::get)
                     fun waitFor(label: String, ready: () -> Boolean) {
                         // A bounded host wait also terminates when Robolectric's clock is frozen.
-                        repeat(2_500) {
+                        val deadline = HostTestDeadline(5_000)
+                        while (deadline.hasTimeLeft()) {
                             ShadowLooper.idleMainLooper()
                             assertTrue(errors.toString(), errors.isEmpty())
                             if (ready()) return
@@ -84,9 +87,11 @@ class ShuttleEditableEndpointWorkerTest {
                         }
                         throw AssertionError(label)
                     }
+                    val renderCleanup = PreviewFixtureCleanup()
+                    var outputAtRelease: ByteArray? = null
                     try {
                         controller.startRecordingShuttle(RuntimeEnvironment.getApplication(), row,
-                            atSeconds = .040, rate = 1f, fromSeconds = 0.0, untilSeconds = end,
+                            atSeconds = .040, rate = 1f, fromSeconds = .007, untilSeconds = end,
                             onStarted = { handoffs.incrementAndGet() },
                             onFailureAfterStart = { errors += AssertionError("EOF shuttle failed") },
                             onSourceCloseFailure = { errors += it })
@@ -102,18 +107,31 @@ class ShuttleEditableEndpointWorkerTest {
                             output.size >= 4 && output.takeLast(4).all { it == 0.toByte() }
                         }
                         assertEquals(1, handoffs.get())
-                        return track.bytes()
+                        controller.stopShuttle()
+                        waitFor("EOF shuttle did not release") { track.released }
+                        outputAtRelease = track.bytes()
+                    } catch (error: Throwable) {
+                        renderCleanup.record(error)
                     } finally {
-                        controller.close()
-                        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
-                            val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name)
-                                .apply { isAccessible = true }.get(controller) as ExecutorService
-                            assertTrue("$name did not terminate", worker.awaitTermination(5, TimeUnit.SECONDS))
+                        renderCleanup.attempt { ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown() }
+                        if (!renderCleanup.attempt { controller.close() }) ownersDrained = false
+                        val workersStopped = renderCleanup.stopWorkers(controller)
+                        if (!workersStopped) ownersDrained = false
+                        if (!renderCleanup.attempt { ShadowLooper.idleMainLooper() }) ownersDrained = false
+                        errors.forEach(renderCleanup::record)
+                        if (errors.isNotEmpty()) ownersDrained = false
+                        if (workersStopped) {
+                            for (retired in ShuttleEndpointAudioTrackShadow.acquiredTracks()) {
+                                if (!renderCleanup.attempt { assertEquals(1, retired.releaseCalls) }) ownersDrained = false
+                            }
+                            outputAtRelease?.let { output -> renderCleanup.attempt {
+                                assertArrayEquals("PCM changed after release", output,
+                                    ShuttleEndpointAudioTrackShadow.single().bytes())
+                            } }
                         }
-                        ShadowLooper.idleMainLooper()
-                        assertTrue(errors.toString(), errors.isEmpty())
-                        assertEquals(1, ShuttleEndpointAudioTrackShadow.single().releaseCalls)
                     }
+                    renderCleanup.throwIfFailed()
+                    return checkNotNull(outputAtRelease)
                 }
                 val exact = render(frames.toDouble() / rate)
                 val displayed = render(.050)
@@ -121,12 +139,36 @@ class ShuttleEditableEndpointWorkerTest {
                 val expectedFrames = frames.toLong() * 96_000 / rate - 3_840L
                 assertEquals(expectedFrames * 4, exact.size.toLong())
                 assertArrayEquals("Displayed EOF lost/replayed PCM at $rate Hz", exact, displayed)
-                assertTrue("Explicit interior end expanded to EOF", render(.049).size < displayed.size)
+                val interior = render(.049)
+                assertEquals("Interior end must neither truncate nor expand at $rate Hz", 864 * 4, interior.size)
+                // Coincident source/output timestamps need no interpolation oracle. Check the
+                // untapered body against the original bytes, independently of either EOF route.
+                // At 96kHz this checks EVERY steady frame; 44.1/48kHz check their common lattice.
+                for (output in listOf(exact, displayed, interior)) {
+                    var checked = 0
+                    for (frame in 192 until output.size / 4 - 192) {
+                        val numerator = (3_840L + frame) * rate
+                        if (numerator % 96_000 != 0L) continue
+                        val sourceFrame = (numerator / 96_000).toInt()
+                        assertArrayEquals("Source PCM differs at $rate Hz / output frame $frame",
+                            pcm.copyOfRange(sourceFrame * 4, sourceFrame * 4 + 4),
+                            output.copyOfRange(frame * 4, frame * 4 + 4))
+                        checked++
+                    }
+                    assertTrue("No independent source samples checked at $rate Hz", checked > 0)
+                }
             }
+        } catch (error: Throwable) {
+            cleanup.record(error)
         } finally {
-            ServiceStateOsShadow.fixtureRoot = previousRoot
-            root.toFile().deleteRecursively()
+            if (ownersDrained) {
+                ServiceStateOsShadow.fixtureRoot = previousRoot
+                if (cleanup.failure == null) cleanup.attempt { check(root.toFile().deleteRecursively()) }
+            } else {
+                cleanup.record(AssertionError("Shuttle cleanup retained ownership and files at $root"))
+            }
         }
+        cleanup.throwIfFailed()
     }
 
     private fun runEndpoint(saved: Boolean, grow: Boolean, changeModes: Boolean = false) {
@@ -143,125 +185,148 @@ class ShuttleEditableEndpointWorkerTest {
                 putShort((-11_000 + 6_000 * sin(1_811 * phase + .37)).roundToInt().toShort())
             }
         }.array()
+        check(ServiceStateOsShadow.fixtureRoot == null)
         val root = Files.createTempDirectory("shuttle-endpoint-worker-")
         val previousRoot = ServiceStateOsShadow.fixtureRoot
-        ServiceStateOsShadow.fixtureRoot = root
-        ShuttleEndpointAudioTrackShadow.reset()
-        ShadowAudioTrack.setMinBufferSize(256)
         val errors = ConcurrentLinkedQueue<Throwable>()
         val handoffs = AtomicInteger(0)
         val clock = AtomicLong(1_000_000_000L)
+        val cleanup = PreviewFixtureCleanup()
+        var store: PersistentAudioChunkStore? = null
+        var snapshot: ReverbService.TimelineSnapshot? = null
+        var controller: TimelineAudioPreviewController? = null
+        var trackFixtureStarted = false
         try {
-            PersistentAudioChunkStore(root.toFile(), overwriteOldest = false, directorySync = {}).use { store ->
-                store.configure(RetentionMode.SIZE, 2_000_000L, sampleRate, 2, PcmSampleFormat.PCM_16)
-                assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
-                store.sealActiveChunk()
-                ReverbService.TimelineSnapshot(requireNotNull(store.acquireRange(0.0, duration))).use { snapshot ->
-                    val controller = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it },
-                        shuttleNowNanos = clock::get)
-                    try {
-                        if (saved) {
-                            val wav = File(root.toFile(), "saved.wav").apply {
-                                writeBytes(buildWavHeaderBytes(sampleRate, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
-                            }
-                            val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
-                                400L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
-                            controller.startRecordingShuttle(RuntimeEnvironment.getApplication(), recording,
-                                atSeconds = firstUpper, rate = 1f, onStarted = { handoffs.incrementAndGet() },
-                                onFailureAfterStart = { errors += AssertionError("Saved-row shuttle failed after handoff") },
-                                onSourceCloseFailure = { errors += it }, fromSeconds = lower, untilSeconds = firstUpper)
-                        } else controller.startShuttle(snapshot, firstUpper, 1f, lower, firstUpper)
+            ServiceStateOsShadow.fixtureRoot = root
+            ShuttleEndpointAudioTrackShadow.reset()
+            trackFixtureStarted = true
+            ShadowAudioTrack.setMinBufferSize(256)
+            val sourceStore = PersistentAudioChunkStore(root.toFile(), overwriteOldest = false, directorySync = {})
+                .also { store = it }
+            sourceStore.configure(RetentionMode.SIZE, 2_000_000L, sampleRate, 2, PcmSampleFormat.PCM_16)
+            assertEquals(pcm.size, sourceStore.append(pcm, 0, pcm.size))
+            sourceStore.sealActiveChunk()
+            val sourceSnapshot = ReverbService.TimelineSnapshot(requireNotNull(sourceStore.acquireRange(0.0, duration)))
+                .also { snapshot = it }
+            val owner = TimelineAudioPreviewController(onTrackReleaseFailure = { errors += it },
+                shuttleNowNanos = clock::get).also { controller = it }
+            if (saved) {
+                val wav = File(root.toFile(), "saved.wav").apply {
+                    writeBytes(buildWavHeaderBytes(sampleRate, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                }
+                val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
+                    400L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
+                owner.startRecordingShuttle(RuntimeEnvironment.getApplication(), recording,
+                    atSeconds = firstUpper, rate = 1f, onStarted = { handoffs.incrementAndGet() },
+                    onFailureAfterStart = { errors += AssertionError("Saved-row shuttle failed after handoff") },
+                    onSourceCloseFailure = { errors += it }, fromSeconds = lower, untilSeconds = firstUpper)
+            } else owner.startShuttle(sourceSnapshot, firstUpper, 1f, lower, firstUpper)
 
-                        await("first native write") { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
-                        val track = ShuttleEndpointAudioTrackShadow.single()
-                        assertEquals(sampleRate, track.formatRate())
-                        assertEquals(2, track.formatChannels())
-                        assertEquals(1f, track.gain, 0f)
-                        assertEquals(0, handoffs.get())
-                        assertFalse(track.playing)
-                        // Admit the expansion while the outgoing write owns the worker,
-                        // before it can settle the first endpoint as stale.
-                        if (changeModes) controller.updateShuttle(firstUpper - .002, 2f, lower, finalUpper)
-                        else if (grow) controller.updateShuttle(finalUpper, 1f, lower, finalUpper)
-                        ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
+            await("first native write") { ShuttleEndpointAudioTrackShadow.firstWrite.count == 0L }
+            val track = ShuttleEndpointAudioTrackShadow.single()
+            assertEquals(sampleRate, track.formatRate())
+            assertEquals(2, track.formatChannels())
+            assertEquals(1f, track.gain, 0f)
+            assertEquals(0, handoffs.get())
+            assertFalse(track.playing)
+            // Admit the expansion while the outgoing write owns the worker,
+            // before it can settle the first endpoint as stale.
+            if (changeModes) owner.updateShuttle(firstUpper - .002, 2f, lower, finalUpper)
+            else if (grow) owner.updateShuttle(finalUpper, 1f, lower, finalUpper)
+            ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
 
-                        val referenceStart = ((firstUpper - .024) * sampleRate).roundToInt()
-                        val referenceEnd = (finalUpper * sampleRate).roundToInt()
-                        val taperFrames = sampleRate * 2 / 1000
-                        val expectedFrames = if (changeModes) {
-                            await("unity to grain handoff") { track.acceptedWrites >= 2 && track.playing }
-                            controller.updateShuttle(finalUpper, 1f, lower, finalUpper)
-                            await("grain to unity handoff") { track.acceptedWrites >= 3 }
-                            // Duration changes with pitch in the middle. The last unity packet
-                            // must still hold exactly the same bounded terminal edge.
-                            track.frameCount + taperFrames
-                        } else {
-                            (referenceEnd - referenceStart).also { total ->
-                                val steady = total - taperFrames
-                                await("steady body with an unsubmitted tail") { track.frameCount >= steady && track.playing }
-                                assertEquals(steady, track.frameCount)
-                            }
-                        }
-                        assertEquals(if (saved) 1 else 0, handoffs.get())
-                        clock.addAndGet(26_000_000L)
-                        await("terminal taper after the command stalls") { track.frameCount >= expectedFrames }
-                        assertEquals(expectedFrames, track.frameCount)
-                        controller.stopShuttle()
-                        await("shuttle track release") { track.released }
-                        assertEquals(expectedFrames, track.frameCount)
-                        val actual = ByteBuffer.wrap(track.bytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val reference = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val lastUnityFrames = sampleRate * 6 / 1000
-                        val steadyStart = if (changeModes) expectedFrames - lastUnityFrames else taperFrames
-                        for (frame in steadyStart until expectedFrames - taperFrames) for (channel in 0..1) {
-                            val normalFrame = if (changeModes) referenceEnd - (expectedFrames - frame) else referenceStart + frame
-                            val normalSample = reference.get(normalFrame * 2 + channel).toInt()
-                            val actualSample = actual.get(frame * 2 + channel).toInt()
-                            assertTrue("PCM discontinuity at frame $frame channel $channel: $normalSample vs $actualSample",
-                                abs(actualSample - normalSample) <= 1)
-                        }
-                        if (changeModes) {
-                            assertTrue("The mode transition produced too little or replayed too much PCM",
-                                expectedFrames in sampleRate * 50 / 1000..sampleRate * 56 / 1000)
-                            for (frame in taperFrames + 1 until expectedFrames - taperFrames) for (channel in 0..1) {
-                                val actualSample = actual.get(frame * 2 + channel).toInt()
-                                val prior = actual.get((frame - 1) * 2 + channel).toInt()
-                                assertTrue("Unexpected silence or clipping at $frame", abs(actualSample) in 4_000..21_000)
-                                assertTrue("Abrupt sample step at $frame", abs(actualSample - prior) <= 3_000)
-                            }
-                        }
-                        for (channel in 0..1) {
-                            assertEquals("No untapered sample may be the last queued frame", 0,
-                                actual.get((expectedFrames - 1) * 2 + channel).toInt())
-                            for (frame in expectedFrames - taperFrames / 4 until expectedFrames) {
-                                val normalFrame = referenceEnd - (expectedFrames - frame)
-                                val expected = reference.get(normalFrame * 2 + channel).toInt()
-                                assertTrue("Terminal taper collapsed before frame $frame",
-                                    abs(actual.get(frame * 2 + channel).toInt()) <= abs(expected) * .20 + 1)
-                            }
-                        }
-                    } finally {
-                        ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown()
-                        controller.close()
-                        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
-                            val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name)
-                                .apply { isAccessible = true }.get(controller) as ExecutorService
-                            assertTrue("$name did not terminate", worker.awaitTermination(5, TimeUnit.SECONDS))
-                        }
-                        ShadowLooper.idleMainLooper()
-                        assertTrue(errors.toString(), errors.isEmpty())
-                    }
+            val referenceStart = ((firstUpper - .024) * sampleRate).roundToInt()
+            val referenceEnd = (finalUpper * sampleRate).roundToInt()
+            val taperFrames = sampleRate * 2 / 1000
+            val expectedFrames = if (changeModes) {
+                await("unity to grain handoff") { track.acceptedWrites >= 2 && track.playing }
+                owner.updateShuttle(finalUpper, 1f, lower, finalUpper)
+                await("grain to unity handoff") { track.acceptedWrites >= 3 }
+                // Duration changes with pitch in the middle. The last unity packet
+                // must still hold exactly the same bounded terminal edge.
+                track.frameCount + taperFrames
+            } else {
+                (referenceEnd - referenceStart).also { total ->
+                    val steady = total - taperFrames
+                    await("steady body with an unsubmitted tail") { track.frameCount >= steady && track.playing }
+                    assertEquals(steady, track.frameCount)
                 }
             }
+            assertEquals(if (saved) 1 else 0, handoffs.get())
+            clock.addAndGet(26_000_000L)
+            await("terminal taper after the command stalls") { track.frameCount >= expectedFrames }
+            assertEquals(expectedFrames, track.frameCount)
+            owner.stopShuttle()
+            await("shuttle track release") { track.released }
+            assertEquals(expectedFrames, track.frameCount)
+            val actual = ByteBuffer.wrap(track.bytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val reference = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val lastUnityFrames = sampleRate * 6 / 1000
+            val steadyStart = if (changeModes) expectedFrames - lastUnityFrames else taperFrames
+            for (frame in steadyStart until expectedFrames - taperFrames) for (channel in 0..1) {
+                val normalFrame = if (changeModes) referenceEnd - (expectedFrames - frame) else referenceStart + frame
+                val normalSample = reference.get(normalFrame * 2 + channel).toInt()
+                val actualSample = actual.get(frame * 2 + channel).toInt()
+                assertTrue("PCM discontinuity at frame $frame channel $channel: $normalSample vs $actualSample",
+                    abs(actualSample - normalSample) <= 1)
+            }
+            if (changeModes) {
+                assertTrue("The mode transition produced too little or replayed too much PCM",
+                    expectedFrames in sampleRate * 50 / 1000..sampleRate * 56 / 1000)
+                for (frame in taperFrames + 1 until expectedFrames - taperFrames) for (channel in 0..1) {
+                    val actualSample = actual.get(frame * 2 + channel).toInt()
+                    val prior = actual.get((frame - 1) * 2 + channel).toInt()
+                    assertTrue("Unexpected silence or clipping at $frame", abs(actualSample) in 4_000..21_000)
+                    assertTrue("Abrupt sample step at $frame", abs(actualSample - prior) <= 3_000)
+                }
+            }
+            for (channel in 0..1) {
+                assertEquals("No untapered sample may be the last queued frame", 0,
+                    actual.get((expectedFrames - 1) * 2 + channel).toInt())
+                for (frame in expectedFrames - taperFrames / 4 until expectedFrames) {
+                    val normalFrame = referenceEnd - (expectedFrames - frame)
+                    val expected = reference.get(normalFrame * 2 + channel).toInt()
+                    assertTrue("Terminal taper collapsed before frame $frame",
+                        abs(actual.get(frame * 2 + channel).toInt()) <= abs(expected) * .20 + 1)
+                }
+            }
+        } catch (error: Throwable) {
+            cleanup.record(error)
         } finally {
-            ServiceStateOsShadow.fixtureRoot = previousRoot
-            root.toFile().deleteRecursively()
+            if (trackFixtureStarted) cleanup.attempt { ShuttleEndpointAudioTrackShadow.allowFirstWrite.countDown() }
+            var ownersDrained = true
+            controller?.let { owner ->
+                if (!cleanup.attempt { owner.close() }) ownersDrained = false
+                if (!cleanup.stopWorkers(owner)) ownersDrained = false
+            }
+            if (!cleanup.attempt { ShadowLooper.idleMainLooper() }) ownersDrained = false
+            errors.forEach(cleanup::record)
+            if (errors.isNotEmpty()) ownersDrained = false
+            if (ownersDrained && trackFixtureStarted) {
+                for (retired in ShuttleEndpointAudioTrackShadow.acquiredTracks()) {
+                    if (!cleanup.attempt { assertEquals(1, retired.releaseCalls) }) ownersDrained = false
+                }
+            }
+            // These parents may still be used by a stalled preview worker. Do not unwind
+            // them with use{} until the controller's complete cleanup graph has drained.
+            if (ownersDrained) {
+                val snapshotClosed = cleanup.attempt { snapshot?.close() }
+                val storeClosed = cleanup.attempt { store?.close() }
+                ownersDrained = snapshotClosed && storeClosed
+            }
+            if (ownersDrained) {
+                ServiceStateOsShadow.fixtureRoot = previousRoot
+                if (cleanup.failure == null) cleanup.attempt { check(root.toFile().deleteRecursively()) }
+            } else {
+                cleanup.record(AssertionError("Shuttle cleanup retained ownership, snapshot/store and files at $root"))
+            }
         }
+        cleanup.throwIfFailed()
     }
 
     private fun await(label: String, ready: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (!ready() && System.nanoTime() < deadline) {
+        val deadline = HostTestDeadline(5_000)
+        while (!ready() && deadline.hasTimeLeft()) {
             ShadowLooper.idleMainLooper()
             Thread.sleep(2L)
         }

@@ -63,6 +63,38 @@ class ActualServiceLifecycleTest {
         assertSame(loader, RecordingIncidentStore::class.java.classLoader)
     }
 
+    @Test fun writerPollingFailsOnHostDeadlineEvenWhenPausedClockFencesKeepSucceeding() {
+        val writer = HandlerThread("service-deadline-negative-control")
+        val caller = Executors.newSingleThreadExecutor()
+        writer.start()
+        try {
+            val handler = Handler(writer.looper)
+            val attempts = AtomicInteger()
+            val result = caller.submit<IllegalStateException> {
+                assertThrows(IllegalStateException::class.java) {
+                    awaitCaptureWriter(handler, "forced false predicate", timeoutMillis = 100) {
+                        attempts.incrementAndGet()
+                        false
+                    }
+                }
+            }.get(3, TimeUnit.SECONDS)
+            assertEquals("forced false predicate", result.message)
+            assertTrue("No successful writer fence was observed", attempts.get() > 1)
+            caller.submit {
+                awaitCaptureWriter(handler, "already settled", timeoutMillis = 100) { true }
+            }.get(3, TimeUnit.SECONDS)
+        } finally {
+            caller.shutdownNow()
+            try {
+                assertTrue("Deadline caller did not terminate", caller.awaitTermination(5, TimeUnit.SECONDS))
+            } finally {
+                writer.quitSafely()
+                writer.join(5_000)
+                assertFalse("Deadline writer did not terminate", writer.isAlive)
+            }
+        }
+    }
+
     class NoMicService : ReverbService() {
         val inputAttempts = AtomicInteger()
         @Volatile internal var configurationAtInputCreation: RecorderConfigurationSnapshot? = null
@@ -127,6 +159,34 @@ class ActualServiceLifecycleTest {
         lifecycle(capture = true, memoryPressureFullMailbox = true, taskRemovedCheckpoint = true)
     @Test fun deferredSettingsDeclinesBestEffortCheckpointsWithoutPausingAndStopSealsPcm() =
         lifecycle(capture = true, memoryPressureFullMailbox = true, checkpointBusy = true)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated", "app.smallthingz.reverb.quicksaveisolated"])
+    @Test fun declinedCheckpointLeavesCapacityForPublicStopBeforeFullQueueDrains() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true, checkpointStopWhileFull = true)
+    @Test fun repeatedStopSharesOneDrainWhileTheOrdinaryQueueIsFull() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true, checkpointStopWhileFull = true, repeatedStops = 4)
+    @Test fun homeStopRetainsItsDrainLifetimeWhenCommandAndCompletionQueuesAreFull() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true, checkpointStopWhileFull = true, stopEntry = StopEntry.HOME)
+    @Test fun quickSettingsStopRetainsItsDrainLifetimeWhenCommandAndCompletionQueuesAreFull() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true, checkpointStopWhileFull = true, stopEntry = StopEntry.QUICK_SETTINGS)
+    @Test fun settingsRestartRetiresOldStopDrainBeforeASecondStopOwnsReplacementInput() =
+        lifecycle(capture = true, memoryPressureFullMailbox = true, settingsStopRestart = true)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated", "app.smallthingz.reverb.quicksaveisolated"])
+    @Test fun repeatedPublicStopCoalescesUntilTheFirstDrainTicketActuallyRetires() =
+        lifecycle(capture = true, stopBoundaryProbe = StopBoundaryProbe.RETIREMENT)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun publicStopRetriesFailedSealAfterItsOriginalInputWasDetached() =
+        lifecycle(capture = true, stopBoundaryProbe = StopBoundaryProbe.SEAL_RETRY)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated", "app.smallthingz.reverb.quicksaveisolated"])
+    @Test fun fullMailboxRefusesHomeSwitchWithoutInterruptingLoopingCapture() =
+        lifecycle(capture = true, switchRefusal = StopEntry.HOME)
+    @Config(instrumentedPackages = ["app.smallthingz.reverb.actualserviceisolated",
+        "app.smallthingz.reverb.captureboundaryisolated"])
+    @Test fun fullMailboxRefusesQuickSettingsSwitchWithoutInterruptingLoopingCapture() =
+        lifecycle(capture = true, switchRefusal = StopEntry.QUICK_SETTINGS)
     @Test fun startUsesRolledBackRecorderSettingsWhenAFailedCommitOverlapsIt() =
         lifecycle(capture = true, settingsRollbackDuringStart = true)
     @Test fun retiredFalseWakePreferenceDoesNotCreateCaptureLock() = lifecycle(true, legacyWake = false)
@@ -183,13 +243,16 @@ class ActualServiceLifecycleTest {
     // Leave a partial final chunk so the Stop seal has durable work to do.
     private val automaticOneShotBytes = 508
     private enum class OptionalRefusal { FULL, BUSY }
+    private enum class StopBoundaryProbe { RETIREMENT, SEAL_RETRY }
 
     private fun lifecycle(capture: Boolean, rejectedStartThrows: Boolean? = null,
         rejectNotificationQuickSave: Boolean = false, legacyWake: Any? = null, stopTimeout: StopTimeout? = null,
         stopEntry: StopEntry? = null, quickSaveAcrossClear: Boolean = false, settingsRollbackDuringStart: Boolean = false,
         quickSaveFullMailbox: Boolean = false, automaticFullStop: Boolean = false, memoryPressureFullMailbox: Boolean = false,
         quickSaveBusy: Boolean = false, snapshotRefusal: OptionalRefusal? = null,
-        taskRemovedCheckpoint: Boolean = false, checkpointBusy: Boolean = false) {
+        taskRemovedCheckpoint: Boolean = false, checkpointBusy: Boolean = false,
+        checkpointStopWhileFull: Boolean = false, repeatedStops: Int = 1, settingsStopRestart: Boolean = false,
+        stopBoundaryProbe: StopBoundaryProbe? = null, switchRefusal: StopEntry? = null) {
         val app = RuntimeEnvironment.getApplication()
         val noBackup = app.noBackupFilesDir
         val appRoot = requireNotNull(app.filesDir.parentFile).canonicalFile
@@ -217,7 +280,8 @@ class ActualServiceLifecycleTest {
         val incidentChildrenBefore = children(incidentScope)
         check(incidentChildrenBefore.isEmpty()) { "Incident work already owned" }
         val incidentRevision = RecordingIncidentStore.historyRevision.value
-        val expectedIncidentRevision = incidentRevision + if (stopTimeout == StopTimeout.SEAL_FAILURE) 1 else 0
+        val expectedSealFailure = stopTimeout == StopTimeout.SEAL_FAILURE || stopBoundaryProbe == StopBoundaryProbe.SEAL_RETRY
+        val expectedIncidentRevision = incidentRevision + if (expectedSealFailure) 1 else 0
         check(incidentRetriesEmpty()) { "Incident retry already owned" }
         val incidentEpochField = RecordingIncidentStore::class.java.getDeclaredField("captureSessionPublicationEpoch")
             .apply { isAccessible = true }
@@ -250,10 +314,15 @@ class ActualServiceLifecycleTest {
             .getDeclaredField("inputConfigCache").apply { isAccessible = true }.get(null) as MutableMap<Any, Boolean>
         check(inputCache.isEmpty()) { "Audio capability cache already owned" }
         val keyType = Class.forName("app.smallthingz.reverb.InputConfigKey")
-        val ownedProbeKey = keyType.getDeclaredConstructor(Int::class.javaPrimitiveType, AudioSourceMode::class.java,
+        val probeKeyConstructor = keyType.getDeclaredConstructor(Int::class.javaPrimitiveType, AudioSourceMode::class.java,
             InputRouteMode::class.java, ChannelMode::class.java, PcmSampleFormat::class.java).apply {
             isAccessible = true
-        }.newInstance(8_000, AudioSourceMode.VOICE_RECOGNITION, InputRouteMode.AUTO, ChannelMode.MONO, PcmSampleFormat.PCM_16)
+        }
+        val ownedProbeKey = probeKeyConstructor.newInstance(8_000, AudioSourceMode.VOICE_RECOGNITION,
+            InputRouteMode.AUTO, ChannelMode.MONO, PcmSampleFormat.PCM_16)
+        val settingsProbeKey = if (settingsStopRestart) probeKeyConstructor.newInstance(8_000,
+            AudioSourceMode.MIC, InputRouteMode.AUTO, ChannelMode.MONO, PcmSampleFormat.PCM_16) else null
+        val ownedProbeKeys = setOfNotNull(ownedProbeKey, settingsProbeKey)
         check(ProbeAudioRecordShadow.created.get() == 0 && ProbeAudioRecordShadow.released.get() == 0 &&
             ProbeAudioRecordShadow.liveCount() == 0)
         val priorPid = android.os.Process.myPid()
@@ -273,7 +342,7 @@ class ActualServiceLifecycleTest {
         var ownsPid = false
         val pcm = ByteArray(512) { (it * 13 + 1).toByte() }
         val loopRoot = File(noBackup, BUFFER_CACHE_FOLDER_NAME)
-        val expectedCaptureReads = if (quickSaveFullMailbox || memoryPressureFullMailbox || snapshotRefusal != null) 3 else 2
+        val expectedCaptureReads = if (quickSaveFullMailbox || memoryPressureFullMailbox || snapshotRefusal != null || switchRefusal != null) 3 else 2
         var controller: org.robolectric.android.controller.ServiceController<NoMicService>? = null
         var service: ReverbService? = null
         var thread: HandlerThread? = null
@@ -354,10 +423,10 @@ class ActualServiceLifecycleTest {
             checkNotNull(ownedCoordinator)
             thread = field(actual, "audioThread") as HandlerThread
             val handler = field(actual, "audioHandler") as Handler
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            val deadline = HostTestDeadline(8_000)
             do {
                 fence(handler)
-                check(System.nanoTime() < deadline) { "Service initialization did not settle" }
+                check(deadline.hasTimeLeft()) { "Service initialization did not settle" }
             } while (field(actual, "captureInitializationPending") != false || field(actual, "captureStoresReady") != true)
             (field(actual, "durableSaveAdmissionExecutor") as ExecutorService).submit {}.get(8, TimeUnit.SECONDS)
             ShadowLooper.idleMainLooper()
@@ -435,21 +504,21 @@ class ActualServiceLifecycleTest {
                 val rejected = ByteArray(512) { (it * 7 + 71).toByte() }
                 val expectedPcm = when {
                     automaticFullStop -> first.copyOf(automaticOneShotBytes)
-                    memoryPressureFullMailbox || snapshotRefusal != null -> first + rejected
+                    memoryPressureFullMailbox || snapshotRefusal != null || switchRefusal != null -> first + rejected
                     else -> first
                 }
                 val packet = PacketInput(first, rejected, holdFirst = quickSaveAcrossClear || automaticFullStop,
-                    holdStopCleanup = stopEntry == StopEntry.QUICK_SETTINGS || automaticFullStop,
+                    holdStopCleanup = (stopEntry == StopEntry.QUICK_SETTINGS && !checkpointStopWhileFull) || automaticFullStop,
                     holdThird = expectedCaptureReads == 3, emptySecond = quickSaveFullMailbox)
                 packetInput = packet
                 actual.syntheticInput = packet
                 exercisePublicCapture(actual, handler, retained, packet, expectedPcm, stopTimeout, stopEntry,
                     quickSaveAcrossClear, settingsRollbackDuringStart, quickSaveFullMailbox, automaticFullStop,
                     memoryPressureFullMailbox, quickSaveBusy, snapshotRefusal, taskRemovedCheckpoint,
-                    checkpointBusy) { ownedFeedback = it }
+                    checkpointBusy, checkpointStopWhileFull, repeatedStops, settingsStopRestart, stopBoundaryProbe, switchRefusal) { ownedFeedback = it }
                 captureEpoch = incidentEpochField.get(RecordingIncidentStore)
                 check(captureEpoch !== priorIncidentEpoch) { "Capture session was never armed" }
-                assertEquals(1, actual.inputAttempts.get())
+                assertEquals(if (settingsStopRestart) 2 else 1, actual.inputAttempts.get())
                 destructionCalled = true
                 controller!!.destroy()
                 destructionCompleted = true
@@ -622,7 +691,7 @@ class ActualServiceLifecycleTest {
                 assertFalse(getRecorderPreferences(service!!).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
                 check(captureEpoch != null && incidentEpochField.get(RecordingIncidentStore) === captureEpoch)
                 assertFalse(RecordingIncidentStore.beginKnownCaptureStop(service!!).armed)
-                assertEquals(if (stopTimeout == StopTimeout.SEAL_FAILURE) 1 else 0, captureHistory(noBackup).size)
+                assertEquals(if (expectedSealFailure) 1 else 0, captureHistory(noBackup).size)
                 assertTrue(ProbeAudioRecordShadow.created.get() > 0)
                 assertEquals(ProbeAudioRecordShadow.created.get(), ProbeAudioRecordShadow.released.get())
                 assertEquals(0, ProbeAudioRecordShadow.liveCount())
@@ -641,13 +710,28 @@ class ActualServiceLifecycleTest {
                 AppFeedbackCenter.acknowledge(requireNotNull(ownedFeedback).id)
                 assertTrue(AppFeedbackCenter.events.value.isEmpty())
             } catch (error: Throwable) { failCleanup(error) }
-            if (rejectNotificationQuickSave || stopTimeout == StopTimeout.SEAL_FAILURE || quickSaveAcrossClear || quickSaveFullMailbox) {
+            if (rejectNotificationQuickSave || expectedSealFailure || quickSaveAcrossClear || quickSaveFullMailbox) {
                 ownedFeedback?.let { AppFeedbackCenter.acknowledge(it.id) }
             }
             if (!ownerDrainFailed) try {
-                check(inputCache.keys.all { it == ownedProbeKey }) { "Unexpected audio capability owner" }
-                inputCache[ownedProbeKey]?.let { check(it && inputCache.remove(ownedProbeKey) == true) }
+                val observedKeys = inputCache.keys.toSet()
+                check(observedKeys.all { it in ownedProbeKeys }) {
+                    "Unexpected audio capability owner: ${observedKeys - ownedProbeKeys}"
+                }
+                check(inputCache.values.all { it }) { "Unexpected failed capability probe" }
+                if (settingsProbeKey != null && settingsProbeKey in observedKeys) {
+                    // The one extra owner must match the actual replacement's input
+                    // configuration, not merely any MIC configuration in the cache.
+                    val actual = service as NoMicService
+                    val replacement = requireNotNull(actual.configurationAtInputCreation)
+                    check(actual.inputAttempts.get() == 2)
+                    check(settingsProbeKey == probeKeyConstructor.newInstance(replacement.sampleRate,
+                        replacement.sourceMode, replacement.routeMode, replacement.channelMode, replacement.sampleFormat)) {
+                        "Settings capability owner did not match replacement input: $replacement"
+                    }
+                }
                 check(ProbeAudioRecordShadow.liveCount() == 0) { "Capability probe still owned" }
+                observedKeys.forEach { check(inputCache.remove(it) == true) }
                 ProbeAudioRecordShadow.created.set(0)
                 ProbeAudioRecordShadow.released.set(0)
             } catch (error: Throwable) { failDrain(error) }
@@ -738,10 +822,10 @@ class ActualServiceLifecycleTest {
                     states += listeningEnabled to loopingBytes
                 }
             })
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            val deadline = HostTestDeadline(8_000)
             while (states.isEmpty()) {
                 fence(handler); ShadowLooper.idleMainLooper()
-                check(System.nanoTime() < deadline) { "State delivery did not finish" }
+                check(deadline.hasTimeLeft()) { "State delivery did not finish" }
             }
             assertEquals(listOf(false to pcm.size.toLong()), states)
             assertFalse(RecordingQuickTileStateCache.readNonBlocking().listening)
@@ -817,6 +901,8 @@ class ActualServiceLifecycleTest {
         quickSaveAcrossClear: Boolean, settingsRollbackDuringStart: Boolean, quickSaveFullMailbox: Boolean,
         automaticFullStop: Boolean, memoryPressureFullMailbox: Boolean, quickSaveBusy: Boolean,
         snapshotRefusal: OptionalRefusal?, taskRemovedCheckpoint: Boolean, checkpointBusy: Boolean,
+        checkpointStopWhileFull: Boolean, repeatedStops: Int, settingsStopRestart: Boolean,
+        stopBoundaryProbe: StopBoundaryProbe?, switchRefusal: StopEntry?,
         ownFeedback: (FeedbackEvent) -> Unit) {
         val wrapperField = android.content.ContextWrapper::class.java.getDeclaredField("mBase").apply { isAccessible = true }
         val oldBase = wrapperField.get(actual) as android.content.Context
@@ -839,6 +925,8 @@ class ActualServiceLifecycleTest {
                 android.content.ComponentName(actual, NoMicService::class.java)
         })
         var failure: Throwable? = null
+        val replacement = if (settingsStopRestart) PacketInput(ByteArray(512) { (it * 13 + 5).toByte() },
+            byteArrayOf(33, 44), holdFirst = true) else null
         val binding = if (automaticFullStop) Intent(actual, NoMicService::class.java) else null
         try {
             binding?.let { assertNotNull(actual.onBind(it)) }
@@ -857,11 +945,12 @@ class ActualServiceLifecycleTest {
             settingsRace?.failAndRollBackSettings(actual)
             if (quickSaveAcrossClear) exerciseQuickSaveWhileClear(actual, packet)
             assertTrue(packet.secondEntered.await(8, TimeUnit.SECONDS))
+            if (switchRefusal != null) exerciseSwitchAdmissionRefusal(actual, handler, packet, switchRefusal, expectedPcm.size)
             if (quickSaveFullMailbox) exerciseQuickSaveWithFullMailbox(actual, handler, packet, quickSaveBusy, ownFeedback)
             val checkpointSettled = if (memoryPressureFullMailbox) exerciseCheckpointAdmissionRefusal(
                 actual, handler, packet, expectedPcm.size, taskRemovedCheckpoint, checkpointBusy) else null
             if (snapshotRefusal != null) exerciseSnapshotAdmissionRefusal(actual, handler, packet, snapshotRefusal, expectedPcm.size)
-            val holdsThirdRead = quickSaveFullMailbox || memoryPressureFullMailbox || snapshotRefusal != null
+            val holdsThirdRead = quickSaveFullMailbox || memoryPressureFullMailbox || snapshotRefusal != null || switchRefusal != null
             if (settingsRace != null) {
                 val published = actual.getConfigurationSnapshot()
                 assertEquals(8_000, published.sampleRate)
@@ -878,14 +967,22 @@ class ActualServiceLifecycleTest {
             assertTrue(armed.armed)
             assertEquals(47_191, requireNotNull(armed.marker).pid)
             assertEquals(android.os.Process.getStartElapsedRealtime(), armed.marker!!.processStartElapsedRealtimeMillis)
-            if (stopTimeout == StopTimeout.SEAL_FAILURE) {
+            if (stopTimeout == StopTimeout.SEAL_FAILURE || stopBoundaryProbe == StopBoundaryProbe.SEAL_RETRY) {
                 fence(handler)
                 failNextCaptureSeal(actual)
             }
-            val deferredStop = stopEntry?.let {
+            val deferredStop = stopEntry?.takeUnless { checkpointStopWhileFull }?.let {
                 enqueueHeldReadStop(actual, handler, packet, it, retained)
             }
-            if (stopEntry == null) assertTrue(actual.disableListening().accepted)
+            val saturatedStop = if (checkpointStopWhileFull) exerciseStopAfterFullCheckpoint(actual, handler, stopEntry, repeatedStops) else null
+            if (replacement != null) exerciseSettingsStopRestart(actual, handler, packet, replacement)
+            when (stopBoundaryProbe) {
+                StopBoundaryProbe.RETIREMENT -> exercisePublicStopRetirementBoundary(actual, handler, packet)
+                StopBoundaryProbe.SEAL_RETRY -> exercisePublicStopSealRetry(actual, handler, packet, ownFeedback)
+                null -> Unit
+            }
+            if (stopEntry == null && !checkpointStopWhileFull && replacement == null && stopBoundaryProbe == null)
+                assertTrue(actual.disableListening().accepted)
             assertFalse(getRecorderPreferences(actual).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
             val incidentRoot = actual.applicationContext.noBackupFilesDir
             // Keep the ordinary Stop from attempting the injected seal before the timeout.
@@ -914,7 +1011,7 @@ class ActualServiceLifecycleTest {
             }
             // The QS case leaves native return to the Stop watchdog. The Home case
             // acknowledges it explicitly after proving that listening=false is durable.
-            if (stopEntry == StopEntry.QUICK_SETTINGS) {
+            if (stopEntry == StopEntry.QUICK_SETTINGS && !checkpointStopWhileFull) {
                 exerciseRestartWhileWatchdogReleases(actual, handler, packet)
             } else { packet.allowSecond.countDown(); if (holdsThirdRead) packet.allowThird.countDown() }
             assertTrue(packet.released.await(8, TimeUnit.SECONDS))
@@ -923,9 +1020,10 @@ class ActualServiceLifecycleTest {
             fence(handler)
             deferredStop?.invoke()
             checkpointSettled?.invoke()
+            saturatedStop?.invoke()
             assertFalse(RecordingIncidentStore.beginKnownCaptureStop(actual).armed)
             assertNull(ShadowPowerManager.getLatestWakeLock())
-            if (stopTimeout == StopTimeout.SEAL_FAILURE) {
+            if (stopTimeout == StopTimeout.SEAL_FAILURE || stopBoundaryProbe == StopBoundaryProbe.SEAL_RETRY) {
                 val incident = captureHistory(incidentRoot).single()
                 assertEquals(armed.marker!!.armedAtMillis, incident.captureArmedAtMillis)
                 assertEquals(armed.marker!!.pid, incident.pid)
@@ -969,7 +1067,7 @@ class ActualServiceLifecycleTest {
             assertEquals(if (holdsThirdRead) 3 else 2, packet.reads.get())
             val expectedStarts = when {
                 latePlatformStart -> 3
-                queueRestart || stopEntry == StopEntry.QUICK_SETTINGS || quickSaveFullMailbox -> 2
+                queueRestart || replacement != null || (stopEntry == StopEntry.QUICK_SETTINGS && !checkpointStopWhileFull) || quickSaveFullMailbox -> 2
                 else -> 1
             }
             assertEquals(expectedStarts, starts.size)
@@ -978,6 +1076,9 @@ class ActualServiceLifecycleTest {
             failure = error
             throw error
         } finally {
+            replacement?.let {
+                it.allowFirst.countDown(); it.allowSecond.countDown(); it.allowThird.countDown(); it.allowStopCleanup.countDown()
+            }
             packet.allowFirst.countDown()
             packet.allowSecond.countDown()
             packet.allowThird.countDown()
@@ -1033,6 +1134,359 @@ class ActualServiceLifecycleTest {
         assertEquals(false, field(service, "serviceDestroying"))
         requireNotNull(oneShot.acquireRange(0.0, oneShot.durationSeconds())).use {
             assertArrayEquals(expectedPcm, readStoreTestPcm16Mono8Khz(it))
+        }
+    }
+
+    private fun exerciseSwitchAdmissionRefusal(service: NoMicService, handler: Handler, packet: PacketInput,
+        entry: StopEntry, expectedBytes: Int) {
+        fence(handler)
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val input = requireNotNull(io.currentInput())
+        val continuity = field(service, "captureContinuityGeneration") as AtomicLong
+        val generation = continuity.get()
+        val command = (field(service, "listeningCommandGeneration") as AtomicLong).get()
+        val prefs = getRecorderPreferences(service)
+        val feedback = AppFeedbackCenter.events.value
+        val outcomes = mutableListOf<ReverbService.UiCaptureCommandResult>()
+        val ordinary = mutableListOf<Int>()
+        val completed = CountDownLatch(64)
+        val rejected = AtomicInteger()
+        val oneShot = field(service, "oneShotAudioChunkStore") as PersistentAudioChunkStore
+        assertEquals(true, field(service, "oneShotBufferEnabled"))
+        assertFalse(oneShot.isFull())
+        assertEquals(0L, oneShot.countFilledBytes())
+        fun assertCaptureIntact() {
+            assertFalse("Refused public switch triggered fatal capture admission",
+                (field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+            assertEquals(false, field(service, "persistenceFailureBlocked"))
+            assertSame(input, io.currentInput())
+            assertSame(packet, field(service, "audioRecord"))
+            assertEquals(generation, continuity.get())
+            assertEquals(command, (field(service, "listeningCommandGeneration") as AtomicLong).get())
+            assertEquals(ReverbService.BufferSlot.LOOPING, field(service, "activeBufferSlot"))
+            assertEquals(ReverbService.BufferSlot.LOOPING, field(service, "durableCaptureBufferSlot"))
+            assertEquals(ReverbService.BufferSlot.LOOPING.storageCode.toInt(), prefs.getInt(PrefKey.CAPTURE_BUFFER_SLOT, -1))
+            assertEquals(true, field(service, "durableListeningIntentEnabled"))
+            assertTrue(prefs.getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false))
+            assertEquals(ReverbService.STATE_LISTENING, field(service, "state"))
+            assertNull(input.storage.ring.status().terminal)
+            assertEquals(0, packet.stops.get())
+            assertEquals(0, packet.releases.get())
+        }
+        withCaptureWriterHeld(handler) { gate ->
+            repeat(64) { index ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, io.post(
+                    pauseInput = false, rejected = { rejected.incrementAndGet(); completed.countDown() },
+                    work = { ordinary.add(index); completed.countDown() }))
+            }
+            assertEquals(CaptureControlMailbox.Admission.FULL, io.post(pauseInput = false,
+                work = { error("Full-queue probe acquired work") }, rejected = { error("Full-queue probe acquired rejection") }))
+            var tileStartMode: Int? = null
+            when (entry) {
+                StopEntry.HOME -> assertFalse(service.requestCaptureBlobTap(ReverbService.BufferSlot.ONE_SHOT,
+                    CaptureCommandFeedback { outcomes.add(it); true }))
+                StopEntry.QUICK_SETTINGS -> tileStartMode = service.onStartCommand(Intent(service, NoMicService::class.java)
+                    .setAction(ReverbService.ACTION_QUICK_TILE_COMMAND)
+                    .putExtra(ReverbService.EXTRA_QUICK_TILE_BUFFER_SLOT, ReverbService.BufferSlot.ONE_SHOT.storageCode.toInt()), 0, 39)
+            }
+            assertCaptureIntact()
+            if (entry == StopEntry.QUICK_SETTINGS) assertEquals(Service.START_STICKY, tileStartMode)
+            assertFalse(gate.isDone)
+            assertEquals(64L, completed.count)
+            assertFalse((field(service, "captureCommands") as CaptureCommandAdmission).isActive())
+            assertTrue("Unaccepted switch acquired a terminal callback", outcomes.isEmpty())
+            // Refusal cannot freeze ingress. A new positive packet returns while the
+            // writer remains gated, and its following native read is held until Stop.
+            packet.allowSecond.countDown()
+            assertTrue(packet.thirdEntered.await(8, TimeUnit.SECONDS))
+            assertFalse(gate.isDone)
+            assertCaptureIntact()
+        }
+        assertTrue(completed.await(8, TimeUnit.SECONDS))
+        val looping = field(service, "loopingAudioChunkStore") as PersistentAudioChunkStore
+        awaitCaptureWriter(handler, "Refused switch lost continued Looping PCM") {
+            looping.countFilledBytes() == expectedBytes.toLong()
+        }
+        fence(handler)
+        ShadowLooper.idleMainLooper()
+        assertEquals((0 until 64).toList(), ordinary)
+        assertEquals(0, rejected.get())
+        assertTrue(outcomes.isEmpty())
+        assertCaptureIntact()
+        assertEquals(0L, oneShot.countFilledBytes())
+        assertEquals(feedback, AppFeedbackCenter.events.value)
+        assertTrue(captureHistory(service.noBackupFilesDir).isEmpty())
+        // Common lifecycle Stop, snapshot, and reopen checks compare literal source PCM.
+    }
+
+    private fun exercisePublicStopRetirementBoundary(service: NoMicService, handler: Handler, packet: PacketInput) {
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val mailbox = CaptureIoCoordinator::class.java.getDeclaredField("commands").apply { isAccessible = true }.get(io)
+            as CaptureControlMailbox<*>
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        var ticket: CaptureControlMailbox.Ticket<*>? = null
+        var original: (() -> Unit)? = null
+        val workField = CaptureControlMailbox.Ticket::class.java.getDeclaredField("work").apply { isAccessible = true }
+        var primary: Throwable? = null
+        try {
+            var owner: Any? = null
+            withCaptureWriterHeld(handler) {
+                assertTrue(service.disableListening().accepted)
+                owner = requireNotNull(field(service, "knownStopDrainOwner"))
+                synchronized(mailbox) {
+                    val tickets = CaptureControlMailbox::class.java.getDeclaredField("tickets")
+                        .apply { isAccessible = true }.get(mailbox) as Array<*>
+                    val owned = tickets.filterIsInstance<CaptureControlMailbox.Ticket<*>>()
+                        .single { it.kind == CaptureControlMailbox.Kind.STOP_DRAIN }
+                    assertEquals(CaptureControlMailbox.Kind.STOP_DRAIN, owned.kind)
+                    val boundary = requireNotNull(owned.boundary)
+                    assertSame(owner, boundary.javaClass.getDeclaredField("stopDrainOwner")
+                        .apply { isAccessible = true }.get(boundary))
+                    ticket = owned
+                    val originalWork = owned.work
+                    original = originalWork
+                    val gated: () -> Unit = {
+                        var workFailure: Throwable? = null
+                        try { originalWork() } catch (error: Throwable) {
+                            workFailure = error
+                            throw error
+                        } finally {
+                            try {
+                                assertFalse("Coordinator called work under its mailbox monitor", Thread.holdsLock(mailbox))
+                                assertEquals(1, calls.incrementAndGet())
+                                reached.countDown()
+                                check(release.await(8, TimeUnit.SECONDS)) { "Stop retirement gate was not released" }
+                            } catch (error: Throwable) {
+                                val first = workFailure
+                                if (first == null) throw error
+                                if (first !== error) first.addSuppressed(error)
+                            }
+                        }
+                    }
+                    workField.set(owned, gated)
+                }
+            }
+            packet.allowSecond.countDown()
+            assertTrue("Stop work did not reach ticket retirement", reached.await(8, TimeUnit.SECONDS))
+            assertNull("First Stop did not actually finish its seal", field(service, "pendingKnownCaptureStop"))
+            assertNull(io.currentInput())
+            assertEquals(1, packet.releases.get())
+            assertFalse(RecordingIncidentStore.beginKnownCaptureStop(service).armed)
+            assertTrue(service.disableListening().accepted)
+            assertFalse("Repeated Stop raced an occupied drain ticket and triggered fatal admission",
+                (field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+            assertSame("Repeated Stop did not coalesce with the unretired ticket", owner, field(service, "knownStopDrainOwner"))
+            assertTrue(captureHistory(service.noBackupFilesDir).isEmpty())
+            assertTrue(AppFeedbackCenter.events.value.isEmpty())
+        } catch (error: Throwable) {
+            primary = error
+            throw error
+        } finally {
+            release.countDown()
+            packet.allowSecond.countDown()
+            try {
+                // Only restore a finished ticket after successful writer quiescence. Never
+                // mutate a still-running closure when cleanup itself times out.
+                fence(handler)
+                synchronized(mailbox) {
+                    ticket?.let {
+                        check(it.phase == CaptureControlMailbox.Phase.FINISHED)
+                        workField.set(it, requireNotNull(original))
+                    }
+                }
+            } catch (error: Throwable) {
+                val first = primary
+                if (first == null) throw error
+                if (first !== error) first.addSuppressed(error)
+            }
+        }
+        assertEquals(1, calls.get())
+        assertNull(field(service, "knownStopDrainOwner"))
+        assertNull(field(service, "pendingKnownCaptureStop"))
+    }
+
+    private fun exercisePublicStopSealRetry(service: NoMicService, handler: Handler, packet: PacketInput,
+        ownFeedback: (FeedbackEvent) -> Unit) {
+        assertTrue(service.disableListening().accepted)
+        packet.allowSecond.countDown()
+        assertTrue(packet.released.await(8, TimeUnit.SECONDS))
+        fence(handler)
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val pending = requireNotNull(field(service, "pendingKnownCaptureStop"))
+        assertNull(io.currentInput())
+        assertNull(field(service, "knownStopDrainOwner"))
+        assertEquals(1, packet.releases.get())
+        // Own the injected failure before any retry assertion, including on a red baseline.
+        val feedback = AppFeedbackCenter.events.value.single().also(ownFeedback)
+        assertTrue(feedback.message.contains("fixture Stop seal failure"))
+        val history = captureHistory(service.noBackupFilesDir)
+        assertEquals(1, history.size)
+        withCaptureWriterHeld(handler) {
+            assertTrue(service.disableListening().accepted)
+            assertSame(pending, field(service, "pendingKnownCaptureStop"))
+            val owner = requireNotNull(field(service, "knownStopDrainOwner"))
+            val mailbox = CaptureIoCoordinator::class.java.getDeclaredField("commands").apply { isAccessible = true }.get(io)
+                as CaptureControlMailbox<*>
+            synchronized(mailbox) {
+                val tickets = CaptureControlMailbox::class.java.getDeclaredField("tickets")
+                    .apply { isAccessible = true }.get(mailbox) as Array<*>
+                val drains = tickets.filterIsInstance<CaptureControlMailbox.Ticket<*>>()
+                    .filter { it.kind == CaptureControlMailbox.Kind.STOP_DRAIN }
+                assertEquals("Retry published lifetime without queueing a new seal attempt", 1, drains.size)
+                val boundary = requireNotNull(drains.single().boundary)
+                assertSame(owner, boundary.javaClass.getDeclaredField("stopDrainOwner")
+                    .apply { isAccessible = true }.get(boundary))
+            }
+        }
+        awaitCaptureWriter(handler, "Second Stop did not retire failed-seal evidence and lifetime") {
+            field(service, "pendingKnownCaptureStop") == null && field(service, "knownStopDrainOwner") == null
+        }
+        assertNull(io.currentInput())
+        assertEquals(1, packet.stops.get())
+        assertEquals(1, packet.releases.get())
+        assertEquals(history, captureHistory(service.noBackupFilesDir))
+        assertEquals(listOf(feedback), AppFeedbackCenter.events.value)
+    }
+
+    private fun exerciseSettingsStopRestart(service: NoMicService, handler: Handler,
+        original: PacketInput, replacement: PacketInput) {
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val originalInput = requireNotNull(io.currentInput())
+        var firstOwner: Any? = null
+        withCaptureWriterHeld(handler) {
+            assertTrue(getRecorderPreferences(service).edit()
+                .putInt(PrefKey.AUDIO_SOURCE, AudioSourceMode.MIC.storageCode.toInt()).commit())
+            // This Settings callback precedes the Stop drain in the real control FIFO.
+            assertTrue(service.applyUpdatedPreferences())
+            assertTrue(service.disableListening().accepted)
+            firstOwner = requireNotNull(field(service, "knownStopDrainOwner"))
+            service.syntheticInput = replacement
+            assertTrue(service.enableListening(ReverbService.BufferSlot.LOOPING).accepted)
+        }
+        original.allowThird.countDown()
+        assertTrue("Older Settings did not open the replacement input", replacement.firstEntered.await(8, TimeUnit.SECONDS))
+        fence(handler)
+        assertTrue(original.released.await(8, TimeUnit.SECONDS))
+        assertEquals(1, original.releases.get())
+        assertTrue(originalInput.storage.ring.isDrained())
+        assertFalse(originalInput.storage.ring.status().fence)
+        assertNull(field(service, "knownStopDrainOwner"))
+        val nextInput = requireNotNull(io.currentInput())
+        assertNotSame(originalInput, nextInput)
+        assertSame(replacement, nextInput.record)
+        assertTrue(RecordingIncidentStore.beginKnownCaptureStop(service).armed)
+        withCaptureWriterHeld(handler) {
+            assertTrue(service.disableListening().accepted)
+            val secondOwner = requireNotNull(field(service, "knownStopDrainOwner"))
+            assertNotSame(firstOwner, secondOwner)
+            repeat(3) {
+                assertTrue(service.disableListening().accepted)
+                assertSame(secondOwner, field(service, "knownStopDrainOwner"))
+            }
+            assertFalse((field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+        }
+        replacement.allowFirst.countDown()
+        assertTrue(replacement.released.await(8, TimeUnit.SECONDS))
+        fence(handler)
+        assertEquals(1, replacement.reads.get())
+        assertEquals(1, replacement.stops.get())
+        assertEquals(1, replacement.releases.get())
+        assertNull(io.currentInput())
+        assertNull(field(service, "knownStopDrainOwner"))
+        assertTrue(nextInput.storage.ring.isDrained())
+        assertFalse(nextInput.storage.ring.status().fence)
+        assertFalse(RecordingIncidentStore.beginKnownCaptureStop(service).armed)
+        // Common caller verifies the original literal PCM and reopened bytes. Neither
+        // the old held read nor the replacement's revoked first read may appear there.
+    }
+
+    private fun exerciseStopAfterFullCheckpoint(service: NoMicService, handler: Handler,
+        entry: StopEntry?, repeatedStops: Int): () -> Unit {
+        val io = field(service, "captureIo") as CaptureIoCoordinator
+        val input = requireNotNull(io.currentInput())
+        val completions = AtomicIntegerArray(64)
+        val rejected = AtomicInteger()
+        val continuity = field(service, "captureContinuityGeneration") as AtomicLong
+        val before = continuity.get()
+        val feedback = AppFeedbackCenter.events.value
+        val outcomes = mutableListOf<ReverbService.UiCaptureCommandResult>()
+        val shadow = Shadow.extract<ShadowService>(service)
+        val stopId = shadow.stopSelfResultId
+        val stoppedBefore = shadow.isStoppedBySelf
+        val foregroundBefore = field(service, "foregroundServiceTypes")
+        assertNotEquals(0, foregroundBefore)
+        withCaptureWriterHeld(handler) { writerGate ->
+            repeat(64) { index ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, io.post(
+                    pauseInput = false, allowTerminal = true,
+                    rejected = { rejected.incrementAndGet(); Unit },
+                    work = { completions.incrementAndGet(index); Unit }))
+            }
+            fun probeFull() = io.post(pauseInput = false, rejectIfDeferredPause = true,
+                rejected = { error("Unaccepted probe acquired a rejection owner") },
+                work = { error("Unaccepted probe acquired execution ownership") })
+            assertEquals(CaptureControlMailbox.Admission.FULL, probeFull())
+            service.onLowMemory()
+            assertEquals(CaptureControlMailbox.Admission.FULL, probeFull())
+            assertEquals(before, continuity.get())
+            when (entry) {
+                null -> {
+                    assertTrue(service.disableListening().accepted)
+                    val owner = requireNotNull(field(service, "knownStopDrainOwner"))
+                    repeat(repeatedStops - 1) {
+                        assertTrue(service.disableListening().accepted)
+                        assertSame(owner, field(service, "knownStopDrainOwner"))
+                    }
+                }
+                StopEntry.HOME -> assertTrue(service.requestCaptureBlobTap(ReverbService.BufferSlot.LOOPING,
+                    CaptureCommandFeedback { outcomes.add(it); true }))
+                StopEntry.QUICK_SETTINGS -> service.onStartCommand(Intent(service, NoMicService::class.java)
+                    .setAction(ReverbService.ACTION_QUICK_TILE_COMMAND)
+                    .putExtra(ReverbService.EXTRA_QUICK_TILE_BUFFER_SLOT, ReverbService.BufferSlot.LOOPING.storageCode.toInt()), 0, 39)
+            }
+            assertFalse("Stop waited for normal queue capacity", writerGate.isDone)
+            if (entry == null) assertFalse(getRecorderPreferences(service).getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true))
+            assertTrue("Stop disarmed before its queued seal", RecordingIncidentStore.beginKnownCaptureStop(service).armed)
+            repeat(64) { assertEquals(0, completions.get(it)) }
+            assertEquals(0, rejected.get())
+            assertFalse("Accepted Stop became a capture admission failure on the full optional queue",
+                (field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+            assertEquals(false, field(service, "persistenceFailureBlocked"))
+            assertEquals(feedback, AppFeedbackCenter.events.value)
+        }
+        awaitCaptureWriter(handler, "Full-queue Stop never committed its intent") {
+            field(service, "durableListeningIntentEnabled") == false
+        }
+        fence(handler)
+        if (entry != null) assertFalse("Completion fallback retained the command instead of the drain",
+            (field(service, "captureCommands") as CaptureCommandAdmission).isActive())
+        assertNotNull(field(service, "knownStopDrainOwner"))
+        ShadowLooper.idleMainLooper()
+        for (method in listOf("requestServiceStopWhenExportIdle", "releaseCaptureCommandStartedLifetimeIfIdle")) {
+            ReverbService::class.java.getDeclaredMethod(method).apply { isAccessible = true }.invoke(service)
+        }
+        assertEquals("Pending Stop drain released the started lifetime", stoppedBefore, shadow.isStoppedBySelf)
+        assertEquals(stopId, shadow.stopSelfResultId)
+        assertEquals("Pending Stop drain lost foreground ownership", foregroundBefore, field(service, "foregroundServiceTypes"))
+        // The common lifecycle driver returns the held native read, checks exact retained
+        // PCM, and reopens the store after destruction. Only completed packets may survive.
+        return {
+            repeat(64) { assertEquals(1, completions.get(it)) }
+            assertEquals(0, rejected.get())
+            assertTrue(input.storage.ring.isDrained())
+            assertFalse(input.storage.ring.status().fence)
+            assertFalse((field(service, "captureCommandAdmissionFailed") as AtomicBoolean).get())
+            assertEquals(false, field(service, "persistenceFailureBlocked"))
+            assertEquals(feedback, AppFeedbackCenter.events.value)
+            assertNull(field(service, "knownStopDrainOwner"))
+            ShadowLooper.idleMainLooper()
+            if (entry == StopEntry.HOME) {
+                assertEquals(1, outcomes.size)
+                assertEquals(CaptureBlobTapAction.STOP, outcomes.single().action)
+                assertTrue(outcomes.single().command.accepted)
+            }
         }
     }
 
@@ -1224,10 +1678,10 @@ class ActualServiceLifecycleTest {
         }
     }
 
-    private fun awaitCaptureWriter(handler: Handler, message: String, reached: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+    private fun awaitCaptureWriter(handler: Handler, message: String, timeoutMillis: Long = 8_000, reached: () -> Boolean) {
+        val deadline = HostTestDeadline(timeoutMillis)
         while (!reached()) {
-            check(System.nanoTime() < deadline) { message }
+            check(deadline.hasTimeLeft()) { message }
             fence(handler)
         }
     }
@@ -1296,11 +1750,11 @@ class ActualServiceLifecycleTest {
                 allowSilenceRead.countDown()
                 assertTrue(attemptedValuesVisible.await(8, TimeUnit.SECONDS))
                 attempted.forEach { (key, value) -> assertEquals(value, prefs.getInt(key, -1)) }
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                val deadline = HostTestDeadline(8_000)
                 while (writer.state != Thread.State.BLOCKED ||
                     writer.stackTrace.none { it.methodName == "withRetentionPersistenceLock" }
                 ) {
-                    assertTrue("Start did not reach the retention boundary", System.nanoTime() < deadline)
+                    assertTrue("Start did not reach the retention boundary", deadline.hasTimeLeft())
                     Thread.sleep(1)
                 }
                 // On the old path the recorder has already adopted the attempted settings here,
@@ -1342,9 +1796,9 @@ class ActualServiceLifecycleTest {
             }
         }
         val prefs = getRecorderPreferences(service)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val deadline = HostTestDeadline(2_000)
         while (prefs.getBoolean(PrefKey.AUDIO_MEMORY_ENABLED, true)) {
-            assertTrue("Stop is parked behind the native read", System.nanoTime() < deadline)
+            assertTrue("Stop is parked behind the native read", deadline.hasTimeLeft())
             fence(handler)
         }
         // The preference map changes before commit returns, so wait for the accepted boundary.
@@ -1357,9 +1811,9 @@ class ActualServiceLifecycleTest {
         assertTrue(snapshots.isEmpty())
         return {
             val commands = field(service, "captureCommands") as CaptureCommandAdmission
-            val settledBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            val settledBy = HostTestDeadline(8_000)
             while (commands.isActive()) {
-                assertTrue("Stop did not settle after native return", System.nanoTime() < settledBy)
+                assertTrue("Stop did not settle after native return", settledBy.hasTimeLeft())
                 fence(handler)
             }
             if (entry == StopEntry.QUICK_SETTINGS) awaitLeaseCount(service, handler, 1)
@@ -1387,9 +1841,9 @@ class ActualServiceLifecycleTest {
         assertTrue("Stop watchdog did not request native release", packet.stopEntered.await(8, TimeUnit.SECONDS))
         val io = field(service, "captureIo") as CaptureIoCoordinator
         val input = requireNotNull(io.currentInput())
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val deadline = HostTestDeadline(2_000)
         while (io.inputIsReading()) {
-            assertTrue("Cancelled read did not acknowledge return", System.nanoTime() < deadline)
+            assertTrue("Cancelled read did not acknowledge return", deadline.hasTimeLeft())
             fence(handler)
         }
         assertTrue(service.enableListening(ReverbService.BufferSlot.LOOPING).accepted)
@@ -1686,10 +2140,10 @@ class ActualServiceLifecycleTest {
     }
 
     private fun awaitLeaseCount(service: ReverbService, handler: Handler, expected: Int) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        val deadline = HostTestDeadline(8_000)
         do {
             fence(handler)
-            check(System.nanoTime() < deadline) { "Service lease did not reach $expected" }
+            check(deadline.hasTimeLeft()) { "Service lease did not reach $expected" }
         } while (leaseCount(service) != expected)
     }
 

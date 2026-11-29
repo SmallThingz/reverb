@@ -28,34 +28,80 @@ class RecordingTrimEndFrameTest {
         }
     }
 
-    @Test fun interiorEdgesKeepEachRoutesRoundingAndTheUnselectedPrefix() {
-        for (rate in listOf(44_100, 48_000)) {
-            val frames = rate + 45L
-            val layout = layout(rate, frames)
-            for (rounding in RecordingFrameRounding.entries) {
-                val expectedFirst = recordingFrameAtMillis(6L, rate, rounding)
-                val expectedEnd = recordingFrameAtMillis(66L, rate, rounding)
-                assertEquals(expectedEnd, recordingTrimEndFrame(66L, rate, frames, rounding))
-                assertEquals(PcmPreviewFrameRange(expectedFirst, expectedEnd),
-                    previewFrameRange(6, 66, rate, frames, rounding, useDisplayedEnd = true))
-                val displayedEnd = recordingDisplayedDurationMillis(rate, frames)
-                assertEquals(PcmPreviewFrameRange(expectedFirst, frames),
-                    previewFrameRange(6, displayedEnd.toInt(), rate, frames, rounding, useDisplayedEnd = true))
-                val interiorEnd = displayedEnd - 1L
-                assertEquals(recordingFrameAtMillis(interiorEnd, rate, rounding),
-                    recordingTrimEndFrame(interiorEnd, rate, frames, rounding))
-                assertEquals(interiorEnd / 1_000.0,
-                    recordingTrimEndSeconds(interiorEnd / 1_000.0, rate, frames), 0.0)
+    @Test fun oddRateNonzeroSelectionsDistinguishDisplayedEofFromInteriorAndLiteralTime() {
+        // Independently tabulated [7ms, 19ms), with a displayed 20ms EOF.
+        // Each pair is floor/nearest; no production rounding helper supplies the oracle.
+        data class Case(val rate: Int, val frames: Long, val first: List<Long>,
+                        val interiorEnd: List<Long>, val literalEnd: List<Long>)
+        val cases = listOf(
+            Case(11_025, 221, listOf(77, 77), listOf(209, 209), listOf(220, 221)),
+            Case(22_051, 445, listOf(154, 154), listOf(418, 419), listOf(441, 441)),
+            Case(44_117, 883, listOf(308, 309), listOf(838, 838), listOf(882, 882)),
+        )
+        for (case in cases) {
+            for ((index, rounding) in RecordingFrameRounding.entries.withIndex()) {
+                val first = case.first[index]
+                val interior = PcmPreviewFrameRange(first, case.interiorEnd[index])
+                assertEquals(case.frames, recordingTrimEndFrame(20, case.rate, case.frames, rounding))
+                assertEquals(interior, previewFrameRange(7, 19, case.rate, case.frames, rounding,
+                    useDisplayedEnd = true))
+                assertEquals(PcmPreviewFrameRange(first, case.frames),
+                    previewFrameRange(7, 20, case.rate, case.frames, rounding, useDisplayedEnd = true))
+                assertEquals(PcmPreviewFrameRange(first, case.literalEnd[index]),
+                    previewFrameRange(7, 20, case.rate, case.frames, rounding))
+                assertEquals(interior, recordingShuttleFrameRange(.007,
+                    recordingTrimEndSeconds(.019, case.rate, case.frames), case.rate, case.frames, rounding))
+                assertEquals(PcmPreviewFrameRange(first, case.frames), recordingShuttleFrameRange(.007,
+                    recordingTrimEndSeconds(.020, case.rate, case.frames), case.rate, case.frames, rounding))
             }
-            for (format in ExportFormat.entries) {
-                val end = recordingDisplayedDurationMillis(rate, frames)
-                val tail = withAdmittedRecordingConversion(layout, format, 6L, end, useDisplayedEnd = true) { it }
-                assertEquals(recordingFrameAtMillis(6L, rate, RecordingFrameRounding.FLOOR), tail.firstFrame)
-                assertEquals(frames, tail.firstFrame + tail.frameCount)
-                val interior = withAdmittedRecordingConversion(layout, format, 6L, 66L, useDisplayedEnd = true) { it }
-                val unchanged = withAdmittedRecordingConversion(layout, format, 6L, 66L) { it }
-                assertEquals(unchanged, interior)
+            for (channels in 1..2) for (sampleFormat in PcmSampleFormat.entries) for (format in ExportFormat.entries) {
+                val layout = WavPcmLayout(case.rate, channels, sampleFormat, 13L,
+                    case.frames * channels * sampleFormat.bytesPerSample)
+                val expectedCount = case.frames - case.first[0]
+                var acquisitions = 0
+                assertThrows(RecordingOutputCapacityException::class.java) {
+                    withAdmittedRecordingConversion(layout, format, 7L, 20L,
+                        maximumOutputFrames = expectedCount - 1, useDisplayedEnd = true) { acquisitions++ }
+                }
+                assertEquals("Over-capacity EOF must reject before acquiring output", 0, acquisitions)
+                val tail = withAdmittedRecordingConversion(layout, format, 7L, 20L,
+                    maximumOutputFrames = expectedCount, useDisplayedEnd = true) { acquisitions++; it }
+                assertEquals(1, acquisitions)
+                assertEquals(case.first[0], tail.firstFrame)
+                assertEquals(expectedCount, tail.frameCount)
+                assertEquals(if (format == ExportFormat.FLAC) PcmSampleFormat.PCM_16 else sampleFormat,
+                    tail.sampleFormat)
+                val interior = withAdmittedRecordingConversion(layout, format, 7L, 19L,
+                    useDisplayedEnd = true) { it }
+                assertEquals(case.first[0], interior.firstFrame)
+                assertEquals(case.interiorEnd[0] - case.first[0], interior.frameCount)
+                val literal = withAdmittedRecordingConversion(layout, format, 7L, 20L) { it }
+                assertEquals(case.first[0], literal.firstFrame)
+                assertEquals(case.literalEnd[0] - case.first[0], literal.frameCount)
             }
+        }
+    }
+
+    @Test fun defaultCapacityUsesContainerAndOutputGeometryBeforeAcquisition() {
+        for (channels in 1..2) for (sampleFormat in PcmSampleFormat.entries) for (format in ExportFormat.entries) {
+            // RIFF ChunkSize excludes 8 bytes; PCM headers are 44 bytes, float headers 58.
+            // The payload must be even after padding. FLAC STREAMINFO has a 36-bit frame count.
+            val maximum = if (format == ExportFormat.FLAC) (1L shl 36) - 1 else {
+                val headerBytes = if (sampleFormat == PcmSampleFormat.PCM_FLOAT) 58 else 44
+                val evenPayload = ((1L shl 32) - 1 + 8 - headerBytes) / 2 * 2
+                evenPayload / (channels * sampleFormat.bytesPerSample)
+            }
+            val frames = maximum + 155 // A 7ms prefix at 22051Hz is exactly 154 whole frames.
+            val layout = WavPcmLayout(22_051, channels, sampleFormat, 13,
+                frames * channels * sampleFormat.bytesPerSample)
+            var acquisitions = 0
+            assertThrows(RecordingOutputCapacityException::class.java) {
+                withAdmittedRecordingConversion(layout, format, 7L, null) { acquisitions++ }
+            }
+            assertEquals(0, acquisitions)
+            val atLimit = withAdmittedRecordingFrameRange(layout, format, 154, maximum) { acquisitions++; it }
+            assertEquals(1, acquisitions)
+            assertEquals(maximum, atLimit.frameCount)
         }
     }
 

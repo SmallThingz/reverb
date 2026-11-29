@@ -11,6 +11,8 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -27,8 +29,267 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class CaptureIoBacklogTest {
+    @Test fun stopLifetimeTransfersPastHeldDispatchCleanupForAcceptedAndLateRejection() {
+        val writer = HandlerThread("stop-dispatch-lifetime-test")
+        writer.start()
+        val cleanupEntered = CountDownLatch(1)
+        val releaseCleanup = CountDownLatch(1)
+        val acceptedSettled = CountDownLatch(1)
+        val lateSettled = CountDownLatch(1)
+        val acceptedCalls = AtomicInteger()
+        val lateCalls = AtomicInteger()
+        val declinedFinishedCalls = AtomicInteger()
+        val callbackFailure = AtomicReference<Throwable>()
+        val lifetimeHeld = java.util.concurrent.atomic.AtomicBoolean(true)
+        val lifetimeReleases = AtomicInteger()
+        val nativeReleases = AtomicInteger()
+        val rejections = AtomicInteger()
+        lateinit var coordinator: CaptureIoCoordinator
+        fun finishLifetime(calls: AtomicInteger, settled: CountDownLatch) {
+            try {
+                calls.incrementAndGet()
+                assertEquals(1, nativeReleases.get())
+                assertEquals("Accepted rejection must precede lifetime handoff", 1, rejections.get())
+                if (lifetimeHeld.compareAndSet(true, false)) lifetimeReleases.incrementAndGet()
+            } catch (error: Throwable) {
+                callbackFailure.compareAndSet(null, error)
+            } finally { settled.countDown() }
+        }
+        coordinator = CaptureIoCoordinator(Handler(writer.looper),
+            onPacket = { _, _, _ -> error("No input installed") },
+            onInputFailure = { _, _ -> error("No input installed") },
+            onWriterFailure = { throw it },
+            onDispatchFailure = {
+                cleanupEntered.countDown()
+                try {
+                    check(releaseCleanup.await(5, TimeUnit.SECONDS))
+                    nativeReleases.incrementAndGet()
+                } catch (error: Throwable) {
+                    callbackFailure.compareAndSet(null, error)
+                    throw error
+                }
+            }, dispatchWriter = { false })
+        var failure: Throwable? = null
+        fun attempt(work: () -> Unit) {
+            try { work() } catch (error: Throwable) {
+                if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error)
+            }
+        }
+        try {
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, coordinator.post(
+                pauseInput = true, allowTerminal = true, stopDrainOwner = Any(),
+                // Match Service wiring: accepted ownership settles through the coordinator hook.
+                onFinished = { finishLifetime(acceptedCalls, acceptedSettled) },
+                rejected = { rejections.incrementAndGet(); Unit },
+                work = { error("Failed dispatcher executed Stop drain") }))
+            assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS))
+            assertEquals(CaptureControlMailbox.Admission.DISPATCH_FAILED, coordinator.post(
+                pauseInput = true, stopDrainOwner = Any(),
+                onFinished = { declinedFinishedCalls.incrementAndGet(); Unit },
+                rejected = { error("Unaccepted late request acquired callback ownership") }, work = { error("Late work ran") }))
+            coordinator.afterDispatchFailure { finishLifetime(lateCalls, lateSettled) }
+            // The cleanup callback is gated, so neither accepted rejection nor the late
+            // synchronous-refusal handoff may release the service lifetime yet.
+            assertTrue(lifetimeHeld.get())
+            assertEquals(0, rejections.get())
+            assertEquals(0, lifetimeReleases.get())
+            assertEquals(0, acceptedCalls.get())
+            assertEquals(0, lateCalls.get())
+            releaseCleanup.countDown()
+            // The late handoff is already queued. Two FIFO markers also cover a
+            // settlement callback enqueued by earlier rejection processing.
+            fenceRejectionWorker()
+            assertEquals("Accepted onFinished must settle exactly once", 1, acceptedCalls.get())
+            assertEquals("Late declined handoff must settle exactly once", 1, lateCalls.get())
+            assertTrue(acceptedSettled.await(0, TimeUnit.SECONDS))
+            assertTrue(lateSettled.await(0, TimeUnit.SECONDS))
+            callbackFailure.get()?.let { throw it }
+            assertFalse(lifetimeHeld.get())
+            assertEquals(1, nativeReleases.get())
+            assertEquals(1, rejections.get())
+            assertEquals(1, lifetimeReleases.get())
+            assertEquals("Declined admission transfers no settlement callback", 0, declinedFinishedCalls.get())
+        } catch (error: Throwable) {
+            failure = error
+        } finally {
+            releaseCleanup.countDown()
+            attempt { writer.quitSafely(); writer.join(5_000) }
+            if (writer.isAlive) attempt { writer.interrupt(); writer.quit(); writer.join(5_000) }
+            attempt { check(!writer.isAlive) { "Stop dispatch writer did not terminate" } }
+            attempt { fenceRejectionWorker() }
+            attempt { callbackFailure.get()?.let { throw it } }
+        }
+        failure?.let { throw it }
+    }
+
+    private fun fenceRejectionWorker() {
+        val field = CaptureIoCoordinator::class.java.getDeclaredField("rejectionWorker").apply { isAccessible = true }
+        val worker = field.get(null) as ExecutorService
+        // Settlement can enqueue an accepted receiver behind the first marker. The
+        // second FIFO marker also waits for that receiver's handoff to finish.
+        repeat(2) { worker.submit {}.get(5, TimeUnit.SECONDS) }
+    }
+
+    @Test fun queuedStopDrainRequiresDrainedExactOwnerAndPreservesRunningControls() {
+        val packet = byteArrayOf(1, 2)
+        withFixture(CapturePcmBudget(2, 8, 32, 8), listOf(packet), holdNextRead = true,
+            heldReadBytes = byteArrayOf(99, 98)) { f ->
+            f.start()
+            f.await(f.source.extraReadEntered)
+            val owner = Any()
+            val replacementOwner = Any()
+            val originalWork = AtomicInteger()
+            val originalRejections = AtomicInteger()
+            val replacementWork = AtomicInteger()
+            val rejectedWork = AtomicInteger()
+            val prefixChecked = CountDownLatch(1)
+            val headFinished = CountDownLatch(1)
+            val failure = AtomicReference<Throwable>()
+            val order = mutableListOf<String>()
+            fun checked(done: CountDownLatch, work: () -> Unit) {
+                try { work() } catch (error: Throwable) { failure.compareAndSet(null, error) }
+                finally { done.countDown() }
+            }
+            fun unexpectedCallback() { rejectedWork.incrementAndGet() }
+            f.beforeFirstPacketCompletes = {
+                checked(prefixChecked) {
+                    f.coordinator.stopInput(preserveInFlight = false)
+                    assertFalse("Still-owned PCM must prevent retirement", f.coordinator.retireQueuedStopDrain(owner))
+                }
+            }
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, allowTerminal = true, rejected = ::unexpectedCallback, work = {
+                    checked(headFinished) {
+                        order.add("head-start")
+                        assertFalse(f.coordinator.retireQueuedStopDrain(Any()))
+                        assertEquals(CaptureControlMailbox.Admission.FULL, f.coordinator.post(
+                            pauseInput = true, stopDrainOwner = replacementOwner,
+                            rejected = ::unexpectedCallback, work = ::unexpectedCallback))
+                        assertTrue(f.coordinator.retireQueuedStopDrain(owner))
+                        assertFalse(f.coordinator.retireQueuedStopDrain(owner))
+                        assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                            pauseInput = true, allowTerminal = true, stopDrainOwner = replacementOwner,
+                            rejected = ::unexpectedCallback, work = {
+                                try {
+                                    replacementWork.incrementAndGet()
+                                    order.add("replacement")
+                                    // A running drain still owns its slot and terminal callback.
+                                    assertFalse(f.coordinator.retireQueuedStopDrain(replacementOwner))
+                                    assertEquals(CaptureControlMailbox.Admission.FULL, f.coordinator.post(
+                                        pauseInput = true, stopDrainOwner = Any(),
+                                        rejected = ::unexpectedCallback, work = ::unexpectedCallback))
+                                } catch (error: Throwable) { failure.compareAndSet(null, error) }
+                            }))
+                        order.add("head-end")
+                    }
+                }))
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, allowTerminal = true, stopDrainOwner = owner,
+                rejected = { originalRejections.incrementAndGet(); Unit },
+                work = { originalWork.incrementAndGet(); Unit }))
+            f.releaseWriter.countDown()
+            f.await(prefixChecked)
+            failure.get()?.let { throw it }
+            assertEquals(0, originalWork.get())
+            f.source.releaseExtraRead.countDown()
+            f.await(headFinished)
+            failure.get()?.let { throw it }
+            f.awaitDrained()
+            f.detach()
+            failure.get()?.let { throw it }
+            assertEquals(listOf("head-start", "head-end", "replacement"), order)
+            assertEquals(0, originalWork.get())
+            assertEquals(0, originalRejections.get())
+            assertEquals(1, replacementWork.get())
+            assertEquals(0, rejectedWork.get())
+            assertArrayEquals(packet, f.delivered.single())
+            assertTrue(f.storage.ring.isDrained())
+            assertFalse(f.storage.ring.status().fence)
+            assertNull(f.unexpected.get())
+        }
+    }
+
+    @Test fun saturatedStopAndFailureBothRetainDrainAndTerminalCapacityInEitherOrder() {
+        for (failureFirst in listOf(false, true)) {
+            val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), byteArrayOf(5, 6))
+            withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true,
+                heldReadBytes = byteArrayOf(99, 98)) { f ->
+                f.start()
+                f.await(f.source.extraReadEntered)
+                val normal = java.util.concurrent.atomic.AtomicIntegerArray(64)
+                val failureCalls = AtomicInteger()
+                val drainCalls = AtomicInteger()
+                val terminalCalls = AtomicInteger()
+                val stopped = CountDownLatch(1)
+                val closed = CountDownLatch(1)
+                val owner = Any()
+                repeat(64) { index ->
+                    assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                        pauseInput = false, allowTerminal = true,
+                        rejected = { error("Accepted ordinary control rejected") },
+                        work = { normal.incrementAndGet(index); Unit }))
+                }
+                fun postFailure() {
+                    assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                        pauseInput = true, allowTerminal = true, emergency = true,
+                        rejected = { error("Failure reservation rejected") }, work = {
+                            failureCalls.incrementAndGet()
+                            assertTrue(f.storage.ring.isDrained())
+                        }))
+                }
+                if (failureFirst) postFailure()
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                    pauseInput = true, allowTerminal = true, stopCommand = true,
+                    stop = CaptureIoCoordinator.StopFence(f.installed, onlyIfReading = false),
+                    rejected = { error("Stop command rejected") }, work = {
+                        f.coordinator.stopInput(preserveInFlight = false)
+                        assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                            pauseInput = true, allowTerminal = true, stopDrainOwner = owner,
+                            rejected = { error("Nested Stop drain rejected") }, work = {
+                                drainCalls.incrementAndGet()
+                                assertTrue(f.storage.ring.isDrained())
+                            }))
+                        f.coordinator.closeAdmission()
+                        assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                            pauseInput = true, allowTerminal = true, terminalClose = true,
+                            rejected = { error("Reserved terminal close rejected") }, work = {
+                                assertEquals(1, drainCalls.get())
+                                assertEquals(1, failureCalls.get())
+                                terminalCalls.incrementAndGet()
+                                f.detachOnWriter()
+                                closed.countDown()
+                            }))
+                        stopped.countDown()
+                    }))
+                if (!failureFirst) postFailure()
+                f.releaseWriter.countDown()
+                f.await(stopped)
+                assertTrue(f.storage.ring.status().reading)
+                assertEquals(0, drainCalls.get())
+                assertEquals(0, failureCalls.get())
+                assertEquals(0, terminalCalls.get())
+                f.source.releaseExtraRead.countDown()
+                f.await(closed)
+                f.writer.looper.thread.join(5_000)
+                assertFalse("Terminal control left the writer alive", f.writer.looper.thread.isAlive)
+                f.installed.thread.join(5_000)
+                assertFalse("Terminal control left the reader alive", f.installed.thread.isAlive)
+                repeat(64) { assertEquals(1, normal.get(it)) }
+                assertEquals(1, drainCalls.get())
+                assertEquals(1, failureCalls.get())
+                assertEquals(1, terminalCalls.get())
+                assertEquals(3, f.delivered.size)
+                packets.indices.forEach { assertArrayEquals(packets[it], f.delivered[it]) }
+                assertTrue(f.storage.ring.isDrained())
+                assertFalse(f.storage.ring.status().fence)
+                assertNull(f.unexpected.get())
+            }
+        }
+    }
+
     @Test fun optionalAcceptedDispatchFailureRemainsUnexpectedAndRejectsOnce() {
         val thread = HandlerThread("optional-dispatch-failure-test")
+        val exportWorker = Executors.newSingleThreadExecutor()
         thread.start()
         val rejected = CountDownLatch(1)
         val rejectionCalls = AtomicInteger()
@@ -64,7 +325,7 @@ class CaptureIoBacklogTest {
                 true // Acceptance retains the async rejection owner even though dispatch failed.
             }
             assertTrue(rejected.await(5, TimeUnit.SECONDS))
-            work.task.run()
+            exportWorker.submit(work.task).get(5, TimeUnit.SECONDS)
             work.task.get(5, TimeUnit.SECONDS)
             assertSame(dispatchError, terminal.get())
             assertTrue(unexpectedRecordingOperationFailure(requireNotNull(terminal.get())))
@@ -78,9 +339,14 @@ class CaptureIoBacklogTest {
             assertEquals(0, refusalCallbacks.get())
         } finally {
             work.task.cancel(true)
-            thread.quitSafely()
-            thread.join(5_000)
-            check(!thread.isAlive)
+            exportWorker.shutdownNow()
+            try {
+                assertTrue("Export worker did not terminate", exportWorker.awaitTermination(5, TimeUnit.SECONDS))
+            } finally {
+                thread.quitSafely()
+                thread.join(5_000)
+                check(!thread.isAlive)
+            }
         }
     }
 
@@ -358,6 +624,73 @@ class CaptureIoBacklogTest {
                 assertNull(f.unexpected.get())
             }
             f.detach()
+        }
+    }
+
+    @Test fun fullOptionalMailboxStillAdmitsEmergencyStopAndPreservesCompletedPcm() {
+        val packets = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4), byteArrayOf(5, 6))
+        val discarded = byteArrayOf(99, 98)
+        withFixture(CapturePcmBudget(2, 8, 32, 8), packets, holdNextRead = true,
+            heldReadBytes = discarded) { f ->
+            f.source.holdSecondRead = true
+            f.start()
+            f.await(f.source.secondReadEntered)
+            val order = mutableListOf<String>()
+            val refusedCallbacks = AtomicInteger()
+            val stopped = CountDownLatch(1)
+            val settings = CountDownLatch(1)
+            repeat(63) { index ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                    pauseInput = false, allowTerminal = true,
+                    rejected = { error("Accepted control $index rejected") }, work = {
+                        order.add("control:$index")
+                    }))
+            }
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, deferPauseUntilPrefixDrained = true, allowTerminal = true,
+                rejected = { error("Settings rejected") }, work = {
+                    order.add("settings")
+                    settings.countDown()
+                }))
+            // Capacity refusal wins even with a deferred Settings pause present. It must
+            // not freeze that pause: native reads continue while the writer stays gated.
+            assertEquals(CaptureControlMailbox.Admission.FULL, f.coordinator.post(
+                pauseInput = false, rejectIfDeferredPause = true,
+                rejected = { refusedCallbacks.incrementAndGet(); Unit },
+                work = { refusedCallbacks.incrementAndGet(); Unit }))
+            f.source.releaseSecondRead.countDown()
+            f.await(f.source.extraReadEntered)
+            assertEquals(4, f.source.reads.get())
+            assertEquals(1L, f.releaseWriter.count)
+            assertTrue(f.storage.ring.status().occupiedBytes < f.storage.budget.ringBytes)
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                pauseInput = true, allowTerminal = true, emergency = true,
+                stop = CaptureIoCoordinator.StopFence(f.installed, onlyIfReading = false),
+                rejected = { error("Reserved emergency Stop rejected") }, work = {
+                    order.add("stop")
+                    f.coordinator.stopInput(preserveInFlight = false)
+                    stopped.countDown()
+                }))
+            f.releaseWriter.countDown()
+            f.await(stopped)
+            assertTrue("Native read acknowledged before the test released it", f.storage.ring.status().reading)
+            assertEquals(1L, settings.count)
+            f.source.releaseExtraRead.countDown()
+            f.await(settings)
+            f.awaitDrained()
+            f.detach()
+            assertEquals((0 until 63).map { "control:$it" } + listOf("stop", "settings"), order)
+            // Independent source bytes, not coordinator sequence bookkeeping, define the
+            // oracle: all three completed packets survive and the held fourth never does.
+            assertEquals(packets.size, f.delivered.size)
+            packets.indices.forEach { assertArrayEquals(packets[it], f.delivered[it]) }
+            assertEquals(4, f.source.reads.get())
+            assertEquals(0, refusedCallbacks.get())
+            assertEquals(0, f.failures.get())
+            assertEquals(0, f.writerFailures.get())
+            assertNull(f.unexpected.get())
+            assertTrue(f.storage.ring.isDrained())
+            assertFalse(f.storage.ring.status().fence)
         }
     }
 
@@ -761,6 +1094,7 @@ class CaptureIoBacklogTest {
         val deliveredAtFailure = AtomicInteger(-1)
         val inputFailure = AtomicReference<Throwable>()
         val unexpected = AtomicReference<Throwable>()
+        var beforeFirstPacketCompletes: (() -> Unit)? = null
         private val identity = CaptureReadIdentity(1, 2, 3, 0, 8_000, 1, 2, 2, 0)
         lateinit var installed: CaptureIoCoordinator.Input
         private var detached = false
@@ -769,6 +1103,7 @@ class CaptureIoBacklogTest {
                 if (delivered.isEmpty()) {
                     writerEntered.countDown()
                     check(releaseWriter.await(5, TimeUnit.SECONDS)) { "writer release timed out" }
+                    beforeFirstPacketCompletes?.invoke()
                 }
                 delivered.add(bytes.copyOf(packet.byteCount))
                 allDelivered.countDown()
@@ -794,6 +1129,11 @@ class CaptureIoBacklogTest {
             onWriter { check(coordinator.detach(source)) }
             installed.thread.join(5000)
             check(!installed.thread.isAlive) { "reader thread did not terminate" }
+            detached = true
+        }
+        fun detachOnWriter() {
+            check(android.os.Looper.myLooper() == writer.looper)
+            check(coordinator.detach(source))
             detached = true
         }
         fun awaitDrained() {
@@ -846,7 +1186,7 @@ class CaptureIoBacklogTest {
                 }
             }
             var owner = coordinator.currentInput() ?: if (::installed.isInitialized) installed else null
-            attempt { onWriter { owner = coordinator.currentInput() ?: owner } }
+            if (writer.looper.thread.isAlive) attempt { onWriter { owner = coordinator.currentInput() ?: owner } }
             val cleanupOwner = coordinator.currentInput() ?: owner
             if (cleanupOwner != null && !detached) {
                 attempt { coordinator.stopInput(preserveInFlight = false) }

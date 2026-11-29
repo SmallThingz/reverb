@@ -12,6 +12,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -51,6 +52,76 @@ class PreviewAudioTrackBoundaryTest {
         assertEquals(.005, samples.last().positionSeconds, 0.0)
         assertTrue(samples.all { it.positionSeconds in .002.. .005 && it.queuedUntilSeconds <= .005 })
         assertTerminalOnce(track)
+    }
+
+    @Test fun preparedPreviewDisplayedEofEmitsExactSourcePcmWhileInteriorEndStaysBounded() {
+        // Native preview uses the WAV trim route's nearest-frame policy. These edges are
+        // tabulated independently, including the fractional tail beyond displayed 20ms.
+        data class Case(val rate: Int, val frames: Int, val first: Int, val interiorEnd: Int)
+        for (case in listOf(Case(22_051, 445, 154, 419), Case(44_117, 883, 309, 838))) {
+            for (channels in 1..2) for (pcm8 in listOf(false, true)) for (endMillis in listOf(19, 20)) {
+                val sourceSampleBytes = if (pcm8) 1 else 2
+                val pcm = ByteBuffer.allocate(case.frames * channels * sourceSampleBytes)
+                    .order(ByteOrder.LITTLE_ENDIAN).apply {
+                        repeat(case.frames) { frame -> repeat(channels) { channel ->
+                            if (pcm8) put(((frame * 37 + channel * 97) xor (frame ushr 3)).toByte())
+                            else putShort((frame * 29 + channel * 8_003 - 12_000).toShort())
+                        } }
+                    }.array()
+                val endFrame = if (endMillis == 20) case.frames else case.interiorEnd
+                val selected = pcm.copyOfRange(case.first * channels * sourceSampleBytes,
+                    endFrame * channels * sourceSampleBytes)
+                val expected = if (pcm8) ByteArray(selected.size * 2) { index ->
+                    if (index % 2 == 0) 0 else (selected[index / 2].toInt() xor 0x80).toByte()
+                } else selected
+                var started = 0
+                var finished = 0
+                val completed = CountDownLatch(1)
+                val errors = mutableListOf<Throwable>()
+                val samples = mutableListOf<PreviewPlaybackSample>()
+                fixture(false, sourceWriter = { file ->
+                    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                    fun tag(text: String) { text.forEach { header.put(it.code.toByte()) } }
+                    tag("RIFF"); header.putInt(36 + pcm.size); tag("WAVE"); tag("fmt "); header.putInt(16)
+                    header.putShort(1); header.putShort(channels.toShort()); header.putInt(case.rate)
+                    header.putInt(case.rate * channels * sourceSampleBytes)
+                    header.putShort((channels * sourceSampleBytes).toShort())
+                    header.putShort((8 * sourceSampleBytes).toShort()); tag("data"); header.putInt(pcm.size)
+                    // PCM8 mono has an odd payload; RIFF includes one physical pad byte.
+                    val padding = if (pcm.size % 2 == 0) ByteArray(0) else byteArrayOf(0)
+                    header.putInt(4, 36 + pcm.size + padding.size)
+                    file.writeBytes(header.array() + pcm + padding)
+                    20
+                }) { controller, recording ->
+                    assertEquals(ExportFormat.WAV, getConfiguredOutputFormat(RuntimeEnvironment.getApplication()))
+                    PreviewBoundaryTrackShadow.maximumWrite = 7 * channels * 2
+                    val sourceBytes = File(recording.id).readBytes()
+                    assertTrue(controller.playRecording(RuntimeEnvironment.getApplication(), recording, 7, endMillis,
+                        samples::add, { started++ }, { finished++; completed.countDown() },
+                        { errors += it; completed.countDown() }))
+                    awaitMain(completed)
+                    await(PreviewBoundaryTrackShadow.released, "fractional EOF preview release")
+                    assertArrayEquals(sourceBytes, File(recording.id).readBytes())
+                }
+                // Fixture joins every worker and drains Main before observing the final output.
+                val track = PreviewBoundaryTrackShadow.single()
+                assertEquals(1, started)
+                assertEquals(1, finished)
+                assertTrue(errors.toString(), errors.isEmpty())
+                assertEquals(case.rate, track.formatRate())
+                assertEquals(channels, track.formatChannels())
+                assertEquals(AudioFormat.ENCODING_PCM_16BIT, track.formatEncoding())
+                assertEquals((endFrame - case.first) * channels * 2, track.acceptedBytes().size)
+                assertArrayEquals("$case / channels=$channels / pcm8=$pcm8 / end=$endMillis",
+                    expected, track.acceptedBytes())
+                assertEquals(1, track.events.count { it.first == "play" })
+                assertTrue(track.events.count { it.first == "write" } > 1)
+                assertTrue(samples.isNotEmpty())
+                assertEquals(endFrame.toDouble() / case.rate, samples.last().positionSeconds, 0.0)
+                assertTrue(samples.all { it.queuedUntilSeconds <= endFrame.toDouble() / case.rate })
+                assertTerminalOnce(track)
+            }
+        }
     }
 
     @Test fun stopDuringAdmittedNativeWriteRevokesPlayAndLaterWritesAndQueuedCallbacks() = fixture(true) { controller, recording ->
@@ -409,12 +480,93 @@ class PreviewAudioTrackBoundaryTest {
         }
     }
 
+    @Test fun cleanupInterruptsEveryWorkerWithoutReplacingThePrimaryFailure() {
+        val workers = listOf("first", "second").map { name ->
+            name to Executors.newSingleThreadExecutor()
+        }
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val interrupted = CountDownLatch(2)
+        val testCleanup = PreviewFixtureCleanup()
+        try {
+            workers.forEach { (_, worker) -> worker.execute {
+                entered.countDown()
+                try { release.await() } catch (_: InterruptedException) { interrupted.countDown() }
+            } }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val primary = AssertionError("original PCM oracle")
+            val cleanup = PreviewFixtureCleanup().apply { record(primary) }
+            assertTrue(cleanup.stopWorkers(workers, graceMillis = 25, rejoinMillis = 1_000))
+            assertEquals(0L, interrupted.count)
+            assertTrue(workers.all { it.second.isTerminated })
+            assertSame(primary, assertThrows(AssertionError::class.java) { cleanup.throwIfFailed() })
+            assertEquals("Both join timeouts must remain visible", 2, primary.suppressed.size)
+            for ((name, _) in workers) assertTrue(primary.suppressed.any { it.message?.startsWith(name) == true })
+        } catch (error: Throwable) {
+            testCleanup.record(error)
+        } finally {
+            release.countDown()
+            for ((_, worker) in workers) testCleanup.attempt {
+                worker.shutdownNow()
+                assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+            }
+        }
+        testCleanup.throwIfFailed()
+    }
+
+    @Test fun cleanupRetainsOwnershipForLiveWorkersAndDiscardedCleanupTasks() {
+        for (resistsInterrupt in listOf(false, true)) {
+            val worker = Executors.newSingleThreadExecutor()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val interrupted = CountDownLatch(1)
+            val queuedCleanupRan = CountDownLatch(1)
+            val testCleanup = PreviewFixtureCleanup()
+            try {
+                worker.execute {
+                    entered.countDown()
+                    var waiting = true
+                    while (waiting) {
+                        try { release.await(); waiting = false }
+                        catch (_: InterruptedException) {
+                            interrupted.countDown()
+                            if (!resistsInterrupt) waiting = false
+                        }
+                    }
+                }
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                if (!resistsInterrupt) worker.execute { queuedCleanupRan.countDown() }
+                val cleanup = PreviewFixtureCleanup()
+                assertFalse(cleanup.stopWorkers(listOf("owned" to worker),
+                    graceMillis = 25, rejoinMillis = 1_000))
+                assertTrue("Fallback must reach the real worker", interrupted.await(5, TimeUnit.SECONDS))
+                assertEquals(1L, queuedCleanupRan.count)
+                assertEquals(!resistsInterrupt, worker.isTerminated)
+                val failure = checkNotNull(cleanup.failure)
+                val reason = if (resistsInterrupt) "survived bounded interrupt/rejoin" else "discarded 1 queued cleanup tasks"
+                assertTrue(failure.suppressed.any { it.message?.contains(reason) == true })
+            } catch (error: Throwable) {
+                testCleanup.record(error)
+            } finally {
+                // The negative control has a separate exit gate; it never leaves its real
+                // interrupt-resistant worker running after this test finishes.
+                release.countDown()
+                testCleanup.attempt {
+                    worker.shutdownNow()
+                    assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+                }
+            }
+            testCleanup.throwIfFailed()
+        }
+    }
+
     private fun fixture(
         blockFirstWrite: Boolean, acquiredOnlyCleanup: Boolean = false, shuttleSource: Boolean = false,
         shuttleClock: () -> Long = { 0L }, prepareSource: Boolean = true,
         onShuttleTargetWait: ((Float) -> Unit)? = null,
         shuttleSampleRate: Int = 96_000,
         rejectedSessionId: Int? = null,
+        sourceWriter: ((File) -> Int)? = null,
         test: (TimelineAudioPreviewController, RecordingEntity) -> Unit,
     ) {
         check(ServiceStateOsShadow.fixtureRoot == null)
@@ -423,7 +575,7 @@ class PreviewAudioTrackBoundaryTest {
         val cleanupFailures = mutableListOf<Throwable>()
         var controller: TimelineAudioPreviewController? = null
         var trackFixtureStarted = false
-        var primary: Throwable? = null
+        val cleanup = PreviewFixtureCleanup()
         try {
             ServiceStateOsShadow.fixtureRoot = root
             PreviewBoundaryTrackShadow.reset(blockFirstWrite)
@@ -431,8 +583,10 @@ class PreviewAudioTrackBoundaryTest {
             trackFixtureStarted = true
             ShadowAudioTrack.setMinBufferSize(256)
             val source = root.resolve("source.wav").toFile()
-            writeWav(source, shuttleSource, shuttleSampleRate)
-            val sourceDurationMillis = if (shuttleSource) 80 else 10
+            val sourceDurationMillis = sourceWriter?.invoke(source) ?: run {
+                writeWav(source, shuttleSource, shuttleSampleRate)
+                if (shuttleSource) 80 else 10
+            }
             val recording = RecordingEntity(id = source.absolutePath, displayName = source.name, mimeType = "audio/wav",
                 startedAtMillis = 1L, durationMillis = sourceDurationMillis.toLong(), sizeBytes = source.length(), codecSummary = "PCM",
                 storageType = RecordingStorageType.FILE, directoryId = root.toString(), fileIdentity = resolveFileIdentity(source),
@@ -451,52 +605,56 @@ class PreviewAudioTrackBoundaryTest {
             }
             test(owner, recording)
         } catch (error: Throwable) {
-            primary = error
+            cleanup.record(error)
         } finally {
             if (trackFixtureStarted) {
-                PreviewBoundaryTrackShadow.allowWriteReturn.countDown()
-                PreviewBoundaryTrackShadow.allowResizeReturn.countDown()
+                cleanup.attempt { PreviewBoundaryTrackShadow.allowWriteReturn.countDown() }
+                cleanup.attempt { PreviewBoundaryTrackShadow.allowResizeReturn.countDown() }
             }
-            var workersStopped = controller == null
-            fun clean(action: () -> Unit) {
-                try { action() } catch (error: Throwable) {
-                    if (primary == null) primary = error else if (primary !== error) primary!!.addSuppressed(error)
-                }
-            }
+            var ownersDrained = true
             controller?.let { owner ->
-                clean { owner.close() }
-                clean { awaitWorkers(owner); workersStopped = true }
+                if (!cleanup.attempt { owner.close() }) ownersDrained = false
+                // Always attempt every worker, even when close or an earlier join failed.
+                if (!cleanup.stopWorkers(owner)) ownersDrained = false
             }
-            clean { drainMain() }
-            clean { synchronized(cleanupFailures) { assertTrue(cleanupFailures.toString(), cleanupFailures.isEmpty()) } }
-            if (workersStopped) {
-                clean {
-                    for (track in PreviewBoundaryTrackShadow.instances()) {
+            if (!cleanup.attempt { drainMain() }) ownersDrained = false
+            synchronized(cleanupFailures) {
+                cleanupFailures.forEach(cleanup::record)
+                if (cleanupFailures.isNotEmpty()) ownersDrained = false
+            }
+            if (ownersDrained) {
+                for (track in PreviewBoundaryTrackShadow.instances()) {
+                    if (!cleanup.attempt {
                         if (acquiredOnlyCleanup || track.platformTrack.audioSessionId == rejectedSessionId) {
                             assertAcquiredReleaseOnce(track)
                         } else assertTerminalOnce(track)
-                    }
+                    }) ownersDrained = false
                 }
-                clean { JournalHostIoShadow.finishFixture()?.let { throw it } }
-                ServiceStateOsShadow.fixtureRoot = null
             }
-            if (primary == null) clean { check(root.toFile().deleteRecursively()) }
+            if (ownersDrained) {
+                if (!cleanup.attempt { JournalHostIoShadow.finishFixture()?.let { throw it } }) ownersDrained = false
+            }
+            if (ownersDrained) {
+                ServiceStateOsShadow.fixtureRoot = null
+                // Keep failed-test evidence, but never unlink a live worker's files.
+                if (cleanup.failure == null) cleanup.attempt { check(root.toFile().deleteRecursively()) }
+            } else {
+                cleanup.record(AssertionError("Preview cleanup retained ownership and files at $root"))
+            }
         }
-        primary?.let { throw it }
+        cleanup.throwIfFailed()
     }
 
     private fun awaitWorkers(controller: TimelineAudioPreviewController) {
-        var primary: Throwable? = null
-        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
-            try {
-                val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name).apply { isAccessible = true }
-                    .get(controller) as ExecutorService
-                assertTrue("$name must terminate before fixture release", worker.awaitTermination(10, TimeUnit.SECONDS))
-            } catch (error: Throwable) {
-                if (primary == null) primary = error else if (primary !== error) primary!!.addSuppressed(error)
-            }
+        // This is an in-test observation. The fixture's terminal owner performs fallback;
+        // keeping it there prevents a discarded cleanup task losing its ownership record.
+        val cleanup = PreviewFixtureCleanup()
+        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) cleanup.attempt {
+            val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name)
+                .apply { isAccessible = true }.get(controller) as ExecutorService
+            assertTrue("$name did not terminate", worker.awaitTermination(5, TimeUnit.SECONDS))
         }
-        primary?.let { throw it }
+        cleanup.throwIfFailed()
     }
 
     private fun assertAcquiredReleaseOnce(track: PreviewBoundaryTrackShadow) {
@@ -515,8 +673,8 @@ class PreviewAudioTrackBoundaryTest {
     private fun await(latch: CountDownLatch, label: String) = assertTrue(label, latch.await(10, TimeUnit.SECONDS))
     private fun drainMain() = shadowOf(Looper.getMainLooper()).idle()
     private fun awaitMain(latch: CountDownLatch) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (latch.count != 0L && System.nanoTime() < deadline) {
+        val deadline = HostTestDeadline(10_000)
+        while (latch.count != 0L && deadline.hasTimeLeft()) {
             drainMain()
             latch.await(5, TimeUnit.MILLISECONDS)
         }
@@ -544,6 +702,83 @@ class PreviewAudioTrackBoundaryTest {
             buffer.putShort(sample.toShort())
         }
         file.writeBytes(buffer.array())
+    }
+}
+
+/** Test-only terminal ownership: a successful fallback still reports the original timeout. */
+internal class PreviewFixtureCleanup {
+    var failure: Throwable? = null
+        private set
+
+    fun record(error: Throwable) {
+        val primary = failure
+        if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
+    }
+
+    fun attempt(action: () -> Unit): Boolean = try {
+        action()
+        true
+    } catch (error: Throwable) {
+        record(error)
+        false
+    }
+
+    fun throwIfFailed() { failure?.let { throw it } }
+
+    fun stopWorkers(controller: TimelineAudioPreviewController): Boolean {
+        val workers = mutableListOf<Pair<String, ExecutorService>>()
+        var allFound = true
+        for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
+            if (!attempt {
+                val worker = TimelineAudioPreviewController::class.java.getDeclaredField(name)
+                    .apply { isAccessible = true }.get(controller) as ExecutorService
+                workers += name to worker
+            }) allFound = false
+        }
+        val drained = stopWorkers(workers)
+        return allFound && drained
+    }
+
+    fun stopWorkers(workers: List<Pair<String, ExecutorService>>,
+                    graceMillis: Long = 5_000, rejoinMillis: Long = 5_000): Boolean {
+        var drained = true
+        var restoreInterrupt = Thread.interrupted()
+        if (restoreInterrupt) record(InterruptedException("Fixture cleanup began interrupted"))
+        fun await(worker: ExecutorService, millis: Long): Boolean = try {
+            worker.awaitTermination(millis, TimeUnit.MILLISECONDS)
+        } catch (error: InterruptedException) {
+            restoreInterrupt = true
+            record(error)
+            false
+        } catch (error: Throwable) {
+            record(error)
+            false
+        }
+        try {
+            // Keep downstream cleanup queues alive until their upstream producer finishes.
+            for ((name, worker) in workers) {
+                if (!attempt { worker.shutdown() }) drained = false
+                if (!await(worker, graceMillis)) {
+                    record(AssertionError("$name did not terminate within ${graceMillis}ms; interrupting"))
+                    if (!attempt {
+                        val dropped = worker.shutdownNow()
+                        if (dropped.isNotEmpty()) {
+                            // A removed close/release task is lost ownership, even if no thread survives.
+                            drained = false
+                            record(AssertionError("$name discarded ${dropped.size} queued cleanup tasks"))
+                        }
+                    }) drained = false
+                    if (!await(worker, rejoinMillis)) {
+                        drained = false
+                        record(AssertionError("$name survived bounded interrupt/rejoin; retain fixture ownership"))
+                    }
+                }
+                if (!worker.isTerminated) drained = false
+            }
+        } finally {
+            if (restoreInterrupt) Thread.currentThread().interrupt()
+        }
+        return drained
     }
 }
 
@@ -597,7 +832,7 @@ class PreviewBoundaryTrackShadow : ShadowAudioTrack() {
     @Implementation fun pause() { event("pause") }
     @Implementation override fun flush() { event("flush"); quiet.countDown() }
     @Implementation fun release() { event("release"); released.countDown() }
-    @Implementation override fun getPlaybackHeadPosition(): Int = synchronized(this) { if (started) sink.size() / 2 else 0 }
+    @Implementation override fun getPlaybackHeadPosition(): Int = synchronized(this) { if (started) sink.size() / (2 * platformTrack.channelCount) else 0 }
 
     companion object {
         private val tracks = mutableListOf<PreviewBoundaryTrackShadow>()

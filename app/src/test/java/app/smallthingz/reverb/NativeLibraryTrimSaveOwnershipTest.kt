@@ -173,9 +173,9 @@ class NativeLibraryTrimSaveOwnershipTest {
                     }
                 })
             player.publishInitialPresentation()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            val deadline = HostTestDeadline(5_000)
             while (!playerState.state.trimMode || !playerState.state.prepared) {
-                check(System.nanoTime() < deadline) { "Trim preview did not prepare" }
+                check(deadline.hasTimeLeft()) { "Trim preview did not prepare" }
                 pump()
                 playerDispatcher.tasks.poll(5, TimeUnit.MILLISECONDS)?.run()
             }

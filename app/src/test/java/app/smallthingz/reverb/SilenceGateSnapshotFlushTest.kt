@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
@@ -36,13 +37,44 @@ class SilenceGateSnapshotFlushTest {
                 sample.acceptThrough(boundary)
                 sample.gate.flush()
                 assertEquals("Snapshot includes its accepted prefix", boundary.toLong(), sample.gate.retainedFrames)
+                sample.assertKeptRanges(0 until boundary)
                 val writes = sample.writes
                 sample.gate.flush()
                 assertEquals("An empty snapshot cannot replay PCM", writes, sample.writes)
             }
             sample.finish()
-            assertArrayEquals(uninterrupted.output.toByteArray(), sample.output.toByteArray())
+            assertArrayEquals(source, sample.output.toByteArray())
             assertEquals(0, sample.gaps)
+        }
+    }
+
+    @Test fun closedSnapshotsAdvanceSourcePositionAndLoudReopeningKeepsOnlyItsExactSuffix() {
+        // Each side is unambiguous: digital silence must be dropped and this loud tone
+        // must be retained. Flush at the transition deliberately removes FFT lookahead;
+        // this is not an assertion of arbitrary-window spectral equivalence.
+        val quietEnd = 4096
+        val source = pcm(quietEnd to Double.NEGATIVE_INFINITY, 5003 to -20.0)
+        for (coalesce in listOf(false, true)) {
+            val sample = Sample(source, coalesce)
+            for (boundary in listOf(257, 1103, quietEnd)) {
+                sample.acceptThrough(boundary)
+                sample.gate.flush()
+                sample.gate.flush()
+                sample.assertKeptRanges()
+                assertEquals(boundary.toLong(), sample.gate.skippedFrames)
+                assertTrue(sample.gate.suppressingSilence)
+                assertEquals(1, sample.gaps)
+            }
+            for (boundary in listOf(quietEnd + 317, quietEnd + 2101, sample.totalFrames)) {
+                sample.acceptThrough(boundary)
+                sample.gate.flush()
+                sample.assertKeptRanges(quietEnd until boundary)
+                assertEquals(quietEnd.toLong(), sample.gate.skippedFrames)
+                assertFalse(sample.gate.suppressingSilence)
+                assertEquals(1, sample.gaps)
+            }
+            sample.finish()
+            sample.assertKeptRanges(quietEnd until sample.totalFrames)
         }
     }
 
@@ -115,44 +147,77 @@ class SilenceGateSnapshotFlushTest {
     }
 
     @Test fun sinkStopDuringSnapshotCannotRecursivelyFlushOrLeaveATerminalGateInstalled() {
-        val sample = Sample(pcm(100 to -20.0))
-        val service = service(sample.gate, ReverbService.BufferSlot.ONE_SHOT)
-        sample.onAudio = {
-            // Model the synchronous One-shot stop inside appendCapturedAudio.
-            set(service, "state", ReverbService.STATE_PAUSED)
-            invoke(service, "finishSilenceGate")
+        for (invalidateEpoch in listOf(false, true)) {
+            val sample = Sample(pcm(600 to -20.0))
+            val service = service(sample.gate, ReverbService.BufferSlot.ONE_SHOT)
+            sample.acceptThrough(100)
             invoke(service, "flushAudioRecord")
+            sample.assertKeptRanges(0 until 100)
+            sample.onAudio = {
+                // Stop and continuity invalidation are independent terminal conditions.
+                if (invalidateEpoch) (get(service, "captureContinuityGeneration") as AtomicLong).incrementAndGet()
+                else set(service, "state", ReverbService.STATE_PAUSED)
+                invoke(service, "finishSilenceGate")
+                invoke(service, "flushAudioRecord")
+            }
+            sample.acceptThrough(sample.totalFrames)
+            invoke(service, "flushAudioRecord")
+            assertNull(get(service, "silenceGateStream"))
+            assertNull(get(service, "silenceGateSlot"))
+            assertEquals(false, get(service, "silenceGateDelivering"))
+            assertEquals(2, sample.writes)
+            invoke(service, "flushAudioRecord")
+            invoke(service, "finishSilenceGate")
+            assertThrows(IllegalStateException::class.java) {
+                sample.gate.accept(sample.source, 0, FRAME_BYTES)
+            }
+            sample.finish()
+            sample.assertKeptRanges(0 until sample.totalFrames)
         }
-        sample.acceptThrough(sample.totalFrames)
-        invoke(service, "flushAudioRecord")
-        assertNull(get(service, "silenceGateStream"))
-        assertEquals(false, get(service, "silenceGateDelivering"))
-        assertEquals(1, sample.writes)
-        sample.finish()
-        assertArrayEquals(sample.source, sample.output.toByteArray())
     }
 
     @Test fun failedSnapshotAppendIsNeverReplayedByFlushFinishOrMoreInput() {
-        val rejection = IOException("partial snapshot append")
-        val sample = Sample(pcm(100 to -20.0))
-        sample.appendLimitFrames = 17
-        sample.onAudio = { throw rejection }
-        sample.acceptThrough(sample.totalFrames)
-        assertSame(rejection, assertThrows(IOException::class.java) { sample.gate.flush() })
-        sample.gate.flush()
-        sample.gate.finish()
-        sample.gate.finish()
-        assertThrows(IllegalStateException::class.java) {
-            sample.gate.accept(sample.source, 0, sample.source.size)
+        for (slot in ReverbService.BufferSlot.entries) for (prefixFrames in listOf(0, 17, 600)) {
+            val rejection = IOException("uncertain snapshot append after $prefixFrames frames")
+            val sample = Sample(pcm(900 to -20.0))
+            val service = service(sample.gate, slot)
+            for (boundary in listOf(100, 300)) {
+                sample.acceptThrough(boundary)
+                invoke(service, "flushAudioRecord")
+                sample.assertKeptRanges(0 until boundary)
+            }
+            sample.appendLimitFrames = prefixFrames
+            sample.onAudio = { throw rejection }
+            sample.acceptThrough(sample.totalFrames)
+            val thrown = assertThrows(InvocationTargetException::class.java) { invoke(service, "flushAudioRecord") }
+            assertSame(rejection, thrown.cause)
+            assertEquals(false, get(service, "silenceGateDelivering"))
+            assertThrows(IllegalStateException::class.java) {
+                sample.gate.accept(sample.source, 0, FRAME_BYTES)
+            }
+            invoke(service, "flushAudioRecord")
+            invoke(service, "finishSilenceGate")
+            invoke(service, "finishSilenceGate")
+            assertNull(get(service, "silenceGateStream"))
+            assertNull(get(service, "silenceGateSlot"))
+            sample.gate.flush()
+            sample.gate.finish()
+            assertThrows(IllegalStateException::class.java) {
+                sample.gate.accept(sample.source, 0, sample.source.size)
+            }
+            assertEquals(listOf(0L to 100, 100L to 200, 300L to 600), sample.spans)
+            assertEquals(3, sample.writes)
+            assertEquals(0, sample.gaps)
+            assertArrayEquals(sample.source.copyOfRange(0, (300 + prefixFrames) * FRAME_BYTES),
+                sample.output.toByteArray())
         }
-        assertEquals(1, sample.writes)
-        assertArrayEquals(sample.source.copyOfRange(0, 17 * FRAME_BYTES), sample.output.toByteArray())
     }
 
     private class Sample(val source: ByteArray, private val coalesce: Boolean = true) {
         val totalFrames = source.size / FRAME_BYTES
         val output = ByteArrayOutputStream()
         val kept = BooleanArray(totalFrames)
+        val spans = mutableListOf<Pair<Long, Int>>()
         var writes = 0
         var gaps = 0
         var lastEnd = 0L
@@ -164,6 +229,7 @@ class SilenceGateSnapshotFlushTest {
         private val config = SilenceGateConfig(true, listOf(SilencePoint(20, -40), SilencePoint(20_000, -40)))
         val gate = SilenceGateStream(RATE, 1, PcmSampleFormat.PCM_FLOAT, config, object : SilenceGateOutput {
             override fun audio(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long) {
+                assertTrue("Only nonempty whole PCM frames may be offered", count > 0 && count % FRAME_BYTES == 0)
                 assertTrue("No duplicate/backwards source positions", sourceFrame >= lastEnd)
                 val end = sourceFrame + count / FRAME_BYTES
                 assertTrue(end <= totalFrames)
@@ -174,6 +240,7 @@ class SilenceGateSnapshotFlushTest {
                     kept[frame] = true
                 }
                 lastEnd = end
+                spans += sourceFrame to count / FRAME_BYTES
                 writes++
                 output.write(bytes, offset, appendLimitFrames?.let { minOf(count, it * FRAME_BYTES) } ?: count)
                 onAudio?.invoke()
@@ -187,8 +254,24 @@ class SilenceGateSnapshotFlushTest {
         })
 
         fun acceptThrough(frame: Int) {
-            gate.accept(source, acceptedFrames * FRAME_BYTES, (frame - acceptedFrames) * FRAME_BYTES, coalesce)
+            val count = (frame - acceptedFrames) * FRAME_BYTES
+            val packet = ByteArray(count + 2 * FRAME_BYTES) { 0x5a.toByte() }
+            source.copyInto(packet, FRAME_BYTES, acceptedFrames * FRAME_BYTES, frame * FRAME_BYTES)
+            gate.accept(packet, FRAME_BYTES, count, coalesce)
+            packet.fill(0x5a.toByte()) // Native read storage may be reused before the snapshot.
             acceptedFrames = frame
+        }
+
+        fun assertKeptRanges(vararg ranges: IntRange) {
+            // Expected membership comes from the fixture, never emitted spans or spectrum decisions.
+            val expected = ByteArrayOutputStream()
+            val expectedKept = BooleanArray(totalFrames)
+            for (range in ranges) {
+                for (frame in range) expectedKept[frame] = true
+                expected.write(source, range.first * FRAME_BYTES, range.count() * FRAME_BYTES)
+            }
+            assertArrayEquals("Exact source-frame membership", expectedKept, kept)
+            assertArrayEquals("Exact PCM for the independently selected ranges", expected.toByteArray(), output.toByteArray())
         }
 
         fun finish() {

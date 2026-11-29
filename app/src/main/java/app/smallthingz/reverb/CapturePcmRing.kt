@@ -134,7 +134,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         pauseAdmission: Boolean, waitForNativeReturn: Boolean = true,
         deferPauseUntilPrefixDrained: Boolean = false,
     ): Fence {
-        check(fenceCount < 66)
+        check(fenceCount < CaptureControlMailbox.MAX_CAPACITY)
         check(waitForNativeReturn || pauseAdmission)
         require(!deferPauseUntilPrefixDrained || (pauseAdmission && waitForNativeReturn))
         // A later control freezes the preceding deferred cutover BEFORE taking its own

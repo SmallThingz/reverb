@@ -9,6 +9,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureControlMailboxTest {
+    @Test fun stopFailureAndTerminalReservationsRemainIndependentInBothAdmissionOrders() {
+        for (failureFirst in listOf(false, true)) {
+            val mailbox = CaptureControlMailbox<Int>()
+            val normal = List(64) { Receiver() }
+            normal.forEachIndexed { id, receiver ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, offer(mailbox, id, receiver))
+            }
+            val special = listOf(CaptureControlMailbox.Kind.STOP_COMMAND, CaptureControlMailbox.Kind.STOP_DRAIN)
+            val admissionOrder = if (failureFirst) listOf(CaptureControlMailbox.Kind.EMERGENCY) + special
+                else special + CaptureControlMailbox.Kind.EMERGENCY
+            val receivers = admissionOrder.associateWith { Receiver() }
+            admissionOrder.forEachIndexed { index, kind ->
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, offer(mailbox, 64 + index, receivers.getValue(kind), kind))
+                assertEquals(CaptureControlMailbox.Admission.FULL, mailbox.offer(kind,
+                    boundary = { error("Duplicate mandatory reservation acquired a fence") },
+                    work = { error("Duplicate mandatory reservation ran") },
+                    rejected = { error("Duplicate mandatory reservation acquired rejection ownership") }))
+            }
+            mailbox.closeAdmission()
+            val terminal = Receiver()
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED,
+                offer(mailbox, 67, terminal, CaptureControlMailbox.Kind.TERMINAL))
+            assertEquals(68, mailbox.occupied())
+            val delivered = mutableListOf<Int>()
+            while (true) {
+                val ticket = mailbox.claim() ?: break
+                assertTrue(mailbox.begin(ticket))
+                try { ticket.work(); delivered.add(ticket.boundary) } finally { mailbox.finish(ticket) }
+            }
+            assertEquals((0 until 68).toList(), delivered)
+            (normal + receivers.values + terminal).forEach {
+                assertEquals(1, it.completed)
+                assertEquals(0, it.rejected)
+            }
+            assertEquals(0, mailbox.occupied())
+            assertNull(mailbox.claimRejection())
+        }
+    }
+
     private class Receiver {
         var completed = 0
         var rejected = 0
@@ -19,7 +58,7 @@ class CaptureControlMailboxTest {
         kind: CaptureControlMailbox.Kind = CaptureControlMailbox.Kind.NORMAL,
     ) = mailbox.offer(kind, boundary = { id }, work = { receiver.completed++ }, rejected = { receiver.rejected++ })
 
-    private fun drainRejections(mailbox: CaptureControlMailbox<Int>) {
+    private fun <B> drainRejections(mailbox: CaptureControlMailbox<B>) {
         while (true) {
             val ticket = mailbox.claimRejection() ?: return
             try { ticket.rejected() } finally { mailbox.finish(ticket) }
@@ -202,9 +241,15 @@ class CaptureControlMailboxTest {
 
     @Test fun refusedCommandDoesNotReserveBoundaryOrOwnCallback() {
         val mailbox = CaptureControlMailbox<Int>()
-        repeat(64) { offer(mailbox, it, Receiver()) }
         var boundaryCalls = 0
         var callbacks = 0
+        assertEquals(CaptureControlMailbox.Admission.BUSY, mailbox.offer(CaptureControlMailbox.Kind.NORMAL,
+            boundary = { boundaryCalls++; null }, work = { callbacks++ }, rejected = { callbacks++ }))
+        assertEquals(1, boundaryCalls)
+        assertEquals(0, mailbox.occupied())
+        assertFalse(mailbox.hasPending())
+        assertNull(mailbox.claimRejection())
+        repeat(64) { assertEquals(CaptureControlMailbox.Admission.ACCEPTED, offer(mailbox, it, Receiver())) }
         assertEquals(CaptureControlMailbox.Admission.FULL, mailbox.offer(CaptureControlMailbox.Kind.NORMAL,
             boundary = { boundaryCalls++; 65 }, work = { callbacks++ }, rejected = { callbacks++ }))
         mailbox.closeAdmission()
@@ -213,9 +258,40 @@ class CaptureControlMailboxTest {
         mailbox.failDispatch()
         assertEquals(CaptureControlMailbox.Admission.DISPATCH_FAILED, mailbox.offer(CaptureControlMailbox.Kind.TERMINAL,
             boundary = { boundaryCalls++; 67 }, work = { callbacks++ }, rejected = { callbacks++ }))
-        assertEquals(0, boundaryCalls)
+        assertEquals(1, boundaryCalls)
         assertEquals(0, callbacks)
         drainRejections(mailbox)
+        assertEquals(0, mailbox.occupied())
+        assertEquals(0, callbacks)
+    }
+
+    @Test fun overtakingStopKeepsItsRunningOwnerWhenDispatchFailsBehindParkedHead() {
+        val mailbox = CaptureControlMailbox<String>()
+        val outcomes = mutableListOf<String>()
+        fun enqueue(name: String, kind: CaptureControlMailbox.Kind = CaptureControlMailbox.Kind.NORMAL) {
+            assertEquals(CaptureControlMailbox.Admission.ACCEPTED, mailbox.offer(kind,
+                boundary = { name }, work = { outcomes.add("$name completed"); Unit },
+                rejected = { outcomes.add("$name rejected"); Unit }))
+        }
+        enqueue("head")
+        enqueue("later")
+        enqueue("stop", CaptureControlMailbox.Kind.EMERGENCY)
+        val head = requireNotNull(mailbox.claim())
+        val stop = requireNotNull(mailbox.beginStopBeforeBlockedRead(head) { it == "stop" })
+        assertEquals("stop", stop.boundary)
+        assertSame(head, mailbox.claim())
+        assertTrue(mailbox.failDispatch())
+        assertFalse(mailbox.begin(head))
+        assertNull(mailbox.beginStopBeforeBlockedRead(head) { true })
+        drainRejections(mailbox)
+        assertEquals(listOf("head rejected", "later rejected"), outcomes)
+        assertEquals(1, mailbox.occupied())
+        try { stop.work() } finally { mailbox.finish(stop) }
+        drainRejections(mailbox)
+        assertEquals(listOf("head rejected", "later rejected", "stop completed"), outcomes)
+        assertEquals(0, mailbox.occupied())
+        assertNull(mailbox.claim())
+        assertFalse(mailbox.hasPending())
     }
 
     @Test fun boundaryFactoryFailureDoesNotRetainAnUnacceptedCommand() {
