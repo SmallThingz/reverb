@@ -14,7 +14,7 @@
     <string name="delete_error_provider">The storage provider did not confirm removal. Check storage access and refresh Library before retrying.</string>
     <string name="delete_error_metadata">The audio was removed, but Library cleanup is pending. Refresh Library to finish updating the list.</string>
     <string name="delete_error_unexpected">Android or the storage provider did not identify the deletion problem. Refresh Library and retry.</string>
-    <string name="delete_batch_counts">%1$d deleted; %2$d need retry; %3$d awaiting approval.</string>
+    <string name="delete_batch_counts">%1$d deleted; %2$d to retry; %3$d awaiting approval.</string>
     <string name="delete_batch_more">, and %1$d more</string>
     <string name="delete_short_busy">Busy: wait, then retry</string>
     <string name="delete_short_catalog">Metadata unavailable: refresh Library</string>
