@@ -219,7 +219,7 @@ class BufferedSaveServiceRouteTest {
         assertTrue(fixture.receiver.failures.last() is DurableSaveLifetimeRejectedException)
     }
 
-    private class Receiver : ReverbService.AudioFileReceiver {
+    internal class Receiver : ReverbService.AudioFileReceiver {
         val queued = mutableListOf<String>()
         val failures = mutableListOf<Throwable?>()
         override fun saveQueued(jobId: String) { queued += jobId }
@@ -228,7 +228,7 @@ class BufferedSaveServiceRouteTest {
         override fun fileCancelled() { fail("Failure must keep its terminal error") }
     }
 
-    private class Fixture(val context: Context, val root: File) {
+    internal class Fixture(val context: Context, val root: File) {
         val store = PersistentAudioChunkStore(File(root, "source"))
         val service = Robolectric.buildService(ReverbService::class.java).get()
         val shadow = Shadow.extract<BufferedSaveRouteShadow>(service)
@@ -308,7 +308,7 @@ class BufferedSaveServiceRouteTest {
         }
     }
 
-    private fun withFixture(body: (Fixture) -> Unit) {
+    internal fun withFixture(body: (Fixture) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
         check(ServiceStateOsShadow.fixtureRoot == null)
         check(DurableSaveJobs.state.value.isEmpty())
