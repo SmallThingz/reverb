@@ -129,20 +129,118 @@ class MediaStoreCatalogObservationTest {
         }
     }
 
+    @Test fun omittedRevisionColumnsUseAvailableProofForReadCatalogAndListing() {
+        CatalogRowProvider.values = row()
+        val list = Class.forName("app.smallthingz.reverb.RecordingFilesKt")
+            .getDeclaredMethod("listMediaStoreRecordings", Context::class.java,
+                Map::class.java, Set::class.java).apply { isAccessible = true }
+        for ((omitted, revision) in listOf(MediaStore.MediaColumns.DATE_MODIFIED to 9L,
+            MediaStore.MediaColumns.GENERATION_MODIFIED to 100_000L)) {
+            CatalogRowProvider.omittedColumns = setOf(omitted)
+            val expected = providerRecordingIdentity(RecordingStorageType.MEDIASTORE, uri.toString(), 120L, revision)
+            assertEquals(ProviderCatalogObservation("clip.wav", expected), observed())
+            assertEquals(expected, resolveProviderRecordingIdentity(app, RecordingStorageType.MEDIASTORE, uri))
+            if (omitted == MediaStore.MediaColumns.DATE_MODIFIED) {
+                val known = selection()
+                val listed = list.invoke(null, app, mapOf(known.id to known), emptySet<String>()) as List<*>
+                assertSame(known, listed.single())
+                assertEquals(0, CatalogRowProvider.openCalls)
+            }
+        }
+        for (missing in listOf(setOf(MediaStore.MediaColumns.SIZE),
+            setOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED))) {
+            CatalogRowProvider.omittedColumns = missing
+            assertEquals(ProviderCatalogObservation("clip.wav", ""), observed())
+            assertEquals("", resolveProviderRecordingIdentity(app, RecordingStorageType.MEDIASTORE, uri))
+        }
+        CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.IS_PENDING)
+        assertNull(observed())
+        CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.RELATIVE_PATH)
+        assertNull(observed())
+        assertEquals("", resolveProviderRecordingIdentity(app, RecordingStorageType.MEDIASTORE, uri))
+    }
+
+    private fun listKnown(known: RecordingEntity): List<*> {
+        val method = Class.forName("app.smallthingz.reverb.RecordingFilesKt")
+            .getDeclaredMethod("listMediaStoreRecordings", Context::class.java,
+                Map::class.java, Set::class.java).apply { isAccessible = true }
+        return method.invoke(null, app, mapOf(known.id to known), emptySet<String>()) as List<*>
+    }
+
+    @Test
+    @Config(sdk = [29])
+    fun api29ReusesMatchingDateAndRevalidatesChangedDate() {
+        CatalogRowProvider.values = row(modified = 100L)
+        val known = selection()
+        assertTrue(recordingDestructiveIdentityMatches(app, known))
+        assertSame(known, listKnown(known).single())
+        assertEquals(0, CatalogRowProvider.openCalls)
+        CatalogRowProvider.values = row(modified = 101L)
+        assertFalse(recordingDestructiveIdentityMatches(app, known))
+        val failure = assertThrows(InvocationTargetException::class.java) { listKnown(known) }
+        assertTrue(failure.cause?.cause is FileNotFoundException)
+        assertEquals(1, CatalogRowProvider.openCalls)
+    }
+
+    @Test fun missingGenerationReopensPayloadEvenWhenCachedTokenMatches() {
+        CatalogRowProvider.values = row(generation = 100_000L, modified = 100L)
+        val known = selection()
+        for (omitted in listOf(true, false)) {
+            CatalogRowProvider.omittedColumns = if (omitted) setOf(MediaStore.MediaColumns.GENERATION_MODIFIED) else emptySet()
+            CatalogRowProvider.values = row(generation = null, modified = 100L)
+            CatalogRowProvider.openCalls = 0
+            assertEquals(known.fileIdentity, observed()?.identity)
+            val failure = assertThrows(InvocationTargetException::class.java) { listKnown(known) }
+            assertTrue(failure.cause?.cause is FileNotFoundException)
+            assertEquals(1, CatalogRowProvider.openCalls)
+            assertEquals(0, CatalogRowProvider.mutationCalls)
+        }
+    }
+
+    @Test fun omittedGenerationCannotAuthorizeDeleteThroughCollidingDateToken() {
+        val payload = File.createTempFile("delete-revision-", ".wav", app.cacheDir)
+        try {
+            CatalogRowProvider.values = row(modified = 100L, generation = 100_000L)
+            CatalogRowProvider.omittedColumns = emptySet()
+            val selected = selection()
+            CatalogRowProvider.descriptorSource = payload
+            payload.writeBytes(ByteArray(120) { 1 })
+            val replacement = ByteArray(120) { 2 }
+            CatalogRowProvider.onPresenceQuery = {
+                CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.GENERATION_MODIFIED)
+                CatalogRowProvider.values = row(modified = 100L, generation = null)
+                payload.writeBytes(replacement)
+            }
+            CatalogRowProvider.calls = 0
+            assertFalse(deleteVerifiedRecordingAsset(app, selected))
+            assertEquals(2, CatalogRowProvider.calls) // Presence, then the existing final identity check.
+            assertEquals(0, CatalogRowProvider.openCalls)
+            assertEquals(selected.fileIdentity, observed()?.identity)
+            assertEquals(0, CatalogRowProvider.mutationCalls)
+            assertArrayEquals(replacement, payload.readBytes())
+        } finally {
+            CatalogRowProvider.descriptorSource = null
+            check(payload.delete())
+        }
+    }
+
     @Test fun createdMediaStoreRowCannotPresentNegativeSizeAsKnownEmpty() {
-        val query = Class.forName("app.smallthingz.reverb.RecordingFilesKt")
-            .getDeclaredMethod("queryCreatedMediaStoreOutput", Context::class.java, Uri::class.java)
-            .apply { isAccessible = true }
         for ((size, writable) in listOf(0L to true, 1L to false, null to false,
             -1L to false, Long.MIN_VALUE to false)) {
             CatalogRowProvider.values = row(size = size, pending = 1)
             CatalogRowProvider.calls = 0
-            val observation = query.invoke(null, app, uri) as NewlyCreatedOutputObservation?
+            val observation = queryCreatedMediaStoreOutput(app, uri, "clip.wav")
             assertEquals("created row size $size", writable,
                 newlyCreatedOutputMayBeWritten("clip.wav", requirePending = true, observation))
             assertEquals(1, CatalogRowProvider.calls)
             assertTrue(CatalogRowProvider.lastCursor!!.isClosed)
         }
+        CatalogRowProvider.values = row(size = 0L, pending = 1)
+        CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+        val unknown = checkNotNull(queryCreatedMediaStoreOutput(app, uri, "clip.wav"))
+        assertFalse(unknown.sizeKnown)
+        assertFalse(newlyCreatedOutputMayBeWritten("clip.wav", requirePending = true, unknown))
+        assertEquals(0, CatalogRowProvider.mutationCalls)
     }
 
     @Test fun documentListingDoesNotCertifyNegativeMetadataAsKnownSize() {
@@ -184,7 +282,8 @@ class MediaStoreCatalogObservationTest {
         assertEquals(1, CatalogRowProvider.calls)
         assertEquals(0, CatalogRowProvider.openCalls)
         assertTrue(CatalogRowProvider.lastCursor!!.isClosed)
-        for (size in listOf(-1L, Long.MIN_VALUE)) {
+        for (size in listOf(-1L, Long.MIN_VALUE, null)) {
+            CatalogRowProvider.omittedColumns = if (size == null) setOf(MediaStore.MediaColumns.SIZE) else emptySet()
             CatalogRowProvider.values = row(size = size)
             CatalogRowProvider.calls = 0
             CatalogRowProvider.openCalls = 0
@@ -409,7 +508,16 @@ class MediaStoreCatalogObservationTest {
         }
     }
 
-    @Test fun deleteRejectsRevisionChangedDuringFinalPresenceQuery() = runBlocking {
+    @Test fun deleteRejectsRevisionChangedDuringFinalPresenceQuery() = checkDeleteAfterRevisionChange(10L)
+
+    @Test fun ordinaryDeleteAcceptsReturnedNullOrNonpositiveGenerationWithValidDate() {
+        for (generation in listOf(null, 0L, -1L)) {
+            CatalogRowProvider.reset()
+            checkDeleteAfterRevisionChange(generation)
+        }
+    }
+
+    private fun checkDeleteAfterRevisionChange(revisedGeneration: Long?) = runBlocking {
         CatalogRowProvider.values = row()
         val selected = selection().copy(createdAtMillis = 1L, lastSeenAtMillis = 1L)
         val db = RecordingDatabase.getInstance(app)
@@ -439,7 +547,7 @@ class MediaStoreCatalogObservationTest {
             CatalogRowProvider.onPresenceQuery = {
                 changedDuringPresence = true
                 payload.writeBytes(replacementBytes)
-                CatalogRowProvider.values = row(generation = 10L)
+                CatalogRowProvider.values = row(generation = revisedGeneration)
             }
 
             assertFalse(RecordingRepository.deleteExactWithoutPendingReplay(app, selected))
@@ -552,6 +660,7 @@ private class CatalogRowProvider : ContentProvider() {
     companion object {
         var values: Array<Any?>? = null
         var secondValues: Array<Any?>? = null
+        var omittedColumns = emptySet<String>()
         var denySecond = false
         var empty = false
         var returnNull = false
@@ -570,6 +679,7 @@ private class CatalogRowProvider : ContentProvider() {
         var lastUri: Uri? = null
         var lastCursor: MatrixCursor? = null
         fun reset() {
+            omittedColumns = emptySet()
             values = null; secondValues = null; denySecond = false
             empty = false; returnNull = false; queryFailure = false; closeFailure = false
             calls = 0; lastProjection = null; lastUri = null; lastCursor = null
@@ -592,7 +702,8 @@ private class CatalogRowProvider : ContentProvider() {
             onPresenceQuery = null
             onPresence?.invoke()
         }
-        val cursor = object : MatrixCursor(requireNotNull(projection)) {
+        val returnedColumns = requireNotNull(projection).filterNot { it in omittedColumns }.toTypedArray()
+        val cursor = object : MatrixCursor(returnedColumns) {
             override fun close() {
                 super.close()
                 if (closeFailure) throw IllegalStateException("close failed")
@@ -611,7 +722,7 @@ private class CatalogRowProvider : ContentProvider() {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID to "clip",
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED to 100_000L,
             )
-            cursor.addRow(requireNotNull(projection).map { namedValues[it] })
+            cursor.addRow(returnedColumns.map { namedValues[it] })
         }
         lastCursor = cursor
         return cursor

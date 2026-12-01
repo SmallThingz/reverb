@@ -964,6 +964,7 @@ internal fun readStableOutputFingerprint(
     requiredProviderObject: ProviderPayloadRevision? = null,
     expectedByteCount: Long? = null,
     allowNativeRevisionDrift: Boolean = false,
+    forPendingCleanupDeletion: Boolean = false,
     onFailure: (Throwable) -> Unit = {},
 ): StableOutputFingerprint? = runCatching {
     require(expectedByteCount == null || !reuseVerifiedProviderRevision)
@@ -978,6 +979,7 @@ internal fun readStableOutputFingerprint(
                 // Ordinary publication uses fresh content proof. Generic/destructive reads
                 // and required-object cleanup keep the strict native revision guard.
                 allowNativeRevisionDrift = allowNativeRevisionDrift || reuseVerifiedProviderRevision,
+                forPendingCleanupDeletion = forPendingCleanupDeletion,
             ) { source, retryByteCount ->
                 val exactByteCount = retryByteCount ?: expectedByteCount
                 if (exactByteCount == null) sha256(source) else sha256Exact(source, exactByteCount)
@@ -1003,11 +1005,18 @@ internal fun verifyProviderOutputRead(
     reuseVerifiedProviderRevision: Boolean = false,
     requiredProviderObject: ProviderPayloadRevision? = null,
     allowNativeRevisionDrift: Boolean = false,
+    forPendingCleanupDeletion: Boolean = false,
     checkActive: () -> Unit = {},
     readDigest: (InputStream, Long?) -> CopyDigest,
 ): ProviderOutputVerification {
     checkActive()
-    val before = resolveProviderRecordingIdentity(context, storageType, uri, preferredIdentity)
+    fun currentIdentity(preferred: String?): String =
+        if (forPendingCleanupDeletion && storageType == RecordingStorageType.MEDIASTORE) {
+            readMediaStoreRowIdentity(context, uri, destructive = true)
+        } else {
+            resolveProviderRecordingIdentity(context, storageType, uri, preferred)
+        }
+    val before = currentIdentity(preferredIdentity)
         .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
     val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
         ?: throw IOException("Unable to reopen exported recording")
@@ -1024,7 +1033,7 @@ internal fun verifyProviderOutputRead(
                 document.sizeBytes == native.sizeBytes
         }
 
-        val afterOpen = resolveProviderRecordingIdentity(context, storageType, uri, before)
+        val afterOpen = currentIdentity(before)
         if (!identityMatches(afterOpen)) {
             throw IOException("Exported provider object changed while opening verification")
         }
@@ -1036,7 +1045,7 @@ internal fun verifyProviderOutputRead(
             throw providerDescriptorChange(requiredProviderObject, nativeBefore, "before verification")
         }
         fun finish(digest: CopyDigest, phase: String, completedPayloadRead: Boolean = true): ProviderOutputVerification {
-            val afterRead = resolveProviderRecordingIdentity(context, storageType, uri, before)
+            val afterRead = currentIdentity(before)
             if (!identityMatches(afterRead)) {
                 throw IOException("Exported provider object changed $phase")
             }
@@ -1187,8 +1196,8 @@ private fun pendingProviderOutputCleanupStillMatches(
     record: PendingOutputCleanupRecord,
 ): Boolean {
     if (record.storageType == RecordingStorageType.FILE || record.providerIdentity.isNullOrBlank()) return false
-    val fingerprint = readStableOutputFingerprint(context, record.storageType, record.id, record.providerIdentity)
-        ?: return false
+    val fingerprint = readStableOutputFingerprint(context, record.storageType, record.id, record.providerIdentity,
+        forPendingCleanupDeletion = true) ?: return false
     return pendingOutputCleanupMatches(
         record,
         fingerprint.digest.byteCount,

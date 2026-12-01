@@ -79,11 +79,19 @@ private fun queryDocumentIdentityMetadata(
             cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING, false),
             cursor.extras.getString(DocumentsContract.EXTRA_ERROR),
         )
-        if (!cursor.moveToFirst() || cursor.isNull(0) || cursor.isNull(1) || cursor.isNull(2)) return@use null
+        if (!cursor.moveToFirst()) return@use null
+        val id = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
+            ?: return@use null
+        val name = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME))
+            ?: return@use null
+        val mime = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE))
+            ?: return@use null
+        val size = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+        val modified = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         val metadata = DocumentIdentityMetadata(
-            cursor.getString(0), cursor.getString(1), cursor.getString(2),
-            if (cursor.isNull(3)) null else cursor.getLong(3).takeIf { it >= 0L },
-            if (cursor.isNull(4)) null else cursor.getLong(4).takeIf { it > 0L },
+            id, name, mime,
+            if (size < 0 || cursor.isNull(size)) null else cursor.getLong(size).takeIf { it >= 0L },
+            if (modified < 0 || cursor.isNull(modified)) null else cursor.getLong(modified).takeIf { it > 0L },
         )
         if (metadata.documentId != DocumentsContract.getDocumentId(uri) ||
             metadata.displayName.isBlank() || metadata.mimeType == DocumentsContract.Document.MIME_TYPE_DIR ||

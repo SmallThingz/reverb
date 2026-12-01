@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
+import android.database.Cursor
 import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
@@ -859,7 +860,7 @@ fun openWritableParcelFileDescriptor(
         if (descriptor.statSize != 0L) {
             throw IOException("Output staging descriptor is no longer empty: ${target.id}")
         }
-        requireWritableStagingTargetStillEmpty(context, target)
+        requireWritableStagingTargetStillEmpty(context, target, descriptor.fileDescriptor)
         if (!providerDescriptorMatchesIdentity(target.stagingIdentity, descriptor.fileDescriptor)) {
             throw IOException("Output descriptor does not match its created provider object: ${target.id}")
         }
@@ -1788,6 +1789,66 @@ internal fun mediaStoreProviderIdentityFromMetadata(
     )
 }
 
+private fun Cursor.optionalLong(index: Int): Long? =
+    if (index < 0 || isNull(index)) null else getLong(index)
+
+private fun Cursor.mediaStoreRowIdentity(
+    context: Context,
+    uri: Uri,
+    projection: Array<String>,
+    useGeneration: Boolean,
+    allowDateFallback: Boolean = true,
+    allowDescriptorSize: Boolean = true,
+    publishedName: String? = null,
+    cancellationSignal: CancellationSignal? = null,
+): String {
+    val reportedSize = optionalLong(getColumnIndex(MediaStore.MediaColumns.SIZE))
+    val modified = optionalLong(getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED))
+    val generation = if (useGeneration) optionalLong(getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)) else null
+    val size = if (reportedSize == null && allowDescriptorSize && generation != null && generation > 0L) {
+        val path = getString(getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH))
+        if (moveToNext()) return ""
+        try {
+            stableMediaStoreDescriptorSize(context, uri, projection, generation, path, publishedName, cancellationSignal)
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    } else reportedSize
+    return mediaStoreProviderIdentityFromMetadata(uri.toString(), size != null, size ?: 0L,
+        allowDateFallback && modified != null, modified ?: 0L, generation != null, generation ?: 0L)
+}
+
+private fun stableMediaStoreDescriptorSize(
+    context: Context,
+    uri: Uri,
+    projection: Array<String>,
+    generation: Long,
+    path: String,
+    publishedName: String?,
+    cancellationSignal: CancellationSignal?,
+): Long? {
+    val resolver = context.contentResolver
+    return resolver.openFileDescriptor(uri, "r", cancellationSignal)?.use { descriptor ->
+        val size = regularDescriptorSize(descriptor.fileDescriptor) ?: return@use null
+        // Bind descriptor geometry to the same managed row revision across the open.
+        resolver.query(uri, projection, null, null, null, cancellationSignal)?.use after@{ row ->
+            if (!row.moveToFirst() ||
+                row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)) != generation ||
+                row.getString(row.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)) != path
+            ) return@after null
+            if (publishedName != null &&
+                (row.getString(row.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)) != publishedName ||
+                    row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)) != 0L)
+            ) return@after null
+            val reported = row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.SIZE))
+            size.takeIf { (reported == null || reported == size) && !row.moveToNext() &&
+                regularDescriptorSize(descriptor.fileDescriptor) == size }
+        }
+    }
+}
+
 internal data class ProviderCatalogObservation(
     val displayName: String,
     val identity: String,
@@ -1824,9 +1885,10 @@ internal fun resolveProviderCatalogObservation(
             )
         }
         context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
-            if (!cursor.moveToFirst() || cursor.isNull(0)) return@use null
-            val relativePathIndex = if (useGeneration) 4 else 3
-            val pendingIndex = if (useGeneration) 5 else 4
+            if (!cursor.moveToFirst()) return@use null
+            val name = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)) ?: return@use null
+            val relativePathIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
+            val pendingIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)
             if (cursor.isNull(relativePathIndex) ||
                 !mediaStoreRelativePathIsManaged(cursor.getString(relativePathIndex)) ||
                 !mediaStoreCatalogObservationIsPublished(
@@ -1836,22 +1898,7 @@ internal fun resolveProviderCatalogObservation(
             ) {
                 return@use null
             }
-            ProviderCatalogObservation(
-                displayName = cursor.getString(0),
-                identity = mediaStoreProviderIdentityFromMetadata(
-                    id = uri.toString(),
-                    sizeKnown = !cursor.isNull(1),
-                    sizeBytes = if (cursor.isNull(1)) 0L else cursor.getLong(1),
-                    modifiedKnown = !cursor.isNull(2),
-                    modifiedSeconds = if (cursor.isNull(2)) 0L else cursor.getLong(2).coerceAtLeast(0L),
-                    generationKnown = useGeneration && !cursor.isNull(3),
-                    generationModified = if (useGeneration && !cursor.isNull(3)) {
-                        cursor.getLong(3).coerceAtLeast(0L)
-                    } else {
-                        0L
-                    },
-                ),
-            )
+            ProviderCatalogObservation(name, cursor.mediaStoreRowIdentity(context, uri, projection, useGeneration, publishedName = name))
         }
     }.getOrNull()
 }
@@ -1868,46 +1915,46 @@ internal fun resolveProviderRecordingIdentity(
         context, uri, preferNative = preferredIdentity?.let(::parseDocumentNativeIdentity) != null,
         cancellationSignal = cancellationSignal,
     )?.identity.orEmpty()
-    RecordingStorageType.MEDIASTORE -> runCatching {
-        val useGeneration = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        val projection = if (useGeneration) {
-            arrayOf(
-                MediaStore.MediaColumns.SIZE,
-                MediaStore.MediaColumns.DATE_MODIFIED,
-                MediaStore.MediaColumns.GENERATION_MODIFIED,
-                MediaStore.MediaColumns.RELATIVE_PATH,
-            )
-        } else {
-            arrayOf(
-                MediaStore.MediaColumns.SIZE,
-                MediaStore.MediaColumns.DATE_MODIFIED,
-                MediaStore.MediaColumns.RELATIVE_PATH,
-            )
-        }
-        context.contentResolver.query(uri, projection, null, null, null, cancellationSignal)?.use { cursor ->
-            if (!cursor.moveToFirst()) return@use ""
-            val relativePathIndex = if (useGeneration) 3 else 2
-            if (cursor.isNull(relativePathIndex) ||
-                !mediaStoreRelativePathIsManaged(cursor.getString(relativePathIndex))
-            ) {
-                return@use ""
-            }
-            mediaStoreProviderIdentityFromMetadata(
-                id = uri.toString(),
-                sizeKnown = !cursor.isNull(0),
-                sizeBytes = if (cursor.isNull(0)) 0L else cursor.getLong(0),
-                modifiedKnown = !cursor.isNull(1),
-                modifiedSeconds = if (cursor.isNull(1)) 0L else cursor.getLong(1).coerceAtLeast(0L),
-                generationKnown = useGeneration && !cursor.isNull(2),
-                generationModified = if (useGeneration && !cursor.isNull(2)) {
-                    cursor.getLong(2).coerceAtLeast(0L)
-                } else {
-                    0L
-                },
-            )
-        } ?: ""
-    }.getOrDefault("")
+    RecordingStorageType.MEDIASTORE -> readMediaStoreRowIdentity(context, uri, cancellationSignal)
 }
+
+internal fun readMediaStoreRowIdentity(
+    context: Context,
+    uri: Uri,
+    cancellationSignal: CancellationSignal? = null,
+    destructive: Boolean = false,
+): String = runCatching {
+    val useGeneration = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    val projection = if (useGeneration) {
+        arrayOf(
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.GENERATION_MODIFIED,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+        )
+    } else {
+        arrayOf(
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+        )
+    }
+    context.contentResolver.query(uri, projection, null, null, null, cancellationSignal)?.use { cursor ->
+        if (!cursor.moveToFirst()) return@use ""
+        val relativePathIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
+        if (cursor.isNull(relativePathIndex) ||
+            !mediaStoreRelativePathIsManaged(cursor.getString(relativePathIndex))
+        ) {
+            return@use ""
+        }
+        // An omitted column adds no destructive authority. Providers returning the
+        // generation column retain the established date fallback for unknown values.
+        val allowDateFallback = !destructive || !useGeneration ||
+            cursor.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) >= 0
+        cursor.mediaStoreRowIdentity(context, uri, projection, useGeneration, allowDateFallback,
+            allowDescriptorSize = !destructive, cancellationSignal = cancellationSignal)
+    } ?: ""
+}.getOrDefault("")
 
 private data class ProviderRecordingIdentity(
     val storageType: RecordingStorageType,
@@ -2003,6 +2050,10 @@ internal fun recordingContentIdentityMatches(
 
 internal fun recordingDestructiveIdentityMatches(context: Context, recording: RecordingEntity): Boolean {
     if (recording.fileIdentity.isBlank()) return false
+    if (recording.storageType == RecordingStorageType.MEDIASTORE) {
+        val current = readMediaStoreRowIdentity(context, recording.id.toUri(), destructive = true)
+        return providerRecordingIdentityMatches(recording.fileIdentity, current)
+    }
     return recordingContentIdentityMatches(context, recording)
 }
 
@@ -3062,8 +3113,8 @@ private fun queryDocumentTreeEntries(context: Context, treeUri: Uri): List<Docum
         val idIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
         val nameIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
         val mimeIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-        val sizeIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
-        val modifiedIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        val sizeIndex = rows.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+        val modifiedIndex = rows.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         val seenIds = HashSet<String>()
         val entries = buildList {
             while (rows.moveToNext()) {
@@ -3073,7 +3124,7 @@ private fun queryDocumentTreeEntries(context: Context, treeUri: Uri): List<Docum
                     throw IOException("Document tree contains an invalid or duplicate document id: $treeUri")
                 }
                 val mimeType = if (rows.isNull(mimeIndex)) null else rows.getString(mimeIndex)
-                val reportedSize = if (rows.isNull(sizeIndex)) -1L else rows.getLong(sizeIndex)
+                val reportedSize = if (sizeIndex < 0 || rows.isNull(sizeIndex)) -1L else rows.getLong(sizeIndex)
                 add(
                     DocumentTreeEntry(
                         uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId),
@@ -3081,7 +3132,7 @@ private fun queryDocumentTreeEntries(context: Context, treeUri: Uri): List<Docum
                         mimeType = mimeType,
                         sizeBytes = reportedSize.coerceAtLeast(0L),
                         sizeKnown = reportedSize >= 0L,
-                        modifiedMillis = if (rows.isNull(modifiedIndex)) 0L else rows.getLong(modifiedIndex).coerceAtLeast(0L),
+                        modifiedMillis = if (modifiedIndex < 0 || rows.isNull(modifiedIndex)) 0L else rows.getLong(modifiedIndex).coerceAtLeast(0L),
                         isFile = mimeType != null && mimeType != DocumentsContract.Document.MIME_TYPE_DIR,
                     ),
                 )
@@ -3522,10 +3573,10 @@ private fun listMediaStoreRecordings(
             val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val mimeIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
-            val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-            val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+            val modifiedIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
             val generationIndex = if (useGeneration) {
-                cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.GENERATION_MODIFIED)
+                cursor.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)
             } else -1
             val pendingIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)
             buildList {
@@ -3533,16 +3584,17 @@ private fun listMediaStoreRecordings(
                     val storedName = cursor.getString(nameIndex) ?: continue
                     val uri = ContentUris.withAppendedId(collection, cursor.getLong(idIndex))
                     if (uri.toString() in suppressedIds) continue
-                    val reportedSize = if (cursor.isNull(sizeIndex)) -1L else cursor.getLong(sizeIndex)
-                    val size = reportedSize.coerceAtLeast(0L)
+                    val collectionSize = cursor.optionalLong(sizeIndex)
+                    val reportedSize = collectionSize ?: -1L
+                    var size = reportedSize.coerceAtLeast(0L)
                     val pending = mediaStoreListedPendingState(
                         pendingKnown = !cursor.isNull(pendingIndex),
                         pending = if (cursor.isNull(pendingIndex)) false else cursor.getInt(pendingIndex) != 0,
                     ) ?: continue
-                    val modifiedSeconds = cursor.getLong(modifiedIndex).coerceAtLeast(0L)
+                    val modifiedSeconds = cursor.optionalLong(modifiedIndex)?.coerceAtLeast(0L) ?: 0L
                     val modifiedMillis = if (modifiedSeconds > Long.MAX_VALUE / 1000L) Long.MAX_VALUE
                     else modifiedSeconds * 1000L
-                    val generation = if (generationIndex >= 0) cursor.getLong(generationIndex).coerceAtLeast(0L) else 0L
+                    val generation = cursor.optionalLong(generationIndex) ?: 0L
                     val mimeType = cursor.getString(mimeIndex) ?: guessMimeType(storedName)
 
                     var name = storedName
@@ -3575,6 +3627,7 @@ private fun listMediaStoreRecordings(
                                 } else context.contentResolver.openInputStream(uri)?.use(::readRecoverableStagingWav)
                             }.onFailure { Log.w(TAG, "Unable to inspect pending staged recording $uri", it) }
                                 .getOrNull() ?: continue
+                            if (reportedSize < 0L) size = observation.digest.byteCount
                             if (!canRecoverPendingMedia(size, observation.durationMillis)) continue
                             val stagedTarget = RecordingOutputTarget(
                                 id = uri.toString(),
@@ -3629,6 +3682,20 @@ private fun listMediaStoreRecordings(
                     val id = uri.toString()
                     val identity = if (pending) {
                         recoveredPublishedIdentity ?: continue
+                    } else if (collectionSize == null && generation > 0L) {
+                        val measured = try {
+                            stableMediaStoreDescriptorSize(context, uri,
+                                arrayOf(MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.GENERATION_MODIFIED,
+                                    MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME,
+                                    MediaStore.MediaColumns.IS_PENDING),
+                                generation, MEDIA_STORE_RELATIVE_PATH, name, null)
+                        } catch (error: Exception) {
+                            throw IOException("Unable to validate discovered MediaStore recording $uri", error)
+                        }
+                        if (measured == null) "" else {
+                            size = measured
+                            providerRecordingIdentity(RecordingStorageType.MEDIASTORE, id, measured, generation)
+                        }
                     } else {
                         listedProviderRecordingIdentity(
                             storageType = RecordingStorageType.MEDIASTORE,
@@ -3639,7 +3706,10 @@ private fun listMediaStoreRecordings(
                         )
                     }
                     val existing = knownRecordings[id]
-                    if (canReuseKnownMediaStoreRecording(existing, name, size, identity)) {
+                    // API 29 always uses dates. On newer APIs a fallback date can collide with a cached generation.
+                    if (!pending && (!useGeneration || generation > 0L) &&
+                        canReuseKnownMediaStoreRecording(existing, name, size, identity)
+                    ) {
                         add(requireNotNull(existing))
                         continue
                     }
@@ -3721,7 +3791,7 @@ private fun queryContentSize(context: Context, uri: Uri): Long = runCatching {
         null,
         null,
     )?.use { cursor ->
-        if (!cursor.moveToFirst()) 0L else cursor.getLong(0).coerceAtLeast(0L)
+        if (!cursor.moveToFirst()) 0L else cursor.optionalLong(cursor.getColumnIndex(MediaStore.MediaColumns.SIZE))?.coerceAtLeast(0L) ?: 0L
     } ?: 0L
 }.onFailure { Log.w(TAG, "Unable to query content size for $uri", it) }.getOrDefault(0L)
 
@@ -4779,6 +4849,7 @@ private fun queryCreatedDocumentOutput(
 private fun requireWritableStagingTargetStillEmpty(
     context: Context,
     target: RecordingOutputTarget,
+    openedDescriptor: FileDescriptor? = null,
 ) {
     if (!target.staging || target.stagingDisplayName.isBlank()) {
         throw IOException("Output write requires owned staging metadata: ${target.id}")
@@ -4790,10 +4861,16 @@ private fun requireWritableStagingTargetStillEmpty(
             target.directoryId.toUri(),
             requireNotNull(target.uri),
         )
-        RecordingStorageType.MEDIASTORE -> queryCreatedMediaStoreOutput(
-            context,
-            requireNotNull(target.uri),
-        )
+        RecordingStorageType.MEDIASTORE -> {
+            val uri = requireNotNull(target.uri)
+            queryCreatedMediaStoreOutput(context, uri, target.stagingDisplayName) {
+                when {
+                    target.stagingIdentity.isNotBlank() -> null
+                    openedDescriptor != null -> regularDescriptorSize(openedDescriptor)
+                    else -> probeMediaStoreStagingSize(context, uri)
+                }
+            }
+        }
     }
     if (!newlyCreatedOutputMayBeWritten(
             expectedDisplayName = target.stagingDisplayName,
@@ -4827,9 +4904,26 @@ private fun requireWritableStagingTargetStillEmpty(
     }
 }
 
-private fun queryCreatedMediaStoreOutput(
+private fun regularDescriptorSize(descriptor: FileDescriptor): Long? = try {
+    val stat = Os.fstat(descriptor)
+    stat.st_size.takeIf { OsConstants.S_ISREG(stat.st_mode) && it >= 0L }
+} catch (_: android.system.ErrnoException) {
+    null
+}
+
+private fun probeMediaStoreStagingSize(context: Context, uri: Uri): Long? = try {
+    context.contentResolver.openFileDescriptor(uri, "r")?.use { regularDescriptorSize(it.fileDescriptor) }
+} catch (_: IOException) {
+    null
+} catch (_: SecurityException) {
+    null
+}
+
+internal fun queryCreatedMediaStoreOutput(
     context: Context,
     uri: Uri,
+    expectedDisplayName: String,
+    readMissingSize: () -> Long? = { null },
 ): NewlyCreatedOutputObservation? {
     val useGeneration = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val projection = arrayOf(
@@ -4849,7 +4943,7 @@ private fun queryCreatedMediaStoreOutput(
         if (!rows.moveToFirst()) return@use null
         val nameIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
         val mimeIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
-        val sizeIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+        val sizeIndex = rows.getColumnIndex(MediaStore.MediaColumns.SIZE)
         val pendingIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)
         val pathIndex = rows.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
         val modifiedIndex = rows.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
@@ -4857,21 +4951,28 @@ private fun queryCreatedMediaStoreOutput(
             rows.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)
         } else -1
         val mimeType = if (rows.isNull(mimeIndex)) null else rows.getString(mimeIndex)
-        val reportedSize = if (rows.isNull(sizeIndex)) -1L else rows.getLong(sizeIndex)
+        val pending = if (rows.isNull(pendingIndex)) null else rows.getInt(pendingIndex) != 0
+        val directoryMatches = !rows.isNull(pathIndex) && rows.getString(pathIndex) == MEDIA_STORE_RELATIVE_PATH
+        val displayName = rows.getString(nameIndex)
+        val reportedSize = rows.optionalLong(sizeIndex)
+        // Descriptor geometry may prove emptiness. Only the row can supply identity metadata.
+        val observedSize = if (reportedSize == null && displayName == expectedDisplayName &&
+            pending == true && directoryMatches && !mimeType.isNullOrBlank()
+        ) readMissingSize() else reportedSize
         val modifiedKnown = modifiedIndex >= 0 && !rows.isNull(modifiedIndex)
         val generationKnown = generationIndex >= 0 && !rows.isNull(generationIndex)
         NewlyCreatedOutputObservation(
-            displayName = if (rows.isNull(nameIndex)) null else rows.getString(nameIndex),
-            sizeBytes = reportedSize.coerceAtLeast(0L),
-            sizeKnown = reportedSize >= 0L,
+            displayName = displayName,
+            sizeBytes = observedSize?.coerceAtLeast(0L) ?: 0L,
+            sizeKnown = observedSize != null && observedSize >= 0L,
             isFile = !mimeType.isNullOrBlank(),
-            pending = if (rows.isNull(pendingIndex)) null else rows.getInt(pendingIndex) != 0,
-            directoryMatches = !rows.isNull(pathIndex) && rows.getString(pathIndex) == MEDIA_STORE_RELATIVE_PATH,
+            pending = pending,
+            directoryMatches = directoryMatches,
             // Keep the exact row's revision with the staging metadata at this handoff.
             providerIdentity = mediaStoreProviderIdentityFromMetadata(
                 id = uri.toString(),
-                sizeKnown = reportedSize >= 0L,
-                sizeBytes = reportedSize,
+                sizeKnown = reportedSize != null && reportedSize >= 0L,
+                sizeBytes = reportedSize ?: 0L,
                 modifiedKnown = modifiedKnown,
                 modifiedSeconds = if (modifiedKnown) rows.getLong(modifiedIndex) else 0L,
                 generationKnown = generationKnown,
@@ -4905,7 +5006,7 @@ private fun createMediaStoreOutputTarget(
     }
     val uri = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
         ?: throw IOException("Unable to create MediaStore recording")
-    val observation = queryCreatedMediaStoreOutput(context, uri)
+    val observation = queryCreatedMediaStoreOutput(context, uri, stagingName) { probeMediaStoreStagingSize(context, uri) }
     if (!newlyCreatedOutputMayBeWritten(stagingName, requirePending = true, observation)) {
         // The returned URI is not enough authority to truncate/write an arbitrary provider row.
         // Preserve an unproven object untouched; pending/staging naming keeps a genuine partial

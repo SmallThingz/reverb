@@ -13,6 +13,8 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.file.Files
+import java.security.MessageDigest
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -25,7 +27,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, shadows = [PlaybackSessionOsShadow::class])
 class MediaStoreStagingObservationTest {
     @Test
     @Config(sdk = [29, 35])
@@ -76,6 +78,141 @@ class MediaStoreStagingObservationTest {
         }
     }
 
+    @Test
+    fun omittedSizeAtCreationAcceptsAnEmptyReadOnlyDescriptor() = withProvider { app, provider ->
+        provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+        createTarget(app)
+        assertEquals(listOf("insert", "query", "open:r"), provider.events)
+    }
+
+    @Test
+    fun omittedSizeAtCreationRequiresPositiveEvidenceOfAnEmptyFile() {
+        for (readUnavailable in listOf(false, true)) withProvider { app, provider ->
+            val existing = byteArrayOf(4, 5, 6)
+            provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+            provider.onInsert = { provider.payload.writeBytes(existing) }
+            provider.readUnavailable = readUnavailable
+
+            assertThrows(IOException::class.java) { createTarget(app) }
+            assertEquals(listOf("insert", "query", "open:r"), provider.events)
+            assertArrayEquals(existing, provider.payload.readBytes())
+        }
+    }
+
+    @Test fun missingSizeWhileEmptyAllowsVerifiedWavPublicationOnceSizeAppears() {
+        checkWavPublication(sizeAppears = true)
+    }
+
+    @Test fun stableGenerationAndRegularDescriptorPublishAndRegisterWithPersistentlyMissingSize() {
+        checkWavPublication(sizeAppears = false)
+    }
+
+    private enum class VerificationFault { DATE_ONLY, CHANGING_GENERATION, NONREGULAR_DESCRIPTOR, FAILED_READ_CLOSE, WRONG_DIGEST }
+
+    @Test fun missingSizeRetainsPendingBytesWhenVerificationCannotProvePublication() {
+        for (fault in VerificationFault.values()) checkWavPublication(sizeAppears = false, fault = fault)
+    }
+
+    private fun checkWavPublication(sizeAppears: Boolean, fault: VerificationFault? = null) {
+        for (omitSize in listOf(false, true)) withProvider { app, provider ->
+            val sizeColumn = MediaStore.MediaColumns.SIZE
+            provider.hideSize = { !sizeAppears || provider.payload.length() == 0L }
+            provider.omitHiddenSize = omitSize
+            if (fault == VerificationFault.DATE_ONLY) provider.generation = null
+            val target = createTarget(app)
+            assertEquals(listOf("insert", "query", "open:r"), provider.events)
+            val pcm = byteArrayOf(1, 2, 3, 4)
+            val header = buildWavHeaderBytes(48_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
+            val wav = header + pcm
+            val descriptor = openWritableParcelFileDescriptor(app, target)
+            ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+                val admission = provider.events.drop(3)
+                assertTrue(admission == listOf("query", "open:r", "open:rw", "query") ||
+                    admission == listOf("query", "open:rw", "query"))
+                output.write(wav)
+                assertEquals(wav.size.toLong(), descriptor.statSize)
+                val native = requireNotNull(nativeProviderPayloadRevision(descriptor.fileDescriptor))
+                assertEquals(wav.size.toLong(), native.sizeBytes)
+            }
+            assertTrue(provider.projections.all { sizeColumn in it })
+            val sha = MessageDigest.getInstance("SHA-256")
+            if (fault == VerificationFault.CHANGING_GENERATION) {
+                provider.onReadOpen = { provider.generation = requireNotNull(provider.generation) + 1 }
+            }
+            provider.pipeReads = fault == VerificationFault.NONREGULAR_DESCRIPTOR
+            provider.failReadClose = fault == VerificationFault.FAILED_READ_CLOSE
+            val expectedPcm = if (fault == VerificationFault.WRONG_DIGEST) byteArrayOf(4, 3, 2, 1) else pcm
+            fun publish(): RecordingOutputTarget {
+                val fingerprint = verifyWavOutputTargetAndDigest(app, target, wav.size.toLong(),
+                    header, header.size.toLong(), pcm.size.toLong(), sha.digest(expectedPcm))
+                assertArrayEquals(sha.digest(wav), fingerprint.digest.sha256)
+                return finalizeOutputTarget(app, target, fingerprint)
+            }
+            if (fault == null) {
+                val opensBeforePublication = provider.events.count { it == "open:r" }
+                val published = publish()
+                assertEquals(false, published.staging)
+                assertEquals("clip.wav", published.displayName)
+                assertEquals(published.displayName, provider.name)
+                assertEquals(providerRecordingIdentity(RecordingStorageType.MEDIASTORE, provider.uri.toString(),
+                    wav.size.toLong(), requireNotNull(provider.generation)), published.publishedIdentity)
+                assertEquals(0, provider.pending)
+                if (sizeAppears) {
+                    assertEquals(3, provider.events.count { it == "open:r" } - opensBeforePublication)
+                }
+                registerPublishedWav(app, provider, published, wav.size.toLong(), sizeAppears)
+            } else {
+                assertThrows(IOException::class.java) { publish() }
+                assertEquals(1, provider.pending)
+                assertEquals(target.stagingDisplayName, provider.name)
+            }
+            assertEquals(0, provider.events.count { it == "delete" })
+            assertArrayEquals(wav, provider.payload.readBytes())
+        }
+    }
+
+    private fun registerPublishedWav(
+        app: Application,
+        provider: StagingMediaProvider,
+        published: RecordingOutputTarget,
+        byteCount: Long,
+        sizeReported: Boolean,
+    ) = runBlocking {
+        val db = RecordingDatabase.getInstance(app)
+        val dao = db.recordingDao()
+        val expectedPath = app.getDatabasePath(checkNotNull(db.databaseName)).canonicalFile
+        assertEquals(expectedPath, File(db.writableDatabase.path).canonicalFile)
+        check(dao.findById(published.id) == null)
+        try {
+            val opens = provider.events.count { it == "open:r" }
+            val recording = buildRecordingEntity(app, published, 1L, "WAV", byteCount)
+            val registered = RecordingRepository.register(app, recording)
+            assertEquals(registered, dao.findById(published.id))
+            assertEquals(byteCount, registered.sizeBytes)
+            assertEquals(published.publishedIdentity, registered.fileIdentity)
+            if (sizeReported) assertEquals(opens, provider.events.count { it == "open:r" })
+        } finally {
+            try {
+                dao.deleteById(published.id)
+            } finally {
+                RecordingDatabase.resetAfterCorruption()
+            }
+        }
+    }
+
+    @Test fun omittedSizeDoesNotTriggerAProbeForInvalidMetadata() {
+        val invalidRows: List<StagingMediaProvider.() -> Unit> = listOf(
+            { pending = 0 },
+            { relativePath = "Music/Elsewhere/" },
+        )
+        for (invalidate in invalidRows) withProvider { app, provider ->
+            provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+            provider.onInsert = { provider.invalidate() }
+            assertThrows(IOException::class.java) { createTarget(app) }
+            assertEquals(listOf("insert", "query"), provider.events)
+        }
+    }
+
     @Test fun creationRequiresAPositivelyPendingRow() = withProvider { app, provider ->
         provider.onInsert = { provider.pending = null }
         assertThrows(IOException::class.java) { createTarget(app) }
@@ -117,11 +254,14 @@ class MediaStoreStagingObservationTest {
         val app = RuntimeEnvironment.getApplication()
         val root = Files.createTempDirectory(app.cacheDir.toPath(), "media-staging-observation-").toFile()
         val provider = StagingMediaProvider(File(root, "clip.wav"))
+        val previousPath = PlaybackSessionOsShadow.targetPath
         try {
+            PlaybackSessionOsShadow.targetPath = provider.payload.absolutePath
             provider.attachInfo(app, ProviderInfo().apply { authority = "media" })
             ShadowContentResolver.registerProviderInternal("media", provider)
             body(app, provider)
         } finally {
+            PlaybackSessionOsShadow.targetPath = previousPath
             check(root.deleteRecursively())
             check(provider.descriptors.none(FileDescriptor::valid))
         }
@@ -141,8 +281,14 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
     var generation: Long? = 9L
     var modified: Long? = 100L
     var omittedColumns = emptySet<String>()
+    var hideSize: (() -> Boolean)? = null
+    var omitHiddenSize = false
+    var readUnavailable = false
     var onInsert: () -> Unit = {}
     var onOpen: () -> Unit = {}
+    var onReadOpen: () -> Unit = {}
+    var pipeReads = false
+    var failReadClose = false
 
     override fun onCreate() = true
 
@@ -162,18 +308,33 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
+        if (uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI) {
+            val args = requireNotNull(selectionArgs)
+            return MatrixCursor(requireNotNull(projection)).apply {
+                if (args.toList() == listOf(relativePath, name)) {
+                    addRow(listOf(this@StagingMediaProvider.uri.lastPathSegment!!.toLong()))
+                }
+            }
+        }
         check(uri == this.uri)
         events += "query"
         val requested = checkNotNull(projection).toList()
         projections += requested
-        val columns = requested.filterNot { it in omittedColumns }.toTypedArray()
+        val sizeHidden = hideSize?.invoke() == true
+        val columns = requested.filterNot { column ->
+            column in omittedColumns || (column == MediaStore.MediaColumns.SIZE && omitHiddenSize && sizeHidden)
+        }.toTypedArray()
         return MatrixCursor(columns).apply {
             addRow(columns.map { column ->
                 when (column) {
                     MediaStore.MediaColumns.DISPLAY_NAME -> name
                     MediaStore.MediaColumns.MIME_TYPE -> mimeType
                     MediaStore.MediaColumns.RELATIVE_PATH -> relativePath
-                    MediaStore.MediaColumns.SIZE -> reportedSize
+                    MediaStore.MediaColumns.SIZE -> when {
+                        sizeHidden -> null
+                        hideSize != null -> payload.length()
+                        else -> reportedSize
+                    }
                     MediaStore.MediaColumns.IS_PENDING -> pending
                     MediaStore.MediaColumns.GENERATION_MODIFIED -> generation
                     MediaStore.MediaColumns.DATE_MODIFIED -> modified
@@ -184,16 +345,49 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        check(uri == this.uri && mode == "rw")
+        check(uri == this.uri)
         events += "open:$mode"
-        onOpen()
-        return ParcelFileDescriptor.open(payload, ParcelFileDescriptor.MODE_READ_WRITE).also {
-            descriptors += it.fileDescriptor
+        val flags = when (mode) {
+            "r" -> {
+                if (readUnavailable) throw java.io.FileNotFoundException("Read probe unavailable")
+                onReadOpen()
+                if (pipeReads) {
+                    val (reader, writer) = ParcelFileDescriptor.createPipe()
+                    ParcelFileDescriptor.AutoCloseOutputStream(writer).use { it.write(payload.readBytes()) }
+                    descriptors += reader.fileDescriptor
+                    return reader
+                }
+                ParcelFileDescriptor.MODE_READ_ONLY
+            }
+            "rw" -> {
+                onOpen()
+                ParcelFileDescriptor.MODE_READ_WRITE
+            }
+            else -> error("Unexpected staging open mode $mode")
+        }
+        val descriptor = ParcelFileDescriptor.open(payload, flags)
+        descriptors += descriptor.fileDescriptor
+        if (mode != "r" || !failReadClose) return descriptor
+        return object : ParcelFileDescriptor(descriptor) {
+            override fun close() {
+                descriptor.close()
+                throw IOException("Staging read descriptor close failed")
+            }
         }
     }
 
     override fun getType(uri: Uri) = mimeType
-    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int =
-        error("Unexpected update")
-    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = error("Unexpected delete")
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
+        check(uri == this.uri && pending == 1)
+        val row = requireNotNull(values)
+        check(row.getAsInteger(MediaStore.MediaColumns.IS_PENDING) == 0)
+        name = requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME))
+        pending = 0
+        generation = generation?.plus(1L)
+        return 1
+    }
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+        events += "delete"
+        error("Unexpected delete")
+    }
 }

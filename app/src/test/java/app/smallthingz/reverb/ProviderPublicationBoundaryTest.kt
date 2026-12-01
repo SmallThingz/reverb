@@ -1087,6 +1087,53 @@ class ProviderPublicationBoundaryTest {
         }
     }
 
+    @Test fun trackedPendingWavWithMissingCollectionSizePublishesFromVerifiedItem() =
+        scanTrackedPendingWav(changeBytes = false)
+
+    @Test fun trackedPendingWavWithMissingCollectionSizePreservesMismatchedItem() =
+        scanTrackedPendingWav(changeBytes = true)
+
+    private fun scanTrackedPendingWav(changeBytes: Boolean) = runBlocking {
+        fixture(trackedListing = true) { app, provider, target, _, bytes, dao ->
+            provider.pendingAfterUpdate = 0
+            val stagingName = provider.name
+            val markerKey = PrefKey.VERIFIED_EXPORT_STAGING.name
+            val preferences = getRecorderPreferences(app)
+            val markers = preferences.getStringSet(markerKey, emptySet())!!.toSet()
+            val expectedBytes = bytes.clone()
+            if (changeBytes) {
+                expectedBytes[44] = 42
+                provider.payload.writeBytes(expectedBytes)
+            }
+            provider.trace.clear()
+            val listed = listOutputDirectoryRecordings(app, treeUri = null)
+            assertTrue(provider.trace.contains("list:without-size"))
+            assertTrue(provider.trace.contains("open:r"))
+            if (changeBytes) {
+                assertTrue(listed.isEmpty())
+                assertTrue(provider.updates.isEmpty())
+                assertEquals(stagingName, provider.name)
+                assertEquals(1, provider.pending)
+                assertEquals(markers, preferences.getStringSet(markerKey, emptySet()))
+                assertNull(dao.findById(target.id))
+            } else {
+                val row = listed.single()
+                assertEquals(target.id, row.id)
+                assertEquals(target.displayName, row.displayName)
+                assertEquals(2L, row.durationMillis)
+                assertEquals(bytes.size.toLong(), row.sizeBytes)
+                assertEquals(providerIdentity(requireNotNull(target.uri), bytes.size.toLong(), provider.generation),
+                    row.fileIdentity)
+                val update = provider.updates.single()
+                assertEquals(target.displayName, update.getAsString(MediaStore.MediaColumns.DISPLAY_NAME))
+                assertEquals(0, update.getAsInteger(MediaStore.MediaColumns.IS_PENDING))
+                val ownedMarker = markers.single { decodeVerifiedExportStagingRecord(it)?.id == target.id }
+                assertEquals(markers - ownedMarker, preferences.getStringSet(markerKey, emptySet()))
+            }
+            assertArrayEquals(expectedBytes, provider.payload.readBytes())
+        }
+    }
+
     @Test fun publicationRecoveryRejectsChangedBytes() = rejectedPublicationRecovery("bytes")
     @Test fun publicationRecoveryRejectsChangedName() = rejectedPublicationRecovery("name")
     @Test fun publicationRecoveryRejectsDifferentRowWithSameBytes() = rejectedPublicationRecovery("row")
@@ -1130,16 +1177,21 @@ class ProviderPublicationBoundaryTest {
             .encodeToString(uri.toString().toByteArray(Charsets.UTF_8)) + ":$size:$generation"
 
     private suspend fun fixture(expectedDeletes: Int = 0, initialReportedSize: Long? = null,
+        trackedListing: Boolean = false,
         body: suspend (Application, PublicationMediaProvider, RecordingOutputTarget,
         StableOutputFingerprint, ByteArray, RecordingDao) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
         val directory = File(app.cacheDir, "publication-boundary-${java.util.UUID.randomUUID()}")
         check(directory.mkdir())
-        val bytes = wav()
+        val bytes = wav(sampleRate = if (trackedListing) 1000 else 8000)
         val payload = File(directory, "owned.wav").apply { writeBytes(bytes) }
         val sentinel = File(directory, "unrelated.bin").apply { writeBytes(byteArrayOf(9, 8, 7, 6)) }
         val sentinelBytes = sentinel.readBytes()
         val provider = PublicationMediaProvider(payload).apply { reportedSize = initialReportedSize }
+        if (trackedListing) {
+            provider.listWithoutSize = true
+            provider.name = stagingOutputName("clip.wav", "token", "previous-session", StagingOutputKind.EXPORT_TRACKED)
+        }
         val previousShadowPath = PlaybackSessionOsShadow.targetPath
         val uri = Uri.parse("content://media/external/audio/media/730031")
         val preferences = getRecorderPreferences(app)
@@ -1217,10 +1269,10 @@ class ProviderPublicationBoundaryTest {
         }
     }
 
-    private fun wav(): ByteArray = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).apply {
+    private fun wav(sampleRate: Int): ByteArray = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).apply {
         put("RIFF".toByteArray(Charsets.US_ASCII)); putInt(40)
         put("WAVEfmt ".toByteArray(Charsets.US_ASCII)); putInt(16)
-        putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
+        putShort(1); putShort(1); putInt(sampleRate); putInt(sampleRate * 2); putShort(2); putShort(16)
         put("data".toByteArray(Charsets.US_ASCII)); putInt(4); putShort(123); putShort(-321)
     }.array()
 }
@@ -1230,6 +1282,7 @@ class ProviderPublicationBoundaryTest {
  * this provider before each fixture uses it. The retired provider is never accessed after cleanup.
  */
 private class PublicationMediaProvider(val payload: File) : ContentProvider() {
+    var listWithoutSize = false
     var ownerPackage: String? = null
     var name = ".reverb-export-publication.wav"
     var pending: Int? = 1
@@ -1271,13 +1324,20 @@ private class PublicationMediaProvider(val payload: File) : ContentProvider() {
         selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
         if (queryUnavailable) { trace += "query:unavailable"; return null }
         trace += "query"
-        val columns = requireNotNull(projection)
+        val listing = listWithoutSize && uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI &&
+            selection == "${MediaStore.MediaColumns.RELATIVE_PATH}=?"
+        val columns = if (listing) {
+            assertArrayEquals(arrayOf("Music/Reverb/"), selectionArgs)
+            trace += "list:without-size"
+            requireNotNull(projection).filter { it != MediaStore.MediaColumns.SIZE }.toTypedArray()
+        } else requireNotNull(projection)
         val cursor = MatrixCursor(columns)
-        if (uri.lastPathSegment == "730031" || (alternateRowAvailable && uri.lastPathSegment == "730033")) {
+        if (listing || uri.lastPathSegment == "730031" || (alternateRowAvailable && uri.lastPathSegment == "730033")) {
             if (missing) { trace += "query:missing"; cursors += cursor; return cursor }
             val values: Map<String, Any?> = mapOf(
                 MediaStore.MediaColumns.OWNER_PACKAGE_NAME to ownerPackage,
-                MediaStore.MediaColumns._ID to uri.lastPathSegment!!.toLong(),
+                MediaStore.MediaColumns._ID to if (listing) 730031L else uri.lastPathSegment!!.toLong(),
+                MediaStore.MediaColumns.MIME_TYPE to "audio/wav",
                 MediaStore.MediaColumns.DISPLAY_NAME to name,
                 MediaStore.MediaColumns.SIZE to (reportedSize ?: payload.length()),
                 MediaStore.MediaColumns.DATE_MODIFIED to 100L,

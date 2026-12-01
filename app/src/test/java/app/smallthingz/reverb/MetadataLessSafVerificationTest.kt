@@ -19,6 +19,7 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -46,6 +47,18 @@ class MetadataLessSafVerificationTest {
         assertEquals(f.wav.size.toLong(), verified.digest.byteCount)
         assertArrayEquals(digest(f.wav), verified.digest.sha256)
         f.assertNoReusableDigest(initial, current)
+    }
+
+    @Test fun omittedMetadataColumnsAllowVerifiedReadAndCreationRecoveryListing() = withWavFixture { f ->
+        f.provider.omitOptionalColumns = true
+        val verified = f.verify {}
+        assertArrayEquals(digest(f.wav), verified.digest.sha256)
+        assertEquals(f.nativeIdentity().encode(), verified.providerIdentity)
+        val present = stagingOutputName("clip.wav", "fixture", kind = StagingOutputKind.EXPORT_TRACKED)
+        f.provider.displayName = present
+        assertFalse(durableSaveCreationAttemptIsAbsent(f.context, f.target.directoryId, present))
+        val missing = stagingOutputName("missing.wav", "fixture", kind = StagingOutputKind.EXPORT_TRACKED)
+        assertTrue(durableSaveCreationAttemptIsAbsent(f.context, f.target.directoryId, missing))
     }
 
     @Test fun wavVerificationRejectsSameBytesFromReplacementInodeAfterRead() = withWavFixture { f ->
@@ -97,8 +110,8 @@ class MetadataLessSafVerificationTest {
     }
 
     private class WavFixture(
-        private val context: Context,
-        private val target: RecordingOutputTarget,
+        val context: Context,
+        val target: RecordingOutputTarget,
         val provider: MetadataLessSafVerificationProvider,
         private val prefix: ByteArray,
         private val pcm: ByteArray,
@@ -143,19 +156,25 @@ class MetadataLessSafVerificationTest {
 private fun digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
 private class MetadataLessSafVerificationProvider(private val item: Uri, var payload: Path) : ContentProvider() {
+    var displayName = "staged.wav"
+    var omitOptionalColumns = false
     val descriptors = mutableListOf<FileDescriptor>()
 
     override fun onCreate() = true
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
-        check(uri == item)
-        val columns = checkNotNull(projection)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(item, DocumentsContract.getTreeDocumentId(item))
+        check(uri == item || uri == children)
+        val columns = checkNotNull(projection).filterNot {
+            omitOptionalColumns && (it == DocumentsContract.Document.COLUMN_SIZE ||
+                it == DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        }.toTypedArray()
         return MatrixCursor(columns).apply {
             addRow(columns.map { column ->
                 when (column) {
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID -> DocumentsContract.getDocumentId(item)
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME -> "staged.wav"
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME -> displayName
                     DocumentsContract.Document.COLUMN_MIME_TYPE -> "audio/wav"
                     DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED -> null
                     else -> error("Unexpected document column $column")
