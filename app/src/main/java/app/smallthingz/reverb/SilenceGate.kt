@@ -692,8 +692,8 @@ internal class SilenceGateStream(
     fun accept(bytes: ByteArray, offset: Int, count: Int, coalesceKeptHops: Boolean = false) {
         check(!finished && !failed)
         require(offset >= 0 && count >= 0 && offset <= bytes.size - count && count % spectrum.frameBytes == 0)
-        // A packet no longer than one hop can emit at most one hop. Deliver it directly.
-        val runLimit = if (coalesceKeptHops && count > hopBytes) {
+        // Two emissions need a full window plus another hop, including carried frames.
+        val runLimit = if (coalesceKeptHops && count >= (spectrum.size + spectrum.hop - frames) * spectrum.frameBytes) {
             minOf(count.toLong() + hopBytes, keptRunCapacity.toLong()).toInt()
         } else 0
         var cursor = offset

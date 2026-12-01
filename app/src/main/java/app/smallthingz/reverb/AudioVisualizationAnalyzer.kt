@@ -19,7 +19,6 @@ import kotlin.math.sqrt
 internal class AudioVisualizationAnalyzer {
     private val real = FloatArray(FFT_SIZE)
     private val imaginary = FloatArray(FFT_SIZE)
-    private val shapeBins = FloatArray(OUTPUT_BINS)
     private val waveformSums = FloatArray(OUTPUT_BINS)
     private val waveformCounts = IntArray(OUTPUT_BINS)
     private val window = FloatArray(FFT_SIZE) { index ->
@@ -79,7 +78,6 @@ internal class AudioVisualizationAnalyzer {
     fun reset() {
         real.fill(0f)
         imaginary.fill(0f)
-        shapeBins.fill(0f)
         waveformSums.fill(0f)
         waveformCounts.fill(0)
         smoothedActivity = 0f
@@ -188,8 +186,6 @@ internal class AudioVisualizationAnalyzer {
             }
         }
 
-        runFft()
-
         val rms = sqrt(max(sumSquares, rightSumSquares) / availableFrames).toFloat()
         val seconds = availableFrames.toDouble() / rate
         val activityGate = noiseFloor * ACTIVITY_NOISE_MULTIPLIER + ABSOLUTE_ACTIVITY_GATE
@@ -210,6 +206,8 @@ internal class AudioVisualizationAnalyzer {
         val tailPower = if (rightDominant) rightSumSquares - prefixRightPower else sumSquares - prefixLeftPower
         val tailRms = sqrt(tailPower / (availableFrames - firstFftFrame)).toFloat()
         val aboveGate = rms > activityGate
+        // Below the gate the noise-floor update uses RMS alone and every output band is zero.
+        if (aboveGate) runFft()
         if (aboveGate && tailRms >= rms * 0.75f && hasDiffuseSpectrum(fftFrameCount, rightFilterActive, rightDominant)) {
             // One tail FFT is one observation even after a very long read.
             backgroundSeconds = minOf(0.12, backgroundSeconds + minOf(seconds, 0.02))
@@ -227,6 +225,19 @@ internal class AudioVisualizationAnalyzer {
         val response = (1.0 - exp(-seconds / timeConstant)).toFloat()
         smoothedActivity += (targetActivity - smoothedActivity) * response
 
+        val bins = FloatArray(OUTPUT_BINS)
+        if (targetActivity > 0f) fillShapeBins(bins, spectralRate)
+        return ReverbService.VisualizationFrame(
+            activity = smoothedActivity,
+            bins = bins,
+            silenceSuppressed = silenceSuppressed,
+            bufferSlot = bufferSlot,
+            captureCommandGeneration = captureCommandGeneration,
+            captureContinuityGeneration = captureContinuityGeneration,
+        )
+    }
+
+    private fun fillShapeBins(shapeBins: FloatArray, spectralRate: Int) {
         val fractionalMaxBin = ((FFT_SIZE / 2 - 1) * SPECTRUM_FRACTION).toInt()
         val speechMaxBin = (SPEECH_MAX_HZ * FFT_SIZE / spectralRate).coerceAtLeast(2)
         val maxSourceBin = minOf(fractionalMaxBin, speechMaxBin).coerceAtLeast(2)
@@ -256,19 +267,9 @@ internal class AudioVisualizationAnalyzer {
             strongest = max(strongest, shape)
         }
         for (index in shapeBins.indices) {
-            shapeBins[index] = if (targetActivity > 0f && strongest > 0f) shapeBins[index] / strongest else 0f
+            shapeBins[index] = if (strongest > 0f) shapeBins[index] / strongest else 0f
         }
-
-        return ReverbService.VisualizationFrame(
-            activity = smoothedActivity,
-            bins = shapeBins.copyOf(),
-            silenceSuppressed = silenceSuppressed,
-            bufferSlot = bufferSlot,
-            captureCommandGeneration = captureCommandGeneration,
-            captureContinuityGeneration = captureContinuityGeneration,
-        )
     }
-
 
     private fun hasDiffuseSpectrum(frames: Int, stereo: Boolean, right: Boolean): Boolean {
         // Three bins cover the main Hann lobe at full resolution. Short windows

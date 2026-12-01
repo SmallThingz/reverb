@@ -83,6 +83,18 @@ internal interface LibraryInlineExpansionLease {
     fun closePresentation()
 }
 
+private val singleRowEdges = NativeGroupEdges(first = true, last = true)
+private val firstRowEdges = NativeGroupEdges(first = true, last = false)
+private val middleRowEdges = NativeGroupEdges(first = false, last = false)
+private val lastRowEdges = NativeGroupEdges(first = false, last = true)
+
+private fun libraryRowEdges(first: Boolean, last: Boolean): NativeGroupEdges = when {
+    first && last -> singleRowEdges
+    first -> firstRowEdges
+    last -> lastRowEdges
+    else -> middleRowEdges
+}
+
 /**
  * Native counterpart of FilesScreen's populated LazyColumn only. Parent retains its released top
  * bar, loading/empty/error branches, refresh/edge-dismiss, snackbar/Undo, dialogs and controllers.
@@ -569,13 +581,13 @@ internal class ReverbLibraryListView(
             return when (item) {
                 is LibraryListItem.Header -> Entry(key, id, header = item.dateLabel)
                 is LibraryListItem.Pending -> Entry(key, id, pendingSave = item.save,
-                    edges = NativeGroupEdges(
+                    edges = libraryRowEdges(
                         first = items.getOrNull(index - 1) !is LibraryListItem.Pending,
                         last = items.getOrNull(index + 1) !is LibraryListItem.Pending))
                 is LibraryListItem.SaveRecoveryStatus -> Entry(key, id, header = item.message, alwaysCompactHeader = true)
                 LibraryListItem.RetryFailedSaves -> Entry(key, id, retryFailedSaves = true)
                 is LibraryListItem.Recording -> Entry(key, id, recording = item.recording,
-                    edges = NativeGroupEdges(
+                    edges = libraryRowEdges(
                         first = items.getOrNull(index - 1) !is LibraryListItem.Recording,
                         last = items.getOrNull(index + 1) !is LibraryListItem.Recording))
             }
