@@ -29,6 +29,37 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToLong
 
+/** Sequential chunk IDs share one occupancy word. Sparse recovered IDs allocate only occupied words. */
+internal class LiveChunkIds {
+    private val words = HashMap<UInt, Long>()
+
+    operator fun contains(id: UInt): Boolean {
+        val word = words[id shr 6] ?: return false
+        return word and bit(id) != 0L
+    }
+
+    fun add(id: UInt): Boolean {
+        val key = id shr 6
+        val word = words[key] ?: 0L
+        val mask = bit(id)
+        if (word and mask != 0L) return false
+        words[key] = word or mask
+        return true
+    }
+
+    fun remove(id: UInt): Boolean {
+        val key = id shr 6
+        val word = words[key] ?: return false
+        val mask = bit(id)
+        if (word and mask == 0L) return false
+        val remaining = word and mask.inv()
+        if (remaining == 0L) words.remove(key) else words[key] = remaining
+        return true
+    }
+
+    private fun bit(id: UInt): Long = 1L shl (id.toInt() and 63)
+}
+
 internal fun normalizeRetentionValue(
     retentionMode: RetentionMode,
     requestedRetentionValue: Long,
@@ -285,7 +316,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private val retiredDirectory = File(rootDirectory, "retired")
 
     private val chunks = ArrayDeque<ChunkRecord>()
-    private val liveChunkIds = HashSet<UInt>()
+    private val liveChunkIds = LiveChunkIds()
     private val retiredById = HashMap<UInt, ChunkRecord>()
     // Only unleased retirees are eligible. Keep this subset at ownership transitions so
     // each maintenance pass does not rescan all the retirees pinned by a history lease.

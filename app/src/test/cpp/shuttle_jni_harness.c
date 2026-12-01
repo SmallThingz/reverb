@@ -262,9 +262,11 @@ static jfloatArray invoke(FakeArray *input, jint first, jint source_frames, jint
     if (result != NULL) {
         expect(mock.byte_copies == 1, "successful_filter_copies_pcm_once");
         jsize length = sample_frames * channels;
-        expect(!mock.pending && mock.result_allocations == 1 && mock.result_writes == 1 &&
-               ((FakeArray *)result)->length == length && mock.result_write_start == 0 &&
-               mock.result_write_length == length, "filter_allocates_and_writes_exact_sample_prefix");
+        int last_block = (sample_frames - 1) / SHUTTLE_OUTPUT_BLOCK_FRAMES;
+        int last_start = last_block * SHUTTLE_OUTPUT_BLOCK_FRAMES * channels;
+        expect(!mock.pending && mock.result_allocations == 1 && mock.result_writes == last_block + 1 &&
+               ((FakeArray *)result)->length == length && mock.result_write_start == last_start &&
+               mock.result_write_length == length - last_start, "filter_allocates_and_writes_exact_sample_prefix");
     }
     return result;
 }
@@ -314,7 +316,33 @@ static jlong expect_new_owner(FakeArray *table, jobject checkpoint, const char *
     return handle;
 }
 
+static int stereo_signal(int frame, int channel) {
+    return channel ? (frame * 431 % 57001) - 28000 : (frame * 977 % 61001) - 30000;
+}
+
+/* Scalar convolution directly over the fixture signal, independent of native PCM
+   decoding, phase caching, output blocking and the production kernel helper. */
+static float scalar_boundary_sample(int frame, int channel, int reverse, const float *table) {
+    const double step = 2442.0 / 2304.0;
+    const double cutoff = 0.9 / step;
+    double position = frame * 2442.0 / 2304.0;
+    int center = (int)floor(position);
+    int reach = (int)ceil(32.0 / cutoff);
+    double sum = 0.0, normalization = 0.0;
+    for (int index = center - reach; index <= center + reach; ++index) {
+        double coordinate = fabs(index - position) * cutoff * 1024.0;
+        if (coordinate >= 32768.0) continue;
+        int bin = (int)coordinate;
+        double weight = table[bin] + (coordinate - bin) * (table[bin + 1] - table[bin]);
+        int clamped = index < 0 ? 0 : index > 2442 ? 2442 : index;
+        sum += weight * stereo_signal(reverse ? 2442 - clamped : clamped, channel);
+        normalization += weight;
+    }
+    return (float)(sum / normalization);
+}
+
 int main(void) {
+    expect(sizeof(((ShuttleScratch *)0)->output) == 18440, "output_scratch_within_one_stereo_grain");
     enum { TABLE_COUNT = 32769 };
     jfloat *table_values = malloc(TABLE_COUNT * sizeof(*table_values));
     if (table_values == NULL) return 2;
@@ -445,14 +473,44 @@ int main(void) {
     for (int i = 0; max_ok && i < samples->length; i += 2)
         max_ok &= near(samples->result[i], 17.0f, 0.02f) && near(samples->result[i + 1], -22.0f, 0.02f);
     expect(max_ok, "maximum_source_step6_full_output_is_bounded_and_constant");
+    expect(mock.result_allocations == 1 && mock.result_writes == 1, "ordinary_grain_uses_one_bulk_write");
+    for (int frame = 0; frame < max_frames; ++frame) {
+        put_pcm16(max_pcm, frame, 0, 2, frame);
+        put_pcm16(max_pcm, frame, 1, 2, -frame);
+    }
     reset_mock();
     output = invoke(&max_input, 0, max_frames, 2, JNI_FALSE, max_frames, max_frames,
                     1.0, handle, checkpoint);
     samples = (FakeArray *)output;
     max_ok = samples != NULL && samples->length == max_frames * 2;
     for (int i = 0; max_ok && i < samples->length; i += 2)
-        max_ok &= samples->result[i] == 17.0f && samples->result[i + 1] == -22.0f;
+        max_ok &= samples->result[i] == i / 2 && samples->result[i + 1] == -(i / 2);
     expect(max_ok, "maximum_source_and_output_count_step1_are_bounded");
+
+    for (int frame = 0; frame < max_frames; ++frame)
+        for (int channel = 0; channel < 2; ++channel)
+            put_pcm16(max_pcm, frame, channel, 2, stereo_signal(frame, channel));
+    for (int reverse = 0; reverse <= 1; ++reverse) {
+        reset_mock();
+        samples = (FakeArray *)invoke(&max_input, 0, 2443, 2, reverse, 2305, 2305,
+                                      2442.0 / 2304.0, handle, checkpoint);
+        int matches = samples != NULL && samples->length == 4610 && mock.result_writes == 1;
+        for (int frame = 0; matches && frame < 2305; ++frame)
+            for (int channel = 0; channel < 2; ++channel)
+                matches &= samples->result[2 * frame + channel] ==
+                           scalar_boundary_sample(frame, channel, reverse, table_values);
+        expect(matches, reverse ? "96khz_reverse_matches_scalar_in_one_write" :
+                                  "96khz_forward_matches_scalar_in_one_write");
+    }
+
+    reset_mock();
+    /* Initial admission, frame zero, then every 128 frames. Frame 2432 is the
+       first checkpoint after the write at frame 2305. */
+    mock.fail_callback_at = 2 + 2432 / 128;
+    output = invoke(&max_input, 0, 5001, 2, JNI_FALSE, 2501, 2501, 2.0, handle, checkpoint);
+    expect(output == NULL && has_exception("CallbackFailure") && mock.result_allocations == 1 &&
+           mock.result_writes == 1 && mock.result_write_start == 0 && mock.result_write_length == 4610,
+           "nonunity_cancellation_after_first_block_discards_partial_result");
 
     /* Representatives from each invalid geometry/bounds partition reject before work. */
     expect_rejected("rejects_null_input_before_work", NULL, 0, 1, 1, 1, 1, 1.0, handle, checkpoint);

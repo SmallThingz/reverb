@@ -15,13 +15,15 @@ _Static_assert(sizeof(intptr_t) <= sizeof(jlong), "Shuttle FIR handle must fit i
 #define SHUTTLE_MAX_CHANNELS 2
 #define SHUTTLE_MAX_RADIUS 214
 #define SHUTTLE_TABLE_COUNT 32769
+/* A 24 ms grain at 96 kHz including endpoint rounding. Larger JNI requests flush in blocks. */
+#define SHUTTLE_OUTPUT_BLOCK_FRAMES 2305
 #define SHUTTLE_TILE_FRAMES 128
 
 typedef struct {
     uint8_t pcm[SHUTTLE_MAX_SOURCE_FRAMES * SHUTTLE_MAX_CHANNELS * 2];
     float table[SHUTTLE_TABLE_COUNT];
     double weights[SHUTTLE_MAX_RADIUS * 2 + 1];
-    float output[SHUTTLE_MAX_SOURCE_FRAMES * SHUTTLE_MAX_CHANNELS];
+    float output[SHUTTLE_OUTPUT_BLOCK_FRAMES * SHUTTLE_MAX_CHANNELS];
 } ShuttleScratch;
 
 static void throw_named(JNIEnv *env, const char *name, const char *message) {
@@ -124,8 +126,20 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
     double cutoff = radius > 0 ? 0.9 / source_step : 1.0;
     double previous_fraction = NAN;
     double weight_sum = 1.0;
+    jfloatArray result = NULL;
+    int block_start = 0;
     for (int frame = 0; frame < sample_frames; ++frame) {
         if (frame % SHUTTLE_TILE_FRAMES == 0 && !admitted(env, checkpoint, run)) return NULL;
+        if (frame - block_start == SHUTTLE_OUTPUT_BLOCK_FRAMES) {
+            if (result == NULL) {
+                result = (*env)->NewFloatArray(env, sample_frames * channels);
+                if (result == NULL) return NULL;
+            }
+            (*env)->SetFloatArrayRegion(env, result, block_start * channels,
+                    SHUTTLE_OUTPUT_BLOCK_FRAMES * channels, scratch->output);
+            if ((*env)->ExceptionCheck(env)) return NULL;
+            block_start = frame;
+        }
         /* Prefix length never changes full-grain output geometry or source endpoint support. */
         double position = output_frames == 1 ? (double)(source_frames / 2) :
                 (double)frame * (double)(source_frames - 1) / (double)(output_frames - 1);
@@ -140,7 +154,7 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
             for (int channel = 0; channel < channels; ++channel) {
                 float first = read_pcm(scratch, base, channel, source_frames, channels, reverse);
                 float next = read_pcm(scratch, second, channel, source_frames, channels, reverse);
-                scratch->output[frame * channels + channel] =
+                scratch->output[(frame - block_start) * channels + channel] =
                         first + (next - first) * (float)fraction;
             }
             continue;
@@ -166,12 +180,15 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
             }
         }
         for (int channel = 0; channel < channels; ++channel) {
-            scratch->output[frame * channels + channel] = (float)(sums[channel] / weight_sum);
+            scratch->output[(frame - block_start) * channels + channel] = (float)(sums[channel] / weight_sum);
         }
     }
     if (!admitted(env, checkpoint, run)) return NULL;
-    jfloatArray result = (*env)->NewFloatArray(env, sample_frames * channels);
-    if (result == NULL) return NULL;
-    (*env)->SetFloatArrayRegion(env, result, 0, sample_frames * channels, scratch->output);
+    if (result == NULL) {
+        result = (*env)->NewFloatArray(env, sample_frames * channels);
+        if (result == NULL) return NULL;
+    }
+    (*env)->SetFloatArrayRegion(env, result, block_start * channels,
+            (sample_frames - block_start) * channels, scratch->output);
     return (*env)->ExceptionCheck(env) ? NULL : result;
 }

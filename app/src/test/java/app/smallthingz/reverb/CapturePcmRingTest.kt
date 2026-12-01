@@ -17,6 +17,24 @@ class CapturePcmRingTest {
         return ByteArray(packet.byteCount).also { q.transferToWriter(packet, it); q.completePacket(packet) }
     }
 
+    @Test fun fullBacklogUsesPreparedBackingThroughExhaustionAndDrain() {
+        val q = CapturePcmRing(CapturePcmBudget(2, 8, 26, 8))
+        val field = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }
+        val prepared = field.get(q) as ByteArray
+        assertEquals(26, prepared.size)
+        val packets = listOf(6, 8, 8, 4).mapIndexed { index, count ->
+            ByteArray(count) { (index * 8 + it).toByte() }.also {
+                append(q, it)
+                assertSame(prepared, field.get(q))
+            }
+        }
+        assertNull(q.reserve(identity(), 8))
+        assertEquals(CapturePcmRing.Terminal.EXHAUSTED, q.status().terminal)
+        packets.forEach { assertArrayEquals(it, consume(q)) }
+        assertTrue(q.isDrained())
+        assertSame(prepared, field.get(q))
+    }
+
     @Test fun writerOwnedPrefixAndWrappedPacketsKeepTheirBytes() {
         val q = ring()
         append(q, ByteArray(8) { 1 })
