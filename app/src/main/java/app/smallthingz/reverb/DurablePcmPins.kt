@@ -722,6 +722,8 @@ internal object DurablePcmPins {
                 !descriptorMatches(identity, input.fd)) throw IOException("PCM reference proof mismatch")
         }
     }
+    internal fun trimSourcePathCache() = sourcePaths.trim()
+
     internal fun checkedSourcePath(path: String): File = sourcePaths.resolve(path)
 
     private fun validateSourcePath(path: String): File {
@@ -791,17 +793,31 @@ internal class BoundedSourcePathSyntaxCache(
 ) {
     init { require(maxEntries > 0 && maxPathBytes > 0) }
     private val lock = Any()
-    private val paths = LinkedHashMap<String, File>(16, 0.75f, true)
+    private var paths = LinkedHashMap<String, File>(16, 0.75f, true)
     private var retainedPathBytes = 0L
 
+    private var trimGeneration = 0L
+
+    fun trim() = synchronized(lock) {
+        // Drop the table itself. Clearing all entries would retain its high-water capacity.
+        if (paths.isNotEmpty()) paths = LinkedHashMap(16, 0.75f, true)
+        retainedPathBytes = 0
+        trimGeneration++
+        Unit
+    }
+
     fun resolve(path: String): File {
-        synchronized(lock) { paths[path]?.let { return it } }
+        val generation = synchronized(lock) {
+            paths[path]?.let { return it }
+            trimGeneration
+        }
         // No normalization, callbacks, storage observations or mutation-lock acquisition
         // run while holding the cache lock.
         val file = validate(path)
         val bytes = retainedBytes(path, file)
         if (bytes > maxPathBytes) return file
         return synchronized(lock) {
+            if (generation != trimGeneration) return@synchronized file
             paths[path]?.let { return@synchronized it }
             while (paths.size >= maxEntries || retainedPathBytes > maxPathBytes - bytes) {
                 val iterator = paths.entries.iterator()

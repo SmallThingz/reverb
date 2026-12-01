@@ -132,7 +132,7 @@ object RecordingRepository {
         // change belongs to its next refresh, not a different failure classification mid-scan.
         val configuredTreeUri = getConfiguredExportTreeUri(context)
         val configuredDirectoryId = getOutputDirectoryId(context, configuredTreeUri)
-        val observedWaveformRevisions = mutableMapOf<String, String>()
+        val observedWaveformRevisions = if (includeWaveforms) mutableMapOf<String, String>() else null
         val directoryReads = syncRecoverableDirectories(context, configuredTreeUri, observedWaveformRevisions)
         // A failed whole-directory read cannot grant individual missing probes authority to
         // forget that directory's known rows. Successful scopes already reconciled their rows.
@@ -149,7 +149,7 @@ object RecordingRepository {
             pending,
             pendingOutputCleanupIds(context),
         ))
-        if (!includeWaveforms) return visible
+        if (observedWaveformRevisions == null) return visible
         return visible.map { recording ->
             if ((recording.waveformData.isNotEmpty() || recording.waveformRevision.isNotEmpty()) &&
                 observedWaveformRevisions[recording.id] != recording.waveformRevision
@@ -1130,7 +1130,7 @@ object RecordingRepository {
     private suspend fun syncRecoverableDirectories(
         context: Context,
         configuredTreeUri: Uri?,
-        observedWaveformRevisions: MutableMap<String, String>,
+        observedWaveformRevisions: MutableMap<String, String>?,
     ): Map<String, Boolean> {
         runCatching { recoverPendingFileCopyPublications(context) }
             .onFailure { Log.w("RecordingRepository", "Unable to recover FILE copy publications", it) }
@@ -1244,7 +1244,7 @@ object RecordingRepository {
     private suspend fun syncObservedDirectory(
         context: Context,
         directoryId: String,
-        observedWaveformRevisions: MutableMap<String, String>,
+        observedWaveformRevisions: MutableMap<String, String>?,
         scan: (Map<String, RecordingEntity>) -> List<RecordingEntity>,
     ): Boolean = try {
         val dao = dao(context)
@@ -1263,7 +1263,7 @@ object RecordingRepository {
         val importedIds = HashSet<String>(imported.size)
         val updates = ArrayList<RecordingEntity>()
         // Publish proof only after this entire directory reconciliation succeeds.
-        val directoryWaveformRevisions = mutableMapOf<String, String>()
+        val directoryWaveformRevisions = observedWaveformRevisions?.let { mutableMapOf<String, String>() }
         imported.forEach { observed ->
             val merged = mergeObservedRecording(existingById[observed.id], observed, nowMillis)
             importedIds += merged.id
@@ -1294,7 +1294,7 @@ object RecordingRepository {
                 }
             }
         } else dao.applyChanges(updates, emptyList())
-        observedWaveformRevisions.putAll(directoryWaveformRevisions)
+        if (directoryWaveformRevisions != null) observedWaveformRevisions.putAll(directoryWaveformRevisions)
         true
     } catch (error: Exception) {
         // A changed publication revision is an uncertain scan, never an empty directory.
@@ -1307,7 +1307,7 @@ object RecordingRepository {
         context: Context,
         recording: RecordingEntity,
         nowMillis: Long,
-        observedWaveformRevisions: MutableMap<String, String>,
+        observedWaveformRevisions: MutableMap<String, String>?,
     ): RecordingEntity = when (selectedRecordingAssetState(context, recording)) {
         RecordingAssetState.PRESENT -> markRecordingPresent(recording, nowMillis).also {
             recordObservedWaveformRevision(it, observedWaveformRevisions)
@@ -1319,7 +1319,7 @@ object RecordingRepository {
     private suspend fun updateMissingStatesLocked(
         context: Context,
         skipDirectoryIds: Set<String>,
-        observedWaveformRevisions: MutableMap<String, String>,
+        observedWaveformRevisions: MutableMap<String, String>?,
     ) {
         val dao = dao(context)
         val unreconciled = dao.listOutsideDirectories(skipDirectoryIds)
@@ -1334,8 +1334,9 @@ object RecordingRepository {
 
     private fun recordObservedWaveformRevision(
         recording: RecordingEntity,
-        observedWaveformRevisions: MutableMap<String, String>,
+        observedWaveformRevisions: MutableMap<String, String>?,
     ) {
+        if (observedWaveformRevisions == null) return
         if (recording.waveformData.isEmpty() && recording.waveformRevision.isEmpty()) return
         val revision = recordingWaveformRevision(recording)
         if (revision.isNotEmpty()) observedWaveformRevisions[recording.id] = revision

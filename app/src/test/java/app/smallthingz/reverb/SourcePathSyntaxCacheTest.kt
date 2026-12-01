@@ -81,7 +81,7 @@ class SourcePathSyntaxCacheTest {
     }
 
     @Test
-    fun slowValidationDoesNotHoldCacheLockOrBlockAnotherPath() {
+    fun trimDropsWarmPathsWhileSlowValidationFinishesOutsideTheCacheLock() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val calls = AtomicInteger()
@@ -99,10 +99,14 @@ class SourcePathSyntaxCacheTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             val fast = workers.submit<File> { cache.resolve("/fast") }
             assertEquals("/fast", fast.get(5, TimeUnit.SECONDS).path)
+            cache.trim()
             assertEquals(1L, release.count)
             release.countDown()
             assertEquals("/slow", slow.get(5, TimeUnit.SECONDS).path)
             assertEquals(2, calls.get())
+            assertSame(cache.resolve("/fast"), cache.resolve("/fast"))
+            cache.resolve("/slow")
+            assertEquals(4, calls.get())
         } finally {
             release.countDown()
             workers.shutdownNow()

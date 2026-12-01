@@ -382,7 +382,13 @@ class SafRepositoryReconciliationTest {
         }
     }
 
-    @Test fun failedSecondaryDirectoryHidesWaveformUntilTheSameRecordingIsObservedAgain() = runBlocking {
+    @Test fun failedSecondaryDirectoryHidesWaveformUntilTheSameRecordingIsObservedAgain() =
+        verifyWaveformObservation(refreshMetadataFirst = false)
+
+    @Test fun metadataRefreshPreservesCacheAcrossFailedAndRecoveredLibraryObservation() =
+        verifyWaveformObservation(refreshMetadataFirst = true)
+
+    private fun verifyWaveformObservation(refreshMetadataFirst: Boolean) = runBlocking {
         fixture { f ->
             val legacyDirectory = getSavedRecordingsDirectory(f.context)
             check(legacyDirectory.mkdir())
@@ -405,6 +411,12 @@ class SafRepositoryReconciliationTest {
                 check(legacyDirectory.renameTo(displacedDirectory))
                 legacyDirectory.writeText("temporary non-directory entry")
                 assertEquals(StoragePathState.UNAVAILABLE, storageDirectoryState(legacyDirectory))
+                if (refreshMetadataFirst) {
+                    val metadata = RecordingRepository.refreshMetadata(f.context).associateBy { it.id }
+                    assertEquals(selectedCached.copy(waveformData = "", waveformRevision = ""), metadata[SAF_SELECTED])
+                    assertEquals(legacyCached.copy(waveformData = "", waveformRevision = ""), metadata[legacyId])
+                    assertEquals(legacyCached, f.dao.findById(legacyId))
+                }
                 val partialRows = RecordingRepository.refresh(f.context).associateBy { it.id }
                 assertEquals(selectedCached, partialRows[SAF_SELECTED])
                 assertEquals(legacyCached.copy(waveformData = "", waveformRevision = ""), partialRows[legacyId])
@@ -412,6 +424,12 @@ class SafRepositoryReconciliationTest {
 
                 check(legacyDirectory.delete())
                 check(displacedDirectory.renameTo(legacyDirectory))
+                if (refreshMetadataFirst) {
+                    val metadata = RecordingRepository.refreshMetadata(f.context).associateBy { it.id }
+                    assertEquals(selectedCached.copy(waveformData = "", waveformRevision = ""), metadata[SAF_SELECTED])
+                    assertEquals(legacyCached.copy(waveformData = "", waveformRevision = ""), metadata[legacyId])
+                    assertEquals(legacyCached, f.dao.findById(legacyId))
+                }
                 val recoveredRows = RecordingRepository.refresh(f.context).associateBy { it.id }
                 assertEquals(selectedCached, recoveredRows[SAF_SELECTED])
                 assertEquals(legacyCached, recoveredRows[legacyId])

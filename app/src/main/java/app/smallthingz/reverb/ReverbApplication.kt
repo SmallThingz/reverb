@@ -65,6 +65,16 @@ class ReverbApplication : Application() {
         ).apply { isDaemon = true }.start()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        DurablePcmPins.trimSourcePathCache()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        DurablePcmPins.trimSourcePathCache()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val locales = resources.configuration.locales
