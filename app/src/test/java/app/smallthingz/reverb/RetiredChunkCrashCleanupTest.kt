@@ -7,6 +7,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RetiredChunkCrashCleanupTest {
+    @Test fun retirementRetriesWithPartialTemporaryMarker() = fixture { root ->
+        PersistentAudioChunkStore(root).use { store ->
+            store.configure(RetentionMode.SIZE, 65536L, 8000, 1)
+            val pcm = ByteArray(512) { it.toByte() }
+            store.append(pcm, 0, pcm.size)
+            store.sealActiveChunk()
+            val temp = File(root, "retired/0.tmp")
+            temp.parentFile.mkdirs()
+            temp.writeText("v3|0|")
+            requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                store.clear()
+                assertFalse(temp.exists())
+                assertTrue(File(root, "retired/0").readText().startsWith("v3|0|"))
+            }
+            assertFalse(store.hasData())
+            assertFalse(File(root, "chunks/0").exists())
+            assertFalse(File(root, "retired/0").exists())
+        }
+    }
+
+    @Test fun startupOnlyCleansTemporaryFilesNamedByTheRetirementWriter() = fixture { root ->
+        val retired = File(root, "retired").apply { mkdir() }
+        val bytes = byteArrayOf(3, 1, 4)
+        val unrelated = listOf(File(retired, "recording.tmp"), File(retired, "00.tmp"))
+        unrelated.forEach { it.writeBytes(bytes) }
+        val interruptedMarker = File(retired, "0.tmp").apply { writeText("partial") }
+
+        PersistentAudioChunkStore(root).use { store ->
+            store.configure(RetentionMode.SIZE, 65536L, 8000, 1)
+        }
+
+        unrelated.forEach { assertArrayEquals(it.name, bytes, it.readBytes()) }
+        assertFalse(interruptedMarker.exists())
+    }
+
     @Test fun deferredRecoveryWithLostIndexesCanCaptureBeforeRetiredClaimsAreCleaned() = fixture { root ->
         val claim = interruptedRetirement(root)
         File(root, BUFFER_INDEX_A_FILE_NAME).delete()

@@ -13,6 +13,20 @@ import org.junit.Test
 
 class PersistentAudioChunkStoreRecoveryIndexTest {
     @Test
+    fun noncanonicalRetirementFilenameLeavesLivePcmInTimeline() = withRoot { root ->
+        val parts = seed(root)
+        val marker = File(root, "retired/00")
+        marker.parentFile.mkdirs()
+        marker.writeText("unrecognized")
+        open(root).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(join(parts), readAll(recovered))
+        }
+        assertTrue(marker.isFile)
+        assertTrue(preserved(root).isEmpty())
+    }
+
+    @Test
     fun indexExcludedAudio_isPreservedAndReportedWithoutResurrection() {
         for (excludedId in 0..2) withRoot { root ->
             val parts = seed(root)
@@ -47,6 +61,42 @@ class PersistentAudioChunkStoreRecoveryIndexTest {
                 assertArrayEquals(originalFile, preserved(root).single().readBytes())
             }
         }
+    }
+
+    @Test
+    fun missingInteriorRows_reportOnceAndCheckpointSurvivingPcm() = withRoot { root ->
+        val parts = seed(root, count = 5)
+        Files.delete(chunk(root, 1).toPath())
+        Files.delete(chunk(root, 3).toPath())
+        val expected = parts[0] + parts[2] + parts[4]
+        val reports = mutableListOf<String>()
+        open(root, reports::add).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(expected, readAll(recovered))
+            // Reopen before close can write another index: startup itself must checkpoint.
+            open(root, reports::add).use { restarted ->
+                configure(restarted)
+                assertArrayEquals(expected, readAll(restarted))
+            }
+        }
+        assertEquals(listOf("Missing indexed audio chunks between recovered chunks: 2"), reports)
+    }
+
+    @Test
+    fun malformedAndMarkedInteriorRows_doNotAddMissingChunkIncident() = withRoot { root ->
+        val parts = seed(root, count = 4)
+        chunk(root, 1).writeBytes(byteArrayOf(1))
+        Files.delete(chunk(root, 2).toPath())
+        val marker = File(root, "retired/2")
+        marker.parentFile.mkdirs()
+        marker.writeText("legacy or damaged marker")
+        val reports = mutableListOf<String>()
+        open(root, reports::add).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(parts[0] + parts[3], readAll(recovered))
+        }
+        assertFalse(marker.exists())
+        assertEquals(listOf("Recovered malformed audio chunk 1"), reports)
     }
 
     @Test
@@ -143,6 +193,23 @@ class PersistentAudioChunkStoreRecoveryIndexTest {
         assertTrue(preserved(root).isEmpty())
     }
 
+    @Test
+    fun missingIndexedSuffixBeforeOrphanTail_isQuiet() = withRoot { root ->
+        val parts = seed(root)
+        val writer = open(root)
+        configure(writer)
+        val tail = ByteArray(320) { 73 }
+        assertEquals(tail.size, writer.appendCapturedAt(tail, 0, tail.size, 4_000L))
+        writer.sealCaptureGap()
+        Files.delete(chunk(root, 2).toPath())
+        val reports = mutableListOf<String>()
+        open(root, reports::add).use { recovered ->
+            configure(recovered)
+            assertArrayEquals(join(parts.take(2)) + tail, readAll(recovered))
+        }
+        assertTrue(reports.isEmpty())
+    }
+
     private fun open(root: File, onRecovery: (String) -> Unit = {}) =
         open(root, overwriteOldest = true, onRecovery = onRecovery)
 
@@ -153,8 +220,8 @@ class PersistentAudioChunkStoreRecoveryIndexTest {
     private fun configure(store: PersistentAudioChunkStore) =
         store.configure(RetentionMode.SIZE, 512 * 1024L, 8_000, 1)
 
-    private fun seed(root: File, overwriteOldest: Boolean = true): List<ByteArray> {
-        val parts = (0..2).map { id -> ByteArray(320) { (it * 29 + id * 47).toByte() } }
+    private fun seed(root: File, overwriteOldest: Boolean = true, count: Int = 3): List<ByteArray> {
+        val parts = (0 until count).map { id -> ByteArray(320) { (it * 29 + id * 47).toByte() } }
         open(root, overwriteOldest, {}).use { store ->
             configure(store)
             parts.forEachIndexed { id, pcm ->
@@ -162,7 +229,7 @@ class PersistentAudioChunkStoreRecoveryIndexTest {
                 store.sealActiveChunk()
             }
         }
-        assertTrue((0..2).all { chunk(root, it).isFile })
+        assertTrue(parts.indices.all { chunk(root, it).isFile })
         return parts
     }
 

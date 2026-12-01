@@ -1729,11 +1729,13 @@ internal class PersistentAudioChunkStore internal constructor(
         val restoredIndex = listOfNotNull(firstIndex, secondIndex).maxByOrNull { it.generation }
         recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
         val retirementTombstones = readRetirementTombstonesLocked()
-        val scanned = scanChunkFilesLocked(retirementTombstones)
+        // Cleanup can consume the marker before index reconciliation.
+        val explainedMissingIds = retirementTombstones.keys.toMutableSet()
+        val scanned = scanChunkFilesLocked(retirementTombstones, explainedMissingIds)
         cleanupAbsentRetirementTombstonesLocked(retirementTombstones)
 
         if (restoredIndex != null) {
-            restoreFromIndexLocked(restoredIndex, scanned)
+            restoreFromIndexLocked(restoredIndex, scanned, explainedMissingIds)
         } else {
             restoreWithoutIndexLocked(scanned.values.toList())
         }
@@ -1787,9 +1789,19 @@ internal class PersistentAudioChunkStore internal constructor(
         val bodyBytes = body.toByteArray(Charsets.UTF_8)
         val payload = "$body|${CRC32().apply { update(bodyBytes) }.value}".toByteArray(Charsets.UTF_8)
         if (payload.size > MAX_RETIREMENT_TOMBSTONE_BYTES) throw IOException("Retirement identity exceeds wire bound")
-        FileOutputStream(temp).use { output ->
-            output.write(payload)
-            output.fd.sync()
+        val tempPath = temp.toPath()
+        fun createTemp() = FileChannel.open(tempPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        val tempChannel = try {
+            createTemp()
+        } catch (exists: java.nio.file.FileAlreadyExistsException) {
+            // A previous attempt can leave a partial regular file at this writer-owned name.
+            if (!observeStoragePath(temp).isRegularFile) throw exists
+            Files.delete(tempPath)
+            createTemp()
+        }
+        tempChannel.use { channel ->
+            java.nio.channels.Channels.newOutputStream(channel).write(payload)
+            channel.force(true)
         }
         publishRetirementTombstoneAtomically(temp, target)
         // The marker is visible even if its directory barrier fails. Keep the exact
@@ -1827,10 +1839,14 @@ internal class PersistentAudioChunkStore internal constructor(
                 StoragePathState.PRESENT -> if (!observation.isRegularFile) continue
             }
             if (file.name.endsWith(".tmp")) {
-                runCatching { Files.deleteIfExists(file.toPath()) }
+                val stem = file.name.removeSuffix(".tmp")
+                if (stem.toUIntOrNull()?.toString() == stem) {
+                    runCatching { Files.deleteIfExists(file.toPath()) }
+                }
                 continue
             }
             val filenameId = file.name.toUIntOrNull() ?: continue
+            if (file.name != filenameId.toString()) continue
             val raw = try {
                 readRetirementTombstoneText(file)
             } catch (error: IOException) {
@@ -2108,6 +2124,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
     private fun scanChunkFilesLocked(
         retirementTombstones: MutableMap<UInt, RetiredChunkIdentity?>,
+        explainedMissingIds: MutableSet<UInt>,
     ): MutableMap<UInt, ChunkRecord> {
         val result = LinkedHashMap<UInt, ChunkRecord>()
         val recoveredRetirements = ArrayList<UInt>(RECOVERY_RETIREMENT_BATCH)
@@ -2136,6 +2153,7 @@ internal class PersistentAudioChunkStore internal constructor(
             }
             if (record == null) {
                 preserveUnrecognizedChunkLocked(file, "corrupt")
+                explainedMissingIds.add(id)
                 onUnexpectedRecovery("Recovered malformed audio chunk ${file.name}")
                 return@forEachOrderedStartupRead
             }
@@ -2439,6 +2457,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private fun restoreFromIndexLocked(
         index: LoadedIndex,
         scanned: MutableMap<UInt, ChunkRecord>,
+        explainedMissingIds: Set<UInt>,
     ) {
         for (indexed in index.records) {
             val record = scanned[indexed.id] ?: continue
@@ -2452,8 +2471,17 @@ internal class PersistentAudioChunkStore internal constructor(
         // can retry loading after I/O recovers; already preserved files stay on disk independently.
         val restored = ArrayList<ChunkRecord>()
         var restoredNextChunkId = index.nextChunkId
+        var pendingMissing = 0
+        var interiorMissing = 0
         for (indexed in index.records) {
-            val record = scanned.remove(indexed.id) ?: continue
+            val record = scanned.remove(indexed.id)
+            if (record == null) {
+                if (restored.isNotEmpty() && indexed.id !in explainedMissingIds) pendingMissing++
+                continue
+            }
+            // Only another matching indexed row closes the gap. An orphan tail cannot.
+            interiorMissing += pendingMissing
+            pendingMissing = 0
             restored += record
         }
 
@@ -2478,6 +2506,10 @@ internal class PersistentAudioChunkStore internal constructor(
         for (stale in scanned.values) {
             preserveUnrecognizedChunkLocked(stale.file, "stale-index")
             onUnexpectedRecovery("Recovered index-excluded audio chunk ${stale.id}")
+        }
+
+        if (interiorMissing > 0) {
+            onUnexpectedRecovery("Missing indexed audio chunks between recovered chunks: $interiorMissing")
         }
 
         // Preservation is complete before publishing the timeline and its counters.
