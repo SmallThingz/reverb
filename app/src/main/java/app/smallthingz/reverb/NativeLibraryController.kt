@@ -321,9 +321,7 @@ internal class NativeLibraryController(
         }
         if (!hasLoaded) {
             try {
-                val known = librarySnapshotWithoutWaveformTrust(
-                    RecordingRepository.listKnown(context),
-                )
+                val known = RecordingRepository.listKnownMetadata(context)
                 if (known.isNotEmpty() || recordings.isEmpty()) recordings = known
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -916,7 +914,7 @@ internal class NativeLibraryController(
             val refreshed = if (deletePhaseFailed) {
                 RecordingRepository.refresh(context)
             } else {
-                librarySnapshotWithoutWaveformTrust(RecordingRepository.listKnown(context))
+                RecordingRepository.listKnownMetadata(context)
             }
             if (refreshGeneration.isCurrent(generation)) {
                 recordings = if (!deletePhaseFailed && input.active) {

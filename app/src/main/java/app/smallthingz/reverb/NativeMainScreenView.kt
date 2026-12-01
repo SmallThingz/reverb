@@ -503,16 +503,16 @@ internal class NativeMainScreenView private constructor(
         val generation = ++libraryRefreshGeneration
         scope.launch {
             try {
-                val known = RecordingRepository.listKnown(context.applicationContext)
+                val known = RecordingRepository.listKnownMetadata(context.applicationContext)
                 if (generation != libraryRefreshGeneration) return@launch
-                librarySnapshot = librarySnapshotWithoutWaveformTrust(known)
+                librarySnapshot = known
                 requestRender()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { Unit }
             try {
-                val refreshed = RecordingRepository.refresh(context.applicationContext)
+                val refreshed = RecordingRepository.refreshMetadata(context.applicationContext)
                 if (generation != libraryRefreshGeneration) return@launch
-                librarySnapshot = librarySnapshotWithoutWaveformTrust(refreshed)
+                librarySnapshot = refreshed
                 requestRender()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { Unit }

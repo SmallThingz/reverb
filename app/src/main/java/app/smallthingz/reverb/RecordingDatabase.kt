@@ -45,6 +45,8 @@ data class RecordingEntity(
 interface RecordingDao {
     suspend fun listAll(): List<RecordingEntity>
 
+    suspend fun listMetadata(): List<RecordingEntity>
+
     suspend fun listOutsideDirectories(directoryIds: Set<String>): List<RecordingEntity>
 
     suspend fun findById(id: String): RecordingEntity?
@@ -117,9 +119,10 @@ class RecordingDatabase private constructor(context: Context) : SQLiteOpenHelper
             selectionArgs: Array<String>? = null,
             ordered: Boolean = true,
             limit: String? = null,
+            includeWaveforms: Boolean = true,
         ): List<RecordingEntity> = query(
             TABLE_RECORDINGS,
-            recordingCatalogProjection(),
+            recordingCatalogProjection(includeWaveforms),
             selection,
             selectionArgs,
             null,
@@ -129,6 +132,9 @@ class RecordingDatabase private constructor(context: Context) : SQLiteOpenHelper
         ).use { cursor -> readRecordings(cursor, managedFileDirectoryIds) }
 
         override suspend fun listAll(): List<RecordingEntity> = readableDatabase.queryRecordings()
+
+        override suspend fun listMetadata(): List<RecordingEntity> =
+            readableDatabase.queryRecordings(includeWaveforms = false)
 
         override suspend fun listOutsideDirectories(directoryIds: Set<String>): List<RecordingEntity> {
             if (directoryIds.isEmpty()) return listAll()
@@ -713,7 +719,10 @@ private fun recordingCatalogDescendingIntegerOrder(column: String): String =
 
 // Initialize the fixed SQL only when a catalog query first needs it.
 private object RecordingCatalogSql {
-    val projection = arrayOf(
+    val projection = buildProjection(true)
+    val metadataProjection = buildProjection(false)
+
+    private fun buildProjection(includeWaveforms: Boolean) = arrayOf(
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_ID),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DISPLAY_NAME),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_MIME_TYPE),
@@ -728,11 +737,12 @@ private object RecordingCatalogSql {
         ),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DIRECTORY_ID),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_FILE_IDENTITY),
-        recordingCatalogBoundedTextProjection(
+        if (includeWaveforms) recordingCatalogBoundedTextProjection(
             RecordingDatabase.COLUMN_WAVEFORM_DATA,
             MAX_RECORDING_CATALOG_WAVEFORM_CHARS,
-        ),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_WAVEFORM_REVISION),
+        ) else "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_DATA}",
+        if (includeWaveforms) recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_WAVEFORM_REVISION)
+        else "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_REVISION}",
         recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_CREATED_AT_MILLIS),
         recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS),
         recordingCatalogNullableIntegerProjection(RecordingDatabase.COLUMN_MISSING_SINCE_MILLIS),
@@ -742,7 +752,8 @@ private object RecordingCatalogSql {
         recordingCatalogDescendingIntegerOrder(RecordingDatabase.COLUMN_CREATED_AT_MILLIS)
 }
 
-internal fun recordingCatalogProjection(): Array<String> = RecordingCatalogSql.projection.copyOf()
+internal fun recordingCatalogProjection(includeWaveforms: Boolean = true): Array<String> =
+    (if (includeWaveforms) RecordingCatalogSql.projection else RecordingCatalogSql.metadataProjection).copyOf()
 
 internal fun recordingCatalogOrderBy(): String = RecordingCatalogSql.orderBy
 

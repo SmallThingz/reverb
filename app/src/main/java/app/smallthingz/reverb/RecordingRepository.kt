@@ -101,12 +101,17 @@ object RecordingRepository {
 
     private suspend fun awaitBackgroundDeletes() = backgroundDeletes.awaitIdle()
 
-    suspend fun refresh(context: Context): List<RecordingEntity> {
+    suspend fun refresh(context: Context): List<RecordingEntity> = refresh(context, includeWaveforms = true)
+
+    internal suspend fun refreshMetadata(context: Context): List<RecordingEntity> =
+        refresh(context, includeWaveforms = false)
+
+    private suspend fun refresh(context: Context, includeWaveforms: Boolean): List<RecordingEntity> {
         return withContext(Dispatchers.IO) {
             awaitBackgroundDeletes()
             mutex.withLock {
                 try {
-                    refreshLocked(context)
+                    refreshLocked(context, includeWaveforms)
                 } catch (corrupt: SQLiteDatabaseCorruptException) {
                     // The database error handler has already preserved the damaged DB and
                     // removed the active copy. Reopen once and rebuild solely from surviving
@@ -114,14 +119,14 @@ object RecordingRepository {
                     recoverCatalogAfterCorruption(
                         mode = CatalogCorruptionRecoveryMode.REFRESH,
                         reset = { RecordingDatabase.resetAfterCorruption() },
-                        rebuild = { refreshLocked(context) },
+                        rebuild = { refreshLocked(context, includeWaveforms) },
                     )
                 }
             }
         }
     }
 
-    private suspend fun refreshLocked(context: Context): List<RecordingEntity> {
+    private suspend fun refreshLocked(context: Context, includeWaveforms: Boolean): List<RecordingEntity> {
         replayPendingDeletionsLocked(context)
         // Pin this refresh's selected destination before provider I/O. A concurrent Settings
         // change belongs to its next refresh, not a different failure classification mid-scan.
@@ -139,11 +144,13 @@ object RecordingRepository {
         }
         val pending = pendingDeletionIds(context)
         // Retain the durable cache so a later successful observation can restore it.
-        return filterFileCopyCatalogRows(context, visibleCatalogRecordings(
-            dao(context).listAll(),
+        val visible = filterFileCopyCatalogRows(context, visibleCatalogRecordings(
+            if (includeWaveforms) dao(context).listAll() else dao(context).listMetadata(),
             pending,
             pendingOutputCleanupIds(context),
-        )).map { recording ->
+        ))
+        if (!includeWaveforms) return visible
+        return visible.map { recording ->
             if ((recording.waveformData.isNotEmpty() || recording.waveformRevision.isNotEmpty()) &&
                 observedWaveformRevisions[recording.id] != recording.waveformRevision
             ) {
@@ -159,14 +166,19 @@ object RecordingRepository {
      * storage providers or scan directories; refresh() reconciles those in the
      * background after the sheet is already visible.
      */
-    suspend fun listKnown(context: Context): List<RecordingEntity> {
+    suspend fun listKnown(context: Context): List<RecordingEntity> = listKnown(context, includeWaveforms = true)
+
+    internal suspend fun listKnownMetadata(context: Context): List<RecordingEntity> =
+        listKnown(context, includeWaveforms = false)
+
+    private suspend fun listKnown(context: Context, includeWaveforms: Boolean): List<RecordingEntity> {
         return withContext(Dispatchers.IO) {
             awaitBackgroundDeletes()
             mutex.withLock {
                 try {
                     val pending = pendingDeletionIds(context)
                     filterFileCopyCatalogRows(context, visibleCatalogRecordings(
-                        dao(context).listAll(),
+                        if (includeWaveforms) dao(context).listAll() else dao(context).listMetadata(),
                         pending,
                         pendingOutputCleanupIds(context),
                     ))
