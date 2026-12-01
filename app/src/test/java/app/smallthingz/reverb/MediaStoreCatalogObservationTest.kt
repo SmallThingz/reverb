@@ -137,15 +137,15 @@ class MediaStoreCatalogObservationTest {
         for ((omitted, revision) in listOf(MediaStore.MediaColumns.DATE_MODIFIED to 9L,
             MediaStore.MediaColumns.GENERATION_MODIFIED to 100_000L)) {
             CatalogRowProvider.omittedColumns = setOf(omitted)
-            val expected = providerRecordingIdentity(RecordingStorageType.MEDIASTORE, uri.toString(), 120L, revision)
+            val legacy = providerRecordingIdentity(RecordingStorageType.MEDIASTORE, uri.toString(), 120L, revision)
+            val expected = if (omitted == MediaStore.MediaColumns.GENERATION_MODIFIED) "$legacy:date" else legacy
             assertEquals(ProviderCatalogObservation("clip.wav", expected), observed())
             assertEquals(expected, resolveProviderRecordingIdentity(app, RecordingStorageType.MEDIASTORE, uri))
-            if (omitted == MediaStore.MediaColumns.DATE_MODIFIED) {
-                val known = selection()
-                val listed = list.invoke(null, app, mapOf(known.id to known), emptySet<String>()) as List<*>
-                assertSame(known, listed.single())
-                assertEquals(0, CatalogRowProvider.openCalls)
-            }
+            val known = selection()
+            assertTrue(recordingDestructiveIdentityMatches(app, known))
+            val listed = list.invoke(null, app, mapOf(known.id to known), emptySet<String>()) as List<*>
+            assertSame(known, listed.single())
+            assertEquals(0, CatalogRowProvider.openCalls)
         }
         for (missing in listOf(setOf(MediaStore.MediaColumns.SIZE),
             setOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED))) {
@@ -182,43 +182,95 @@ class MediaStoreCatalogObservationTest {
         assertEquals(1, CatalogRowProvider.openCalls)
     }
 
-    @Test fun missingGenerationReopensPayloadEvenWhenCachedTokenMatches() {
-        CatalogRowProvider.values = row(generation = 100_000L, modified = 100L)
-        val known = selection()
-        for (omitted in listOf(true, false)) {
-            CatalogRowProvider.omittedColumns = if (omitted) setOf(MediaStore.MediaColumns.GENERATION_MODIFIED) else emptySet()
-            CatalogRowProvider.values = row(generation = null, modified = 100L)
+    private enum class Revision(val generation: Long?) {
+        GENERATION(100_000L), OMITTED(null), SQL_NULL(null), ZERO(0L), NEGATIVE(-1L)
+    }
+
+    private fun observeCollidingRevision(revision: Revision) {
+        CatalogRowProvider.omittedColumns = if (revision == Revision.OMITTED)
+            setOf(MediaStore.MediaColumns.GENERATION_MODIFIED) else emptySet()
+        CatalogRowProvider.values = row(modified = 100L, generation = revision.generation)
+    }
+
+    private fun revisionTransitions() = Revision.values().filter { it != Revision.GENERATION }.flatMap {
+        listOf(Revision.GENERATION to it, it to Revision.GENERATION)
+    }
+
+    @Test fun stableSqlNullGenerationPermitsListingReuseAndVerifiedDelete() {
+        observeCollidingRevision(Revision.SQL_NULL)
+        val selected = selection()
+        assertSame(selected, listKnown(selected).single())
+        CatalogRowProvider.deleteRow = { CatalogRowProvider.empty = true; 1 }
+        assertTrue(deleteVerifiedRecordingAsset(app, selected))
+        assertEquals(1, CatalogRowProvider.mutationCalls)
+        assertEquals(0, CatalogRowProvider.openCalls)
+    }
+
+    @Test fun changingBetweenGenerationAndFallbackDateRevalidatesListingBothWays() {
+        for ((before, after) in revisionTransitions()) {
+            observeCollidingRevision(before)
+            val selected = selection()
+            observeCollidingRevision(after)
+            assertNotEquals(selected.fileIdentity, observed()?.identity)
             CatalogRowProvider.openCalls = 0
-            assertEquals(known.fileIdentity, observed()?.identity)
-            val failure = assertThrows(InvocationTargetException::class.java) { listKnown(known) }
+            val failure = assertThrows(InvocationTargetException::class.java) { listKnown(selected) }
             assertTrue(failure.cause?.cause is FileNotFoundException)
             assertEquals(1, CatalogRowProvider.openCalls)
             assertEquals(0, CatalogRowProvider.mutationCalls)
         }
     }
 
-    @Test fun omittedGenerationCannotAuthorizeDeleteThroughCollidingDateToken() {
+    @Test fun changingBetweenGenerationAndFallbackDateRefusesDeletionBothWays() {
         val payload = File.createTempFile("delete-revision-", ".wav", app.cacheDir)
         try {
-            CatalogRowProvider.values = row(modified = 100L, generation = 100_000L)
-            CatalogRowProvider.omittedColumns = emptySet()
-            val selected = selection()
             CatalogRowProvider.descriptorSource = payload
-            payload.writeBytes(ByteArray(120) { 1 })
             val replacement = ByteArray(120) { 2 }
-            CatalogRowProvider.onPresenceQuery = {
-                CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.GENERATION_MODIFIED)
-                CatalogRowProvider.values = row(modified = 100L, generation = null)
-                payload.writeBytes(replacement)
+            for ((before, after) in revisionTransitions()) {
+                observeCollidingRevision(before)
+                payload.writeBytes(ByteArray(120) { 1 })
+                val selected = selection()
+                CatalogRowProvider.onPresenceQuery = {
+                    observeCollidingRevision(after)
+                    payload.writeBytes(replacement)
+                }
+                CatalogRowProvider.calls = 0
+                assertFalse(deleteVerifiedRecordingAsset(app, selected))
+                assertEquals(2, CatalogRowProvider.calls)
+                assertEquals(0, CatalogRowProvider.openCalls)
+                assertEquals(0, CatalogRowProvider.mutationCalls)
+                assertArrayEquals(replacement, payload.readBytes())
             }
-            CatalogRowProvider.calls = 0
-            assertFalse(deleteVerifiedRecordingAsset(app, selected))
-            assertEquals(2, CatalogRowProvider.calls) // Presence, then the existing final identity check.
-            assertEquals(0, CatalogRowProvider.openCalls)
-            assertEquals(selected.fileIdentity, observed()?.identity)
-            assertEquals(0, CatalogRowProvider.mutationCalls)
-            assertArrayEquals(replacement, payload.readBytes())
         } finally {
+            CatalogRowProvider.descriptorSource = null
+            check(payload.delete())
+        }
+    }
+
+    @Test fun cleanupReplayRetainsPendingEntryWhenGenerationColumnDisappears() {
+        val prefs = getRecorderPreferences(app)
+        val key = PrefKey.PENDING_OUTPUT_CLEANUP
+        assertTrue(prefs.requireDurableStringSet(key).isEmpty())
+        val bytes = ByteArray(120) { it.toByte() }
+        CatalogRowProvider.values = row(modified = 100L, generation = 9L)
+        val record = PendingOutputCleanupRecord(RecordingStorageType.MEDIASTORE, uri.toString(),
+            bytes.size.toLong(), sha256(bytes.inputStream()).sha256.toHexString(), null, selection().fileIdentity)
+        val entry = encodePendingOutputCleanupRecord(record)
+        val payload = File.createTempFile("cleanup-replay-", ".wav", app.cacheDir)
+        try {
+            payload.writeBytes(bytes)
+            CatalogRowProvider.descriptorSource = payload
+            check(prefs.commitDurableStringSetReplacement(key, emptySet(), setOf(entry)))
+            CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            CatalogRowProvider.calls = 0
+            retryPendingOutputCleanup(app)
+            assertEquals(2, CatalogRowProvider.calls) // Presence, then cleanup identity.
+            assertEquals(setOf(entry), prefs.requireDurableStringSet(key))
+            assertEquals(0, CatalogRowProvider.openCalls)
+            assertEquals(0, CatalogRowProvider.mutationCalls)
+            assertArrayEquals(bytes, payload.readBytes())
+        } finally {
+            val current = prefs.requireDurableStringSet(key)
+            if (entry in current) check(prefs.commitDurableStringSetReplacement(key, current, current - entry))
             CatalogRowProvider.descriptorSource = null
             check(payload.delete())
         }

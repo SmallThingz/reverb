@@ -55,7 +55,7 @@ class MediaStoreStagingObservationTest {
     @Test fun missingGenerationUsesThePositiveModifiedTimeFromTheSameRow() = withProvider { app, provider ->
         provider.generation = null
         val target = createTarget(app)
-        assertEquals(providerRecordingIdentity(RecordingStorageType.MEDIASTORE, provider.uri.toString(), 0L, 100_000L),
+        assertEquals(providerRecordingIdentity(RecordingStorageType.MEDIASTORE, provider.uri.toString(), 0L, 100_000L) + ":date",
             target.stagingIdentity)
         openWritableParcelFileDescriptor(app, target).use { assertEquals(0L, it.statSize) }
         assertEquals(3, provider.projections.size)

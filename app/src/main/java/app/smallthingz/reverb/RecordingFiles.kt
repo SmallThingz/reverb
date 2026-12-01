@@ -1789,6 +1789,11 @@ internal fun mediaStoreProviderIdentityFromMetadata(
     )
 }
 
+// Older identities encode generation and date in the same numeric field. Keep the
+// R+ date fallback in a distinct namespace across restarts.
+private fun String.withMediaStoreDateProvenance(useGeneration: Boolean, generation: Long): String =
+    if (useGeneration && generation <= 0L && isNotEmpty()) "$this:date" else this
+
 private fun Cursor.optionalLong(index: Int): Long? =
     if (index < 0 || isNull(index)) null else getLong(index)
 
@@ -1797,14 +1802,14 @@ private fun Cursor.mediaStoreRowIdentity(
     uri: Uri,
     projection: Array<String>,
     useGeneration: Boolean,
-    allowDateFallback: Boolean = true,
     allowDescriptorSize: Boolean = true,
     publishedName: String? = null,
     cancellationSignal: CancellationSignal? = null,
 ): String {
     val reportedSize = optionalLong(getColumnIndex(MediaStore.MediaColumns.SIZE))
     val modified = optionalLong(getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED))
-    val generation = if (useGeneration) optionalLong(getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)) else null
+    val generationIndex = if (useGeneration) getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) else -1
+    val generation = optionalLong(generationIndex)
     val size = if (reportedSize == null && allowDescriptorSize && generation != null && generation > 0L) {
         val path = getString(getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH))
         if (moveToNext()) return ""
@@ -1817,7 +1822,8 @@ private fun Cursor.mediaStoreRowIdentity(
         }
     } else reportedSize
     return mediaStoreProviderIdentityFromMetadata(uri.toString(), size != null, size ?: 0L,
-        allowDateFallback && modified != null, modified ?: 0L, generation != null, generation ?: 0L)
+        modified != null, modified ?: 0L, generation != null, generation ?: 0L)
+        .withMediaStoreDateProvenance(useGeneration, generation ?: 0L)
 }
 
 private fun stableMediaStoreDescriptorSize(
@@ -1947,11 +1953,7 @@ internal fun readMediaStoreRowIdentity(
         ) {
             return@use ""
         }
-        // An omitted column adds no destructive authority. Providers returning the
-        // generation column retain the established date fallback for unknown values.
-        val allowDateFallback = !destructive || !useGeneration ||
-            cursor.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) >= 0
-        cursor.mediaStoreRowIdentity(context, uri, projection, useGeneration, allowDateFallback,
+        cursor.mediaStoreRowIdentity(context, uri, projection, useGeneration,
             allowDescriptorSize = !destructive, cancellationSignal = cancellationSignal)
     } ?: ""
 }.getOrDefault("")
@@ -1961,18 +1963,21 @@ private data class ProviderRecordingIdentity(
     val encodedId: String,
     val sizeBytes: Long,
     val revisionToken: Long,
+    val dateFallback: Boolean,
 )
 
 private fun parseProviderRecordingIdentity(value: String): ProviderRecordingIdentity? {
     val parts = value.split(':')
-    if (parts.size != 5 || parts[0] != "provider") return null
+    val dated = parts.size == 6 && parts[5] == "date"
+    if ((!dated && parts.size != 5) || parts[0] != "provider") return null
     val storageType = parts[1].toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
         ?: RecordingStorageType.fromLegacyName(parts[1])
         ?: return null
     if (storageType == RecordingStorageType.FILE || parts[2].isBlank()) return null
     val sizeBytes = parts[3].toLongOrNull()?.takeIf { it >= 0L } ?: return null
     val revisionToken = parts[4].toLongOrNull()?.takeIf { it > 0L } ?: return null
-    return ProviderRecordingIdentity(storageType, parts[2], sizeBytes, revisionToken)
+    if (dated && storageType != RecordingStorageType.MEDIASTORE) return null
+    return ProviderRecordingIdentity(storageType, parts[2], sizeBytes, revisionToken, dated)
 }
 
 internal fun providerRecordingIdentityMatches(stored: String, current: String): Boolean {
@@ -3703,13 +3708,10 @@ private fun listMediaStoreRecordings(
                             sizeKnown = reportedSize >= 0L,
                             sizeBytes = size,
                             revisionToken = generation.takeIf { it > 0L } ?: modifiedMillis,
-                        )
+                        ).withMediaStoreDateProvenance(useGeneration, generation)
                     }
                     val existing = knownRecordings[id]
-                    // API 29 always uses dates. On newer APIs a fallback date can collide with a cached generation.
-                    if (!pending && (!useGeneration || generation > 0L) &&
-                        canReuseKnownMediaStoreRecording(existing, name, size, identity)
-                    ) {
+                    if (!pending && canReuseKnownMediaStoreRecording(existing, name, size, identity)) {
                         add(requireNotNull(existing))
                         continue
                     }
@@ -4960,7 +4962,7 @@ internal fun queryCreatedMediaStoreOutput(
             pending == true && directoryMatches && !mimeType.isNullOrBlank()
         ) readMissingSize() else reportedSize
         val modifiedKnown = modifiedIndex >= 0 && !rows.isNull(modifiedIndex)
-        val generationKnown = generationIndex >= 0 && !rows.isNull(generationIndex)
+        val generation = rows.optionalLong(generationIndex)
         NewlyCreatedOutputObservation(
             displayName = displayName,
             sizeBytes = observedSize?.coerceAtLeast(0L) ?: 0L,
@@ -4975,9 +4977,9 @@ internal fun queryCreatedMediaStoreOutput(
                 sizeBytes = reportedSize ?: 0L,
                 modifiedKnown = modifiedKnown,
                 modifiedSeconds = if (modifiedKnown) rows.getLong(modifiedIndex) else 0L,
-                generationKnown = generationKnown,
-                generationModified = if (generationKnown) rows.getLong(generationIndex) else 0L,
-            ),
+                generationKnown = generation != null,
+                generationModified = generation ?: 0L,
+            ).withMediaStoreDateProvenance(useGeneration, generation ?: 0L),
         )
     }
 }

@@ -845,8 +845,8 @@ internal fun retryPendingOutputCleanup(context: Context) {
             OutputCleanupAssetState.UNAVAILABLE -> continue
             OutputCleanupAssetState.PRESENT -> Unit
         }
-        val fingerprint = readStableOutputFingerprint(context, record.storageType, record.id, record.providerIdentity)
-            ?: continue
+        val fingerprint = readStableOutputFingerprint(context, record.storageType, record.id, record.providerIdentity,
+            forPendingCleanupDeletion = true) ?: continue
         when (classifyPendingOutputCleanup(
             record,
             fingerprint.digest.byteCount,
@@ -1018,6 +1018,12 @@ internal fun verifyProviderOutputRead(
         }
     val before = currentIdentity(preferredIdentity)
         .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
+    if (forPendingCleanupDeletion && storageType == RecordingStorageType.MEDIASTORE &&
+        preferredIdentity != null && preferredIdentity.endsWith(":date") != before.endsWith(":date")
+    ) {
+        // A change in revision source alone cannot establish that the journal's object was replaced.
+        throw IOException("MediaStore revision source changed during cleanup verification")
+    }
     val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
         ?: throw IOException("Unable to reopen exported recording")
     val input = openChildOrCloseOwner(descriptor) { ParcelFileDescriptor.AutoCloseInputStream(it) }
