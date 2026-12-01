@@ -13,10 +13,14 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -174,6 +178,41 @@ internal fun replaceAudioChunkAtomically(source: File, target: File) {
         )
     } catch (error: AtomicMoveNotSupportedException) {
         throw IOException("Atomic audio-chunk replacement is unavailable", error)
+    }
+}
+
+internal fun publishAudioIndex(
+    target: File,
+    write: (OutputStream) -> Unit,
+    publish: (File, File) -> Unit = ::replaceAudioIndex,
+) {
+    val temp = File(target.parentFile, target.name + ".tmp")
+    // The directory has a single store owner. An interrupted checkpoint can leave this slot
+    // populated. Discard its unpublished entry and open a new file for this attempt.
+    val path = temp.toPath()
+    fun create() = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+    val output = try {
+        create()
+    } catch (exists: FileAlreadyExistsException) {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw exists
+        Files.delete(path)
+        create()
+    }
+    output.use { channel ->
+        write(Channels.newOutputStream(channel))
+        channel.force(true)
+    }
+    publish(temp, target)
+}
+
+private fun replaceAudioIndex(source: File, target: File) {
+    try {
+        Files.move(
+            source.toPath(), target.toPath(),
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+        )
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
 }
 
@@ -4122,16 +4161,30 @@ internal class PersistentAudioChunkStore internal constructor(
         if (indexBytes > MAX_INDEX_BYTES) {
             throw IOException("Chunk index exceeds supported size: $indexBytes bytes")
         }
-        val previousGeneration = indexGeneration
-        indexGeneration = if (indexGeneration == Long.MAX_VALUE) 1L else indexGeneration + 1L
-        val bytes = ByteArray(indexBytes.toInt())
+        val nextGeneration = if (indexGeneration == Long.MAX_VALUE) 1L else indexGeneration + 1L
+        val target = if ((nextGeneration and 1L) == 0L) indexA else indexB
+        publishAudioIndex(target, write = { output ->
+            writeIndexBytesLocked(output, indexBytes.toInt(), recordCount, nextGeneration)
+        })
+        indexGeneration = nextGeneration
+        captureGapIndexPending = false
+    }
+
+    private fun writeIndexBytesLocked(output: OutputStream, indexBytes: Int, recordCount: Int, generation: Long) {
+        val bytes = ByteArray(minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES))
+        val checksum = CRC32()
         writeIntLE(bytes, 0, INDEX_MAGIC)
         writeIntLE(bytes, 4, INDEX_VERSION)
-        writeLongLE(bytes, 8, indexGeneration)
+        writeLongLE(bytes, 8, generation)
         writeIntLE(bytes, 16, nextChunkId.toInt())
         writeIntLE(bytes, 20, recordCount)
         var offset = INDEX_HEADER_BYTES
         for (record in chunks) {
+            if (offset + INDEX_RECORD_BYTES + INDEX_CRC_BYTES > bytes.size) {
+                checksum.update(bytes, 0, offset)
+                output.write(bytes, 0, offset)
+                offset = 0
+            }
             writeIntLE(bytes, offset, record.id.toInt())
             writeIntLE(bytes, offset + 4, record.state.code.toInt())
             writeLongLE(bytes, offset + 8, record.createdAtMillis)
@@ -4143,36 +4196,9 @@ internal class PersistentAudioChunkStore internal constructor(
             writeIntLE(bytes, offset + 44, record.payloadChecksum)
             offset += INDEX_RECORD_BYTES
         }
-        writeIntLE(bytes, bytes.size - INDEX_CRC_BYTES, crc32(bytes, 0, bytes.size - INDEX_CRC_BYTES))
-
-        val target = if ((indexGeneration and 1L) == 0L) indexA else indexB
-        val temp = File(rootDirectory, target.name + ".tmp")
-        try {
-            FileOutputStream(temp).use { output ->
-                output.write(bytes)
-                output.flush()
-                output.fd.sync()
-            }
-            try {
-                Files.move(
-                    temp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    temp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
-        } catch (error: Exception) {
-            indexGeneration = previousGeneration
-            temp.delete()
-            throw error
-        }
-        captureGapIndexPending = false
+        checksum.update(bytes, 0, offset)
+        writeIntLE(bytes, offset, checksum.value.toInt())
+        output.write(bytes, 0, offset + INDEX_CRC_BYTES)
     }
 
     private fun readIndex(file: File): LoadedIndex? {
@@ -4359,6 +4385,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
         private const val INDEX_MAGIC = 0x52564958 // RVIX
         private const val INDEX_VERSION = 2
+        private const val INDEX_WRITE_BLOCK_BYTES = 64 * 1024
         private const val INDEX_HEADER_BYTES = 24
         private const val INDEX_RECORD_BYTES = 48
         private const val INDEX_CRC_BYTES = 4

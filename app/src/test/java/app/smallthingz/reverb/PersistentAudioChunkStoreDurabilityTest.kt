@@ -9,6 +9,7 @@ import java.nio.ByteOrder
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.util.Random
+import java.util.zip.CRC32
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +20,89 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PersistentAudioChunkStoreDurabilityTest {
+    @Test
+    fun failedIndexPublicationKeepsPreviousSlotAndRetryCreatesFreshStaging() = withStoreRoot { root ->
+        val target = File(root, BUFFER_INDEX_A_FILE_NAME)
+        val previous = pcmBytes(64)
+        val interrupted = pcmBytes(128)
+        val retry = pcmBytes(256)
+        publishAudioIndex(target, write = { it.write(previous) })
+        val temp = File(root, target.name + ".tmp")
+        assertThrows(AtomicMoveNotSupportedException::class.java) {
+            publishAudioIndex(target, { it.write(interrupted) }) { source, destination ->
+                assertEquals(target, destination)
+                assertEquals(temp, source)
+                assertArrayEquals(interrupted, source.readBytes())
+                throw AtomicMoveNotSupportedException(source.path, destination.path, "injected")
+            }
+        }
+        assertArrayEquals(previous, target.readBytes())
+        // Observe the abandoned regular file across retry: reopening it for overwrite would
+        // change what this reader sees even if the published index happened to look correct.
+        temp.inputStream().use { abandoned ->
+            publishAudioIndex(target, write = { it.write(retry) })
+            assertArrayEquals(interrupted, abandoned.readBytes())
+        }
+        assertArrayEquals(retry, target.readBytes())
+        assertFalse(temp.exists())
+    }
+
+    @Test
+    fun restartIgnoresUnpublishedIndexAndRecoversExactPcm() = withStoreRoot { root ->
+        val first = pcmBytes(512)
+        val second = pcmBytes(128)
+        val writer = PersistentAudioChunkStore(root)
+        configure(writer, 65_536L)
+        assertEquals(first.size, writer.append(first, 0, first.size))
+        writer.sealActiveChunk()
+        assertEquals(second.size, writer.append(second, 0, second.size))
+        writer.checkpoint()
+        val generation = latestIndex(root).first
+        val target = File(root, if (generation % 2 == 0L) BUFFER_INDEX_B_FILE_NAME else BUFFER_INDEX_A_FILE_NAME)
+        val previous = target.readBytes()
+        val temp = File(root, target.name + ".tmp")
+        // A process can stop mid-write, before the synced candidate is renamed.
+        temp.outputStream().use { it.write(previous, 0, 12) }
+        simulateProcessDeath(writer)
+        assertArrayEquals(previous, target.readBytes())
+        PersistentAudioChunkStore(root).use { recovered ->
+            configure(recovered, 65_536L)
+            assertArrayEquals(first + second, readAll(recovered))
+            assertFalse(temp.exists())
+            recovered.checkpoint()
+        }
+        PersistentAudioChunkStore(root).use { reopened ->
+            configure(reopened, 65_536L)
+            assertArrayEquals(first + second, readAll(reopened))
+        }
+    }
+
+    @Test
+    fun denseCheckpointMatchesLegacyLittleEndianBytesAcrossBlocks() = withStoreRoot { root ->
+        val count = 1_400
+        val expected = ByteBuffer.allocate(24 + count * 48 + 4).order(ByteOrder.LITTLE_ENDIAN)
+        val payload = ByteArray(32)
+        PersistentAudioChunkStore(root).use { store ->
+            store.configure(RetentionMode.SIZE, 4L * 1024 * 1024, 8_000, 1)
+            expected.putInt(0x52564958).putInt(2).putLong(0).putInt(count).putInt(count)
+            repeat(count) { id ->
+                val timestamp = 100_000L + id * 1_000L
+                for (i in payload.indices) payload[i] = (id * 47 + i * 29).toByte()
+                assertEquals(payload.size, store.appendCapturedAt(payload, 0, payload.size, timestamp))
+                store.sealActiveChunk()
+                val crc = CRC32().apply { update(payload) }
+                expected.putInt(id).putInt(2).putLong(timestamp).putLong(32).putLong(16)
+                    .putInt(8_000).putInt(1).putInt(2).putInt(crc.value.toInt())
+            }
+            val generation = latestIndex(root).first
+            expected.putLong(8, generation)
+            val crc = CRC32().apply { update(expected.array(), 0, expected.position()) }
+            expected.putInt(crc.value.toInt())
+            val slot = if (generation % 2 == 0L) BUFFER_INDEX_A_FILE_NAME else BUFFER_INDEX_B_FILE_NAME
+            assertArrayEquals(expected.array(), File(root, slot).readBytes())
+        }
+    }
+
     @Test
     fun retirementTombstoneSampleFormatWire_readsLegacyNamesAndV2ByteCodes() {
         assertEquals(PcmSampleFormat.PCM_16, retirementSampleFormatFromWire("v1", "PCM_16"))
