@@ -193,40 +193,26 @@ internal object PcmNormalizer {
         checkPcmConversionNotInterrupted()
         val validBytes = segmentByteCount.toInt()
         val segmentBytes = segmentScratch?.bytesFor(validBytes) ?: ByteArray(validBytes)
-        val segmentEnd = segmentByteOffset + segmentByteCount
+        val suffixBytes = payloadBytes - segmentByteOffset - segmentByteCount
+        val gapBytes = minOf(CRC_SCRATCH_BYTES.toLong(), maxOf(segmentByteOffset, suffixBytes)).toInt()
         val crc = CRC32()
-        val batchBytes = minOf(CRC_SCRATCH_BYTES.toLong(), payloadBytes).toInt()
-        val wholePayload = segmentByteOffset == 0L && segmentByteCount == payloadBytes
-        val scratch = if (wholePayload) segmentBytes else ByteArray(batchBytes)
         RandomAccessFile(file, "r").use { input ->
             input.seek(payloadDataOffset)
-            var remaining = payloadBytes
-            var payloadOffset = 0L
-            while (remaining > 0L) {
-                checkPcmConversionNotInterrupted()
-                val count = minOf(batchBytes.toLong(), remaining).toInt()
-                val readOffset = if (wholePayload) payloadOffset.toInt() else 0
-                input.readFully(scratch, readOffset, count)
-                crc.update(scratch, readOffset, count)
-
-                val blockStart = payloadOffset
-                val blockEnd = blockStart + count.toLong()
-                val copyStart = maxOf(blockStart, segmentByteOffset)
-                val copyEnd = minOf(blockEnd, segmentEnd)
-                if (!wholePayload && copyEnd > copyStart) {
-                    val sourceOffset = (copyStart - blockStart).toInt()
-                    val destinationOffset = (copyStart - segmentByteOffset).toInt()
-                    val copyCount = (copyEnd - copyStart).toInt()
-                    scratch.copyInto(
-                        destination = segmentBytes,
-                        destinationOffset = destinationOffset,
-                        startIndex = sourceOffset,
-                        endIndex = sourceOffset + copyCount,
-                    )
+            val gap = if (gapBytes == 0) segmentBytes else ByteArray(gapBytes)
+            fun readSpan(length: Long, buffer: ByteArray, keep: Boolean) {
+                var offset = 0L
+                while (offset < length) {
+                    checkPcmConversionNotInterrupted()
+                    val count = minOf(CRC_SCRATCH_BYTES.toLong(), length - offset).toInt()
+                    val start = if (keep) offset.toInt() else 0
+                    input.readFully(buffer, start, count)
+                    crc.update(buffer, start, count)
+                    offset += count
                 }
-                payloadOffset = blockEnd
-                remaining -= count.toLong()
             }
+            readSpan(segmentByteOffset, gap, keep = false)
+            readSpan(segmentByteCount, segmentBytes, keep = true)
+            readSpan(suffixBytes, gap, keep = false)
         }
         if (crc.value.toInt() != expectedPayloadChecksum) {
             throw java.io.IOException("PCM chunk checksum mismatch: ${file.name}")
