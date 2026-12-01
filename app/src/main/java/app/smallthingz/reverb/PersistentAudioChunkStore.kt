@@ -2411,53 +2411,32 @@ internal class PersistentAudioChunkStore internal constructor(
         access.readFully(suffix)
 
         ensureQuarantineDirectoryDurableLocked()
-        // Independent of append vs startup. A crash after directory sync leaves reusable evidence.
-        val target = File(quarantineDirectory, "${file.name}.torn-suffix-$alignedEnd-${original.sha256.toHexString()}")
-        val path = target.toPath()
-        var ownedIdentity: String? = null
-        val channel = try {
-            FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).also {
-                ownedIdentity = resolveFileIdentity(target)
-            }
-        } catch (_: java.nio.file.FileAlreadyExistsException) {
-            if (!observeStoragePath(target).isRegularFile) throw IOException("Invalid preserved suffix: $target")
-            FileChannel.open(path, StandardOpenOption.WRITE, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-        }
+        // Exclusive creation publishes all evidence in one directory entry. If a crash leaves
+        // the entry visible, retry can verify it without allocating another inode or data block.
+        val name = "${file.name}.torn-suffix-$alignedEnd-${original.sha256.toHexString()}-${suffix.toHexString()}"
+        val marker = File(quarantineDirectory, name)
         try {
-            val targetIdentity = channel.use { handle ->
-                val reserved = ownedIdentity ?: resolveFileIdentity(target)
-                if (reserved.isBlank()) throw IOException("Unable to identify preserved suffix")
-                if (ownedIdentity != null) java.nio.channels.Channels.newOutputStream(handle).write(suffix)
-                handle.force(true)
-                reserved
-            }
-            forceDirectoryDurable(quarantineDirectory)
-            val readBack = ByteArray(count)
-            java.io.DataInputStream(FileInputStream(target)).use { input ->
-                input.readFully(readBack)
-                if (input.read() != -1 || !readBack.contentEquals(suffix)) {
-                    throw IOException("Preserved suffix does not match the torn frame")
-                }
-            }
-            access.seek(alignedEnd)
-            access.readFully(readBack)
-            if (!readBack.contentEquals(suffix) || access.length() != physicalEnd ||
-                !sameFileObjectAcrossRename(targetIdentity, resolveFileIdentity(target)) ||
-                !copyDigestMatches(original, FileInputStream(file).use { sha256Exact(it, physicalEnd) })
-            ) throw IOException("Torn chunk or suffix changed before truncation")
-            requireSourceIdentity()
-        } catch (failure: Exception) {
-            // Never remove a pre-existing suffix. Only this invocation can abandon its reservation.
-            try {
-                if (ownedIdentity?.let { sameFileObjectAcrossRename(it, resolveFileIdentity(target)) } == true) {
-                    Files.delete(path)
-                    forceDirectoryDurable(quarantineDirectory)
-                }
-            } catch (cleanup: Exception) {
-                if (cleanup !== failure) failure.addSuppressed(cleanup)
-            }
-            throw failure
+            Files.createFile(marker.toPath())
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            // Revalidate the existing marker under the same checks as a new one.
         }
+        fun markerIdentity(): String {
+            val current = preservationFileIdentity(marker) // Only regular, non-symlink entries have identity.
+            if (current.isBlank() || Files.size(marker.toPath()) != 0L) {
+                throw IOException("Invalid torn frame marker: $marker")
+            }
+            return current
+        }
+        val reserved = markerIdentity()
+        forceDirectoryDurable(quarantineDirectory)
+        val readBack = ByteArray(count)
+        access.seek(alignedEnd)
+        access.readFully(readBack)
+        if (!readBack.contentEquals(suffix) || access.length() != physicalEnd ||
+            !copyDigestMatches(original, FileInputStream(file).use { sha256Exact(it, physicalEnd) }) ||
+            !fileIdentityMatches(reserved, markerIdentity())
+        ) throw IOException("Torn chunk or marker changed before truncation")
+        requireSourceIdentity()
     }
 
     private fun isTornCopyOutOfSpace(error: IOException): Boolean {

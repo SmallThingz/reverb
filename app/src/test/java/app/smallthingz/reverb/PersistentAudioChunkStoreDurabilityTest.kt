@@ -1117,8 +1117,41 @@ class PersistentAudioChunkStoreDurabilityTest {
         }
     }
 
-    private enum class TornCase { APPEND, BARRIER_FAILURE, CRASH, MISMATCH }
-    private class CrashAfterSuffixSync : Error()
+    @Test
+    fun restartReusesEmptyMarkerAfterCreateBeforeDirectorySync() = checkLimitedTornPreservation(TornCase.AFTER_CREATE)
+
+    @Test
+    fun sevenTornBytesRoundTripFromTheEmptyMarkerName() = withStoreRoot { root ->
+        val pcm = ByteArray(512)
+        val torn = byteArrayOf(0, 1, 15, 16, 127, -128, -1)
+        fun configureStereo(store: PersistentAudioChunkStore) =
+            store.configure(RetentionMode.SIZE, 128 * 1024L, 8000, 2, PcmSampleFormat.PCM_FLOAT)
+        val writer = PersistentAudioChunkStore(root)
+        configureStereo(writer)
+        assertEquals(pcm.size, writer.append(pcm, 0, pcm.size))
+        simulateProcessDeath(writer)
+        val chunk = File(root, "$BUFFER_CHUNKS_FOLDER_NAME/0")
+        val alignedEnd = chunk.length()
+        chunk.appendBytes(torn)
+        val digest = chunk.inputStream().use(::sha256).sha256.toHexString()
+        PersistentAudioChunkStore(rootDirectory = root, directorySync = { directory ->
+            if (directory.name == "preserved" && File(directory, "0.partial-frame").isFile) {
+                throw java.nio.file.FileSystemException(directory.path, null, "No space left on device")
+            }
+            forceRecordingDirectoryDurable(directory)
+        }).use { recovered ->
+            configureStereo(recovered)
+            assertEquals(pcm.size.toLong(), recovered.countFilledBytes())
+        }
+        assertEquals(alignedEnd, chunk.length())
+        val marker = File(root, "preserved").listFiles()!!.single()
+        assertEquals("0.torn-suffix-$alignedEnd-$digest-00010f107f80ff", marker.name)
+        assertEquals(0L, marker.length())
+        assertArrayEquals(torn, marker.name.substringAfterLast('-').hexToByteArray())
+    }
+
+    private enum class TornCase { APPEND, BARRIER_FAILURE, AFTER_CREATE, CRASH, MISMATCH }
+    private class InterruptedMarkerCommit : Error()
 
     private fun checkLimitedTornPreservation(scenario: TornCase) = withStoreRoot { root ->
         val earlier = pcmBytes(320)
@@ -1128,7 +1161,7 @@ class PersistentAudioChunkStoreDurabilityTest {
         val chunk = File(root, "$BUFFER_CHUNKS_FOLDER_NAME/1")
         var physicalEnd = 0L
         var failSuffix = scenario == TornCase.BARRIER_FAILURE
-        var crash = scenario == TornCase.CRASH || scenario == TornCase.MISMATCH
+        var crash = scenario in setOf(TornCase.AFTER_CREATE, TornCase.CRASH, TornCase.MISMATCH)
         var awaitingSuffix = false
         var fullAttempts = 0
         var suffixCommits = 0
@@ -1148,9 +1181,18 @@ class PersistentAudioChunkStoreDurabilityTest {
                         if (failSuffix) throw IOException("Injected suffix directory barrier failure")
                         forceRecordingDirectoryDurable(directory)
                         suffixCommits++
-                        if (crash) throw CrashAfterSuffixSync()
+                        if (crash) throw InterruptedMarkerCommit()
                     }
                 }
+            }, preservationFileIdentity = { file ->
+                if (crash && scenario == TornCase.AFTER_CREATE && "-suffix-" in file.name) {
+                    // The first observation follows the real exclusive create, before any barrier.
+                    assertTrue(file.isFile)
+                    assertEquals(0L, file.length())
+                    awaitingSuffix = false
+                    throw InterruptedMarkerCommit()
+                }
+                resolveFileIdentity(file)
             })
         }
         val store = open()
@@ -1163,15 +1205,16 @@ class PersistentAudioChunkStoreDurabilityTest {
         val preserved = File(root, "preserved")
         var committedIdentity: String? = null
         if (crash) {
-            assertThrows(CrashAfterSuffixSync::class.java) { store.append(attempted, 0, attempted.size) }
+            assertThrows(InterruptedMarkerCommit::class.java) { store.append(attempted, 0, attempted.size) }
             simulateAbruptProcessDeathWithoutSync(store)
             crash = false
             val intact = chunk.readBytes()
             assertEquals(physicalEnd, intact.size.toLong())
             val suffix = preserved.listFiles()!!.single()
             val digest = sha256(intact.inputStream()).sha256.toHexString()
-            assertEquals("1.torn-suffix-${physicalEnd - 1}-$digest", suffix.name)
-            assertArrayEquals(byteArrayOf(attempted[6]), suffix.readBytes())
+            assertEquals("1.torn-suffix-${physicalEnd - 1}-$digest-${byteArrayOf(attempted[6]).toHexString()}", suffix.name)
+            assertEquals(0L, suffix.length())
+            assertArrayEquals(byteArrayOf(attempted[6]), suffix.name.substringAfterLast('-').hexToByteArray())
             committedIdentity = resolveFileIdentity(suffix)
             if (scenario == TornCase.MISMATCH) {
                 val changed = byteArrayOf(attempted[6].inc())
@@ -1193,13 +1236,16 @@ class PersistentAudioChunkStoreDurabilityTest {
             assertThrows(IOException::class.java) { store.sealActiveChunk() }
             simulateAbruptProcessDeathWithoutSync(store)
             val intact = chunk.readBytes()
-            assertTrue(preserved.listFiles()!!.isEmpty())
+            val pending = preserved.listFiles()!!.single()
+            committedIdentity = resolveFileIdentity(pending)
             repeat(2) {
                 open().use { retry ->
                     assertThrows(IOException::class.java) { configure(retry, 128 * 1024L) }
                 }
                 assertArrayEquals(intact, chunk.readBytes())
-                assertTrue("failed retry stranded a reservation", preserved.listFiles()!!.isEmpty())
+                assertEquals(listOf(pending), preserved.listFiles()!!.toList())
+                assertEquals(0L, pending.length())
+                assertTrue(fileIdentityMatches(committedIdentity, resolveFileIdentity(pending)))
             }
             failSuffix = false
         } else if (scenario == TornCase.APPEND) {
@@ -1221,7 +1267,8 @@ class PersistentAudioChunkStoreDurabilityTest {
         assertEquals(if (scenario == TornCase.CRASH) 2 else 1, suffixCommits)
         val suffix = preserved.listFiles()!!.single()
         if (committedIdentity != null) assertTrue(fileIdentityMatches(committedIdentity, resolveFileIdentity(suffix)))
-        assertArrayEquals(byteArrayOf(attempted[6]), suffix.readBytes())
+        assertEquals(0L, suffix.length())
+        assertArrayEquals(byteArrayOf(attempted[6]), suffix.name.substringAfterLast('-').hexToByteArray())
     }
 
     @Test
