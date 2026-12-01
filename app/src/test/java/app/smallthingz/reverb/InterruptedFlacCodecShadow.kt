@@ -26,6 +26,7 @@ class InterruptedFlacCodecShadow {
     }
 
     private val input = ByteBuffer.allocate(512)
+    private var submittedBytes = 0
     private val pending = ArrayDeque<Pair<ByteArray, Int>>()
     private var active: Pair<ByteArray, Int>? = null
 
@@ -39,11 +40,13 @@ class InterruptedFlacCodecShadow {
     @Implementation fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int) {
         check(index == 0 && offset == 0)
         if (flags == MediaCodec.BUFFER_FLAG_END_OF_STREAM) {
-            check(size == 0)
+            check(size == 0 && submittedBytes == 512)
             pending.add(byteArrayOf() to flags)
         } else {
-            check(size == 512 && input.array().all { it == 0.toByte() })
-            pending.add(frame to 0)
+            check(size in 1..(512 - submittedBytes))
+            check((0 until size).all { input.get(it) == 0.toByte() })
+            submittedBytes += size
+            if (submittedBytes == 512) pending.add(frame to 0)
         }
     }
     @Implementation fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {

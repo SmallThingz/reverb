@@ -1052,7 +1052,13 @@ class DurableSaveCoordinatorAdmissionTest {
             var writerStarting = false
             DurableSaveFaultHooks.onBoundary = { jobId, boundary ->
                 if (jobId == id && boundary == "BEFORE_WRITER") writerStarting = true
-                if (jobId == id && flac && boundary == "PCM_BATCH") throw SimulatedProcessDeath()
+                if (jobId == id && flac && boundary == "PCM_BATCH") {
+                    val frame = InterruptedFlacCodecShadow.frame
+                    val bytes = provider.output(provider.uri).readBytes()
+                    if (bytes.size >= frame.size && bytes.copyOfRange(bytes.size - frame.size, bytes.size).contentEquals(frame)) {
+                        throw SimulatedProcessDeath()
+                    }
+                }
             }
             try {
                 assertThrows(SimulatedProcessDeath::class.java) {
