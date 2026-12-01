@@ -298,7 +298,15 @@ data class RecordingOutputTarget(
     val stagingDisplayName: String = "",
     val stagingIdentity: String = "",
     val publishedIdentity: String = "",
-)
+) {
+    // Only the live creator can carry descriptor evidence into its first writable open.
+    internal var stagingDescriptorProof: ProviderPayloadRevision? = null
+        private set
+
+    internal fun withStagingDescriptorProof(proof: ProviderPayloadRevision?): RecordingOutputTarget = apply {
+        stagingDescriptorProof = proof
+    }
+}
 
 /** Legacy app-private location used by older Reverb builds; always scanned for recovery. */
 fun getSavedRecordingsDirectory(context: Context): File {
@@ -1838,27 +1846,35 @@ private fun stableMediaStoreDescriptorSize(
     projection: Array<String>,
     generation: Long,
     path: String,
-    publishedName: String?,
+    expectedName: String?,
     cancellationSignal: CancellationSignal?,
+    observeEmptyStaging: ((ProviderPayloadRevision) -> Unit)? = null,
+    openedDescriptor: FileDescriptor? = null,
 ): Long? {
     val resolver = context.contentResolver
-    return resolver.openFileDescriptor(uri, "r", cancellationSignal)?.use { descriptor ->
-        val size = regularDescriptorSize(descriptor.fileDescriptor) ?: return@use null
+    fun observe(descriptor: FileDescriptor): Long? {
+        val stagingProof = if (observeEmptyStaging != null) nativeProviderPayloadRevision(descriptor) ?: return null else null
+        val size = stagingProof?.sizeBytes ?: regularDescriptorSize(descriptor) ?: return null
+        if (stagingProof != null && size != 0L) return null
         // Bind descriptor geometry to the same managed row revision across the open.
-        resolver.query(uri, projection, null, null, null, cancellationSignal)?.use after@{ row ->
+        return resolver.query(uri, projection, null, null, null, cancellationSignal)?.use after@{ row ->
             if (!row.moveToFirst() ||
                 row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED)) != generation ||
                 row.getString(row.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)) != path
             ) return@after null
-            if (publishedName != null &&
-                (row.getString(row.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)) != publishedName ||
-                    row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)) != 0L)
+            if (expectedName != null &&
+                (row.getString(row.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)) != expectedName ||
+                    row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)) != (if (stagingProof != null) 1L else 0L))
             ) return@after null
             val reported = row.optionalLong(row.getColumnIndex(MediaStore.MediaColumns.SIZE))
             size.takeIf { (reported == null || reported == size) && !row.moveToNext() &&
-                regularDescriptorSize(descriptor.fileDescriptor) == size }
+                regularDescriptorSize(descriptor) == size }?.also {
+                if (stagingProof != null) observeEmptyStaging?.invoke(stagingProof)
+            }
         }
     }
+    return if (openedDescriptor != null) observe(openedDescriptor) else
+        resolver.openFileDescriptor(uri, "r", cancellationSignal)?.use { observe(it.fileDescriptor) }
 }
 
 internal data class ProviderCatalogObservation(
@@ -4818,6 +4834,7 @@ internal data class NewlyCreatedOutputObservation(
     val pending: Boolean?,
     val directoryMatches: Boolean,
     val providerIdentity: String = "",
+    val stagingDescriptorProof: ProviderPayloadRevision? = null,
 )
 
 internal fun newlyCreatedOutputMayBeWritten(
@@ -4904,12 +4921,17 @@ private fun requireWritableStagingTargetStillEmpty(
         )
         RecordingStorageType.MEDIASTORE -> {
             val uri = requireNotNull(target.uri)
-            queryCreatedMediaStoreOutput(context, uri, target.stagingDisplayName) {
-                when {
-                    target.stagingIdentity.isNotBlank() -> null
-                    openedDescriptor != null -> regularDescriptorSize(openedDescriptor)
-                    else -> probeMediaStoreStagingSize(context, uri)
-                }
+            queryCreatedMediaStoreOutput(context, uri, target.stagingDisplayName,
+                probeMissingSize = target.stagingIdentity.isBlank() || target.stagingDescriptorProof != null,
+                openedDescriptor = openedDescriptor,
+            )?.takeIf { current ->
+                val created = target.stagingDescriptorProof
+                created == null || current.providerIdentity.isNotBlank() &&
+                    (current.stagingDescriptorProof == null ||
+                        providerPayloadObjectMatches(created, current.stagingDescriptorProof)) &&
+                    (openedDescriptor != null || current.providerIdentity == target.stagingIdentity) &&
+                    (openedDescriptor == null || current.stagingDescriptorProof != null ||
+                        providerPayloadObjectMatches(created, nativeProviderPayloadRevision(openedDescriptor)))
             }
         }
     }
@@ -4966,7 +4988,8 @@ internal fun queryCreatedMediaStoreOutput(
     context: Context,
     uri: Uri,
     expectedDisplayName: String,
-    readMissingSize: () -> Long? = { null },
+    probeMissingSize: Boolean = false,
+    openedDescriptor: FileDescriptor? = null,
 ): NewlyCreatedOutputObservation? {
     val useGeneration = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val projection = arrayOf(
@@ -4998,12 +5021,20 @@ internal fun queryCreatedMediaStoreOutput(
         val directoryMatches = !rows.isNull(pathIndex) && rows.getString(pathIndex) == MEDIA_STORE_RELATIVE_PATH
         val displayName = rows.getString(nameIndex)
         val reportedSize = rows.optionalLong(sizeIndex)
-        // Descriptor geometry may prove emptiness. Only the row can supply identity metadata.
-        val observedSize = if (reportedSize == null && displayName == expectedDisplayName &&
-            pending == true && directoryMatches && !mimeType.isNullOrBlank()
-        ) readMissingSize() else reportedSize
-        val modifiedKnown = modifiedIndex >= 0 && !rows.isNull(modifiedIndex)
         val generation = rows.optionalLong(generationIndex)
+        val canProbe = probeMissingSize && reportedSize == null && displayName == expectedDisplayName &&
+            pending == true && directoryMatches && !mimeType.isNullOrBlank()
+        var stagingProof: ProviderPayloadRevision? = null
+        val observedSize = when {
+            !canProbe -> reportedSize
+            generation != null && generation > 0L -> stableMediaStoreDescriptorSize(context, uri,
+                projection, generation, MEDIA_STORE_RELATIVE_PATH, expectedDisplayName, null,
+                observeEmptyStaging = { stagingProof = it }, openedDescriptor = openedDescriptor)
+            openedDescriptor != null -> regularDescriptorSize(openedDescriptor)
+            else -> probeMediaStoreStagingSize(context, uri)
+        }
+        val identitySize = reportedSize ?: observedSize?.takeIf { generation != null && generation > 0L }
+        val modifiedKnown = modifiedIndex >= 0 && !rows.isNull(modifiedIndex)
         NewlyCreatedOutputObservation(
             displayName = displayName,
             sizeBytes = observedSize?.coerceAtLeast(0L) ?: 0L,
@@ -5011,11 +5042,12 @@ internal fun queryCreatedMediaStoreOutput(
             isFile = !mimeType.isNullOrBlank(),
             pending = pending,
             directoryMatches = directoryMatches,
+            stagingDescriptorProof = stagingProof,
             // Keep the exact row's revision with the staging metadata at this handoff.
             providerIdentity = mediaStoreProviderIdentityFromMetadata(
                 id = uri.toString(),
-                sizeKnown = reportedSize != null && reportedSize >= 0L,
-                sizeBytes = reportedSize ?: 0L,
+                sizeKnown = identitySize != null && identitySize >= 0L,
+                sizeBytes = identitySize ?: 0L,
                 modifiedKnown = modifiedKnown,
                 modifiedSeconds = if (modifiedKnown) rows.getLong(modifiedIndex) else 0L,
                 generationKnown = generation != null,
@@ -5049,7 +5081,7 @@ private fun createMediaStoreOutputTarget(
     }
     val uri = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
         ?: throw IOException("Unable to create MediaStore recording")
-    val observation = queryCreatedMediaStoreOutput(context, uri, stagingName) { probeMediaStoreStagingSize(context, uri) }
+    val observation = queryCreatedMediaStoreOutput(context, uri, stagingName, probeMissingSize = true)
     if (!newlyCreatedOutputMayBeWritten(stagingName, requirePending = true, observation)) {
         // The returned URI is not enough authority to truncate/write an arbitrary provider row.
         // Preserve an unproven object untouched; pending/staging naming keeps a genuine partial
@@ -5067,7 +5099,7 @@ private fun createMediaStoreOutputTarget(
         staging = true,
         stagingDisplayName = stagingName,
         stagingIdentity = observation?.providerIdentity.orEmpty(),
-    )
+    ).withStagingDescriptorProof(observation?.stagingDescriptorProof)
 }
 
 private fun createDocumentOutputTarget(

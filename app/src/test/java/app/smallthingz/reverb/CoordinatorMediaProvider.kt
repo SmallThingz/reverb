@@ -21,6 +21,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     private val rows = mutableListOf<Row>()
     var hiddenOriginalColumns = emptySet<String>()
     var omitOriginalSizeAndGeneration = false
+    var nullOriginalSize = false
     var initialGeneration: Long? = 9L
     var allowRetry = false
     val name: String? get() = rows.firstOrNull { it.uri == uri }?.name
@@ -101,7 +102,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
                 MediaStore.MediaColumns._ID to entry.uri.lastPathSegment!!.toLong(),
                 MediaStore.MediaColumns.DISPLAY_NAME to entry.name,
                 MediaStore.MediaColumns.MIME_TYPE to entry.mime,
-                MediaStore.MediaColumns.SIZE to if (entry.uri != sentinelUri && entry.file.length() > 0L) {
+                MediaStore.MediaColumns.SIZE to if (entry.uri == this.uri && nullOriginalSize) null else if (entry.uri != sentinelUri && entry.file.length() > 0L) {
                     copiedOutputReportedSize ?: entry.file.length()
                 } else entry.file.length(),
                 MediaStore.MediaColumns.DATE_MODIFIED to 100L,

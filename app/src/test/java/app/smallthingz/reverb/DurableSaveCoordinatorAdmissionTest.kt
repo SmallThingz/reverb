@@ -342,8 +342,49 @@ class DurableSaveCoordinatorAdmissionTest {
         it.configure(RetentionMode.SIZE, 4096, 8_000, 1, PcmSampleFormat.PCM_16, deferRetentionCleanup = true)
     }
 
-    @Test fun materializedWavPublishesExactPcmAndRetiresPins() = withFixture { context, root, store, pcm ->
+    @Test fun materializedWavPublishesExactPcmAndRetiresPins() = checkMaterializedWav {}
+
+    @Test fun omittedSizeMaterializesThroughRegistrationAndPinRetirement() = checkMaterializedWav {
+        it.hiddenOriginalColumns = setOf(android.provider.MediaStore.MediaColumns.SIZE)
+    }
+
+    @Test fun nullSizeMaterializesThroughRegistrationAndPinRetirement() = checkMaterializedWav {
+        it.nullOriginalSize = true
+    }
+
+    @Test fun interruptedDescriptorSizedCreationRetriesOnFreshRow() = withFixture { context, root, store, pcm ->
         withOwnedMedia(context, root) { provider ->
+            provider.nullOriginalSize = true
+            provider.allowRetry = true
+            val first = coordinator(context)
+            val id = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                first.admit(it, managedWavRequest()).id
+            }
+            provider.ownedJobIds += id
+            DurableSaveFaultHooks.onBoundary = { job, stage ->
+                if (job == id && stage == "BEFORE_WRITER") throw SimulatedProcessDeath()
+            }
+            try {
+                assertThrows(SimulatedProcessDeath::class.java) { first.materialize(id) {} }
+            } finally { DurableSaveFaultHooks.onBoundary = null }
+            val journal = DurableSaveJournal(File(root, "durable-saves"))
+            val pins = journal.read(id).source.objects.map { File(it.sourcePath) }
+            assertTrue(pins.all(DurablePcmPins::isProtected))
+            val retry = coordinator(context)
+            assertEquals(id, retry.recover().single().id)
+            val result = retry.materialize(id) {}
+            assertEquals(provider.retryUri.toString(), result.id)
+            assertEquals(0L, provider.output(provider.uri).length())
+            assertEquals(1, provider.pendingOf(provider.uri))
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            assertArrayEquals(expectedWav(pcm), provider.output(provider.retryUri).readBytes())
+            assertTrue(pins.none(DurablePcmPins::isProtected))
+        }
+    }
+
+    private fun checkMaterializedWav(configure: (CoordinatorMediaProvider) -> Unit) = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            configure(provider)
             val first = coordinator(context)
             val handle = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
                 first.admit(it, managedWavRequest())
@@ -361,6 +402,7 @@ class DurableSaveCoordinatorAdmissionTest {
             val catalog = runBlocking { RecordingDatabase.getInstance(context).recordingDao().findById(recording.id) }
             assertEquals(recording, catalog)
             assertEquals(expectedProviderIdentity(provider), recording.fileIdentity)
+            assertEquals(1, provider.openedModes.count { it == "rw" })
             assertFalse(provider.deleted)
             assertFalse(journal.directory(handle.id).exists())
             assertTrue(source.none { DurablePcmPins.isProtected(File(it.sourcePath)) })

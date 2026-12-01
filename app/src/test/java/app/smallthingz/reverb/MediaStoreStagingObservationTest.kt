@@ -82,7 +82,32 @@ class MediaStoreStagingObservationTest {
     fun omittedSizeAtCreationAcceptsAnEmptyReadOnlyDescriptor() = withProvider { app, provider ->
         provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
         createTarget(app)
-        assertEquals(listOf("insert", "query", "open:r"), provider.events)
+        assertEquals(listOf("insert", "query", "open:r", "query"), provider.events)
+    }
+
+    @Test fun descriptorSizedStagingAllowsGenerationAdvanceOnWritableOpen() = withProvider { app, provider ->
+        provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+        val target = createTarget(app)
+        provider.onOpen = { provider.generation = 10L }
+        openWritableParcelFileDescriptor(app, target).use { assertEquals(0L, it.statSize) }
+        assertEquals(1, provider.events.count { it == "open:rw" })
+    }
+
+    @Test fun descriptorSizedStagingRejectsDifferentEmptyWritableInode() = withProvider { app, provider ->
+        provider.omittedColumns = setOf(MediaStore.MediaColumns.SIZE)
+        val target = createTarget(app)
+        val original = File(provider.payload.parentFile, "original-staging")
+        provider.onOpen = {
+            check(provider.payload.renameTo(original))
+            check(provider.payload.createNewFile())
+        }
+        assertThrows(IOException::class.java) {
+            ParcelFileDescriptor.AutoCloseOutputStream(openWritableParcelFileDescriptor(app, target)).use { it.write(1) }
+        }
+        assertEquals(0L, original.length())
+        assertEquals(0L, provider.payload.length())
+        assertEquals(1, provider.events.count { it == "open:rw" })
+        assertTrue(provider.descriptors.none { it.valid() })
     }
 
     @Test
@@ -120,15 +145,18 @@ class MediaStoreStagingObservationTest {
             provider.omitHiddenSize = omitSize
             if (fault == VerificationFault.DATE_ONLY) provider.generation = null
             val target = createTarget(app)
-            assertEquals(listOf("insert", "query", "open:r"), provider.events)
+            val creation = listOf("insert", "query", "open:r") +
+                if (provider.generation != null) listOf("query") else emptyList()
+            assertEquals(creation, provider.events)
             val pcm = byteArrayOf(1, 2, 3, 4)
             val header = buildWavHeaderBytes(48_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
             val wav = header + pcm
             val descriptor = openWritableParcelFileDescriptor(app, target)
             ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
-                val admission = provider.events.drop(3)
-                assertTrue(admission == listOf("query", "open:r", "open:rw", "query") ||
-                    admission == listOf("query", "open:rw", "query"))
+                val admission = if (provider.generation != null)
+                    listOf("query", "open:r", "query", "open:rw", "query", "query")
+                else listOf("query", "open:r", "open:rw", "query")
+                assertEquals(admission, provider.events.drop(creation.size))
                 output.write(wav)
                 assertEquals(wav.size.toLong(), descriptor.statSize)
                 val native = requireNotNull(nativeProviderPayloadRevision(descriptor.fileDescriptor))
