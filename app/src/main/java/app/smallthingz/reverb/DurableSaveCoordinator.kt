@@ -2,8 +2,13 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 
@@ -222,17 +227,31 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                             }
                         }
                     } else {
-                    val fingerprint = readStableOutputFingerprint(context, partial.storageType, partial.id,
-                        partial.stagingIdentity.takeIf(String::isNotBlank))
-                        ?: recoverEmptyMediaStoreOutputFingerprint(context, partial)
-                        ?: throw IOException("Interrupted output is unavailable; staging is preserved")
-                    if (partial.stagingIdentity.isBlank() || !stagingFingerprintMatchesCreatedObject(partial, fingerprint)) {
-                        throw IOException("Interrupted output ownership is uncertain")
-                    }
-                    commit(record.copy(fingerprint = fingerprint))
-                    if (!suppressAndDeleteOutputTarget(context, partial, fingerprint)) {
-                        throw IOException("Interrupted output cleanup is pending")
-                    }
+                        val metadata = requireWritingStagingSlot(record, partial)
+                        val savedProof = record.fingerprint
+                        // MediaStore destructive replay cannot borrow missing row identity from a descriptor.
+                        val unidentifiableRow = partial.storageType == RecordingStorageType.MEDIASTORE &&
+                            metadata?.providerIdentity.isNullOrBlank()
+                        val proof = when {
+                            savedProof != null -> savedProof
+                            unidentifiableRow -> null
+                            else -> proveInterruptedWrite(record, partial, checkActive)
+                        }
+                        requireWritingStagingSlot(record, partial)
+                        if (proof == null) {
+                            // COPY staging is excluded from automatic publication even after restart.
+                            if (!isDurableSaveCopyStagingName(partial.stagingDisplayName, partial.displayName)) {
+                                throw IOException("Interrupted output may still be published; staging is preserved")
+                            }
+                            journal.preserveWritingManifest(record)
+                            DurableSaveFaultHooks.reached(id, "WRITING_ATTEMPT_PRESERVED")
+                        } else {
+                            if (savedProof == null) commit(record.copy(fingerprint = proof))
+                            // Cleanup compares current bytes AND identity to the original proof.
+                            if (!suppressAndDeleteOutputTarget(context, partial, proof)) {
+                                throw IOException("Interrupted output cleanup is pending")
+                            }
+                        }
                     }
                 }
                 commit(record.copy(stage = DurableSaveStage.QUEUED, output = null, fingerprint = null, creationName = "", error = ""))
@@ -424,6 +443,106 @@ internal class DurableSaveCoordinator private constructor(private val context: C
     }
 
     private fun persist(record: DurableSaveRecord) = synchronized(journalLock) { journal.write(record) }
+
+    private fun requireWritingStagingSlot(
+        record: DurableSaveRecord, target: RecordingOutputTarget,
+    ): NewlyCreatedOutputObservation? {
+        val name = target.stagingDisplayName
+        if (!target.staging || !isStagingOutputName(name) || !isDirectChildBasename(name) ||
+            (record.creationName.isNotEmpty() && record.creationName != name)
+        ) throw IOException("Interrupted output has no matching staging name")
+        if (target.storageType == RecordingStorageType.FILE) {
+            if (target.file?.name != name) throw IOException("Interrupted file no longer occupies its staging slot")
+            return null
+        }
+        val uri = target.uri ?: throw IOException("Missing staging URI")
+        val mediaStore = target.storageType == RecordingStorageType.MEDIASTORE
+        val row = if (mediaStore) queryCreatedMediaStoreOutput(context, uri, name)
+            else queryCreatedDocumentOutput(context, Uri.parse(target.directoryId), uri)
+        if (uri.toString() != target.id || row == null || !row.isFile || !row.directoryMatches ||
+            row.displayName != name || (mediaStore && row.pending != true)
+        ) throw IOException("Interrupted output no longer occupies its staging slot")
+        return row
+    }
+
+    private fun proveInterruptedWrite(record: DurableSaveRecord, target: RecordingOutputTarget,
+                                      checkActive: () -> Unit): StableOutputFingerprint? {
+        val metadataOnly = target.storageType != RecordingStorageType.FILE &&
+            parseDocumentNativeIdentity(target.stagingIdentity) == null
+        // A compressed partial cannot be attributed by its encoded length. Leave its
+        // bytes untouched and retry from pins without reading the old payload.
+        if (metadataOnly && record.request.format == ExportFormat.FLAC) return null
+        val created = target.stagingIdentity.takeIf(String::isNotBlank)
+            ?: throw IOException("Interrupted output has no creation identity")
+        val proof = readStableOutputFingerprint(context, target.storageType, target.id, created)
+            ?: return recoverEmptyMediaStoreOutputFingerprint(context, target)
+                ?: throw IOException("Interrupted output is unavailable; staging is preserved")
+        if (!stagingFingerprintMatchesCreatedObject(target, proof)) {
+            throw IOException("Interrupted output ownership is uncertain")
+        }
+        // Native creation identities bind the inode. Metadata-only identities can identify
+        // just the URI across writes, so require independent evidence from this job.
+        if (target.storageType == RecordingStorageType.FILE || parseDocumentNativeIdentity(created) != null) return proof
+        if (proof.digest.byteCount == 0L && providerRecordingIdentityMatches(created, proof.providerIdentity.orEmpty())) {
+            return proof
+        }
+        val request = record.request
+        val headerSize = buildWavHeaderBytes(request.sampleRate, request.channelCount, request.sampleFormat, 0L).size
+        val bodySize = proof.digest.byteCount - headerSize
+        if (bodySize <= 0 || bodySize % (request.channelCount * request.sampleFormat.bytesPerSample) != 0L) {
+            return null // A partial header or a short physical write can end before a complete frame.
+        }
+        if (!matchesPinnedWavPrefix(record, target, proof.digest, checkActive)) {
+            throw IOException("Interrupted output does not match a provable partial write")
+        }
+        return proof
+    }
+
+    private fun matchesPinnedWavPrefix(record: DurableSaveRecord, target: RecordingOutputTarget,
+                                       observed: CopyDigest, checkActive: () -> Unit): Boolean {
+        val request = record.request
+        if (request.format != ExportFormat.WAV) return false
+        val format = request.sampleFormat
+        val emptyHeader = buildWavHeaderBytes(request.sampleRate, request.channelCount, format, 0L)
+        val bodySize = observed.byteCount - emptyHeader.size
+        if (bodySize <= 0 || bodySize > 0xffff_ffffL) return false
+        val header = ByteArray(emptyHeader.size)
+        val uri = target.uri ?: return false
+        val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return false
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { DataInputStream(it).readFully(header) }
+        val declared = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getInt(header.size - 4).toLong() and 0xffff_ffffL
+        // The writer initially emits a zero-length header. A completed close adds RIFF
+        // padding and writes the final frame count. Preserve torn or unfamiliar encodings.
+        val dataSize = if (declared == 0L) bodySize else declared
+        val frameBytes = request.channelCount * format.bytesPerSample
+        if (dataSize % frameBytes != 0L || (declared != 0L && bodySize != declared + (declared and 1L)) ||
+            !header.contentEquals(buildWavHeaderBytes(request.sampleRate, request.channelCount, format, declared))
+        ) return false
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(header)
+        var remaining = dataSize
+        // readNormalized's frame limit keeps the newest frames. Use the original export
+        // limit and stop after its prefix, exactly as the interrupted writer consumed it.
+        val prefixComplete = IOException("Reached partial WAV boundary")
+        try {
+            record.source.range.readNormalized(request.sampleRate, request.channelCount, format,
+                exportFrameLimit(request.format, request.codec, request.sampleRate, request.channelCount, format)) {
+                    bytes, offset, count ->
+                checkActive()
+                val used = minOf(remaining, count.toLong()).toInt()
+                digest.update(bytes, offset, used)
+                remaining -= used
+                if (remaining == 0L) throw prefixComplete
+                count
+            }
+        } catch (error: IOException) {
+            if (error !== prefixComplete) throw error
+        }
+        if (remaining != 0L) return false
+        if (bodySize > dataSize) digest.update(0.toByte())
+        return digest.digest().contentEquals(observed.sha256)
+    }
 
     private fun validateDestination(record: DurableSaveRecord) {
         val directory = record.request.directoryId

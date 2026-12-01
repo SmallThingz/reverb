@@ -201,18 +201,7 @@ class DurableSaveJournalTest {
     @Test
     fun versionOnePinningManifestKeepsLegacyJobLocalPathsWithoutInventingSourceReferences() = withRoot { root ->
         val fixture = fixture(root)
-        val proofs = fixture.record.source.objects.map {
-            it.copy(sourcePath = "", sourceDirectoryIdentity = "", storeDirectoryIdentity = "")
-        }
-        val sourceNames = fixture.record.source.objects.associate { it.sourcePath to it.name }
-        fun legacySegments(items: List<PersistentAudioChunkStore.Segment>) = items.map { segment ->
-            segment.copy(record = segment.record.copy(file = File(fixture.directory,
-                requireNotNull(sourceNames[segment.record.file.absolutePath]))))
-        }
-        val range = fixture.record.source.range
-        val legacy = fixture.record.copy(stage = DurableSaveStage.PINNING, source = DurablePcmPins.Snapshot(
-            range.copy(segments = legacySegments(range.segments), leadingContext = legacySegments(range.leadingContext),
-                trailingContext = legacySegments(range.trailingContext)), proofs))
+        val legacy = legacyLocalPinningRecord(fixture)
         val wire = versionOneManifest(fixture.journal.encode(legacy))
         fixture.manifest.writeBytes(wire)
         val restored = fixture.journal.read(fixture.record.id)
@@ -222,6 +211,40 @@ class DurableSaveJournalTest {
         assertFalse(restored.source.range.segments.single().record.file.exists())
         assertArrayEquals(wire, fixture.manifest.readBytes())
         fixture.assertPinsUnchanged()
+    }
+
+    @Test
+    fun preservingVersionOneWritingManifestKeepsItsOriginalWireBytes() = withRoot { root ->
+        val fixture = fixture(root)
+        val name = "reverb-partial-copy.flac"
+        val file = File(root, name)
+        val target = RecordingOutputTarget(file.path, "clip.flac", "audio/flac", RecordingStorageType.FILE,
+            root.path, 1L, file = file, staging = true, stagingDisplayName = name, stagingIdentity = "fixture")
+        val writing = legacyLocalPinningRecord(fixture).copy(stage = DurableSaveStage.WRITING,
+            output = target, creationName = name)
+        val wire = versionOneManifest(fixture.journal.encode(writing))
+        fixture.manifest.writeBytes(wire)
+        val restored = fixture.journal.read(writing.id)
+        assertFalse(wire.contentEquals(fixture.journal.encode(restored)))
+        repeat(2) { fixture.journal.preserveWritingManifest(restored) }
+        assertArrayEquals(wire, File(root, "durable-save-preserved").listFiles()!!.single().readBytes())
+        assertArrayEquals(wire, fixture.manifest.readBytes())
+        fixture.assertPinsUnchanged()
+    }
+
+    private fun legacyLocalPinningRecord(fixture: Fixture): DurableSaveRecord {
+        val proofs = fixture.record.source.objects.map {
+            it.copy(sourcePath = "", sourceDirectoryIdentity = "", storeDirectoryIdentity = "")
+        }
+        val sourceNames = fixture.record.source.objects.associate { it.sourcePath to it.name }
+        fun legacySegments(items: List<PersistentAudioChunkStore.Segment>) = items.map { segment ->
+            segment.copy(record = segment.record.copy(file = File(fixture.directory,
+                requireNotNull(sourceNames[segment.record.file.absolutePath]))))
+        }
+        val range = fixture.record.source.range
+        return fixture.record.copy(stage = DurableSaveStage.PINNING, source = DurablePcmPins.Snapshot(
+            range.copy(segments = legacySegments(range.segments), leadingContext = legacySegments(range.leadingContext),
+                trailingContext = legacySegments(range.trailingContext)), proofs))
     }
 
     @Test

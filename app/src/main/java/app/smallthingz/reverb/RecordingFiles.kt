@@ -3976,6 +3976,11 @@ private fun parseStagingOutputNameParts(name: String): StagingOutputNameParts? =
     StagingOutputNameParts(kind, sessionId, parts[3])
 }.getOrNull()
 
+internal fun isDurableSaveCopyStagingName(name: String, finalName: String): Boolean {
+    val metadata = parseStagingOutputNameParts(name)?.metadata(finalName) ?: return false
+    return metadata.kind == StagingOutputKind.COPY && metadata.finalDisplayName == finalName
+}
+
 internal data class StagingOutputRecovery(
     val metadata: StagingOutputMetadata,
     val fingerprint: StableOutputFingerprint?,
@@ -4859,7 +4864,7 @@ private fun queryCreatedFileOutput(target: RecordingOutputTarget): NewlyCreatedO
     )
 }
 
-private fun queryCreatedDocumentOutput(
+internal fun queryCreatedDocumentOutput(
     context: Context,
     treeUri: Uri,
     documentUri: Uri,

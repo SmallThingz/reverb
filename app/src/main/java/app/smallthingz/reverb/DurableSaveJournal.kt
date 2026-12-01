@@ -148,6 +148,33 @@ internal class DurableSaveJournal(
         directorySync(directory)
     }
 
+    /** Keep the pre-retry manifest as evidence, outside the live job and pin indexes. */
+    fun preserveWritingManifest(record: DurableSaveRecord) {
+        require(record.stage == DurableSaveStage.WRITING && record.fingerprint == null && record.output != null)
+        val directory = directory(record.id)
+        val manifest = File(directory, "manifest")
+        val payload = readManifestBytes(directory, "manifest")
+        if (decode(payload, directory) != record) throw IOException("Interrupted save manifest changed before preservation")
+        val expected = java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+        val archive = preservationDirectory()
+        val receipt = File(archive, "${record.id}-${expected.toHexString()}.manifest")
+        // Journal updates always replace the manifest atomically. A hard link preserves
+        // these exact immutable bytes even if the process dies before requeueing.
+        try {
+            Files.createLink(receipt.toPath(), manifest.toPath())
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            // Replaying a crash at the link/barrier boundary revalidates the existing receipt.
+        }
+        val identity = resolveFileIdentity(receipt)
+        FileInputStream(receipt).use {
+            if (identity.isBlank() || !descriptorMatches(identity, it.fd) || it.channel.size() != payload.size.toLong() ||
+                !sha256Exact(it, payload.size.toLong()).sha256.contentEquals(expected) ||
+                !fileIdentityMatches(identity, resolveFileIdentity(receipt))
+            ) throw IOException("Interrupted staging receipt does not match the job")
+        }
+        directorySync(archive)
+    }
+
     data class Recovery(val failures: Map<String, String>, val presentIds: Set<String> = emptySet())
 
     fun recoverEach(onRecord: (DurableSaveRecord) -> Unit): Recovery = recoverEach(onRecord, { _, _ -> })
@@ -250,6 +277,16 @@ internal class DurableSaveJournal(
         directorySync(directory)
     }
 
+    private fun preservationDirectory(): File {
+        val preserved = File(root.parentFile, "durable-save-preserved")
+        if (storagePathState(preserved) == StoragePathState.MISSING && !preserved.mkdir()) {
+            throw IOException("Cannot preserve interrupted save manifest")
+        }
+        requireDirectory(preserved)
+        directorySync(requireNotNull(preserved.parentFile))
+        return preserved
+    }
+
     private fun preserveInvalidCandidate(directory: File, temporary: File) {
         val sourceIdentity = resolveFileIdentity(temporary).takeIf(String::isNotBlank)
             ?: throw IOException("Invalid save candidate identity unavailable")
@@ -259,12 +296,7 @@ internal class DurableSaveJournal(
             if (!fileIdentityMatches(sourceIdentity, resolveFileIdentity(temporary)) ||
                 !descriptorMatches(sourceIdentity, source.fd)) throw IOException("Invalid save candidate changed during preservation")
         }
-        val preserved = File(root.parentFile, "durable-save-preserved")
-        if (storagePathState(preserved) == StoragePathState.MISSING && !preserved.mkdir()) {
-            throw IOException("Cannot preserve interrupted save manifest")
-        }
-        requireDirectory(preserved)
-        directorySync(requireNotNull(preserved.parentFile))
+        val preserved = preservationDirectory()
         val target = File(preserved, "${directory.name}-${UUID.randomUUID()}.manifest")
         Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
         if (!sameFileObjectAcrossRename(sourceIdentity, resolveFileIdentity(target)) ||
@@ -275,11 +307,14 @@ internal class DurableSaveJournal(
         directorySync(directory)
     }
 
-    private fun read(directory: File, name: String = "manifest"): DurableSaveRecord {
+    private fun read(directory: File, name: String = "manifest"): DurableSaveRecord =
+        decode(readManifestBytes(directory, name), directory)
+
+    private fun readManifestBytes(directory: File, name: String): ByteArray {
         val file = File(directory, name)
         val identity = resolveFileIdentity(file).takeIf(String::isNotBlank)
             ?: throw IOException("Save manifest unavailable")
-        val bytes = FileInputStream(file).use { input ->
+        return FileInputStream(file).use { input ->
             if (!descriptorMatches(identity, input.fd)) {
                 throw IOException("Save manifest changed before read")
             }
@@ -295,7 +330,6 @@ internal class DurableSaveJournal(
                 !fileIdentityMatches(identity, resolveFileIdentity(file))) throw IOException("Save manifest changed during read")
             output.toByteArray()
         }
-        return decode(bytes, directory)
     }
 
     fun retire(record: DurableSaveRecord) {

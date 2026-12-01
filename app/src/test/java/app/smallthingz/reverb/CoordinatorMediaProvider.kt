@@ -17,8 +17,9 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     val retryUri: Uri = Uri.parse("content://media/external/audio/media/731942")
     val sentinelUri: Uri = Uri.parse("content://media/external/audio/media/731943")
     private data class Row(val uri: Uri, val file: File, var name: String, var pending: Int = 1,
-        var deleted: Boolean = false, var generation: Long? = 9)
+        var deleted: Boolean = false, var generation: Long? = 9, val mime: String = "audio/wav")
     private val rows = mutableListOf<Row>()
+    var omitOriginalSizeAndGeneration = false
     var initialGeneration: Long? = 9L
     var allowRetry = false
     val name: String? get() = rows.firstOrNull { it.uri == uri }?.name
@@ -42,6 +43,19 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     fun isDeleted(uri: Uri): Boolean = rows.single { it.uri == uri }.deleted
     fun pendingOf(uri: Uri): Int = rows.single { it.uri == uri }.pending
     fun nameOf(uri: Uri): String = rows.single { it.uri == uri }.name
+    fun changeStagingMetadata(name: String, pending: Int) {
+        val entry = rows.single { it.uri == uri }
+        entry.name = name
+        entry.pending = pending
+    }
+    fun replaceStagingPayload(bytes: ByteArray) {
+        val entry = rows.single { it.uri == uri }
+        val original = File(payload.parentFile, "provider-before-replacement.wav")
+        check(entry.file.renameTo(original))
+        retainedBeforeReplacement = original
+        entry.file.writeBytes(bytes)
+        entry.generation = 10
+    }
     fun addSentinel(bytes: ByteArray) {
         val file = File(payload.parentFile, "provider-sentinel.wav")
         check(file.createNewFile())
@@ -54,21 +68,25 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     override fun insert(uri: Uri, values: ContentValues?): Uri {
         check(uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI && (inserts == 0 || (allowRetry && inserts == 1)))
         val row = requireNotNull(values)
-        check(row.getAsString(MediaStore.MediaColumns.MIME_TYPE) == "audio/wav")
+        val mime = row.getAsString(MediaStore.MediaColumns.MIME_TYPE)
+        check(mime == "audio/wav" || mime == "audio/flac")
         check(row.getAsString(MediaStore.MediaColumns.RELATIVE_PATH) == "Music/Reverb/")
         check(row.getAsInteger(MediaStore.MediaColumns.IS_PENDING) == 1)
         check(row.getAsLong(MediaStore.MediaColumns.SIZE) == 0L)
         val output = if (inserts == 0) payload else File(payload.parentFile, "provider-retry.wav")
         check(output.createNewFile())
         val created = Row(if (inserts == 0) this.uri else retryUri, output,
-            requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)), generation = initialGeneration)
+            requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)), generation = initialGeneration, mime = mime)
         rows += created
         inserts++
         return created.uri
     }
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
-        val columns = requireNotNull(projection)
+        val columns = requireNotNull(projection).filterNot { column ->
+            omitOriginalSizeAndGeneration && uri == this.uri &&
+                (column == MediaStore.MediaColumns.SIZE || column == MediaStore.MediaColumns.GENERATION_MODIFIED)
+        }.toTypedArray()
         if (columns.contentEquals(arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED,
                 MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_PENDING))) {
@@ -81,7 +99,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
             val row: Map<String, Any?> = mapOf(
                 MediaStore.MediaColumns._ID to entry.uri.lastPathSegment!!.toLong(),
                 MediaStore.MediaColumns.DISPLAY_NAME to entry.name,
-                MediaStore.MediaColumns.MIME_TYPE to "audio/wav",
+                MediaStore.MediaColumns.MIME_TYPE to entry.mime,
                 MediaStore.MediaColumns.SIZE to if (entry.uri != sentinelUri && entry.file.length() > 0L) {
                     copiedOutputReportedSize ?: entry.file.length()
                 } else entry.file.length(),
@@ -106,11 +124,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
             replaceOnNextRead?.let { bytes ->
                 check(uri == this.uri) { "Replacement hook targeted an unowned row" }
                 replaceOnNextRead = null
-                val original = File(payload.parentFile, "provider-before-replacement.wav")
-                check(entry.file.renameTo(original))
-                retainedBeforeReplacement = original
-                entry.file.writeBytes(bytes)
-                entry.generation = 10
+                replaceStagingPayload(bytes)
                 readReplacementCount++
             }
         }
@@ -135,7 +149,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
         check(entry.file.delete()); entry.deleted = true; deletedUris += uri
         return 1
     }
-    override fun getType(uri: Uri) = "audio/wav"
+    override fun getType(uri: Uri) = rows.singleOrNull { it.uri == uri }?.mime ?: "audio/wav"
     fun assertClosed() {
         check(descriptors.all { !it.second.valid() }) { "Provider descriptor leaked" }
         check(cursors.all { it.isClosed }) { "Provider cursor leaked" }

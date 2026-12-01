@@ -1029,6 +1029,174 @@ class DurableSaveCoordinatorAdmissionTest {
         }
     }
 
+    @Test fun headerOnlyAndUnalignedWritingAttemptsArePreservedAcrossRetry() {
+        checkPreservedWritingRetry(flac = false, extraPcmBytes = 0)
+        checkPreservedWritingRetry(flac = false, extraPcmBytes = 7)
+    }
+
+    @Test
+    @Config(shadows = [JournalHostIoShadow::class, InterruptedFlacCodecShadow::class, FlacRawExtractorShadow::class])
+    fun interruptedFlacWriterPreservesOldStreamAndPublishesOneFreshRecording() =
+        checkPreservedWritingRetry(flac = true, extraPcmBytes = 0)
+
+    private fun checkPreservedWritingRetry(flac: Boolean, extraPcmBytes: Int) = withFixture { context, root, store, _ ->
+        withOwnedMedia(context, root) { provider ->
+            val pcm = ByteArray(512) // Matches the encoder boundary fixture's single valid FLAC frame.
+            store.clear()
+            assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
+            val request = managedWavRequest().let { if (flac) it.copy(format = ExportFormat.FLAC) else it }
+            val owner = coordinator(context)
+            val id = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use { owner.admit(it, request).id }
+            provider.ownedJobIds += id
+            provider.allowRetry = true
+            var writerStarting = false
+            DurableSaveFaultHooks.onBoundary = { jobId, boundary ->
+                if (jobId == id && boundary == "BEFORE_WRITER") writerStarting = true
+                if (jobId == id && flac && boundary == "PCM_BATCH") throw SimulatedProcessDeath()
+            }
+            try {
+                assertThrows(SimulatedProcessDeath::class.java) {
+                    owner.materialize(id) { if (!flac && writerStarting) throw SimulatedProcessDeath() }
+                }
+            } finally {
+                DurableSaveFaultHooks.onBoundary = null
+            }
+            val original = provider.output(provider.uri)
+            if (flac) {
+                assertArrayEquals("fLaC".toByteArray(), original.readBytes().copyOf(4))
+                assertTrue(original.readBytes().takeLast(InterruptedFlacCodecShadow.frame.size)
+                    .toByteArray().contentEquals(InterruptedFlacCodecShadow.frame))
+            } else {
+                assertArrayEquals(expectedWav(byteArrayOf()), original.readBytes())
+                if (extraPcmBytes != 0) original.appendBytes(pcm.copyOf(extraPcmBytes))
+            }
+            val oldBytes = original.readBytes()
+            if (extraPcmBytes == 0 && !flac) provider.omitOriginalSizeAndGeneration = true
+            val journal = DurableSaveJournal(durableSaveJournalRoot(context))
+            val writing = journal.read(id)
+            assertEquals(DurableSaveStage.WRITING, writing.stage)
+            assertNull(writing.fingerprint)
+            val manifest = File(journal.directory(id), "manifest").readBytes()
+            val pins = writing.source.objects.map { File(it.sourcePath) }
+            val retry = coordinator(context)
+            assertEquals(id, retry.recover().single().id)
+            DurableSaveFaultHooks.onBoundary = { jobId, boundary ->
+                if (jobId == id && boundary == "WRITING_ATTEMPT_PRESERVED") throw SimulatedProcessDeath()
+            }
+            try {
+                assertThrows(SimulatedProcessDeath::class.java) { retry.materialize(id) {} }
+            } finally {
+                DurableSaveFaultHooks.onBoundary = null
+            }
+            val receipts = File(root, "durable-save-preserved")
+            assertArrayEquals(manifest, receipts.listFiles()!!.single().readBytes())
+            assertEquals(1, provider.inserts)
+            assertTrue(pins.isNotEmpty() && pins.all(DurablePcmPins::isProtected))
+            if (flac) {
+                FlacRawExtractorShadow.original = pcm
+                FlacRawExtractorShadow.sampleRate = 8000
+                FlacRawExtractorShadow.channelCount = 1
+            }
+            val fresh = coordinator(context)
+            assertEquals(id, fresh.recover().single().id)
+            val result = fresh.materialize(id) {}
+            assertEquals(provider.retryUri.toString(), result.id)
+            assertEquals(result, runBlocking { RecordingDatabase.getInstance(context).recordingDao().findById(result.id) })
+            assertNull(runBlocking { RecordingDatabase.getInstance(context).recordingDao().findById(provider.uri.toString()) })
+            assertEquals(1, provider.pendingOf(provider.uri))
+            assertEquals(0, provider.pendingOf(provider.retryUri))
+            assertNotEquals(provider.nameOf(provider.uri), provider.nameOf(provider.retryUri))
+            assertEquals(2, provider.inserts)
+            assertEquals(1, provider.updates)
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            assertArrayEquals(oldBytes, original.readBytes())
+            val encoded = provider.output(provider.retryUri).readBytes()
+            if (flac) {
+                val info = readFlacInfo(encoded.inputStream())
+                assertEquals(256L, info.frameCount)
+                assertArrayEquals(java.security.MessageDigest.getInstance("MD5").digest(pcm), info.md5)
+                assertArrayEquals(InterruptedFlacCodecShadow.frame, encoded.copyOfRange(info.headerBytes, encoded.size))
+            } else assertArrayEquals(expectedWav(pcm), encoded)
+            assertArrayEquals(manifest, receipts.listFiles()!!.single().readBytes())
+            assertFalse(journal.directory(id).exists())
+            assertTrue(pins.none(DurablePcmPins::isProtected))
+            DurableSaveJobs.acknowledgePublished(mapOf(result.id to result.fileIdentity))
+        }
+    }
+
+    private enum class WritingReplacement { DIFFERENT_BYTES, RECORDED_PROOF, RENAMED, PUBLISHED }
+
+    @Test fun writingReplayPreservesReplacementPresentBeforeFirstRead() =
+        checkPreexistingReplacement(WritingReplacement.DIFFERENT_BYTES)
+
+    @Test fun writingReplayKeepsEarlierCleanupFingerprintOnReplacement() =
+        checkPreexistingReplacement(WritingReplacement.RECORDED_PROOF)
+
+    @Test fun writingReplayPreservesRenamedOrPublishedSourcePrefix() {
+        checkPreexistingReplacement(WritingReplacement.RENAMED)
+        checkPreexistingReplacement(WritingReplacement.PUBLISHED)
+    }
+
+    private fun checkPreexistingReplacement(replacementCase: WritingReplacement) = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            val owner = coordinator(context)
+            val id = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                owner.admit(it, managedWavRequest()).id
+            }
+            provider.ownedJobIds += id
+            DurableSaveFaultHooks.onBoundary = { jobId, boundary ->
+                if (jobId == id && boundary == "BEFORE_WRITER") throw SimulatedProcessDeath()
+            }
+            try {
+                assertThrows(SimulatedProcessDeath::class.java) { owner.materialize(id) {} }
+            } finally {
+                DurableSaveFaultHooks.onBoundary = null
+            }
+            val journal = DurableSaveJournal(File(root, "durable-saves"))
+            val writing = journal.read(id)
+            assertEquals(DurableSaveStage.WRITING, writing.stage)
+            val target = requireNotNull(writing.output)
+            val prefix = expectedWav(pcm.copyOf(pcm.size / 2))
+            provider.output(provider.uri).writeBytes(prefix)
+            val recordedProof = if (replacementCase == WritingReplacement.RECORDED_PROOF) {
+                requireNotNull(readStableOutputFingerprint(context, target.storageType, target.id)).also {
+                    journal.write(writing.copy(fingerprint = it))
+                }
+            } else null
+            // Same URI, managed name, pending bit, valid WAV and length. The earlier
+            // proof case even supplies a valid source prefix after replacing the object.
+            val replacement = prefix.copyOf()
+            if (replacementCase == WritingReplacement.DIFFERENT_BYTES) {
+                replacement[replacement.lastIndex] = (replacement.last().toInt() xor 1).toByte()
+            }
+            provider.replaceStagingPayload(replacement)
+            when (replacementCase) {
+                WritingReplacement.RENAMED -> provider.changeStagingMetadata("another-recording.wav", pending = 1)
+                WritingReplacement.PUBLISHED -> provider.changeStagingMetadata(target.stagingDisplayName, pending = 0)
+                else -> Unit
+            }
+            provider.allowRetry = true
+            val fresh = coordinator(context)
+            assertEquals(id, fresh.recover().single().id)
+            assertThrows(IOException::class.java) { fresh.materialize(id) {} }
+            val retained = journal.read(id)
+            assertEquals(DurableSaveStage.WRITING, retained.stage)
+            assertEquals(target, retained.output)
+            assertEquals(recordedProof?.providerIdentity, retained.fingerprint?.providerIdentity)
+            assertArrayEquals(recordedProof?.digest?.sha256, retained.fingerprint?.digest?.sha256)
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            assertEquals(1, provider.inserts)
+            assertEquals(0, provider.updates)
+            assertArrayEquals(replacement, provider.output(provider.uri).readBytes())
+            assertArrayEquals(pcm, readPcm(retained))
+            assertTrue(retained.source.objects.all { DurablePcmPins.isProtected(File(it.sourcePath)) })
+            val cancelled = retained.copy(stage = DurableSaveStage.CANCELLED, output = null,
+                fingerprint = null, creationName = "")
+            journal.write(cancelled)
+            journal.retire(cancelled)
+        }
+    }
+
     @Test fun writingRecoveryRejectsReplacementDuringProviderReadAcquisition() = withFixture { context, root, store, pcm ->
         withOwnedMedia(context, root) { provider ->
             val coordinator = coordinator(context)
