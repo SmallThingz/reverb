@@ -61,6 +61,38 @@ class MetadataLessSafVerificationTest {
         assertTrue(durableSaveCreationAttemptIsAbsent(f.context, f.target.directoryId, missing))
     }
 
+    @Test fun writableAdmissionUsesOneNativeSizeAndIdentityProbeOnEachSideOfOpen() = withWavFixture { f ->
+        Files.write(f.provider.payload, byteArrayOf())
+        val target = f.target.copy(stagingDisplayName = f.provider.displayName, stagingIdentity = f.nativeIdentity().encode())
+        f.provider.openModes.clear()
+        f.provider.queries = 0
+        ParcelFileDescriptor.AutoCloseOutputStream(openWritableParcelFileDescriptor(f.context, target)).use {
+            it.write(f.wav)
+        }
+        assertEquals(listOf("r", "rw", "r"), f.provider.openModes)
+        assertEquals(6, f.provider.queries) // One listing and two item queries on each side of rw.
+        assertArrayEquals(f.wav, Files.readAllBytes(f.provider.payload))
+    }
+
+    @Test fun writableAdmissionRejectsDifferentEmptyInodeBeforeWriting() = withWavFixture { f ->
+        val original = Files.write(f.provider.payload, byteArrayOf())
+        val other = Files.createFile(original.resolveSibling("other.wav"))
+        assertFalse(Files.isSameFile(original, other))
+        MetadataLessSafVerificationOsShadow.payloads += setOf(other)
+        f.provider.writablePayload = other
+        val target = f.target.copy(stagingDisplayName = f.provider.displayName, stagingIdentity = f.nativeIdentity().encode())
+        f.provider.openModes.clear()
+        assertThrows(IOException::class.java) {
+            ParcelFileDescriptor.AutoCloseOutputStream(openWritableParcelFileDescriptor(f.context, target)).use {
+                it.write(f.wav)
+            }
+        }
+        assertTrue("the mismatched writable descriptor was opened", "rw" in f.provider.openModes)
+        assertEquals(0L, Files.size(original))
+        assertEquals(0L, Files.size(other))
+        assertTrue(f.provider.descriptors.none { it.valid() })
+    }
+
     @Test fun wavVerificationRejectsSameBytesFromReplacementInodeAfterRead() = withWavFixture { f ->
         val initial = f.nativeIdentity()
         val replacement = Files.write(f.provider.payload.resolveSibling("replacement.wav"), f.wav)
@@ -157,7 +189,10 @@ private fun digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA
 
 private class MetadataLessSafVerificationProvider(private val item: Uri, var payload: Path) : ContentProvider() {
     var displayName = "staged.wav"
+    var writablePayload: Path? = null
     var omitOptionalColumns = false
+    val openModes = mutableListOf<String>()
+    var queries = 0
     val descriptors = mutableListOf<FileDescriptor>()
 
     override fun onCreate() = true
@@ -166,6 +201,7 @@ private class MetadataLessSafVerificationProvider(private val item: Uri, var pay
         selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(item, DocumentsContract.getTreeDocumentId(item))
         check(uri == item || uri == children)
+        queries++
         val columns = checkNotNull(projection).filterNot {
             omitOptionalColumns && (it == DocumentsContract.Document.COLUMN_SIZE ||
                 it == DocumentsContract.Document.COLUMN_LAST_MODIFIED)
@@ -184,8 +220,15 @@ private class MetadataLessSafVerificationProvider(private val item: Uri, var pay
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        check(uri == item && mode == "r")
-        return ParcelFileDescriptor.open(payload.toFile(), ParcelFileDescriptor.MODE_READ_ONLY).also {
+        check(uri == item)
+        openModes += mode
+        val flags = when (mode) {
+            "r" -> ParcelFileDescriptor.MODE_READ_ONLY
+            "rw" -> ParcelFileDescriptor.MODE_READ_WRITE
+            else -> error("Unexpected mode $mode")
+        }
+        val file = if (mode == "rw") writablePayload ?: payload else payload
+        return ParcelFileDescriptor.open(file.toFile(), flags).also {
             descriptors.add(it.fileDescriptor)
         }
     }

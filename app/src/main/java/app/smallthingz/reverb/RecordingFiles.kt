@@ -4867,17 +4867,18 @@ private fun queryCreatedDocumentOutput(
     val entry = queryDocumentTreeEntries(context, treeUri)
         .singleOrNull { candidate -> candidate.uri == documentUri }
         ?: return null
-    val descriptorSize = if (!entry.sizeKnown) {
+    val nativeIdentity = if (!entry.sizeKnown) {
         readDocumentCatalogObservation(context, documentUri)?.identity
-            ?.let(::parseDocumentNativeIdentity)?.sizeBytes
+            ?.let(::parseDocumentNativeIdentity)
     } else null
     return NewlyCreatedOutputObservation(
         displayName = entry.name,
-        sizeBytes = descriptorSize ?: entry.sizeBytes,
-        sizeKnown = entry.sizeKnown || descriptorSize != null,
+        sizeBytes = nativeIdentity?.sizeBytes ?: entry.sizeBytes,
+        sizeKnown = entry.sizeKnown || nativeIdentity != null,
         isFile = entry.isFile,
         pending = null,
         directoryMatches = true,
+        providerIdentity = nativeIdentity?.encode().orEmpty(),
     )
 }
 
@@ -4926,10 +4927,12 @@ private fun requireWritableStagingTargetStillEmpty(
         RecordingStorageType.DOCUMENT,
         RecordingStorageType.MEDIASTORE,
         -> if (target.stagingIdentity.isNotBlank()) {
-            val current = if (target.storageType == RecordingStorageType.MEDIASTORE) {
-                observation?.providerIdentity.orEmpty()
-            } else {
-                resolveProviderRecordingIdentity(context, target.storageType, requireNotNull(target.uri),
+            val observedIdentity = observation?.providerIdentity.orEmpty()
+            val current = when {
+                target.storageType == RecordingStorageType.MEDIASTORE -> observedIdentity
+                // The size probe already identified this native document in this admission check.
+                observedIdentity.isNotBlank() && parseDocumentNativeIdentity(target.stagingIdentity) != null -> observedIdentity
+                else -> resolveProviderRecordingIdentity(context, target.storageType, requireNotNull(target.uri),
                     target.stagingIdentity)
             }
             if (!sameProviderObjectAcrossMutation(target.stagingIdentity, current)) {
@@ -5097,7 +5100,9 @@ private fun createDocumentOutputTarget(
         uri = documentUri,
         staging = true,
         stagingDisplayName = stagingName,
-        stagingIdentity = resolveProviderRecordingIdentity(context, RecordingStorageType.DOCUMENT, documentUri),
+        stagingIdentity = observation?.providerIdentity.orEmpty().ifBlank {
+            resolveProviderRecordingIdentity(context, RecordingStorageType.DOCUMENT, documentUri)
+        },
     )
 }
 
