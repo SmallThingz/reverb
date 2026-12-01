@@ -125,7 +125,10 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     private val fullWindowGain = window.fold(0.0) { gain, weight -> gain + weight }
     private val partialWindow = DoubleArray(size)
     private var analysisWindow = window
-    private val reverse = IntArray(size) { Integer.reverse(it) ushr (32 - Integer.numberOfTrailingZeros(size)) }
+    // The largest supported FFT is 8192 points, so every index fits in a signed short.
+    private val reverse = ShortArray(size) {
+        (Integer.reverse(it) ushr (32 - Integer.numberOfTrailingZeros(size))).toShort()
+    }
     private val cosine = DoubleArray(size / 2) { cos(-2 * PI * it / size) }
     private val sine = DoubleArray(size / 2) { sin(-2 * PI * it / size) }
     private val littleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
@@ -200,7 +203,11 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
                     (lastSquared / lastFrames - 2 * dc * lastSum / lastFrames + dc * dc).coerceAtLeast(0.0)
             }
             mean /= frames
-            for (i in 0 until frames) real[pad + i] = (samples[i] - mean) * analysisWindow[pad + i]
+            // Scatter the windowed input directly into FFT bit-reversed order.
+            for (i in 0 until frames) {
+                val index = pad + i
+                real[reverse[index].toInt()] = (samples[i] - mean) * analysisWindow[index]
+            }
             fft()
             for (i in 0 until binCount) {
                 // DC and Nyquist have no mirrored negative-frequency partner to fold in.
@@ -569,11 +576,14 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     }
 
     private fun fft() {
-        for (i in real.indices) if (reverse[i] > i) {
-            val j = reverse[i]
-            val r = real[i]; real[i] = real[j]; real[j] = r
+        // The first butterflies have unit twiddle and purely real input.
+        for (a in real.indices step 2) {
+            val left = real[a]
+            val right = real[a + 1] + 0.0 // Match the complex product for signed zero.
+            real[a] = left + right
+            real[a + 1] = left - right
         }
-        var length = 2
+        var length = 4
         while (length <= size) {
             val half = length / 2
             val step = size / length
