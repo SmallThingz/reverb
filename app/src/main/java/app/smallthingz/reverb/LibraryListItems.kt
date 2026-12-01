@@ -50,14 +50,22 @@ internal fun buildLibraryListItems(recordings: List<RecordingEntity>, dateFormat
 }
 
 internal fun buildPendingSaveItems(pending: List<PendingSave>, finishedRecordings: Map<String, String>): List<LibraryListItem.Pending> =
-    pending.filterNot { it.matchesPublishedRecording(finishedRecordings) }.map { LibraryListItem.Pending(it) }
+    if (pending.isEmpty()) emptyList() else pending.mapNotNull {
+        if (it.matchesPublishedRecording(finishedRecordings)) null else LibraryListItem.Pending(it)
+    }
 
 /** A published catalog row remains owned by its pending job until source/journal retirement. */
-internal fun pendingSaveOutputIdentities(pending: List<PendingSave>): Map<String, Set<String>> =
-    pending.filter { !it.terminallyRetired && !it.publishedRecordingId.isNullOrBlank() &&
-        !it.publishedRecordingIdentity.isNullOrBlank() }
-        .groupBy { checkNotNull(it.publishedRecordingId) }
-        .mapValues { (_, jobs) -> jobs.mapTo(HashSet()) { checkNotNull(it.publishedRecordingIdentity) } }
+internal fun pendingSaveOutputIdentities(pending: List<PendingSave>): Map<String, Set<String>> {
+    var outputs: MutableMap<String, MutableSet<String>>? = null
+    for (job in pending) {
+        val id = job.publishedRecordingId
+        val identity = job.publishedRecordingIdentity
+        if (job.terminallyRetired || id.isNullOrBlank() || identity.isNullOrBlank()) continue
+        if (outputs == null) outputs = mutableMapOf()
+        outputs.getOrPut(id) { HashSet() }.add(identity)
+    }
+    return outputs ?: emptyMap()
+}
 
 internal fun recordingOwnedByPendingSave(recording: RecordingEntity, outputs: Map<String, Set<String>>): Boolean =
     recording.fileIdentity.isNotBlank() && outputs[recording.id]?.any {
@@ -77,9 +85,10 @@ internal fun buildPendingSaveSection(
             !readiness.loaded || readiness.recoveryFailure != null)
     val retry = readiness.recoveryFailure != null || inlineCatalogFailure ||
         rows.any { it.save.phase == SavePhase.FAILED }
+    if (!retry) return rows
     return listOfNotNull(
         if (inlineCatalogFailure) LibraryListItem.SaveRecoveryStatus(checkNotNull(catalogFailureMessage), catalog = true) else null,
-        LibraryListItem.RetryFailedSaves.takeIf { retry },
+        LibraryListItem.RetryFailedSaves,
     ) + rows
 }
 
