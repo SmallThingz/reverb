@@ -326,6 +326,8 @@ internal class PersistentAudioChunkStore internal constructor(
     // Set only after a successful payload-limit rollover, never recovered across a capture restart.
     private var pendingCaptureContinuationId: UInt? = null
     private var activeAccess: RandomAccessFile? = null
+    // Retention reads run under the store monitor and consume each block before reading the next.
+    private var retentionReadBuffer: ByteArray? = null
     private var activePayloadCrc = CRC32()
     private var activeDurablePayloadBytes = 0L
     private var activeAppendBoundaryFailure: IOException? = null
@@ -640,7 +642,7 @@ internal class PersistentAudioChunkStore internal constructor(
             try {
                 // Preserve even an undecodable torn frame before trimming it, matching crash
                 // recovery's no-silent-destruction rule. Chunks are capped at 1 MiB.
-                preserveFileCopyLocked(record.file, "partial-append")
+                preserveTornFrameLocked(record.file, access, accountedEnd, observedEnd, frameBytes, "partial-append")
             } catch (error: Exception) {
                 return markActiveAppendBoundaryFailureLocked(
                     IOException("Unable to preserve torn partial append", error),
@@ -2367,6 +2369,111 @@ internal class PersistentAudioChunkStore internal constructor(
         pendingRecoveryPreservationCommit = null
     }
 
+    private fun preserveTornFrameLocked(
+        file: File, access: RandomAccessFile, alignedEnd: Long, physicalEnd: Long, frameBytes: Int, reason: String,
+    ) {
+        val tornBytes = physicalEnd - alignedEnd
+        if (tornBytes !in 1L until frameBytes.toLong() || access.length() != physicalEnd) {
+            throw IOException("Torn frame no longer matches the observed append boundary")
+        }
+        val identity = resolveFileIdentity(file)
+        if (identity.isBlank()) throw IOException("Unable to identify torn chunk")
+        try {
+            preserveFileCopyLocked(file, reason)
+            return
+        } catch (full: IOException) {
+            if (!isTornCopyOutOfSpace(full)) throw full
+            try {
+                preserveTornSuffixLocked(file, access, alignedEnd, physicalEnd, tornBytes.toInt(), identity)
+            } catch (failure: Exception) {
+                if (failure !== full) failure.addSuppressed(full)
+                throw failure
+            }
+        }
+    }
+
+    private fun preserveTornSuffixLocked(
+        file: File, access: RandomAccessFile, alignedEnd: Long, physicalEnd: Long, count: Int, identity: String,
+    ) {
+        // Without a complete forensic copy, the original must itself be durable before truncation.
+        access.fd.sync()
+        fun requireSourceIdentity() {
+            if (!fileIdentityMatches(identity, resolveFileIdentity(file)) ||
+                (identity.startsWith("stat:") &&
+                    !fileDescriptorIdentityMatches(identity, resolveFileDescriptorIdentity(access.fd)))
+            ) throw IOException("Torn chunk changed during preservation")
+        }
+        requireSourceIdentity()
+        access.seek(0)
+        val original = sha256Exact(java.nio.channels.Channels.newInputStream(access.channel), physicalEnd)
+        val suffix = ByteArray(count)
+        access.seek(alignedEnd)
+        access.readFully(suffix)
+
+        ensureQuarantineDirectoryDurableLocked()
+        // Independent of append vs startup. A crash after directory sync leaves reusable evidence.
+        val target = File(quarantineDirectory, "${file.name}.torn-suffix-$alignedEnd-${original.sha256.toHexString()}")
+        val path = target.toPath()
+        var ownedIdentity: String? = null
+        val channel = try {
+            FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).also {
+                ownedIdentity = resolveFileIdentity(target)
+            }
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            if (!observeStoragePath(target).isRegularFile) throw IOException("Invalid preserved suffix: $target")
+            FileChannel.open(path, StandardOpenOption.WRITE, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        }
+        try {
+            val targetIdentity = channel.use { handle ->
+                val reserved = ownedIdentity ?: resolveFileIdentity(target)
+                if (reserved.isBlank()) throw IOException("Unable to identify preserved suffix")
+                if (ownedIdentity != null) java.nio.channels.Channels.newOutputStream(handle).write(suffix)
+                handle.force(true)
+                reserved
+            }
+            forceDirectoryDurable(quarantineDirectory)
+            val readBack = ByteArray(count)
+            java.io.DataInputStream(FileInputStream(target)).use { input ->
+                input.readFully(readBack)
+                if (input.read() != -1 || !readBack.contentEquals(suffix)) {
+                    throw IOException("Preserved suffix does not match the torn frame")
+                }
+            }
+            access.seek(alignedEnd)
+            access.readFully(readBack)
+            if (!readBack.contentEquals(suffix) || access.length() != physicalEnd ||
+                !sameFileObjectAcrossRename(targetIdentity, resolveFileIdentity(target)) ||
+                !copyDigestMatches(original, FileInputStream(file).use { sha256Exact(it, physicalEnd) })
+            ) throw IOException("Torn chunk or suffix changed before truncation")
+            requireSourceIdentity()
+        } catch (failure: Exception) {
+            // Never remove a pre-existing suffix. Only this invocation can abandon its reservation.
+            try {
+                if (ownedIdentity?.let { sameFileObjectAcrossRename(it, resolveFileIdentity(target)) } == true) {
+                    Files.delete(path)
+                    forceDirectoryDurable(quarantineDirectory)
+                }
+            } catch (cleanup: Exception) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
+            throw failure
+        }
+    }
+
+    private fun isTornCopyOutOfSpace(error: IOException): Boolean {
+        var cause: Throwable? = error
+        repeat(16) {
+            val current = cause ?: return false
+            if (current is android.system.ErrnoException) return current.errno == OsConstants.ENOSPC
+            // Unix NIO reports the OS reason separately; plain Java file writes may expose only strerror.
+            if (current is java.nio.file.FileSystemException && current.reason == "No space left on device" ||
+                current.javaClass == IOException::class.java && current.message == "No space left on device"
+            ) return true
+            cause = current.cause
+        }
+        return false
+    }
+
     private fun preserveFileCopyLocked(file: File, reason: String) {
         val target = reserveQuarantinePathLocked(file, reason)
         try {
@@ -2608,11 +2715,12 @@ internal class PersistentAudioChunkStore internal constructor(
 
             // If the crash tore the final frame, preserve the original bytes before aligning the
             // live copy; even undecodable trailing bytes are never silently destroyed.
-            if (actualPayload != alignedActualPayload) {
-                preserveFileCopyLocked(file, "partial-frame")
-            }
             RandomAccessFile(file, "rw").use { access ->
-                access.setLength(header.payloadOffsetBytes + alignedActualPayload)
+                val alignedEnd = header.payloadOffsetBytes + alignedActualPayload
+                if (actualPayload != alignedActualPayload) {
+                    preserveTornFrameLocked(file, access, alignedEnd, diskHeader.length, frameBytes, "partial-frame")
+                }
+                access.setLength(alignedEnd)
             }
             crc32FilePayload(file, header.payloadOffsetBytes, alignedActualPayload)
         }
@@ -3001,7 +3109,7 @@ internal class PersistentAudioChunkStore internal constructor(
         if (actualPayloadBytes != record.payloadBytes) {
             throw IOException("Retention source chunk size changed: ${record.id}")
         }
-        val actualChecksum = crc32FilePayload(record.file, record.payloadOffsetBytes, record.payloadBytes)
+        val actualChecksum = crc32FilePayload(record.file, record.payloadOffsetBytes, record.payloadBytes, retentionBufferFor(record.payloadBytes))
         if (actualChecksum != record.payloadChecksum) {
             throw IOException("Retention source chunk checksum changed: ${record.id}")
         }
@@ -3031,8 +3139,8 @@ internal class PersistentAudioChunkStore internal constructor(
         if (input.length() != fileBytes) throw IOException("Retention source chunk size changed: ${record.id}")
         val digest = MessageDigest.getInstance("SHA-256")
         val payloadChecksum = CRC32()
-        val scratch = ByteArray(64 * 1024)
         val headerSize = Math.toIntExact(record.payloadOffsetBytes)
+        val scratch = retentionBufferFor(maxOf(record.payloadBytes, record.payloadOffsetBytes))
         input.readFully(scratch, 0, headerSize)
         digest.update(scratch, 0, headerSize)
         fun copySection(length: Long, retain: Boolean) {
@@ -3645,7 +3753,7 @@ internal class PersistentAudioChunkStore internal constructor(
         }
         val expectedLength = Math.addExact(record.payloadOffsetBytes, record.payloadBytes)
         if (Files.size(file.toPath()) != expectedLength) return null
-        if (crc32FilePayload(file, record.payloadOffsetBytes, record.payloadBytes) != record.payloadChecksum) {
+        if (crc32FilePayload(file, record.payloadOffsetBytes, record.payloadBytes, retentionBufferFor(record.payloadBytes)) != record.payloadChecksum) {
             return null
         }
         val afterIdentity = resolveFileIdentity(file)
@@ -4158,15 +4266,23 @@ internal class PersistentAudioChunkStore internal constructor(
         )
     }
 
+    private fun retentionBufferFor(bytes: Long): ByteArray {
+        val needed = bytes.coerceIn(CHUNK_HEADER_BYTES.toLong(), 64L * 1024).toInt()
+        val current = retentionReadBuffer
+        if (current != null && current.size >= needed) return current
+        // Round up on growth so successively larger partial chunks cannot allocate on every read.
+        return ByteArray(Integer.highestOneBit(needed - 1) * 2).also { retentionReadBuffer = it }
+    }
+
     private fun crc32FilePayload(
         file: File,
         payloadOffsetBytes: Long,
         payloadBytes: Long,
+        scratch: ByteArray = ByteArray(64 * 1024),
     ): Int {
         val crc = CRC32()
         RandomAccessFile(file, "r").use { input ->
             input.seek(payloadOffsetBytes)
-            val scratch = ByteArray(64 * 1024)
             var remaining = payloadBytes
             while (remaining > 0L) {
                 val count = minOf(scratch.size.toLong(), remaining).toInt()

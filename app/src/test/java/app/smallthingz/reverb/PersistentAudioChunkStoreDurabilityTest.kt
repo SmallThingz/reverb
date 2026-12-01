@@ -1078,6 +1078,153 @@ class PersistentAudioChunkStoreDurabilityTest {
     }
 
     @Test
+    fun tornAppendRecoversCompleteFramesWhenOnlySuffixFits() = checkLimitedTornPreservation(TornCase.APPEND)
+
+    @Test
+    fun tornSuffixBarrierFailureLeavesOriginalForNearFullRestart() = checkLimitedTornPreservation(TornCase.BARRIER_FAILURE)
+
+    @Test
+    fun restartReusesDurableAppendSuffixAfterCrashBeforeTruncate() = checkLimitedTornPreservation(TornCase.CRASH)
+
+    @Test
+    fun restartPreservesMismatchedExistingSuffixAndTornSource() = checkLimitedTornPreservation(TornCase.MISMATCH)
+
+    @Test
+    fun failedOriginalSyncCannotAuthorizeSuffixOnlyRecovery() = withStoreRoot { root ->
+        lateinit var store: PersistentAudioChunkStore
+        store = PersistentAudioChunkStore(rootDirectory = root, directorySync = { directory ->
+            if (directory.name == "preserved" && File(directory, "0.partial-append").isFile) {
+                // Invalidate the open original just before the ENOSPC fallback's durability barrier.
+                simulateAbruptProcessDeathWithoutSync(store)
+                throw java.nio.file.FileSystemException(directory.path, null, "No space left on device")
+            }
+        })
+        configure(store, 128 * 1024L)
+        val prefix = pcmBytes(4096)
+        val attempted = pcmBytes(8)
+        store.append(prefix, 0, prefix.size)
+        val chunk = File(root, "$BUFFER_CHUNKS_FOLDER_NAME/0")
+        val original = chunk.readBytes()
+        replaceActiveAccessWithPartialWriteFailure(store, bytesBeforeFailure = 7)
+        val error = assertThrows(IOException::class.java) { store.append(attempted, 0, attempted.size) }
+        assertTrue(error.suppressed.any { it.cause is java.io.SyncFailedException })
+        assertArrayEquals(original + attempted.copyOf(7), chunk.readBytes())
+        assertTrue(File(root, "preserved").listFiles()!!.isEmpty())
+        assertThrows(IOException::class.java) { store.close() }
+        PersistentAudioChunkStore(root).use { reopened ->
+            configure(reopened, 128 * 1024L)
+            assertArrayEquals(prefix + attempted.copyOf(6), readAll(reopened))
+        }
+    }
+
+    private enum class TornCase { APPEND, BARRIER_FAILURE, CRASH, MISMATCH }
+    private class CrashAfterSuffixSync : Error()
+
+    private fun checkLimitedTornPreservation(scenario: TornCase) = withStoreRoot { root ->
+        val earlier = pcmBytes(320)
+        val prefix = pcmBytes(4096)
+        val attempted = pcmBytes(8)
+        val expected = earlier + prefix + attempted.copyOf(6)
+        val chunk = File(root, "$BUFFER_CHUNKS_FOLDER_NAME/1")
+        var physicalEnd = 0L
+        var failSuffix = scenario == TornCase.BARRIER_FAILURE
+        var crash = scenario == TornCase.CRASH || scenario == TornCase.MISMATCH
+        var awaitingSuffix = false
+        var fullAttempts = 0
+        var suffixCommits = 0
+        val open = {
+            PersistentAudioChunkStore(rootDirectory = root, directorySync = { directory ->
+                if (directory.name == "preserved") {
+                    val entries = directory.listFiles().orEmpty()
+                    // Model storage refusing a full preservation commit but admitting a tiny one.
+                    if (entries.any { it.length() == physicalEnd && physicalEnd > 0L }) {
+                        fullAttempts++
+                        awaitingSuffix = true
+                        throw java.nio.file.FileSystemException(directory.path, null, "No space left on device")
+                    }
+                    if (awaitingSuffix && entries.any { "-suffix-" in it.name }) {
+                        awaitingSuffix = false
+                        assertEquals("truncate preceded the suffix barrier", physicalEnd, chunk.length())
+                        if (failSuffix) throw IOException("Injected suffix directory barrier failure")
+                        forceRecordingDirectoryDurable(directory)
+                        suffixCommits++
+                        if (crash) throw CrashAfterSuffixSync()
+                    }
+                }
+            })
+        }
+        val store = open()
+        configure(store, 128 * 1024L)
+        store.append(earlier, 0, earlier.size)
+        store.sealActiveChunk()
+        store.append(prefix, 0, prefix.size)
+        physicalEnd = chunk.length() + 7
+        replaceActiveAccessWithPartialWriteFailure(store, bytesBeforeFailure = 7)
+        val preserved = File(root, "preserved")
+        var committedIdentity: String? = null
+        if (crash) {
+            assertThrows(CrashAfterSuffixSync::class.java) { store.append(attempted, 0, attempted.size) }
+            simulateAbruptProcessDeathWithoutSync(store)
+            crash = false
+            val intact = chunk.readBytes()
+            assertEquals(physicalEnd, intact.size.toLong())
+            val suffix = preserved.listFiles()!!.single()
+            val digest = sha256(intact.inputStream()).sha256.toHexString()
+            assertEquals("1.torn-suffix-${physicalEnd - 1}-$digest", suffix.name)
+            assertArrayEquals(byteArrayOf(attempted[6]), suffix.readBytes())
+            committedIdentity = resolveFileIdentity(suffix)
+            if (scenario == TornCase.MISMATCH) {
+                val changed = byteArrayOf(attempted[6].inc())
+                suffix.writeBytes(changed)
+                open().use { retry ->
+                    assertThrows(IOException::class.java) { configure(retry, 128 * 1024L) }
+                }
+                assertArrayEquals(intact, chunk.readBytes())
+                assertEquals(listOf(suffix), preserved.listFiles()!!.toList())
+                assertArrayEquals(changed, suffix.readBytes())
+                return@withStoreRoot
+            }
+        } else {
+            assertThrows(IOException::class.java) { store.append(attempted, 0, attempted.size) }
+        }
+        if (failSuffix) {
+            assertEquals(physicalEnd, chunk.length())
+            assertEquals(attempted[6], chunk.readBytes().last())
+            assertThrows(IOException::class.java) { store.sealActiveChunk() }
+            simulateAbruptProcessDeathWithoutSync(store)
+            val intact = chunk.readBytes()
+            assertTrue(preserved.listFiles()!!.isEmpty())
+            repeat(2) {
+                open().use { retry ->
+                    assertThrows(IOException::class.java) { configure(retry, 128 * 1024L) }
+                }
+                assertArrayEquals(intact, chunk.readBytes())
+                assertTrue("failed retry stranded a reservation", preserved.listFiles()!!.isEmpty())
+            }
+            failSuffix = false
+        } else if (scenario == TornCase.APPEND) {
+            assertEquals(physicalEnd - 1, chunk.length())
+            store.sealActiveChunk()
+            assertArrayEquals(expected, readAll(store))
+            store.close()
+        }
+
+        open().use { recovered ->
+            configure(recovered, 128 * 1024L)
+            assertArrayEquals(expected, readAll(recovered))
+        }
+        assertEquals(when (scenario) {
+            TornCase.APPEND -> 1
+            TornCase.BARRIER_FAILURE -> 4
+            else -> 2
+        }, fullAttempts)
+        assertEquals(if (scenario == TornCase.CRASH) 2 else 1, suffixCommits)
+        val suffix = preserved.listFiles()!!.single()
+        if (committedIdentity != null) assertTrue(fileIdentityMatches(committedIdentity, resolveFileIdentity(suffix)))
+        assertArrayEquals(byteArrayOf(attempted[6]), suffix.readBytes())
+    }
+
+    @Test
     fun append_partialWriteWithUnpreservableTornTail_blocksFinalizationAndRecoversAfterRestart() =
         withStoreRoot { root ->
             val prefix = pcmBytes(4_096)
