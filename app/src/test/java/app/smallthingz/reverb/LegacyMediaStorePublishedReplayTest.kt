@@ -87,11 +87,16 @@ class LegacyMediaStorePublishedReplayTest {
                 assertEquals(legacy, persisted.fingerprint?.providerIdentity)
                 val pins = persisted.source.objects.map { File(it.sourcePath) }
                 assertTrue(pins.isNotEmpty() && pins.all(DurablePcmPins::isProtected))
+                val opensBeforeReplay = CatalogRowProvider.openCalls
                 if (alterPayload) {
                     assertThrows(IOException::class.java) {
                         recovered.materialize(id, onReady = { fail("Changed payload reached success") }, checkActive = {})
                     }
                     val retained = journal.read(id)
+                    assertEquals(DurableSaveStage.PUBLISHED, retained.stage)
+                    assertEquals(legacy, retained.output?.publishedIdentity)
+                    assertEquals(legacy, retained.fingerprint?.providerIdentity)
+                    assertNull(runBlocking { dao.findById(target.id) })
                     assertTrue(retained.error.isNotBlank())
                     assertArrayEquals(proof.digest.sha256, checkNotNull(retained.fingerprint).digest.sha256)
                     assertEquals(1, recovered.pendingCount())
@@ -107,7 +112,7 @@ class LegacyMediaStorePublishedReplayTest {
                     assertEquals(originalMarkers, prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING))
                     DurableSaveJobs.acknowledgePublished(mapOf(result.id to result.fileIdentity))
                 }
-                assertTrue("Replay must reopen the published payload", CatalogRowProvider.openCalls > 0)
+                assertTrue("Replay must reopen the published payload", CatalogRowProvider.openCalls > opensBeforeReplay)
                 assertEquals(0, CatalogRowProvider.mutationCalls)
                 assertArrayEquals(expectedBytes, payload.readBytes())
             } catch (error: Throwable) {
@@ -116,7 +121,9 @@ class LegacyMediaStorePublishedReplayTest {
                 jobId?.let { id ->
                     failure = closePreservingPrimaryFailure(failure) {
                         if (journal.directory(id).exists()) {
-                            val cancelled = journal.read(id).copy(stage = DurableSaveStage.CANCELLED)
+                            val cancelled = journal.read(id).copy(
+                                stage = DurableSaveStage.CANCELLED, output = null, fingerprint = null,
+                            )
                             journal.write(cancelled)
                             journal.retire(cancelled)
                         }

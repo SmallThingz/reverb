@@ -470,7 +470,6 @@ class DurableSaveCoordinatorAdmissionTest {
                         assertEquals(1, provider.pending)
                         assertEquals(0, provider.updates)
                         assertNull(runBlocking { dao.findById(target.id) })
-                        retireQueued(journal, id)
                     } else {
                         val result = fresh.materialize(id) {}
                         assertEquals(legacy + suffix, result.fileIdentity)
@@ -484,6 +483,13 @@ class DurableSaveCoordinatorAdmissionTest {
                     assertEquals(1, provider.inserts)
                     assertTrue(provider.attemptedDeleteUris.isEmpty())
                     assertArrayEquals(bytes, output.readBytes())
+                    if (changed) {
+                        // All retention assertions precede fixture-only release of the source pins.
+                        val cancelled = journal.read(id).copy(stage = DurableSaveStage.CANCELLED,
+                            output = null, fingerprint = null, creationName = "")
+                        journal.write(cancelled)
+                        journal.retire(cancelled)
+                    }
                 }
             }
         }

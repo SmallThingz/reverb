@@ -15,7 +15,6 @@ import android.system.StructTimespec
 import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
-import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -43,7 +42,7 @@ class MetadataLessSafDurableCompletionTest {
     @Test fun finalProofRejectsIdenticalBytesOnAReplacementObject() = verifyCompletion(CompletionCase.REPLACED_OBJECT)
     @Test fun finalProofRejectsDifferentBytesOnTheSameObject() = verifyCompletion(CompletionCase.ALTERED_BYTES)
 
-    private fun verifyCompletion(case: CompletionCase) = withAdmissionFixture { context, root, store, pcm ->
+    private fun verifyCompletion(case: CompletionCase) = DurableSaveCoordinatorAdmissionTest().withFixture { context, root, store, pcm ->
         val prefix = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
         val wav = prefix + pcm
         val payload = File(root, "published.wav").apply { writeBytes(wav) }.toPath()
@@ -231,17 +230,6 @@ class MetadataLessSafDurableCompletionTest {
             SafDurableCompletionOsShadow.payload = null
         }
         failure?.let { throw it }
-    }
-
-    // Reuse the isolated store, journal and notification cleanup without changing the shared test fixture.
-    private fun withAdmissionFixture(body: (Context, File, PersistentAudioChunkStore, ByteArray) -> Unit) {
-        val fixture = DurableSaveCoordinatorAdmissionTest::class.java
-            .getDeclaredMethod("withFixture", Function4::class.java).apply { isAccessible = true }
-        try {
-            fixture.invoke(DurableSaveCoordinatorAdmissionTest(), body)
-        } catch (error: InvocationTargetException) {
-            throw checkNotNull(error.cause)
-        }
     }
 }
 
