@@ -719,10 +719,13 @@ private fun recordingCatalogDescendingIntegerOrder(column: String): String =
 
 // Initialize the fixed SQL only when a catalog query first needs it.
 private object RecordingCatalogSql {
-    val projection = buildProjection(true)
-    val metadataProjection = buildProjection(false)
+    private val waveformData = recordingCatalogBoundedTextProjection(
+        RecordingDatabase.COLUMN_WAVEFORM_DATA,
+        MAX_RECORDING_CATALOG_WAVEFORM_CHARS,
+    )
+    private val waveformRevision = recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_WAVEFORM_REVISION)
 
-    private fun buildProjection(includeWaveforms: Boolean) = arrayOf(
+    val projection = arrayOf(
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_ID),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DISPLAY_NAME),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_MIME_TYPE),
@@ -737,16 +740,20 @@ private object RecordingCatalogSql {
         ),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DIRECTORY_ID),
         recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_FILE_IDENTITY),
-        if (includeWaveforms) recordingCatalogBoundedTextProjection(
-            RecordingDatabase.COLUMN_WAVEFORM_DATA,
-            MAX_RECORDING_CATALOG_WAVEFORM_CHARS,
-        ) else "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_DATA}",
-        if (includeWaveforms) recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_WAVEFORM_REVISION)
-        else "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_REVISION}",
+        waveformData,
+        waveformRevision,
         recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_CREATED_AT_MILLIS),
         recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS),
         recordingCatalogNullableIntegerProjection(RecordingDatabase.COLUMN_MISSING_SINCE_MILLIS),
     )
+
+    val metadataProjection = Array(projection.size) { index ->
+        when (val expression = projection[index]) {
+            waveformData -> "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_DATA}"
+            waveformRevision -> "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_REVISION}"
+            else -> expression
+        }
+    }
 
     val orderBy = recordingCatalogDescendingIntegerOrder(RecordingDatabase.COLUMN_STARTED_AT_MILLIS) + ", " +
         recordingCatalogDescendingIntegerOrder(RecordingDatabase.COLUMN_CREATED_AT_MILLIS)
