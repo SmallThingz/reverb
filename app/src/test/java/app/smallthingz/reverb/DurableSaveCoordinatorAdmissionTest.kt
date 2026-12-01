@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.content.pm.ProviderInfo
+import android.provider.MediaStore
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.robolectric.shadows.ShadowContentResolver
@@ -1616,6 +1617,79 @@ class DurableSaveCoordinatorAdmissionTest {
                     DurableSaveJobs.remove(it.id)
                 }
             }
+        }
+    }
+
+    @Test fun identitylessWritingAttemptWaitsAcrossRetriesThenPreservesOriginalRow() =
+        checkIdentitylessWritingRetry(keepSizeHidden = false)
+
+    @Test fun blankCreationIdentityCanRetryWithDescriptorSizeAndRestoredGeneration() =
+        checkIdentitylessWritingRetry(keepSizeHidden = true)
+
+    private fun checkIdentitylessWritingRetry(keepSizeHidden: Boolean) = withFixture { context, root, store, pcm ->
+        withOwnedMedia(context, root) { provider ->
+            val size = MediaStore.MediaColumns.SIZE
+            provider.hiddenOriginalColumns = setOf(size, MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.GENERATION_MODIFIED)
+            provider.allowRetry = true
+            val owner = coordinator(context)
+            val id = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                owner.admit(it, managedWavRequest()).id
+            }
+            provider.ownedJobIds += id
+            val journal = DurableSaveJournal(durableSaveJournalRoot(context))
+            assertThrows(IOException::class.java) { owner.materialize(id) {} }
+            val initial = journal.read(id)
+            val oldTarget = requireNotNull(initial.output)
+            assertEquals(DurableSaveStage.WRITING, initial.stage)
+            assertEquals(provider.uri.toString(), oldTarget.id)
+            assertTrue(oldTarget.stagingIdentity.isBlank())
+            assertNull(initial.fingerprint)
+            assertEquals(0L, provider.output(provider.uri).length())
+            assertEquals(1, provider.inserts)
+            val pins = initial.source.objects.map { File(it.sourcePath) }
+            assertTrue(pins.isNotEmpty())
+            val archive = File(root, "durable-save-preserved")
+            repeat(2) {
+                val retry = coordinator(context)
+                assertEquals(id, retry.recover().single().id)
+                assertThrows(IOException::class.java) { retry.materialize(id) {} }
+                val retained = journal.read(id)
+                assertEquals(DurableSaveStage.WRITING, retained.stage)
+                assertEquals(oldTarget, retained.output)
+                assertNull(retained.fingerprint)
+                assertEquals(1, provider.inserts)
+                assertEquals(0, provider.updates)
+                assertTrue(provider.attemptedDeleteUris.isEmpty())
+                assertTrue(pins.all(DurablePcmPins::isProtected))
+                assertTrue(archive.listFiles().isNullOrEmpty())
+            }
+            // The blank identity in this persisted manifest is also what pre-upgrade
+            // creation wrote. Later metadata must never authorize deletion of this URI.
+            val oldBytes = byteArrayOf(9, 7, 5)
+            provider.output(provider.uri).writeBytes(oldBytes)
+            provider.hiddenOriginalColumns = if (keepSizeHidden) setOf(size, MediaStore.MediaColumns.DATE_MODIFIED)
+                else emptySet()
+            val retry = coordinator(context)
+            assertEquals(id, retry.recover().single().id)
+            val manifest = File(journal.directory(id), "manifest").readBytes()
+            val result = retry.materialize(id) {}
+            assertEquals(provider.retryUri.toString(), result.id)
+            assertEquals(2, provider.inserts)
+            assertEquals(1, provider.updates)
+            assertTrue(provider.attemptedDeleteUris.isEmpty())
+            assertEquals(1, provider.pendingOf(provider.uri))
+            assertEquals(oldTarget.stagingDisplayName, provider.nameOf(provider.uri))
+            assertArrayEquals(oldBytes, provider.output(provider.uri).readBytes())
+            assertArrayEquals(manifest, requireNotNull(archive.listFiles()).single().readBytes())
+            assertEquals(0, provider.pendingOf(provider.retryUri))
+            assertArrayEquals(expectedWav(pcm), provider.output(provider.retryUri).readBytes())
+            val dao = RecordingDatabase.getInstance(context).recordingDao()
+            assertNull(runBlocking { dao.findById(oldTarget.id) })
+            assertEquals(result, runBlocking { dao.findById(result.id) })
+            assertFalse(journal.directory(id).exists())
+            assertTrue(pins.none(DurablePcmPins::isProtected))
+            DurableSaveJobs.acknowledgePublished(mapOf(result.id to result.fileIdentity))
         }
     }
 

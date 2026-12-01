@@ -232,8 +232,19 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                         // MediaStore destructive replay cannot borrow missing row identity from a descriptor.
                         val unidentifiableRow = partial.storageType == RecordingStorageType.MEDIASTORE &&
                             metadata?.providerIdentity.isNullOrBlank()
+                        val missingCreationIdentity = partial.storageType == RecordingStorageType.MEDIASTORE &&
+                            partial.stagingIdentity.isBlank()
                         val proof = when {
                             savedProof != null -> savedProof
+                            missingCreationIdentity -> {
+                                // Without creation proof, a current identity only permits preserving
+                                // the old row and retrying from pins. Wait here if a fresh attempt
+                                // would have the same missing proof and just add another pending row.
+                                if (unidentifiableRow && resolveProviderRecordingIdentity(context, partial.storageType,
+                                        requireNotNull(partial.uri)).isBlank()
+                                ) throw IOException("Interrupted output still has no stable identity; staging is preserved")
+                                null
+                            }
                             unidentifiableRow -> null
                             else -> proveInterruptedWrite(record, partial, checkActive)
                         }

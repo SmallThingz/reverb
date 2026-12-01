@@ -19,6 +19,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     private data class Row(val uri: Uri, val file: File, var name: String, var pending: Int = 1,
         var deleted: Boolean = false, var generation: Long? = 9, val mime: String = "audio/wav")
     private val rows = mutableListOf<Row>()
+    var hiddenOriginalColumns = emptySet<String>()
     var omitOriginalSizeAndGeneration = false
     var initialGeneration: Long? = 9L
     var allowRetry = false
@@ -84,8 +85,8 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
         val columns = requireNotNull(projection).filterNot { column ->
-            omitOriginalSizeAndGeneration && uri == this.uri &&
-                (column == MediaStore.MediaColumns.SIZE || column == MediaStore.MediaColumns.GENERATION_MODIFIED)
+            uri == this.uri && (column in hiddenOriginalColumns || (omitOriginalSizeAndGeneration &&
+                (column == MediaStore.MediaColumns.SIZE || column == MediaStore.MediaColumns.GENERATION_MODIFIED)))
         }.toTypedArray()
         if (columns.contentEquals(arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED,
