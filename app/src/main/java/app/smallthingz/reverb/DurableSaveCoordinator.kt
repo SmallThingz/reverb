@@ -333,7 +333,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                     request.flacCompression), knownSizeBytes = fingerprint.digest.byteCount)
             fun verifyPublishedOutput(): StableOutputFingerprint {
                 val current = readStableOutputFingerprint(context, target.storageType, target.id, fingerprint.providerIdentity,
-                    allowNativeRevisionDrift = true)
+                    expectedByteCount = fingerprint.digest.byteCount, allowNativeRevisionDrift = true)
                 if (current == null || !verifiedSaveOutputFingerprintMatches(target.storageType, fingerprint, current)) {
                     throw IOException("Published save changed before releasing source pins")
                 }
@@ -358,11 +358,27 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             var registered = try {
                 registerPublishedOutput()
             } catch (failure: RecordingCatalogIdentityChangedException) {
-                // Crash recovery can carry an older native revision. Rebind exactly once,
-                // after a fresh full read of the same object, then use ordinary catalog proof.
-                if (fingerprint.providerIdentity?.let(::parseDocumentNativeIdentity) == null ||
-                    !adoptVerifiedRevision(verifyPublishedOutput())
-                ) throw failure
+                // Rebind an older journal identity once, then retry ordinary catalog registration.
+                val candidate = if (target.storageType == RecordingStorageType.MEDIASTORE) {
+                    val uri = target.uri ?: throw failure
+                    val legacy = fingerprint.providerIdentity ?: throw failure
+                    if (target.staging || target.id != uri.toString() ||
+                        !providerRecordingIdentityMatches(target.publishedIdentity, legacy)
+                    ) throw failure
+                    val observed = resolveProviderCatalogObservation(context, target.storageType, uri) ?: throw failure
+                    if (target.displayName != observed.displayName ||
+                        !isLegacyMediaStoreRevisionUpgrade(legacy, observed.identity)
+                    ) throw failure
+                    observed.identity
+                } else {
+                    if (fingerprint.providerIdentity?.let(::parseDocumentNativeIdentity) == null) throw failure
+                    null
+                }
+                val current = verifyPublishedOutput()
+                if (candidate != null && !providerRecordingIdentityMatches(candidate, current.providerIdentity.orEmpty())) {
+                    throw failure
+                }
+                if (!adoptVerifiedRevision(current)) throw failure
                 registerPublishedOutput()
             }
             DurableSaveFaultHooks.reached(id, "AFTER_CATALOG")

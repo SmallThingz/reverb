@@ -1789,10 +1789,16 @@ internal fun mediaStoreProviderIdentityFromMetadata(
     )
 }
 
-// Older identities encode generation and date in the same numeric field. Keep the
-// R+ date fallback in a distinct namespace across restarts.
-private fun String.withMediaStoreDateProvenance(useGeneration: Boolean, generation: Long): String =
-    if (useGeneration && generation <= 0L && isNotEmpty()) "$this:date" else this
+// The legacy encoder converted positive seconds to milliseconds, saturating on overflow.
+private fun couldBeLegacyMediaStoreDate(token: Long): Boolean =
+    token > 0L && (token % 1000L == 0L || token == Long.MAX_VALUE)
+
+private fun String.withMediaStoreRevisionProvenance(useGeneration: Boolean, generation: Long): String = when {
+    !useGeneration || isEmpty() -> this
+    generation <= 0L -> "$this:date"
+    couldBeLegacyMediaStoreDate(generation) -> "$this:generation"
+    else -> this
+}
 
 private fun Cursor.optionalLong(index: Int): Long? =
     if (index < 0 || isNull(index)) null else getLong(index)
@@ -1823,7 +1829,7 @@ private fun Cursor.mediaStoreRowIdentity(
     } else reportedSize
     return mediaStoreProviderIdentityFromMetadata(uri.toString(), size != null, size ?: 0L,
         modified != null, modified ?: 0L, generation != null, generation ?: 0L)
-        .withMediaStoreDateProvenance(useGeneration, generation ?: 0L)
+        .withMediaStoreRevisionProvenance(useGeneration, generation ?: 0L)
 }
 
 private fun stableMediaStoreDescriptorSize(
@@ -1963,21 +1969,42 @@ private data class ProviderRecordingIdentity(
     val encodedId: String,
     val sizeBytes: Long,
     val revisionToken: Long,
-    val dateFallback: Boolean,
+    val revisionTag: String?,
 )
 
 private fun parseProviderRecordingIdentity(value: String): ProviderRecordingIdentity? {
     val parts = value.split(':')
-    val dated = parts.size == 6 && parts[5] == "date"
-    if ((!dated && parts.size != 5) || parts[0] != "provider") return null
+    if (parts.size !in 5..6 || parts[0] != "provider") return null
+    val tag = parts.getOrNull(5)
+    if (tag != null && tag != "date" && tag != "generation") return null
     val storageType = parts[1].toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
         ?: RecordingStorageType.fromLegacyName(parts[1])
         ?: return null
     if (storageType == RecordingStorageType.FILE || parts[2].isBlank()) return null
     val sizeBytes = parts[3].toLongOrNull()?.takeIf { it >= 0L } ?: return null
     val revisionToken = parts[4].toLongOrNull()?.takeIf { it > 0L } ?: return null
-    if (dated && storageType != RecordingStorageType.MEDIASTORE) return null
-    return ProviderRecordingIdentity(storageType, parts[2], sizeBytes, revisionToken, dated)
+    if (tag != null && storageType != RecordingStorageType.MEDIASTORE) return null
+    if (tag == "generation" && !couldBeLegacyMediaStoreDate(revisionToken)) return null
+    return ProviderRecordingIdentity(storageType, parts[2], sizeBytes, revisionToken, tag)
+}
+
+private fun ProviderRecordingIdentity.mediaStoreRevisionSource(): String? =
+    revisionTag ?: if (couldBeLegacyMediaStoreDate(revisionToken)) null else "generation"
+
+internal fun mediaStoreRevisionSourceChanged(stored: String, current: String): Boolean {
+    val before = parseProviderRecordingIdentity(stored) ?: return false
+    val after = parseProviderRecordingIdentity(current) ?: return false
+    return before.storageType == RecordingStorageType.MEDIASTORE && after.storageType == before.storageType &&
+        before.mediaStoreRevisionSource() != after.mediaStoreRevisionSource()
+}
+
+/** A wire-format upgrade candidate. The caller must independently verify the saved payload digest. */
+internal fun isLegacyMediaStoreRevisionUpgrade(stored: String, current: String): Boolean {
+    val before = parseProviderRecordingIdentity(stored) ?: return false
+    val after = parseProviderRecordingIdentity(current) ?: return false
+    return before.storageType == RecordingStorageType.MEDIASTORE && before.revisionTag == null &&
+        after.revisionTag != null && couldBeLegacyMediaStoreDate(before.revisionToken) &&
+        before == after.copy(revisionTag = null)
 }
 
 internal fun providerRecordingIdentityMatches(stored: String, current: String): Boolean {
@@ -3654,7 +3681,7 @@ private fun listMediaStoreRecordings(
                                 finalizeOutputTarget(context, stagedTarget, publishFingerprint)
                             }.onFailure { Log.w(TAG, "Unable to publish recovered pending recording $uri", it) }
                                 .getOrNull() ?: continue
-                            removeVerifiedExportStaging(context, stagedTarget.storageType, stagedTarget.id, publishFingerprint)
+                            retireListedStagingMarkers(context, stagedTarget.id, publishFingerprint, recovery.legacyMarkers)
                             name = finalized.displayName
                             val publishedScan = runCatching {
                                 scanProviderRecording(
@@ -3700,6 +3727,7 @@ private fun listMediaStoreRecordings(
                         if (measured == null) "" else {
                             size = measured
                             providerRecordingIdentity(RecordingStorageType.MEDIASTORE, id, measured, generation)
+                                .withMediaStoreRevisionProvenance(useGeneration, generation)
                         }
                     } else {
                         listedProviderRecordingIdentity(
@@ -3708,7 +3736,7 @@ private fun listMediaStoreRecordings(
                             sizeKnown = reportedSize >= 0L,
                             sizeBytes = size,
                             revisionToken = generation.takeIf { it > 0L } ?: modifiedMillis,
-                        ).withMediaStoreDateProvenance(useGeneration, generation)
+                        ).withMediaStoreRevisionProvenance(useGeneration, generation)
                     }
                     val existing = knownRecordings[id]
                     if (!pending && canReuseKnownMediaStoreRecording(existing, name, size, identity)) {
@@ -3951,6 +3979,7 @@ private fun parseStagingOutputNameParts(name: String): StagingOutputNameParts? =
 internal data class StagingOutputRecovery(
     val metadata: StagingOutputMetadata,
     val fingerprint: StableOutputFingerprint?,
+    val legacyMarkers: Set<String> = emptySet(),
 )
 
 internal fun resolveStagingOutputRecovery(
@@ -3962,7 +3991,11 @@ internal fun resolveStagingOutputRecovery(
     if (inlineMetadata == null && !parts.nameField.startsWith(STAGING_NAME_DIGEST_PREFIX)) return null
     val verified = if (parts.kind == StagingOutputKind.EXPORT_TRACKED) readVerifiedRecovery() else null
     val metadata = inlineMetadata ?: parts.metadata(verified?.finalDisplayName) ?: return null
-    return StagingOutputRecovery(metadata, verified?.fingerprint)
+    val legacyMarkers = verified?.legacyMarkers.orEmpty()
+    if (legacyMarkers.isNotEmpty() && verified?.finalDisplayName != null &&
+        metadata.finalDisplayName != verified.finalDisplayName
+    ) return null
+    return StagingOutputRecovery(metadata, verified?.fingerprint, legacyMarkers)
 }
 
 internal fun shouldRecoverStagingOutput(
@@ -4979,7 +5012,7 @@ internal fun queryCreatedMediaStoreOutput(
                 modifiedSeconds = if (modifiedKnown) rows.getLong(modifiedIndex) else 0L,
                 generationKnown = generation != null,
                 generationModified = generation ?: 0L,
-            ).withMediaStoreDateProvenance(useGeneration, generation ?: 0L),
+            ).withMediaStoreRevisionProvenance(useGeneration, generation ?: 0L),
         )
     }
 }

@@ -247,6 +247,75 @@ class MediaStoreStagingObservationTest {
         assertArrayEquals(existing, provider.payload.readBytes())
     }
 
+    @Test fun legacyNonjobCompactStagingPublishesOnceAfterProcessDeath() =
+        checkLegacyStagingRecovery(changeBytes = false, jobOwned = false)
+
+    @Test fun legacyNonjobCompactStagingKeepsEqualLengthReplacementPending() =
+        checkLegacyStagingRecovery(changeBytes = true, jobOwned = false)
+
+    @Test fun mixedLegacyJobAndNonjobMarkersRemainOwnedByJob() =
+        checkLegacyStagingRecovery(changeBytes = false, jobOwned = true)
+
+    @Test fun malformedLegacyMarkerDoesNotGrantPublication() =
+        checkLegacyStagingRecovery(changeBytes = false, jobOwned = false, malformed = true)
+
+    private fun checkLegacyStagingRecovery(changeBytes: Boolean, jobOwned: Boolean, malformed: Boolean = false) = withProvider { app, provider ->
+        val finalName = "trim-" + "a".repeat(185) + ".wav"
+        val stagingName = stagingOutputName(finalName, "token", "previous-process", StagingOutputKind.EXPORT_TRACKED)
+        assertTrue(resolveStagingOutputRecovery(stagingName) { null } == null)
+        val pcm = ByteArray(160) { it.toByte() }
+        val wav = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val size = wav.size.toLong()
+        val id = provider.uri.toString()
+        val type = RecordingStorageType.MEDIASTORE
+        val record = VerifiedExportStagingRecord(type, id, size,
+            MessageDigest.getInstance("SHA-256").digest(wav).toHexString(), null,
+            providerRecordingIdentity(type, id, size, 100_000L), finalName)
+        val prefs = getRecorderPreferences(app)
+        val key = PrefKey.VERIFIED_EXPORT_STAGING
+        val old = prefs.requireDurableStringSet(key)
+        check(old.isEmpty())
+        val encoded = encodeVerifiedExportStagingRecord(record)
+        val marker = if (malformed) encoded.split('|').toMutableList().apply { this[5] = "%" }.joinToString("|") else encoded
+        val sentinel = encodeVerifiedExportStagingRecord(record.copy(id = id.dropLast(1) + "3"))
+        val markers = mutableSetOf(marker, sentinel)
+        if (jobOwned) markers += encodeVerifiedExportStagingRecord(record.copy(jobId = java.util.UUID.randomUUID().toString()))
+        val actual = wav.clone()
+        if (changeBytes) actual[actual.lastIndex] = 23
+        provider.payload.writeBytes(actual)
+        provider.name = stagingName
+        provider.mimeType = "audio/wav"
+        provider.relativePath = "Music/Reverb/"
+        provider.pending = 1
+        provider.generation = null
+        provider.reportedSize = size
+        check(prefs.commitDurableStringSetReplacement(key, old, markers))
+        try {
+            var known = emptyMap<String, RecordingEntity>()
+            repeat(2) {
+                val listed = listOutputDirectoryRecordings(app, null, known)
+                if (changeBytes || jobOwned || malformed) {
+                    assertTrue(listed.isEmpty())
+                    assertEquals(stagingName, provider.name)
+                    assertEquals(1, provider.pending)
+                    assertEquals(markers, prefs.requireDurableStringSet(key))
+                } else {
+                    val row = listed.single()
+                    assertEquals(id, row.id)
+                    assertEquals(finalName, row.displayName)
+                    assertEquals(0, provider.pending)
+                    assertEquals(setOf(sentinel), prefs.requireDurableStringSet(key))
+                    known = mapOf(id to row)
+                }
+            }
+            assertEquals(if (changeBytes || jobOwned || malformed) 0 else 1, provider.events.count { it == "update" })
+            assertEquals(0, provider.events.count { it == "delete" })
+            assertArrayEquals(actual, provider.payload.readBytes())
+        } finally {
+            check(prefs.commitDurableStringSetReplacement(key, prefs.requireDurableStringSet(key), old))
+        }
+    }
+
     private fun createTarget(app: Application): RecordingOutputTarget =
         createOutputTargetInDirectory(app, null, "clip.wav", "audio/wav", 1L)
 
@@ -308,7 +377,9 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
-        if (uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI) {
+        val listing = uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI &&
+            selection == "${MediaStore.MediaColumns.RELATIVE_PATH}=?" && selectionArgs?.singleOrNull() == relativePath
+        if (!listing && uri == MediaStore.Audio.Media.EXTERNAL_CONTENT_URI) {
             val args = requireNotNull(selectionArgs)
             return MatrixCursor(requireNotNull(projection)).apply {
                 if (args.toList() == listOf(relativePath, name)) {
@@ -316,7 +387,7 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
                 }
             }
         }
-        check(uri == this.uri)
+        check(listing || uri == this.uri)
         events += "query"
         val requested = checkNotNull(projection).toList()
         projections += requested
@@ -327,6 +398,7 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
         return MatrixCursor(columns).apply {
             addRow(columns.map { column ->
                 when (column) {
+                    MediaStore.MediaColumns._ID -> this@StagingMediaProvider.uri.lastPathSegment!!.toLong()
                     MediaStore.MediaColumns.DISPLAY_NAME -> name
                     MediaStore.MediaColumns.MIME_TYPE -> mimeType
                     MediaStore.MediaColumns.RELATIVE_PATH -> relativePath
@@ -379,6 +451,7 @@ private class StagingMediaProvider(val payload: File) : ContentProvider() {
     override fun getType(uri: Uri) = mimeType
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
         check(uri == this.uri && pending == 1)
+        events += "update"
         val row = requireNotNull(values)
         check(row.getAsInteger(MediaStore.MediaColumns.IS_PENDING) == 0)
         name = requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME))

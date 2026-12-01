@@ -408,6 +408,87 @@ class DurableSaveCoordinatorAdmissionTest {
         }
     }
 
+    @Test fun verifiedLegacyMediaStoreReplayRequiresExactPendingBytes() =
+        checkLegacyPendingReplay(DurableSaveStage.VERIFIED, "VERIFIED_DURABLE")
+
+    @Test fun publishingLegacyMediaStoreReplayRequiresExactPendingBytes() =
+        checkLegacyPendingReplay(DurableSaveStage.PUBLISHING, "BEFORE_PUBLISH")
+
+    private fun checkLegacyPendingReplay(stage: DurableSaveStage, boundary: String) {
+        for (generation in listOf(null, 100_000L)) for (changed in listOf(false, true)) {
+            withFixture { context, root, store, pcm ->
+                withOwnedMedia(context, root) { provider ->
+                    provider.initialGeneration = generation
+                    val owner = coordinator(context)
+                    val id = requireNotNull(store.acquireRange(0.0, store.durationSeconds())).use {
+                        owner.admit(it, managedWavRequest()).id
+                    }
+                    provider.ownedJobIds += id
+                    val journal = DurableSaveJournal(durableSaveJournalRoot(context))
+                    DurableSaveFaultHooks.onBoundary = { jobId, reached ->
+                        if (id == jobId && reached == boundary) throw SimulatedProcessDeath()
+                    }
+                    try {
+                        assertThrows(SimulatedProcessDeath::class.java) { owner.materialize(id) {} }
+                    } finally {
+                        DurableSaveFaultHooks.onBoundary = null
+                    }
+                    val saved = journal.read(id)
+                    assertEquals(stage, saved.stage)
+                    val target = requireNotNull(saved.output)
+                    val proof = requireNotNull(saved.fingerprint)
+                    val bytes = expectedWav(pcm)
+                    val legacy = expectedProviderIdentity(provider.uri, bytes.size, 100_000)
+                    val suffix = if (generation == null) ":date" else ":generation"
+                    assertEquals(legacy + suffix, proof.providerIdentity)
+                    val legacyProof = proof.copy(providerIdentity = legacy)
+                    val legacyTarget = target.copy(stagingIdentity = target.stagingIdentity.removeSuffix(suffix))
+                    journal.write(saved.copy(output = legacyTarget, fingerprint = legacyProof))
+                    if (stage == DurableSaveStage.PUBLISHING) {
+                        assertTrue(removeVerifiedExportStagingForJob(context, id, target.storageType, proof))
+                        assertTrue(putVerifiedExportStaging(context, legacyTarget, legacyProof, id))
+                    }
+                    val pins = saved.source.objects.map { File(it.sourcePath) }
+                    assertTrue(pins.isNotEmpty() && pins.all(DurablePcmPins::isProtected))
+                    val output = provider.output(provider.uri)
+                    assertArrayEquals(bytes, output.readBytes())
+                    assertEquals(1, provider.pending)
+                    assertEquals(0, provider.updates)
+                    if (changed) {
+                        bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte()
+                        output.writeBytes(bytes)
+                    }
+                    val fresh = coordinator(context)
+                    assertEquals(id, fresh.recover().single().id)
+                    val dao = RecordingDatabase.getInstance(context).recordingDao()
+                    if (changed) {
+                        assertThrows(IOException::class.java) { fresh.materialize(id) {} }
+                        val retained = journal.read(id)
+                        assertEquals(stage, retained.stage)
+                        assertEquals(legacy, retained.fingerprint?.providerIdentity)
+                        assertTrue(pins.all(DurablePcmPins::isProtected))
+                        assertEquals(1, provider.pending)
+                        assertEquals(0, provider.updates)
+                        assertNull(runBlocking { dao.findById(target.id) })
+                        retireQueued(journal, id)
+                    } else {
+                        val result = fresh.materialize(id) {}
+                        assertEquals(legacy + suffix, result.fileIdentity)
+                        assertEquals(result, runBlocking { dao.findById(target.id) })
+                        assertEquals(0, provider.pending)
+                        assertEquals(1, provider.updates)
+                        assertFalse(journal.directory(id).exists())
+                        assertTrue(pins.none(DurablePcmPins::isProtected))
+                        DurableSaveJobs.acknowledgePublished(mapOf(result.id to result.fileIdentity))
+                    }
+                    assertEquals(1, provider.inserts)
+                    assertTrue(provider.attemptedDeleteUris.isEmpty())
+                    assertArrayEquals(bytes, output.readBytes())
+                }
+            }
+        }
+    }
+
     @Test fun delayedRecoverySkipsDeliveredSaveAndDeliversFirstPublishedRecovery() = withFixture { context, root, store, _ ->
         withOwnedMedia(context, root) { provider ->
             provider.allowRetry = true
@@ -1457,7 +1538,7 @@ class DurableSaveCoordinatorAdmissionTest {
         primary?.let { throw it }
     }
 
-    private fun withFixture(body: (Context, File, PersistentAudioChunkStore, ByteArray) -> Unit) {
+    internal fun withFixture(body: (Context, File, PersistentAudioChunkStore, ByteArray) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
         check(ServiceStateOsShadow.fixtureRoot == null)
         check(DurableSaveFaultHooks.onBoundary == null)

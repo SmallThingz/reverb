@@ -17,8 +17,9 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
     val retryUri: Uri = Uri.parse("content://media/external/audio/media/731942")
     val sentinelUri: Uri = Uri.parse("content://media/external/audio/media/731943")
     private data class Row(val uri: Uri, val file: File, var name: String, var pending: Int = 1,
-        var deleted: Boolean = false, var generation: Long = 9)
+        var deleted: Boolean = false, var generation: Long? = 9)
     private val rows = mutableListOf<Row>()
+    var initialGeneration: Long? = 9L
     var allowRetry = false
     val name: String? get() = rows.firstOrNull { it.uri == uri }?.name
     val pending: Int get() = rows.firstOrNull { it.uri == uri }?.pending ?: 1
@@ -60,7 +61,7 @@ internal class CoordinatorMediaProvider(private val payload: File) : ContentProv
         val output = if (inserts == 0) payload else File(payload.parentFile, "provider-retry.wav")
         check(output.createNewFile())
         val created = Row(if (inserts == 0) this.uri else retryUri, output,
-            requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)))
+            requireNotNull(row.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)), generation = initialGeneration)
         rows += created
         inserts++
         return created.uri

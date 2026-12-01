@@ -196,6 +196,43 @@ class MediaStoreCatalogObservationTest {
         listOf(Revision.GENERATION to it, it to Revision.GENERATION)
     }
 
+    @Test fun legacyDateShapedIdentityRequiresRescanAndCannotDeleteCollidingGeneration() {
+        for (token in listOf(100_000L, Long.MAX_VALUE)) {
+            CatalogRowProvider.values = row(generation = token)
+            val legacy = providerRecordingIdentity(RecordingStorageType.MEDIASTORE, uri.toString(), 120L, token)
+            val current = selection()
+            assertEquals("$legacy:generation", current.fileIdentity)
+            assertSame(current, listKnown(current).single())
+            val oldSelection = current.copy(fileIdentity = legacy)
+            CatalogRowProvider.openCalls = 0
+            assertFalse(deleteVerifiedRecordingAsset(app, oldSelection))
+            assertEquals(0, CatalogRowProvider.mutationCalls)
+            assertEquals(0, CatalogRowProvider.openCalls)
+            val failure = assertThrows(InvocationTargetException::class.java) { listKnown(oldSelection) }
+            assertTrue(failure.cause?.cause is FileNotFoundException)
+            assertEquals(1, CatalogRowProvider.openCalls)
+        }
+    }
+
+    @Test fun legacyUpgradeRequiresSameMediaStoreRowSizeAndTokenAndAFreshTag() {
+        fun identity(token: Long, id: String = uri.toString(), size: Long = 120L) =
+            providerRecordingIdentity(RecordingStorageType.MEDIASTORE, id, size, token)
+        val legacy = identity(100_000L)
+        for (tag in listOf("date", "generation")) {
+            val current = "$legacy:$tag"
+            assertTrue(mediaStoreRevisionSourceChanged(legacy, current))
+            assertTrue(isLegacyMediaStoreRevisionUpgrade(legacy, current))
+            assertFalse(isLegacyMediaStoreRevisionUpgrade(current, legacy))
+            assertFalse(isLegacyMediaStoreRevisionUpgrade(current, current))
+            assertFalse(isLegacyMediaStoreRevisionUpgrade(identity(101_000L), current))
+            assertFalse(isLegacyMediaStoreRevisionUpgrade(identity(100_000L, size = 121L), current))
+            assertFalse(isLegacyMediaStoreRevisionUpgrade(identity(100_000L, id = "another-row"), current))
+        }
+        assertTrue(mediaStoreRevisionSourceChanged("$legacy:date", "$legacy:generation"))
+        assertFalse(mediaStoreRevisionSourceChanged(identity(9L), "$legacy:generation"))
+        assertFalse(isLegacyMediaStoreRevisionUpgrade("$legacy:date", "$legacy:generation"))
+    }
+
     @Test fun stableSqlNullGenerationPermitsListingReuseAndVerifiedDelete() {
         observeCollidingRevision(Revision.SQL_NULL)
         val selected = selection()
@@ -246,7 +283,48 @@ class MediaStoreCatalogObservationTest {
         }
     }
 
-    @Test fun cleanupReplayRetainsPendingEntryWhenGenerationColumnDisappears() {
+    @Test fun cleanupReplayDistinguishesCertainAndAmbiguousLegacyGeneration() {
+        val prefs = getRecorderPreferences(app)
+        val key = PrefKey.PENDING_OUTPUT_CLEANUP
+        assertTrue(prefs.requireDurableStringSet(key).isEmpty())
+        val bytes = ByteArray(120) { it.toByte() }
+        val digest = sha256(bytes.inputStream()).sha256.toHexString()
+        val payload = File.createTempFile("cleanup-generation-", ".wav", app.cacheDir)
+        try {
+            payload.writeBytes(bytes)
+            CatalogRowProvider.descriptorSource = payload
+            for ((oldToken, newToken) in listOf(999L to 1000L, 100000L to 100000L)) {
+                val legacy = providerRecordingIdentity(RecordingStorageType.MEDIASTORE, uri.toString(),
+                    bytes.size.toLong(), oldToken)
+                val record = PendingOutputCleanupRecord(RecordingStorageType.MEDIASTORE, uri.toString(),
+                    bytes.size.toLong(), digest, null, legacy)
+                val entry = encodePendingOutputCleanupRecord(record)
+                CatalogRowProvider.values = row(generation = newToken)
+                val current = selection().fileIdentity
+                assertTrue(current.endsWith(":${newToken}:generation"))
+                val ambiguous = oldToken == 100000L
+                assertEquals(if (ambiguous) PendingOutputCleanupMatch.UNPROVEN else PendingOutputCleanupMatch.REPLACED,
+                    classifyPendingOutputCleanup(record, bytes.size.toLong(), digest, null, current))
+                check(prefs.commitDurableStringSetReplacement(key, emptySet(), setOf(entry)))
+                try {
+                    CatalogRowProvider.openCalls = 0
+                    retryPendingOutputCleanup(app)
+                    assertEquals(1, CatalogRowProvider.openCalls)
+                    assertEquals(if (ambiguous) setOf(entry) else emptySet<String>(), prefs.requireDurableStringSet(key))
+                    assertEquals(0, CatalogRowProvider.mutationCalls)
+                    assertArrayEquals(bytes, payload.readBytes())
+                } finally {
+                    val remaining = prefs.requireDurableStringSet(key)
+                    if (entry in remaining) check(prefs.commitDurableStringSetReplacement(key, remaining, remaining - entry))
+                }
+            }
+        } finally {
+            CatalogRowProvider.descriptorSource = null
+            check(payload.delete())
+        }
+    }
+
+    @Test fun cleanupReplayUsesVerifiedBytesWhenRevisionSourceChanges() {
         val prefs = getRecorderPreferences(app)
         val key = PrefKey.PENDING_OUTPUT_CLEANUP
         assertTrue(prefs.requireDurableStringSet(key).isEmpty())
@@ -261,13 +339,25 @@ class MediaStoreCatalogObservationTest {
             CatalogRowProvider.descriptorSource = payload
             check(prefs.commitDurableStringSetReplacement(key, emptySet(), setOf(entry)))
             CatalogRowProvider.omittedColumns = setOf(MediaStore.MediaColumns.GENERATION_MODIFIED)
-            CatalogRowProvider.calls = 0
+            CatalogRowProvider.openCalls = 0
             retryPendingOutputCleanup(app)
-            assertEquals(2, CatalogRowProvider.calls) // Presence, then cleanup identity.
+            assertEquals(1, CatalogRowProvider.openCalls)
             assertEquals(setOf(entry), prefs.requireDurableStringSet(key))
-            assertEquals(0, CatalogRowProvider.openCalls)
+            assertTrue(uri.toString() in pendingOutputCleanupIds(app))
             assertEquals(0, CatalogRowProvider.mutationCalls)
             assertArrayEquals(bytes, payload.readBytes())
+
+            val replacement = bytes.copyOf().apply { this[0] = 99 }
+            payload.writeBytes(replacement)
+            CatalogRowProvider.omittedColumns = emptySet()
+            CatalogRowProvider.values = row(modified = 100L, generation = null)
+            CatalogRowProvider.openCalls = 0
+            retryPendingOutputCleanup(app)
+            assertEquals(1, CatalogRowProvider.openCalls)
+            assertTrue(prefs.requireDurableStringSet(key).isEmpty())
+            assertFalse(uri.toString() in pendingOutputCleanupIds(app))
+            assertEquals(0, CatalogRowProvider.mutationCalls)
+            assertArrayEquals(replacement, payload.readBytes())
         } finally {
             val current = prefs.requireDurableStringSet(key)
             if (entry in current) check(prefs.commitDurableStringSetReplacement(key, current, current - entry))
@@ -708,7 +798,7 @@ class MediaStoreCatalogObservationTest {
 }
 
 /** Only the external provider boundary is substituted. */
-private class CatalogRowProvider : ContentProvider() {
+internal class CatalogRowProvider : ContentProvider() {
     companion object {
         var values: Array<Any?>? = null
         var secondValues: Array<Any?>? = null

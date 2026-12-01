@@ -61,6 +61,7 @@ internal data class VerifiedExportStagingRecord(
 internal data class VerifiedExportStagingRecovery(
     val fingerprint: StableOutputFingerprint,
     val finalDisplayName: String?,
+    val legacyMarkers: Set<String> = emptySet(),
 )
 
 internal enum class OutputCleanupAssetState { PRESENT, MISSING, UNAVAILABLE }
@@ -244,6 +245,11 @@ internal fun classifyPendingOutputCleanup(
         -> {
             val expected = record.providerIdentity ?: return PendingOutputCleanupMatch.UNPROVEN
             val current = providerIdentity ?: return PendingOutputCleanupMatch.UNPROVEN
+            // Matching bytes across different revision sources cannot authorize deletion
+            // or establish replacement. A verified different digest was handled above.
+            if (record.storageType == RecordingStorageType.MEDIASTORE &&
+                mediaStoreRevisionSourceChanged(expected, current)
+            ) return PendingOutputCleanupMatch.UNPROVEN
             if (providerRecordingIdentityMatches(expected, current)) PendingOutputCleanupMatch.EXACT
             else PendingOutputCleanupMatch.REPLACED
         }
@@ -437,11 +443,14 @@ private fun readPublishedSaveCompletionProof(
     val current = readStableOutputFingerprint(context, target.storageType, target.id, expected.providerIdentity,
         expectedByteCount = expected.digest.byteCount, allowNativeRevisionDrift = true)
     if (current == null || !verifiedSaveOutputFingerprintMatches(target.storageType, expected, current)) return null
-    if (!documentSuppression.isNullOrEmpty()) {
+    val upgradingMediaStore = target.storageType == RecordingStorageType.MEDIASTORE &&
+        !providerRecordingIdentityMatches(expected.providerIdentity.orEmpty(), current.providerIdentity.orEmpty())
+    if (upgradingMediaStore || !documentSuppression.isNullOrEmpty()) {
         val uri = target.uri ?: return null
-        if (target.staging || uri.toString() != target.id || !documentRecordingBelongsToTree(target.id, target.directoryId)) {
-            return null
-        }
+        if (target.staging || uri.toString() != target.id) return null
+        if (upgradingMediaStore) {
+            if (!providerRecordingIdentityMatches(target.publishedIdentity, expected.providerIdentity.orEmpty())) return null
+        } else if (!documentRecordingBelongsToTree(target.id, target.directoryId)) return null
         val identity = current.providerIdentity ?: return null
         val metadata = resolveProviderCatalogObservation(context, target.storageType, uri, identity)
         if (metadata == null || metadata.displayName != target.displayName ||
@@ -451,15 +460,15 @@ private fun readPublishedSaveCompletionProof(
     return PublishedSaveCompletionProof(current, documentSuppression)
 }
 
+private fun stagingDigestMatches(record: VerifiedExportStagingRecord, fingerprint: StableOutputFingerprint): Boolean =
+    record.byteCount == fingerprint.digest.byteCount &&
+        record.sha256Hex.equals(fingerprint.digest.sha256.toHexString(), ignoreCase = true)
+
 internal fun verifiedExportStagingRecordMatches(
     record: VerifiedExportStagingRecord,
     fingerprint: StableOutputFingerprint,
 ): Boolean {
-    if (record.byteCount != fingerprint.digest.byteCount ||
-        !record.sha256Hex.equals(fingerprint.digest.sha256.toHexString(), ignoreCase = true)
-    ) {
-        return false
-    }
+    if (!stagingDigestMatches(record, fingerprint)) return false
     return when (record.storageType) {
         RecordingStorageType.FILE -> {
             val expected = record.fileKey ?: return false
@@ -520,14 +529,22 @@ internal fun stableOutputFingerprintMatches(
     }
 }
 
-/** A new ctime is an updated revision of this known document object, only with matching full bytes. */
+/** Legacy MediaStore rebinding is available only to callers supplying a fresh complete payload read. */
 internal fun verifiedSaveOutputFingerprintMatches(
     storageType: RecordingStorageType,
     expected: StableOutputFingerprint,
     actual: StableOutputFingerprint,
-): Boolean = stableOutputFingerprintMatches(storageType, expected, actual) ||
-    (storageType == RecordingStorageType.DOCUMENT && copyDigestMatches(expected.digest, actual.digest) &&
-        sameDocumentOutputObjectAndSize(expected.providerIdentity, actual.providerIdentity))
+): Boolean {
+    if (stableOutputFingerprintMatches(storageType, expected, actual)) return true
+    if (!copyDigestMatches(expected.digest, actual.digest)) return false
+    return when (storageType) {
+        RecordingStorageType.FILE -> false
+        RecordingStorageType.DOCUMENT -> sameDocumentOutputObjectAndSize(expected.providerIdentity, actual.providerIdentity)
+        RecordingStorageType.MEDIASTORE -> isLegacyMediaStoreRevisionUpgrade(
+            expected.providerIdentity.orEmpty(), actual.providerIdentity.orEmpty(),
+        )
+    }
+}
 
 private fun sameDocumentOutputObjectAndSize(before: String?, after: String?): Boolean {
     val first = before?.let(::parseDocumentNativeIdentity) ?: return false
@@ -683,19 +700,42 @@ internal fun verifiedExportStagingRecovery(
     return null
 }
 
+// Only accept marker bytes that a supported writer could have produced. In particular,
+// a malformed optional field must not gain authority by decoding to an absent field.
+private fun canonicalLegacyStagingMarker(raw: String, record: VerifiedExportStagingRecord, currentIdentity: String): Boolean {
+    val numericIdentity = currentIdentity.substringBeforeLast(':')
+    val legacyNameIdentity = "provider:MEDIASTORE:" + numericIdentity.substringAfter(':').substringAfter(':')
+    if (record.providerIdentity != numericIdentity && record.providerIdentity != legacyNameIdentity) return false
+    val encoded = encodeVerifiedExportStagingRecord(record)
+    if (raw == encoded) return true
+    if (record.finalDisplayName != null || record.jobId != null) return false
+    val oldPrefix = "$VERIFIED_EXPORT_STAGING_VERSION_V1|${record.storageType.name}|"
+    return raw == oldPrefix + encoded.substringAfter('|').substringAfter('|')
+}
+
 internal fun verifiedExportStagingRecoveryForFingerprint(
     entries: Set<String>,
     storageType: RecordingStorageType,
     id: String,
     fingerprint: StableOutputFingerprint,
 ): VerifiedExportStagingRecovery? {
+    var legacyMarkers: MutableSet<String>? = null
     var found = false
     var finalName: String? = null
     var conflictingNames = false
     for (raw in entries) {
         val record = decodeVerifiedExportStagingRecord(raw) ?: continue
-        if (record.storageType != storageType || record.id != id ||
-            !verifiedExportStagingRecordMatches(record, fingerprint)) continue
+        if (record.storageType != storageType || record.id != id) continue
+        if (!verifiedExportStagingRecordMatches(record, fingerprint)) {
+            val stored = record.providerIdentity ?: continue
+            val current = fingerprint.providerIdentity ?: continue
+            if (storageType != RecordingStorageType.MEDIASTORE ||
+                !isLegacyMediaStoreRevisionUpgrade(stored, current) ||
+                !stagingDigestMatches(record, fingerprint) || !canonicalLegacyStagingMarker(raw, record, current)
+            ) continue
+            if (legacyMarkers == null) legacyMarkers = mutableSetOf()
+            legacyMarkers.add(raw)
+        }
         // Durable jobs own their rename/recovery transaction, including its publication receipt.
         if (record.jobId != null) return null
         found = true
@@ -703,10 +743,27 @@ internal fun verifiedExportStagingRecoveryForFingerprint(
         if (finalName == null) finalName = name
         else if (finalName != name) conflictingNames = true
     }
-    if (!found) return null
+    if (!found || (legacyMarkers != null && conflictingNames)) return null
     // Conflicting names cannot grant naming authority. Legacy records still prove their
     // fingerprint, but only an unambiguous new record can resolve a compact staging name.
-    return VerifiedExportStagingRecovery(fingerprint, if (conflictingNames) null else finalName)
+    return VerifiedExportStagingRecovery(fingerprint, if (conflictingNames) null else finalName, legacyMarkers.orEmpty())
+}
+
+/** Called only after listing has published a verified nonjob staging row. */
+internal fun retireListedStagingMarkers(
+    context: Context,
+    id: String,
+    fingerprint: StableOutputFingerprint,
+    legacyMarkers: Set<String>,
+): Boolean = synchronized(verifiedExportStagingLock) {
+    val current = verifiedExportStagingEntriesLocked(context)
+    val remaining = current.filterNotTo(mutableSetOf()) { raw ->
+        val record = decodeVerifiedExportStagingRecord(raw)
+        record != null && record.jobId == null && record.id == id &&
+            record.storageType == RecordingStorageType.MEDIASTORE &&
+            (raw in legacyMarkers || verifiedExportStagingRecordMatches(record, fingerprint))
+    }
+    writeVerifiedExportStagingEntriesLocked(context, remaining)
 }
 
 private fun verifiedExportStagingEntriesLocked(context: Context): Set<String> =
@@ -1018,12 +1075,6 @@ internal fun verifyProviderOutputRead(
         }
     val before = currentIdentity(preferredIdentity)
         .takeIf { it.isNotBlank() } ?: throw IOException("Unable to identify exported provider object")
-    if (forPendingCleanupDeletion && storageType == RecordingStorageType.MEDIASTORE &&
-        preferredIdentity != null && preferredIdentity.endsWith(":date") != before.endsWith(":date")
-    ) {
-        // A change in revision source alone cannot establish that the journal's object was replaced.
-        throw IOException("MediaStore revision source changed during cleanup verification")
-    }
     val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
         ?: throw IOException("Unable to reopen exported recording")
     val input = openChildOrCloseOwner(descriptor) { ParcelFileDescriptor.AutoCloseInputStream(it) }
@@ -1076,7 +1127,10 @@ internal fun verifyProviderOutputRead(
                 reusableRevision)
         }
 
-        val cached = if (reuseVerifiedProviderRevision) {
+        // An old manifest's ambiguous revision must earn its tagged identity with a fresh payload read.
+        val upgradingLegacyProof = reuseVerifiedProviderRevision && storageType == RecordingStorageType.MEDIASTORE &&
+            preferredIdentity != null && preferredIdentity != before && isLegacyMediaStoreRevisionUpgrade(preferredIdentity, before)
+        val cached = if (reuseVerifiedProviderRevision && !upgradingLegacyProof) {
             VerifiedProviderDigestCache.read(storageType, uri.toString(), before, nativeBefore)
         } else null
         if (cached == null) return@use finish(readDigest(source, null), "while verifying")
