@@ -166,6 +166,13 @@ provider metadata. Run the identical fixture on baseline and candidate builds.
 
 ## Released Compose versus native Views
 
+The historical `reverbNativeParity` comparison uses frozen sources. Its hash guards can reject
+a newer `main` whose sources have changed. To build the current UI smoke variant, run:
+
+```sh
+./gradlew -I scripts/reliability.gradle -PreverbCurrentUiSmoke=true :app:assembleReliability
+```
+
 Use only the actual connected Android phone, after current activity admission. The
 UI-only build has the separate package `app.smallthingz.reverb.nativeparity.reliability`,
 a plain Application, and a disabled normal launcher Activity. It neither replaces the

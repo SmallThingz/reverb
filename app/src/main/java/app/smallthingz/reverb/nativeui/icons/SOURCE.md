@@ -1,11 +1,3 @@
-# Reverb icon compatibility adapters
+# Reverb icon sources
 
-App `ReverbIcon`, `ReverbIconPaths` and `ReverbIconDrawable` are typealiases into
-native-ui. The recommended common API is `smallthingz.ui.icons.MaterialRoundedIcon`
-(AndroidX Material Rounded 1.7.8); see `native-ui/docs/icons.md`.
-
-Icon geometry, licenses and provenance are owned by native-ui under
-`docs/resource-provenance/reverb-icons/`. This directory's SOURCE.json and
-license remain historical extraction evidence, not an app-owned drawing source.
-App platform icons live in `app/src/main/res/drawable` under their original resource IDs. Launcher/splash resources
-continue to be generated from the library's canonical brand source.
+Reverb owns its platform icons in `app/src/main/res/drawable`. Shared Rounded glyphs come from AndroidX Material Icons 1.7.8 under Apache-2.0. The OneShot and ExportRange glyphs retain GPL-3.0. See the [UI library source and license notes](../../../../../../../../../native-ui/docs/provenance.md).

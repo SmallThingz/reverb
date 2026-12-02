@@ -28,7 +28,7 @@ Foundation 1.11.2 `Clickable.kt:2082–2095,2276–2287` and
 timeout. `Clickable.kt:2138–2182,2192–2220` preserves quick-tap Press→Release and
 cancellation before/after the delayed press. `Clickable.kt:669–687,1982–2019`
 tracks activation-key presses and cancels them on focus loss;
-`Toggleable.kt:285–309` shares that timing. Source hashes are in `INPUT-SOURCE.json`.
+`Toggleable.kt:285–309` shares that timing.
 
 Foreground nesting preserves prior foreground → indication → separator. Drawable
 invalidations and scheduling follow that callback chain. Detach retires only the

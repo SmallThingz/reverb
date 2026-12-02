@@ -2,9 +2,7 @@
 
 The original editor adaptation follows Reverb v0.1.2, commit
 `3e16f8ddb78dca15df4b436d34d330801ce83ffd`, `SettingsScreen.kt:2258–2352`, and
-AndroidX foundation/ui/ui-text 1.11.2. `native-retention-input-provenance.json`
-retains the release source and extracted-oracle hashes, transformations, upstream
-source URLs and individual entry hashes.
+AndroidX foundation/ui/ui-text 1.11.2.
 
 `SettingsRetentionInputView` is the app adapter over
 `smallthingz.ui.reverb.settings.ReverbRetentionInputView`. It maps `RetentionMode`

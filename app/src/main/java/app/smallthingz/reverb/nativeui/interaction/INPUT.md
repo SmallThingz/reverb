@@ -2,13 +2,13 @@
 
 The source-derived proposal implements the direct-pointer and keyboard paths actually used by released Reverb's clickable/toggleable and combinedClickable controls. It attaches to an existing Android View and sends identity-bearing interactions to the existing foreground renderer. It adds no View, renderer tree, reactive diff, global listener, or polling job. Handler timers and interaction tokens still have ordinary runtime costs; this is not a zero-cost claim.
 
-Reference: v0.1.2, commit 3e16f8ddb78dca15df4b436d34d330801ce83ffd; AndroidX foundation/ui 1.11.2. Exact extracted-source hashes are in source-provenance.json. The default non-suspending combinedClickable implementation is authoritative. Released Reverb has no onDoubleClick callback, so this adapter does not introduce double-click recognition.
+Reference: v0.1.2, commit 3e16f8ddb78dca15df4b436d34d330801ce83ffd; AndroidX foundation/ui 1.11.2. The default non-suspending combinedClickable implementation is authoritative. Released Reverb has no onDoubleClick callback, so this adapter does not introduce double-click recognition.
 
 ## Files and ownership
 
 - ReverbClickController.kt: one input controller, immutable gesture-owner binding, event tokens, and explicit parent-routing seam.
 - ReverbRowIndicationSink.kt: adapter to the separately implemented ReverbRowIndication foreground. Press positions are explicitly mapped between input and drawing coordinate spaces.
-- LICENSE-2.0.txt and source-provenance.json: source license and pinned references.
+- LICENSE-2.0.txt contains the AndroidX license.
 
 This directory retains the proposal. Parent-authorized integration is in the successor native-integration-20261021 worktree, not the frozen native-views-20261021 candidate. Neither this source review nor copying a file proves compilation, actual dispatch timing, or pixel parity.
 

@@ -2,10 +2,8 @@
 
 The original adaptation follows Reverb v0.1.2, commit
 `3e16f8ddb78dca15df4b436d34d330801ce83ffd`, principally `FilesScreen.kt`,
-`AppTopBar.kt` and `AppFeedback.kt`. `SHELL-SOURCE.json` retains their hashes and
-the upstream Material3 1.4.0 source/archive pins. AndroidX-derived spinner behavior
+`AppTopBar.kt` and `AppFeedback.kt`. AndroidX Material3 1.4.0 spinner behavior
 retains its copyright headers and Apache-2.0 license in `../incidents/APACHE-2.0.txt`.
-These records describe the original adaptation, not current build or test results.
 
 `ReverbLibraryToolbarView` receives selection, busy state, callbacks and predictive
 Back progress from its owner. It owns neither selection nor Back registration and
