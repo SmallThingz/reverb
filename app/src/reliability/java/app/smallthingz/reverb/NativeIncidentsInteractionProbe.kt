@@ -648,8 +648,8 @@ private fun verifyIncidentRowFirstPaint(
     val labels = views.filterIsInstance<smallthingz.ui.text.view.ParagraphView>()
     val glyph = views.filterIsInstance<ReverbGlyphView>().single()
     val labelColor = labels.first().javaClass.getDeclaredField("textColor").apply { isAccessible = true }
-    val glyphColor = glyph.javaClass.getDeclaredField("displayedColor").apply { isAccessible = true }
-    val glyphIcon = glyph.javaClass.getDeclaredField("currentIcon").apply { isAccessible = true }
+    val glyphColor = glyphProbeField(glyph, "displayedColor")
+    val glyphIcon = glyphProbeField(glyph, "currentIcon")
     val style = ReverbDesign.appearance.groupSurfaces.recordingRow
     val original = rows.first()
     val next = rows[1]
@@ -1186,4 +1186,11 @@ private fun publishIncidentInteraction(directory: File, result: JSONObject) {
     val pending = File(directory, "result.json.pending")
     pending.writeText(result.toString(2))
     check(pending.renameTo(File(directory, "result.json"))) { "Cannot publish complete Incidents interaction evidence" }
+}
+
+internal fun glyphProbeField(glyph: View, name: String): java.lang.reflect.Field {
+    val owner = generateSequence<Class<*>>(glyph.javaClass) { it.superclass }
+        .flatMap { it.declaredFields.asSequence() }
+        .first { it.name == name }
+    return owner.apply { isAccessible = true }
 }

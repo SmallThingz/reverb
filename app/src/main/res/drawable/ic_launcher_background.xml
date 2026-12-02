@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Generated from native-ui/src/main/brand/reverb.svg; run scripts/generate_brand_assets.py. -->
+<!-- Generated from native-ui/applications/reverb/src/main/brand/reverb.svg; run scripts/generate_brand_assets.py. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@drawable/reverb_brand_plate" />
 </layer-list>

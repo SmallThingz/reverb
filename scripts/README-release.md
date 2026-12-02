@@ -3,12 +3,22 @@
 Never build first and tag a later documentation commit. F-Droid MR !50231 records
 that exact failure for 0.1.1, followed by a separate dependency-metadata rejection.
 
-Local candidate preparation does not authorize publication. Complete and verify
-all intended source metadata before tagging and building, even when the candidate
-will remain local. Local tag, APK and reproducibility checks can run without a
-GitHub release; asset upload/download and central F-Droid publication checks below
-require a separately authorized publication. An expected asset URL is not evidence
-that the asset exists.
+## Local candidate preparation
+
+Reverb `0.1.4` (version code 11) is in preparation for a stable release.
+Before committing the candidate, finalize the exact native UI commit pin and
+the matching bootstrap bundle and manifest.
+Keep the candidate untagged during local preparation. From two clean checkouts of
+the same candidate commit, build unsigned release APKs with the pinned toolchain
+and build caches disabled. Compare their bytes. For a private signature check,
+manually sign a copy of one APK, verify its signature and certificate, then use
+`apksigcopier copy` to transfer its signature to the second build and compare
+the signed APKs byte for byte. Keep the APKs and evidence private.
+
+## Final release after candidate QA
+
+The final developer-signed APK must pass the exact-tag signing and artifact gates
+below before upload.
 
 1. Finish version, changelog, documentation and source changes. Run
    `python3 scripts/bootstrap-native-ui.py --check` after staging any UI gitlink
@@ -25,8 +35,8 @@ that the asset exists.
 
    ```sh
    python3 scripts/test_verify_release.py
-   python3 scripts/verify_release.py v0.1.3 \
-     /path/to/reverb-0.1.3.apk \
+   python3 scripts/verify_release.py v0.1.4 \
+     /path/to/reverb-0.1.4.apk \
      --build-tools ../../.android/sdk/build-tools/37.0.0
    ```
 
@@ -55,15 +65,23 @@ Stable releases and release candidates are intended for F-Droid pickup as well a
 F-Droid Gradle parser cannot resolve arbitrary variables. The signing guard reads
 that same Android configuration instead of maintaining a second version constant.
 
-Stable Reverb `0.1.3` uses code 10. Version `0.1.3-rc5` (code 9) was an
-unpublished development version. The repository's `.fdroid.yml` records the
-offline bootstrap prebuild, `v0.1.3` tag and expected `reverb-0.1.3.apk` release
-asset. Publish the tag and asset only after the release gates above pass,
-including verification of the actual APK's existing developer signing certificate.
-Publish `0.1.3` as a stable release, without the prerelease flag.
-Published `0.1.3-rc4` continues to use code 8.
+Stable `0.1.3` uses code 10. The unpublished `0.1.3-rc5` used code 9.
+F-Droid uses app release tags only to discover released Reverb versions. The
+`0.1.4` recipe uses `submodules: true`, so Git checks out `native-ui` at the
+exact commit SHA recorded in the app's gitlink. A recursive fetch can also
+request earlier pins in the update range. Before the server fetch, audit that
+each referenced child commit remains reachable from the child remote's
+preserved `main` history.
 
-After publication is separately authorized, verify the current upstream
+Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` from
+the candidate checkout. For 0.1.4, the current published F-Droid baseline is
+0.1.3-rc4 (version code 8). Use its Git tag for the first argument.
+
+```sh
+python3 scripts/check_fdroid_submodule.py v0.1.3-rc4 HEAD
+```
+
+After publishing the tag and APK, verify the current upstream
 `check_tags` and Gradle parser against the published tag and current central
 fdroiddata metadata, then require the `Binaries` URL to resolve to that exact APK.
 Check central `UpdateCheckMode` and `AutoUpdateMode` rather than assuming GitHub's

@@ -1,8 +1,8 @@
 # Reverb brand assets
 
-The UI library owns the brand. Edit `native-ui/src/main/brand/reverb.svg` for
+The UI library owns the brand. Edit `native-ui/applications/reverb/src/main/brand/reverb.svg` for
 geometry and store artwork colors. Generated Android resources at
-`native-ui/src/main/res/values*/reverb_brand_colors.xml` alias background, main
+`native-ui/applications/reverb/src/main/res/values*/reverb_brand_colors.xml` alias background, main
 and accent to `reverb_brand_surface`, `reverb_brand_surface_main` and
 `reverb_brand_surface_accent`, respectively, in every qualifier.
 That library resource exports the fixed-dark recording-info foreground recipe:
@@ -16,7 +16,7 @@ There is no app-local plate palette and no API31–33 lStar approximation.
 From the app repository root:
 
 ```sh
-python3 -B native-ui/scripts/generate_reverb_brand_plate.py
+python3 -B native-ui/applications/reverb/scripts/generate_reverb_brand_plate.py
 python3 -B scripts/generate_brand_assets.py --android-only
 python3 -B scripts/generate_brand_assets.py --check --android-only
 python3 -B -m unittest discover -s scripts -p test_generate_brand_assets.py

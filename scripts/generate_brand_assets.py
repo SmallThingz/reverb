@@ -9,19 +9,21 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "native-ui/src/main/brand/reverb.svg"
-PLATE_CHECKER = "native-ui/scripts/generate_reverb_brand_plate.py"
-NATIVE_MARK = "native-ui/src/main/adapters/kotlin/smallthingz/ui/reverb/ReverbBrandMarkView.kt"
+APPLICATION = "native-ui/applications/reverb"
+RES = f"{APPLICATION}/src/main/res"
+SOURCE = f"{APPLICATION}/src/main/brand/reverb.svg"
+PLATE_CHECKER = f"{APPLICATION}/scripts/generate_reverb_brand_plate.py"
+NATIVE_MARK = f"{APPLICATION}/src/main/kotlin/smallthingz/ui/reverb/ReverbBrandMarkView.kt"
 MARK_SIZE_DP = 108
 # Library-owned exports of the fixed-dark foreground and deterministic icon grain.
 BRAND_SURFACE_FILES = {
-    f"native-ui/src/main/res/{qualifier}/reverb_brand_surface.xml"
+    f"{RES}/{qualifier}/reverb_brand_surface.xml"
     for qualifier in ("values", "values-night", "values-v31", "values-night-v31", "values-v34", "values-night-v34")
 }
 BRAND_PLATE_FILES = {
-    "native-ui/src/main/res/drawable/reverb_brand_plate.xml",
-    "native-ui/src/main/res/drawable/reverb_brand_grain.xml",
-    "native-ui/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png",
+    f"{RES}/drawable/reverb_brand_plate.xml",
+    f"{RES}/drawable/reverb_brand_grain.xml",
+    f"{RES}/drawable-nodpi/reverb_brand_grain_tile.png",
 }
 SPLASH_PALETTES = {
     "app/src/main/res/values/reverb_splash_colors.xml": (
@@ -258,35 +260,36 @@ def assets(android_only=False):
                         ("accent", "@color/reverb_brand_surface_accent"),
                         ("main", "@color/reverb_brand_surface_main")):
         ET.SubElement(colors, "color", {"name": "reverb_brand_" + name}).text = value
-    output["native-ui/src/main/res/values/reverb_brand_colors.xml"] = encode(colors)
+    output[f"{RES}/values/reverb_brand_colors.xml"] = encode(colors)
     # Runtime palette ownership stays in native-ui. Android resolves each alias through the
     # library's active qualifier, so launcher and in-app colors cannot acquire separate values.
     qualifiers = {"values"} | {path.parent.name for path in
-        (ROOT / "native-ui/src/main/res").glob("values*/reverb_brand_colors.xml")}
+        (ROOT / RES).glob("values*/reverb_brand_colors.xml")}
     roles = {"reverb_brand_background", "reverb_brand_accent", "reverb_brand_main"}
     for qualifier in sorted(qualifiers):
         if qualifier != "values":
-            palette = ET.parse(ROOT / f"native-ui/src/main/res/{qualifier}/reverb_brand_colors.xml").getroot()
+            palette = ET.parse(ROOT / f"{RES}/{qualifier}/reverb_brand_colors.xml").getroot()
             if {entry.get("name") for entry in palette} != roles:
                 raise ValueError(f"{qualifier} must define the three canonical brand color roles")
             # All configurations use one shared foreground/content chain, including fallback ink.
             for entry in palette:
                 role = entry.get("name")[len("reverb_brand_"):]
                 entry.text = "@color/reverb_brand_surface" + ("" if role == "background" else "_" + role)
-            output[f"native-ui/src/main/res/{qualifier}/reverb_brand_colors.xml"] = encode(palette)
+            output[f"{RES}/{qualifier}/reverb_brand_colors.xml"] = encode(palette)
         aliases = ET.Element("resources")
         for role in ("background", "accent", "main"):
             ET.SubElement(aliases, "color", {"name": "launcher_" + role}).text = "@color/reverb_brand_" + role
         output[f"app/src/main/res/{qualifier}/colors.xml"] = encode(aliases)
     # A new qualifier or a second resource file must not override a generated alias silently.
-    for module, prefix, managed in (
-        ("app", "launcher_", set(output)),
-        ("native-ui", "reverb_brand_", {
-            f"native-ui/src/main/res/{qualifier}/reverb_brand_colors.xml" for qualifier in qualifiers} | BRAND_SURFACE_FILES),
+    owners = [ROOT / "app", ROOT / "native-ui", *(ROOT / "native-ui/applications").iterdir()]
+    for prefix, managed in (
+        ("launcher_", set(output)),
+        ("reverb_brand_", {
+            f"{RES}/{qualifier}/reverb_brand_colors.xml" for qualifier in qualifiers} | BRAND_SURFACE_FILES),
     ):
         # The app can shadow a library resource too; ownership crosses the merge boundary.
-        for path in (path for owner in ("app", "native-ui")
-                     for path in (ROOT / owner).glob("src/*/res/values*/*.xml")):
+        for path in (path for owner in owners
+                     for path in owner.glob("src/*/res/values*/*.xml")):
             for entry in ET.parse(path).getroot():
                 is_color = entry.tag == "color" or (entry.tag == "item" and entry.get("type") == "color")
                 name = entry.get("name", "")
@@ -315,8 +318,8 @@ def assets(android_only=False):
                         if name.startswith("app/src/main/res/") and Path(name).parent.name in ("drawable", "animator")}
     managed_geometry |= BRAND_PLATE_FILES | set(wrappers)
     geometry = {resource_key(Path(name)) for name in managed_geometry}
-    for path in (path for owner in ("app", "native-ui")
-                 for path in (ROOT / owner).glob("src/*/res/*/*")):
+    for path in (path for owner in owners
+                 for path in owner.glob("src/*/res/*/*")):
         if not path.is_file():
             continue
         key = resource_key(path)

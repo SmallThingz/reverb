@@ -439,7 +439,7 @@ private class RangeParityBoard(
         try {
             val content = checkNotNull(native)
             val glyph = content.controls.close.visual.glyph
-            val icon = glyph.javaClass.getDeclaredField("currentIcon").apply { isAccessible = true }.get(glyph)
+            val icon = glyphProbeField(glyph, "currentIcon").get(glyph)
             val bounds = android.graphics.Rect()
             val visible = glyph.getGlobalVisibleRect(bounds) && !bounds.isEmpty
             val sample = JSONObject().put("uptime_ms", SystemClock.uptimeMillis())

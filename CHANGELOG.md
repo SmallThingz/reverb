@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 — unreleased
+
+- Keep recording during saves and recovery.
+- Improve recovery of interrupted exports when storage is low or the storage provider omits file details.
+- Report missing audio during recovery.
+- Retry trim previews after temporary stalls.
+- Reduce memory and CPU use during recording and playback.
+
 ## 0.1.3 — 2026-11-28
 
 - Preserve PCM16 samples in previews and exports; improve trim playback and fine scrubbing near normal speed.

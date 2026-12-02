@@ -1,0 +1,5 @@
+Keep recording during saves and recovery.
+Improve recovery of interrupted exports when storage is low or the storage provider omits file details.
+Report missing audio during recovery.
+Retry trim previews after temporary stalls.
+Reduce memory and CPU use during recording and playback.

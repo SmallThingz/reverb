@@ -34,9 +34,9 @@ class BrandGenerationTest(unittest.TestCase):
         plate = load_plate_exporter(brand.ROOT)
         sources += [brand.PLATE_CHECKER]
         sources += ["native-ui/" + path for path in plate.SOURCE_FILES]
-        sources += ["native-ui/" + path for path in plate.outputs()]
+        sources += [brand.APPLICATION + "/" + path for path in plate.outputs()]
         sources += [path.relative_to(brand.ROOT).as_posix() for path in
-                    (brand.ROOT / "native-ui/src/main/res").glob("values*/reverb_brand_colors.xml")]
+                    (brand.ROOT / brand.RES).glob("values*/reverb_brand_colors.xml")]
         for name in sources:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +125,7 @@ class BrandGenerationTest(unittest.TestCase):
         self.assertEqual("layer-list", plate.tag)
         self.assertEqual(["item"], [item.tag for item in plate])
         self.assertEqual(brand.android(drawable="@drawable/reverb_brand_plate"), plate[0].attrib)
-        for path in (self.root / "native-ui/src/main/res").glob("values*/reverb_brand_colors.xml"):
+        for path in (self.root / brand.RES).glob("values*/reverb_brand_colors.xml"):
             colors = {item.get("name"): item.text for item in ET.parse(path).getroot()}
             self.assertEqual("@color/reverb_brand_surface", colors["reverb_brand_background"])
             self.assertEqual("@color/reverb_brand_surface_main", colors["reverb_brand_main"])
@@ -133,14 +133,14 @@ class BrandGenerationTest(unittest.TestCase):
 
     def test_exported_icon_surface_and_inks_are_identical_in_day_and_night(self):
         def palette(qualifier):
-            path = self.root / f"native-ui/src/main/res/{qualifier}/reverb_brand_surface.xml"
+            path = self.root / f"{brand.RES}/{qualifier}/reverb_brand_surface.xml"
             return {item.get("name"): item.text for item in ET.parse(path).getroot()}
         for version in ("", "-v31", "-v34"):
             with self.subTest(version=version):
                 self.assertEqual(palette("values" + version), palette("values-night" + version))
 
     def test_shared_raw_grain_drift_is_rejected_by_library_checker(self):
-        tile = self.root / "native-ui/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png"
+        tile = self.root / f"{brand.RES}/drawable-nodpi/reverb_brand_grain_tile.png"
         tile.write_bytes(tile.read_bytes() + b"drift")
         result = self.run_generator()
         self.assertNotEqual(0, result.returncode)
@@ -237,7 +237,7 @@ class BrandGenerationTest(unittest.TestCase):
         self.assert_geometry_override_rejected(
             "app/src/release/res/mipmap-anydpi-v33/ic_launcher_round.xml", release_icon)
         self.assert_geometry_override_rejected(
-            "native-ui/src/main/res/mipmap-night-anydpi-v33/ic_launcher_round.xml", round_icon)
+            f"{brand.RES}/mipmap-night-anydpi-v33/ic_launcher_round.xml", round_icon)
         splash = (self.root / "app/src/main/res/drawable/reverb_splash_animated_icon.xml").read_bytes()
         self.assert_geometry_override_rejected("app/src/main/res/drawable-night/reverb_splash_animated_icon.xml", splash)
         alias = '<resources><item type="mipmap" name="ic_launcher">@mipmap/ic_launcher_round</item></resources>'
@@ -246,7 +246,9 @@ class BrandGenerationTest(unittest.TestCase):
     def test_plate_and_grain_cannot_be_replaced_by_app_or_qualified_resources(self):
         for path in ("app/src/debug/res/drawable/reverb_brand_plate.xml",
                      "app/src/main/res/drawable-night/ic_launcher_background.xml",
-                     "native-ui/src/main/res/drawable-night/reverb_brand_grain.xml",
+                     f"{brand.RES}/drawable-night/reverb_brand_grain.xml",
+                     "native-ui/applications/other/src/main/res/drawable/reverb_brand_plate.xml",
+                     "native-ui/src/main/res/drawable/reverb_brand_plate.xml",
                      "app/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png"):
             with self.subTest(path=path):
                 self.assert_geometry_override_rejected(path, b"replacement")

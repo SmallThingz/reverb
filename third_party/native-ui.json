@@ -2,6 +2,6 @@
   "schema": 1,
   "path": "native-ui",
   "bundle": "third_party/native-ui.bundle",
-  "commit": "cf588df4429851d2c8a67d9f57e233022d81d629",
-  "bundle_sha256": "07abae75edc9c00bf75f81c96b5194588bd569db788de8a1d1f5f4636d1fbf8c"
+  "commit": "239d0b766a624547c607bb23d76feac559901ddd",
+  "bundle_sha256": "29e604ec5b0c1092d1ad9c29aaf704d738189bfa8994e80880dec750c6be71a6"
 }
