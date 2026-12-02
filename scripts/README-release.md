@@ -11,9 +11,13 @@ the matching bootstrap bundle and manifest.
 Keep the candidate untagged during local preparation. From two clean checkouts of
 the same candidate commit, build unsigned release APKs with the pinned toolchain
 and build caches disabled. Compare their bytes. For a private signature check,
-manually sign a copy of one APK, verify its signature and certificate, then use
-`apksigcopier copy` to transfer its signature to the second build and compare
-the signed APKs byte for byte. Keep the APKs and evidence private.
+verify the assembled input with `zipalign -c -P 16 4 unsigned.apk`. With Android
+SDK Build Tools 35 or later, sign a copy using `apksigner sign --alignment-preserved true`
+to keep the existing ZIP padding. See the [apksigcopier FAQ](https://github.com/obfusk/apksigcopier#faq).
+Repeat the alignment check on the signed APK and verify its signature and certificate.
+Use `apksigcopier copy` to transfer the signature to the second unsigned build,
+verify the copied signature, and require both signed APKs to match byte for byte.
+Keep the APKs and evidence private.
 
 ## Final release after candidate QA
 
