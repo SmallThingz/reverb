@@ -423,13 +423,12 @@ class MainActivity : ComponentActivity() {
             requestRender()
             return true
         }
+        if (page.items.none { it.id == id && it.enabled }) return false
         if (id == "nav:back") {
-            if (routes.current == "settings" && (!window.decorView.hasWindowFocus() ||
-                    page.items.none { it.id == id && it.enabled })) return false
+            if (routes.current == "settings" && !window.decorView.hasWindowFocus()) return false
             onBackPressedDispatcher.onBackPressed()
             return true
         }
-        if (page.items.none { it.id == id && it.enabled }) return false
         val screen = owner()
         if (id.startsWith("nav:")) changeRoute { routes.navigate(id.removePrefix("nav:")) }
         else screen.action(id, value)

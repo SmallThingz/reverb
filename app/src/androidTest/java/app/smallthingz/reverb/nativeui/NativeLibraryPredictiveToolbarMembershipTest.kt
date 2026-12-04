@@ -121,7 +121,14 @@ class NativeLibraryPredictiveToolbarMembershipTest {
             back.dispatchOnBackProgressed(event(.25f, left))
             first = checkNotNull(tag("nav:settings"))
             assertTrue(first.isAttachedToWindow)
+            val owner = checkNotNull(screen.currentSelectionBack())
+            val clear = checkNotNull(tag("library.selection.clear"))
+            val translation = clear.translationX
             assertFalse("Preview cannot dispatch Settings", activity.dispatchNativeAction("nav:settings", ""))
+            assertFalse("Preview cannot dispatch Back", activity.dispatchNativeAction("nav:back", ""))
+            assertSame(owner, screen.currentSelectionBack())
+            assertSame(first, tag("nav:settings"))
+            assertEquals(translation, clear.translationX, 0f)
             val semantics = first.createAccessibilityNodeInfo()
             try {
                 assertEquals(activity.getString(R.string.open_settings),
