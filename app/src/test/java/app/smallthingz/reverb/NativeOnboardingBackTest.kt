@@ -74,7 +74,14 @@ class NativeOnboardingBackTest {
     }
 
     @Test fun livePriorBodyTracksPinnedEdgeAndReusesItsContentsAfterCommit() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        // Legacy graphics samples the app-visible flag when the decor window is registered.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        val activity = try {
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
         val context = activity.get()
         val screen = Screen(1)
         val labels = mutableListOf<TextView>()
@@ -95,14 +102,18 @@ class NativeOnboardingBackTest {
                 currentPage = 1, offsetFraction = 0f, settledPage = 1, targetPage = null,
                 moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
                 onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> }))
-            activity.visible().windowFocusChanged(true)
+            activity.windowFocusChanged(true)
             val exact = View.MeasureSpec.EXACTLY
             host.measure(View.MeasureSpec.makeMeasureSpec(954, exact), View.MeasureSpec.makeMeasureSpec(600, exact))
             host.layout(0, 0, 954, 600)
             val prior = host.pager.getChildAt(0) as ScrollView
             val source = host.pager.getChildAt(1) as ScrollView
             val label = labels.first()
+            assertEquals(View.VISIBLE, host.windowVisibility)
+            assertTrue(host.isAttachedToWindow && host.isShown && host.hasWindowFocus())
+            assertEquals(1, host.pager.settledPage)
             assertTrue(back.start(event(0f)))
+            assertNotNull("First frame must retain the admitted gesture", screen.phase)
             back.progress(event(.4f, BackEventCompat.EDGE_RIGHT))
             assertSame(host.pager, prior.parent)
             assertTrue(prior.isShown)

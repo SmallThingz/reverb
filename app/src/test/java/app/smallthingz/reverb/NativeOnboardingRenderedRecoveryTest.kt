@@ -379,7 +379,13 @@ class NativeOnboardingRenderedRecoveryTest {
             }
             WindowCompat.setDecorFitsSystemWindows(activity.window, false)
             activity.setContentView(content)
+            controller.visible()
+            // With a paused Choreographer the first traversal attaches the decor's ViewRootImpl.
+            // ActivityController.windowFocusChanged requires that real root.
+            repeat(8) { if (!content.isAttachedToWindow) platformFrame() }
+            assertTrue("Content must attach before window focus", content.isAttachedToWindow)
             controller.windowFocusChanged(true)
+            assertTrue(content.hasWindowFocus())
             window.setStarted(true)
         }
 
