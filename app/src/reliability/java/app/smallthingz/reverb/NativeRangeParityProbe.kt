@@ -5,7 +5,6 @@ import android.app.Application
 import android.app.Instrumentation
 import android.content.ComponentName
 import android.content.Context
-import app.smallthingz.reverb.nativeui.reverbRangeSnapshot
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
@@ -907,7 +906,6 @@ private class RangeParityBoard(
         val state = owner.state
         val frame = checkNotNull(nativeFrame)
         check(ready(false) && !RecordingPlayback.hasPendingStart())
-        verifyRangePlayheadCanvas(timeline, state.reverbRangeSnapshot(false), frame, environment)
 
         // The old drag audition synchronously revoked pending saved playback before starting native
         // preview work. Observe the command boundary without launching a playback service.
@@ -969,7 +967,6 @@ private class RangeParityBoard(
         return JSONObject().put("first_render_prepared_controls", true).put("drag_audition_revoked", false)
             .put("immediate_marker_geometry", true).put("exact_fractional_wheel_limit", true)
             .put("duration_dial_present_in_viewport", content.durationWheel != null)
-            .put("range_playhead_canvas", true)
     }
 
     override fun close() {

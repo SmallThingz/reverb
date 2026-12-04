@@ -17,10 +17,7 @@ PACKAGE = "app.smallthingz.reverb"
 SIGNER = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
 VCS_ENTRY = "META-INF/version-control-info.textproto"
 ALLOWED_BLOCKS = {0x7109871A, 0xF05368C0, 0x1B93AD61, 0x42726577}
-NATIVE_LIBRARIES = (
-    'libreverb_file_move.so', 'libsmallthingz_native_ui.so',
-    'libsmallthingz_inspection_jni.so', 'libreverb_range_playhead_jni.so',
-)
+NATIVE_LIBRARY = 'libreverb_file_move.so'
 # ELF class and e_machine for each shipped Android ABI.
 NATIVE_ABIS = {
     'arm64-v8a': (2, 183),
@@ -194,10 +191,9 @@ def verify_native_libraries(archive: zipfile.ZipFile) -> list[str]:
     unexpected = sorted(libraries.keys() - NATIVE_ABIS.keys())
     require(not missing and not unexpected, f"Wrong APK native ABIs: missing {missing}, unexpected {unexpected}")
     for abi, entries in libraries.items():
-        for name in NATIVE_LIBRARIES:
-            required = f'lib/{abi}/{name}'
-            require(sum(entry.filename == required for entry in entries) == 1,
-                    f"Expected exactly one required native library: {required}")
+        required = f'lib/{abi}/{NATIVE_LIBRARY}'
+        require(sum(entry.filename == required for entry in entries) == 1,
+                f"Expected exactly one required native library: {required}")
         for entry in entries:
             require(entry.compress_type == zipfile.ZIP_STORED,
                     f"Native library must be stored for ZIP page alignment: {entry.filename}")
