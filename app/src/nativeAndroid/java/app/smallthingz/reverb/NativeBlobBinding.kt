@@ -29,6 +29,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var lease: Closeable? = null
 
     private var selectedBuffer = ReverbService.BufferSlot.ONE_SHOT
+    private var saving = false
     private val motion = NativeHomeBufferMotion(selectedBuffer)
     val renderedBuffer get() = motion.renderedBuffer
     var onRenderedBufferChanged: (() -> Unit)? = null
@@ -54,9 +55,13 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
 
     fun bindBufferSelection(selectedBuffer: ReverbService.BufferSlot, isSaving: Boolean) {
+        val retirePointer = this.selectedBuffer != selectedBuffer || saving != isSaving
         this.selectedBuffer = selectedBuffer
+        saving = isSaving
         if (view?.mounted != true && !motion.running) motion.reset(selectedBuffer)
         motion.bind(selectedBuffer, isSaving, durationScale())
+        // Install the new motion owner before cancelling the previous physical stream.
+        if (retirePointer) view?.cancelGesture()
         renderBufferPose()
         scheduleMotion()
     }
