@@ -145,6 +145,22 @@ class CloseableOwnershipTest {
     }
 
     @Test
+    fun ownedUse_preservesTheReadFailureWhenCloseRethrowsThatSameInstance() {
+        val primary = IOException("recording read failed")
+        val earlier = IOException("earlier cleanup failed")
+        primary.addSuppressed(earlier)
+        val owner = TestOwnedResource(primary)
+
+        val thrown = org.junit.Assert.assertThrows(IOException::class.java) {
+            withOwnedResource(owner, release = { it.release() }) { throw primary }
+        }
+
+        assertTrue(owner.released)
+        assertSame(primary, thrown)
+        assertEquals(listOf(earlier), thrown.suppressed.toList())
+    }
+
+    @Test
     fun ownedUse_releaseFailureAfterSuccessBecomesTerminalFailure() {
         val releaseFailure = IOException("release failed")
         val owner = TestOwnedResource(releaseFailure)

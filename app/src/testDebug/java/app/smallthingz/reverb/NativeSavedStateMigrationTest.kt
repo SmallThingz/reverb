@@ -13,6 +13,8 @@ import androidx.core.app.ActivityOptionsCompat
 import androidx.lifecycle.LifecycleRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
+import java.util.UUID
+import androidx.compose.runtime.ParcelableSnapshotMutableIntState
 import androidx.compose.runtime.ParcelableSnapshotMutableState
 import org.junit.Assert.*
 import org.junit.Test
@@ -153,6 +155,104 @@ class NativeSavedStateMigrationTest {
         val saved = Bundle().apply { putSerializable(NATIVE_ROUTES, arrayListOf("home", 42)) }
         val states = Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "about")) }
         assertNull(migratedNativeRoutes(saved, states))
+    }
+
+    private fun throughParcel(bundle: Bundle): Bundle {
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.writeBundle(bundle)
+            parcel.setDataPosition(0)
+            requireNotNull(parcel.readBundle(javaClass.classLoader))
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    @Test fun captureEnumAndMutableIntArriveInHomeAndSettingsWireFormats() {
+        for (slot in ReverbService.BufferSlot.entries) {
+            val before = Owner()
+            before.savedStateRegistry.registerSavedStateProvider("SaveableStateRegistry:-1") {
+                Bundle().apply {
+                    putParcelableArrayList("-x054okhhwefm", arrayListOf(ParcelableSnapshotMutableState(slot, 1)))
+                    putParcelableArrayList("12yje4gxvitua", arrayListOf(
+                        ParcelableSnapshotMutableState(true, 1), ParcelableSnapshotMutableIntState(slot.storageCode.toInt()),
+                        null, null, null))
+                }
+            }
+            val saved = throughParcel(before.save())
+            val states = requireNotNull(migratedNativeScreenStates(Owner(saved).savedStateRegistry, saved))
+            assertEquals(slot.storageCode, requireNotNull(states.getBundle("home")).get("buffer"))
+            val settings = requireNotNull(states.getBundle("settings"))
+            assertEquals(slot.storageCode.toInt(), settings.get("buffer_target"))
+            assertEquals("retention", settings.getString("section"))
+        }
+    }
+
+    @Test fun aboutScrollUsesExactDialogRegistryAndKeepsOtherWindowStateAcrossNextSave() {
+        val id = UUID.randomUUID()
+        val foreignKey = "SaveableStateRegistry:Dialog:${UUID.randomUUID()}"
+        val before = Owner()
+        before.savedStateRegistry.registerSavedStateProvider("SaveableStateRegistry:-1") {
+            Bundle().apply {
+                putSerializable("-eyaka9qcu04x", arrayListOf(id))
+                putParcelableArrayList("12yje4gxvitua", arrayListOf(null, null,
+                    ParcelableSnapshotMutableState(true, 1), null, ParcelableSnapshotMutableState(true, 1)))
+            }
+        }
+        val key = "SaveableStateRegistry:Dialog:$id"
+        for ((dialog, offset) in listOf(key to 157, foreignKey to 999)) {
+            before.savedStateRegistry.registerSavedStateProvider(dialog) {
+                Bundle().apply {
+                    putIntegerArrayList("-10hrid7x1ppih", arrayListOf(offset))
+                    putString("unrelated", dialog)
+                }
+            }
+        }
+        val saved = throughParcel(before.save())
+        val next = Owner(saved)
+        val states = requireNotNull(migratedNativeScreenStates(next.savedStateRegistry, saved))
+        assertEquals(157, requireNotNull(states.getBundle("about")).getInt("about_scroll"))
+        assertEquals(listOf("home", "library", "about"), migratedNativeRoutes(saved, states))
+        val again = Owner(throughParcel(next.save())).savedStateRegistry
+        val linked = requireNotNull(again.consumeRestoredStateForKey(key))
+        assertEquals(key, linked.getString("unrelated"))
+        assertFalse(linked.containsKey("-10hrid7x1ppih"))
+        assertEquals(listOf(999), again.consumeRestoredStateForKey(foreignKey)?.getIntegerArrayList("-10hrid7x1ppih"))
+    }
+
+    @Test fun retiredPickerConsumesParkedResultWithoutChangingTheNextTransaction() {
+        var code = -1
+        fun registry() = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
+                                         input: I, options: ActivityOptionsCompat?) { code = requestCode }
+        }
+        val old = registry()
+        val launcher = old.register("old-picker", ActivityResultContracts.OpenDocumentTree()) { fail() }
+        launcher.launch(null)
+        val platformState = throughParcel(Bundle().also(old::onSaveInstanceState))
+        launcher.unregister()
+
+        val next = registry().also { it.onRestoreInstanceState(platformState) }
+        assertTrue(next.dispatchResult(code, Activity.RESULT_OK, Intent().setData(Uri.parse("content://old/tree"))))
+        val saved = Bundle().apply {
+            putString("native_settings_directory_result_key", "old-picker")
+            putBundle("native_main_saveable", Bundle().apply {
+                putSerializable("directory_picker", arrayListOf(false, true, true, ""))
+            })
+        }
+        val settings = requireNotNull(migratedNativeScreenStates(Owner().savedStateRegistry, saved)?.getBundle("settings"))
+        @Suppress("UNCHECKED_CAST", "DEPRECATION")
+        val picker = SettingsDirectoryPickerState.restore(settings.getSerializable("picker") as ArrayList<Any>)
+        picker.setPanelActive(true)
+        var deliveries = 0
+        val registration = requireNotNull(registerMigratedDirectoryResult(next, settings) { uri ->
+            deliveries++
+            picker.receiveResult(uri?.toString())
+        })
+        registration.unregister()
+        assertEquals(1, deliveries)
+        assertNull(picker.takePendingResult(hydrated = true))
+        assertTrue(picker.beginRequest())
     }
 
     @Test fun modernEmptyStateSuppressesPreviousGeneration() {
