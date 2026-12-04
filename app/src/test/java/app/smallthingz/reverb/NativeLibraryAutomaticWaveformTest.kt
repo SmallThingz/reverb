@@ -102,12 +102,18 @@ class NativeLibraryAutomaticWaveformTest {
         f.assertWaveform(1, 1)
     }
 
-    @Test fun automaticOwnerCreatedAfterProofStillUsesOneDetailPass() = Fixture(cheapMiss = true).use { f ->
-        assertFalse(f.controlsVisible())
-        f.prove()
-        assertTrue(f.controlsVisible())
-        f.assertWaveform(1, 1)
-    }
+    @Test fun automaticOwnerCreatedAfterProofStillUsesOneDetailPass() =
+        Fixture(cheapMiss = true, mountAutomaticOnOpen = false).use { f ->
+            assertFalse(f.controlsVisible())
+            f.prove()
+            val owner = f.range
+            assertTrue(f.controlsVisible())
+            assertFalse(owner.view.isAttachedToWindow)
+            f.assertDeferred()
+            f.attach(owner)
+            f.assertWaveform(1, 1)
+            assertSame(owner, f.range)
+        }
 
     @Test fun closingBeforeProofNeverAdmitsReaderOrLateWaveformPublication() = Fixture().use { f ->
         f.assertDeferred()
@@ -131,6 +137,17 @@ class NativeLibraryAutomaticWaveformTest {
             assertFalse(reason, old.loadingWaveform)
             assertNull(reason, f.motion(old))
             f.assertNoReadOrCache()
+        }
+        val io = QueuedDispatcher()
+        Fixture(mountAutomaticOnOpen = false, waveformIo = io).use { f ->
+            val owner = f.range
+            f.prove()
+            repeat(3) { f.bindPage() }
+            assertEquals(owner.id, f.bindPage().single { it.kind == "library-range" }.id)
+            assertFalse(owner.view.isAttachedToWindow)
+            assertSame(owner, f.range)
+            f.assertDeferred()
+            assertTrue("A never-mounted selected range must not enqueue IO", io.tasks.isEmpty())
         }
     }
 
@@ -176,24 +193,29 @@ class NativeLibraryAutomaticWaveformTest {
     }
 
     @Test fun stoppedQueuedIoDoesNotReadOrCacheAndRestartsOnce() {
-        val io = QueuedDispatcher()
-        Fixture(waveformIo = io).use { f ->
-            f.prove()
-            assertEquals(1, io.tasks.size)
-            f.stopActivity()
-            io.runOneOnIo()
-            f.settle()
-            f.assertDeferred()
-            f.startActivity()
-            f.settle()
-            assertEquals(1, io.tasks.size)
-            io.runOneOnIo()
-            f.assertWaveform(1, 1)
+        for (detach in listOf(false, true)) {
+            val io = QueuedDispatcher()
+            Fixture(waveformIo = io).use { f ->
+                f.prove()
+                val owner = f.range
+                assertEquals(1, io.tasks.size)
+                if (detach) f.detach(owner) else f.stopActivity()
+                io.runOneOnIo()
+                f.settle()
+                f.assertDeferred()
+                assertTrue("Revoked IO must wait for eligibility", io.tasks.isEmpty())
+                if (detach) f.attach(owner) else f.startActivity()
+                f.settle()
+                assertSame(owner, f.range)
+                assertEquals(1, io.tasks.size)
+                io.runOneOnIo()
+                f.assertWaveform(1, 1)
+            }
         }
     }
 
     @Test fun queuedIoCannotUseRestoredEligibilityFromALaterBindingOrStart() {
-        for (change in listOf("restart", "reattach", "restore proof", "new owner", "new revision")) {
+        for (change in listOf("restart", "reattach", "remount view", "restore proof", "new owner", "new revision")) {
             val io = QueuedDispatcher()
             Fixture(waveformIo = io).use { f ->
                 f.prove()
@@ -202,6 +224,14 @@ class NativeLibraryAutomaticWaveformTest {
                 when (change) {
                     "restart" -> { f.stopActivity(); f.startActivity() }
                     "reattach" -> { f.screen.stop(); f.screen.start() }
+                    "remount view" -> {
+                        f.detach(old)
+                        f.settle()
+                        f.assertDeferred()
+                        assertSame(old, f.range)
+                        assertEquals(old.id, f.bindPage().single { it.kind == "library-range" }.id)
+                        f.attach(old)
+                    }
                     "restore proof" -> f.refresh(f.verified)
                     "new owner" -> { f.collapse(); f.screen.stop(); f.screen.start() }
                     "new revision" -> f.refresh(f.verified.copy(lastSeenAtMillis = f.verified.lastSeenAtMillis + 1))
@@ -231,6 +261,7 @@ class NativeLibraryAutomaticWaveformTest {
         warmCache: Boolean = false,
         private val automatic: Boolean = true,
         cheapMiss: Boolean = false,
+        mountAutomaticOnOpen: Boolean = true,
         private val waveformIo: CoroutineDispatcher = Dispatchers.IO,
     ) : AutoCloseable {
         private val app: Application = RuntimeEnvironment.getApplication()
@@ -306,7 +337,7 @@ class NativeLibraryAutomaticWaveformTest {
                     NativeLibraryRange(context, recording, id, CoroutineScope(scope.coroutineContext + ownerQueue),
                         changed, failed, waveformIo).also { range ->
                         ranges += range
-                        if (automatic) attach(range)
+                        if (automatic && mountAutomaticOnOpen) attach(range)
                     }
                 })
             screen.start()
@@ -314,6 +345,8 @@ class NativeLibraryAutomaticWaveformTest {
             if (!automatic) {
                 val rowId = bindPage().single { it.kind == "library-recording" }.id
                 screen.action(rowId, "")
+                assertFalse(range.view.isAttachedToWindow)
+                assertTrue("Manual expansion admits waveform work before attachment", range.loadingWaveform)
                 // Manual IO is admitted at expansion. Consume the separate one-shot playback
                 // grant at a paused attachment without launching an audio service.
                 activity.pause()
@@ -324,8 +357,16 @@ class NativeLibraryAutomaticWaveformTest {
             }
         }
 
-        private fun attach(range: NativeLibraryRange) {
+        fun attach(range: NativeLibraryRange) {
             NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
+            assertSame(mount, range.view.parent)
+            assertTrue(range.view.isAttachedToWindow)
+        }
+
+        fun detach(range: NativeLibraryRange) {
+            assertSame(mount, range.view.parent)
+            mount.removeView(range.view)
+            assertFalse(range.view.isAttachedToWindow)
         }
 
         fun cacheWrites() = database.readableDatabase.rawQuery(

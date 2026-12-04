@@ -401,8 +401,13 @@ class NativeLibraryProgressWorkTest {
         val anchor = TextView(host.activity).apply { tag = page().field("location").id }
         host.activity.setContentView(anchor)
         assertTrue(anchor.isAttachedToWindow)
+        assertTrue(anchor.isShown)
+        assertEquals(android.view.View.VISIBLE, anchor.windowVisibility)
+        assertEquals("Location lookups before Info.mount", 0, locations.size)
         info.mount(anchor)
         idle()
+        assertEquals("Location lookups after Info.mount", 1, locations.size)
+        assertSame(target, locations.single())
         val expanded = page()
         assertEquals(target.id, expanded.field("location").value)
         val packets = Packets()

@@ -6,7 +6,10 @@ import android.graphics.Rect
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import app.smallthingz.reverb.NativeBlobBinding
@@ -99,6 +102,7 @@ class NativeCaptureControlSurfaceLayoutTest {
             dispatched.add(id)
         }
         private val outer = FrameLayout(activity)
+        private val decor = activity.window.decorView
         private val selectorIds = listOf("home.select.one", "home.select.loop")
         private val actionIds = listOf("home.full.one", "home.range.one", "home.clear.one", "nav:library")
         val selectors get() = selectorIds.map { requireNotNull(frame.findViewWithTag<TextView>(it)) }
@@ -127,13 +131,53 @@ class NativeCaptureControlSurfaceLayoutTest {
         }
 
         fun settle() {
-            val width = frame.layoutParams.width
-            repeat(4) {
-                val exact = View.MeasureSpec.EXACTLY
-                frame.measure(View.MeasureSpec.makeMeasureSpec(width, exact), View.MeasureSpec.makeMeasureSpec(350, exact))
-                frame.layout(0, 0, width, 350)
-                shadowOf(Looper.getMainLooper()).idleFor(17, TimeUnit.MILLISECONDS)
+            var traversals = 0
+            val listener = ViewTreeObserver.OnGlobalLayoutListener { traversals++ }
+            decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
+            try {
+                outer.requestLayout()
+                decor.requestLayout()
+                val main = shadowOf(Looper.getMainLooper())
+                var settledFrames = 0
+                repeat(8) {
+                    main.idleFor(17, TimeUnit.MILLISECONDS)
+                    val viewport = (0 until frame.childCount).map(frame::getChildAt)
+                        .filterIsInstance<ScrollView>().singleOrNull()
+                    val ready = traversals > 0 && frame.isAttachedToWindow &&
+                        frame.width == frame.layoutParams.width && frame.height == frame.layoutParams.height &&
+                        viewport != null && viewport.width > 0 && viewport.height > 0 &&
+                        window.captureControlBounds != null && !decor.isLayoutRequested &&
+                        selectorIds.all { id ->
+                            val selector = frame.findViewWithTag<View>(id)
+                            selector is TextView && selector.isAttachedToWindow && selector.width > 0 &&
+                                selector.height > 0 && !selector.isLayoutRequested
+                        }
+                    settledFrames = if (ready) settledFrames + 1 else 0
+                    if (settledFrames == 2) {
+                        println(mountState(traversals))
+                        return
+                    }
+                }
+                fail(mountState(traversals))
+            } finally {
+                decor.viewTreeObserver.removeOnGlobalLayoutListener(listener)
             }
+        }
+
+        private fun mountState(traversals: Int) = buildString {
+            appendLine("Capture traversals=$traversals surface=${window.captureControlBounds}")
+            fun node(view: View, depth: Int) {
+                append("  ".repeat(depth))
+                append("${view.javaClass.name} tag=${view.tag} measured=${view.measuredWidth}x${view.measuredHeight}")
+                append(" bounds=[${view.left},${view.top},${view.right},${view.bottom}]")
+                appendLine(" attached=${view.isAttachedToWindow} layoutRequested=${view.isLayoutRequested}")
+            }
+            node(decor, 0)
+            fun subtree(view: View, depth: Int) {
+                node(view, depth)
+                if (view is ViewGroup) for (i in 0 until view.childCount) subtree(view.getChildAt(i), depth + 1)
+            }
+            subtree(outer, 1)
         }
 
         private val bounds: Rect get() = requireNotNull(window.captureControlBounds)

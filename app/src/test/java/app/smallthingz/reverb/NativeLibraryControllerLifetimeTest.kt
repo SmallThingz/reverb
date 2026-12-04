@@ -333,17 +333,21 @@ class NativeLibraryControllerLifetimeTest {
             retryJob?.let { DurableSaveJobs.publish(it) }
             Fixture(MutableStateFlow(playback), heldIo).use { f ->
                 val first = f.range
-                val initialLoad = first?.let { ReflectionHelpers.getField<Job>(it, "load") }
-                if (automaticWaveform) {
+                val initialLoad = if (automaticWaveform) {
                     val mount = FrameLayout(f.activity.get())
                     val range = checkNotNull(first)
+                    assertFalse(range.view.isAttachedToWindow)
+                    assertNull(ReflectionHelpers.getField<Job?>(range, "load"))
+                    assertTrue(decoder.isEmpty())
                     f.activity.get().setContentView(mount)
                     NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
                     assertTrue(range.view.isAttachedToWindow)
                     assertEquals(file, range.row)
-                    assertTrue(range.loadingWaveform && checkNotNull(initialLoad).isActive)
+                    val load = checkNotNull(ReflectionHelpers.getField<Job?>(range, "load"))
+                    assertTrue(range.loadingWaveform && load.isActive)
                     assertEquals(1, decoder.size)
-                }
+                    load
+                } else null
 
                 val reply = CompletableDeferred<List<RecordingEntity>>()
                 val reads = mutableListOf<Job>()

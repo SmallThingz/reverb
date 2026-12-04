@@ -25,6 +25,8 @@ internal interface NativeLibraryDetail : AutoCloseable {
     fun loadWaveform(recording: RecordingEntity)
     fun loadWaveform(recording: RecordingEntity, automatic: Boolean) = loadWaveform(recording)
     fun revokeWaveform() {}
+    /** Withdraw an automatic read only while the worker has yet to claim its decoder. */
+    fun revokeQueuedWaveform(beforeRevoke: () -> Unit) {}
     fun setResumed(resumed: Boolean)
     fun playback(state: RecordingPlaybackState)
     fun trim()

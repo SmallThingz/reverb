@@ -1,6 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
+import android.view.View
 import app.smallthingz.reverb.LibraryScreenFixture
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.NativeLibrarySlot
@@ -62,6 +63,11 @@ class NativeLibraryListUpdatesTest {
             f.transport.value = RecordingPlaybackState(recording = f.a, playing = true, prepared = true)
             f.start()
             val owner = f.details.single()
+            assertFalse(owner.view.isAttachedToWindow)
+            f.host.activity.setContentView(owner.view)
+            f.idle()
+            assertTrue(owner.view.isAttachedToWindow && owner.view.isShown)
+            assertEquals(View.VISIBLE, owner.view.windowVisibility)
             val waiting = f.page()
             assertTrue(owner.waveformReads.isEmpty())
             gate.complete(f.catalog)
@@ -79,6 +85,8 @@ class NativeLibraryListUpdatesTest {
     @Test fun inlineInfoRetainsItsOwnerlessExpansionWithoutCatalogWork() = fixture {
         val previous = page()
         menu(a, "info")
+        mountInfoLocation()
+        idle()
         val info = page()
         sameCatalog(previous, info)
         assertTrue(details.isEmpty())

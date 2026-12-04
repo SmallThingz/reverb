@@ -88,12 +88,21 @@ internal class NativeLibraryScreen(
     private var range: NativeLibraryDetail? = null
     private val attachPlayback = NativeLibraryAttachPlayback()
     private val trimSave = NativeInlineTrimSave()
+    private var rangeAttached = false
     private val rangeAttachment = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(view: View) {
-            if (range?.view === view) updateRangeLifecycle(attached = true)
+            val detail = range ?: return
+            if (detail.view !== view) return
+            rangeAttached = true
+            updateRangeLifecycle(attached = true)
+            if (range === detail && rangeAttached) loadVerifiedWaveform()
         }
         override fun onViewDetachedFromWindow(view: View) {
-            if (range?.view === view) updateRangeLifecycle(attached = false)
+            val detail = range ?: return
+            if (detail.view !== view) return
+            rangeAttached = false
+            if (automaticWaveform) detail.revokeQueuedWaveform { waveformAwaitingVerification = selected?.key }
+            if (range === detail && !rangeAttached) updateRangeLifecycle(attached = false)
         }
     }
     private var fineSeekModel: NativeFineSeekModel? = null
@@ -117,6 +126,7 @@ internal class NativeLibraryScreen(
     private var catalogFailure: String? = null
     private var loaded = false
     private var loading = false
+    private var refreshSpinner = false
     private var scan: Job? = null
     private var watch: Job? = null
     private var shareJob: Job? = null
@@ -210,7 +220,9 @@ internal class NativeLibraryScreen(
     private fun same(a: RecordingEntity, b: RecordingEntity) =
         sameRecordingActionTarget(a, b) && a.sizeBytes == b.sizeBytes && a.durationMillis == b.durationMillis
 
-    private fun refresh(userInitiated: Boolean = false) {
+    private fun refresh(userInitiated: Boolean = false) = refresh(userInitiated, showSpinner = true)
+
+    private fun refresh(userInitiated: Boolean, showSpinner: Boolean) {
         if (!active || closed) return
         val previousScan = scan
         val generation = activation
@@ -263,6 +275,7 @@ internal class NativeLibraryScreen(
             if (!ownsScan()) return
             catalogVerified = false
             scanningPlayback = request?.let { it.token to proof }
+            refreshSpinner = showSpinner || (loading && refreshSpinner)
             loading = true
             revokeAutomaticWaveform()
             if (!ownsScan()) return
@@ -532,6 +545,7 @@ internal class NativeLibraryScreen(
             error(R.string.audio_preview_failed, it)
         }
         range = detail
+        rangeAttached = detail.view.isAttachedToWindow
         detail.view.addOnAttachStateChangeListener(rangeAttachment)
         updateRangeLifecycle()
         if (range !== detail || !active || closed) return detail
@@ -553,8 +567,10 @@ internal class NativeLibraryScreen(
         val row = selected ?: return
         if (!active || !host.isCurrentRoute || !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         if (waveformAwaitingVerification != row.key || !catalogVerified || !row.verified || held(row.recording)) return
+        val detail = range ?: return
+        if (automaticWaveform && (!rangeAttached || !detail.view.isAttachedToWindow)) return
         waveformAwaitingVerification = null
-        range?.loadWaveform(row.recording, automaticWaveform)
+        detail.loadWaveform(row.recording, automaticWaveform)
     }
 
     private fun closeRange(keepTrimReceiver: Boolean = false) {
@@ -565,6 +581,7 @@ internal class NativeLibraryScreen(
         waveformAwaitingVerification = null
         val old = range
         range = null
+        rangeAttached = false
         attachPlayback.retire()
         if (keepTrimReceiver) trimSave.setVisible(false) else trimSave.detach()
         old?.view?.removeOnAttachStateChangeListener(rangeAttachment)
@@ -915,10 +932,11 @@ internal class NativeLibraryScreen(
         val acceptedKey = row.key
         fun visible() = foreground() && host.isCurrentRoute && selected?.key == acceptedKey &&
             range?.view?.let { it.isAttachedToWindow && it.isShown && it.windowVisibility == View.VISIBLE } == true
+        var saved = false
         val receiver = trimSave.begin(visible = visible(),
-            onSaved = { copy ->
+            onSaved = {
+                saved = true
                 if (selected?.key == acceptedKey) range?.takeIf { it.trimming }?.leaveTrim()
-                if (visible()) message(copy.displayName)
                 if (!visible()) trimSave.setVisible(false)
             },
             onFailed = { failure ->
@@ -927,7 +945,7 @@ internal class NativeLibraryScreen(
             },
             onDetachedSuccess = notifications::fileReady,
             onDetachedFailure = { failure -> notifications.fileFailed(recordingTrimFailureMessage(context, failure), failure) },
-            onFinished = { if (visible()) refresh() },
+            onFinished = { if (visible()) refresh(userInitiated = false, showSpinner = !saved) },
         ) ?: return
         launchAcceptedNativeTrim(scope, context, row.recording, from, until, receiver)
         changed()
@@ -1260,7 +1278,7 @@ internal class NativeLibraryScreen(
                     if (mode.isEmpty() && current()) delete(targets)
                 }
             }
-            add("library.refresh", string(R.string.native_library_refresh), enabled = !loading) { notice = ""; refresh(userInitiated = true) }
+            add("library.refresh", string(R.string.native_library_refresh), enabled = !loading || !refreshSpinner) { notice = ""; refresh(userInitiated = true) }
             if (sections.isEmpty()) {
                 val failure = catalogFailure
                 when {

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import android.os.SystemClock
 import android.provider.Settings
 import android.app.Application
 import android.graphics.Picture
@@ -22,6 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi", shadows = [HomeClearServiceShadow::class],
@@ -34,6 +36,9 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     private val child get() = layer.getChildAt(0) as NativeMeasuredBlob
     private val actions = mutableListOf<String>()
     private val commits = mutableListOf<BufferSlot>()
+    private data class Delivery(val offer: BufferSlot, val saving: Boolean, val rendered: BufferSlot,
+                                val selectedBefore: String, val selectedAfter: String)
+    private val deliveries = mutableListOf<Delivery>()
     private val moves = mutableListOf<Float>()
     private lateinit var service: HomeClearServiceShadow
     private var reads = 0
@@ -53,8 +58,11 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         service = Shadow.extract(recorder)
         val deliver = checkNotNull(blob.onBufferSelectionCommitted)
         blob.onBufferSelectionCommitted = { slot ->
+            val before = checkedChoice()
+            val rendered = blob.renderedBuffer
             commits += slot
             deliver(slot)
+            deliveries += Delivery(slot, !before.enabled, rendered, before.id, checkedChoice().id)
         }
         onInvalidated = { mount() }
         publish(false)
@@ -65,9 +73,20 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         blob.unmount()
     }
 
+    private fun checkedChoice() = screen.page().items.single { it.kind == "choice" && it.checked }
+
+    private fun ensureStateRead() {
+        if (reads < service.reads.size) return
+        // Dispatch Home's scheduled Runnable now. Its normal admission, getState callback
+        // and scheduling of the next periodic poll all run without a display-clock tick.
+        val now = SystemClock.uptimeMillis()
+        ReflectionHelpers.getField<Runnable>(screen, "poll").run()
+        assertEquals("Periodic read advanced the display clock", now, SystemClock.uptimeMillis())
+        assertEquals("Expected one new periodic recorder request", reads + 1, service.reads.size)
+    }
+
     private fun publish(saving: Boolean, active: BufferSlot? = null) {
-        if (reads == service.reads.size) poll()
-        assertTrue("Expected a recorder state request", reads < service.reads.size)
+        ensureStateRead()
         while (reads < service.reads.size) service.reads[reads++].state(
             1, active != null, active, 0f, 0L, 0f, 0L, true, false, true, RetentionMode.TIME, saving)
         mount()
@@ -119,9 +138,10 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
                 actions.clear()
                 moves.clear()
                 commits.clear()
+                deliveries.clear()
                 // Hold a real outstanding poll so changing the saving key after UP
                 // cannot accidentally run the entire animation before publication.
-                if (reads == service.reads.size) poll()
+                ensureStateRead()
                 run()
             }
         } finally { Settings.Global.putString(resolver, key, previous) }
@@ -155,10 +175,23 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         assertFalse(child.isPressed)
         assertSelected(source)
     }
+    private fun clearSavingBeforeTerminal() {
+        ensureStateRead()
+        assertTrue("Unexpected terminal before clearing saving: $deliveries", commits.isEmpty())
+        assertFalse("Home must still be saving before the state callback", checkedChoice().enabled)
+        publish(false)
+    }
+
+    private fun assertDelivery(saving: Boolean, chosen: String) {
+        assertEquals(listOf(Delivery(targetSlot, saving, targetSlot, "home.select.$source",
+            "home.select.$chosen")), deliveries)
+    }
+
     private fun assertOneRelease() {
         settle()
         assertEquals(listOf(targetSlot), commits)
         assertTrue(actions.toString(), actions.isEmpty())
+        assertDelivery(saving = false, chosen = target)
         assertSelected(target)
     }
 
@@ -196,7 +229,7 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         screen.action("home.select.$target", "")
         publish(true)
         reattach()
-        publish(false)
+        clearSavingBeforeTerminal()
         assertOneRelease()
     }
 
@@ -205,7 +238,7 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         assertTrue(commits.isEmpty())
         publish(true)
         reattach()
-        publish(false)
+        clearSavingBeforeTerminal()
         assertOneRelease()
     }
 
@@ -216,6 +249,7 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         publish(true)
         settle()
         assertEquals(listOf(targetSlot), commits)
+        assertDelivery(saving = true, chosen = source)
         assertSelected(source)
         publish(false)
         settle()

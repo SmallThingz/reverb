@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import android.app.NotificationManager
+import android.content.Context
+import android.view.View
+import androidx.lifecycle.Lifecycle
 import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Test
@@ -67,14 +71,55 @@ class NativeLibraryTrimSaveOwnershipTest : InlineLibraryPlaybackFixture() {
         assertFalse(recordingMutations.isActive(a.id))
         assertLocked()
 
-        val copy = a.copy(id = a.id + ".trim", displayName = "Accepted copy.wav")
+        val copy = a.copy(id = a.id + ".trim", fileIdentity = "accepted-copy", displayName = "Accepted copy.wav")
+        assertEquals("library", activity.nativeScreenRoute())
+        assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+        assertSame(editor, detail)
+        assertEquals(a, editor.row)
+        assertTrue(editor.view.isAttachedToWindow && editor.view.isShown)
+        assertEquals("Library window at provider completion", View.VISIBLE, editor.view.windowVisibility)
+        val slot = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+        val receiver = requireNotNull(slot.active)
+        // Observe admission synchronously. The real fallback posts on a separate IO scope.
+        val fileReady = ReflectionHelpers.getField<(RecordingEntity) -> Unit>(receiver, "onDetachedSuccess")
+        val detached = mutableListOf<RecordingEntity>()
+        val observeDetached: (RecordingEntity) -> Unit = { recording ->
+            detached += recording
+            fileReady(recording)
+        }
+        ReflectionHelpers.setField(receiver, "onDetachedSuccess", observeDetached)
+        val readCatalog = ReflectionHelpers.getField<suspend (Context) -> List<RecordingEntity>>(library, "refreshRecordings")
+        val locksAtRefresh = mutableListOf<Pair<Boolean, Boolean>>()
+        val observeRefresh: suspend (Context) -> List<RecordingEntity> = { context ->
+            locksAtRefresh += (slot.active != null) to recordingMutations.isActive(a.id)
+            readCatalog(context) + copy
+        }
+        ReflectionHelpers.setField(library, "refreshRecordings", observeRefresh)
+        val priorFeedback = AppFeedbackCenter.events.value.map { it.id }.toSet()
         write.succeed(copy)
         idle()
-        assertEquals(copy.displayName, library.page().items.single { it.id == "library.notice" }.label)
+        assertNull(InlineTrimWriterShadow.held)
+        assertNull("Terminal receiver released the expansion lock", slot.active)
+        assertFalse(recordingMutations.isActive(a.id))
         assertSame(editor, detail)
         assertFalse(editor.trimming)
-        assertNull(InlineTrimWriterShadow.held)
+        assertEquals("One authoritative refresh after releasing the local lock and provider reservation",
+            listOf(false to false), locksAtRefresh)
+        val catalog = requireNotNull(library.page().libraryWindow)
+        catalog.request(catalog.revision, 0, catalog.slots.size)
+        val result = library.page()
+        assertFalse("Visible trim completion is silent", result.items.any { it.id == "library.notice" })
+        assertTrue("Reconciled copy is an available recording", result.items.single {
+            it.kind == "library-recording" && it.label == copy.displayName
+        }.enabled)
+        assertEquals("Visible copy routed to the detached receiver", emptyList<RecordingEntity>(), detached)
+        val manager = requireNotNull(activity.getSystemService(NotificationManager::class.java))
+        assertFalse("Unexpected notification for the visible copy",
+            manager.activeNotifications.any { it.tag == recordingSavedNotificationTag(copy.id) })
+        assertTrue("Unexpected queued trim feedback", AppFeedbackCenter.events.value.none { it.id !in priorFeedback })
         assertEquals(b, open(b).row)
+        library.action(rowId(copy), "")
+        assertEquals(copy, requireNotNull(detail).row)
     }
 
     @Test fun disposingTheRowReleasesOnlyTheLocalLockWhileAcceptedSaveFinishes() {

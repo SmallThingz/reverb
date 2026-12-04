@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -272,6 +273,7 @@ internal class NativeLibraryRange(
     }
     private var load: Job? = null
     private var waveformFinished = false
+    private var queuedAutomaticRead: AtomicBoolean? = null
 
     override fun loadWaveform(recording: RecordingEntity) = loadWaveform(recording, automatic = false)
 
@@ -280,14 +282,25 @@ internal class NativeLibraryRange(
             row.fileIdentity != recording.fileIdentity || row.lastSeenAtMillis != recording.lastSeenAtMillis ||
             row.sizeBytes != recording.sizeBytes || row.durationMillis != recording.durationMillis) return
         // Install ownership before an immediate main dispatcher can finish a cached read.
-        val task = scope.launch(start = CoroutineStart.LAZY) { readWaveform(recording, automatic) }
+        val queued = if (automatic) AtomicBoolean(true) else null
+        queuedAutomaticRead = queued
+        val task = scope.launch(start = CoroutineStart.LAZY) { readWaveform(recording, queued) }
         loadingWaveform = true
         load = task
         task.start()
     }
 
+    override fun revokeQueuedWaveform(beforeRevoke: () -> Unit) {
+        if (queuedAutomaticRead?.compareAndSet(true, false) == true) {
+            beforeRevoke()
+            revokeWaveform()
+        }
+    }
+
     override fun revokeWaveform() {
         val previous = load ?: return
+        queuedAutomaticRead?.set(false)
+        queuedAutomaticRead = null
         load = null
         previous.cancel()
         if (loadingWaveform) {
@@ -300,7 +313,8 @@ internal class NativeLibraryRange(
 
     suspend fun awaitWaveform() { load?.join() }
 
-    private suspend fun readWaveform(recording: RecordingEntity, automatic: Boolean) {
+    private suspend fun readWaveform(recording: RecordingEntity, queued: AtomicBoolean?) {
+        val automatic = queued != null
         val owner = currentCoroutineContext()[Job]!!
         var coarse = FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
         var detail = FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS)
@@ -323,6 +337,8 @@ internal class NativeLibraryRange(
                     ioDispatcher = waveformIo,
                     firstPass = if (automatic) RangeWaveformPass.DETAIL else RangeWaveformPass.COARSE,
                     readPass = { pass, bucket ->
+                        if (queued != null && !queued.compareAndSet(true, false))
+                            throw CancellationException("Automatic waveform read retired before decoding")
                         owner.ensureActive()
                         readRecordingWaveformEnvelopeProgressive(app, recording, pass, RecordingReadCleanup.Propagate) { i, value ->
                             owner.ensureActive()
@@ -352,6 +368,7 @@ internal class NativeLibraryRange(
         catch (error: Exception) { if (load === owner && !closed) failed(error) }
         finally {
             if (load === owner && !closed && owner.isActive) {
+                queuedAutomaticRead = null
                 waveformFinished = true
                 loadingWaveform = false
                 publish(false)
