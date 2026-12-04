@@ -51,6 +51,14 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
             field = value
             invalidate()
         }
+    // The Library header overlays the preamble; scrolling and saved row coordinates stay
+    // in the full catalog. Only the indicator's paint, hit and drag track start below it.
+    var pinnedHeaderHeight = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
     val detailReveal = NativeLibraryReveal()
     private fun userScrolled() {
         detailReveal.cancel()
@@ -73,10 +81,12 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
 
     private val extent get() = (height - paddingTop - paddingBottom).coerceAtLeast(0)
     private val maximum get() = ((getChildAt(0)?.height ?: 0) - extent).coerceAtLeast(0)
-    private val thumbHeight get() = (extent.toFloat() * extent / (extent + maximum).coerceAtLeast(1))
-        .coerceIn((24 * density).coerceAtMost(extent.toFloat()), extent.toFloat())
-    private val travel get() = extent - thumbHeight
-    private val thumbTop get() = paddingTop + travel * scrollY.coerceIn(0, maximum) / maximum.coerceAtLeast(1)
+    private val trackTop get() = maxOf(paddingTop, pinnedHeaderHeight)
+    private val trackHeight get() = (height - trackTop - paddingBottom).coerceAtLeast(0)
+    private val thumbHeight get() = (trackHeight.toFloat() * trackHeight / (trackHeight + maximum).coerceAtLeast(1))
+        .coerceIn((24 * density).coerceAtMost(trackHeight.toFloat()), trackHeight.toFloat())
+    private val travel get() = trackHeight - thumbHeight
+    private val thumbTop get() = trackTop + travel * scrollY.coerceIn(0, maximum) / maximum.coerceAtLeast(1)
 
     private fun reveal() {
         visibleUntil = android.os.SystemClock.uptimeMillis() + scrollBarDefaultDelayBeforeFade
@@ -126,7 +136,7 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
     }
 
     internal fun canStartThumbDrag(x: Float, y: Float): Boolean {
-        if (!catalogThumb || maximum <= 0 || travel <= 0 ||
+        if (!catalogThumb || maximum <= 0 || travel <= 0 || (pinnedHeaderHeight > 0 && y < pinnedHeaderHeight) ||
             android.os.SystemClock.uptimeMillis() >= visibleUntil + ViewConfiguration.getScrollBarFadeDuration()) return false
         val right = width - thumbRightInsetDp * density
         if (x !in (right - 16 * density)..width.toFloat() ||
@@ -159,7 +169,7 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
         val y = pendingThumbY ?: return
         pendingThumbY = null
         if (travel > 0 && catalogThumb) {
-            val fraction = ((y - paddingTop - grab) / travel).coerceIn(0f, 1f)
+            val fraction = ((y - trackTop - grab) / travel).coerceIn(0f, 1f)
             scrollTo(0, (fraction * maximum).roundToInt())
         }
     }

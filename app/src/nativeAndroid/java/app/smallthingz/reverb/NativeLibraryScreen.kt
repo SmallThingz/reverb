@@ -101,6 +101,7 @@ internal class NativeLibraryScreen(
             val detail = range ?: return
             if (detail.view !== view) return
             rangeAttached = false
+            detailBackTarget = null
             if (automaticWaveform) detail.revokeQueuedWaveform { waveformAwaitingVerification = selected?.key }
             if (range === detail && !rangeAttached) updateRangeLifecycle(attached = false)
         }
@@ -1136,7 +1137,7 @@ internal class NativeLibraryScreen(
             return revised?.let { prior.copy(items = it).also { page -> publishedPage = page } } ?: prior
         }
         val items = mutableListOf<NativeItem>()
-        if (previewsRouteBack) items += normalToolbar()
+        if (marked.isEmpty()) items += normalToolbar(enabled = admitsToolbarDismiss())
         var sheet: NativeConfirmationSheet? = null
         var anchoredMenu: NativeAnchoredMenuModel? = null
         val handlers = mutableMapOf<String, (String) -> Unit>()
@@ -1408,7 +1409,11 @@ internal class NativeLibraryScreen(
                         edit("start", R.string.trim_start_accessibility, editor.start)
                         edit("end", R.string.trim_end_accessibility, editor.end)
                         button("apply", R.string.done, ::ready) { applyTimes(editor) }
-                        button("cancel", R.string.common_cancel, { !busy }) { timeDrafts.clear(); editor.leaveTrim() }
+                        button("cancel", R.string.common_cancel, { !busy }) {
+                            detailBackTarget = null
+                            timeDrafts.clear()
+                            editor.leaveTrim()
+                        }
                         button("save", if (trimSave.active != null) R.string.trim_saving else R.string.trim_save_copy,
                             { ready() && !editor.gestureActive && trimDraftValid(editor) }) {
                             if (applyTimes(editor)) saveTrim(row, editor)
@@ -1478,10 +1483,17 @@ internal class NativeLibraryScreen(
         get() = failureSheet == null && !busy && menuKey == null && mode.isEmpty() &&
             range?.trimming != true && marked.isEmpty() && selected == null
 
-    private fun normalToolbar() = listOf(
-        NativeItem("nav:back", string(R.string.back)),
-        NativeItem("nav:about", string(R.string.app_name)),
-        NativeItem("nav:settings", string(R.string.open_settings)),
+    fun admitsBodyDismiss(): Boolean = callerCanNavigate() && !activity.isFinishing &&
+        !activity.isDestroyed && activity.window.decorView.windowVisibility == View.VISIBLE &&
+        !busy && menuKey == null && mode.isEmpty()
+
+    fun admitsToolbarDismiss(): Boolean =
+        marked.isEmpty() && mode.isEmpty() && menuKey == null && failureSheet == null && !busy
+
+    private fun normalToolbar(enabled: Boolean = true) = listOf(
+        NativeItem("nav:back", string(R.string.back), enabled = enabled),
+        NativeItem("nav:about", string(R.string.app_name), enabled = enabled),
+        NativeItem("nav:settings", string(R.string.open_settings), enabled = enabled),
     )
 
     private fun clearSelection() {
@@ -1509,6 +1521,8 @@ internal class NativeLibraryScreen(
         if (selectionBack === target) selectionBack = null
     }
 
+    fun hasAttachedDetailForBack(): Boolean = range?.view?.isAttachedToWindow == true
+
     fun currentDetailBack(): NativeLibraryDetailBackTarget? {
         val row = selected
         val detail = range
@@ -1527,8 +1541,11 @@ internal class NativeLibraryScreen(
         if (detailBackTarget === target) detailBackTarget = null
     }
 
+    fun isCurrentDetailBack(target: NativeLibraryDetailBackTarget): Boolean =
+        detailBackTarget === target && currentDetailBack() === target
+
     fun commitDetailBack(target: NativeLibraryDetailBackTarget) {
-        if (detailBackTarget !== target || currentDetailBack() !== target) return
+        if (!isCurrentDetailBack(target)) return
         detailBackTarget = null
         cancelOpening()
         if (target.detail.trimming && target.detail.view.isAttachedToWindow) {

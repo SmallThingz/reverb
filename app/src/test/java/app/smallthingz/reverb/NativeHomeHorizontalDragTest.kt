@@ -106,11 +106,11 @@ class NativeHomeHorizontalDragTest {
         assertEquals(listOf(.5f to .25f), release)
     }
 
-    private fun transfer(firstX: Float) {
+    private fun transfer(firstX: Float, flags: Int = 0) {
         val first = Contact(7, firstX, 20f)
         val second = Contact(19, 100f, 20f)
         input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
-        input.event(MotionEvent.ACTION_POINTER_UP, first, second)
+        input.event(MotionEvent.ACTION_POINTER_UP, first, second, flags = flags)
     }
 
     @Test fun slopPointerHandoffPreservesAccumulatedDistance() {
@@ -131,14 +131,20 @@ class NativeHomeHorizontalDragTest {
         val ends = mutableListOf<Boolean>()
         blob.onBufferDragDelta = { deltas += it }
         blob.onBufferDragFinish = { ends += it }
-        one(MotionEvent.ACTION_DOWN, 0f)
-        one(MotionEvent.ACTION_MOVE, slop + 2f)
-        transfer(slop + 2f)
-        input.event(MotionEvent.ACTION_MOVE, Contact(19, 104f, 20f))
-        assertEquals(listOf(2f, 4f), deltas)
-        assertTrue(ends.isEmpty())
-        input.event(MotionEvent.ACTION_UP, Contact(19, 104f, 20f))
-        assertEquals(listOf(false), ends)
+        for (flags in listOf(0, MotionEvent.FLAG_CANCELED)) {
+            deltas.clear()
+            ends.clear()
+            one(MotionEvent.ACTION_DOWN, 0f)
+            one(MotionEvent.ACTION_MOVE, slop + 2f)
+            transfer(slop + 2f, flags)
+            assertEquals(listOf(2f), deltas)
+            assertTrue(ends.isEmpty())
+            input.event(MotionEvent.ACTION_MOVE, Contact(19, 104f, 20f))
+            assertEquals(listOf(2f, 4f), deltas)
+            assertTrue(ends.isEmpty())
+            input.event(MotionEvent.ACTION_UP, Contact(19, 104f, 20f))
+            assertEquals(listOf(false), ends)
+        }
     }
 
     @Test fun stationaryFrameRetainsDragAndCanceledTerminalUpCannotCommit() {
@@ -146,6 +152,27 @@ class NativeHomeHorizontalDragTest {
         one(MotionEvent.ACTION_MOVE, 180f)
         assertTrue(release.isEmpty())
         input.event(MotionEvent.ACTION_UP, Contact(7, 180f, 20f), flags = MotionEvent.FLAG_CANCELED)
+        assertTrue(release.isEmpty())
+    }
+
+    @Test fun flaggedSiblingLiftKeepsTheOwnerAndAMissingOwnerCancelsOnlyOnce() {
+        val ends = mutableListOf<Boolean>()
+        val deltas = mutableListOf<Float>()
+        blob.onBufferDragFinish = { ends += it }
+        blob.onBufferDragDelta = { deltas += it }
+        val owner = Contact(7, slop + 2f, 20f)
+        val other = Contact(19, 200f, 20f)
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        one(MotionEvent.ACTION_DOWN, 0f)
+        input.event(MotionEvent.ACTION_MOVE, owner)
+        input.event(MotionEvent.ACTION_POINTER_DOWN or second, owner, other)
+        input.event(MotionEvent.ACTION_POINTER_UP or second, owner, other, flags = MotionEvent.FLAG_CANCELED)
+        input.event(MotionEvent.ACTION_MOVE, owner.copy(x = owner.x + 5f))
+        assertEquals(listOf(2f, 5f), deltas)
+        assertTrue(ends.isEmpty())
+        input.event(MotionEvent.ACTION_MOVE, other)
+        input.event(MotionEvent.ACTION_UP, other)
+        assertEquals(listOf(true), ends)
         assertTrue(release.isEmpty())
     }
 

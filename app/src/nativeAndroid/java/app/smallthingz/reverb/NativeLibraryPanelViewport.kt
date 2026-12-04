@@ -12,12 +12,14 @@ internal fun nativeLibraryDismissEdge(x: Float, width: Int): Boolean =
  * while the body recognizer holds an edge pointer; a canceled lift belongs only to its ID. */
 internal open class NativeLibraryPanelViewport(
     context: Context,
-    private val admitsDismiss: () -> Boolean,
+    private val admitsDismiss: NativeLibraryPanelViewport.() -> Boolean,
     private val dismiss: () -> Unit,
 ) : NativeCatalogScrollView(context) {
     private val density get() = resources.displayMetrics.density
-    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var slop = touchSlop
     private var reserved = false
+    private var revoked = false
     private var ownerId = -1
     private var toolbarId = -1
     private var ownerDownSent = false
@@ -27,16 +29,33 @@ internal open class NativeLibraryPanelViewport(
     private var distance = 0f
     private var toolbarDown = 0L
 
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) {
-            ownerId = -1
-            toolbarId = -1
-            ownerDownSent = false
-        }
+    fun revokeBodyDismiss() {
+        if (reserved) revoked = true
     }
 
-    private fun inBody(y: Float) = y + scrollY >= paddingTop + 58f * density
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) revokeBodyDismiss()
+    }
+
+    protected fun inBody(y: Float) = if (pinnedHeaderHeight > 0) y >= maxOf(paddingTop, pinnedHeaderHeight)
+        else y + scrollY >= paddingTop + 58f * density
+
+    override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+        // A waveform or player gesture can claim the original DOWN or its first MOVE.
+        if (disallowIntercept && reserved && !revoked && ownerDownSent) {
+            reserved = false
+            ownerDownSent = false
+            ownerId = -1
+        }
+        super.requestDisallowInterceptTouchEvent(disallowIntercept)
+    }
+
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+        if (reserved && event.actionMasked == MotionEvent.ACTION_MOVE) false else super.onInterceptTouchEvent(event)
+
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+        if (reserved && event.actionMasked == MotionEvent.ACTION_MOVE) true else super.onTouchEvent(event)
 
     /** ScrollView gets a proper one-pointer stream for the contact it currently owns. */
     private fun forward(event: MotionEvent, i: Int, action: Int, down: Long = event.downTime) {
@@ -60,10 +79,11 @@ internal open class NativeLibraryPanelViewport(
         if (action == MotionEvent.ACTION_DOWN) {
             ownerId = -1
             toolbarId = -1
-            reserved = admitsDismiss() && inBody(event.y) &&
-                nativeLibraryDismissEdge(event.x, width) &&
-                !canStartThumbDrag(event.x, event.y)
+            revoked = false
+            reserved = inBody(event.y) && nativeLibraryDismissEdge(event.x, width) &&
+                admitsDismiss() && !canStartThumbDrag(event.x, event.y)
             if (reserved) {
+                slop = if (event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) touchSlop * (.125f / 18f) else touchSlop
                 ownerId = event.getPointerId(0)
                 originY = event.y
                 lastY = originY
@@ -77,7 +97,8 @@ internal open class NativeLibraryPanelViewport(
             }
         }
         if (!reserved) return super.dispatchTouchEvent(event)
-        if (!admitsDismiss() || action == MotionEvent.ACTION_CANCEL) {
+        if (!admitsDismiss()) revokeBodyDismiss()
+        if (revoked || action == MotionEvent.ACTION_CANCEL) {
             cancelOwnerDown(event)
             forward(event, event.findPointerIndex(toolbarId), MotionEvent.ACTION_CANCEL, toolbarDown)
             ownerId = -1
@@ -96,6 +117,10 @@ internal open class NativeLibraryPanelViewport(
             MotionEvent.ACTION_MOVE -> {
                 val owner = event.findPointerIndex(ownerId)
                 if (owner >= 0) {
+                    if (ownerDownSent) {
+                        forward(event, owner, MotionEvent.ACTION_MOVE)
+                        if (!reserved || revoked) return true
+                    }
                     val y = event.getY(owner)
                     val travel = y - originY
                     if (draggingDown) {
@@ -133,7 +158,7 @@ internal open class NativeLibraryPanelViewport(
                         ownerId = event.getPointerId(next)
                         originY += event.getY(next) - lastY
                         lastY = event.getY(next)
-                    } else if (!canceled && draggingDown && distance >= 64f * density) {
+                    } else if (!canceled && !revoked && draggingDown && distance >= 64f * density && admitsDismiss()) {
                         forward(event, event.findPointerIndex(toolbarId), MotionEvent.ACTION_CANCEL, toolbarDown)
                         toolbarId = -1
                         dismiss()

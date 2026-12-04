@@ -370,10 +370,12 @@ class NativeLibraryPredictiveBackTest {
                         controller.windowFocusChanged(true)
                         await("$stage focused Library") {
                             val viewport = activity.nativeLibraryViewport()
-                            val toolbarBack = viewport?.findViewWithTag<View>("nav:back")
-                            viewport != null && viewport.isAttachedToWindow && viewport.hasWindowFocus() &&
+                            val toolbarBack = motion.content.findViewWithTag<View>("nav:back")
+                            viewport != null && viewport.isAttachedToWindow && viewport.isShown && viewport.hasWindowFocus() &&
                                 viewport.width > 0 && viewport.height > 0 && toolbarBack != null &&
+                                toolbarBack.isAttachedToWindow && toolbarBack.rootView === viewport.rootView &&
                                 toolbarBack.isShown && toolbarBack.width > 0 && toolbarBack.height > 0 &&
+                                toolbarBack.getGlobalVisibleRect(android.graphics.Rect()) &&
                                 owner()?.previewsRouteBack == true
                         }
                         await("$stage measured Home preview") {

@@ -56,26 +56,34 @@ class NativeMainNavigationStateTest {
     @Test fun homeRevealStartsAtItsOwnEdgeAndOnlyCommittedTravelNavigates() {
         val routes = NativeRouteStack(false, null)
         val drag = NativePanelDrag(slop = 4f)
-        for ((origin, direction, destination) in listOf(
+        for ((crossing, direction, destination) in listOf(
             Triple(48f, 1, "settings"), Triple(52f, -1, "library"),
         )) {
-            drag.begin(10f, origin, 100f, true)
-            assertTrue(drag.move(10f, origin + direction * 40f))
+            val down = crossing - direction * 4f
+            fun cross() {
+                drag.begin(7, down, 100f, true)
+                assertTrue(drag.move(crossing))
+                assertEquals(destination, drag.route)
+                assertEquals(0f, drag.progress, 0f)
+            }
+            cross()
+            assertTrue(drag.move(crossing + direction * 36f))
             drag.cancel()
             assertNull(drag.finish())
-            drag.begin(10f, origin, 100f, true)
-            assertEquals(0f, drag.progress, 0f)
-            assertTrue(drag.move(10f, origin + direction * 15f))
+            cross()
+            assertTrue(drag.move(crossing + direction * 11f))
             assertNull(drag.finish())
             assertEquals("home", routes.current)
-            drag.begin(10f, origin, 100f, true)
-            assertTrue(drag.move(10f, origin + direction * 16f))
+            cross()
+            assertTrue(drag.move(crossing + direction * 12f))
             assertTrue(routes.navigate(requireNotNull(drag.finish())))
             assertEquals(destination, routes.current)
             assertTrue(routes.back())
         }
-        drag.begin(10f, 50f, 100f, true)
-        assertFalse(drag.move(10f, 95f))
+        drag.begin(7, 45f, 100f, true)
+        assertTrue(drag.move(50f))
+        assertNull(drag.route)
+        assertTrue(drag.move(95f))
         assertNull(drag.finish())
     }
 

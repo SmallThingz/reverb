@@ -35,7 +35,7 @@ fn resolve(route: &str, id: &str, checked: bool) -> Option<Icon> {
         ("settings", "directory.default") => Icon::centered("reset", 24),
         ("settings", "undo") => Icon::centered("undo", 24),
         ("settings", "save") => Icon::centered("check", 24),
-        ("home", "range.submit") => Icon { role: "save", dp: 20, leading: true },
+        ("settings", "tile.save") | ("home", "range.submit") => Icon { role: "save", dp: 20, leading: true },
         ("home", "clear.confirm.one" | "clear.confirm.loop") |
         ("incidents", "confirm.delete" | "selection.delete") |
         ("settings", "tile.confirm") |
@@ -109,6 +109,7 @@ mod tests {
         assert_eq!(resolve("settings", "nav:back", false), Some(Icon::centered("back", 24)));
         assert_eq!(resolve("incidents", "back", false), Some(Icon::centered("back", 24)));
         assert_eq!(resolve("settings", "save", false), Some(Icon::centered("check", 24)));
+        assert_eq!(resolve("settings", "tile.save", false), Some(Icon { role: "save", dp: 20, leading: true }));
         assert_eq!(resolve("home", "draft.cancel", false), Some(Icon::leading("cancel")));
         assert_eq!(resolve("home", "clear.confirm.one", false), Some(Icon::leading("delete")));
         assert_eq!(resolve("home", "export.confirm", false), None); // Released export warning has a text-only confirm.

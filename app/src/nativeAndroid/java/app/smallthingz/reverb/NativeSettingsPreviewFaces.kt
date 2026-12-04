@@ -18,7 +18,7 @@ internal class NativeSettingsPreviewFaces(private val layer: FrameLayout) {
             val item = items[index]
             val face: View = when (item.kind) {
                 "settings-curve", "settings-calibration" -> {
-                    calibration.bind(layer, item, dark, geometry, at)
+                    calibration.bind(layer, item, dark, geometry, at, preview = true)
                     continue
                 }
                 "settings-dropdown" -> {

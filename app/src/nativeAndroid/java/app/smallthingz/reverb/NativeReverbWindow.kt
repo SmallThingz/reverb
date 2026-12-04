@@ -51,6 +51,8 @@ internal class NativeReverbWindow(
     private val blobBinding: NativeBlobBinding,
     private val settingsGeometry: NativeSettingsGeometry = NativeSettingsGeometry(),
     private val feedbackHost: FrameLayout = host,
+    private val admitsLibraryBodyDismiss: () -> Boolean = { true },
+    private val didDismissLibrary: (() -> Unit)? = null,
     private val onAction: (String, String) -> Boolean,
 ) : AutoCloseable {
     private val captureMeasure = NativeCaptureControlMeasure()
@@ -216,6 +218,15 @@ internal class NativeReverbWindow(
     private val calibrationSlots = NativeSettingsCalibrationSlots(::dispatch)
     private val dropdownSlots = NativeSettingsDropdownSlots(::dispatch)
     private val pinnedToolbar = NativeSettingsPinnedToolbar()
+    private val libraryHeader = NativeLibraryPinnedToolbar(
+        open = { controls, backdrop, fields -> nativeOpen(controls, backdrop, fields, activity.classLoader) },
+        present = { scene, header, width, height ->
+            nativePresent(scene, encodePage("library", NativePage("", header)), width, height,
+                host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
+                host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, 0)
+        },
+        close = ::nativeClose,
+    )
     private val actionFocus = NativeWindowActionFocus()
     private val validatedEditors = mutableSetOf<EditText>()
     private val recordingRows = NativeLibraryRecordingRows(::rememberMenuAnchor)
@@ -243,6 +254,9 @@ internal class NativeReverbWindow(
         checkMain()
         if (closed || suppressed == controlsSuppressed) return
         controlsSuppressed = suppressed
+        libraryHeader.suppress(suppressed || showingAbout || sheet != null || anchoredMenu.active ||
+            libraryDetailIsModal() || !NativeLibraryPinnedToolbar.hasHeader(items))
+        if (suppressed) (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
         onboardingHost?.refreshSlotInput()
         calibrationSlots.setDialInputAllowed(!suppressed)
         compressionSlot.suppress(suppressed)
@@ -311,6 +325,7 @@ internal class NativeReverbWindow(
 
     internal fun librarySelectionBackFrame(target: NativeLibrarySelectionBackTarget, active: Boolean, progress: Float, edge: Int) {
         checkMain()
+        if (active) (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
         val eligible = started && !closed && !awaitingPage && !showingAbout && route == "library" &&
             sheet == null && !anchoredMenu.active && selectionPublished
         selectionToolbar.frame(target, active, progress, edge, contentHost.takeIf { eligible })
@@ -318,6 +333,7 @@ internal class NativeReverbWindow(
 
     internal fun libraryDetailBackFrame(target: NativeLibraryDetailBackTarget, active: Boolean, progress: Float, edge: Int) {
         checkMain()
+        if (active) (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
         detailBackVisuals.frame(target, active, progress, edge)
     }
 
@@ -572,6 +588,11 @@ internal class NativeReverbWindow(
         if (!selectionPublished) selectionToolbar.clear()
         val previousInfo = libraryInfo
         libraryDetail = page.detailTarget.takeIf { route == "library" && page.sheet == null }
+        libraryHeader.suppress(controlsSuppressed || route != "library" || page.sheet != null ||
+            page.anchoredMenu != null || libraryDetailIsModal() || !NativeLibraryPinnedToolbar.hasHeader(page.items))
+        if (route != "library" || page.sheet != null || page.anchoredMenu != null || libraryDetailIsModal()) {
+            (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
+        }
         libraryInfo = page.libraryInfo.takeIf { libraryDetail?.mode == LibraryDetailMode.INFO && page.anchoredMenu == null }
         if (libraryInfo !== previousInfo || libraryInfo == null) {
             infoGeometry = null
@@ -663,7 +684,7 @@ internal class NativeReverbWindow(
         rangeLayoutKey = rangeKey(route, page.items)
         items = ArrayList(page.items)
         editorsReady = page.editorsReady
-        packet = encodePage(route, page)
+        packet = encodePage(route, page.title, page.items, live = true)
         packetNeedsEncoding = false
         render(true)
     }
@@ -855,7 +876,7 @@ internal class NativeReverbWindow(
 
     private fun currentPacket(): ByteArray? {
         if (packetNeedsEncoding) {
-            packet = encodePage(route, title, items)
+            packet = encodePage(route, title, items, live = true)
             packetNeedsEncoding = false
         }
         return packet
@@ -863,7 +884,7 @@ internal class NativeReverbWindow(
 
     private fun encodePage(route: String, page: NativePage) = encodePage(route, page.title, page.items)
 
-    private fun encodePage(route: String, title: String, items: List<NativeItem>): ByteArray {
+    private fun encodePage(route: String, title: String, items: List<NativeItem>, live: Boolean = false): ByteArray {
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { stream ->
             fun string(s: String) {
@@ -874,11 +895,17 @@ internal class NativeReverbWindow(
             string(route)
             string(title)
             stream.writeInt(items.size)
-            for (item in items) {
+            val header = live && route == "library" && NativeLibraryPinnedToolbar.hasHeader(items)
+            for ((index, item) in items.withIndex()) {
                 string(item.id)
                 string(item.label)
                 string(item.value)
-                string(if (route == "settings") NativeSettingsTileRows.kind(item) ?: item.kind else item.kind)
+                string(when {
+                    header && index < 3 -> "library-header-slot"
+                    item.kind == "library-header-slot" -> "button" // Restored About backdrop or passive picture.
+                    route == "settings" -> NativeSettingsTileRows.kind(item) ?: item.kind
+                    else -> item.kind
+                })
                 stream.writeBoolean(item.enabled)
                 stream.writeBoolean(item.checked)
             }
@@ -889,17 +916,27 @@ internal class NativeReverbWindow(
     private fun themedContext() = ContextThemeWrapper(activity, if (dark) android.R.style.Theme_Material_NoActionBar
         else android.R.style.Theme_Material_Light_NoActionBar)
 
+    private fun libraryDetailIsModal() = libraryDetail?.mode == LibraryDetailMode.RENAME ||
+        libraryDetail?.mode == LibraryDetailMode.INFO
+
     private fun attach() {
         ReverbAndroidRuntime.ensureLoaded()
         mountedContextDark = dark
         val context = themedContext()
         val viewport = object : NativeLibraryRefreshViewport(context,
-            admitsDismiss = { started && !closed && !awaitingPage && !showingAbout && sheet == null && route == "library" &&
-                items.any { it.id == "nav:back" && it.enabled } },
-            dismiss = { dispatch("nav:back", "") },
+            admitsDismiss = {
+                this === scroll && isAttachedToWindow && isShown && windowVisibility == View.VISIBLE &&
+                    hasWindowFocus() && hasHostArea() && height > 0 && started && !closed && !updating &&
+                    !awaitingPage && !controlsSuppressed && route == "library" &&
+                    !showingAbout && sheet == null && !anchoredMenu.active && !libraryDetailIsModal() &&
+                    (if (didDismissLibrary != null) admitsLibraryBodyDismiss()
+                     else items.any { it.id == "nav:back" && it.enabled })
+            },
+            dismiss = { if (didDismissLibrary != null) didDismissLibrary.invoke() else dispatch("nav:back", "") },
         ) {
             override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
                 super.onScrollChanged(l, t, oldl, oldt)
+                if (scroll === this) libraryHeader.scrollChanged()
                 if (scroll === this && route == "settings" && !updating && t != oldt) creationReveal?.cancel()
                 requestLibraryWindow(this)
                 if (!updating) bindVisibleInfo()
@@ -1023,10 +1060,10 @@ internal class NativeReverbWindow(
             val controls = (contentHost?.getChildAt(0) as? ViewGroup)?.getChildAt(1) as? ViewGroup
             controls?.findViewWithTag<View>(id)?.takeIf { view ->
                 view.isAttachedToWindow && view.isShown && view.height > 0 &&
-                    view.bottom > viewport.scrollY && view.top < viewport.scrollY + viewport.height
+                    view.bottom > viewport.scrollY + viewport.pinnedHeaderHeight && view.top < viewport.scrollY + viewport.height
             }
         } else null
-        infoPanel.bind(viewport, host, info, key, items, data, child)
+        infoPanel.bind(viewport, host, info, key, items, data, child, libraryHeader.layer ?: viewport)
     }
 
     private fun requestLibraryWindow(viewport: ScrollView) {
@@ -1204,6 +1241,9 @@ internal class NativeReverbWindow(
             bindTrimGeometry(geometry)
             recordingRows.end()
             footer?.bind(items, actionFocus)
+            if (route == "library" && NativeLibraryPinnedToolbar.hasHeader(items)) {
+                libraryHeader.bind(host, viewport as NativeCatalogScrollView, items, width)
+            } else libraryHeader.clear()
             actionFocus.end()
             bindFieldValidation()
             val layers = checkNotNull(surface)
@@ -1741,6 +1781,7 @@ internal class NativeReverbWindow(
         host.removeCallbacks(retireEmptyHost)
         host.removeCallbacks(reconcileCapture)
         captureMeasure.clear()
+        libraryHeader.clear()
         selectionToolbar.clear()
         infoGeometry = null
         progressPacketPending = false

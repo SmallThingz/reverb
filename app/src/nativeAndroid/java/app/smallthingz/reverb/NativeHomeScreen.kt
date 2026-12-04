@@ -84,7 +84,8 @@ internal class NativeHomeScreen(
     private var lastPage: NativePage? = null
     private var capturePageSlot: BufferSlot? = null
     private var bindingSelection = false
-    private var capturePageTap = false
+    private enum class BlobAction { CAPTURE, BUFFER_SETTINGS, REVIEW_CONFIGURATION }
+    private var capturePageTap: BlobAction? = null
     private var capturePageCancel: Boolean? = null
     private var publishedGeneration = Long.MIN_VALUE
     private val readouts = NativeHomeReadouts()
@@ -501,16 +502,25 @@ internal class NativeHomeScreen(
     private fun hasAudio(s: State?, b: Buffer?) =
         s?.retention != null && b?.enabled == true && b.seconds > 0f && !busy()
 
-    private fun captureEnabled(s: State?, slot: BufferSlot): Boolean {
-        if (s == null || commandPending || busy()) return false
+    private fun maySubmitCapture(s: State, slot: BufferSlot, recorder: ReverbService): Boolean {
         val action = captureBlobTapAction(slot, s.listening, s.active, s.one.enabled, s.one.full, s.loop.enabled)
-        return action != CaptureBlobTapAction.NONE || service?.canRetryCaptureConfiguration() == true
+        return action != CaptureBlobTapAction.NONE || recorder.canRetryCaptureConfiguration()
+    }
+
+    private fun blobAction(s: State?, slot: BufferSlot): BlobAction? {
+        val recorder = service ?: return null
+        if (s == null || commandPending || busy()) return null
+        if (!s.buffer(slot).enabled) {
+            return if (recorder.isCaptureConfigurationUnavailable()) BlobAction.REVIEW_CONFIGURATION
+            else BlobAction.BUFFER_SETTINGS
+        }
+        return BlobAction.CAPTURE.takeIf { maySubmitCapture(s, slot, recorder) }
     }
 
     // A repeated recorder sample can still coincide with a changed grant, retry or cancel capability.
     private fun capturePageStillCurrent(s: State, recorder: ReverbService): Boolean =
         lastPage != null && capturePageSlot == blob.renderedBuffer && permissionMissing() == null &&
-            capturePageTap == captureEnabled(s, blob.renderedBuffer) &&
+            capturePageTap == blobAction(s, blob.renderedBuffer) &&
             capturePageCancel?.let { it != recorder.currentExportCancellable() } != true
 
     private fun buildPage(): NativePage {
@@ -564,7 +574,7 @@ internal class NativeHomeScreen(
         val displayed = if (started) blob.renderedBuffer else slot
         val suffix = key(displayed)
         val b = s?.buffer(displayed)
-        val recording = s?.listening == true && s.active == displayed
+        val recording = b?.enabled == true && s?.listening == true && s.active == displayed
         val status = when {
             s == null -> R.string.loading_audio_history
             recording -> R.string.quick_tile_recording
@@ -572,9 +582,9 @@ internal class NativeHomeScreen(
             b?.full == true -> R.string.buffer_filled
             else -> R.string.quick_tile_stopped
         }
-        val canTap = captureEnabled(s, displayed)
+        val action = blobAction(s, displayed)
         capturePageSlot = displayed
-        capturePageTap = canTap
+        capturePageTap = action
         val hasAudio = hasAudio(s, b)
         return NativePage(text(R.string.app_name), buildList {
             addAll(toolbar)
@@ -582,9 +592,14 @@ internal class NativeHomeScreen(
                 add(NativeItem("home.select.${key(buffer)}", label(buffer), kind = "choice", checked = buffer == slot,
                     enabled = !saving))
             }
-            add(NativeItem("home.capture.$suffix", text(status),
-                if (canTap) text(if (recording) R.string.tap_to_pause_buffer else R.string.tap_to_start_buffer) else "",
-                kind = "blob", enabled = canTap, checked = recording))
+            val hint = when (action) {
+                BlobAction.BUFFER_SETTINGS -> text(R.string.open_settings)
+                BlobAction.REVIEW_CONFIGURATION -> text(R.string.background_review)
+                BlobAction.CAPTURE -> text(if (recording) R.string.tap_to_pause_buffer else R.string.tap_to_start_buffer)
+                null -> ""
+            }
+            add(NativeItem("home.capture.$suffix", text(status), hint,
+                kind = "blob", enabled = action != null, checked = recording))
             addAll(readouts.items(s?.retention, b?.enabled == false, b?.seconds ?: 0f,
                 b?.bytes ?: 0L, text(R.string.buffer_disabled)))
             add(NativeItem("home.full.$suffix", text(R.string.record_all_memory), enabled = hasAudio))
@@ -653,7 +668,16 @@ internal class NativeHomeScreen(
                 if (blob.requestBufferSelection(next)) return
                 selected = next
             }
-            "home.capture.${key(displayed)}" -> if (recorder != null) tap(recorder, displayed)
+            "home.capture.${key(displayed)}" -> {
+                val current = state ?: return
+                if (recorder == null || !host.isCurrentRoute) return
+                when (blobAction(current, displayed)) {
+                    BlobAction.BUFFER_SETTINGS -> { host.openBufferSettings(displayed); return }
+                    BlobAction.REVIEW_CONFIGURATION -> if (maySubmitCapture(current, displayed, recorder)) tap(recorder, displayed)
+                    BlobAction.CAPTURE -> tap(recorder, displayed)
+                    null -> return
+                }
+            }
             "home.full.${key(displayed)}", "home.range.${key(displayed)}" ->
                 if (recorder != null) prepareExport(recorder, displayed, id.startsWith("home.full."))
             "home.clear.${key(displayed)}" -> clearDraft = displayed

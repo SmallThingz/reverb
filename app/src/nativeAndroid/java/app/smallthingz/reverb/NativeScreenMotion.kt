@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Picture
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.ViewConfiguration
@@ -15,6 +16,7 @@ import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 internal fun admitsNativeHomePull(route: String, page: NativePage?): Boolean =
@@ -23,48 +25,58 @@ internal fun admitsNativeHomePull(route: String, page: NativePage?): Boolean =
         page.items.any { it.id == "nav:library" && it.enabled } &&
         page.items.none { it.id == "draft.cancel" || it.kind == "edit" }
 
-/** Distances use viewport pixels. Axis and destination lock once slop is crossed. */
+/** The first vertical slop crossing fixes the panel. Replacement fingers supply deltas in their own coordinates. */
 internal class NativePanelDrag(private val slop: Float) {
-    private var sign = 0
-    private var originX = 0f
-    private var originY = 0f
+    var pointer = MotionEvent.INVALID_POINTER_ID
+        private set
+    private var lastY = 0f
+    private var accumulated = 0f
+    private var threshold = 0f
     private var height = 0f
-    private var base = 0f
+    private var sign = 0
     var claimed = false
         private set
     var progress = 0f
         private set
-    val pending get() = sign != 0
-    val route get() = if (sign > 0) "settings" else "library"
+    val pending get() = pointer != MotionEvent.INVALID_POINTER_ID
+    val route: String? get() = when (sign) {
+        1 -> "settings"
+        -1 -> "library"
+        else -> null
+    }
 
-    fun begin(x: Float, y: Float, viewportHeight: Float, admitted: Boolean) {
+    fun begin(pointerId: Int, y: Float, viewportHeight: Float, admitted: Boolean, mouse: Boolean = false) {
         cancel()
-        originX = x
-        originY = y
+        if (!admitted || viewportHeight <= 0f) return
+        pointer = pointerId
+        lastY = y
         height = viewportHeight
-        if (admitted && height > 0) sign = when {
-            y <= height * .48f -> 1
-            y >= height * .52f -> -1
-            else -> 0
-        }
+        threshold = if (mouse) slop / 144f else slop
     }
 
-    fun move(x: Float, y: Float): Boolean {
-        if (sign == 0) return false
-        val travel = (y - originY) * sign
+    fun handOff(pointerId: Int, y: Float) {
+        pointer = pointerId
+        lastY = y
+    }
+
+    fun move(y: Float, heldPose: Float = 0f): Boolean {
+        if (!pending) return false
+        var delta = y - lastY
+        lastY = y
         if (!claimed) {
-            val horizontal = abs(x - originX)
-            if (maxOf(horizontal, abs(travel)) <= slop) return false
-            if (travel <= horizontal) { cancel(); return false }
+            accumulated += delta
+            if (abs(accumulated) < threshold) return false
             claimed = true
+            sign = when {
+                y <= height * .48f -> 1
+                y >= height * .52f -> -1
+                else -> 0
+            }
+            delta = accumulated - kotlin.math.sign(accumulated) * threshold
+            progress = heldPose
         }
-        progress = panelRevealProgress(base * height + travel - slop, height)
+        if (sign != 0) progress = panelRevealProgress(progress * height + sign * delta, height)
         return true
-    }
-
-    fun anchor(pose: Float, x: Float, y: Float) {
-        base = pose
-        move(x, y)
     }
 
     fun finish(): String? {
@@ -74,8 +86,9 @@ internal class NativePanelDrag(private val slop: Float) {
     }
 
     fun cancel() {
+        pointer = MotionEvent.INVALID_POINTER_ID
+        accumulated = 0f
         sign = 0
-        base = 0f
         claimed = false
         progress = 0f
     }
@@ -120,7 +133,6 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
             }
             if (coveredLibrary || (crossedEndpoint && (panel == "incidents" || panel == "library"))) movementChanged()
         }
-    private var edgeSign = 1
     private var animator: ValueAnimator? = null
     private var terminalBack: (() -> Unit)? = null
     private var ownsStream = false
@@ -142,8 +154,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         try { content.draw(canvas) } finally { endRecording() }
     }
 
-    private fun begin(route: String, opening: Boolean, edge: Int = BackEventCompat.EDGE_NONE,
-                      leavingHome: Boolean = opening) {
+    private fun begin(route: String, opening: Boolean, leavingHome: Boolean = opening) {
         if (route == "library" && opening && panel != route) libraryGlyph.clearFaces()
         val interrupted = if (panel == route) pose else if (opening) 0f else 1f
         reset()
@@ -153,7 +164,6 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         openingOverLibrary = opening && !leavingHome
         backStart = interrupted
         pose = interrupted
-        edgeSign = horizontalPanelSign(edge, layoutDirection == LAYOUT_DIRECTION_RTL)
         if (route == "library") libraryGlyph.separate(content, opening) else libraryGlyph.clear()
         source = recordContent()
         content.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -163,11 +173,12 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         invalidate()
     }
 
-    fun startBack(route: String?, edge: Int, progress: Float = 0f) {
+    // Top-level panels keep their physical direction for Back from either edge.
+    fun startBack(route: String?, @Suppress("UNUSED_PARAMETER") edge: Int, progress: Float = 0f) {
         if (route != null && (!moving || (route == panel && (destinationPresented || !committed)))) {
             if (route == "library") libraryGlyph.predictiveBack()
             rawStart = progress.coerceIn(0f, 1f)
-            begin(route, false, edge)
+            begin(route, false)
             if (destination == null && moving) {
                 destination = preview("home")
                 if (destination == null) reset()
@@ -188,7 +199,9 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     }
 
     fun cancelBack() {
-        if (moving && !entering && !committed && animator == null) settle(1f)
+        if (moving && !entering && !committed && animator == null) {
+            settle(1f, durationMillis = if (panel == "library") 160L else null)
+        }
     }
 
     /** Hold the outgoing route until the last frame of a top-level Back. */
@@ -254,12 +267,12 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         }
     }
 
-    private fun settle(end: Float) {
+    private fun settle(end: Float, durationMillis: Long? = null) {
         animator?.let { animator = null; it.cancel() }
         if (pose == end || !ValueAnimator.areAnimatorsEnabled()) { pose = end; finishSettlement(); return }
         // ValueAnimator applies the platform duration scale, including changes while running.
         animator = ValueAnimator.ofFloat(pose, end).apply {
-            duration = (220 * abs(end - pose)).roundToLong().coerceAtLeast(1)
+            duration = durationMillis ?: (220 * abs(end - pose)).roundToLong().coerceAtLeast(1)
             interpolator = android.view.animation.PathInterpolator(.4f, 0f, .2f, 1f)
             addUpdateListener { pose = it.animatedValue as Float; invalidate() }
             addListener(object : AnimatorListenerAdapter() {
@@ -306,11 +319,12 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     override fun dispatchDraw(canvas: Canvas) {
         val route = panel
         if (route == null) { super.dispatchDraw(canvas); return }
-        fun draw(homeLayer: Boolean, dx: Float = 0f, dy: Float = 0f) {
+        fun draw(homeLayer: Boolean, dx: Float = 0f, dy: Float = 0f, alpha: Int = 255) {
             val original = homeLayer == entering
             val save = canvas.save()
             canvas.translate(dx, dy)
             canvas.clipRect(0, 0, width, height)
+            if (alpha < 255) canvas.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(), alpha)
             // Each translated page has the same opaque window material as the live host.
             background?.draw(canvas)
             if (!original && destinationPresented) {
@@ -327,7 +341,44 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
                 draw(false, dy = height * (1f - pose))
                 libraryGlyph.draw(canvas, pose, !entering && !committed)
             }
-            else -> { draw(true); draw(false, dx = edgeSign * width * (1f - pose)) }
+            "incidents" -> {
+                draw(true)
+                draw(false, dx = width * (1f - pose), alpha = ((.82f + .18f * pose) * 255).roundToInt())
+            }
+        }
+    }
+
+    private fun cancelHomePull() {
+        val returning = drag.claimed && moving && entering && !committed && drag.route == panel
+        drag.cancel()
+        if (returning) settle(0f)
+    }
+
+    private fun moveHomePull(y: Float, event: MotionEvent) {
+        val first = !drag.claimed
+        if (!drag.move(y, if (moving) pose else 0f)) return
+        val target = drag.route
+        if (moving && target != panel) {
+            drag.cancel()
+            return
+        }
+        if (first) {
+            val cancelChild = !ownsStream
+            ownsStream = true
+            if (cancelChild) {
+                val cancel = MotionEvent.obtain(event)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                if (!drag.claimed || drag.route != target) return
+            }
+            if (target != null) {
+                begin(target, true)
+                if (drag.claimed && entering && !committed && panel == target) destination = preview(target)
+            }
+        }
+        if (target != null && drag.claimed && entering && !committed && panel == target) {
+            pose = drag.progress
+            invalidate()
         }
     }
 
@@ -335,52 +386,46 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         var deliveredToSwipe: Boolean? = null
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val interrupted = drag.pending
+                cancelHomePull()
                 beganOnHomeSwipe = false
                 ownsStream = moving
                 val canRetake = animator != null && ((entering && !committed) || (!entering && destinationPresented))
-                drag.begin(event.x, event.y, height.toFloat(), (!moving || canRetake) && hasWindowFocus() &&
-                    admitsHome(event.rawX, event.rawY))
-                if (moving && drag.route != panel) drag.cancel()
+                val mouseSource = event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                val mouse = mouseSource || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                val indirect = mouse && android.os.Build.VERSION.SDK_INT >= 34 &&
+                    (event.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE ||
+                        event.classification == MotionEvent.CLASSIFICATION_PINCH)
+                drag.begin(event.getPointerId(0), event.y, height.toFloat(), !interrupted && (!moving || canRetake) &&
+                    hasWindowFocus() && !indirect && (!mouseSource || event.buttonState != 0) &&
+                    admitsHome(event.rawX, event.rawY), mouse)
             }
-            MotionEvent.ACTION_MOVE -> {
-                if (drag.pending && (!admitsHomeOrigin() ||
-                        beganOnHomeSwipe && !drag.claimed && !trackingHomeSwipe())) {
-                    if (drag.claimed) settle(0f)
-                    drag.cancel()
-                }
-                if (drag.pending && !drag.claimed && !ownsStream && trackingHomeSwipe()) {
-                    // Horizontal slop is evaluated by the child first on this same sample.
-                    // A vertical claim below still ends the child's pending press with CANCEL.
-                    deliveredToSwipe = super.dispatchTouchEvent(event)
-                    if (!trackingHomeSwipe()) drag.cancel()
-                }
-                val wasClaimed = drag.claimed
-                if (drag.move(event.x, event.y)) {
-                    if (!wasClaimed) {
-                        val cancel = MotionEvent.obtain(event)
-                        cancel.action = MotionEvent.ACTION_CANCEL
-                        try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
-                        ownsStream = true
-                        begin(drag.route, true)
-                        if (moving) {
-                            drag.anchor(pose, event.x, event.y)
-                            destination = preview(drag.route)
-                        }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> if (drag.pending) {
+                val index = event.findPointerIndex(drag.pointer)
+                val action = event.actionMasked
+                if (index < 0 || !admitsHomeOrigin() ||
+                    (action == MotionEvent.ACTION_POINTER_DOWN && index == event.actionIndex) ||
+                    (beganOnHomeSwipe && !drag.claimed && !trackingHomeSwipe())) {
+                    cancelHomePull()
+                } else if (action == MotionEvent.ACTION_POINTER_UP && index == event.actionIndex) {
+                    val next = (0 until event.pointerCount).firstOrNull { event.getPointerId(it) != drag.pointer }
+                    if (next == null) cancelHomePull() else drag.handOff(event.getPointerId(next), event.getY(next))
+                } else {
+                    if (!drag.claimed && !ownsStream && trackingHomeSwipe()) {
+                        // Let the horizontal child claim the sample before the vertical detector sees it.
+                        deliveredToSwipe = super.dispatchTouchEvent(event)
+                        if (!trackingHomeSwipe()) drag.cancel()
                     }
-                    pose = drag.progress
-                    invalidate()
+                    moveHomePull(event.getY(index), event)
                 }
             }
-            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
-                if (drag.claimed) settle(0f)
-                drag.cancel()
-            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancelHomePull()
             MotionEvent.ACTION_UP -> {
-                if (drag.claimed && event.flags and MotionEvent.FLAG_CANCELED != 0) {
-                    drag.cancel()
-                    settle(0f)
-                } else if (drag.claimed) {
-                    drag.move(event.x, event.y)
+                if (event.flags and MotionEvent.FLAG_CANCELED != 0 || event.getPointerId(0) != drag.pointer ||
+                    (drag.claimed && !admitsHomeOrigin())) {
+                    cancelHomePull()
+                } else if (drag.claimed && drag.route != null) {
+                    drag.move(event.y)
                     pose = drag.progress
                     val target = drag.finish()
                     if (target != null) navigate(target)

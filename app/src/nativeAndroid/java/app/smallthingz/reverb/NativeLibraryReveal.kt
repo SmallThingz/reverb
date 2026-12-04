@@ -81,7 +81,8 @@ internal class NativeLibraryReveal {
         }
         scheduled = OneShotPreDrawListener.add(view) {
             scheduled = null
-            val available = view.height - view.paddingTop - view.paddingBottom
+            val inset = (view as? NativeCatalogScrollView)?.pinnedHeaderHeight ?: 0
+            val available = view.height - maxOf(view.paddingTop, inset) - view.paddingBottom
             if (available <= 0) return@add
             fun relative(rect: Rect?) = rect?.let { Rect(it).apply { this.offset(-header.left, -header.top) } }
             val size = Measurement(header.width(), header.height(), available, relative(outline), relative(editor), validation)
@@ -99,8 +100,9 @@ internal class NativeLibraryReveal {
                 }
             }
             // Match RecyclerView's minimal vertical delta, including preference for the leading edge.
-            val delta = if (rect.top < view.scrollY) rect.top - view.scrollY
-                else minOf(rect.top - view.scrollY, (rect.bottom - view.scrollY - available).coerceAtLeast(0))
+            val visibleTop = view.scrollY + inset
+            val delta = if (rect.top < visibleTop) rect.top - visibleTop
+                else minOf(rect.top - visibleTop, (rect.bottom - visibleTop - available).coerceAtLeast(0))
             if (delta != 0) view.scrollBy(0, delta)
         }
     }

@@ -48,6 +48,8 @@ internal interface NativeScreenHost {
         activity.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES)
     fun navigate(route: String)
+    fun openBufferSettings(slot: ReverbService.BufferSlot) { navigate("settings") }
+    fun closeAfterSettingsAction() { activity.onBackPressedDispatcher.onBackPressed() }
     /** Row index and pixel offset in the supplied ordered section/row IDs. */
     fun viewportPosition(rows: List<String>): IntArray? = null
     fun restoreViewport(rows: List<String>, index: Int, offset: Int) {}

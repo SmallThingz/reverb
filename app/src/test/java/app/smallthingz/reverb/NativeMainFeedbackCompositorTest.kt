@@ -165,7 +165,7 @@ class NativeMainFeedbackCompositorTest {
         assertTrue(motion.ownsPanelBack && !motion.closingToHome)
     }
 
-    @Test fun feedbackReturnsToHomePaddingImmediatelyOnSettingsClose() = withMain("settings") {
+    @Test fun systemBackKeepsSettingsPaddingUntilTerminalNavigation() = withMain("settings") {
         val shown = postVisible()
         navigationInset(31)
         checkPlacement(shown, 20)
@@ -192,16 +192,58 @@ class NativeMainFeedbackCompositorTest {
         startBack()
         activity.onBackPressedDispatcher.onBackPressed()
         assertTrue(motion.closingToHome)
-        assertEquals("Accepted close updates placement before another animation frame", 104,
+        assertEquals("System Back still owns Settings before its terminal frame", 20,
             (shown.layoutParams as FrameLayout.LayoutParams).bottomMargin)
         frames()
         assertTrue(motion.closingToHome)
-        checkPlacement(shown, 104)
+        checkPlacement(shown, 20)
         assertPaintedAboveMotion(shown)
         animator.end()
         frames()
         assertEquals("home", activity.nativeScreenRoute())
         checkPlacement(shown, 104)
+    }
+
+    @Test fun feedbackReturnsToHomePaddingImmediatelyOnSettingsClose() = withMain("settings") {
+        val shown = postVisible()
+        checkPlacement(shown, 20)
+        val back = requireNotNull(motion.content.findViewWithTag<View>("nav:back"))
+        assertTrue(back.isShown && back.isEnabled)
+        assertTrue(back.performClick())
+        assertEquals("home", activity.nativeNavigationObservation()?.first)
+        assertEquals(104, (shown.layoutParams as FrameLayout.LayoutParams).bottomMargin)
+        frames()
+        checkPlacement(shown, 104)
+    }
+
+    @Test fun acceptedLibraryAndIncidentsToolbarBackSurvivesFocusLossBeforeTheNextFrame() {
+        for ((route, tag) in listOf("library" to "nav:back", "incidents" to "back")) {
+            withMain(route) { controller ->
+                val back = requireNotNull(motion.content.findViewWithTag<View>(tag))
+                assertTrue(back.isShown && back.isEnabled)
+                controller.windowFocusChanged(false)
+                back.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+                assertEquals("A new click after focus loss must leave $route current", route,
+                    activity.nativeNavigationObservation()?.first)
+                controller.windowFocusChanged(true)
+                controller.pause()
+                back.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+                assertEquals("A new click while paused must leave $route current", route,
+                    activity.nativeNavigationObservation()?.first)
+                controller.resume().windowFocusChanged(true)
+                assertSame(back, motion.content.findViewWithTag<View>(tag))
+                assertTrue(back.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("Accepted toolbar Back from $route", "home", activity.nativeNavigationObservation()?.first)
+                controller.windowFocusChanged(false)
+                frames()
+                controller.windowFocusChanged(true)
+                frames(16)
+                assertEquals("home", activity.nativeScreenRoute())
+                val saved = Bundle()
+                controller.pause().saveInstanceState(saved)
+                assertEquals(listOf("home"), saved.getStringArrayList(NATIVE_ROUTES))
+            }
+        }
     }
 
     @Test fun undoDeliveryGateUsesLibraryFlagButLibraryExitStillKeepsPanelPaddingAndZ() = withMain("library") {
@@ -294,7 +336,19 @@ class NativeMainFeedbackCompositorTest {
                 val h = pixels.height
                 if (route == "incidents") {
                     assertEquals(old, pixels.getPixel(2, h / 2))
-                    assertEquals(next, pixels.getPixel(w - 3, h / 2))
+                    // Halfway in time, FastOutSlowIn is ~0.776 open: (.82 + .18 * .776) gives 245/255.
+                    val reference = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                    try {
+                        reference.eraseColor(old)
+                        Canvas(reference).apply {
+                            saveLayerAlpha(0f, 0f, 1f, 1f, 245)
+                            drawColor(next)
+                            restore()
+                        }
+                        assertEquals(reference.getPixel(0, 0), pixels.getPixel(w - 3, h / 2))
+                    } finally {
+                        reference.recycle()
+                    }
                 } else {
                     assertEquals(if (route == "settings") next else old, pixels.getPixel(w / 2, 2))
                     assertEquals(if (route == "settings") old else next, pixels.getPixel(w / 2, h - 3))

@@ -12,6 +12,48 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryDetailBackAdmissionTest {
+    @Test fun bodyDismissRequiresTheLiveUncoveredLibraryAndLeavesSelectionAlone() = LibraryScreenFixture().use { f ->
+        f.catalog = listOf(f.b)
+        f.start()
+        val slot = checkNotNull(f.page().libraryWindow).slots.single { it.kind == "library-recording" }.id
+        f.pageShowingSlot(slot)
+        val navigation = listOf("nav:back", "nav:about", "nav:settings")
+        fun assertToolbar(enabled: Boolean) {
+            val items = f.page().items.filter { it.id in navigation }
+            assertEquals(navigation, items.map { it.id })
+            assertTrue(items.all { it.enabled == enabled })
+            assertEquals(enabled, f.screen.admitsToolbarDismiss())
+        }
+        assertTrue(f.screen.admitsBodyDismiss())
+        assertToolbar(true)
+        assertEquals(slot, f.row(f.b).id)
+        f.tap(slot, "select")
+        assertTrue(f.screen.admitsBodyDismiss())
+        assertFalse(f.screen.admitsToolbarDismiss())
+        assertTrue(f.page().items.none { it.id in navigation })
+        f.tap("library.selection.clear")
+        for (mode in listOf("info", "rename")) {
+            f.pageShowingSlot(slot)
+            f.tap(slot, "long-press")
+            assertFalse(f.screen.admitsBodyDismiss())
+            assertToolbar(false)
+            f.tap("$slot.$mode")
+            assertFalse(f.screen.admitsBodyDismiss())
+            assertToolbar(false)
+            assertTrue(f.screen.back())
+            assertTrue(f.screen.admitsBodyDismiss())
+            assertToolbar(true)
+        }
+        f.owner.windowFocusChanged(false)
+        f.idle()
+        assertFalse(f.screen.admitsBodyDismiss())
+        f.owner.windowFocusChanged(true)
+        f.idle()
+        assertTrue(f.screen.admitsBodyDismiss())
+        f.screen.stop()
+        assertFalse(f.screen.admitsBodyDismiss())
+    }
+
     @Test fun coveringMenuRetiresItsClaimAndLateCancelLeavesTheFreshClaimAlone() = LibraryScreenFixture().use { f ->
         val original = f.openPlayer()
         val detail = f.details.single()

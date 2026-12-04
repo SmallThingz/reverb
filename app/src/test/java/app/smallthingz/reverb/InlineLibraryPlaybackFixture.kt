@@ -150,8 +150,10 @@ abstract class InlineLibraryPlaybackEnvironment {
     }
 
     /** Deliver a catalog refresh while the expanded row owns its range. */
-    internal fun refreshCatalog(row: RecordingEntity) {
-        catalogRows = listOf(row)
+    internal fun refreshCatalog(row: RecordingEntity) = refreshCatalog(listOf(row))
+
+    internal fun refreshCatalog(rows: List<RecordingEntity>) {
+        catalogRows = rows
         ReflectionHelpers.callInstanceMethod<Unit>(library, "refresh",
             ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
         idle()
@@ -282,6 +284,20 @@ abstract class InlineLibraryPlaybackEnvironment {
     }
 
     internal fun press() { activity.onBackPressedDispatcher.onBackPressed() }
+
+    internal fun pressAttachedDetailBack() {
+        val original = checkNotNull(detail)
+        val trimming = original.trimming
+        assertTrue(original.view.isAttachedToWindow)
+        press()
+        val exit = backAnimator()
+        assertEquals(220L, exit.duration)
+        exit.pause()
+        exit.currentPlayTime = 219L
+        assertSame(original, detail)
+        assertEquals(trimming, original.trimming)
+        exit.end()
+    }
 
     internal fun backAnimator(): ValueAnimator {
         val back = checkNotNull(ReflectionHelpers.getField<NativeLibraryDetailBack<NativeLibraryDetailBackTarget>?>(

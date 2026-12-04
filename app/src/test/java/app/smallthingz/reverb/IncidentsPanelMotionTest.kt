@@ -1,6 +1,9 @@
 package app.smallthingz.reverb
 
 import android.app.Application
+import android.graphics.Color
+import android.view.View
+import androidx.activity.BackEventCompat
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -80,6 +83,34 @@ class IncidentsPanelMotionTest {
         checkPose(1f)
         begin()
         for (p in listOf(1f, .75f, .5f, .25f, 0f)) { progress(1f - p); checkPose(p) }
+    }
+
+    @Test fun backFromEitherEdgeSlidesRightAndFadesTheWholePanel() = panel(320) {
+        // The green window material and opaque red content must composite as one layer.
+        host.motion.setBackgroundColor(Color.GREEN)
+        for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+            host.motion.layoutDirection = direction
+            assertEquals(direction, host.motion.layoutDirection)
+            for (edge in listOf(BackEventCompat.EDGE_LEFT, BackEventCompat.EDGE_RIGHT, BackEventCompat.EDGE_NONE)) {
+                open()
+                settle()
+                host.motion.startBack("incidents", edge)
+                progress(.5f)
+                checkPose(.5f)
+                cancel()
+                seek(.75f)
+                settle()
+                checkPose(1f)
+                host.motion.startBack("incidents", edge)
+                progress(.5f)
+                commitBack()
+                seek(.25f)
+                assertEquals("incidents", host.routes.current)
+                settle()
+                assertEquals("home", host.routes.current)
+                checkPose(0f)
+            }
+        }
     }
 
     @Test fun cancelledReverse_returnsToOpen() = panel {

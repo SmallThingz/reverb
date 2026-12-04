@@ -17,6 +17,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import org.smallthingz.ui.NativeSurfaceMaterial
 
@@ -173,31 +175,40 @@ class NativeSettingsForegroundWindowTest {
             runOnDeviceMain { if (!item("silence").checked) screen.action("silence", "") }
             fun button() = descendants(surface).filterIsInstance<NativeCalibrationPressButton>().single()
             await("mounted calibration") { descendants(surface).any { it is NativeCalibrationPressButton && it.width > 0 } }
+            var sample = 7L
+            lateinit var retained: NativeCalibrationPressButton
+            lateinit var patch: Rect
+            lateinit var before: IntArray
+            val frame = CountDownLatch(1)
             runOnDeviceMain {
                 // Replace only sampler readings; no microphone or durable Settings write.
-                var sample = 7L
                 var fraction = .25f
                 presentation = { page -> page.copy(items = page.items.map {
                     if (it.id == "calibration.press") it.copy(value = "timed", calibrationSampleId = sample,
                         calibrationProgress = fraction) else it
                 }) }
                 invalidate()
-                val retained = button()
+                retained = button()
                 val material = retained.background
                 val ripple = retained.foreground
                 assertTrue(ripple is android.graphics.drawable.RippleDrawable)
                 assertEquals(.25f, retained.createAccessibilityNodeInfo().rangeInfo.current, 0f)
                 val y = retained.height / 2
-                val patch = Rect(retained.width * 5 / 8, y - 6, retained.width * 5 / 8 + 3, y + 6)
-                val before = pixels(retained, patch)
+                patch = Rect(retained.width * 5 / 8, y - 6, retained.width * 5 / 8 + 3, y + 6)
+                before = pixels(retained, patch)
                 fraction = .85f
                 invalidate()
                 assertSame(retained, button())
                 assertSame(material, retained.background)
                 assertSame(ripple, retained.foreground)
                 assertEquals(.85f, retained.createAccessibilityNodeInfo().rangeInfo.current, 0f)
-                assertFalse(before.contentEquals(pixels(retained, patch)))
+                retained.postOnAnimation { frame.countDown() }
+            }
+            assertTrue("No display frame after calibration retarget", frame.await(5, TimeUnit.SECONDS))
+            await("calibration fill crossed the sampled patch") { !before.contentEquals(pixels(retained, patch)) }
 
+            runOnDeviceMain {
+                val y = retained.height / 2
                 val start = android.os.SystemClock.uptimeMillis()
                 fun touch(action: Int, elapsed: Long) {
                     val event = android.view.MotionEvent.obtain(start, start + elapsed, action, 8f, y.toFloat(), 0)

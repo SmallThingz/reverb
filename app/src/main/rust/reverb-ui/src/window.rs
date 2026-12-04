@@ -304,6 +304,7 @@ mod android {
                 for &(index, bounds) in &scene.placements {
                     let item = &self.page.items[index];
                     if self.page.route == "onboarding" && item.kind == "onboarding-progress" { continue; }
+                    if item.kind == "library-header-slot" { continue; }
                     if selectors.owns(index) {
                         if let Some((first, editor)) = selectors.tile_editor {
                             if index == first { groups.push(editor); }
@@ -375,6 +376,7 @@ mod android {
                     geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                 }
                 if selectors.owns(index) { continue; }
+                if item.kind == "library-header-slot" { continue; }
                 if item.recording() { rows.push((index, bounds)); continue; }
                 if self.catalog.is_some() && (item.rename_editor() || item.rename_support()) { continue; }
                 let content = match item.kind.as_str() {

@@ -27,14 +27,17 @@ class NativeLibraryDetailBackTest {
             pose = value
             edge = physicalEdge
             if (!active) terminal.add("inactive")
-        }, { assertSame(token, it); terminal.add("commit") }, { assertSame(token, it); terminal.add("cancel") }, animateHardwareBack = animateHardwareBack)
+        }, { assertSame(token, it); terminal.add("commit") }, { assertSame(token, it); terminal.add("cancel") },
+            admitsHardwareBack = { animateHardwareBack })
         val clock: ValueAnimator get() = NativeLibraryDetailBack::class.java.getDeclaredField("animator")
             .apply { isAccessible = true }.get(control) as ValueAnimator
     }
 
     @Test fun commitUsesRemainingDistanceSwallowsDuplicateAndRetiresAfterAction() = with(Scene()) {
         assertFalse(control.pressed())
+        assertFalse(control.handlingBack)
         assertTrue(control.start(event(.1f)))
+        assertTrue(control.handlingBack)
         assertEquals(0f, pose, 0f)
         control.progress(event(.4f))
         assertEquals(.4f, pose, 0f)
@@ -43,9 +46,11 @@ class NativeLibraryDetailBackTest {
         val commit = clock
         assertEquals(132L, commit.duration)
         assertTrue(control.pressed())
+        assertTrue(control.handlingBack)
         assertSame(commit, clock)
         assertTrue(terminal.isEmpty())
         commit.end()
+        assertFalse(control.handlingBack)
         assertEquals(listOf("commit", "inactive"), terminal)
         assertTrue(control.pressed(tracked = true))
         assertFalse(control.pressed())
@@ -57,6 +62,7 @@ class NativeLibraryDetailBackTest {
         control.progress(event(.8f))
         control.cancel()
         assertEquals(160L, clock.duration)
+        assertTrue(control.handlingBack)
         clock.setCurrentFraction(.3f)
         val held = pose
         assertTrue(held > 0f && held < .8f)
@@ -72,6 +78,7 @@ class NativeLibraryDetailBackTest {
         control.cancel()
         assertSame(rollback, clock)
         rollback.end()
+        assertFalse(control.handlingBack)
         control.clear()
         assertEquals(listOf("cancel", "inactive"), terminal)
     }
@@ -98,6 +105,18 @@ class NativeLibraryDetailBackTest {
         assertTrue(control.pressed(tracked = true))
         assertEquals(220L, clock.duration)
         clock.end()
+        assertEquals(listOf("commit", "inactive"), terminal)
+    }
+
+    @Test fun lastFractionRetainsItsReservationUntilTheFinalMillisecond() = with(Scene()) {
+        assertTrue(control.start(event(0f)))
+        control.progress(event(.999f))
+        assertTrue(control.pressed(tracked = true))
+        assertTrue(control.handlingBack)
+        assertTrue(terminal.isEmpty())
+        assertEquals(1L, clock.duration)
+        clock.end()
+        assertFalse(control.handlingBack)
         assertEquals(listOf("commit", "inactive"), terminal)
     }
 

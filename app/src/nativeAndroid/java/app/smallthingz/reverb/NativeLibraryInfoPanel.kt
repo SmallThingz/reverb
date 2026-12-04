@@ -20,12 +20,12 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
     private var anchor: View? = null
 
     fun bind(viewport: NativeCatalogScrollView, host: FrameLayout, model: NativeLibraryInfoPresentation,
-             key: String, items: List<NativeItem>, geometry: IntArray, locationView: View?) {
+             key: String, items: List<NativeItem>, geometry: IntArray, locationView: View?, above: View = viewport) {
         val old = backdrop
         if (old != null && (old.model !== model || old.viewport !== viewport || old.parent !== host)) clear()
         val view = backdrop ?: Backdrop(viewport, model, key) { dispatch("$key.cancel", "") }.also {
             backdrop = it
-            host.addView(it, host.indexOfChild(viewport).let { index -> if (index < 0) host.childCount else index + 1 },
+            host.addView(it, host.indexOfChild(above).let { index -> if (index < 0) host.childCount else index + 1 },
                 FrameLayout.LayoutParams(-1, -1))
             it.open()
         }
@@ -144,7 +144,7 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
                 if (!card.isEmpty && map(viewport, this)) {
                     rect.set(card)
                     rect.offset(-viewport.scrollX.toFloat(), -viewport.scrollY.toFloat())
-                    if (rect.intersect(0f, 0f, viewport.width.toFloat(), viewport.height.toFloat())) {
+                    if (rect.intersect(0f, viewport.pinnedHeaderHeight.toFloat(), viewport.width.toFloat(), viewport.height.toFloat())) {
                         hole.rewind()
                         hole.addRect(rect, Path.Direction.CW)
                         hole.transform(forward)
@@ -187,7 +187,7 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
                     forward.mapPoints(point)
                     val x = point[0]
                     val y = point[1]
-                    if (x >= 0f && x < viewport.width && y >= 0f && y < viewport.height &&
+                    if (x >= 0f && x < viewport.width && y >= viewport.pinnedHeaderHeight && y < viewport.height &&
                         (card.contains(x + viewport.scrollX, y + viewport.scrollY) || viewport.canStartThumbDrag(x, y))) {
                         return false
                     }

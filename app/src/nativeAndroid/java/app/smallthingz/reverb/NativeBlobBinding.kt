@@ -267,6 +267,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         val old = view ?: return
         old.cancelGesture()
         resetMotion()
+        old.bindCaptureAction(null)
         old.onPresentationChanged = null
         retire()
         view = null

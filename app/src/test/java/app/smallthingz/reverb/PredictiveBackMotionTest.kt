@@ -136,6 +136,57 @@ class PredictiveBackMotionTest {
         checkPose(0f)
     }
 
+    @Test fun libraryRollbackUses160msFromEachDisplacedPose() = panel {
+        open()
+        settle()
+        for (raw in listOf(.1f, .4f, .9f, 1f)) {
+            begin()
+            progress(raw)
+            cancel()
+            checkPose(1f - raw)
+            val rollback = checkNotNull(host.animator)
+            assertEquals(160L, rollback.duration)
+            rollback.currentPlayTime = 80L
+            // FastOutSlowIn has traversed about 77.56% of the distance at half time.
+            assertEquals(1f - raw + raw * .7756f, host.pose, .002f)
+            val held = host.pose
+            checkPose(held)
+            host.motion.cancelBack()
+            assertSame(rollback, host.animator)
+            assertEquals(held, host.pose, 0f)
+            settle()
+            assertEquals("library", host.routes.current)
+            stopped()
+            checkPose(1f)
+        }
+        begin()
+        cancel()
+        stopped()
+        checkPose(1f)
+    }
+
+    @Test fun repeatedOrdinaryBackDuringPartialOpeningKeepsItsTerminalOwner() = panel {
+        open()
+        seek(.6f)
+        host.hardwareBack()
+        checkPose(.6f)
+        val closing = checkNotNull(host.animator)
+        assertEquals(132L, closing.duration)
+        closing.currentPlayTime = 66L
+        val held = host.pose
+        assertEquals(.135f, held, .002f)
+        host.hardwareBack()
+        assertSame(closing, host.animator)
+        checkPose(held)
+        assertEquals(listOf("home", "library"), host.routes.snapshot())
+        closing.currentPlayTime = 80L
+        assertEquals(.072f, host.pose, .002f)
+        settle()
+        assertEquals(0f, host.pose, 0f)
+        assertEquals(listOf("home"), host.routes.snapshot())
+        stopped()
+    }
+
     @Test fun committedRelease_guardsRouteUntilTerminal() = panel {
         open()
         settle()

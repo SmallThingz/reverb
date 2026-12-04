@@ -13,7 +13,8 @@ internal class NativeLibraryDetailBack<T : Any>(
     private val frame: (T, Boolean, Float, Int) -> Unit,
     private val commit: (T) -> Unit,
     private val cancelOwner: (T) -> Unit,
-    private val animateHardwareBack: Boolean = false,
+    private val admitsHardwareBack: () -> Boolean = { true },
+    private val isCurrent: (T) -> Boolean = { current() === it },
 ) {
     private var owner: T? = null
     private var animator: ValueAnimator? = null
@@ -23,6 +24,8 @@ internal class NativeLibraryDetailBack<T : Any>(
     private var edge = BackEventCompat.EDGE_NONE
     private var anchor: Float? = null
     private var held = 0f
+
+    val handlingBack: Boolean get() = owner != null || delivering
 
     fun start(event: BackEventCompat): Boolean {
         refresh()
@@ -61,7 +64,7 @@ internal class NativeLibraryDetailBack<T : Any>(
     fun pressed(tracked: Boolean = false): Boolean {
         refresh()
         if (invoking || delivering) return true
-        if (!tracked && !animateHardwareBack) {
+        if (!tracked && !admitsHardwareBack()) {
             clear()
             return false
         }
@@ -75,14 +78,15 @@ internal class NativeLibraryDetailBack<T : Any>(
             refresh()
             if (owner !== token) return true
         }
-        animate(1f, (220 * (1f - pose)).roundToLong()) {
-            if (owner === token) finish(commitCurrent = current() === token)
+        animate(1f, (220 * (1f - pose)).roundToLong().coerceAtLeast(1L)) {
+            if (owner === token) finish(commitCurrent = isCurrent(token))
         }
         return true
     }
 
     fun refresh() {
-        if (owner != null && owner !== current()) clear()
+        val token = owner ?: return
+        if (!isCurrent(token)) clear()
     }
 
     fun clear() = finish(commitCurrent = false)

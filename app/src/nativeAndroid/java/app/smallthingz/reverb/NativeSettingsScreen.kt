@@ -49,7 +49,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
 
     override fun restoreState(state: Bundle) {
         restored = state
-        position = state.getIntArray("settings_position")?.takeIf { it.size == 2 }
+        position = state.getIntArray(POSITION)?.takeIf { it.size == 2 }?.copyOf()
         restorePosition = position != null
         pendingRetentionTarget = ReverbService.BufferSlot.entries.firstOrNull {
             it.storageCode.toInt() == state.getInt("buffer_target", -1)
@@ -62,7 +62,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
 
     override fun saveState() = Bundle(restored ?: Bundle()).apply {
         putInt("buffer_target", pendingRetentionTarget?.storageCode?.toInt() ?: -1)
-        currentPosition()?.let { putIntArray("settings_position", it) }
+        currentPosition()?.let { putIntArray(POSITION, it) }
         putString(DIRECTORY_KEY, pickerKey)
         owner?.let(::syncTileDraft)
         putBundle("rawEditors", Bundle(raw))
@@ -101,7 +101,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 launchDirectory = { initial -> checkNotNull(picker).launch(initial) },
                 onBack = {
                     readyToLeave = true
-                    if (active && !handlingBack) activity.onBackPressedDispatcher.onBackPressed()
+                    if (active && !handlingBack) host.closeAfterSettingsAction()
                 })
             owner = o
             picker = registerMigratedDirectoryResult(activity.activityResultRegistry, restored, o::receiveDirectoryResult)
@@ -184,7 +184,9 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 val tileListReady = t == null || t.options != null || t.failure != null
                 val creationPending = child && target == null && o.quickTileEditorState.deleting == null
                 if (!afterTiles || (tileListReady && !creationPending && (inline == null || tileGeometryReady(inline)))) {
-                    host.restoreViewport(sectionRows, saved[0], saved[1])
+                    // The released list places a vanished index at the final section's start.
+                    val index = saved[0].coerceIn(sectionRows.indices)
+                    host.restoreViewport(sectionRows, index, if (index == saved[0]) saved[1] else 0)
                     restorePosition = false
                 }
             }
@@ -393,6 +395,9 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     }
 
     private fun currentPosition() = if (restorePosition) position else host.viewportPosition(sectionRows) ?: position
+
+    /** Only this viewport survives a committed Settings pop. The next screen has new input owners. */
+    fun readingPositionState(): Bundle? = positionBundle(currentPosition())
 
     private fun tileGeometryReady(inline: NativeQuickTileInlineOwner) =
         inline.capacity != null || inline.message != null || !inline.durationSubmissionAllowed
@@ -685,8 +690,15 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         host.previewTheme(null)
     }
 
-    private companion object {
-        const val DIRECTORY_KEY = "native_settings_directory_result_key"
+    companion object {
+        private const val DIRECTORY_KEY = "native_settings_directory_result_key"
+        private const val POSITION = "settings_position"
+
+        fun readingPositionState(saved: Bundle?): Bundle? = positionBundle(saved?.getIntArray(POSITION))
+
+        private fun positionBundle(value: IntArray?): Bundle? = value?.takeIf { it.size == 2 }?.let {
+            Bundle().apply { putIntArray(POSITION, it.copyOf()) }
+        }
     }
 }
 

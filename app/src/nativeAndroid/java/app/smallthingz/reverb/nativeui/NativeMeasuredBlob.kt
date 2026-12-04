@@ -201,6 +201,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
     fun bindCaptureAction(action: View.OnClickListener?) {
         setOnClickListener(action)
         isClickable = action != null
+        isFocusable = action != null
     }
 
     override fun performClick(): Boolean = isEnabled && isClickable && super.performClick()
@@ -222,7 +223,11 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
             return false
         }
         if (onSeek == null && onSeekRelease == null && onBufferDragStart == null && onAudition == null) return super.onTouchEvent(event)
-        if (event.flags and MotionEvent.FLAG_CANCELED != 0) {
+        // A split, last-contact cancellation arrives as CANCEL. In a full POINTER_UP batch
+        // an active horizontal drag can still follow a pressed finger on this same surface.
+        val continuingDrag = event.actionMasked == MotionEvent.ACTION_POINTER_UP && dragging && !auditioning &&
+            event.findPointerIndex(pointer) >= 0 && event.pointerCount > 1
+        if (event.flags and MotionEvent.FLAG_CANCELED != 0 && !continuingDrag) {
             cancelGesture()
             return true
         }

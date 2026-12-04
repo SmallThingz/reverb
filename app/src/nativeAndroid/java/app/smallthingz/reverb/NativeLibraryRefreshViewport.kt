@@ -149,7 +149,7 @@ internal class NativeLibraryRefreshPull(threshold: Int, private val invalidate: 
 
 /** Edges and thumb remain owned by NativeLibraryPanelViewport. Ordinary ScrollView receives
  * the original stream until a downward body drag exhausts the available scroll distance. */
-internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss: () -> Boolean, dismiss: () -> Unit) :
+internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss: NativeLibraryPanelViewport.() -> Boolean, dismiss: () -> Unit) :
     NativeLibraryPanelViewport(context, admitsDismiss, dismiss) {
     private val density = resources.displayMetrics.density
     private val pull = NativeLibraryRefreshPull((80f * density).roundToInt().coerceAtLeast(1)) { postInvalidateOnAnimation() }
@@ -190,7 +190,7 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
             originX = e.x
             originY = e.y
             lastY = e.y
-            candidate = admitted && !pull.settling && e.y + scrollY >= paddingTop + 58f * density &&
+            candidate = admitted && !pull.settling && inBody(e.y) &&
                 width > 0 && e.x.isFinite() && !nativeLibraryDismissEdge(e.x, width)
         }
         if (owned && (!admitted || e.pointerCount != 1 || action == MotionEvent.ACTION_CANCEL ||

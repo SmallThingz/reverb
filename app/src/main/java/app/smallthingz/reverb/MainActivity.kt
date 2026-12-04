@@ -89,6 +89,21 @@ class MainActivity : ComponentActivity() {
         override fun navigate(route: String) {
             if (routes.current == destination && !closed) changeRoute { routes.navigate(route) }
         }
+        override fun openBufferSettings(slot: ReverbService.BufferSlot) {
+            if (!isCurrentRoute || destination != "home" || resultHost.caller(destination) !== caller) return
+            changeRoute {
+                if (!routes.navigate("settings")) return@changeRoute false
+                val state = NativeSettingsScreen.readingPositionState(pendingState.getBundle("settings")) ?: Bundle()
+                state.putInt("buffer_target", slot.storageCode.toInt())
+                pendingState.putBundle("settings", state)
+                true
+            }
+        }
+        override fun closeAfterSettingsAction() {
+            if (isCurrentRoute && destination == "settings" && resultHost.caller(destination) === caller) {
+                changeRoute(change = routes::back)
+            }
+        }
         override fun viewportPosition(rows: List<String>) = renderer.viewportPosition(destination, rows)
         override fun restoreViewport(rows: List<String>, index: Int, offset: Int) {
             if (routes.current == destination) renderer.restoreViewport(destination, rows, index, offset) {
@@ -159,7 +174,8 @@ class MainActivity : ComponentActivity() {
         resultHost = NativeScreenResultHost(activityResultRegistry, routes,
             savedInstanceState?.getStringArrayList(STATE_REQUESTS), ::owner)
         val feedbackHost = FrameLayout(this)
-        renderer = NativeReverbWindow(this, root, blobBinding, feedbackHost = feedbackHost) { id, value ->
+        renderer = NativeReverbWindow(this, root, blobBinding, feedbackHost = feedbackHost,
+            admitsLibraryBodyDismiss = ::admitsLibraryBodyDismiss, didDismissLibrary = ::dismissLibraryFromBody) { id, value ->
             dispatchNativeAction(id, value)
         }
         motion.admitsHomeOrigin = ::canRevealHomePanel
@@ -375,9 +391,10 @@ class MainActivity : ComponentActivity() {
             "library" -> NativeLibraryScreen(host).also { library ->
                 librarySelectionBack = NativeLibraryDetailBack(library::currentSelectionBack,
                     renderer::librarySelectionBackFrame, library::commitSelectionBack,
-                    library::cancelSelectionBack, animateHardwareBack = true)
+                    library::cancelSelectionBack)
                 libraryDetailBack = NativeLibraryDetailBack(library::currentDetailBack, renderer::libraryDetailBackFrame,
-                    library::commitDetailBack, library::cancelDetailBack)
+                    library::commitDetailBack, library::cancelDetailBack,
+                    admitsHardwareBack = library::hasAttachedDetailForBack, isCurrent = library::isCurrentDetailBack)
             }
             "incidents" -> NativeIncidentsScreen(host, incidentHistory)
             "onboarding" -> NativeOnboardingScreen(host).also { screen ->
@@ -398,6 +415,8 @@ class MainActivity : ComponentActivity() {
 
     private inline fun changeRoute(animate: Boolean = true, change: () -> Boolean) {
         val previous = routes.current
+        val settingsPosition = (owners["settings"] as? NativeSettingsScreen)?.readingPositionState()
+            ?: NativeSettingsScreen.readingPositionState(pendingState.getBundle("settings"))
         if (!change()) return
         retireBackGestures()
         if (animate) motion.changed(previous, routes.current)
@@ -414,6 +433,7 @@ class MainActivity : ComponentActivity() {
         }
         owners.keys.filterNot { it in retained }.forEach { owners.remove(it)?.close() }
         pendingState.keySet().filterNot { it in retained }.forEach(pendingState::remove)
+        if ("settings" !in retained && settingsPosition != null) pendingState.putBundle("settings", settingsPosition)
         if (routes.current == "home") {
             coveredHomeRange = null
             renderer.clearCoveredHomeRangePreview()
@@ -463,6 +483,18 @@ class MainActivity : ComponentActivity() {
     internal fun nativeLibraryViewport(): android.view.View? =
         if (nativeScreenRoute() == "library") renderer.libraryViewport else null
 
+    private fun admitsLibraryBodyDismiss(): Boolean {
+        val page = presented ?: return false
+        return started && !closed && !isFinishing && routes.current == "library" && !motion.moving &&
+            trackedPanel == null && libraryDetailBack?.handlingBack != true && librarySelectionBack?.handlingBack != true &&
+            page.sheet == null && page.anchoredMenu == null &&
+            (owners["library"] as? NativeLibraryScreen)?.admitsBodyDismiss() == true
+    }
+
+    private fun dismissLibraryFromBody() {
+        if (admitsLibraryBodyDismiss()) changeRoute(change = routes::back)
+    }
+
     internal fun dispatchNativeAction(id: String, value: String): Boolean {
         if (!started || closed || isFinishing || motion.moving) return false
         val page = presented ?: return false
@@ -484,9 +516,20 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (page.items.none { it.id == id && it.enabled }) return false
-        if (id == "nav:back") {
-            if (routes.current == "settings" && !window.decorView.hasWindowFocus()) return false
-            onBackPressedDispatcher.onBackPressed()
+        if (routes.current == "library" && id.startsWith("nav:") &&
+            (!admitsLibraryBodyDismiss() || !(owner() as NativeLibraryScreen).admitsToolbarDismiss())) return false
+        if (id == "nav:back" || (routes.current == "incidents" && id == "back")) {
+            when (routes.current) {
+                "library", "incidents", "settings" -> {
+                    if (!window.decorView.hasWindowFocus() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        return false
+                    }
+                    // An accepted toolbar click changes its owner before Android can revoke a gesture.
+                    if (routes.current == "library" || !owner().back()) changeRoute(change = routes::back)
+                    else requestRender()
+                }
+                else -> onBackPressedDispatcher.onBackPressed()
+            }
             return true
         }
         val screen = owner()
@@ -536,7 +579,7 @@ class MainActivity : ComponentActivity() {
         if (!::renderer.isInitialized) return
         val inactive = !started || closed
         renderer.setControlsSuppressed(inactive || presented == null || motion.moving)
-        val logicalRoute = if (motion.closingToHome) "home" else routes.current
+        val logicalRoute = if (routes.current == "library" && motion.closingToHome) "home" else routes.current
         val placement = motion.feedbackRoute(logicalRoute)
         val undoVisible = logicalRoute == "library" && placement != "incidents" &&
             (owners["library"] as? NativeLibraryScreen)?.showsUndo == true

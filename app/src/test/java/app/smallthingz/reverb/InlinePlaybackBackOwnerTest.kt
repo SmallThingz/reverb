@@ -33,7 +33,7 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
         expectStart(b)
         outgoing.end()
         assertSame(incoming, detail)
-        press()
+        pressAttachedDetailBack()
         assertNull(detail)
         noStart()
     }
@@ -61,7 +61,7 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
         assertNotSame(original, reopened)
         outgoing.end()
         assertSame(reopened, detail)
-        press()
+        pressAttachedDetailBack()
         assertNull(detail)
         noStart()
     }
@@ -86,7 +86,7 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
         assertNotSame(original, reopened)
         assertSame(reopened, detail)
         assertTrue(reopened.trimming)
-        press()
+        pressAttachedDetailBack()
         assertSame(reopened, detail)
         assertFalse(reopened.trimming)
         noStart()
