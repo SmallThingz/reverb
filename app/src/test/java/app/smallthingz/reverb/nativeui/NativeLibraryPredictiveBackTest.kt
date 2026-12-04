@@ -101,6 +101,36 @@ class NativeLibraryPredictiveBackTest {
         assertNull(animator)
     }
 
+    @Test fun restartedGestureAtRawEndpointRemainsFiniteAndCommitFinishes() = library {
+        gesture(.6f)
+        val held = pose
+        assertEquals(1f - .6f, held, 0f)
+        motion.cancelBack()
+        val rollback = checkNotNull(animator)
+
+        startBack(raw = 1f)
+        motion.progressBack(1f)
+        assertTrue(pose.isFinite())
+        assertEquals(held, pose, 0f)
+        assertFalse(rollback.isRunning)
+        assertNull(animator)
+
+        var commits = 0
+        assertTrue(commitBack { commits++ })
+        assertTrue(motion.closingToHome)
+        assertEquals(held, pose, 0f)
+        frame(.5f)
+        assertTrue(pose > 0f && pose < held)
+        assertEquals(0, commits)
+        assertEquals(listOf("home", "library"), routes.snapshot())
+        settle()
+        assertEquals(0f, pose, 0f)
+        assertEquals(1, commits)
+        assertEquals(listOf("home"), routes.snapshot())
+        assertFalse(motion.moving)
+        assertNull(animator)
+    }
+
     @Test fun repeatedCancelAndRestartAtRawEndpointsLeaveOnlyTheNewestOwner() = library {
         gesture(.8f)
         for (raw in listOf(0f, .4f, 1f)) {
