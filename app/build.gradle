@@ -27,6 +27,30 @@ def releaseSigningReady =
         releaseKeyAlias &&
         releaseKeyPassword
 
+def componentRoot = rootProject.file('native-components')
+def componentAndroid = new File(componentRoot, 'platform/android')
+def hostComponentsDir = layout.buildDirectory.dir('native-components/host')
+def hostSdkDir = androidComponents.sdkComponents.sdkDirectory
+def hostRustToolchain = 'nightly-2025-11-01'
+def buildHostComponents = tasks.register('buildHostComponentJni', Exec) {
+    def builder = rootProject.file('scripts/build-host-components.sh')
+    def out = hostComponentsDir.get().asFile
+    inputs.files builder, rootProject.file('scripts/build-host-range-playhead.sh'), file('src/main/cpp/reverb_range_playhead_jni.c')
+    inputs.files(fileTree('src/main/rust/range-playhead') { include 'Cargo.toml', 'Cargo.lock', 'src/**/*.rs' })
+    inputs.files(fileTree(componentRoot) {
+        include 'Cargo.toml', 'Cargo.lock', 'platform/common/**/*.rs', 'platform/common/include/*.h',
+            'platform/android/CMakeLists.txt', 'platform/android/inspection.cpp', 'app/reverb/common/**/*.rs'
+    })
+    inputs.property 'rustToolchain', hostRustToolchain
+    inputs.property 'host', "${System.getProperty('os.name')}-${System.getProperty('os.arch')}"
+    inputs.property 'jdk', System.getProperty('java.home')
+    outputs.files(['smallthingz_native_ui', 'smallthingz_inspection_jni', 'reverb_range_playhead_jni'].collect {
+        new File(out, "lib/${System.mapLibraryName(it)}")
+    })
+    commandLine 'bash', builder, componentRoot, out, hostSdkDir.get().file('cmake/3.22.1/bin/cmake').asFile,
+        System.getProperty('java.home'), hostRustToolchain
+}
+
 android {
     namespace = 'app.smallthingz.reverb'
     compileSdk = 37
@@ -70,6 +94,7 @@ android {
             shrinkResources = true
             proguardFile file('proguard.cfg')
             proguardFile getDefaultProguardFile('proguard-android-optimize.txt')
+            proguardFile new File(componentAndroid, 'consumer-rules.pro')
             if (releaseSigningReady) {
                 signingConfig signingConfigs.release
             }
@@ -83,6 +108,7 @@ android {
         compose = gradle.ext.has('reverbReliabilityEnabled') && gradle.ext.reverbReliabilityEnabled
     }
     sourceSets {
+        main.java.srcDir componentAndroid
         // Never combine these two legacy wire-name readers with the QA Compose runtime.
         debug.java.srcDir 'src/nativeCompatibility/java'
         release.java.srcDir 'src/nativeCompatibility/java'
@@ -103,6 +129,10 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all {
+            dependsOn buildHostComponents
+            inputs.files(buildHostComponents)
+            def hostLibs = hostComponentsDir.get().dir('lib').asFile.absolutePath
+            systemProperty 'java.library.path', hostLibs + File.pathSeparator + System.getProperty('java.library.path')
             // Host I/O fixtures inspect owned file/channel descriptors on modular JDKs.
             jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED',
                 '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED'
