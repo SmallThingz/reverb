@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "path": "native-ui",
-  "bundle": "third_party/native-ui.bundle",
-  "commit": "c337da027e385bfa3d42523c822d0a35b3f414a0",
-  "bundle_sha256": "379b36b492ba978e57052c1888bbc5340b5d4a7f561c7996d081e7af6cbb2d4c"
-}

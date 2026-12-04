@@ -1,6 +1,6 @@
 [submodule "native-ui"]
 	path = native-ui
-	url = https://github.com/SmallThingz/kotlin-ui.git
+	url = https://github.com/SmallThingz/native-ui.git
 [submodule "native-components"]
 	path = native-components
 	url = https://github.com/SmallThingz/native-ui-components.git

@@ -6,8 +6,8 @@ that exact failure for 0.1.1, followed by a separate dependency-metadata rejecti
 ## Local candidate preparation
 
 Reverb `0.1.4` (version code 11) is in preparation for a stable release.
-Before committing the candidate, finalize the exact native UI commit pin and
-the matching bootstrap bundle and manifest.
+Before committing the candidate, finalize the Rust gitlinks for `native-ui` and
+`native-components` and verify both commits are available upstream.
 Keep the candidate untagged during local preparation. From two clean checkouts of
 the same candidate commit, build unsigned release APKs with the pinned toolchain
 and build caches disabled. Compare their bytes. For a private signature check,
@@ -71,14 +71,16 @@ that same Android configuration instead of maintaining a second version constant
 
 Stable `0.1.3` uses code 10. The unpublished `0.1.3-rc5` used code 9.
 F-Droid uses app release tags only to discover released Reverb versions. The
-`0.1.4` recipe uses `submodules: true`, so Git checks out `native-ui` at the
-exact commit SHA recorded in the app's gitlink. A recursive fetch can also
+`0.1.4` recipe uses `submodules: true`, so Git checks out each submodule at the
+commit recorded in its gitlink. A recursive fetch can also
 request earlier pins in the update range. Before the server fetch, audit that
 each referenced child commit remains reachable from the child remote's
 preserved `main` history.
 
-Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` from
-the candidate checkout. For 0.1.4, the current published F-Droid baseline is
+Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` for
+historical `native-ui` pins within a single upstream repository. For ranges
+that cross a repository change, audit each pin against its corresponding upstream.
+Audit `native-components` separately. For 0.1.4, the current published F-Droid baseline is
 0.1.3-rc4 (version code 8). Use its Git tag for the first argument.
 
 ```sh

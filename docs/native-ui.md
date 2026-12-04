@@ -17,36 +17,23 @@ The compatibility reference is released **v0.1.2**, commit `3e16f8ddb78dca15df4b
 
 Reuse is ordinary Kotlin construction and direct binding. `environment.paragraph(...)` returns the actual paragraph View; `ReverbGroupLayout.addRow(...)` attaches actual child Views. App-specific shapes, icon paths, indications, switches, buttons, viewports and sheets live in `nativeui/`. Procedural grain generation, its process cache and the native noise Drawable live in `smallthingz.ui.graphics`; Reverb keeps only small source-compatible aliases. There is no separate UI-description tree to interpret or reconcile.
 
-The reusable primitives and inline construction DSL live in the independent
-`kotlin-ui` Git repository. Reverb pins its commit as a Git submodule while keeping
-the Gradle project name `:native-ui` and namespace `smallthingz.ui`.
-`third_party/native-ui.json` binds that commit and the SHA-256 of the accompanying
-compact Git bundle. The upstream locator is
-`https://github.com/SmallThingz/kotlin-ui.git`; an absolute sibling path is not needed.
+## Initialize the Rust UI sources
 
-After a plain clone, or in a fresh CI checkout or source archive, run:
+Reverb pins `native-ui` (SmallThingz/native-ui) and `native-components`
+(SmallThingz/native-ui-components) through Git submodule entries. After a plain
+clone or in CI, initialize them from the Reverb checkout with:
 
 ```sh
 python3 scripts/bootstrap-native-ui.py
-./gradlew :app:assembleDebug
 ```
 
-The bootstrap verifies the bundle and the parent gitlink (when Git metadata is
-present), checks out the pinned commit offline, and preserves conflicting or dirty
-library work by refusing to replace it. `--check` verifies an existing checkout.
-It writes no global Git configuration. Ordinary Gradle development builds do not
-reject intentional library edits; source/release qualification pins the exact tree
-separately. The library's own wrapper supports independent builds and tests; when
-included in Reverb it inherits the existing Android/Kotlin toolchain classloader.
-Standard recursive clones and `git submodule update --init` use the upstream
-network locator. The bootstrap always restores from the verified offline bundle,
-then configures newly restored checkouts with that upstream origin; it preserves
-existing local remote overrides.
+The script checks both pins in the parent index before initializing missing
+checkouts from their configured remotes. Resolve local changes, conflicting
+paths or a different checked-out revision before retrying. A recursive clone
+can be verified with `python3 scripts/bootstrap-native-ui.py --check`.
 
-To update the library, commit its change in the independent repository, export a
-full bundle containing that commit, update the bundle checksum and commit in the
-pin file, and stage the matching `native-ui` gitlink in Reverb. Keep all four inputs
-together, and ensure the pinned commit is available from the upstream repository.
+To update either dependency, make the new commit available upstream, check it
+out in the submodule, stage the corresponding gitlink in Reverb and run the check.
 
 ## Window services and input
 

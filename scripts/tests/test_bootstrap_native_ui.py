@@ -1,6 +1,6 @@
-"""Offline integration tests for the committed native-ui bundle and bootstrap."""
+"""Offline integration tests for the two pinned Rust submodules."""
 import json
-import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,202 +10,107 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MODULES = ('native-ui', 'native-components')
 
 
 class NativeUiBootstrapTest(unittest.TestCase):
     def setUp(self):
-        scratch = ROOT / '.tmp'
-        scratch.mkdir(exist_ok=True)
-        self.temporary = tempfile.TemporaryDirectory(prefix='native-ui-bootstrap-test-', dir=scratch)
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.pin = json.loads((ROOT / 'third_party/native-ui.json').read_text())
-
-    def test_repository_gitlink_matches_offline_pin(self):
-        # Fixture repositories below use the JSON pin, so they cannot detect a
-        # real submodule update that forgot to refresh the source-archive bundle.
-        if not (ROOT / '.git').exists():
-            self.skipTest('Source archive has no Git index')
-        entry = self.git(ROOT, 'ls-files', '--stage', '--', 'native-ui')
-        self.assertEqual(f'160000 {self.pin["commit"]} 0\tnative-ui', entry,
-                         'Refresh the offline bundle and pin with the gitlink')
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / 'project'
+        (self.root / 'scripts').mkdir(parents=True)
+        shutil.copy(ROOT / 'scripts/bootstrap-native-ui.py', self.root / 'scripts')
+        shutil.copy(ROOT / '.gitmodules', self.root)
+        self.git(self.root, 'init', '-q')
+        self.pins = {}
+        for name in MODULES:
+            source = self.root.parent / name
+            source.mkdir()
+            self.git(source, 'init', '-q')
+            for version in ('pinned', 'newer'):
+                (source / 'version').write_text(version)
+                self.git(source, 'add', 'version')
+                self.git(source, '-c', 'user.name=test', '-c', 'user.email=test@localhost',
+                         'commit', '-qm', version)
+            pin = self.git(source, 'rev-parse', 'HEAD^')
+            self.pins[name] = pin
+            self.git(self.root, 'update-index', '--add', '--cacheinfo', f'160000,{pin},{name}')
+            self.git(self.root, 'config', f'submodule.{name}.url', str(source))
+        self.git(self.root, 'add', 'scripts', '.gitmodules')
+        self.git(self.root, '-c', 'user.name=test', '-c', 'user.email=test@localhost',
+                 'commit', '-qm', 'candidate')
 
     def git(self, root, *args):
-        result = subprocess.run(['git', *args], cwd=root, text=True, capture_output=True)
-        self.assertEqual(0, result.returncode, result.stderr)
-        return result.stdout.strip()
+        return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
-    def project(self, name='project', repository=False):
-        root = self.root / name
-        (root / 'scripts').mkdir(parents=True)
-        (root / 'third_party').mkdir()
-        for name in ['scripts/bootstrap-native-ui.py', 'third_party/native-ui.json',
-                     'third_party/native-ui.bundle', '.gitmodules']:
-            shutil.copyfile(ROOT / name, root / name)
-        if repository:
-            self.git(root, 'init', '--quiet')
-            self.git(root, 'add', '.')
-            self.git(root, 'update-index', '--add', '--cacheinfo',
-                     f'160000,{self.pin["commit"]},native-ui')
-            self.git(root, '-c', 'user.name=Bootstrap test', '-c',
-                     'user.email=bootstrap-test@example.invalid', 'commit', '--quiet', '-m', 'fixture')
-        return root
-
-    def bootstrap(self, root, *args, success=True):
+    def bootstrap(self, *args, error=None):
         result = subprocess.run([sys.executable, 'scripts/bootstrap-native-ui.py', *args],
-                                cwd=root, text=True, capture_output=True)
-        if success:
-            self.assertEqual(0, result.returncode, result.stderr)
-            receipt = json.loads(result.stdout)
-            self.assertEqual(self.pin['commit'], receipt['commit'])
-            return receipt
-        self.assertNotEqual(0, result.returncode, result.stdout)
-        self.assertNotIn('Traceback', result.stderr)
-        return result.stderr
+                                cwd=self.root, text=True, capture_output=True,
+                                env={**os.environ, 'GIT_ALLOW_PROTOCOL': 'file'})
+        if error:
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn(error, result.stderr)
+            return
+        self.assertEqual(0, result.returncode, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(self.pins, receipt['commits'])
+        return receipt['initialized']
 
-    def test_plain_clone_initializes_exact_detached_gitlink(self):
-        source = self.project('source', repository=True)
-        clone = self.root / 'clone'
-        self.git(self.root, 'clone', '--quiet', str(source), str(clone))
-        receipt = self.bootstrap(clone)
-        self.assertTrue(receipt['initialized'])
-        self.assertTrue(receipt['parent_gitlink_verified'])
-        self.assertEqual('HEAD', self.git(clone / 'native-ui', 'rev-parse', '--abbrev-ref', 'HEAD'))
-        self.assertEqual('', self.git(clone, 'status', '--porcelain'))
-        self.assertFalse(self.bootstrap(clone, '--check')['initialized'])
-        remote = 'https://github.com/SmallThingz/kotlin-ui.git'
-        self.assertEqual(remote, self.git(clone, 'config', '--local', '--get',
-                                         'submodule.native-ui.url'))
-        self.assertEqual(remote, self.git(clone / 'native-ui', 'remote', 'get-url', 'origin'))
+    def test_clean_missing_checkouts(self):
+        self.bootstrap('--check', error='missing')
+        self.assertFalse(any((self.root / name).exists() for name in MODULES))
+        self.assertEqual(list(MODULES), self.bootstrap())
+        for name, pin in self.pins.items():
+            self.assertEqual(pin, self.git(self.root / name, 'rev-parse', 'HEAD'))
+            self.assertEqual('HEAD', self.git(self.root / name, 'rev-parse', '--abbrev-ref', 'HEAD'))
+        self.assertEqual([], self.bootstrap('--check'))
+        self.assertEqual([], self.bootstrap())
+        self.assertEqual('', self.git(self.root, 'status', '--porcelain'))
 
-    def test_existing_local_remote_overrides_are_preserved(self):
-        root = self.project(repository=True)
-        self.bootstrap(root)
-        parent_remote = 'https://example.invalid/parent-override.git'
-        child_remote = 'https://example.invalid/library-override.git'
-        self.git(root, 'config', '--local', 'submodule.native-ui.url', parent_remote)
-        self.git(root / 'native-ui', 'remote', 'set-url', 'origin', child_remote)
-        self.bootstrap(root)
-        self.bootstrap(root, '--check')
-        self.assertEqual(parent_remote, self.git(root, 'config', '--local', '--get',
-                                                'submodule.native-ui.url'))
-        self.assertEqual(child_remote, self.git(root / 'native-ui', 'remote', 'get-url', 'origin'))
+    def test_dirty_checkout_preserved_with_sibling_missing(self):
+        self.bootstrap()
+        for name, sibling in (MODULES, MODULES[::-1]):
+            self.git(self.root, 'submodule', 'deinit', '--', sibling)
+            for filename in ('version', 'untracked'):
+                with self.subTest(name=name, filename=filename):
+                    path = self.root / name / filename
+                    path.write_text('local work')
+                    self.bootstrap(error=f'{name} contains local changes')
+                    self.assertEqual('local work', path.read_text())
+                    self.assertFalse((self.root / sibling / '.git').exists())
+                    if filename == 'version':
+                        self.git(path.parent, 'restore', filename)
+                    else:
+                        path.unlink()
+            self.assertEqual([sibling], self.bootstrap())
 
-    def test_source_archive_initializes_without_parent_git(self):
-        root = self.project()
-        self.assertFalse(self.bootstrap(root)['parent_gitlink_verified'])
-        self.assertFalse(self.bootstrap(root)['initialized'])
-        self.assertEqual('https://github.com/SmallThingz/kotlin-ui.git',
-                         self.git(root / 'native-ui', 'remote', 'get-url', 'origin'))
+    def test_wrong_commit_preserved(self):
+        self.bootstrap()
+        child = self.root / MODULES[1]
+        self.git(child, 'checkout', '-q', '--detach', 'origin/HEAD')
+        wrong = self.git(child, 'rev-parse', 'HEAD')
+        self.bootstrap(error='another commit')
+        self.assertEqual(wrong, self.git(child, 'rev-parse', 'HEAD'))
 
-    def test_ignored_build_cache_does_not_block(self):
-        root = self.project()
-        self.bootstrap(root)
-        cache = root / 'native-ui/build/preserved.txt'
-        cache.parent.mkdir()
-        cache.write_text('owned build cache')
-        self.bootstrap(root, '--check')
-        self.assertEqual('owned build cache', cache.read_text())
-
-    def test_dirty_checkout_is_preserved(self):
-        for filename in ['README.md', 'untracked-work.txt']:
-            with self.subTest(filename=filename):
-                root = self.project(filename.replace('.', '-'))
-                self.bootstrap(root)
-                changed = root / 'native-ui' / filename
-                changed.write_text('local library work')
-                self.assertIn('local changes', self.bootstrap(root, success=False))
-                self.assertEqual('local library work', changed.read_text())
-
-    def test_conflicting_directory_is_preserved(self):
-        root = self.project(repository=True)
-        child = root / 'native-ui'
+    def test_conflicting_path_preserved(self):
+        child = self.root / MODULES[1]
         child.mkdir()
-        sentinel = child / 'local.txt'
-        sentinel.write_text('do not replace')
-        self.bootstrap(root, success=False)
-        self.assertEqual('do not replace', sentinel.read_text())
-        self.assertFalse((child / '.git').exists())
+        sentinel = child / 'local'
+        sentinel.touch()
+        self.bootstrap(error='independent Git checkout')
+        self.assertTrue(sentinel.exists())
+        self.assertFalse((self.root / MODULES[0]).exists())
 
-    def test_wrong_commit_is_preserved(self):
-        root = self.project()
-        self.bootstrap(root)
-        child = root / 'native-ui'
-        previous = self.git(child, 'rev-parse', 'HEAD^')
-        self.git(child, 'checkout', '--quiet', '--detach', previous)
-        self.assertIn('another commit', self.bootstrap(root, success=False))
-        self.assertEqual(previous, self.git(child, 'rev-parse', 'HEAD'))
+    def test_symlink_preserved(self):
+        child = self.root / MODULES[1]
+        child.symlink_to(self.root.parent / MODULES[1])
+        self.bootstrap(error='symlink')
+        self.assertTrue(child.is_symlink())
 
-    def test_bundle_digest_mismatch_cannot_initialize(self):
-        root = self.project()
-        bundle = root / 'third_party/native-ui.bundle'
-        with bundle.open('ab') as stream:
-            stream.write(b'changed')
-        self.assertIn('digest mismatch', self.bootstrap(root, success=False))
-        self.assertFalse((root / 'native-ui').exists())
-
-    def bundle_fixture(self, root, incremental=False):
-        source = self.root / 'bundle-source'
-        source.mkdir()
-        self.git(source, 'init', '--quiet')
-        for value in ['base', 'next']:
-            (source / 'value.txt').write_text(value)
-            self.git(source, 'add', '.')
-            self.git(source, '-c', 'user.name=Bootstrap test', '-c',
-                     'user.email=bootstrap-test@example.invalid', 'commit', '--quiet', '-m', value)
-        bundle = root / 'third_party/native-ui.bundle'
-        bundle.unlink()
-        revisions = ['HEAD', '^HEAD^'] if incremental else ['HEAD']
-        self.git(source, 'bundle', 'create', str(bundle), *revisions)
-        return self.git(source, 'rev-parse', 'HEAD'), hashlib.sha256(bundle.read_bytes()).hexdigest()
-
-    def test_rehashed_bundle_must_advertise_pinned_commit(self):
-        root = self.project()
-        _, checksum = self.bundle_fixture(root)
-        (root / 'third_party/native-ui.json').write_text(json.dumps(
-            {**self.pin, 'bundle_sha256': checksum}))
-        self.assertIn('not advertised', self.bootstrap(root, success=False))
-        self.assertFalse((root / 'native-ui').exists())
-        self.assertEqual([], list(root.glob('.native-ui-bootstrap-*')))
-
-    def test_incremental_bundle_without_prerequisites_preserves_destination(self):
-        root = self.project()
-        commit, checksum = self.bundle_fixture(root, incremental=True)
-        (root / 'third_party/native-ui.json').write_text(json.dumps(
-            {**self.pin, 'commit': commit, 'bundle_sha256': checksum}))
-        child = root / 'native-ui'
-        child.mkdir()
-        identity = child.stat().st_ino
-        self.assertIn('prerequisite', self.bootstrap(root, success=False))
-        self.assertEqual(identity, child.stat().st_ino)
-        self.assertEqual([], list(child.iterdir()))
-        self.assertEqual([], list(root.glob('.native-ui-bootstrap-*')))
-
-    def test_parent_gitlink_mismatch_cannot_initialize(self):
-        root = self.project(repository=True)
-        self.git(root, 'update-index', '--cacheinfo', f'160000,{"1" * 40},native-ui')
-        self.assertIn('index entry', self.bootstrap(root, success=False))
-        self.assertFalse((root / 'native-ui').exists())
-
-    def test_malformed_pin_cannot_initialize(self):
-        root = self.project()
-        for value in [[], {**self.pin, 'commit': 1}]:
-            (root / 'third_party/native-ui.json').write_text(json.dumps(value))
-            self.bootstrap(root, success=False)
-            self.assertFalse((root / 'native-ui').exists())
-
-    def test_symlink_is_not_followed(self):
-        root = self.project()
-        target = self.root / 'existing'
-        target.mkdir()
-        (root / 'native-ui').symlink_to(target, target_is_directory=True)
-        self.assertIn('symlink', self.bootstrap(root, success=False))
-        self.assertEqual([], list(target.iterdir()))
-
-    def test_check_does_not_initialize(self):
-        root = self.project()
-        self.assertIn('missing', self.bootstrap(root, '--check', success=False))
-        self.assertFalse((root / 'native-ui').exists())
+    def test_missing_index_pin_blocks_initialization(self):
+        self.git(self.root, 'update-index', '--force-remove', MODULES[1])
+        self.bootstrap(error='staged Git submodule pin')
+        self.assertFalse((self.root / MODULES[0]).exists())
 
 
 if __name__ == '__main__':
