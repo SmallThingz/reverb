@@ -388,6 +388,35 @@ int main(void) {
             exact &= samples->result[frame * 2 + channel] == (float)values[4 - frame][channel];
     expect(exact, "reverse_is_exact_frame_reversal_with_channels_intact");
 
+    /* A six-frame input is shorter than both filter wings. Use distinct
+       endpoints so dropping or swapping either replicated wing is visible. */
+    for (int reverse = 0; reverse <= 1; ++reverse) {
+        reset_mock();
+        samples = (FakeArray *)invoke(&input, 1, 6, 2, reverse, 3, 2, 2.5, handle, checkpoint);
+        exact = samples != NULL && samples->length == 4;
+        const double cutoff = 0.9 / 2.5;
+        const int radius = (int)ceil(32.0 * 2.5 / 0.9);
+        for (int frame = 0; exact && frame < 2; ++frame) {
+            double position = frame * 2.5;
+            for (int channel = 0; channel < 2; ++channel) {
+                double sum = 0.0, weight_sum = 0.0;
+                for (int index = (int)position - radius; index <= (int)position + radius; ++index) {
+                    double coord = fabs((index - position) * cutoff) * 1024.0;
+                    if (coord >= 32768.0) continue;
+                    int bin = (int)coord;
+                    double weight = table_values[bin]
+                            + (table_values[bin + 1] - table_values[bin]) * (coord - bin);
+                    int source = index < 0 ? 0 : index > 5 ? 5 : index;
+                    sum += values[1 + (reverse ? 5 - source : source)][channel] * weight;
+                    weight_sum += weight;
+                }
+                exact &= samples->result[frame * 2 + channel] == (float)(sum / weight_sum);
+            }
+        }
+        expect(exact, reverse ? "short_reverse_prefix_clamps_both_fir_wings" :
+                                "short_forward_prefix_clamps_both_fir_wings");
+    }
+
     /* Single output position is the integer center; even length uses n/2. */
     reset_mock();
     output = invoke(&input, 1, 5, 2, JNI_FALSE, 1, 1, 1.0, handle, checkpoint);

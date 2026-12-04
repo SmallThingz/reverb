@@ -143,12 +143,10 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
         /* Prefix length never changes full-grain output geometry or source endpoint support. */
         double position = output_frames == 1 ? (double)(source_frames / 2) :
                 (double)frame * (double)(source_frames - 1) / (double)(output_frames - 1);
-        int base = (int)floor(position);
-        if (base < 0) base = 0;
-        if (base >= source_frames) base = source_frames - 1;
+        /* Admitted frame counts bound position to [0, source_frames - 1].
+           The integer numerator is at most 6912 squared, exactly representable. */
+        int base = (int)position;
         double fraction = position - base;
-        if (fraction < 0.0) fraction = 0.0;
-        if (fraction > 1.0) fraction = 1.0;
         if (radius == 0) {
             int second = base + 1 < source_frames ? base + 1 : source_frames - 1;
             for (int channel = 0; channel < channels; ++channel) {
@@ -169,17 +167,35 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
             }
             previous_fraction = fraction;
         }
-        double sums[SHUTTLE_MAX_CHANNELS] = {0.0, 0.0};
-        for (int tap = 0; tap < count; ++tap) {
-            int source = base + tap - radius;
-            if (source < 0) source = 0;
-            if (source >= source_frames) source = source_frames - 1;
-            double weight = scratch->weights[tap];
+        /* Clamp the two wings once per output frame. In the interior every
+           tap then advances by one source frame, without a bounds check. */
+        int first = base - radius;
+        int left = first < 0 ? -first : 0;
+        int right = source_frames - first;
+        if (right > count) right = count;
+        double sums[2] = {0.0, 0.0};
+        if (left > 0) {
             for (int channel = 0; channel < channels; ++channel) {
-                sums[channel] += read_pcm(scratch, source, channel, source_frames, channels, reverse) * weight;
+                float edge = read_pcm(scratch, 0, channel, source_frames, channels, reverse);
+                for (int tap = 0; tap < left; ++tap) sums[channel] += edge * scratch->weights[tap];
+            }
+        }
+        if (channels == 2) {
+            for (int tap = left; tap < right; ++tap) {
+                double weight = scratch->weights[tap];
+                sums[0] += read_pcm(scratch, first + tap, 0, source_frames, 2, reverse) * weight;
+                sums[1] += read_pcm(scratch, first + tap, 1, source_frames, 2, reverse) * weight;
+            }
+        } else {
+            for (int tap = left; tap < right; ++tap) {
+                sums[0] += read_pcm(scratch, first + tap, 0, source_frames, 1, reverse) * scratch->weights[tap];
             }
         }
         for (int channel = 0; channel < channels; ++channel) {
+            if (right < count) {
+                float edge = read_pcm(scratch, source_frames - 1, channel, source_frames, channels, reverse);
+                for (int tap = right; tap < count; ++tap) sums[channel] += edge * scratch->weights[tap];
+            }
             scratch->output[(frame - block_start) * channels + channel] = (float)(sums[channel] / weight_sum);
         }
     }
