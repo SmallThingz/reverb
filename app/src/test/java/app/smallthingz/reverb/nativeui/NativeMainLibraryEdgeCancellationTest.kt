@@ -121,6 +121,13 @@ class NativeMainLibraryEdgeCancellationTest {
         val thumb = Contact(7, 498f, 95f)
         f.event(MotionEvent.ACTION_DOWN, thumb); f.event(MotionEvent.ACTION_MOVE, thumb.copy(y = 390f))
         f.event(MotionEvent.ACTION_UP, thumb.copy(y = 390f))
+        // Thumb UP requests layout. The catalog applies its final Y in onLayout.
+        with(f.viewport) {
+            measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            layout(left, top, right, bottom)
+            assertFalse(hasPendingThumbPlacement)
+        }
         assertTrue(f.offset > 0); assertEquals(2, f.userScrolls); assertEquals("library", f.route)
     }
 }

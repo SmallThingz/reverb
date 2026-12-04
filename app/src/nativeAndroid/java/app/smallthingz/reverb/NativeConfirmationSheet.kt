@@ -31,10 +31,10 @@ internal data class NativeConfirmationSheet(
 /** Android routes an outside touch to cancel(). Ask the owner while this window still has focus. */
 @Keep
 internal class NativeConfirmationDialog(context: Context, theme: Int) : ComponentDialog(context, theme) {
-    var onFocusLost: (() -> Unit)? = null
+    var focusChanged: ((Boolean) -> Unit)? = null
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) onFocusLost?.invoke()
+        focusChanged?.invoke(hasFocus)
     }
     var requestAction: ((String) -> Unit)? = null
     var requestCancel: (() -> Unit)? = null
@@ -145,6 +145,36 @@ internal class NativeConfirmationWindow(
             animation.start()
         }
         window.requestAction = ::select
+        for (i in 0 until footer.childCount) {
+            val button = footer.getChildAt(i)
+            val ripple = button.background as? android.graphics.drawable.RippleDrawable ?: continue
+            val shape = ripple.getDrawable(0) as? android.graphics.drawable.GradientDrawable ?: continue
+            val corners = shape.cornerRadii ?: continue
+            var rejected = false
+            button.setOnTouchListener { view, event ->
+                val x = event.x
+                val y = event.y
+                val left = x < view.width * .5f
+                val top = y < view.height * .5f
+                val corner = if (top) (if (left) 0 else 1) else (if (left) 3 else 2)
+                val r = minOf(corners[2 * corner], view.width * .5f, view.height * .5f)
+                val dx = r - (if (left) x else view.width - x)
+                val dy = r - (if (top) y else view.height - y)
+                val outside = dx > 0 && dy > 0 && dx * dx + dy * dy > r * r
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> rejected = outside
+                    android.view.MotionEvent.ACTION_UP -> if (!rejected && outside) {
+                        val cancel = android.view.MotionEvent.obtain(event)
+                        try {
+                            cancel.action = android.view.MotionEvent.ACTION_CANCEL
+                            view.onTouchEvent(cancel)
+                        } finally { cancel.recycle() }
+                        rejected = true
+                    }
+                }
+                rejected
+            }
+        }
         enableActions = {
             sheet.actions.forEachIndexed { index, item ->
                 footer.getChildAt(index).apply {
@@ -155,14 +185,16 @@ internal class NativeConfirmationWindow(
                 }
             }
         }
-        enableActions()
-        window.onFocusLost = {
-            exit?.let { animation ->
-                exit = null
-                animation.removeAllListeners()
-                animation.cancel()
-                decor.translationY = 0f
-                enableActions()
+        retireActions(window)
+        window.focusChanged = { focused ->
+            if (focused) enableActions() else {
+                exit?.let { animation ->
+                    exit = null
+                    animation.removeAllListeners()
+                    animation.cancel()
+                    decor.translationY = 0f
+                }
+                retireActions(window)
             }
         }
         val dismissible = sheet.admits(sheet.dismissId)
@@ -208,7 +240,7 @@ internal class NativeConfirmationWindow(
         }
         exit = null
         previous?.let(::retireActions)
-        previous?.onFocusLost = null
+        previous?.focusChanged = null
         previous?.requestAction = null
         previous?.requestCancel = null
         previous?.dismiss()

@@ -1,393 +1,332 @@
 package app.smallthingz.reverb.nativeui
 
-import android.app.Activity
 import android.app.Application
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Looper
-import android.os.SystemClock
-import android.view.Choreographer
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.Button
 import android.widget.FrameLayout
-import androidx.recyclerview.widget.LinearLayoutManager
-import app.smallthingz.reverb.InlinePlaybackRowOwner
-import app.smallthingz.reverb.LibraryListItem
-import app.smallthingz.reverb.LibraryListSnapshot
-import app.smallthingz.reverb.PendingSave
-import app.smallthingz.reverb.RecordingEntity
-import app.smallthingz.reverb.RecordingStorageType
-import app.smallthingz.reverb.SavePhase
+import app.smallthingz.reverb.*
 import java.time.Duration
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import smallthingz.ui.MotionDurationScale
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePointerPass
-import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
-import smallthingz.ui.input.phase.PhasePointerRoot
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.platform.AndroidUiFrameClock
-import smallthingz.ui.scroll.NativeScrollIndicatorStyle
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.unit.Density
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowSystemClock
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], qualifiers = "mdpi", application = Application::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-class NativeLibraryScrollIndicatorTest {
-    @Test fun overflowAndThemeRebindUseTheRetainedPhysicalRightViewport() = Fixture().use { f ->
-        val viewport = f.view.scrollView
-        viewport.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        f.place()
-        val light = f.light.palette.muted
-        val appearance = f.light.appearance
-        val defaultColumn = f.view.thumbColumn(checkNotNull(appearance.scrollIndicator))
-        assertFalse(viewport.scrollIndicatorPresentationActive)
-        assertFalse(f.view.hasColorInColumn(defaultColumn, light))
+/** The mounted window consumes real Library pages and the renderer's measured slot geometry. */
+internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
+    val library = LibraryScreenFixture(rowIo = Dispatchers.Main.immediate, describeLocation = { _, row -> row.id })
+    val activity = library.host.activity
+    val board = FrameLayout(activity)
+    private val outer = FrameLayout(activity)
+    val actions = mutableListOf<String>()
+    var route = "library"
+    var screen: NativeScreen = library.screen
+    val window = NativeReverbWindow(activity, board, NativeBlobBinding(activity)) { id, value ->
+        actions += id
+        if (id == "nav:back") route = "home" else screen.action(id, value)
+        true
+    }
+    val viewport get() = (if (route == "incidents") window.incidentsViewport else window.libraryViewport) as NativeCatalogScrollView
+    val touch = NativeMotionEvents(board::dispatchTouchEvent)
+    val slots get() = checkNotNull(library.page().libraryWindow).slots.map { it.id }
+    val position get() = checkNotNull(window.viewportPosition("library", slots)).toList()
 
-        val rows = List(20, f::recording)
-        f.submit(rows)
-        f.place()
-        assertTrue(viewport.scrollIndicatorPresentationActive)
-        assertEquals(View.LAYOUT_DIRECTION_RTL, viewport.layoutDirection)
-        assertTrue(viewport.canScrollVertically(1))
-        assertTrue(viewport.childCount in 1 until rows.size)
-        viewport.scrollBy(0, 1)
-        assertTrue(f.view.hasColorInColumn(defaultColumn, light))
-        assertFalse(f.view.hasColorInColumn(f.view.width - 1 - defaultColumn, light))
-
-        val anchor = NativeListSavedPosition(6, 17)
-        f.view.restorePosition(anchor)
-        f.place()
-        assertEquals(anchor, f.view.savePosition())
-        val rowId = rows[anchor.firstVisibleItemIndex].recording.id
-        val rowBounds = checkNotNull(f.view.attachedRecordingAnchor(rowId)).bounds()
-        val expectedViewportBounds = Rect(0, 0, 400, 500)
-        val expectedRowInsets = Rect(16, 0, 16, 0)
-        assertEquals(expectedViewportBounds, viewport.bounds())
-        assertEquals(expectedRowInsets, viewport.padding())
-        assertEquals(16, rowBounds.left)
-        assertEquals(384, rowBounds.right)
-        val adapter = checkNotNull(viewport.adapter)
-        val layoutManager = checkNotNull(viewport.layoutManager)
-        val onUserScroll = checkNotNull(viewport.sourceOnUserScroll)
-
-        val inset = checkNotNull(appearance.scrollIndicator).copy(rightInsetDp = 8f)
-        val dark = ReverbViewEnvironment.withTestAppearance(f.light.textDensity, f.light.sharedFontResolver,
-            ReverbPalette.fallback(true), appearance.copy(scrollIndicator = inset))
-        f.view.setEnvironment(dark)
-        f.place()
-        assertSame(viewport, f.view.scrollView)
-        assertSame(adapter, viewport.adapter)
-        assertSame(layoutManager, viewport.layoutManager)
-        assertSame(onUserScroll, viewport.sourceOnUserScroll)
-        assertTrue(viewport.isVerticalScrollBarEnabled)
-        assertEquals(expectedViewportBounds, viewport.bounds())
-        assertEquals(expectedRowInsets, viewport.padding())
-        assertEquals(anchor, f.view.savePosition())
-        assertEquals(rowBounds, checkNotNull(f.view.attachedRecordingAnchor(rowId)).bounds())
-        val reboundColumn = f.view.thumbColumn(inset)
-        viewport.scrollBy(0, 1)
-        assertTrue(f.view.hasColorInColumn(reboundColumn, dark.palette.muted))
-        assertFalse(f.view.hasColorInColumn(defaultColumn, dark.palette.muted))
-        assertFalse(f.view.hasColorInColumn(defaultColumn, light))
-
-        viewport.scrollBy(0, 31)
-        assertNotEquals(anchor, f.view.savePosition())
-        f.submit(rows, screenActive = false)
-        assertFalse(viewport.scrollIndicatorPresentationActive)
-        f.submit(rows)
-        assertTrue(viewport.scrollIndicatorPresentationActive)
-        f.view.clearListComposition()
-        f.place()
-        assertSame(viewport, f.view.scrollView)
-        assertFalse(viewport.scrollIndicatorPresentationActive)
-        assertEquals(0, adapter.itemCount)
-        assertFalse(viewport.canScrollVertically(1))
-        assertFalse(f.view.hasColorInColumn(reboundColumn, dark.palette.muted))
+    init {
+        outer.addView(board, FrameLayout.LayoutParams(400, 500))
+        activity.setContentView(outer)
+        library.catalog = List(count) { library.recording("Recording $it") }
+        library.start()
+        window.setStarted(true)
+        settle()
     }
 
-    @Test fun thumbEndPlacementSurvivesAPendingSavePrefixAndLiftBeforeLayout() {
-        for (prefixBeforeMove in listOf(false, true)) Fixture().use { f ->
-            val viewport = f.view.scrollView
-            val adapter = checkNotNull(viewport.adapter)
-            val layout = viewport.layoutManager as LinearLayoutManager
-            val finished = buildList<LibraryListItem> {
-                repeat(6) { day ->
-                    add(LibraryListItem.Header("Day $day"))
-                    repeat(5) { add(f.recording(day * 5 + it)) }
-                }
-            }
-            val original = LibraryListSnapshot.publish(emptyList(), emptyList(), finished)
-            val pending = PendingSave(id = "pending", displayName = "Pending save",
-                startedAtMillis = 1_700_000_000_000L, durationMillis = 1_000L, phase = SavePhase.QUEUED)
-            val prefix = listOf(LibraryListItem.Header("Pending saves"), LibraryListItem.Pending(pending))
-            val withPrefix = LibraryListSnapshot.publish(original, prefix, finished)
-            assertSame(original.finishedIdentity, withPrefix.finishedIdentity)
-            f.submit(original)
-            f.place()
-            val originalCount = adapter.itemCount
-            val top = NativeListSavedPosition(0, 0)
-            viewport.scrollBy(0, 1)
-            viewport.scrollBy(0, -1)
-            assertEquals(top, f.view.savePosition())
-            val style = checkNotNull(f.light.appearance.scrollIndicator)
-            assertTrue(f.view.hasColorInColumn(f.view.thumbColumn(style), f.light.palette.muted))
-            val start = Offset(viewport.width - viewport.paddingRight / 2f, style.minThumbHeightDp / 2f)
-            val end = Offset(start.x, viewport.height * 2f)
-            viewport.thumbChange(start, previouslyPressed = false)
-            assertTrue(viewport.isScrollIndicatorDragging)
+    fun render() { window.present(route, screen.page()) }
 
-            // Exercise an automatic top queued both after and before the user's jump.
-            if (prefixBeforeMove) f.submit(withPrefix)
-            viewport.thumbChange(end, previous = start)
-            assertTrue(viewport.hasPendingScrollIndicatorPlacement)
-            if (!prefixBeforeMove) f.submit(withPrefix)
-            assertEquals(originalCount + prefix.size, adapter.itemCount)
-            assertEquals(top, f.view.savePosition())
-            viewport.thumbChange(end, pressed = false)
-            assertFalse(viewport.isScrollIndicatorDragging)
-            assertTrue(viewport.hasPendingScrollIndicatorPlacement)
+    fun layout() {
+        fun exact(value: Int) = View.MeasureSpec.makeMeasureSpec(value, View.MeasureSpec.EXACTLY)
+        board.measure(exact(400), exact(500))
+        board.layout(0, 0, 400, 500)
+    }
 
-            f.place()
-
-            val last = checkNotNull(layout.findViewByPosition(adapter.itemCount - 1))
-            assertEquals(viewport.height - viewport.paddingBottom, layout.getDecoratedBottom(last))
-            assertFalse(viewport.canScrollVertically(1))
-            assertFalse(viewport.hasPendingScrollIndicatorPlacement)
+    fun settle() {
+        repeat(5) {
+            render()
+            layout()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(17))
         }
     }
 
-    @Test fun thumbUsesFinalYOnLiftBeforeLayout() = Fixture(routeThumbInput = true).use { f ->
-        val start = f.beginThumbDrag()
-        val viewport = f.view.scrollView
-        val middle = Offset(start.x, viewport.height / 2f)
-        val end = Offset(start.x, viewport.height - 1f)
-        f.touchThumb(MotionEvent.ACTION_MOVE, middle)
-        assertTrue(viewport.hasPendingScrollIndicatorPlacement)
-        f.place()
-        assertTrue(viewport.canScrollVertically(-1))
-        assertTrue(viewport.canScrollVertically(1))
-        assertFalse(viewport.hasPendingScrollIndicatorPlacement)
-
-        f.touchThumb(MotionEvent.ACTION_UP, end)
-        assertFalse(viewport.isScrollIndicatorDragging)
-        assertTrue("Only UP supplied the endpoint", viewport.hasPendingScrollIndicatorPlacement)
-        f.place()
-
-        val layout = viewport.layoutManager as LinearLayoutManager
-        val last = checkNotNull(layout.findViewByPosition(checkNotNull(viewport.adapter).itemCount - 1))
-        assertEquals(viewport.height - viewport.paddingBottom, layout.getDecoratedBottom(last))
-        assertFalse(viewport.canScrollVertically(1))
-        assertFalse(viewport.hasPendingScrollIndicatorPlacement)
+    fun children(root: View = board): Sequence<View> = sequence {
+        yield(root)
+        if (root is ViewGroup) for (i in 0 until root.childCount) yieldAll(children(root.getChildAt(i)))
     }
 
-    @Test fun thumbCancellationDiscardsDeferredPlacement() {
-        for (split in listOf(false, true)) Fixture(routeThumbInput = true).use { f ->
-            val start = f.beginThumbDrag()
-            val viewport = f.view.scrollView
-            val middle = Offset(start.x, viewport.height / 2f)
-            val end = Offset(start.x, viewport.height - 1f)
-            f.touchThumb(MotionEvent.ACTION_MOVE, middle)
-            assertTrue(viewport.hasPendingScrollIndicatorPlacement)
-            if (split) {
-                val other = Offset(viewport.width / 2f, middle.y)
-                f.touchThumb(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                    middle, other)
-                assertTrue(viewport.isScrollIndicatorDragging)
-                assertTrue(viewport.hasPendingScrollIndicatorPlacement)
-                f.touchThumb(MotionEvent.ACTION_POINTER_UP, end, other, flags = MotionEvent.FLAG_CANCELED)
-            } else {
-                f.touchThumb(MotionEvent.ACTION_CANCEL, end)
-            }
-            assertFalse(viewport.isScrollIndicatorDragging)
-            assertFalse(viewport.hasPendingScrollIndicatorPlacement)
-            f.place()
-            assertEquals(NativeListSavedPosition(0, 0), f.view.savePosition())
-            assertFalse(viewport.canScrollVertically(-1))
-            assertTrue(viewport.canScrollVertically(1))
-        }
+    fun bounds(child: View): Rect {
+        val origin = IntArray(2).also(board::getLocationInWindow)
+        val point = IntArray(2).also(child::getLocationInWindow)
+        val x = point[0] - origin[0]
+        val y = point[1] - origin[1]
+        return Rect(x, y, x + child.width, y + child.height)
     }
 
-    private fun Fixture.beginThumbDrag(): Offset {
-        submit(List(100, ::recording))
-        place()
-        val viewport = view.scrollView
-        viewport.scrollBy(0, 1)
-        viewport.scrollBy(0, -1)
-        assertEquals(NativeListSavedPosition(0, 0), view.savePosition())
-        assertTrue(viewport.canScrollVertically(1))
-        val style = checkNotNull(light.appearance.scrollIndicator)
-        assertTrue(view.hasColorInColumn(view.thumbColumn(style), light.palette.muted))
-        val start = Offset(viewport.width - viewport.paddingRight / 2f, style.minThumbHeightDp / 2f)
-        assertTrue(viewport.canStartScrollIndicatorDrag(start.x, start.y))
-        touchThumb(MotionEvent.ACTION_DOWN, start)
-        assertTrue(viewport.isScrollIndicatorDragging)
+    fun pixel(x: Int, y: Int): Int {
+        val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        return try {
+            board.draw(Canvas(bitmap).apply { translate(-x.toFloat(), -y.toFloat()) })
+            bitmap.getPixel(0, 0)
+        } finally { bitmap.recycle() }
+    }
+
+    fun fade() {
+        ShadowSystemClock.advanceBy(Duration.ofMillis(viewport.scrollBarDefaultDelayBeforeFade.toLong() +
+            ViewConfiguration.getScrollBarFadeDuration() + 1L))
+    }
+
+    fun wake() {
+        val y = viewport.scrollY
+        viewport.scrollBy(0, if (viewport.canScrollVertically(1)) 1 else -1)
+        viewport.scrollTo(0, y)
+    }
+
+    private val thumbColumn get() = viewport.width - (viewport.thumbRightInsetDp + 1.5f).toInt()
+
+    private fun column(x: Int): List<Int> {
+        val bitmap = Bitmap.createBitmap(1, board.height, Bitmap.Config.ARGB_8888)
+        return try {
+            board.draw(Canvas(bitmap).apply { translate(-x.toFloat(), 0f) })
+            List(board.height) { bitmap.getPixel(0, it) }
+        } finally { bitmap.recycle() }
+    }
+
+    fun assertNoThumb() {
+        val live = column(thumbColumn)
+        fade()
+        assertEquals(live, column(thumbColumn))
+        wake()
+        assertEquals(live, column(thumbColumn))
+    }
+
+    // Find the thumb from the difference between an awake and a faded frame at the same scrollY.
+    fun thumb(): Contact {
+        val x = thumbColumn
+        fade()
+        val before = column(x)
+        wake()
+        val after = column(x)
+        val ink = before.indices.filter { before[it] != after[it] }
+        check(ink.isNotEmpty()) { "Missing painted physical-right thumb at $x, scrollY=${viewport.scrollY}" }
+        return Contact(7, x.toFloat(), (ink.first() + ink.last()) / 2f)
+    }
+
+    fun begin(): Contact {
+        val start = thumb()
+        assertTrue(touch.event(MotionEvent.ACTION_DOWN, start))
+        assertTrue(viewport.isThumbDragging)
         return start
     }
 
-    @Test fun inlineInfoCanCreateAndRemoveOverflowInTheSameRow() = Fixture().use { f ->
-        val recording = f.recording(0)
-        val items = listOf(recording)
-        val id = recording.recording.id
-        f.submit(items)
-        f.settle()
-        val viewport = f.view.scrollView
-        val row = checkNotNull(f.view.attachedRecordingAnchor(id))
-        val column = f.view.thumbColumn(checkNotNull(f.light.appearance.scrollIndicator))
-        val color = f.light.palette.muted
-        assertFalse(viewport.canScrollVertically(1))
-        assertFalse(f.view.hasColorInColumn(column, color))
-
-        f.submit(items, infoId = id)
-        f.settle()
-        assertSame(row, f.view.attachedRecordingAnchor(id))
-        assertTrue(viewport.canScrollVertically(1))
-        viewport.scrollBy(0, 1)
-        assertTrue(f.view.hasColorInColumn(column, color))
-        checkNotNull(viewport.sourceOnUserScroll).invoke()
-        viewport.scrollBy(0, viewport.height)
-        assertTrue(viewport.canScrollVertically(-1))
-
-        f.submit(items)
-        f.settle()
-        assertSame(viewport, f.view.scrollView)
-        assertFalse(viewport.canScrollVertically(-1))
-        assertFalse(viewport.canScrollVertically(1))
-        assertFalse(f.view.hasColorInColumn(column, color))
-    }
-
-    private fun View.hasColorInColumn(x: Int, color: Int): Boolean {
-        val bitmap = Bitmap.createBitmap(1, height, Bitmap.Config.ARGB_8888)
+    override fun close() {
         try {
-            draw(Canvas(bitmap).apply { translate(-x.toFloat(), 0f) })
-            return (0 until height).any { bitmap.getPixel(0, it) == color }
-        } finally {
-            bitmap.recycle()
-        }
+            if (screen !== library.screen) screen.close()
+            window.close()
+        } finally { library.close() }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w400dp-h800dp-mdpi", application = Application::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeLibraryScrollIndicatorTest {
+    @Test fun overflowAndThemeRebindUseTheRetainedPhysicalRightViewport() = CatalogWindowFixture(0).use { f ->
+        f.board.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        f.settle()
+        val v = f.viewport
+        assertFalse(v.canScrollVertically(1))
+        f.assertNoThumb()
+        f.library.catalog = List(80) { f.library.recording("Recording $it") }
+        f.library.tap("library.refresh")
+        f.settle()
+        assertTrue(v.canScrollVertically(1))
+        assertEquals(View.LAYOUT_DIRECTION_RTL, v.layoutDirection)
+        val thumb = f.thumb()
+        val right = thumb.x.toInt()
+        val y = thumb.y.toInt()
+        val left = v.width - 1 - right
+        val lit = f.pixel(right, y)
+        val opposite = f.pixel(left, y)
+        f.fade()
+        assertNotEquals(lit, f.pixel(right, y))
+        assertEquals(opposite, f.pixel(left, y))
+        val faded = f.pixel(right, y)
+        f.touch.event(MotionEvent.ACTION_DOWN, thumb)
+        assertFalse(v.isThumbDragging)
+        f.touch.event(MotionEvent.ACTION_CANCEL, thumb)
+        f.wake()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(v.scrollBarDefaultDelayBeforeFade.toLong() +
+            ViewConfiguration.getScrollBarFadeDuration() / 2))
+        val midpoint = f.pixel(right, y)
+        assertNotEquals(lit, midpoint)
+        assertNotEquals(faded, midpoint)
+
+        val anchor = listOf(6, 17)
+        f.window.restoreViewport("library", f.slots, anchor[0], anchor[1])
+        f.settle()
+        assertEquals(anchor, f.position)
+        val rows = f.children().filterIsInstance<Button>().filter { it.text.startsWith("Recording ") }.toList()
+        assertTrue(rows.size in 1 until f.library.catalog.size)
+        val row = rows.first { f.bounds(it).centerY() in 0 until v.height }
+        val bounds = f.bounds(row)
+        assertEquals(Rect(0, 0, 400, 500), f.bounds(v))
+        assertEquals(16, bounds.left)
+        assertEquals(384, bounds.right)
+        val listener = checkNotNull(v.onUserScroll)
+        v.thumbRightInsetDp = 8f
+        f.window.setDark(true)
+        f.settle()
+        assertSame(v, f.viewport)
+        assertSame(listener, v.onUserScroll)
+        assertTrue(v.darkThumb)
+        assertEquals(8f, v.thumbRightInsetDp, 0f)
+        assertEquals(anchor, f.position)
+        assertSame(row, f.children().single { it === row })
+        assertEquals(bounds, f.bounds(row))
+        val dark = f.thumb()
+        assertTrue(dark.x < right)
+        val darkInk = f.pixel(dark.x.toInt(), dark.y.toInt())
+        val oldColumn = f.pixel(right, dark.y.toInt())
+        f.fade()
+        assertNotEquals(darkInk, f.pixel(dark.x.toInt(), dark.y.toInt()))
+        assertEquals(oldColumn, f.pixel(right, dark.y.toInt()))
+
+        v.scrollBy(0, 31)
+        assertNotEquals(anchor, f.position)
+        f.window.present("home", NativePage("", emptyList()))
+        assertFalse(v.catalogThumb)
+        f.settle()
+        assertTrue(f.viewport.catalogThumb)
+        f.library.catalog = emptyList()
+        f.library.tap("library.refresh")
+        f.settle()
+        assertSame(v, f.viewport)
+        assertTrue(f.slots.none { it.endsWith(".open") })
+        assertFalse(v.canScrollVertically(1))
+        assertFalse(v.canScrollVertically(-1))
+        f.assertNoThumb()
     }
 
-    private fun View.bounds() = Rect(left, top, right, bottom)
-    private fun View.padding() = Rect(paddingLeft, paddingTop, paddingRight, paddingBottom)
-    private fun View.thumbColumn(style: NativeScrollIndicatorStyle) =
-        (width - (style.rightInsetDp + style.widthDp / 2f) * resources.displayMetrics.density).toInt()
-
-    private fun ReverbLibraryRecyclerView.thumbChange(position: Offset, previous: Offset = position,
-        pressed: Boolean = true, previouslyPressed: Boolean = true) {
-        val change = NativeDragPointerChange(0L, 0L, position, previous, pressed, previouslyPressed,
-            PointerType.Touch, position)
-        scrollIndicatorPointerNode.dispatch(NativeDragPointerEvent(listOf(change), Offset.Zero),
-            NativePointerPass.INITIAL)
-    }
-
-    private class Fixture(routeThumbInput: Boolean = false) : AutoCloseable {
-        private val activity = Robolectric.buildActivity(Activity::class.java).setup()
-        private val context = activity.get()
-        private val scale = object : MotionDurationScale { override val scaleFactor = 0f }
-        private val scope = CoroutineScope(Dispatchers.Main.immediate +
-            AndroidUiFrameClock(Choreographer.getInstance()) + scale)
-        private val root = FrameLayout(context)
-        val light = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context), ReverbPalette.fallback(false))
-        val view = ReverbLibraryListView(context, light, scope, root, LibraryRecordingRowActions(null, null, null),
-            object : LibraryInlineExpansionHost {
-                override fun create(context: Context, recordingId: String): LibraryInlineExpansionLease =
-                    error("The fixture has no playback owner")
-
-                override fun createInfo(context: Context, recordingId: String) = object : LibraryInlineExpansionLease {
-                    override val view = View(context).apply { minimumHeight = 900 }
-                    override fun bind(recording: RecordingEntity, owner: InlinePlaybackRowOwner?, expanded: Boolean,
-                        screenActive: Boolean, trimRequested: Boolean) = Unit
-                    override fun setEnvironment(environment: ReverbViewEnvironment) = Unit
-                    override fun setPresentationAttached(attached: Boolean) = Unit
-                    override fun closePresentation() = Unit
-                }
-            }, onRetryFailedSaves = { error("The fixture has no save owner") })
-
-        private val pointerRoot = if (routeThumbInput) createThumbInputRoot() else null
-        private val contentRoot = pointerRoot ?: root
-        private var downTime = 0L
-        private var eventTime = SystemClock.uptimeMillis()
-
-        init {
-            root.addView(view, FrameLayout.LayoutParams(400, 500))
-            context.setContentView(contentRoot)
-        }
-
-        private fun createThumbInputRoot(): PhasePointerRoot {
-            lateinit var input: PhasePointerRoot
-            val geometry = NativeWindowPointerCoordinates { input }
-            val layout = NativeScrollIndicatorHitLayout(view.scrollView, geometry, { true }, { true })
-            input = PhasePointerRoot(context, geometry::rootToScreen, geometry::coordinates, layout, geometry::begin)
-            input.addView(root, FrameLayout.LayoutParams(-1, -1))
-            return input
-        }
-
-        fun touchThumb(action: Int, first: Offset, second: Offset? = null, flags: Int = 0) {
-            eventTime += 16
-            if (action == MotionEvent.ACTION_DOWN) downTime = eventTime
-            val points = listOfNotNull(first, second)
-            val properties = Array(points.size) { index ->
-                MotionEvent.PointerProperties().apply { id = index; toolType = MotionEvent.TOOL_TYPE_FINGER }
+    @Test fun thumbEndPlacementSurvivesAPendingSavePrefixAndLiftBeforeLayout() {
+        for (prefixFirst in listOf(false, true)) CatalogWindowFixture().use { f ->
+            val before = f.slots
+            val job = PendingSave(id = "scroll-prefix", displayName = "Pending save",
+                startedAtMillis = 1_700_000_000_000L, durationMillis = 1_000L, phase = SavePhase.QUEUED)
+            fun prefix() {
+                DurableSaveJobs.publish(job)
+                DurableSaveJobs.publish(job.copy(id = "scroll-prefix-2"))
+                f.render()
+                val slots = f.slots
+                assertEquals(before, slots.takeLast(before.size))
+                assertEquals(before.size + 2, slots.size)
             }
-            val coordinates = Array(points.size) { index ->
-                MotionEvent.PointerCoords().apply { x = points[index].x; y = points[index].y; pressure = 1f }
-            }
-            val event = MotionEvent.obtain(downTime, eventTime, action, points.size, properties, coordinates,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, flags)
             try {
-                assertTrue(MotionEvent.actionToString(action), checkNotNull(pointerRoot).dispatchTouchEvent(event))
+                val start = f.begin()
+                val end = start.copy(y = f.viewport.height * 2f)
+                if (prefixFirst) prefix()
+                f.touch.event(MotionEvent.ACTION_MOVE, end)
+                if (!prefixFirst) prefix()
+                assertEquals(listOf(0, 0), f.position)
+                assertTrue(f.viewport.hasPendingThumbPlacement)
+                f.touch.event(MotionEvent.ACTION_UP, end)
+                assertFalse(f.viewport.isThumbDragging)
+                assertTrue(f.viewport.hasPendingThumbPlacement)
+                f.settle()
+                assertTrue(f.viewport.canScrollVertically(-1))
+                assertFalse(f.viewport.canScrollVertically(1))
+                assertFalse(f.viewport.hasPendingThumbPlacement)
+                val last = f.library.catalog.last().displayName
+                val lastButton = f.children().filterIsInstance<Button>().single { it.text.startsWith(last) }
+                // Rust's final decorated recording slot includes its 6dp trailing gap.
+                assertEquals(f.viewport.height, f.bounds(lastButton).bottom + 6)
             } finally {
-                event.recycle()
+                DurableSaveJobs.remove(job.id)
+                DurableSaveJobs.remove("scroll-prefix-2")
             }
         }
+    }
 
-        fun recording(index: Int) = LibraryListItem.Recording(RecordingEntity(
-            id = "/synthetic-scroll-indicator/$index.wav", displayName = "Recording $index", mimeType = "audio/wav",
-            startedAtMillis = 1_700_000_000_000L, durationMillis = 1_000L, sizeBytes = 32_044L,
-            codecSummary = "PCM", storageType = RecordingStorageType.FILE, directoryId = "/synthetic-scroll-indicator"))
+    @Test fun thumbUsesFinalYOnLiftBeforeLayout() = CatalogWindowFixture().use { f ->
+        val start = f.begin()
+        val v = f.viewport
+        f.touch.event(MotionEvent.ACTION_MOVE, start.copy(y = v.height / 2f))
+        assertTrue(v.hasPendingThumbPlacement)
+        f.settle()
+        assertTrue(v.canScrollVertically(-1))
+        assertTrue(v.canScrollVertically(1))
+        assertFalse(v.hasPendingThumbPlacement)
+        f.touch.event(MotionEvent.ACTION_UP, start.copy(y = v.height - 1f))
+        assertFalse(v.isThumbDragging)
+        assertTrue(v.hasPendingThumbPlacement)
+        f.settle()
+        assertFalse(v.canScrollVertically(1))
+        assertFalse(v.hasPendingThumbPlacement)
+    }
 
-        fun submit(items: List<LibraryListItem>, infoId: String? = null, screenActive: Boolean = true) {
-            view.submit(LibraryNativeListState(items, emptySet(), false, emptySet(), emptySet(),
-                null, null, screenActive, infoRecordingId = infoId))
+    @Test fun thumbCancellationDiscardsDeferredPlacement() {
+        for (split in listOf(false, true)) CatalogWindowFixture().use { f ->
+            val start = f.begin()
+            val middle = start.copy(y = f.viewport.height / 2f)
+            val end = start.copy(y = f.viewport.height * 2f)
+            f.touch.event(MotionEvent.ACTION_MOVE, middle)
+            assertTrue(f.viewport.hasPendingThumbPlacement)
+            if (split) {
+                val other = Contact(19, 200f, middle.y)
+                f.touch.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), middle, other)
+                assertTrue(f.viewport.isThumbDragging)
+                f.touch.event(MotionEvent.ACTION_POINTER_UP, end, other, flags = MotionEvent.FLAG_CANCELED)
+                f.touch.event(MotionEvent.ACTION_UP, other)
+            } else f.touch.event(MotionEvent.ACTION_CANCEL, end)
+            assertFalse(f.viewport.isThumbDragging)
+            assertFalse(f.viewport.hasPendingThumbPlacement)
+            f.settle()
+            assertEquals(listOf(0, 0), f.position)
+            assertFalse(f.viewport.canScrollVertically(-1))
+            assertTrue(f.viewport.canScrollVertically(1))
         }
+    }
 
-        fun place() {
-            contentRoot.requestLayout()
-            contentRoot.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY))
-            contentRoot.layout(0, 0, 400, 500)
-        }
-
-        fun settle() {
-            repeat(8) {
-                place()
-                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
-            }
-        }
-
-        override fun close() {
-            try { view.dispose() } finally {
-                try { scope.cancel() } finally { activity.pause().stop().destroy() }
-            }
-        }
+    @Test fun inlineInfoCanCreateAndRemoveOverflowInTheSameRow() = CatalogWindowFixture(1).use { f ->
+        val recording = f.library.catalog.single()
+        val v = f.viewport
+        val slots = f.slots
+        assertFalse(v.canScrollVertically(1))
+        f.assertNoThumb()
+        f.library.menu(recording, "info")
+        f.settle()
+        assertEquals(slots, f.slots)
+        assertTrue(v.canScrollVertically(1) || v.canScrollVertically(-1))
+        v.scrollTo(0, 0)
+        val thumb = f.begin()
+        f.touch.event(MotionEvent.ACTION_UP, thumb.copy(y = v.height.toFloat()))
+        f.settle()
+        assertTrue(v.canScrollVertically(-1))
+        f.library.tap(f.library.page().items.single { it.id.endsWith(".cancel") }.id)
+        f.settle()
+        assertSame(v, f.viewport)
+        assertEquals(slots, f.slots)
+        assertFalse(v.canScrollVertically(1))
+        assertFalse(v.canScrollVertically(-1))
+        f.assertNoThumb()
     }
 }

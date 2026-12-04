@@ -99,6 +99,7 @@ class NativeLibraryRecordingRowsTest {
         bind("replacement", Color.BLUE)
         assertNotSame(ripple, button.background)
         assertFalse(checkNotNull(oldDelegate).performAccessibilityAction(button, AccessibilityNodeInfo.ACTION_SELECT, null))
+        assertFalse("Retired delegate selected the replacement view", button.isSelected)
         assertTrue(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT, null))
         assertEquals(listOf("replacement"), events)
         rows.clear()

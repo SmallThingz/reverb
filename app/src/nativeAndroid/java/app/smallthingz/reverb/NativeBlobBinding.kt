@@ -40,24 +40,30 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private val frames = Choreographer.getInstance()
     private val frame = Choreographer.FrameCallback { time ->
         framePending = false
-        val commit = motion.frame(time, android.provider.Settings.Global.getFloat(activity.contentResolver,
-            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f))
+        val commit = motion.frame(time, durationScale())
         renderBufferPose()
-        if (commit != null) onBufferSelectionCommitted?.invoke(commit)
+        if (commit != null) {
+            onBufferSelectionCommitted?.invoke(commit)
+            // Home synchronously publishes its selected slot on acceptance.
+            if (selectedBuffer != commit) resetMotion()
+        }
         scheduleMotion()
     }
 
+    private fun durationScale() = android.provider.Settings.Global.getFloat(activity.contentResolver,
+        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+
     fun bindBufferSelection(selectedBuffer: ReverbService.BufferSlot, isSaving: Boolean) {
         this.selectedBuffer = selectedBuffer
-        if (view?.mounted != true) motion.reset(selectedBuffer)
-        motion.bind(selectedBuffer, isSaving)
+        if (view?.mounted != true && !motion.running) motion.reset(selectedBuffer)
+        motion.bind(selectedBuffer, isSaving, durationScale())
         renderBufferPose()
         scheduleMotion()
     }
 
     fun requestBufferSelection(next: ReverbService.BufferSlot): Boolean {
         if (view?.mounted != true) return false
-        motion.requestSelection(next)
+        motion.requestSelection(next, durationScale())
         renderBufferPose()
         scheduleMotion()
         return true
@@ -80,9 +86,13 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         }
     }
 
-    private fun resetMotion() {
-        frames.removeFrameCallback(frame)
+    private fun suspendFrames() {
+        if (framePending) frames.removeFrameCallback(frame)
         framePending = false
+    }
+
+    private fun resetMotion() {
+        suspendFrames()
         swiping = false
         motion.reset(selectedBuffer)
         renderBufferPose()
@@ -172,7 +182,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             it.onPresentationChanged = {
                 sync()
                 if (it.mounted && it.hasWindowFocus() && it.isShown) scheduleMotion()
-                else if (framePending || motion.running) resetMotion()
+                else suspendFrames()
             }
             layer.addView(it, 0)
         }
@@ -232,7 +242,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         }
         target.onBufferDragFinish = { cancelled ->
             swiping = false
-            if (cancelled) motion.dragCancelled() else motion.dragEnded()
+            if (cancelled) motion.dragCancelled(durationScale()) else motion.dragEnded(durationScale())
             renderBufferPose()
             scheduleMotion()
         }

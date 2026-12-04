@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
@@ -9,8 +14,37 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.util.ReflectionHelpers
 
-class InlineTrimTerminalTest {
+class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
+    private fun acceptAndRetire(): InlineTrimWriterShadow.Write {
+        open(a)
+        expectStart(a)
+        action("trim")
+        InlineRecordingPreviewShadow.preparations.single().ready(2000)
+        action("start", "250")
+        action("end", "1750")
+        action("save")
+        val write = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals(a, write.row)
+        assertEquals(250 to 1750, write.from to write.until)
+        write.acquireReservation()
+        val ownerField = library.javaClass.declaredFields.single { it.type == NativeInlineTrimSave::class.java }
+        ownerField.isAccessible = true
+        val slot = ownerField.get(library) as NativeInlineTrimSave
+        val receiver = requireNotNull(slot.active)
+        val gate = ReflectionHelpers.getField<InlineTrimUiCallbackGate>(receiver, "uiCallbacks")
+        library.close() // Cancels the real screen scope while the provider owns the source.
+        assertTrue(slot.active == null)
+        assertFalse("Accepted trim still retains an Activity callback", gate.javaClass.declaredFields.any {
+            it.isAccessible = true
+            it.get(gate) is Function<*>
+        })
+        assertTrue(recordingMutations.isActive(a.id))
+        return write
+    }
+
     private fun recording() = RecordingEntity(
         id = "/recordings/trim.wav",
         displayName = "trim.wav",
@@ -48,6 +82,35 @@ class InlineTrimTerminalTest {
         owner.join()
 
         assertSame(saved, terminal.await().getOrThrow())
+
+        val manager = requireNotNull(activity.getSystemService(NotificationManager::class.java))
+        val notifications = shadowOf(manager)
+        val app = activity.application
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val granted = app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        val enabled = manager.areNotificationsEnabled()
+        val copy = a.copy(id = "content://fixture/document/trimmed", storageType = RecordingStorageType.DOCUMENT,
+            displayName = "Provider copy.wav", fileIdentity = "provider-copy")
+        val tag = recordingSavedNotificationTag(copy.id)
+        try {
+            shadowOf(app).grantPermissions(permission)
+            notifications.setNotificationsEnabled(true)
+            acceptAndRetire().succeed(copy)
+            val deadline = HostTestDeadline(5000)
+            while (manager.activeNotifications.none { it.tag == tag } && deadline.hasTimeLeft()) {
+                idle()
+                Thread.sleep(5)
+            }
+            val notice = manager.activeNotifications.single { it.tag == tag }.notification
+            assertEquals(copy.displayName, notice.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            val intent = Intent(shadowOf(notice.contentIntent).savedIntent)
+            assertTrue(requireNotNull(RecordingPlaybackRequest.consume(intent)).matches(copy))
+            assertFalse(recordingMutations.isActive(a.id))
+        } finally {
+            manager.activeNotifications.filter { it.tag == tag }.forEach { manager.cancel(tag, it.id) }
+            notifications.setNotificationsEnabled(enabled)
+            if (!granted) shadowOf(app).denyPermissions(permission)
+        }
     }
 
     @Test
@@ -74,6 +137,16 @@ class InlineTrimTerminalTest {
         owner.join()
 
         assertSame(expected, terminal.await().exceptionOrNull())
+
+        val previous = AppFeedbackCenter.events.value.map { it.id }.toSet()
+        acceptAndRetire().fail(expected)
+        idle()
+        val feedback = AppFeedbackCenter.events.value.single { it.id !in previous }
+        try {
+            assertEquals(FeedbackTone.ERROR, feedback.tone)
+            assertEquals(recordingTrimFailureMessage(activity, expected), feedback.message)
+            assertFalse(recordingMutations.isActive(a.id))
+        } finally { AppFeedbackCenter.acknowledge(feedback.id) }
     }
 
     @Test
@@ -138,15 +211,16 @@ class InlineTrimTerminalTest {
         val saved = recording()
         val primary = IllegalStateException("ui callback failed")
         val fallback = IllegalArgumentException("fallback failed")
-        lateinit var receiver: InlineTrimResultReceiver
-        receiver = InlineTrimResultReceiver(
-            onSaved = { throw primary },
+        val slot = NativeInlineTrimSave()
+        val finished = mutableListOf<Boolean>()
+        val receiver = requireNotNull(slot.begin(
+            visible = true,
+            onSaved = { assertTrue(slot.active != null); throw primary },
             onFailed = { error("unexpected failure") },
-            uiVisible = true,
-            onDetachedSuccess = { throw fallback },
+            onDetachedSuccess = { assertTrue(slot.active != null); throw fallback },
             onDetachedFailure = { error("unexpected detached failure") },
-            onTerminal = {},
-        )
+            onFinished = { finished += slot.active == null },
+        ))
 
         var observed: Throwable? = null
         try {
@@ -157,6 +231,8 @@ class InlineTrimTerminalTest {
 
         assertSame(primary, observed)
         assertEquals(listOf(fallback), primary.suppressed.toList())
+        receiver.terminal(Result.success(saved))
+        assertEquals(listOf(true), finished)
     }
 
     @Test

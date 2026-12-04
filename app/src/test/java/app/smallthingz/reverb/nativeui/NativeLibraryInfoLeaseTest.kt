@@ -3,172 +3,179 @@ package app.smallthingz.reverb.nativeui
 import android.app.Application
 import android.content.res.Configuration
 import android.os.LocaleList
+import android.view.View
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.RecordingEntity
-import app.smallthingz.reverb.RecordingStorageType
 import java.util.Locale
-import kotlin.coroutines.Continuation
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.cancel
-import org.junit.Assert.assertEquals
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import smallthingz.ui.text.view.ParagraphView
+import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "en")
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryInfoLeaseTest {
     @Test fun detachedPrefetchWaitsForFreshActiveBindAndRetainsCompletedLocation() = Fixture().use { f ->
-        f.bind(active = false)
-        f.drain()
+        val screen = f.screen
+        screen.detachLocation()
+        screen.open()
         assertEquals(f.loading, f.location)
-        assertEquals(0, f.requests.size)
-
-        // Recycler refreshes a cached holder while detached, then attaches it and binds fresh input.
-        f.lease.setPresentationAttached(true)
-        f.drain()
-        assertEquals(0, f.requests.size)
-        f.bind()
-        f.bind()
-        f.drain()
-        assertEquals(1, f.requests.size)
-
-        // Queue the old same-key result on the UI dispatcher just before detach cancels the load.
-        f.requests[0].finish("obsolete location")
-        f.lease.setPresentationAttached(false)
-        f.bind(active = false)
-        f.lease.setPresentationAttached(true)
-        f.bind()
-        f.drain()
-        assertEquals(2, f.requests.size)
+        assertEquals(0, f.io.pending.size)
+        screen.attachLocation()
+        screen.library.idle()
+        assertEquals(0, f.io.pending.size)
+        screen.present()
+        screen.present()
+        assertEquals(1, f.io.pending.size)
+        f.startLookup()
+        // The platform has returned on IO. Its UI continuation is still queued.
+        f.finish("obsolete location")
+        screen.detachLocation()
+        screen.present()
+        screen.attachLocation()
+        screen.present()
+        screen.library.idle()
         assertEquals(f.loading, f.location)
-        f.requests[1].finish("fresh location")
-        f.drain()
+        f.startLookup()
+        f.finish("fresh location")
+        f.render()
         assertEquals("fresh location", f.location)
-
-        f.lease.setPresentationAttached(false)
-        f.bind(active = false)
-        f.lease.setPresentationAttached(true)
-        f.bind()
-        f.drain()
+        screen.detachLocation()
+        screen.present()
+        screen.attachLocation()
+        screen.present()
+        f.render()
         assertEquals("fresh location", f.location)
         assertEquals(2, f.requests.size)
+        assertTrue(f.io.pending.isEmpty())
     }
 
     @Test fun changedRecordingAndLocaleReloadOnlyFromAnActiveBinding() = Fixture().use { f ->
-        f.lease.setPresentationAttached(true)
-        f.bind()
-        f.drain()
-        f.requests.single().finish("first folder")
-        f.drain()
+        f.screen.open()
+        f.startLookup()
+        f.finish("first folder")
+        f.render()
         assertEquals("first folder", f.location)
-
-        val moved = f.recording.copy(directoryId = "/moved")
-        f.bind(moved, active = false)
-        f.drain()
+        val moved = f.screen.library.a.copy(directoryId = "/moved")
+        f.screen.detachLocation()
+        f.screen.library.catalog = listOf(moved, f.screen.library.b)
+        // The current catalog scan keeps the same verified recording ID and mounted expansion.
+        ReflectionHelpers.callInstanceMethod<Unit>(f.screen.library.screen, "refresh",
+            ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
+        f.screen.library.idle()
+        f.screen.present()
         assertEquals(f.loading, f.location)
         assertEquals(1, f.requests.size)
-        f.bind(moved)
-        f.drain()
-        assertEquals(moved, f.requests[1].recording)
-        f.requests[1].finish("second folder")
-        f.drain()
+        assertTrue(f.io.pending.isEmpty())
+        f.screen.attachLocation()
+        f.screen.present()
+        f.startLookup()
+        assertEquals(moved, f.requests.last())
+        f.finish("second folder")
+        f.render()
         assertEquals("second folder", f.location)
-
-        f.changeLocale(Locale.FRENCH)
-        f.bind(moved)
-        f.drain()
-        assertEquals(3, f.requests.size)
+        f.locale(Locale.FRENCH)
+        f.screen.present()
         assertEquals(f.loading, f.location)
-        f.requests[2].finish("dossier")
-        f.drain()
+        f.startLookup()
+        assertEquals(3, f.requests.size)
+        f.finish("dossier")
+        f.render()
         assertEquals("dossier", f.location)
     }
 
     @Test fun hidingCollapsingAndClosingSuppressAnAlreadyRunningLookup() = Fixture().use { f ->
-        f.lease.setPresentationAttached(true)
-        f.bind()
-        f.drain()
-        f.bind(active = false)
-        f.requests[0].finish("hidden result")
-        f.drain()
+        f.screen.open()
+        f.startLookup()
+        f.screen.location.visibility = View.INVISIBLE
+        f.screen.present()
+        f.finish("hidden result")
+        f.render()
         assertEquals(f.loading, f.location)
-
-        f.bind()
-        f.drain()
-        f.bind(expanded = false)
-        f.requests[1].finish("collapsed result")
-        f.drain()
-        assertEquals(f.loading, f.location)
-
-        f.bind()
-        f.drain()
-        f.lease.closePresentation()
-        f.requests[2].finish("closed result")
-        f.drain()
-        f.bind()
-        f.drain()
+        f.screen.location.visibility = View.VISIBLE
+        f.screen.present()
+        f.startLookup()
+        val collapsed = checkNotNull(f.screen.library.page().libraryInfo)
+        f.screen.dismiss()
+        f.finish("collapsed result")
+        f.screen.library.idle()
+        assertEquals(f.loading, collapsed.location)
+        assertNull(f.screen.library.page().libraryInfo)
+        f.screen.open()
+        f.startLookup()
+        val closed = checkNotNull(f.screen.library.page().libraryInfo)
+        f.screen.library.screen.close()
+        f.finish("closed result")
+        f.screen.library.idle()
+        closed.bind(f.screen.library.a)
+        closed.mount(f.screen.location)
         assertEquals(3, f.requests.size)
-        assertEquals(f.loading, f.location)
+        assertTrue(f.io.pending.isEmpty())
+        assertEquals(f.loading, closed.location)
+    }
+
+    private class QueuedIo : CoroutineDispatcher() {
+        val pending = LinkedBlockingQueue<Runnable>()
+        override fun dispatch(context: CoroutineContext, block: Runnable) { pending.add(block) }
     }
 
     private class Fixture : AutoCloseable {
-        private val application = RuntimeEnvironment.getApplication()
-        private val context = application.createConfigurationContext(Configuration(application.resources.configuration).apply {
-            setLocales(LocaleList(Locale.ENGLISH))
-        })
-        private val dispatcher = QueuedDispatcher()
-        private val scope = CoroutineScope(dispatcher)
-        val recording = RecordingEntity("/synthetic/info.wav", "Fixture", "audio/wav", 1L, 1_000L,
-            32_044L, "PCM", RecordingStorageType.FILE, "/synthetic")
-        val requests = mutableListOf<Request>()
-        // A platform call already in progress may finish even after the lease cancels its Job.
-        val lease = NativeLibraryInfoLease(context, ReverbViewEnvironment(context, false), scope) { recording ->
-            suspendCoroutine { requests.add(Request(recording, it)) }
+        val io = QueuedIo()
+        private val worker = Executors.newSingleThreadExecutor()
+        private var answer = CompletableFuture<String>()
+        private var entered = CompletableFuture<RecordingEntity>()
+        private var running: java.util.concurrent.Future<*>? = null
+        val requests = mutableListOf<RecordingEntity>()
+        val screen = MountedLibraryInfo(io) { _, recording ->
+            entered.complete(recording)
+            answer.get(5, TimeUnit.SECONDS)
         }
-        val location: String get() = (lease.view.getChildAt(5) as ParagraphView).getText()
-        val loading: String get() = context.getString(R.string.recording_details_loading)
+        val loading get() = screen.activity.getString(R.string.recording_details_loading)
+        val location get() = screen.location.text.toString()
+        private val resources = screen.activity.resources
+        private val original = Configuration(resources.configuration)
 
-        fun bind(recording: RecordingEntity = this.recording, active: Boolean = true, expanded: Boolean = true) {
-            lease.bind(recording, owner = null, expanded = expanded, screenActive = active, trimRequested = false)
+        fun startLookup() {
+            assertNull(running)
+            answer = CompletableFuture()
+            entered = CompletableFuture()
+            running = worker.submit(requireNotNull(io.pending.poll()) { "Expected an admitted location lookup" })
+            requests += entered.get(5, TimeUnit.SECONDS)
+        }
+
+        fun finish(value: String) {
+            answer.complete(value)
+            checkNotNull(running).get(5, TimeUnit.SECONDS)
+            running = null
+        }
+
+        fun render() { screen.library.idle(); screen.present() }
+
+        @Suppress("DEPRECATION")
+        fun locale(value: Locale) {
+            resources.updateConfiguration(Configuration(resources.configuration).apply { setLocales(LocaleList(value)) },
+                resources.displayMetrics)
+            assertEquals(value, resources.configuration.locales[0])
         }
 
         @Suppress("DEPRECATION")
-        fun changeLocale(locale: Locale) {
-            val resources = context.resources
-            resources.updateConfiguration(Configuration(resources.configuration).apply {
-                setLocales(LocaleList(locale))
-            }, resources.displayMetrics)
-            assertEquals(locale, resources.configuration.locales[0])
-        }
-
-        fun drain() = dispatcher.drain()
-
         override fun close() {
-            lease.closePresentation()
-            scope.cancel()
-            dispatcher.drain()
-        }
-    }
-
-    private class Request(val recording: RecordingEntity, private val result: Continuation<String>) {
-        fun finish(location: String) = result.resume(location)
-    }
-
-    private class QueuedDispatcher : CoroutineDispatcher() {
-        private val pending = ArrayDeque<Runnable>()
-        override fun dispatch(context: CoroutineContext, block: Runnable) {
-            pending.addLast(block)
-        }
-        fun drain() {
-            while (pending.isNotEmpty()) pending.removeFirst().run()
+            try { screen.close() } finally {
+                answer.complete("")
+                worker.shutdownNow()
+                resources.updateConfiguration(original, resources.displayMetrics)
+            }
         }
     }
 }

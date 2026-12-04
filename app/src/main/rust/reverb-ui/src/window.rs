@@ -212,15 +212,55 @@ mod android {
         pub fn present(&mut self, env: &mut Env<'_>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32, settings_geometry: crate::settings::Geometry) -> Result<Vec<i32>> {
             if width < 1 || height < 1 || !density.is_finite() || density <= 0. || !font_scale.is_finite() || font_scale <= 0. { return Err(WindowError::Invalid("Invalid window metrics")); }
             let mut scene = Scene { width, height, density, dark, rtl, font_scale, title_bounds: None, placements: Vec::new() };
+            // Only the stationary capture scene negotiates child measure specs with Android.
+            let capture = if self.page.route == "home" &&
+                self.page.items.iter().any(|i| i.id.starts_with("home.capture.")) {
+                let inputs = env.call_method(self.callbacks.owner.as_obj(), jni_str!("captureControlInputs"),
+                    jni_sig!("()[I"), &[])?.l()?;
+                let inputs = env.cast_local::<jni::objects::JIntArray>(inputs)?;
+                let mut values = [0; 11];
+                env.get_int_array_region(&inputs, 0, &mut values)?;
+                let [w, h, sw, sh, spacing, segment, ah, gap, size, one, two] = values;
+                let style = native_ui::layout::CaptureControlRowStyle {
+                    preferred: native_ui::ISize::new(w, h), selector: native_ui::ISize::new(sw, sh),
+                    selector_spacing: spacing, segment_width: segment, action_height: ah,
+                    action_spacing: gap, action_size: size,
+                };
+                crate::home::CaptureRows::measure(width, height, density, rtl, style,
+                    (one >= 0 && two >= 0).then_some([one, two]))
+            } else { None };
             let intrinsic_bottom = if let Some(catalog) = &mut self.catalog {
-                catalog.layout(&self.page, &mut scene, |width| {
-                    let parts = env.call_static_method(jni_str!("app/smallthingz/reverb/NativeLibraryRenameField"),
+                let trim = if self.page.items.iter().any(|item| item.id.ends_with(".trim-heading")) {
+                    let array = env.call_method(self.callbacks.owner.as_obj(), jni_str!("libraryTrimMetrics"),
+                        jni_sig!("()[I"), &[])?.l()?;
+                    let array = env.cast_local::<jni::objects::JIntArray>(array)?;
+                    let mut values = [0; 3];
+                    env.get_int_array_region(&array, 0, &mut values)?;
+                    let [inset, wave_height, control_gap] = values;
+                    Some(crate::library::TrimGeometry { inset, wave_height, control_gap })
+                } else { None };
+                catalog.layout(&self.page, &mut scene, trim, |kind, width| {
+                    let class = match kind {
+                        crate::catalog::MeasuredParts::Rename => jni_str!("app/smallthingz/reverb/NativeLibraryRenameField"),
+                        crate::catalog::MeasuredParts::TrimFooter => jni_str!("app/smallthingz/reverb/nativeui/NativeLibraryTrimButtons"),
+                    };
+                    let parts = env.call_static_method(class,
                         jni_str!("measureParts"), jni_sig!("(Landroid/widget/FrameLayout;I)J"),
                         &[JValue::Object(self.fields_host.as_obj()), width.into()])?.j()?;
                     Ok(((parts >> 32) as i32, parts as i32))
                 })?;
                 None
-            } else { crate::scenes::layout_with_geometry(&self.page, &mut scene, settings_geometry) };
+            } else { crate::scenes::layout_with_capture(&self.page, &mut scene, settings_geometry, capture.as_ref()) };
+            if self.page.route == "incidents" && self.page.items.iter().any(crate::incidents::detail_text) {
+                let inputs = env.call_method(self.callbacks.owner.as_obj(), jni_str!("incidentDetailHeights"),
+                    jni_sig!("()[I"), &[])?.l()?;
+                let inputs = env.cast_local::<jni::objects::JIntArray>(inputs)?;
+                let mut heights = vec![0; inputs.len(env)?];
+                if !heights.is_empty() {
+                    inputs.get_region(env, 0, &mut heights)?;
+                    crate::incidents::fit_detail_heights(&self.page, &mut scene, &heights)?;
+                }
+            }
             // Decorative frames precede controls in native-ui's declared child order.
             // A heading opens a new group of rows. Home's stationary controls float on its page.
             let mut groups: Vec<IRect> = Vec::new();
@@ -284,18 +324,20 @@ mod android {
                 if item.recording() { rows.push((index, bounds)); continue; }
                 if self.catalog.is_some() && (item.rename_editor() || item.rename_support()) { continue; }
                 let content = match item.kind.as_str() {
-                    "settings-curve" | "settings-calibration" | "settings-dropdown" => continue,
-                    "library-range" | "home-duration" if self.page.route == "home" => {
+                    "library-trim-button" | "settings-curve" | "settings-calibration" | "settings-dropdown" |
+                    "settings-tile-label" | "settings-tile-action" => continue,
+                    "library-range" | "home-duration" | "fine-seek" if self.page.route == "home" => {
                         // Home owns these controls per draft. Preview uses their geometry
                         // without mounting a second timeline or duration wheel.
                         geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                         continue;
                     }
                     "library-range" => { ranges.push((index, bounds)); continue; }
+                    "fine-seek" => continue, // Library placements are already in the viewport packet.
                     "edit" => { editors.push((index, bounds)); continue; }
                     "blob" => {
                         if self.page.route == "home" {
-                            let swipe = crate::home::swipe_bounds(width, height, density);
+                            let swipe = capture.map_or_else(|| crate::home::swipe_bounds(width, height, density), |rows| rows.swipe);
                             geometry.extend([-3, swipe.left, swipe.top, swipe.right, swipe.bottom]);
                         }
                         geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
@@ -447,6 +489,11 @@ mod android {
                 geometry.extend([-2, bottom]);
                 content_height = content_height.max(bottom);
             }
+            if let Some(rows) = capture {
+                let r = rows.surface;
+                let [one, two, cap] = rows.selector_measure;
+                geometry.extend([-4, r.left, r.top, r.right, r.bottom, -5, one, two, cap, 0]);
+            }
             geometry[0] = content_height;
             Ok(geometry)
         }
@@ -469,29 +516,35 @@ mod home_range_geometry_tests {
     use super::{Item, Page, Scene};
 
     #[test]
-    fn preparing_preserves_waveform_and_footer_bounds_when_the_draft_arrives() {
-        let loading = [("range.heading", "heading"), ("range.preparing", "text"),
-            ("draft.cancel", "button"), ("range.submit", "button")];
+    fn measured_body_reserves_the_same_wave_slot_while_preparing() {
         let ready = [("range.heading", "heading"), ("range.duration", "home-duration"),
-            ("draft-opaque-id", "library-range"), ("range.start", "edit"), ("range.end", "edit"),
-            ("range.preview", "button"), ("draft.cancel", "button"), ("range.submit", "button")];
-        for (width, height, rtl, scale) in [(220, 300, false, 1.4), (520, 1100, true, 1.)] {
+            ("opaque-draft", "library-range"), ("range.start", "edit"), ("range.end", "edit"),
+            ("opaque-draft.fine-seek", "fine-seek"), ("range.preview", "button"),
+            ("range.buffer", "text"), ("draft.cancel", "button"), ("range.submit", "button")];
+        let loading = [("range.heading", "heading"), ("range.preparing", "text"),
+            ("range.buffer", "text"), ("draft.cancel", "button"), ("range.submit", "button")];
+        for (body, expected_wheel, puck_top, puck_height) in [
+            (200, false, 200, 0), (300, false, 234, 66), (389, false, 252, 120),
+            (390, true, 390, 0), (465, true, 422, 43), (800, true, 545, 132),
+        ] {
             let layout = |items: &[(&str, &str)]| {
                 let page = Page { route: "home".into(), title: "Export".into(),
                     items: items.iter().map(|&(id, kind)| Item {
                         id: id.into(), kind: kind.into(), ..Item::default()
                     }).collect() };
-                let mut scene = Scene { width, height, rtl, density: 1., font_scale: scale, dark: false,
-                    title_bounds: None, placements: Vec::new() };
+                let mut scene = Scene { width: 411, height: body, rtl: false, density: 1.,
+                    font_scale: 1., dark: false, title_bounds: None, placements: Vec::new() };
                 crate::scenes::layout(&page, &mut scene);
-                scene.placements.into_iter().map(|(_, bounds)| bounds).collect::<Vec<_>>()
+                scene.placements.into_iter().collect::<std::collections::HashMap<_, _>>()
             };
             let pending = layout(&loading);
             let mounted = layout(&ready);
-            assert_eq!(pending.len(), loading.len());
-            assert_eq!(mounted[1].bottom - mounted[1].top, 160);
-            assert_eq!(pending[1], mounted[2]);
-            assert_eq!(&pending[2..], &mounted[6..]);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[&1], mounted[&2]);
+            assert_eq!(mounted.contains_key(&1), expected_wheel);
+            assert_eq!(mounted[&5], native_ui::IRect::new(0, puck_top, 411, puck_top + puck_height));
+            assert!(mounted.keys().all(|&i| (1..=6).contains(&i)));
+            assert_eq!(mounted.contains_key(&6), puck_height == 0);
         }
     }
 }
@@ -559,7 +612,7 @@ mod catalog_tests {
         let mut scene = Scene { width: 420, height: 640, density: 1., dark: false,
             rtl, font_scale: scale, title_bounds: None, placements: Vec::new() };
         catalog.bind(Update { kinds, rows }).unwrap();
-        catalog.layout(&page, &mut scene, |_| unreachable!("fixture has no rename field")).unwrap();
+        catalog.layout(&page, &mut scene, None, |_, _| unreachable!("fixture has no measured fields")).unwrap();
         scene
     }
 

@@ -28,7 +28,15 @@ class SettingsSelectorAppearanceTest {
     }
 
     private fun NativeDropdownDeviceFixture.row(id: String): TextView {
-        val label = item(id).label
+        // Looking up a mounted row must not republish the Settings form and replace action handlers.
+        val resource = when {
+            id == "theme" -> R.string.native_theme_title
+            id == "choice.mode" -> R.string.retention_mode_title
+            id.startsWith("option.theme.") -> settingsThemeLabel(AppThemeMode.valueOf(id.substringAfterLast('.')))
+            id.startsWith("option.mode.") -> settingsRetentionLabel(RetentionMode.valueOf(id.substringAfterLast('.')))
+            else -> error("Unknown selector row $id")
+        }
+        val label = activity.getString(resource)
         return descendants(surface).filterIsInstance<TextView>().single {
             it.text.toString() == label && (if (id.startsWith("option.")) it is CheckedTextView else it.isAccessibilityHeading)
         }
@@ -62,8 +70,9 @@ class SettingsSelectorAppearanceTest {
 
     private fun exercise(test: NativeDropdownDeviceFixture.() -> Unit) = withNativeDropdownDevice {
         await("published and measured Theme choices") {
-            screen.page().items.any { it.id == "option.theme.LIGHT" } && descendants(surface)
-                .filterIsInstance<CheckedTextView>().any { it.text.toString() == item("option.theme.LIGHT").label && it.height > 0 }
+            descendants(surface).filterIsInstance<CheckedTextView>().any {
+                it.text.toString() == activity.getString(R.string.native_theme_light) && it.height > 0
+            }
         }
         test()
     }

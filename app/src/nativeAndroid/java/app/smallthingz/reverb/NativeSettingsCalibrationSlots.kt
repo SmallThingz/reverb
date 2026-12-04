@@ -1,6 +1,19 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
+import android.content.res.ColorStateList
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.view.ViewCompat
+import org.smallthingz.ui.NativeSurfaceMaterial
+import kotlin.math.cos
+import kotlin.math.roundToInt
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -25,7 +38,7 @@ internal class NativeSettingsCalibrationSlots(private val dispatch: (String, Str
             "settings-calibration" -> {
                 val press = button ?: NativeCalibrationPressButton(layer.context) { dispatch("calibration.press", it) }
                     .also { button = it }
-                press.bind(item)
+                press.bind(item, dark)
                 press
             }
             else -> return
@@ -46,7 +59,7 @@ internal class NativeSettingsCalibrationSlots(private val dispatch: (String, Str
 
     fun clear() {
         curve?.let { (it.parent as? FrameLayout)?.removeView(it) }
-        button?.let { (it.parent as? FrameLayout)?.removeView(it) }
+        button?.let { it.retire(); (it.parent as? FrameLayout)?.removeView(it) }
         curve = null
         button = null
     }
@@ -62,20 +75,96 @@ internal class NativeCalibrationPressButton(context: Context, private val action
     private var cancelButtonPress = false
     private var holding = false
 
+    private var retired = false
+    private var sampleId: Long? = null
+    private var progress: Float? = null
+    private var beganAt = 0L
+    private var progressColor = 0
+    private val progressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
     init { isAllCaps = false }
 
-    fun bind(item: NativeItem) {
+    fun bind(item: NativeItem, dark: Boolean? = null) {
+        if (retired) return
+        val nextId = item.calibrationSampleId
+        if (sampleId != nextId) {
+            if (cancelButtonPress) cancelSample()
+            beganAt = SystemClock.uptimeMillis()
+        }
+        sampleId = nextId
+        progress = item.calibrationProgress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
         timed = item.value == "timed"
         holding = item.value == "holding"
         if (cancelButtonPress && !timed) cancelSample()
         isEnabled = item.enabled
         if (!isEnabled) cancelSample()
+        if (dark != null) bindMaterial(dark)
+        ViewCompat.setStateDescription(this, if (holding || timed) progress?.let { "${(it * 100).roundToInt()}%" }
+            ?: context.getString(R.string.silence_sampling) else null)
+        invalidate()
         if (text != item.label) text = item.label
         contentDescription = if (item.value == "idle")
             "${item.label}. ${context.getString(R.string.silence_calibration_hint)}" else item.label
     }
 
+    private fun bindMaterial(dark: Boolean) {
+        // The Rust window publishes this tile before mounting its Kotlin-owned controls.
+        val tile = ReverbMaterialBinding.cachedGrain() ?: return
+        val density = resources.displayMetrics.density
+        val alpha = NativeSurfaceMaterial.foregroundGrainAlpha(dark)
+        val active = isEnabled || holding || timed
+        val key = alpha or (if (active) 256 else 0)
+        val primary = NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.FILLED_FILL)
+        val field = NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.NEUTRAL_FILL)
+        val ink = NativeSurfaceMaterial.color(context, dark, if (active) NativeSurfaceMaterial.NEUTRAL_INK else NativeSurfaceMaterial.MUTED_INK)
+        val opacity = ((if (active) .12f else .06f) * 255).roundToInt()
+        fun channel(top: Int, bottom: Int) = (top * opacity + bottom * (255 - opacity) + 127) / 255
+        val fill = Color.rgb(channel(Color.red(primary), Color.red(field)), channel(Color.green(primary), Color.green(field)),
+            channel(Color.blue(primary), Color.blue(field)))
+        progressColor = (primary and 0xffffff) or (56 shl 24)
+        val textColor = if (active) ink else (ink and 0xffffff) or (97 shl 24)
+        if (currentTextColor != textColor) setTextColor(textColor)
+        if (ReverbMaterialBinding.matches(this, fill, ink, key, density)) return
+        val base = GradientDrawable().apply { setColor(fill); cornerRadius = 12 * density }
+        val grain = ReverbMaterialBinding.grainLayer(tile, alpha, 0, 0)
+        backgroundTintList = null
+        background = ReverbMaterialBinding(arrayOf(base, grain), fill, ink, key, density)
+        clipToOutline = true
+        foreground = RippleDrawable(ColorStateList.valueOf((ink and 0xffffff) or (31 shl 24)), null, null)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (holding || timed) {
+            val fraction = progress ?: 1f
+            progressPaint.color = progressColor
+            if (progress == null) {
+                val phase = (SystemClock.uptimeMillis() - beganAt) % 1800L / 900.0
+                val pulse = if (ValueAnimator.areAnimatorsEnabled()) .45 + .55 * (1 - cos(Math.PI * phase)) / 2 else .7
+                progressPaint.alpha = (Color.alpha(progressColor) * pulse).roundToInt()
+                if (isShown && windowVisibility == VISIBLE && ValueAnimator.areAnimatorsEnabled()) postInvalidateOnAnimation()
+            }
+            val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+            canvas.drawRect(if (rtl) width * (1 - fraction) else 0f, 0f,
+                if (rtl) width.toFloat() else width * fraction, height.toFloat(), progressPaint)
+        }
+        super.onDraw(canvas)
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (timed || holding) progress?.let {
+            info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, 0f, 1f, it)
+        }
+    }
+
+    fun retire() {
+        retired = true
+        cancelSample()
+        isEnabled = false
+    }
+
     override fun performClick(): Boolean {
+        if (retired || !isEnabled) return false
         super.performClick()
         if (isEnabled) action("click")
         return true
@@ -89,6 +178,7 @@ internal class NativeCalibrationPressButton(context: Context, private val action
             startedAt = event.eventTime
             downX = event.x
             downY = event.y
+            drawableHotspotChanged(event.x, event.y)
             isPressed = true
             if (!cancelButtonPress) action("down")
             return true

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -13,10 +14,20 @@ import app.smallthingz.reverb.nativeui.isReadyForHighlightedContinue
 import app.smallthingz.reverb.nativeui.OnboardingPageContentState
 import app.smallthingz.reverb.nativeui.OnboardingPermission
 
-internal class NativeOnboardingScreen(private val host: NativeScreenHost) : NativeScreen {
+internal class NativeOnboardingScreen(private val host: NativeScreenHost) : NativeScreen, NativeOnboardingBackOwner {
     private val activity get() = host.activity
     private var restored: Bundle? = null
+    private var backPhase: NativeOnboardingBackPhase? = null
     private var step = 0
+    private var currentPage = 0
+    private var offsetFraction = 0f
+    private var targetPage: Int? = null
+    private var moving = false
+    private var visible = false
+    private var generation = 0L
+    private var reportedPage = -1
+    private var publishedStep = -1
+    private var bodyForm: NativeFormEntries? = null
     private val vertical = IntArray(3)
     private var editorScroll = 0
     private var scrollRow: String? = null
@@ -34,9 +45,17 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
 
     override fun restoreState(state: Bundle) {
         // The queue and its IDs belong to the current process. Older saves stored a dismissed ID.
+        backPhase = null
         restored = Bundle(state).apply { remove("dismissed_failure") }
-        step = state.getInt("step").coerceIn(0, 2)
-        state.getBundle("native_onboarding_viewport")?.getIntArray("vertical")?.let { saved ->
+        val viewport = state.getBundle("native_onboarding_viewport")
+        step = state.getInt("step", viewport?.getInt("page") ?: 0).coerceIn(0, 2)
+        currentPage = viewport?.getInt("page", step)?.coerceIn(0, 2) ?: step
+        offsetFraction = clampOffset(currentPage, viewport?.getFloat("offset") ?: 0f)
+        targetPage = null
+        moving = false
+        visible = false
+        generation++
+        viewport?.getIntArray("vertical")?.let { saved ->
             for (i in vertical.indices) vertical[i] = saved.getOrNull(i)?.coerceAtLeast(0) ?: 0
         }
         editorScroll = state.getInt("editor_scroll").coerceAtLeast(0)
@@ -51,8 +70,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         putInt("step", step)
         putInt("editor_scroll", editorScroll)
         putBundle("native_onboarding_viewport", Bundle().apply {
-            putInt("page", step)
-            putFloat("offset", 0f)
+            putInt("page", currentPage)
+            putFloat("offset", offsetFraction)
             putIntArray("vertical", vertical.copyOf())
         })
         putString("field", editing)
@@ -97,14 +116,14 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             pending.forEach { it(created) }
         }
         owner?.onStart()
-        owner?.actions?.pageChanged(step)
+        reportPage()
     }
 
     private fun captureScroll() {
         val first = scrollRow ?: return
         if (!active || needsRestore) return
         val offset = host.viewportPosition(listOf(first))?.getOrNull(1) ?: return
-        if (editing == null) vertical[step] = offset else editorScroll = offset
+        if (editing != null) editorScroll = offset
     }
 
     private fun switchViewport() {
@@ -140,21 +159,86 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         return page
     }
 
+    private fun clampOffset(page: Int, offset: Float): Float =
+        if (!offset.isFinite()) 0f else offset.coerceIn(if (page == 0) 0f else -.5f, if (page == 2) 0f else .5f)
+
+    private fun pageAvailable() = active && host.isCurrentRoute && owner?.snapshot?.page?.interactionEnabled == true &&
+        editing == null && firstFailure(AppFeedbackCenter.events.value) == null
+
+    private fun pagerEnabled() = backPhase == null && pageAvailable()
+
+    override fun backSource(): Int? = step.takeIf {
+        it > 0 && visible && pageAvailable() &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            activity.window.decorView.hasWindowFocus()
+    }
+
+    override fun beginBackPhase(phase: NativeOnboardingBackPhase): Boolean {
+        if (phase.source != backSource() || phase.previous != phase.source - 1) return false
+        // step is the last settled page even if an ordinary Next animation is in flight.
+        backPhase = phase
+        snapToStep(phase.source)
+        return true
+    }
+
+    override fun ownsBackPhase(phase: NativeOnboardingBackPhase): Boolean =
+        backPhase === phase && backSource() == phase.source
+
+    override fun endBackPhase(phase: NativeOnboardingBackPhase, commit: Boolean) {
+        if (backPhase !== phase) return
+        val destination = if (commit && ownsBackPhase(phase)) phase.previous else phase.source
+        backPhase = null
+        snapToStep(destination)
+    }
+
+    private fun snapToStep(page: Int) {
+        generation++
+        step = page
+        currentPage = page
+        offsetFraction = 0f
+        moving = false
+        targetPage = null
+        reportPage()
+        host.invalidate()
+    }
+
+    private fun admitsBody() = pagerEnabled() && visible && !moving && targetPage == null &&
+        currentPage == step
+
+    private fun reportPage() {
+        // The settings editor replaces the viewport but still edits page two's live draft.
+        val editorActive = editing != null && step == 2 && active && host.isCurrentRoute &&
+            owner?.snapshot?.page?.interactionEnabled == true && firstFailure(AppFeedbackCenter.events.value) == null
+        val page = if (editorActive || admitsBody()) step else -1
+        if (reportedPage != page) {
+            reportedPage = page
+            owner?.actions?.pageChanged(page)
+        }
+    }
+
     private fun move(to: Int) {
-        switchViewport()
-        step = to
+        if (to !in 0..2 || targetPage != null || moving) return
         error = null
-        owner?.actions?.pageChanged(to)
+        if (visible) {
+            targetPage = to
+            generation++
+        } else {
+            // Back can arrive during hydration, before a viewport exists.
+            step = to
+            currentPage = to
+            offsetFraction = 0f
+        }
+        reportPage()
         host.invalidate()
     }
 
     override fun page(): NativePage {
-        val title = activity.getString(listOf(R.string.onboarding_permissions_title, R.string.onboarding_title,
-            R.string.recording_settings_title)[step])
-        val result = NativeFormEntries(title)
+        val titles = listOf(R.string.onboarding_permissions_title, R.string.onboarding_title, R.string.recording_settings_title)
+        val result = NativeFormEntries(activity.getString(titles[step]))
         form = result
         val current = owner
         val state = current?.snapshot?.page
+        reportPage()
         if (current == null || state == null) {
             result.text("loading", activity.getString(R.string.recording_details_loading))
             bindFailure(result)
@@ -164,10 +248,65 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             editorPage(result, current, state)
             return publishPage(result)
         }
+        val forms = titles.mapIndexed { index, title -> body(index, activity.getString(title), current, state) }
+        publishedStep = step
+        bodyForm = forms[step]
+        val bodies = forms.map { it.page() }
+        val ready = admitsBody()
         with(result) {
+            error?.let { text("feedback", it) }
+            if (step > 0) button("back", activity.getString(R.string.onboarding_back), enabled = ready) { move(step - 1) }
+            val hasBuffer = state.oneShotEnabled || state.loopingEnabled
+            if (step < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
+                enabled = ready && (step != 1 || hasBuffer),
+                checked = step != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
+            else button("finish", activity.getString(R.string.onboarding_get_started), enabled = ready && hasBuffer) { current.finish() }
+        }
+        bindFailure(result)
+        val footer = result.page()
+        val revision = generation
+        val pager = NativeOnboardingPagerModel(bodies, footer.items, currentPage, offsetFraction, step,
+            targetPage, moving, visible, vertical.toList(), pagerEnabled(), onPosition = position@{ page, offset, inMotion, shown ->
+                if (revision != generation || !active || editing != null || page !in 0..2 || !offset.isFinite()) return@position
+                if (!shown) {
+                    if (visible) {
+                        visible = false
+                        reportPage()
+                        host.invalidate()
+                    }
+                    return@position
+                }
+                if (!pagerEnabled()) return@position
+                if (targetPage != null && !moving && !inMotion && targetPage != page) return@position
+                val wasVisible = visible
+                val wasMoving = moving
+                val wasSettled = admitsBody()
+                currentPage = page
+                offsetFraction = clampOffset(page, offset)
+                moving = inMotion
+                visible = shown
+                // The released pager may be idle at a restored fractional position.
+                val settled = !inMotion
+                val pageChanged = settled && (step != page || targetPage != null)
+                if (settled) {
+                    step = page
+                    targetPage = null
+                }
+                reportPage()
+                if (wasVisible != shown || wasMoving != inMotion || wasSettled != admitsBody() || pageChanged) host.invalidate()
+            }, onVertical = { page, offset ->
+                if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
+                    vertical[page] = offset.coerceAtLeast(0)
+            })
+        return footer.copy(items = bodies[step].items + footer.items, onboardingPager = pager)
+    }
+
+    private fun body(page: Int, title: String, current: NativeOnboardingScreenOwner,
+                     state: OnboardingPageContentState): NativeFormEntries {
+        return NativeFormEntries(title).apply {
             val actions = current.actions
             val ready = state.interactionEnabled
-            when (step) {
+            when (page) {
                 0 -> {
                     val p = state.permissions
                     text("intro", activity.getString(R.string.onboarding_permissions_body))
@@ -250,21 +389,16 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
                     }
                 }
             }
-            error?.let { text("feedback", it) }
-            if (step > 0) button("back", activity.getString(R.string.onboarding_back), enabled = ready) { move(step - 1) }
-            val hasBuffer = state.oneShotEnabled || state.loopingEnabled
-            if (step < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
-                enabled = ready && (step != 1 || hasBuffer),
-                checked = step != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
-            else button("finish", activity.getString(R.string.onboarding_get_started), enabled = ready && hasBuffer) { current.finish() }
         }
-        return publishPage(result)
     }
 
     private fun openEditor(field: String, value: String, baseline: String?) {
         switchViewport()
+        generation++
+        visible = false
         editorScroll = 0
         editing = field
+        reportPage()
         raw = value
         originalCurve = baseline
         error = null
@@ -343,13 +477,20 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private fun showError(message: String) { error = message; host.invalidate() }
 
     override fun action(id: String, value: String) {
+        if (backPhase != null) return
         if (active && (id.startsWith("failure.dismiss.") || owner?.snapshot?.page?.interactionEnabled == true)) {
             error = null
-            form?.action(id, value)
+            when {
+                id.startsWith("failure.dismiss.") || editing != null -> form?.action(id, value)
+                publishedStep != step || !admitsBody() -> return
+                id == "back" || id == "next" || id == "finish" -> form?.action(id, value)
+                else -> bodyForm?.action(id, value)
+            }
         }
     }
 
     override fun back(): Boolean {
+        if (backPhase != null) return true
         firstFailure(AppFeedbackCenter.events.value)?.let {
             form?.action("failure.dismiss.${it.id}", "")
             return true
@@ -357,18 +498,26 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         if (owner?.snapshot?.finishing == true) return true
         if (editing != null) { dismissEditor(); return true }
         if (step == 0) return false
+        if (moving || targetPage != null) return true
         move(step - 1)
         return true
     }
 
     override fun stop() {
+        backPhase = null
         switchViewport()
         active = false
+        visible = false
+        moving = false
+        targetPage = null
+        generation++
         form = null
-        owner?.actions?.pageChanged(-1)
+        bodyForm = null
+        reportPage()
     }
 
     override fun close() {
+        backPhase = null
         active = false
         feedbackObserver?.cancel()
         feedbackObserver = null

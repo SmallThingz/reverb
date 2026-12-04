@@ -20,11 +20,34 @@ use smallthingz_native_ui::reverb::{PlaybackAnchor, RangePlayhead};
 struct Timeline {
     body: ProgressiveWaveformBody,
     cursor: RangePlayhead,
+    duration_ms: i32,
+    anchor: Option<PlaybackAnchor>,
     surface: Option<Surface>,
     has_waveform: bool,
+    frame: Option<ProgressiveWaveformFrame>,
 }
 
 impl Timeline {
+    fn select(&mut self, start: f32, end: f32) {
+        let frame = self.frame.get_or_insert_with(settled_frame);
+        frame.start_fraction = start;
+        frame.end_fraction = end;
+        self.body.set_frame(*frame);
+    }
+
+    fn motion(&mut self, morph: f32, coarse: f32, detail: f32, phase: f32) {
+        let frame = self.frame.get_or_insert_with(settled_frame);
+        frame.morph_progress = morph;
+        frame.visible_coarse_fraction = coarse;
+        frame.visible_detail_fraction = detail;
+        frame.wobble_phase_seconds = phase;
+        self.body.set_frame(*frame);
+    }
+
+    fn bind_cursor(&mut self) {
+        self.cursor.bind(self.duration_ms.max(1) as f32 / 1000.0, self.has_waveform, self.duration_ms > 0, self.anchor);
+    }
+
     fn render_body(&mut self, w: i32, h: i32, density: f32, ink: u32, accent: u32) -> Option<&[u8]> {
         if !valid_size(w, h) || !density.is_finite() || density <= 0.0 { return None; }
         if self.surface.as_ref().is_none_or(|surface| surface.width() != w || surface.height() != h) {
@@ -70,7 +93,22 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_release(_
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_waveform<'a>(
-    mut incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, coarse: JFloatArray<'a>, detail: JFloatArray<'a>,
+    incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, coarse: JFloatArray<'a>, detail: JFloatArray<'a>,
+) {
+    upload_waveform(incoming, id, coarse, detail, None);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_progress<'a>(
+    incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, coarse: JFloatArray<'a>, coarse_built: jint,
+    detail: JFloatArray<'a>, detail_built: jint,
+) {
+    upload_waveform(incoming, id, coarse, detail, Some((coarse_built, detail_built)));
+}
+
+fn upload_waveform<'a>(
+    mut incoming: EnvUnowned<'a>, id: jlong, coarse: JFloatArray<'a>, detail: JFloatArray<'a>,
+    built: Option<(i32, i32)>,
 ) {
     incoming.with_env(|env| -> Result<(), Error> {
         let n = coarse.len(env)?;
@@ -82,8 +120,10 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_waveform<
         detail.get_region(env, 0, &mut b)?;
         MODELS.with_borrow_mut(|models| {
             if let Some(model) = models.get_mut(&id) {
-                model.has_waveform = true;
-                model.body.set_waveform(Some(ProgressiveWaveformData::new(a, n as i32, b, m as i32, true)));
+                let (ca, cb) = built.unwrap_or((n as i32, m as i32));
+                model.has_waveform = ca > 0 || cb > 0;
+                model.bind_cursor();
+                model.body.set_waveform(Some(ProgressiveWaveformData::new(a, ca, b, cb, cb > 0)));
             }
         });
         Ok(())
@@ -100,16 +140,32 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_bind(
         let duration_f = duration.max(1) as f32;
         let start = start.clamp(0, duration.max(0));
         let end = end.clamp(start, duration.max(0));
-        model.body.set_frame(ProgressiveWaveformFrame {
-            morph_progress: 1.0, visible_coarse_fraction: 1.0, visible_detail_fraction: 1.0,
-            start_fraction: start as f32 / duration_f, end_fraction: end as f32 / duration_f,
-            wobble_phase_seconds: 0.0, morph_from_blob: false,
-        });
-        let anchor = (transport > 0).then_some(PlaybackAnchor {
+        model.select(start as f32 / duration_f, end as f32 / duration_f);
+        model.duration_ms = duration;
+        model.anchor = (transport > 0).then_some(PlaybackAnchor {
             transport_id: transport as u64, epoch, position_ms: position, sampled_at_ms: at,
             playing, start_ms: lower, end_ms: upper,
         });
-        model.cursor.bind(duration_f / 1000.0, model.has_waveform, duration > 0, anchor);
+        model.bind_cursor();
+    });
+}
+
+// Home supplies complete snapshots and its separate opening material.
+fn settled_frame() -> ProgressiveWaveformFrame {
+    ProgressiveWaveformFrame {
+        morph_progress: 1.0, visible_coarse_fraction: 1.0, visible_detail_fraction: 1.0,
+        start_fraction: 0.0, end_fraction: 1.0, wobble_phase_seconds: 0.0, morph_from_blob: false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_motion(
+    _: EnvUnowned, _: JObject, id: jlong, morph: jfloat, coarse: jfloat, detail: jfloat, phase: jfloat,
+) {
+    MODELS.with_borrow_mut(|models| {
+        if let Some(model) = models.get_mut(&id) {
+            model.motion(morph, coarse, detail, phase);
+        }
     });
 }
 
@@ -133,7 +189,11 @@ pub unsafe extern "system" fn Java_app_smallthingz_reverb_RangeLayers_body(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_retireWaveform(_: EnvUnowned, _: JObject, id: jlong) {
     MODELS.with_borrow_mut(|models| {
-        if let Some(model) = models.get_mut(&id) { model.body.retire_waveform(); }
+        if let Some(model) = models.get_mut(&id) {
+            model.body.retire_waveform();
+            model.has_waveform = false;
+            model.bind_cursor();
+        }
     });
 }
 
@@ -219,6 +279,28 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_draw<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_rebind_preserves_the_progressive_body_and_its_loading_phase() {
+        let mut timeline = Timeline::default();
+        timeline.body.set_waveform(Some(ProgressiveWaveformData::new(
+            vec![0.8; 32], 16, vec![0.2; 128], 32, true,
+        )));
+        timeline.motion(0.65, 0.5, 0.25, 0.0);
+        timeline.select(0.25, 0.75);
+        let sample = |t: &mut Timeline| t.render_body(180, 72, 1.0, 0xffffffff, 0xff448844).unwrap().to_vec();
+        let before = sample(&mut timeline);
+        timeline.motion(0.65, 0.5, 0.25, 0.4);
+        let moving = sample(&mut timeline);
+        assert!(before != moving, "advancing wobble must repaint the partial waveform");
+        timeline.select(0.25, 0.75);
+        assert!(sample(&mut timeline) == moving, "a selection rebind must preserve the frame");
+        let frame = timeline.frame.unwrap();
+        assert_eq!((frame.start_fraction, frame.end_fraction), (0.25, 0.75));
+        assert_eq!((frame.visible_coarse_fraction, frame.visible_detail_fraction), (0.5, 0.25));
+        timeline.motion(1.0, 0.5, 0.25, 0.4);
+        assert!(sample(&mut timeline) != moving, "settling the morph must change the material");
+    }
 
     #[test]
     fn crossing_the_endpoint_during_draw_requests_one_final_frame() {

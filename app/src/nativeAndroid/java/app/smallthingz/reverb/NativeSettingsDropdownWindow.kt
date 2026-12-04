@@ -214,7 +214,9 @@ internal class NativeSettingsDropdownWindow(
     private fun publish(index: Int) {
         if (index == published || retired) return
         if (!live()) { close(); return }
+        rows[published]?.isSelected = false
         published = index
+        rows[index]?.isSelected = true
         select(model.keys[index])
     }
 

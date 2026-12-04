@@ -1,6 +1,5 @@
 package app.smallthingz.reverb.nativeui
 
-import android.app.Activity
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentUris
@@ -9,66 +8,28 @@ import android.content.Context
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.MediaStore
-import android.view.Choreographer
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import androidx.activity.OnBackPressedDispatcher
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.DurableSaveCoordinator
-import app.smallthingz.reverb.DurableSaveJobs
-import app.smallthingz.reverb.DurableSaveNotifications
-import app.smallthingz.reverb.IncidentHistoryAccess
-import app.smallthingz.reverb.IncidentHistoryController
-import app.smallthingz.reverb.IncidentPresentation
-import app.smallthingz.reverb.JournalHostIoShadow
-import app.smallthingz.reverb.NativeIncidentsScreenOwner
-import app.smallthingz.reverb.NativeLibraryInput
-import app.smallthingz.reverb.NativeMainNavigationState
-import app.smallthingz.reverb.NativeMainSavedNavigation
-import app.smallthingz.reverb.NativeMainScreenInput
-import app.smallthingz.reverb.NativeMainScreenSavedState
-import app.smallthingz.reverb.NativeMainScreenView
-import app.smallthingz.reverb.RANGE_WAVEFORM_DETAIL_BUCKETS
-import app.smallthingz.reverb.RecordingDatabase
-import app.smallthingz.reverb.RecordingEntity
-import app.smallthingz.reverb.RecordingIncident
-import app.smallthingz.reverb.RecordingStorageType
-import app.smallthingz.reverb.ServiceStateOsShadow
-import app.smallthingz.reverb.durableSaveJournalRoot
-import app.smallthingz.reverb.encodeRecordingWaveform
-import app.smallthingz.reverb.getOutputDirectoryId
-import app.smallthingz.reverb.listedProviderRecordingIdentity
-import app.smallthingz.reverb.prepareIncidentHistory
-import app.smallthingz.reverb.recordingIncidentPresentationKey
-import app.smallthingz.reverb.recordingWaveformRevision
-import app.smallthingz.reverb.toggleRecordingIncidentAcknowledgement
+import android.view.ViewConfiguration
+import android.widget.Checkable
+import androidx.lifecycle.lifecycleScope
+import app.smallthingz.reverb.*
 import java.time.Duration
 import java.time.ZoneId
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -77,132 +38,148 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowContentResolver
-import smallthingz.ui.MotionDurationScale
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.phase.NativeViewPhasePointerNode
-import smallthingz.ui.input.phase.NativeViewPointerHitLayout
-import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
-import smallthingz.ui.input.phase.nativePointerHitPath
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.platform.AndroidUiFrameClock
-import smallthingz.ui.reverb.ReverbIncidentCardView
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.text.view.NativeTextSemanticsClip
-import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
-import smallthingz.ui.unit.Density
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], qualifiers = "mdpi", application = Application::class)
+@Config(sdk = [35], qualifiers = "w400dp-h800dp-mdpi", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeMainLibraryScrollbarGestureTest {
-    @Test fun heldThumbExcludesSecondFingerEdgeDismissAndPullRefresh() = Fixture().use { f ->
-        val thumb = f.wakeThumb()
-        val edge = f.point(8f, 100f)
-        val center = f.point(f.viewport.width / 2f, 100f)
-        val initial = f.offset
+    @Test fun heldThumbExcludesSecondFingerEdgeDismissAndPullRefresh() = CatalogWindowFixture().use { f ->
+        val v = f.viewport
+        val thumb = f.begin()
+        val edge = Contact(19, 8f, 100f)
+        val center = edge.copy(x = v.width / 2f)
+        val down = center.copy(y = 320f)
+        val initial = v.scrollY
+        f.touch.event(pointerDown, thumb, edge)
+        f.touch.event(MotionEvent.ACTION_MOVE, thumb, edge.copy(y = 300f))
+        f.touch.event(pointerUp, thumb, edge.copy(y = 300f))
+        assertEquals("library", f.route)
+        f.touch.event(pointerDown, thumb, center)
+        f.touch.event(MotionEvent.ACTION_MOVE, thumb, down)
+        f.settle()
+        assertEquals(initial, v.scrollY)
+        val refresh = v as NativeLibraryRefreshViewport
+        assertEquals(0f, field<NativeLibraryRefreshPull>(refresh, "pull").fraction, 0f)
+        val moved = thumb.copy(y = thumb.y + 160f)
+        f.touch.event(MotionEvent.ACTION_MOVE, moved, down)
+        f.settle()
+        assertTrue(v.scrollY > initial)
+        f.touch.event(MotionEvent.ACTION_POINTER_UP, moved, down)
+        f.settle()
+        val after = v.scrollY
+        f.touch.event(MotionEvent.ACTION_MOVE, center)
+        f.touch.event(MotionEvent.ACTION_UP, center)
+        f.settle()
+        assertEquals(after, v.scrollY)
+        assertFalse("library.refresh" in f.actions)
+        assertEquals("library", f.route)
 
-        f.touch(MotionEvent.ACTION_DOWN, thumb)
-        assertTrue(f.viewport.isScrollIndicatorDragging)
-        f.touch(pointerDown, thumb, edge)
-        f.touch(MotionEvent.ACTION_MOVE, thumb, edge + Offset(0f, 200f))
-        f.touch(pointerUp, thumb, edge + Offset(0f, 200f))
-        assertTrue(f.libraryOpen)
-
-        f.touch(pointerDown, thumb, center)
-        f.touch(MotionEvent.ACTION_MOVE, thumb, center + Offset(0f, 220f))
-        assertEquals(initial, f.offset)
-        assertEquals(0f, f.pull.distanceFraction, 0f)
-
-        val movedThumb = thumb + Offset(0f, 160f)
-        f.touch(MotionEvent.ACTION_MOVE, movedThumb, center + Offset(0f, 220f))
-        f.place() // A distant thumb seek places its anchor in the next traversal.
-        assertTrue(f.offset > initial)
-        f.touch(MotionEvent.ACTION_POINTER_UP, movedThumb, center + Offset(0f, 220f))
-        val afterThumb = f.offset
-        // The remaining pointer's retained path must still end at Scaffold after thumb UP.
-        f.touch(MotionEvent.ACTION_MOVE, center, firstId = 1)
-        f.touch(MotionEvent.ACTION_UP, center, firstId = 1)
-        assertEquals(afterThumb, f.offset)
-        assertFalse(f.pull.isRefreshing)
-        assertTrue(f.libraryOpen)
+        // At the very same physical x, a fresh body DOWN below the painted thumb owns close.
+        v.scrollTo(0, 0)
+        val below = f.thumb().copy(y = 200f)
+        f.touch.event(MotionEvent.ACTION_DOWN, below)
+        assertFalse(v.isThumbDragging)
+        val released = below.copy(y = 350f)
+        f.touch.event(MotionEvent.ACTION_MOVE, released)
+        f.touch.event(MotionEvent.ACTION_UP, released)
+        assertEquals("home", f.route)
     }
 
     @Test fun aSecondFingerOnTheThumbCannotTakeOverAnExistingBodyReservation() {
-        for (atEdge in listOf(true, false)) Fixture().use { f ->
-            val thumb = f.wakeThumb()
-            val body = f.point(if (atEdge) 8f else f.viewport.width / 2f, 170f)
-            val initial = f.offset
-
-            // Reserve the body with DOWN alone, before either edge or scroll has crossed slop.
-            f.touch(MotionEvent.ACTION_DOWN, body)
-            f.touch(pointerDown, body, thumb)
-            assertFalse(f.viewport.isScrollIndicatorDragging)
-            val draggedThumb = thumb + Offset(0f, 160f)
-            f.touch(MotionEvent.ACTION_MOVE, body, draggedThumb)
-            f.touch(pointerUp, body, draggedThumb)
-            f.place()
-            assertEquals(initial, f.offset)
-
-            val movedBody = body + Offset(0f, if (atEdge) 140f else -140f)
-            f.touch(MotionEvent.ACTION_MOVE, movedBody)
-            f.touch(MotionEvent.ACTION_UP, movedBody)
-            if (atEdge) {
-                assertFalse(f.libraryOpen)
-            } else {
-                assertTrue(f.libraryOpen)
-                assertTrue(f.offset > initial)
-            }
+        for (atEdge in listOf(true, false)) CatalogWindowFixture().use { f ->
+            val v = f.viewport
+            val thumb = f.thumb().copy(id = 19)
+            val body = Contact(7, if (atEdge) 8f else v.width / 2f, 270f)
+            val initial = v.scrollY
+            f.touch.event(MotionEvent.ACTION_DOWN, body)
+            f.touch.event(pointerDown, body, thumb)
+            assertFalse(v.isThumbDragging)
+            val moved = thumb.copy(y = thumb.y + 160f)
+            f.touch.event(MotionEvent.ACTION_MOVE, body, moved)
+            f.touch.event(pointerUp, body, moved)
+            f.settle()
+            assertEquals(initial, v.scrollY)
+            val first = body.copy(y = body.y + if (atEdge) 80f else -80f)
+            val end = body.copy(y = body.y + if (atEdge) 140f else -140f)
+            f.touch.event(MotionEvent.ACTION_MOVE, first)
+            f.touch.event(MotionEvent.ACTION_MOVE, end)
+            f.touch.event(MotionEvent.ACTION_UP, end)
+            assertEquals(if (atEdge) "home" else "library", f.route)
+            if (!atEdge) assertTrue(v.scrollY > initial)
         }
     }
 
-    @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = Fixture(incidents = true).use { f ->
-        val (checkbox, checkPress) = f.alignedIncidentCheckboxPress(f.wakeThumb().x)
-        val checkboxRight = f.point(checkbox, checkbox.width.toFloat(), checkbox.height / 2f)
-        assertEquals(f.point((f.viewport.width - f.viewport.paddingRight).toFloat(), 0f).x, checkboxRight.x, 1f)
-        val expected = f.boundIncident(checkbox)
-        assertFalse(expected.acknowledged)
-        // A queued window traversal must not replace the sampled row between DOWN and UP.
-        f.touch(MotionEvent.ACTION_DOWN, checkPress, idleAfter = false)
-        assertFalse(f.viewport.isScrollIndicatorDragging)
-        assertTrue("The actual DOWN must be admitted by the checkbox's click controller", f.hasCheckboxPress(checkbox))
-        f.touch(MotionEvent.ACTION_UP, checkPress)
-        f.assertAcknowledged(expected)
+    @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = CatalogWindowFixture(0).use { f ->
+        val store = FixtureIncidentHistory(f.activity)
+        val history = NativeIncidentHistory(IncidentHistoryController(store), f.activity.lifecycleScope)
+        f.screen = NativeIncidentsScreen(f.library.host, history)
+        f.route = "incidents"
+        f.screen.start()
+        f.settle()
+        val v = f.viewport
+        val ids = f.screen.page().items.filter { it.kind == "toggle" }.map { it.id }
+        val checks = f.children().filter { it is Checkable }.toList()
+        assertEquals(ids.size, checks.size)
+        assertTrue(checks.size > 1)
+        fun aligned(): Pair<View, Contact> {
+            for (offset in 0..v.getChildAt(0).height step 24) {
+                v.scrollTo(0, offset)
+                val thumb = f.thumb()
+                for (check in checks) {
+                    val bounds = f.bounds(check)
+                    if (thumb.y.toInt() in bounds.top until bounds.bottom) {
+                        assertEquals(v.width - 16, bounds.right)
+                        return check to Contact(7, bounds.right - 1f, thumb.y)
+                    }
+                }
+            }
+            error("No incident occurrence aligned with the painted thumb")
+        }
+        val (check, press) = aligned()
+        val id = ids[checks.indexOf(check)].removePrefix("row.")
+        assertFalse((check as Checkable).isChecked)
+        f.touch.event(MotionEvent.ACTION_DOWN, press)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ViewConfiguration.getTapTimeout().toLong() + 1))
+        assertTrue(check.isPressed)
+        assertFalse(v.isThumbDragging)
+        f.touch.event(MotionEvent.ACTION_UP, press)
+        f.settle()
+        assertEquals(listOf(id), store.acknowledgements)
+        assertEquals(listOf(id), history.controller.state.history.rows.filter { it.acknowledged }.map { it.key })
 
-        // The acknowledgement can rebind and lay out the list. Sample the new frame for DOWN.
-        f.place()
-        val thumb = f.wakeThumb()
-        val center = f.point(f.viewport.width / 2f, 200f)
-        val movedCenter = center - Offset(0f, 100f)
-        val initial = f.offset
-        f.touch(MotionEvent.ACTION_DOWN, thumb)
-        assertTrue(f.viewport.isScrollIndicatorDragging)
-        f.touch(pointerDown, thumb, center)
-        f.touch(MotionEvent.ACTION_MOVE, thumb, movedCenter)
-        assertEquals(initial, f.offset)
-        f.touch(pointerUp, thumb, movedCenter)
-        f.touch(MotionEvent.ACTION_UP, thumb)
+        val thumb = f.begin()
+        val center = Contact(19, v.width / 2f, 220f)
+        val moved = center.copy(y = 120f)
+        val initial = v.scrollY
+        f.touch.event(pointerDown, thumb, center)
+        f.touch.event(MotionEvent.ACTION_MOVE, thumb, moved)
+        f.touch.event(pointerUp, thumb, moved)
+        f.touch.event(MotionEvent.ACTION_UP, thumb)
+        f.settle()
+        assertEquals(initial, v.scrollY)
 
-        f.place()
-        val freshThumb = f.wakeThumb()
-        val freshCenter = f.point(f.viewport.width / 2f, 200f)
-        val beforeList = f.offset
-        f.touch(MotionEvent.ACTION_DOWN, freshCenter)
-        f.touch(pointerDown, freshCenter, freshThumb)
-        assertFalse(f.viewport.isScrollIndicatorDragging)
-        val movedThumb = freshThumb + Offset(0f, 160f)
-        f.touch(MotionEvent.ACTION_MOVE, freshCenter, movedThumb)
-        f.touch(pointerUp, freshCenter, movedThumb)
-        f.place()
-        assertEquals(beforeList, f.offset)
-        val freshMovedCenter = freshCenter - Offset(0f, 100f)
-        f.touch(MotionEvent.ACTION_MOVE, freshMovedCenter)
-        assertTrue(f.offset > beforeList)
-        f.touch(MotionEvent.ACTION_UP, freshMovedCenter)
+        val second = f.thumb()
+        f.touch.event(MotionEvent.ACTION_DOWN, center)
+        f.touch.event(pointerDown, center, second)
+        assertFalse(v.isThumbDragging)
+        f.touch.event(MotionEvent.ACTION_MOVE, center, second.copy(y = second.y + 160))
+        f.touch.event(pointerUp, center, second.copy(y = second.y + 160))
+        f.settle()
+        assertEquals(initial, v.scrollY)
+        f.touch.event(MotionEvent.ACTION_MOVE, center.copy(y = 160f))
+        f.touch.event(MotionEvent.ACTION_MOVE, moved)
+        assertTrue(v.scrollY > initial)
+        f.touch.event(MotionEvent.ACTION_UP, moved)
     }
 
     @Test
-    @Config(shadows = [JournalHostIoShadow::class])
+    @Config(application = ReverbApplication::class, shadows = [JournalHostIoShadow::class, CatalogApplicationShadow::class],
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbApplication"])
     fun hiddenMainKeepsMetadataWhileReopenedLibraryRestoresProvenWaveform() = withCompletedSaveStartup { app ->
         val provider = LibraryScanProvider()
         provider.attachInfo(app, ProviderInfo().apply { authority = "media" })
@@ -219,79 +196,69 @@ class NativeMainLibraryScrollbarGestureTest {
         val dao = RecordingDatabase.getInstance(app).recordingDao()
         try {
             runBlocking { dao.upsert(cached) }
-            Fixture(seedSyntheticLibrary = false).use { f ->
-                val library = field<ReverbLibraryScreenContent>(f.root, "library")
-                val mainJob = field<Job>(f.root, "job")
-                fun controllerInput() = field<NativeLibraryInput>(library.owner, "input")
-                fun parentSnapshot() = field<List<RecordingEntity>>(f.root, "librarySnapshot")
-                fun assertMetadataSnapshots() {
-                    assertEquals(metadata, parentSnapshot().single())
-                    assertEquals(metadata, controllerInput().initialRecordings.single())
+            val prefs = getRecorderPreferences(app)
+            val prior = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+            try {
+                assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+                val controller = Robolectric.buildActivity(MainActivity::class.java)
+                controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "library")) })
+                    .start().resume().visible().windowFocusChanged(true)
+                val activity = controller.get()
+                fun owners() = field<Map<String, NativeScreen>>(activity, "owners")
+                fun visible(): RecordingEntity? {
+                    val library = owners()["library"] ?: return null
+                    return field<List<LibraryListItem>>(library, "sections")
+                        .filterIsInstance<LibraryListItem.Recording>().singleOrNull()?.recording
                 }
+                fun awaitScan(index: Int) = await("scan ${index + 1}") { provider.entered[index].count == 0L }
                 try {
-                    assertTrue(f.root.isAttachedToWindow)
-                    f.await("first active scan") { provider.entered[0].count == 0L }
-                    assertEquals(metadata, library.currentState()?.recordings?.single())
-                    field<NativeLibraryScreenInput>(library, "input").dismiss()
-                    assertFalse(f.libraryOpen)
-                    assertFalse(controllerInput().active)
-
-                    // Closing the active controller starts Main's refresh behind the held scan.
+                    awaitScan(0)
+                    assertEquals(metadata, visible())
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    val hidden = checkNotNull(field<Job?>(activity, "hiddenLibraryRefresh"))
+                    assertFalse("library" in owners())
                     provider.release[0].countDown()
-                    f.await("parent scan after listKnown") { provider.entered[1].count == 0L }
-                    assertMetadataSnapshots()
-
-                    val knownSnapshot = parentSnapshot()
-                    provider.release[1].countDown()
-                    f.await("parent refresh assignment and controller bind") {
-                        // Each read returns the cached DAO row, so normalization creates a new list.
-                        val refreshedSnapshot = parentSnapshot()
-                        refreshedSnapshot !== knownSnapshot &&
-                            controllerInput().initialRecordings === refreshedSnapshot
-                    }
-                    assertMetadataSnapshots()
-                    assertEquals(metadata, library.currentState()?.recordings?.single())
+                    awaitScan(1)
+                    assertEquals(metadata, runBlocking { dao.listMetadata() }.single())
                     assertEquals(cached, runBlocking { dao.findById(id) })
+                    provider.release[1].countDown()
+                    await("hidden metadata refresh finished on Home") {
+                        hidden.isCompleted && activity.nativeScreenRoute() == "home"
+                    }
+                    assertFalse(hidden.isCancelled)
+                    assertEquals(metadata, runBlocking { RecordingRepository.listKnownMetadata(app) }.single())
                     assertEquals(1L, provider.entered[2].count)
 
-                    val generation = field<Int>(f.root, "libraryRefreshGeneration")
-                    f.reopenLibrary()
-                    f.await("reopened Library scan") { provider.entered[2].count == 0L }
-                    assertTrue(controllerInput().active)
-                    assertEquals(metadata, library.currentState()?.recordings?.single())
+                    assertTrue(activity.dispatchNativeAction("nav:library", ""))
+                    awaitScan(2)
+                    assertNull(field<Job?>(activity, "hiddenLibraryRefresh"))
+                    assertEquals(metadata, visible())
                     provider.release[2].countDown()
-                    fun reopenEvidence(): String {
-                        val state = library.currentState()
-                        fun describe(rows: List<RecordingEntity>?): String = rows.orEmpty().joinToString {
-                            "${it.id} identity=${it.fileIdentity} duration=${it.durationMillis} " +
-                                "size=${it.sizeBytes} revision=${it.waveformRevision} waveformChars=${it.waveformData.length}"
-                        }
-                        return "active=${controllerInput().active} loaded=${state?.hasLoaded} " +
-                            "failed=${state?.loadFailed} refreshing=${state?.isRefreshing} " +
-                            "saveReadiness=${DurableSaveJobs.readiness.value} " +
-                            "enteredScans=${provider.scanCount} returnedCursors=${provider.returnedCursors.get()} " +
-                            "visible=[${describe(state?.recordings)}] parent=[${describe(parentSnapshot())}] " +
-                            "expected=[${describe(listOf(cached))}]"
-                    }
-                    f.await("reopened Library scan outcome", ::reopenEvidence) {
-                        library.currentState()?.let { it.hasLoaded || it.loadFailed } == true
-                    }
-                    val reopened = checkNotNull(library.currentState())
-                    assertTrue(reopenEvidence(), reopened.hasLoaded && !reopened.loadFailed)
-                    assertEquals(reopenEvidence(), cached, reopened.recordings.singleOrNull())
-                    assertMetadataSnapshots()
-                    assertEquals(generation, field<Int>(f.root, "libraryRefreshGeneration"))
+                    await("reopened Library restored the verified waveform") { visible() == cached }
+                    assertEquals(3, provider.scanCount)
+                    assertEquals(metadata, runBlocking { dao.listMetadata() }.single())
                     assertEquals(cached, runBlocking { dao.findById(id) })
                 } finally {
                     provider.release.forEach { it.countDown() }
-                    f.root.close()
-                    f.await("Main coroutine shutdown") { mainJob.isCompleted }
+                    controller.pause().stop().destroy()
                 }
+            } finally {
+                assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, prior).commit())
             }
         } finally {
             provider.release.forEach { it.countDown() }
             runBlocking { dao.deleteById(id) }
         }
+    }
+
+    private fun await(boundary: String, reached: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        do {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+            if (reached()) return
+            Thread.sleep(5)
+        } while (System.nanoTime() < deadline)
+        error("Timed out waiting for $boundary")
     }
 
     private fun withCompletedSaveStartup(test: (Application) -> Unit) {
@@ -380,180 +347,6 @@ class NativeMainLibraryScrollbarGestureTest {
             error("Read-only Library fixture")
     }
 
-    private class Fixture(incidents: Boolean = false, seedSyntheticLibrary: Boolean = true) : AutoCloseable {
-        private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        private val context = activity.get()
-        private val board = FrameLayout(context)
-        private val lifecycle = object : LifecycleOwner {
-            override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
-        }
-        // Queue Main's first history read so the fixture can install its store before observation.
-        private val dispatcher = if (incidents) Dispatchers.Main else Dispatchers.Main.immediate
-        private val scope = CoroutineScope(dispatcher + AndroidUiFrameClock(Choreographer.getInstance()) +
-            object : MotionDurationScale { override val scaleFactor = 0f })
-        private val incidentAccess = if (incidents) FixtureIncidentHistory(context) else null
-        private val environment = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context),
-            ReverbPalette.fallback(false))
-        val root = NativeMainScreenView.create(context, environment, NativeMainScreenInput(false, false),
-            lifecycle, OnBackPressedDispatcher(), scope, null, board,
-            NativeWindowTextAccessibilityOwner(board, NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped }),
-            NativeMainScreenSavedState(navigation = NativeMainSavedNavigation(showLibrary = !incidents,
-                showIncidents = incidents)), {}, {},
-            registerDirectoryResult = { error("Library fixture never enters Settings") }, releaseInputFocus = {})
-        val viewport: ReverbLibraryRecyclerView
-        private val incidentHistory get() = field<NativeIncidentsScreenOwner>(root, "incidentsOwner").history
-        val pull get() = field<NativeLibraryPullRefreshOwner>(field<ReverbLibraryScreenContent>(root, "library"), "pull")
-        val libraryOpen get() = root.saveState().navigation.showLibrary
-        val offset get() = viewport.computeVerticalScrollOffset()
-        private var downTime = SystemClock.uptimeMillis()
-        private var eventTime = downTime
-
-        init {
-            if (incidentAccess != null) {
-                IncidentHistoryController::class.java.getDeclaredField("access").apply { isAccessible = true }
-                    .set(incidentHistory, incidentAccess)
-            } else if (seedSyntheticLibrary) {
-                // Seed the catalog snapshot Main supplies on first open.
-                NativeMainScreenView::class.java.getDeclaredField("librarySnapshot").apply { isAccessible = true }
-                    .set(root, List(40) { index ->
-                        RecordingEntity("/synthetic-scroll/$index.wav", "Recording $index", "audio/wav",
-                            1_700_000_000_000L, 1_000L, 32_044L, "PCM", RecordingStorageType.FILE, "/synthetic-scroll")
-                    })
-            }
-            board.addView(root, FrameLayout.LayoutParams(-1, -1))
-            context.setContentView(board)
-            root.start()
-            viewport = if (incidents) {
-                shadowOf(Looper.getMainLooper()).idle()
-                check(incidentHistory.state.canMutate && incidentHistory.state.history.rows.isNotEmpty()) {
-                    "The real Incidents controller must publish the fixture's history"
-                }
-                checkNotNull(field<NativeIncidentsScreenView>(root, "incidents").pointerContent?.pointerList)
-            } else {
-                val library = field<ReverbLibraryScreenContent>(root, "library")
-                // The DAO-backed regression can start with a loading body before its first read.
-                if (seedSyntheticLibrary) checkNotNull(library.listViewport) else library.scrollIndicatorViewport
-            }
-            place()
-        }
-
-        fun reopenLibrary() {
-            val open: NativeMainNavigationState.() -> Unit = { openLibrary() }
-            NativeMainScreenView::class.java.getDeclaredMethod("navigate", Function1::class.java)
-                .apply { isAccessible = true }.invoke(root, open)
-        }
-
-        fun await(boundary: String, details: () -> String = { "" }, reached: () -> Boolean) {
-            val main = shadowOf(Looper.getMainLooper())
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            do {
-                main.idleFor(Duration.ofMillis(20))
-                if (reached()) return
-                Thread.sleep(5)
-            } while (System.nanoTime() < deadline)
-            error("Timed out waiting for $boundary. ${details()}")
-        }
-
-        fun place() {
-            board.requestLayout()
-            board.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY))
-            board.layout(0, 0, 400, 600)
-        }
-
-        fun wakeThumb(): Offset {
-            assertTrue(viewport.canScrollVertically(1))
-            viewport.scrollBy(0, 1)
-            val bitmap = Bitmap.createBitmap(viewport.width, viewport.height, Bitmap.Config.ARGB_8888)
-            try { viewport.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
-            val style = checkNotNull(environment.appearance.scrollIndicator)
-            val x = viewport.width - viewport.paddingRight / 2f
-            val y = style.minThumbHeightDp / 2f
-            assertTrue("The right gutter must admit a press aligned with the painted thumb",
-                viewport.canStartScrollIndicatorDrag(x, y))
-            return point(x, y)
-        }
-
-        fun alignedIncidentCheckboxPress(thumbX: Float): Pair<View, Offset> {
-            val listOrigin = point(0f, 0f)
-            val pointer = field<Any>(root, "pointer")
-            val geometry = field<NativeWindowPointerCoordinates>(pointer, "coordinates")
-            val layout = field<NativeViewPointerHitLayout>(pointer, "layout")
-            val aligned = descendants(viewport).filter { it.javaClass.simpleName == "IncidentCheckTarget" }
-                .map { it to point(it, it.width - 3f, it.height / 2f) }
-                .filter { (_, point) ->
-                    viewport.canStartScrollIndicatorDrag(thumbX - listOrigin.x, point.y - listOrigin.y)
-                }.toList()
-            for ((checkbox, point) in aligned) {
-                val probe = MotionEvent.obtain(eventTime, eventTime, MotionEvent.ACTION_DOWN, point.x, point.y, 0)
-                val leaf = try {
-                    geometry.begin(probe)
-                    nativePointerHitPath(layout, Offset(probe.rawX, probe.rawY), PointerType.Touch)
-                        .lastOrNull() as? NativeViewPhasePointerNode
-                } finally { probe.recycle() }
-                if (leaf?.view === checkbox) return checkbox to point
-            }
-            error("None of ${aligned.size} thumb-aligned checkbox edge points hit their checkbox in Main")
-        }
-
-        fun hasCheckboxPress(checkbox: View): Boolean =
-            field<Any?>(field<Any>(checkbox, "input"), "pointer") != null
-
-        fun boundIncident(checkbox: View): RecordingIncident {
-            val card = generateSequence(checkbox) { it.parent as? View }
-                .filterIsInstance<ReverbIncidentCardView>().first()
-            return field<IncidentPresentation>(field<Any>(card, "binding"), "row").incident
-        }
-
-        fun assertAcknowledged(expected: RecordingIncident) {
-            val key = recordingIncidentPresentationKey(expected)
-            assertEquals(listOf(key), checkNotNull(incidentAccess).acknowledgements)
-            assertEquals(listOf(key), incidentHistory.state.history.rows.filter { it.acknowledged }.map { it.key })
-        }
-
-        private fun descendants(view: View): Sequence<View> = sequence {
-            yield(view)
-            if (view is ViewGroup) repeat(view.childCount) { yieldAll(descendants(view.getChildAt(it))) }
-        }
-
-        fun point(x: Float, y: Float): Offset = point(viewport, x, y)
-
-        fun point(view: View, x: Float, y: Float): Offset {
-            val rootLocation = IntArray(2).also(root::getLocationOnScreen)
-            val location = IntArray(2).also(view::getLocationOnScreen)
-            return Offset(x + location[0] - rootLocation[0], y + location[1] - rootLocation[1])
-        }
-
-        fun touch(action: Int, first: Offset, second: Offset? = null, firstId: Int = 0, idleAfter: Boolean = true) {
-            eventTime += 16L
-            if (action == MotionEvent.ACTION_DOWN) downTime = eventTime
-            val points = listOfNotNull(first, second)
-            val properties = Array(points.size) { index -> MotionEvent.PointerProperties().apply {
-                id = if (index == 0) firstId else 1
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            } }
-            val coordinates = Array(points.size) { index -> MotionEvent.PointerCoords().apply {
-                x = points[index].x
-                y = points[index].y
-                pressure = 1f
-                size = 1f
-            } }
-            val event = MotionEvent.obtain(downTime, eventTime, action, points.size, properties, coordinates,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-            try {
-                assertTrue("Main rejected ${MotionEvent.actionToString(action)} at $first " +
-                    "with viewport ${viewport.width}x${viewport.height}", root.dispatchTouchEvent(event))
-            } finally { event.recycle() }
-            if (idleAfter) shadowOf(Looper.getMainLooper()).idle()
-        }
-
-        override fun close() {
-            try { root.close() } finally {
-                try { scope.cancel() } finally { activity.pause().stop().destroy() }
-            }
-        }
-    }
-
     private class FixtureIncidentHistory(private val context: Context) : IncidentHistoryAccess {
         override val revisions = MutableStateFlow(0L)
         val acknowledgements = mutableListOf<String>()
@@ -581,6 +374,14 @@ class NativeMainLibraryScrollbarGestureTest {
         val pointerUp = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
 
         inline fun <reified T> field(owner: Any, name: String): T =
-            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner) as T
+            generateSequence<Class<*>>(owner.javaClass) { it.superclass }
+                .mapNotNull { type -> type.declaredFields.firstOrNull { it.name == name } }.first()
+                .apply { isAccessible = true }.get(owner) as T
     }
+}
+
+/** The case runs the real save hydration under its scoped journal before starting MainActivity. */
+@Implements(ReverbApplication::class, isInAndroidSdk = false)
+class CatalogApplicationShadow {
+    @Implementation fun onCreate() = Unit
 }

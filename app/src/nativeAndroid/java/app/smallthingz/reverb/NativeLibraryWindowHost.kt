@@ -11,8 +11,11 @@ internal class NativeLibraryWindowHost {
         private set
     private var submitted: NativeLibraryWindow? = null
     private var measuredSlots: List<NativeLibrarySlot>? = null
+    private var measuredIds = emptyList<String>()
     private var indexById = emptyMap<String, Int>()
     private var starts = IntArray(0)
+    private class Anchor(val before: Int, val after: Int)
+    private var pendingAnchor: Anchor? = null
     private data class Request(val revision: Long, val first: Int, val end: Int)
     private var requested: Request? = null
     private var scheduled: Runnable? = null
@@ -24,6 +27,7 @@ internal class NativeLibraryWindowHost {
         if (next == null) {
             reset()
             measuredSlots = null
+            measuredIds = emptyList()
             indexById = emptyMap()
             starts = IntArray(0)
             return prior != null
@@ -33,6 +37,7 @@ internal class NativeLibraryWindowHost {
     }
 
     fun reset() {
+        cancelAnchor()
         submitted = null
         requested = null
         scheduled?.let { scheduledViewport?.removeCallbacks(it) }
@@ -63,10 +68,20 @@ internal class NativeLibraryWindowHost {
 
     fun presented() { submitted = model }
 
+    /** Null until the current catalog is measured, -1 when that measurement excludes the row. */
+    fun measuredIndex(rowId: String): Int? {
+        val slots = model?.slots ?: return null
+        if (measuredSlots !== slots) return null
+        return indexById[rowId] ?: -1
+    }
+
+    fun revealY(rowId: String): Int? = measuredIndex(rowId)?.takeIf { it >= 0 }?.let { starts[it] }
+
     private fun matches(rows: List<String>): Boolean {
         val slots = model?.slots ?: return false
-        return measuredSlots === slots && slots.size == rows.size &&
-            rows.indices.all { rows[it] == slots[it].id }
+        // Arbitrary callers can pass stale, reordered or mutable ID lists. Compare their order
+        // without visiting the finished catalog's slot descriptors on every position sample.
+        return measuredSlots === slots && measuredIds == rows
     }
 
     // The populated saver uses the first visible logical slot and its partial pixel offset.
@@ -74,8 +89,9 @@ internal class NativeLibraryWindowHost {
     fun position(rows: List<String>, scrollY: Int, hasEmptyStatus: Boolean): IntArray? {
         if (emptyStatus(rows, hasEmptyStatus)) return intArrayOf(0, scrollY.coerceAtLeast(0))
         if (rows.isEmpty() || !matches(rows)) return null
-        val index = slotAt(scrollY)
-        return intArrayOf(index, (scrollY - starts[index]).coerceAtLeast(0))
+        val y = anchoredY(scrollY)
+        val index = slotAt(y)
+        return intArrayOf(index, (y - starts[index]).coerceAtLeast(0))
     }
 
     fun restoreY(rows: List<String>, index: Int, offset: Int, hasEmptyStatus: Boolean): Int? {
@@ -93,16 +109,36 @@ internal class NativeLibraryWindowHost {
         return (if (index >= 0) index else -index - 2).coerceIn(0, starts.size - 2)
     }
 
+    fun cancelAnchor() { pendingAnchor = null }
+
+    private fun anchoredY(y: Int): Int = pendingAnchor?.takeIf { it.before == y }?.after ?: y
+
+    fun placeAnchor(viewport: ScrollView, target: Int, canPlace: () -> Boolean) {
+        val anchor = Anchor(viewport.scrollY, target)
+        pendingAnchor = anchor
+        viewport.post {
+            if (pendingAnchor === anchor) {
+                pendingAnchor = null
+                if (canPlace() && viewport.scrollY == anchor.before) viewport.scrollTo(0, anchor.after)
+            }
+        }
+    }
+
     /** Return the scroll offset that keeps the previous logical anchor under the same pixel. */
     fun measured(geometry: IntArray, from: Int, scrollY: Int): Int? {
         val window = checkNotNull(model)
         check(geometry.size - from == window.slots.size + 1)
-        val oldIndex = if (starts.size > 1 && scrollY >= starts[0]) slotAt(scrollY) else null
-        val oldId = oldIndex?.let { measuredSlots?.getOrNull(it)?.id }
-        val offset = oldIndex?.let { scrollY - starts[it] } ?: 0
+        // A second measure can arrive before the framework delivers the first posted scroll.
+        // Its old starts already describe the first correction, not the still-visible scrollY.
+        val oldY = anchoredY(scrollY)
+        cancelAnchor()
+        val oldIndex = if (oldY > 0 && starts.size > 1 && oldY >= starts[0]) slotAt(oldY) else null
+        val oldId = oldIndex?.let { measuredIds.getOrNull(it) }
+        val offset = oldIndex?.let { oldY - starts[it] } ?: 0
         if (measuredSlots !== window.slots) {
             measuredSlots = window.slots
-            indexById = window.slots.withIndex().associate { it.value.id to it.index }
+            measuredIds = window.slots.map { it.id }
+            indexById = measuredIds.withIndex().associate { it.value to it.index }
         }
         starts = geometry.copyOfRange(from, geometry.size)
         if (oldIndex == null || starts.size <= 1) return null

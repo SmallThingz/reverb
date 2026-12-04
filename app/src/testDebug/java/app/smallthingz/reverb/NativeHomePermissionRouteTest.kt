@@ -231,7 +231,9 @@ class NativeHomePermissionRouteTest {
         assertRecorderUnavailableAfterGrant()
     }
 
-    @Test fun deniedSheetBlocksActivityNavigationAndDirectDispatchWithoutWindowAuthority() {
+    @Test
+    @Config(application = ReverbApplication::class)
+    fun deniedSheetBlocksActivityNavigationAndDirectDispatchWithoutWindowAuthority() {
         completeOnboarding()
         app.denyPermissions(RECORD_AUDIO)
         screen.start()

@@ -144,7 +144,10 @@ pub(crate) fn layout_with_geometry<'a>(
         let inset = if id.starts_with("option.") { px(12).min(width / 4) } else { 0 };
         let bottom = y + px(height);
         bounds.push(IRect::new(left + inset, y, right, bottom));
-        y = bottom + px(4);
+        // The released recording group joins the end of notification settings to restart.
+        let joins_restart = matches!(id, "quick.save" | "quick.duration" | "quick.duration.error")
+            && items.peek().is_some_and(|(next, _)| *next == "restart.auto");
+        y = if joins_restart { bottom } else { bottom + px(4) };
     }
     (bounds, y)
 }
@@ -152,6 +155,22 @@ pub(crate) fn layout_with_geometry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_notification_row_meets_restart_without_changing_internal_spacing_or_width() {
+        for middle in [vec![], vec![("quick.duration", "edit")],
+            vec![("quick.duration", "edit"), ("quick.duration.error", "text")]] {
+            let mut items = vec![("quick.save", "toggle")];
+            items.extend(middle);
+            items.extend([("restart.auto", "toggle"), ("following", "text")]);
+            let restart = items.len() - 2;
+            let (rows, _) = layout(items, 16, 344, 8, 1.);
+            for (index, pair) in rows.windows(2).enumerate() {
+                assert_eq!(pair[1].top - pair[0].bottom, if index + 1 == restart { 0 } else { 4 });
+            }
+            assert!(rows.iter().all(|row| (row.left, row.right) == (16, 344)));
+        }
+    }
 
     #[test]
     fn window_recipe_places_clearance_tile_selectors_footer_and_section_gutters() {

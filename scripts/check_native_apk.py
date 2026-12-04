@@ -59,11 +59,13 @@ RENDERER_LIB = 'libreverb_ui.so'
 MOVE_LIB = 'libreverb_file_move.so'
 SURFACE_LIB = 'libsmallthingz_ui_jni.so'
 
+FINE_SEEK = APP + 'NativeFineSeekRust;'
 DURATION_WHEEL = APP + 'NativeHomeDurationWheel;'
 ANCHORED_MENU = APP + 'NativeAnchoredMenu;'
 TYPOGRAPHY = APP + 'nativeui/ReverbAndroidTypography;'
 
 EXPORTED = {
+    FINE_SEEK: {'create': '()J', 'close': '(J)V', 'step': '(JIIIIFFFZZJFFJ[F)V'},
     DURATION_WHEEL: {'readFaces': '(DDIII[I)V'},
     ANCHORED_MENU: {'mountAction': f'(Landroid/widget/LinearLayout;{STRING}Z{CLICK}){BUTTON}'},
     TYPOGRAPHY: {'convert': '(FFFZ)F'},
@@ -84,6 +86,7 @@ EXPORTED = {
         'bind': '(JIIIJJIJZII)V', 'draw': f'(J{BUFFER}IIFJII)Z',
     },
     RANGE: {
+        'progress': '(J[FI[FI)V', 'motion': '(JFFFF)V',
         'body': f'(JIIFII){BUFFER}', 'retireWaveform': '(J)V', 'releaseBody': '(J)V',
         'line': f'(J{BUFFER}IIFJI)I', 'needsFrameAfterDraw': '(JJJ)Z',
     },
@@ -94,11 +97,14 @@ EXPORTED = {
 
 # Rust resolves these managed constructors and members by name or passes an
 # instance to Android through a framework callback interface.
+SETTINGS_APPEARANCE = APP + 'nativeui/ReverbSettingsAppearance;'
 RENAME_FIELD = APP + 'NativeLibraryRenameField;'
 MANAGED = {
+    TYPOGRAPHY: {'bind': '(Landroid/widget/TextView;Ljava/lang/String;)V'},
+    SETTINGS_APPEARANCE: {'bindEditor': '(Landroid/widget/EditText;I)V'},
     RENAME_FIELD: {'measureParts': f'({FRAME}I)J'},
     WINDOW: {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}ZI)V',
-             'bindActionKeys': f'({VIEW}{STRING})V'},
+             'bindActionKeys': f'({VIEW}{STRING})V', 'captureControlInputs': '()[I', 'incidentDetailHeights': '()[I'},
     ABOUT: {'onClick': f'({VIEW})V'},
     DIALOG: {'<init>': f'({CONTEXT}I)V'},
     CONFIRM_DIALOG: {'<init>': f'({CONTEXT}I)V', 'cancel': '()V'},
@@ -114,13 +120,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
+FIND_CLASSES = {SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -130,8 +136,11 @@ LINKED_SHIM_CAPTURE = 'bde0eb48d8fdd340a6f640eb9993c48e554ea2b0'
 LINKED_SHIM_TREE = 'bbc1e808e7b118e9aa106950ec7220231c8e13a7'
 MENU_CAPTURE = '8f4e53430518af198679f7b6e061afd18c6e499e'
 MENU_TREE = 'a09fd2dc541c2f906ac2d19ded2ccda21b643b28'
+RENAME_CAPTURE = '71e6a13dea830669fcf503113d2cc0f22d6457bd'
+RENAME_TREE = '484b45e3195823ae460236a32dea2494055b00ba'
 CAPTURE_IDENTITIES = {alias: (sha, tree)
-                      for sha, tree in ((LINKED_SHIM_CAPTURE, LINKED_SHIM_TREE), (MENU_CAPTURE, MENU_TREE))
+                      for sha, tree in ((LINKED_SHIM_CAPTURE, LINKED_SHIM_TREE), (MENU_CAPTURE, MENU_TREE),
+                                        (RENAME_CAPTURE, RENAME_TREE))
                       for alias in (sha, sha[:8])}
 LINKED_CONTRACTS = ('current', *CAPTURE_IDENTITIES)
 SURFACE_C_API = {'stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink'}
@@ -142,9 +151,20 @@ BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
-    managed = MANAGED.copy()
-    del managed[RENAME_FIELD]
     exported = EXPORTED.copy()
+    del exported[FINE_SEEK]
+    exported[RANGE] = exported[RANGE].copy()
+    del exported[RANGE]['progress']
+    del exported[RANGE]['motion']
+    managed = MANAGED.copy()
+    managed[WINDOW] = managed[WINDOW].copy()
+    del managed[WINDOW]['captureControlInputs']
+    del managed[WINDOW]['incidentDetailHeights']
+    del managed[TYPOGRAPHY]
+    del managed[SETTINGS_APPEARANCE]
+    if contract in (RENAME_CAPTURE, RENAME_CAPTURE[:8]):
+        return exported, managed
+    del managed[RENAME_FIELD]
     del exported[DURATION_WHEEL]
     if contract in (MENU_CAPTURE, MENU_CAPTURE[:8]):
         return exported, managed
@@ -161,7 +181,6 @@ def contract_tables(contract):
     del exported[DROPDOWN]
     del exported[SURFACE]
     exported[BLOB] = {'shape': '(FZF[F[F)V'}
-    exported[RANGE] = exported[RANGE].copy()
     del exported[RANGE]['needsFrameAfterDraw']
     exported[RANGE]['advancing'] = '(JJ)Z'
     window = {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}Z)V'}
@@ -241,7 +260,34 @@ def declared_package(source):
     return ''
 
 
-def check_sources(receipts, variant='release'):
+def check_capture_packet(style, window, renderer):
+    # The method descriptor cannot distinguish the nine style values from the two selector heights.
+    def compact(source):
+        return ''.join(source.split())
+
+    fields = ('preferredWidthDp', 'preferredHeightDp', 'selectorWidthDp', 'selectorHeightDp',
+              'selectorSpacingDp', 'segmentWidthDp', 'actionHeightDp', 'actionSpacingDp',
+              'actionSizeDp', 'one', 'loop')
+    require('funinputs(one:Int,loop:Int)=intArrayOf(' + ','.join(fields) + ')' in compact(style)
+            and 'style.inputs(oneHeight,loopHeight)' in compact(style), 'invalid capture control packet producer')
+    require('@KeepprivatefuncaptureControlInputs()=captureMeasure.inputs(captureControlStyle)' in compact(window),
+            'missing capture control packet binding')
+    expected = ('env.call_method(self.callbacks.owner.as_obj(),jni_str!("captureControlInputs"),'
+                'jni_sig!("()[I"),&[])?.l()?;letinputs=env.cast_local::<jni::objects::JIntArray>(inputs)?;'
+                'letmutvalues=[0;11];env.get_int_array_region(&inputs,0,&mutvalues)?;'
+                'let[w,h,sw,sh,spacing,segment,ah,gap,size,one,two]=values;')
+    require(expected in compact(renderer), 'invalid bounded capture control packet read')
+
+
+def check_incident_lookup(window, renderer):
+    require(re.search(r'@Keep\s+private\s+fun\s+incidentDetailHeights\s*\(\s*\)', window),
+            'missing kept incidentDetailHeights callback')
+    require(re.search(r'call_method\s*\(\s*self\.callbacks\.owner\.as_obj\(\)\s*,\s*'
+                      r'jni_str!\("incidentDetailHeights"\)\s*,\s*jni_sig!\("\(\)\[I"\)', renderer),
+            'missing incidentDetailHeights instance lookup on the window owner')
+
+
+def check_sources(receipts, variant='release', contract='current'):
     artifacts = set()
     sources = 0
     for suffix in ('Kotlin', 'JavaWithJavac'):
@@ -249,6 +295,16 @@ def check_sources(receipts, variant='release'):
         receipt = receipts / f'executed-{task}.json'
         if not receipt.exists():
             receipt = receipts / f'configured-{task}.json'
+        if suffix == 'Kotlin' and contract == 'current':
+            inputs = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            for window in (path for path in inputs if path.name == 'NativeReverbWindow.kt'):
+                style = window.with_name('NativeCaptureControlStyle.kt')
+                require(style in inputs, 'missing selected capture control packet producer')
+                app_src = next(parent for parent in window.parents if parent.name == 'nativeAndroid').parent
+                renderer = (app_src / 'main/rust/reverb-ui/src/window.rs').read_text()
+                window_source = window.read_text()
+                check_capture_packet(style.read_text(), window_source, renderer)
+                check_incident_lookup(window_source, renderer)
         count, compiler_archives = check_compile_inputs(receipt, task)
         sources += count
         artifacts.update(compiler_archives)
@@ -307,7 +363,7 @@ def class_blocks(lines):
                 yield descriptor, ''.join(body)
             descriptor = header[1]
             body = []
-        elif descriptor in DEX_OWNERS or ('invoke-' in line and WINDOW in line):
+        elif descriptor in DEX_OWNERS or ('invoke-' in line and (WINDOW in line or FINE_SEEK in line)):
             body.append(line)
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
@@ -323,12 +379,17 @@ def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
+    fine_seek_calls = set()
+    virtual_call = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, '
+                              + re.escape(FINE_SEEK) + r'\.([^:]+):([^\s]+)')
     call = re.compile(r'\|[0-9a-f]+: invoke-[^\n]+, ' + re.escape(WINDOW) + r'\.([^:]+):([^\s]+)')
     for descriptor, body in blocks:
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
         window_calls.update(call.findall(body))
+        if FINE_SEEK in exported:
+            fine_seek_calls.update(virtual_call.findall(body))
     require(any(name == '<init>' for name, _ in window_calls), 'missing invocation of native window constructor')
     for name, signature in exported[WINDOW].items():
         require((name, signature) in window_calls, f'missing invocation of {WINDOW}.{name}')
@@ -341,12 +402,17 @@ def check_dex(blocks, contract='current'):
                 match = re.search(r"name\s*: '" + re.escape(name) + r"'\s+type\s*: '" + re.escape(sig)
                                   + r"'\s+access\s*: 0x[0-9a-fA-F]+ \(([^)]*)\)", classes[owner])
                 flags = match[1].split() if match else ()
+                if owner == WINDOW and name == 'incidentDetailHeights':
+                    require('PRIVATE' in flags, f'{owner} missing private instance {name}{sig}')
                 if owner == ANCHORED_MENU:
                     require('PRIVATE' in flags and 'FINAL' in flags,
                             f'{owner} missing private final instance native {name}{sig}')
                 static = (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
+
+    for name, sig in exported.get(FINE_SEEK, {}).items():
+        require((name, sig) in fine_seek_calls, f'missing instance invocation of {FINE_SEEK}.{name}{sig}')
 
     # ART resolves a short exported JNI name before the overload-qualified name.
     # A second native declaration with that name could call the same C function
@@ -581,7 +647,7 @@ def main():
     if args.source_only and args.receipts is None:
         parser.error('--source-only needs --receipts from the qualification runner')
     if args.receipts is not None:
-        check_sources(args.receipts, args.variant)
+        check_sources(args.receipts, args.variant, args.jni_contract)
     if args.apk:
         check_apk(args.apk, args.apkanalyzer, args.dexdump, args.reference_libs, args.jni_contract)
     print('Native boundary check passed.')

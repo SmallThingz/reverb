@@ -17,7 +17,15 @@ internal interface NativeLibraryDetail : AutoCloseable {
     val touchedPosition: Boolean
     val selectedStart: Int
     val selectedEnd: Int
+    val gestureActive: Boolean
+    fun boundary(isStart: Boolean, millis: Int)
+    val fineSeekKey: Any
+    fun beginFineSeek(initialRate: Float, admitted: () -> Boolean = { true }): NativeFineSeekGesture?
+    fun cancelFineSeek()
     fun loadWaveform(recording: RecordingEntity)
+    fun loadWaveform(recording: RecordingEntity, automatic: Boolean) = loadWaveform(recording)
+    fun revokeWaveform() {}
+    fun setResumed(resumed: Boolean)
     fun playback(state: RecordingPlaybackState)
     fun trim()
     fun restoreTrim(from: Int, until: Int)

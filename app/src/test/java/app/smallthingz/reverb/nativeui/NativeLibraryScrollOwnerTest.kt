@@ -2,212 +2,183 @@ package app.smallthingz.reverb.nativeui
 
 import android.app.Activity
 import android.app.Application
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
+import android.content.Context
+import android.view.Choreographer
+import android.view.MotionEvent
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import android.widget.Scroller
+import androidx.core.view.NestedScrollingParent2
+import androidx.core.view.ViewCompat
+import app.smallthingz.reverb.NativeCatalogScrollView
+import app.smallthingz.reverb.NativeMotionEvents
+import app.smallthingz.reverb.NativeWaveformClock
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import smallthingz.ui.MotionDurationScale
-import smallthingz.ui.animation.core.TargetBasedAnimation
-import smallthingz.ui.animation.core.VectorConverter
-import smallthingz.ui.animation.splineBasedDecay
-import smallthingz.ui.animation.core.spring
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePointerPass
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.runtime.MonotonicFrameClock
-import smallthingz.ui.scroll.NativeVerticalNestedHost
-import smallthingz.ui.scroll.NativeVerticalScrollSource
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.unit.Density
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], qualifiers = "mdpi", application = Application::class)
 class NativeLibraryScrollOwnerTest {
-    @Test fun semanticsPrewarmsScaleAndReadsItAgainOnTheFirstFrame() = withOwner { fixture ->
-        assertTrue(fixture.view.sourceSemanticsScrollBy!!.invoke(80f))
-
-        fixture.frames.deliver(1_000_000_000L) {
-            assertEquals(1, fixture.scale.reads)
-            assertTrue(fixture.userDeltas.isEmpty())
-            fixture.scale.scaleFactor = 0f
+    private class Frames : NativeWaveformClock {
+        var pending: Choreographer.FrameCallback? = null
+        override fun post(frame: Choreographer.FrameCallback) {
+            check(pending == null)
+            pending = frame
         }
-
-        assertEquals(2, fixture.scale.reads)
-        assertEquals(80f, -fixture.userDeltas.sum(), .001f)
-        assertFalse(fixture.frames.hasPendingFrame())
-    }
-
-    @Test fun semanticsAccumulatesScaledIntervalsAndFinishesWhenScaleBecomesZero() = withOwner { fixture ->
-        val spring = TargetBasedAnimation(spring<Float>(), Float.VectorConverter, 0f, 80f)
-        assertTrue(fixture.view.sourceSemanticsScrollBy!!.invoke(80f))
-
-        fixture.frames.deliver(1_000_000_000L)
-        fixture.frames.deliver(1_016_000_000L)
-        assertEquals(spring.getValueFromNanos(8_000_000L), -fixture.userDeltas.sum(), .001f)
-
-        fixture.frames.deliver(1_032_000_000L) { fixture.scale.scaleFactor = .5f }
-        assertEquals(spring.getValueFromNanos(40_000_000L), -fixture.userDeltas.sum(), .001f)
-
-        fixture.frames.deliver(1_048_000_000L) { fixture.scale.scaleFactor = 1f }
-        assertEquals(spring.getValueFromNanos(56_000_000L), -fixture.userDeltas.sum(), .001f)
-
-        fixture.frames.deliver(1_064_000_000L) { fixture.scale.scaleFactor = 0f }
-        assertEquals(spring.getValueFromNanos(Long.MAX_VALUE), -fixture.userDeltas.sum(), .001f)
-        assertFalse(fixture.frames.hasPendingFrame())
-    }
-
-    @Test fun dragMovesImmediatelyAndFlingUsesScaleAtFrameDelivery() = withOwner { fixture ->
-        fixture.scale.scaleFactor = 0f
-        fixture.pointer(0L, 240f, 240f, pressed = true, previouslyPressed = false)
-        fixture.pointer(10L, 200f, 240f)
-        fixture.pointer(20L, 160f, 200f)
-        yield()
-        assertTrue(fixture.userDeltas.isNotEmpty())
-        val deltasAfterSlop = fixture.userDeltas.size
-
-        fixture.pointer(30L, 120f, 160f)
-        yield()
-        assertEquals(listOf(-40f), fixture.userDeltas.drop(deltasAfterSlop))
-        assertFalse(fixture.preFling.isCompleted)
-
-        fixture.scale.scaleFactor = 2f
-        fixture.pointer(40L, 120f, 120f, pressed = false)
-
-        val initialVelocity = fixture.preFling.await()
-        assertTrue(initialVelocity < -1f)
-        assertFalse(fixture.postFling.isCompleted)
-        fixture.frames.deliver(1_000_000_000L) {
-            assertEquals(1, fixture.scale.reads)
+        override fun remove(frame: Choreographer.FrameCallback) {
+            if (pending === frame) pending = null
         }
-        assertEquals(2, fixture.scale.reads)
-        assertFalse(fixture.postFling.isCompleted)
-        // The source spline's first table entry is a numerical approximation at time zero.
-        val decay = splineBasedDecay(fixture.density)
-        val logicalVelocity = -initialVelocity
-        val first = decay.getValueFromNanos(0L, 0f, logicalVelocity)
-        assertEquals(listOf(-first), fixture.flingDeltas)
-
-        fixture.frames.deliver(1_016_000_000L) { fixture.scale.scaleFactor = 0f }
-        val (consumed, remaining) = fixture.postFling.await()
-        val target = decay.getTargetValue(0f, logicalVelocity)
-        assertEquals(listOf(-first, -(target - first)), fixture.flingDeltas)
-        assertEquals(initialVelocity, consumed + remaining, .001f)
-        assertFalse(fixture.frames.hasPendingFrame())
-    }
-
-    private fun withOwner(block: suspend (Fixture) -> Unit) = runBlocking {
-        withTimeout(5_000L) {
-            val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-            try {
-                val fixture = Fixture(activity.get(), this)
-                try {
-                    block(fixture)
-                } finally {
-                    fixture.owner.close()
-                }
-            } finally {
-                activity.pause().stop().destroy()
-            }
+        fun deliver(time: Long) {
+            val frame = checkNotNull(pending)
+            pending = null
+            frame.doFrame(time)
         }
     }
 
-    private class Fixture(activity: Activity, parent: CoroutineScope) {
-        val view = ReverbLibraryRecyclerView(activity)
-        val density = Density(1f)
-        val scale = TestScale(2f)
-        val frames = ControlledFrames()
-        val userDeltas = mutableListOf<Float>()
-        val flingDeltas = mutableListOf<Float>()
-        val preFling = CompletableDeferred<Float>()
-        val postFling = CompletableDeferred<Pair<Float, Float>>()
-        val owner: NativeLibraryScrollOwner
-
-        init {
-            activity.setContentView(view)
-            assertTrue(view.isAttachedToWindow)
-            val environment = ReverbViewEnvironment(
-                density, createFontFamilyResolver(activity), ReverbPalette.fallback(false),
-            )
-            owner = NativeLibraryScrollOwner(
-                view, environment, frames, CoroutineScope(parent.coroutineContext + scale),
-                object : NativeVerticalNestedHost {
-                    override fun preScroll(availableY: Float, source: NativeVerticalScrollSource): Float {
-                        when (source) {
-                            NativeVerticalScrollSource.USER_INPUT -> userDeltas += availableY
-                            NativeVerticalScrollSource.SIDE_EFFECT -> flingDeltas += availableY
-                        }
-                        return availableY
-                    }
-
-                    override fun postScroll(consumedY: Float, availableY: Float, source: NativeVerticalScrollSource) = 0f
-
-                    override suspend fun preFling(availableY: Float): Float {
-                        assertSame(scale, currentCoroutineContext()[MotionDurationScale])
-                        preFling.complete(availableY)
-                        return 0f
-                    }
-
-                    override suspend fun postFling(consumedY: Float, availableY: Float): Float {
-                        assertSame(scale, currentCoroutineContext()[MotionDurationScale])
-                        postFling.complete(consumedY to availableY)
-                        return 0f
-                    }
-                },
-                parentInterested = { false },
-            )
+    private class Parent(context: Context) : FrameLayout(context), NestedScrollingParent2 {
+        var preFlingVelocity: Float? = null
+        var childFling: Pair<Float, Boolean>? = null
+        var nonTouchFinished = 0
+        var nonTouchConsumed = 0
+        override fun onStartNestedScroll(child: View, target: View, axes: Int) =
+            axes and View.SCROLL_AXIS_VERTICAL != 0
+        override fun onStartNestedScroll(child: View, target: View, axes: Int, type: Int) =
+            onStartNestedScroll(child, target, axes)
+        override fun onNestedScrollAccepted(child: View, target: View, axes: Int, type: Int) = Unit
+        override fun onNestedPreScroll(target: View, dx: Int, dy: Int, consumed: IntArray, type: Int) = Unit
+        override fun onNestedScroll(target: View, dxConsumed: Int, dyConsumed: Int, dxUnconsumed: Int,
+            dyUnconsumed: Int, type: Int) {
+            if (type == ViewCompat.TYPE_NON_TOUCH) nonTouchConsumed += dyConsumed
         }
-
-        fun pointer(time: Long, y: Float, previousY: Float, pressed: Boolean = true, previouslyPressed: Boolean = true) {
-            val position = Offset(100f, y)
-            val change = NativeDragPointerChange(
-                1L, time, position, Offset(100f, previousY), pressed, previouslyPressed,
-                PointerType.Touch, position,
-            )
-            val event = NativeDragPointerEvent(listOf(change), Offset.Zero)
-            NativePointerPass.entries.forEach { owner.dragNode.dispatch(event, it) }
+        override fun onStopNestedScroll(target: View, type: Int) {
+            if (type == ViewCompat.TYPE_NON_TOUCH) nonTouchFinished++
+        }
+        override fun onNestedPreFling(target: View, velocityX: Float, velocityY: Float): Boolean {
+            preFlingVelocity = velocityY
+            return false
+        }
+        override fun onNestedFling(target: View, velocityX: Float, velocityY: Float, consumed: Boolean): Boolean {
+            childFling = velocityY to consumed
+            return false
         }
     }
 
-    private class TestScale(initialScale: Float) : MotionDurationScale {
+    private class Fixture(height: Int) : AutoCloseable {
+        val host = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        val frames = Frames()
+        val parent = Parent(host.get())
+        var scale = 2f
         var reads = 0
-            private set
-        override var scaleFactor = initialScale
-            get() {
-                reads++
-                return field
+        val samples = mutableListOf<Float>()
+        var velocity: Int? = null
+        val v = object : NativeCatalogScrollView(host.get(), frames, { reads++; scale }) {
+            override fun dispatchPhysicalScroll(distance: Float): Float {
+                samples += distance
+                return super.dispatchPhysicalScroll(distance)
             }
+            override fun fling(velocityY: Int) {
+                velocity = velocityY
+                super.fling(velocityY)
+            }
+        }
+        val touch = NativeMotionEvents(v::dispatchTouchEvent)
+        init {
+            parent.addView(v, FrameLayout.LayoutParams(400, height))
+            host.get().setContentView(parent)
+            v.addView(FrameLayout(host.get()).apply { minimumHeight = 50_000 })
+            v.catalogThumb = true
+            v.isNestedScrollingEnabled = true
+            fun exact(value: Int) = View.MeasureSpec.makeMeasureSpec(value, View.MeasureSpec.EXACTLY)
+            parent.measure(exact(400), exact(height))
+            parent.layout(0, 0, 400, height)
+        }
+        fun page() = v.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)
+        override fun close() { host.pause().stop().destroy() }
     }
 
-    private class ControlledFrames : MonotonicFrameClock {
-        private val requests = Channel<CompletableDeferred<Long>>(Channel.UNLIMITED)
+    @Test fun semanticsPrewarmsScaleAndReadsItAgainOnTheFirstFrame() = Fixture(80).use { f ->
+        assertTrue(f.page())
+        assertEquals(1, f.reads)
+        assertTrue(f.samples.isEmpty())
+        f.scale = 0f
+        f.frames.deliver(1_000_000_000L)
+        assertEquals(2, f.reads)
+        assertEquals(80f, -f.samples.sum(), .001f)
+        assertEquals(80, f.v.scrollY)
+        assertNull(f.frames.pending)
+    }
 
-        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
-            val time = CompletableDeferred<Long>()
-            requests.send(time)
-            return onFrame(time.await())
+    @Test fun semanticsAccumulatesScaledIntervalsAndFinishesWhenScaleBecomesZero() = Fixture(80).use { f ->
+        fun assertSpring(millis: Int) {
+            val t = millis / 1000.0 * sqrt(1500.0)
+            val expected = (80 * (1 - (1 + t) * exp(-t))).toFloat()
+            assertEquals(expected, -f.samples.sum(), .001f)
+            assertEquals(expected.roundToInt(), f.v.scrollY)
         }
+        assertTrue(f.page())
+        f.frames.deliver(1_000_000_000L)
+        f.frames.deliver(1_016_000_000L)
+        assertSpring(8)
+        f.scale = .5f
+        f.frames.deliver(1_032_000_000L)
+        assertSpring(40)
+        f.scale = 1f
+        f.frames.deliver(1_048_000_000L)
+        assertSpring(56)
+        f.scale = 0f
+        f.frames.deliver(1_064_000_000L)
+        assertEquals(80f, -f.samples.sum(), .001f)
+        assertEquals(80, f.v.scrollY)
+        assertNull(f.frames.pending)
+    }
 
-        suspend fun deliver(time: Long, beforeDelivery: () -> Unit = {}) {
-            val frame = requests.receive()
-            beforeDelivery()
-            frame.complete(time)
-            yield()
+    @Test fun dragMovesImmediatelyAndFlingUsesScaleAtFrameDelivery() = Fixture(400).use { f ->
+        f.scale = 0f
+        f.touch.one(MotionEvent.ACTION_DOWN, 100f, 240f)
+        f.touch.one(MotionEvent.ACTION_MOVE, 100f, 200f)
+        f.touch.one(MotionEvent.ACTION_MOVE, 100f, 160f)
+        val afterSlop = f.v.scrollY
+        assertTrue(afterSlop > 0)
+        f.touch.one(MotionEvent.ACTION_MOVE, 100f, 120f)
+        assertEquals(afterSlop + 40, f.v.scrollY)
+        assertNull(f.velocity)
+        assertNull(f.parent.preFlingVelocity)
+        assertNull(f.frames.pending)
+
+        f.scale = 2f
+        f.touch.one(MotionEvent.ACTION_UP, 100f, 120f)
+        val speed = checkNotNull(f.velocity)
+        assertTrue(speed > 1)
+        assertEquals(speed.toFloat(), checkNotNull(f.parent.preFlingVelocity), .001f)
+        assertEquals(speed.toFloat() to true, f.parent.childFling)
+        assertEquals(0, f.parent.nonTouchFinished)
+        val releaseY = f.v.scrollY
+        val androidSpline = Scroller(f.v.context).apply {
+            fling(0, 0, 0, speed, 0, 0, 0, Int.MAX_VALUE)
         }
-
-        fun hasPendingFrame() = requests.tryReceive().isSuccess
+        assertEquals(1, f.reads)
+        f.frames.deliver(1_000_000_000L)
+        assertEquals(2, f.reads)
+        assertNotNull(f.frames.pending)
+        assertEquals(0, f.parent.nonTouchFinished)
+        // The Android spline's time-zero sample is approximately 2.2888e-5 of its target.
+        val first = -f.samples.single()
+        assertEquals(androidSpline.finalY * .000022888f, first, .00004f)
+        f.scale = 0f
+        f.frames.deliver(1_016_000_000L)
+        assertEquals(2, f.samples.size)
+        assertEquals(androidSpline.finalY.toFloat() - first, -f.samples.last(), 1f)
+        assertEquals(androidSpline.finalY.toFloat(), (f.v.scrollY - releaseY).toFloat(), 1f)
+        assertEquals(f.v.scrollY - releaseY, f.parent.nonTouchConsumed)
+        assertEquals(1, f.parent.nonTouchFinished)
+        assertNull(f.frames.pending)
     }
 }

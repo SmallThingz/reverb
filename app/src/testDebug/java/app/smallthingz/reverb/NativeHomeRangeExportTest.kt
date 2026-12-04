@@ -200,7 +200,11 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         fun mountBlob() = blob.mount(host, item("home.capture.one"), 0, 0, 240, 240, false, screen::action)
         mountBlob()
         try {
-            val first = requireNotNull(mailbox.currentRegistration())
+            val target = host.getChildAt(0)
+            assertTrue(item("home.capture.one").checked)
+            assertTrue(target.isAttachedToWindow && target.isShown && target.hasWindowFocus())
+            assertEquals(android.view.View.VISIBLE, target.windowVisibility)
+            val first = requireNotNull(mailbox.currentRegistration()) { "Visible recording has no visualization lease" }
             val connection = activity.connections.single()
             store().use { source ->
                 val pinned = source.snapshot(4.0)

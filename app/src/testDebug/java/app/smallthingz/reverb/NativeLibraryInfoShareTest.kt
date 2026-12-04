@@ -45,6 +45,10 @@ class NativeLibraryInfoShareTest {
                 f.menu(record, "info")
                 fun location() = f.page().items.single { it.id.endsWith(".location") }.value
                 assertEquals(f.host.activity.getString(R.string.recording_details_loading), location())
+                val anchor = android.view.View(f.host.activity)
+                f.host.activity.setContentView(anchor)
+                assertTrue(anchor.isAttachedToWindow && anchor.isShown)
+                checkNotNull(f.page().libraryInfo).mount(anchor)
                 io.runNext()
                 f.idle()
                 assertEquals(record.id, location())

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.os.SystemClock
 import android.view.MotionEvent
 import org.junit.Assert.*
 import org.junit.Test
@@ -7,6 +8,64 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 
 class InlinePlaybackRowAuthorityTest : InlineLibraryPlaybackFixture() {
+    @Test fun playbackControlsCannotWriteOrCollapseAfterTrimEntryBeforeNextFrame() {
+        val player = open(a)
+        expectStart(a)
+        val published = checkNotNull(activity.nativeScreenPage())
+        val trim = published.items.single { it.id.endsWith(".trim") }.id
+        val seek = published.items.single { it.id.endsWith(".seek") }.id
+        val collapse = published.items.single { it.id.endsWith(".collapse") }.id
+
+        assertTrue(activity.dispatchNativeAction(trim, ""))
+        assertTrue(player.trimming)
+        // Both controls belong to the ordinary player that was on screen at touch-down.
+        activity.dispatchNativeAction(seek, "0:01.500")
+        val drafts = checkNotNull(library.saveState().getBundle("times"))
+        activity.dispatchNativeAction(collapse, "")
+        assertSame("A retired playback control closed the live trim editor", player, detail)
+        assertTrue(player.trimming)
+        assertFalse("A retired seek field wrote into the trim draft", drafts.containsKey("seek"))
+
+        frame()
+        val cancel = checkNotNull(activity.nativeScreenPage()).items.single { it.id.endsWith(".cancel") }
+        assertTrue(activity.dispatchNativeAction(cancel.id, ""))
+        assertSame(player, detail)
+        assertFalse(player.trimming)
+        noStart()
+    }
+
+    @Test fun outgoingControlsCannotEditOrCloseSameRecordingReopenedBeforeNextFrame() {
+        val first = open(a)
+        expectStart(a)
+        val outgoing = checkNotNull(activity.nativeScreenPage())
+        val seek = outgoing.items.single { it.id.endsWith(".seek") }.id
+        val collapse = outgoing.items.single { it.id.endsWith(".collapse") }.id
+        assertTrue(activity.dispatchNativeAction(collapse, ""))
+        assertNull(detail)
+        // The fixture's catalog completes on Main.immediate. Leave the next presentation frame pending.
+        openFromNotification(a)
+        val reopened = checkNotNull(detail) { "Notification did not reopen the detail" }
+        assertNotSame(first, reopened)
+        assertEquals(a, reopened.row)
+        expectStart(a)
+
+        activity.dispatchNativeAction(seek, "0:01.500")
+        val drafts = checkNotNull(library.saveState().getBundle("times"))
+        activity.dispatchNativeAction(collapse, "")
+        assertSame("An outgoing control closed the replacement expansion", reopened, detail)
+        assertFalse("A retired field changed the replacement draft", drafts.containsKey("seek"))
+
+        frame()
+        val fresh = checkNotNull(activity.nativeScreenPage())
+        val freshSeek = fresh.items.single { it.id.endsWith(".seek") }.id
+        assertTrue(activity.dispatchNativeAction(freshSeek, "0:00.750"))
+        assertEquals("0:00.750", library.saveState().getBundle("times")?.getString("seek"))
+        val freshCollapse = fresh.items.single { it.id.endsWith(".collapse") }.id
+        assertTrue(activity.dispatchNativeAction(freshCollapse, ""))
+        assertNull(detail)
+        noStart()
+    }
+
     @Test fun collapseBeforeRecomposition_rejectsRetainedPreparedAndSeekStartHandoffs() {
         val first = open(a)
         expectStart(a)
@@ -118,12 +177,19 @@ class InlinePlaybackRowAuthorityTest : InlineLibraryPlaybackFixture() {
         assertEquals(1000, media.currentPositionRaw)
         assertEquals(1750, media.pendingSeek)
         assertFalse(live.playing || media.isReallyPlaying)
+        val beforeCompletion = SystemClock.uptimeMillis()
         media.invokeSeekCompleteListener()
+        // The shadow applies the queued seek before notifying the service. Once the
+        // service resumes audio its raw cursor includes the elapsed playback time.
+        assertEquals(1750, ReflectionHelpers.getField<Int>(media, "startOffset"))
         idle()
         assertFalse(queue.pending || queue.resume)
         assertEquals(-1, media.pendingSeek)
-        assertEquals(1750, media.currentPositionRaw)
         assertTrue(live.playing && media.isReallyPlaying)
+        val resumedAt = ReflectionHelpers.getField<Long>(media, "startTime")
+        val now = SystemClock.uptimeMillis()
+        assertTrue(resumedAt in beforeCompletion..now)
+        assertEquals(1750L + (now - resumedAt), media.currentPositionRaw.toLong())
         assertEquals(generation, live.generation)
         assertSame(fresh, detail)
         noStart()
@@ -163,6 +229,9 @@ class InlinePlaybackRowAuthorityTest : InlineLibraryPlaybackFixture() {
         idle()
         val restored = checkNotNull(detail)
         assertNotSame(original, restored)
+        assertFalse(RecordingPlayback.positionObserved())
+        mount(restored)
+        idle()
         assertEquals(1150, restored.cursor)
         assertTrue(RecordingPlayback.positionObserved())
         reattach(restored)

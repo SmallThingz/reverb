@@ -21,6 +21,11 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
 
 /// Returns the Settings intrinsic bottom, including the footer inset, before viewport clamping.
 pub(crate) fn layout_with_geometry(page: &Page, scene: &mut Scene, geometry: settings::Geometry) -> Option<i32> {
+    layout_with_capture(page, scene, geometry, None)
+}
+
+pub(crate) fn layout_with_capture(page: &Page, scene: &mut Scene, geometry: settings::Geometry,
+    capture: Option<&home::CaptureRows>) -> Option<i32> {
     let margin = scene.dp(16.).min(scene.width / 8);
     let right = scene.width - margin;
     let text_scale = scene.font_scale.max(1.);
@@ -36,6 +41,8 @@ pub(crate) fn layout_with_geometry(page: &Page, scene: &mut Scene, geometry: set
         for (index, item) in page.items.iter().enumerate() {
             let bounds = if permission_home {
                 home::permission_layout(&item.id, scene.width, scene.height, scene.density, scene.rtl, scene.font_scale)
+            } else if let Some(rows) = capture {
+                home::layout_with_rows(&item.id, scene.width, scene.height, scene.density, scene.rtl, rows)
             } else {
                 home::layout(&item.id, scene.width, scene.height, scene.density, scene.rtl)
             };
@@ -78,7 +85,9 @@ pub(crate) fn layout_with_geometry(page: &Page, scene: &mut Scene, geometry: set
         scene.title(margin + left_inset, top, right - right_inset, bottom);
         top = bottom;
     }
-    let keys = page.items.iter().filter(|i| toolbar_bounds(&i.id).is_none()).map(|i| (i.id.as_str(), i.kind.as_str()));
+    let keys = page.items.iter().filter(|i| toolbar_bounds(&i.id).is_none()).map(|i| (i.id.as_str(), match i.kind.as_str() {
+        "settings-tile-label" => "text", "settings-tile-action" => "button", kind => kind,
+    }));
     let (rows, body_bottom) = match page.route.as_str() {
         "onboarding" => onboarding::layout(keys, margin, right, top, scene.density),
         "library" => library::layout(keys, margin, right, top, scene.density),

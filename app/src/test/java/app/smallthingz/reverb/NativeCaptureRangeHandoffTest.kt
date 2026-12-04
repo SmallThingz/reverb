@@ -220,7 +220,7 @@ class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
             service, "visualizationCallbacks")
         val foreground = read<UiForegroundOwnerTracker>(service, "appUiForegroundOwners")
         val back = NativeHomeRangeBack(host, ::mounted, screen::beginRangeBack, screen::cancelRangeBack,
-            screen::commitRangeBack)
+            screen::commitRangeBack, screen::closeRangeWithoutMotion)
         var audioPosts = 0
         var blobSize = 240
         private var wave: NativeLibraryRangeView? = null

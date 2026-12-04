@@ -2,11 +2,15 @@ package app.smallthingz.reverb.nativeui
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.SystemClock
 import android.text.InputType
 import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.ContextThemeWrapper
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
@@ -21,6 +25,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.smallthingz.reverb.*
 import kotlinx.coroutines.Dispatchers
+import org.smallthingz.ui.NativeReaderPalette
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,7 +54,9 @@ class NativeRenameFieldMetricsTest {
     @Suppress("DEPRECATION")
     private fun withRename(dpi: Int = 160, scale: Float = 1f, support: Boolean = false,
                            restoreFocus: Boolean = false, viewportDp: Pair<Int, Int>? = null,
-                           check: (EditText, TextView?) -> Unit) {
+                           initiallyDark: Boolean? = null,
+                           afterOpen: ((FrameLayout, NativeReverbWindow, NativeLibraryScreen, List<String>) -> Unit)? = null,
+                           check: (EditText, TextView?) -> Unit = { _, _ -> }) {
         val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
         val resources = activity.resources
@@ -96,6 +103,7 @@ class NativeRenameFieldMetricsTest {
                 }, knownRecordings = { listOf(recording) }, refreshRecordings = { listOf(recording) },
                     rowIo = Dispatchers.Main.immediate, describeLocation = { _, row -> row.id })
                 screen = route
+                initiallyDark?.let(window::setDark)
                 window.setStarted(true)
                 route.start()
             }
@@ -138,6 +146,7 @@ class NativeRenameFieldMetricsTest {
                 editor != null && editor.height > 0 && editor.hasWindowFocus() && host.findFocus() === editor &&
                     insets != null && insets.isVisible(ime) && insets.getInsets(ime).bottom > 0
             }
+            afterOpen?.invoke(host, requireNotNull(renderer), requireNotNull(screen), saveActions)
             if (restoreFocus) {
                 lateinit var previous: EditText
                 runOnDeviceMain {
@@ -191,6 +200,104 @@ class NativeRenameFieldMetricsTest {
             }
         }
     }
+
+    @Test fun darkToLightRetainsFocusedRenameSelectionAndActiveImeWithoutRearmingFirstOpen() =
+        withRename(initiallyDark = true, afterOpen = { host, window, route, saves ->
+            lateinit var editor: EditText
+            lateinit var connection: android.view.inputmethod.InputConnection
+            lateinit var cancel: Button
+            lateinit var key: String
+            val focusChanges = mutableListOf<Pair<View?, View?>>()
+            val listener = ViewTreeObserver.OnGlobalFocusChangeListener { old, new -> focusChanges += old to new }
+            fun assertPalette(dark: Boolean) {
+                val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
+                val expected = ContextThemeWrapper(host.context, theme)
+                val palette = NativeReaderPalette.resolve(expected, dark)
+                assertEquals(palette.onSurface, editor.currentTextColor)
+                assertEquals(palette.onSurfaceVariant, editor.currentHintTextColor)
+                val colors = expected.obtainStyledAttributes(intArrayOf(android.R.attr.textColorHighlight))
+                try {
+                    assertTrue(colors.hasValue(0))
+                    assertEquals(colors.getColor(0, 0), editor.highlightColor)
+                } finally { colors.recycle() }
+                // Sample both pixels of the 2dp focused outline at the fixture's 160dpi.
+                val image = Bitmap.createBitmap(editor.width, editor.height, Bitmap.Config.ARGB_8888)
+                try {
+                    editor.background.draw(Canvas(image))
+                    for (y in 0..1) assertEquals(palette.primary, image.getPixel(image.width / 2, y))
+                } finally { image.recycle() }
+            }
+
+            try {
+                runOnDeviceMain {
+                    editor = host.findFocus() as EditText
+                    val item = route.page().items.single { it.id == editor.tag }
+                    key = requireNotNull(item.editorRestoreKey)
+                    editor.setSelection(1, 4)
+                    val buffer = editor.editableText
+                    val before = buffer.toString()
+                    val attrs = EditorInfo()
+                    connection = requireNotNull(editor.onCreateInputConnection(attrs))
+                    assertEquals(EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_FORCE_ASCII or
+                        EditorInfo.IME_FLAG_NO_FULLSCREEN, attrs.imeOptions)
+                    assertNull(route.page().libraryRenameFocus)
+                    host.viewTreeObserver.addOnGlobalFocusChangeListener(listener)
+                    assertPalette(true)
+                    window.setDark(false)
+                    assertSame(editor, host.findFocus())
+                    assertSame(editor, host.findViewWithTag<EditText>(item.id))
+                    assertSame(buffer, editor.editableText)
+                    assertEquals(before, buffer.toString())
+                    assertEquals(1, editor.selectionStart)
+                    assertEquals(4, editor.selectionEnd)
+                    assertEquals(key, route.page().items.single { it.id == item.id }.editorRestoreKey)
+                    assertPalette(false)
+                }
+                instrumentation.waitForIdleSync()
+                runOnDeviceMain {
+                    assertTrue(focusChanges.isEmpty())
+                    assertSame(editor, host.findFocus())
+                    assertTrue(ViewCompat.getRootWindowInsets(editor)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
+                    assertEquals(1, editor.selectionStart)
+                    assertEquals(4, editor.selectionEnd)
+                    val expected = editor.text.toString().replaceRange(1, 4, "/")
+                    assertTrue(connection.commitText("/", 1))
+                    assertEquals(expected, editor.text.toString())
+                    assertTrue(connection.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                }
+                await("same rename session accepted IME Done and published validation") {
+                    val item = route.page().items.single { it.id == editor.tag }
+                    item.editorRestoreKey == key && item.validationError == host.context.getString(R.string.rename_recording_illegal_chars) &&
+                        saves == listOf(item.id.removeSuffix(".name-edit") + ".save")
+                }
+                runOnDeviceMain {
+                    cancel = descendants(host).filterIsInstance<Button>().single { it.text.toString() ==
+                        host.context.getString(R.string.common_cancel) }
+                    cancel.isFocusableInTouchMode = true
+                    assertTrue(cancel.requestFocus())
+                    assertNull(route.page().libraryRenameFocus)
+                    androidx.core.view.WindowCompat.getInsetsController((host.context as ComponentActivity).window,
+                        cancel).hide(WindowInsetsCompat.Type.ime())
+                }
+                await("keyboard hidden after focus moved away") {
+                    ViewCompat.getRootWindowInsets(cancel)?.isVisible(WindowInsetsCompat.Type.ime()) == false
+                }
+                runOnDeviceMain {
+                    window.setDark(true)
+                    window.present("library", route.page())
+                }
+                instrumentation.waitForIdleSync()
+                runOnDeviceMain {
+                    assertSame(cancel, host.findFocus())
+                    assertEquals(listOf(editor to cancel), focusChanges)
+                    assertFalse(requireNotNull(ViewCompat.getRootWindowInsets(cancel)).isVisible(WindowInsetsCompat.Type.ime()))
+                    assertSame(editor, host.findViewWithTag<EditText>(editor.tag))
+                    assertEquals(1, saves.size)
+                }
+            } finally {
+                runOnDeviceMain { host.viewTreeObserver.removeOnGlobalFocusChangeListener(listener) }
+            }
+        })
 
     @Test fun defaultBodyLineFitsReleased56dpContainer() {
         val samples = mutableListOf<Pair<Int, Int>>()

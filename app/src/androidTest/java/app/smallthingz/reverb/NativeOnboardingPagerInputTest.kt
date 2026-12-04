@@ -1,0 +1,367 @@
+package app.smallthingz.reverb
+
+import android.graphics.Rect
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.View
+import android.view.MotionEvent
+import android.widget.TextView
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import kotlin.math.abs
+
+@RunWith(AndroidJUnit4::class)
+class NativeOnboardingPagerInputTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    private fun <T : Any> onMain(read: () -> T): T {
+        var result: T? = null
+        runOnDeviceMain { result = read() }
+        return requireNotNull(result)
+    }
+
+    private fun OnboardingPagerDeviceFixture.control(label: Int): TextView? {
+        val text = activity.getString(label)
+        return views().filterIsInstance<TextView>().singleOrNull {
+            it.text.toString().lineSequence().first() == text && it.isClickable && it.isEnabled && it.isShown
+        }
+    }
+
+    private fun bounds(view: View): Rect {
+        val rect = Rect()
+        assertTrue("Control has visible bounds", view.getLocalVisibleRect(rect))
+        val origin = IntArray(2)
+        view.getLocationOnScreen(origin)
+        rect.offset(origin[0], origin[1])
+        return rect
+    }
+
+    private fun pointer(down: Long, action: Int, x: Float, y: Float) {
+        val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+        try {
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            instrumentation.sendPointerSync(event)
+        } finally { event.recycle() }
+    }
+
+    private fun drag(x: Float, y: Float, dx: Float, dy: Float, cancel: Boolean = false,
+                     held: () -> Unit = {}) {
+        val down = SystemClock.uptimeMillis()
+        pointer(down, MotionEvent.ACTION_DOWN, x, y)
+        var lastX = x
+        var lastY = y
+        var finished = false
+        try {
+            for (i in 1..8) {
+                SystemClock.sleep(16)
+                lastX = x + dx * i / 8
+                lastY = y + dy * i / 8
+                pointer(down, MotionEvent.ACTION_MOVE, lastX, lastY)
+            }
+            held()
+            finished = true
+            pointer(down, if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP, lastX, lastY)
+        } finally {
+            if (!finished) pointer(down, MotionEvent.ACTION_CANCEL, lastX, lastY)
+        }
+    }
+
+    private fun commitSwipe(rtl: Boolean, forward: Boolean) = withOnboardingPager(1, 320, 420, rtl) {
+        await("buffer page") { step == 1 && control(R.string.onboarding_one_shot_title) != null }
+        val rect = onMain { bounds(pageScroll()) }
+        val leftward = forward != rtl
+        val x = rect.left + rect.width() * (if (leftward) .83f else .17f)
+        val dx = rect.width() * (if (leftward) -.66f else .66f)
+        val before = onMain { actions.toList() }
+        drag(x, rect.top + rect.height() * .12f, dx, 0f)
+        val destination = if (forward) 2 else 0
+        await("horizontal drag settled on step $destination") {
+            step == destination && views().filterIsInstance<TextView>().none {
+                it.text.toString().lineSequence().first() == activity.getString(R.string.onboarding_one_shot_title) &&
+                    it.isShown && it.getLocalVisibleRect(Rect())
+            }
+        }
+        runOnDeviceMain {
+            assertFalse("A drag cannot activate the original child", actions.drop(before.size).any { it.startsWith("buffer.") })
+        }
+    }
+
+    @Test fun forwardSwipeLtr() = commitSwipe(false, true)
+    @Test fun backwardSwipeLtr() = commitSwipe(false, false)
+    @Test fun forwardSwipeRtl() = commitSwipe(true, true)
+    @Test fun backwardSwipeRtl() = commitSwipe(true, false)
+
+    private fun swipePastEdge(initial: Int, rtl: Boolean) = withOnboardingPager(initial, 320, 420, rtl) {
+        val rect = onMain { bounds(pageScroll()) }
+        val towardLeft = (initial == 2) != rtl
+        val x = rect.left + rect.width() * if (towardLeft) .8f else .2f
+        val dx = rect.width() * if (towardLeft) -.6f else .6f
+        drag(x, rect.exactCenterY(), dx, 0f) {
+            runOnDeviceMain {
+                assertEquals(initial, pager.currentPage)
+                assertEquals(0f, pager.currentPageOffsetFraction, .0001f)
+            }
+        }
+        instrumentation.waitForIdleSync()
+        runOnDeviceMain {
+            assertEquals(initial, pager.settledPage)
+            assertEquals(initial, step)
+            assertTrue(actions.isEmpty())
+        }
+    }
+
+    @Test fun firstPageRejectsOutwardSwipeLtr() = swipePastEdge(0, false)
+    @Test fun firstPageRejectsOutwardSwipeRtl() = swipePastEdge(0, true)
+    @Test fun lastPageRejectsOutwardSwipeLtr() = swipePastEdge(2, false)
+    @Test fun lastPageRejectsOutwardSwipeRtl() = swipePastEdge(2, true)
+
+    private fun cancelledDrag(rtl: Boolean) = withOnboardingPager(1, 320, 420, rtl) {
+        val label = R.string.onboarding_one_shot_title
+        await("visible interactive child") { control(label)?.getLocalVisibleRect(Rect()) == true }
+        val child = onMain { requireNotNull(control(label)) }
+        val rect = onMain { bounds(child) }
+        fun physicalX() = IntArray(2).also { child.getLocationOnScreen(it) }[0]
+        val original = onMain { physicalX() }
+        val before = onMain { actions.toList() }
+        val pageWidth = onMain { pager.width }
+        val dx = pageWidth * (if (rtl) .34f else -.34f)
+        var displacement = 0
+        drag(rect.exactCenterX(), rect.exactCenterY(), dx, 0f, cancel = true) {
+            instrumentation.waitForIdleSync()
+            displacement = onMain {
+                val live = requireNotNull(lastPosition)
+                assertTrue(live.visible)
+                assertTrue(live.moving)
+                assertTrue("Forward drag has positive logical offset", live.offset > 0f && live.offset < .5f)
+                assertEquals(1, live.page)
+                assertEquals(1, pager.currentPage)
+                assertEquals(1, pager.settledPage)
+                val state = screen.saveState()
+                val saved = requireNotNull(state.getBundle("native_onboarding_viewport"))
+                assertEquals(pager.settledPage, state.getInt("step"))
+                assertEquals(live.page, saved.getInt("page"))
+                assertEquals(live.offset, saved.getFloat("offset"), .0001f)
+                val checked = model.pages[1].items.single { it.id == "buffer.one" }.checked
+                child.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+                assertEquals(before, actions)
+                assertEquals(checked, model.pages[1].items.single { it.id == "buffer.one" }.checked)
+                val delta = physicalX() - original
+                assertEquals("Reported offset matches physical displacement", live.offset, abs(delta) / pageWidth.toFloat(),
+                    1.5f / pageWidth)
+                delta
+            }
+        }
+        await("cancelled gesture restored the original child and page") {
+            step == 1 && lastPosition?.let { it.visible && !it.moving && it.page == 1 && it.offset == 0f } == true &&
+                control(label)?.let { abs(IntArray(2).also(it::getLocationOnScreen)[0] - original) <= 1 } == true
+        }
+        runOnDeviceMain {
+            assertEquals(1, pager.currentPage)
+            assertEquals(1, pager.settledPage)
+            val saved = requireNotNull(screen.saveState().getBundle("native_onboarding_viewport"))
+            assertEquals(1, saved.getInt("page"))
+            assertEquals(0f, saved.getFloat("offset"), 0f)
+            assertEquals("The child must not click after a cancelled drag", before, actions)
+            assertTrue("The page must track the held finger before cancellation", displacement * dx > 0)
+        }
+    }
+
+    @Test fun cancelledLeftwardChildDragRestoresPageLtr() = cancelledDrag(false)
+    @Test fun cancelledRightwardChildDragRestoresPageRtl() = cancelledDrag(true)
+
+    @Test fun tapBelongsToBufferControl() = withOnboardingPager(1, 320, 420, false) {
+        val label = R.string.onboarding_one_shot_title
+        await("visible buffer control") { control(label)?.getLocalVisibleRect(Rect()) == true }
+        val rect = onMain { bounds(requireNotNull(control(label))) }
+        val before = onMain { actions.size }
+        val down = SystemClock.uptimeMillis()
+        pointer(down, MotionEvent.ACTION_DOWN, rect.exactCenterX(), rect.exactCenterY())
+        pointer(down, MotionEvent.ACTION_UP, rect.exactCenterX(), rect.exactCenterY())
+        await("child tap delivered") { actions.size > before }
+        runOnDeviceMain {
+            assertEquals(listOf("buffer.one"), actions.drop(before))
+            assertEquals(1, step)
+        }
+    }
+
+    @Test fun verticalDragScrollsWithinPermissionPage() = withOnboardingPager(0, 300, 200, false) {
+        await("scrollable permission page") { pageScroll().canScrollVertically(1) }
+        val rect = onMain { bounds(pageScroll()) }
+        val initial = onMain { pageScroll().scrollY }
+        val before = onMain { actions.toList() }
+        drag(rect.exactCenterX(), rect.top + rect.height() * .8f, 0f, -rect.height() * .6f)
+        await("permission page scrolled") { pageScroll().scrollY > initial }
+        runOnDeviceMain {
+            assertEquals(0, step)
+            assertEquals(before, actions)
+        }
+    }
+
+    private fun key(code: Int) {
+        instrumentation.sendKeyDownUpSync(code)
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun OnboardingPagerDeviceFixture.tabTo(label: Int) {
+        val limit = onMain { views().count { it.isFocusable } + 2 }
+        repeat(limit) {
+            if (onMain { control(label)?.isFocused == true }) return
+            key(KeyEvent.KEYCODE_TAB)
+        }
+        runOnDeviceMain { assertTrue("Tab reaches ${activity.getString(label)}", control(label)?.isFocused == true) }
+    }
+
+    @Test fun disablingAndReenablingContinueRetiresHeldSpaceWithoutReplacingTheFooter() =
+        withOnboardingPager(1, 320, 480, false) {
+            fun next() = requireNotNull(host.findViewWithTag<View>("next"))
+            fun toggle(id: String, label: Int, checked: Boolean) {
+                val needsChange = onMain { model.pages[1].items.single { it.id == id }.checked != checked }
+                if (!needsChange) return
+                runOnDeviceMain {
+                    assertTrue(requireNotNull(control(label)).performAccessibilityAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                }
+                await("buffer $id checked=$checked") { model.pages[1].items.single { it.id == id }.checked == checked }
+            }
+            toggle("buffer.one", R.string.onboarding_one_shot_title, true)
+            toggle("buffer.loop", R.string.onboarding_looping_title, false)
+            instrumentation.setInTouchMode(false)
+            val footer = onMain { next().also { assertTrue(it.requestFocus()) } }
+            val held = KeyEvent(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_SPACE, 0)
+            instrumentation.sendKeySync(held)
+            try {
+                toggle("buffer.one", R.string.onboarding_one_shot_title, false)
+                await("disabled retained Continue") { next() === footer && !footer.isEnabled }
+                runOnDeviceMain {
+                    assertFalse(footer.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                }
+                toggle("buffer.one", R.string.onboarding_one_shot_title, true)
+                await("reenabled retained Continue") { next() === footer && footer.isEnabled }
+                runOnDeviceMain { assertTrue(footer.requestFocus()) }
+            } finally {
+                instrumentation.sendKeySync(KeyEvent.changeAction(held, KeyEvent.ACTION_UP))
+            }
+            instrumentation.waitForIdleSync()
+            runOnDeviceMain {
+                assertFalse("next" in actions)
+                assertEquals(1, step)
+            }
+            key(KeyEvent.KEYCODE_SPACE)
+            await("fresh Space activates Continue once") { step == 2 && actions.count { it == "next" } == 1 }
+        }
+
+    @Test fun tabAndShiftTabTraverseBufferChoicesWithoutActivatingThem() = withOnboardingPager(1, 320, 340, false) {
+        val first = R.string.onboarding_one_shot_title
+        val second = R.string.onboarding_looping_title
+        await("both buffer controls") { control(first) != null && control(second) != null }
+        val before = onMain { actions.toList() }
+        tabTo(first)
+        key(KeyEvent.KEYCODE_TAB)
+        await("Tab focused the next buffer") { control(second)?.isFocused == true }
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            instrumentation.sendKeySync(KeyEvent(down, SystemClock.uptimeMillis(), action,
+                KeyEvent.KEYCODE_TAB, 0, KeyEvent.META_SHIFT_ON))
+        }
+        await("Shift-Tab restored the previous buffer focus") { control(first)?.isFocused == true }
+        runOnDeviceMain {
+            assertEquals(1, step)
+            assertEquals(before, actions)
+        }
+    }
+
+    @Test fun pageKeysAndVerticalDpadMoveFocusInsideTheBufferPage() = withOnboardingPager(1, 320, 480, false) {
+        val one = R.string.onboarding_one_shot_title
+        val loop = R.string.onboarding_looping_title
+        instrumentation.setInTouchMode(false)
+        runOnDeviceMain { assertTrue(requireNotNull(control(one)).requestFocus()) }
+        for ((code, target) in listOf(KeyEvent.KEYCODE_DPAD_DOWN to loop, KeyEvent.KEYCODE_DPAD_UP to one,
+                KeyEvent.KEYCODE_PAGE_DOWN to loop, KeyEvent.KEYCODE_PAGE_UP to one)) {
+            key(code)
+            await("key $code moves focus inside the current page") { step == 1 && control(target)?.isFocused == true }
+        }
+        runOnDeviceMain { assertTrue(actions.isEmpty()) }
+    }
+
+    @Test fun downAtEndOfVerticalGroupDoesNotGenerateTheNextHorizontalPage() =
+        withOnboardingPager(1, 320, 480, false) {
+            instrumentation.setInTouchMode(false)
+            runOnDeviceMain { assertTrue(requireNotNull(control(R.string.onboarding_looping_title)).requestFocus()) }
+            key(KeyEvent.KEYCODE_DPAD_DOWN)
+            instrumentation.waitForIdleSync()
+            runOnDeviceMain {
+                assertEquals(1, pager.currentPage)
+                assertEquals(1, pager.settledPage)
+                assertNull(model.targetPage)
+                assertTrue(actions.isEmpty())
+            }
+        }
+
+    private fun horizontalFocus(rtl: Boolean) = withOnboardingPager(1, 320, 480, rtl) {
+        instrumentation.setInTouchMode(false)
+        runOnDeviceMain { assertTrue(requireNotNull(control(R.string.onboarding_one_shot_title)).requestFocus()) }
+        key(if (rtl) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("physical forward arrow brings the next body and its focused action into view") {
+            val focused = activity.currentFocus
+            step == 2 && focused != null && focused.isClickable && focused.getLocalVisibleRect(Rect()) &&
+                generateSequence(focused.parent as? View) { it.parent as? View }.any { it === pageScroll() }
+        }
+        runOnDeviceMain { assertTrue(actions.isEmpty()) }
+    }
+
+    @Test fun rightArrowFocusCrossesIntoTheNextPageLtr() = horizontalFocus(false)
+    @Test fun leftArrowFocusCrossesIntoTheNextPageRtl() = horizontalFocus(true)
+
+    private fun acrossBodyBoundary(code: Int) = withOnboardingPager(1, 320, 420, false) {
+        val loop = R.string.onboarding_looping_title
+        await("Looping control is ready") { control(loop)?.isFocusable == true }
+        instrumentation.setInTouchMode(false)
+        runOnDeviceMain {
+            assertTrue(requireNotNull(control(loop)).requestFocus())
+            assertSame(control(loop), activity.currentFocus)
+        }
+        val before = onMain { actions.toList() }
+        key(code)
+        await("keyboard placed the Audio page and focused its first eligible body control") {
+            if (step != 2) return@await false
+            // Output compression precedes silence. Its level control is only published
+            // with compression enabled, when the compression toggle itself is eligible.
+            val first = listOf(R.string.output_compression, R.string.silence_title)
+                .firstNotNullOfOrNull { control(it)?.takeIf { view -> view.isFocusable } }
+            first != null && first === activity.currentFocus && first.getLocalVisibleRect(Rect())
+        }
+        runOnDeviceMain {
+            assertEquals(2, pager.settledPage)
+            assertEquals("Moving focus must not activate a body or footer action", before, actions)
+        }
+    }
+
+    @Test fun tabFromLastBufferControlFocusesFirstAudioControl() = acrossBodyBoundary(KeyEvent.KEYCODE_TAB)
+
+    @Test fun navigateNextFromLastBufferControlFocusesFirstAudioControl() =
+        acrossBodyBoundary(KeyEvent.KEYCODE_NAVIGATE_NEXT)
+
+    @Test fun keyboardActivatesFocusedBodyAndFooterControlsOnSuccessivePages() = withOnboardingPager(0, 320, 340, false) {
+        val next = R.string.onboarding_continue
+        await("enabled Continue") { control(next) != null }
+        val before = onMain { actions.size }
+        instrumentation.setInTouchMode(false)
+        runOnDeviceMain { assertTrue(requireNotNull(control(next)).requestFocus()) }
+        key(KeyEvent.KEYCODE_ENTER)
+        await("Buffers page opened by keyboard") { step == 1 && control(R.string.onboarding_one_shot_title) != null }
+        runOnDeviceMain { assertTrue(requireNotNull(control(R.string.onboarding_one_shot_title)).requestFocus()) }
+        key(KeyEvent.KEYCODE_DPAD_CENTER)
+        await("focused buffer received activation") { actions.drop(before).contains("buffer.one") }
+        runOnDeviceMain { assertTrue(requireNotNull(control(R.string.onboarding_back)).requestFocus()) }
+        key(KeyEvent.KEYCODE_SPACE)
+        await("keyboard returned to Permissions") { step == 0 && control(next) != null }
+        runOnDeviceMain {
+            assertEquals(listOf("next", "buffer.one", "back"), actions.drop(before))
+        }
+    }
+}

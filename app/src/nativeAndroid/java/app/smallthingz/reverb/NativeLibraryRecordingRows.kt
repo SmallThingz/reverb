@@ -125,9 +125,13 @@ internal class NativeLibraryRecordingRows(private val onMenuAnchor: (View, Strin
                     if (button.isEnabled) info.addAction(AccessibilityNodeInfo.AccessibilityAction(action, label))
                 }
                 override fun performAccessibilityAction(host: View, requested: Int, args: Bundle?): Boolean {
-                    if (requested != action || !button.isEnabled || dispatch == null)
+                    val callback = dispatch ?: return false
+                    if (!button.isEnabled) return false
+                    if (requested != AccessibilityNodeInfo.ACTION_SELECT &&
+                        requested != AccessibilityNodeInfo.ACTION_CLEAR_SELECTION)
                         return super.performAccessibilityAction(host, requested, args)
-                    dispatch?.invoke(id, "select")
+                    if (requested != action) return false
+                    callback(id, "select")
                     return true
                 }
             }

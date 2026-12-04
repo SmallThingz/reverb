@@ -68,8 +68,8 @@ internal class NativeHomeRangeBackMotion(private val host: ViewGroup, private va
         current.invalidateSelf()
     }
 
-    fun cancel() {
-        if (!committing) settle(0f, 160L) {}
+    fun cancel(complete: () -> Unit = {}) {
+        if (!committing) settle(0f, 160L, complete)
     }
 
     /** The caller revalidates the same draft before dismissing at the terminal frame. */
@@ -158,10 +158,11 @@ internal class NativeHomeRangeBack(
 ) {
     private var active: Pair<String, View>? = null
     private enum class Acquisition { STARTED, NO_SOURCE, UNAVAILABLE, REVOKED }
+    private var rollingBack: Pair<String, View>? = null
     private var withoutSource: Pair<String, View>? = null
     private var invoked = false
     private var staleGesture = false
-    private val motion = NativeHomeRangeBackMotion(host) { revoke() }
+    private val motion = NativeHomeRangeBackMotion(host) { rollingBack = null; revoke() }
 
     private fun revoke() {
         val old = active ?: return
@@ -172,6 +173,10 @@ internal class NativeHomeRangeBack(
     }
 
     fun refresh() {
+        if (rollingBack != null && rollingBack != mounted()) {
+            rollingBack = null
+            motion.clear()
+        }
         if (withoutSource != null && withoutSource != mounted()) {
             withoutSource = null
             staleGesture = true
@@ -201,10 +206,17 @@ internal class NativeHomeRangeBack(
             if (source == null) return Acquisition.NO_SOURCE
             started = motion.start(view, source, raw)
             if (!started) return Acquisition.UNAVAILABLE
+            rollingBack = null
             active = pair
             return Acquisition.STARTED
         } finally {
-            if (!started) cancelRangeBack(id)
+            if (!started) {
+                if (rollingBack != null) {
+                    rollingBack = null
+                    motion.clear()
+                }
+                cancelRangeBack(id)
+            }
         }
     }
 
@@ -219,8 +231,11 @@ internal class NativeHomeRangeBack(
         withoutSource = null
         active = null
         staleGesture = false
-        motion.cancel()
-        old?.let { cancelRangeBack(it.first) }
+        if (old != null) {
+            rollingBack = old
+            motion.cancel { rollingBack = null }
+            cancelRangeBack(old.first)
+        }
     }
 
     fun pressed(tracked: Boolean = false): Boolean {
@@ -255,6 +270,7 @@ internal class NativeHomeRangeBack(
     fun clear() {
         motion.clear()
         revoke()
+        rollingBack = null
         withoutSource = null
         staleGesture = false
     }

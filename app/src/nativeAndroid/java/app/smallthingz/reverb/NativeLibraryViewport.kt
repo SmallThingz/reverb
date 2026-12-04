@@ -2,6 +2,14 @@ package app.smallthingz.reverb
 
 import android.os.Bundle
 
+/** A single request shared by the publishing screen and the asynchronous window placement. */
+internal class NativeLibraryRevealPlacement(val rowId: String, val recordingIdToSave: String?) {
+    var active = true
+        private set
+
+    fun finish() { active = false }
+}
+
 /** Saved visual positions never authorize opening a recording or dispatching a row action. */
 internal class NativeLibraryViewport(private val host: NativeScreenHost) {
     private val emptyRows = listOf("library.status")
@@ -12,7 +20,11 @@ internal class NativeLibraryViewport(private val host: NativeScreenHost) {
     private var sections = emptyList<LibraryListItem>()
     private var ready = false
 
+    private var placement: NativeLibraryRevealPlacement? = null
+
     fun restore(state: Bundle) {
+        placement?.finish()
+        placement = null
         position = state.getBundle("library_position")?.let(::Bundle) ?: Bundle().apply {
             if (state.containsKey("page")) {
                 val index = (state.getInt("page").coerceAtLeast(0).toLong() * 40).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -24,12 +36,18 @@ internal class NativeLibraryViewport(private val host: NativeScreenHost) {
         ready = false
     }
 
-    fun reveal(rowId: String, allIds: List<String>) {
+    fun reveal(rowId: String, allIds: List<String>, recordingId: String) {
         val index = allIds.indexOf(rowId)
-        if (index < 0) return
+        if (index >= 0) requestReveal(allIds, index, recordingId)
+    }
+
+    private fun requestReveal(rows: List<String>, index: Int, recordingIdToSave: String?) {
+        placement?.finish()
+        val request = NativeLibraryRevealPlacement(rows[index], recordingIdToSave)
+        placement = request
         listPending = false
         position.remove("pending_reveal")
-        host.restoreViewport(allIds, index, 0)
+        host.restoreLibraryReveal(rows, index, request)
     }
 
     // The list, its revision anchor, and the independent empty branch survive in the same Bundle.
@@ -53,19 +71,14 @@ internal class NativeLibraryViewport(private val host: NativeScreenHost) {
         if (reveal != null && position.containsKey("pending_reveal")) {
             val index = sections.indexOfFirst { it is LibraryListItem.Recording && it.recording.id == reveal }
             if (index >= 0) {
-                saveList(index, 0)
-                listPending = false
-                position.remove("pending_reveal")
-                host.restoreViewport(ids, index, 0)
+                requestReveal(ids, index, reveal)
                 return
             }
         }
         if (openingRowId != null) {
             val index = ids.indexOf(openingRowId)
             if (index >= 0) {
-                saveList(index, 0)
-                listPending = false
-                host.restoreViewport(ids, index, 0)
+                requestReveal(ids, index, null)
                 return
             }
         }
@@ -105,10 +118,24 @@ internal class NativeLibraryViewport(private val host: NativeScreenHost) {
         }
     }
 
-    fun stop() { capture() }
+    private fun savePending(into: Bundle) {
+        val request = placement?.takeIf { it.active } ?: return
+        // A queued row never supplies the measured numeric position. An unplaced list starts at zero.
+        if (!into.containsKey("list")) into.putIntArray("list", intArrayOf(0, 0))
+        request.recordingIdToSave?.let { into.putString("pending_reveal", it) }
+    }
+
+    fun stop() {
+        try { capture() } finally {
+            savePending(position)
+            placement?.finish()
+            placement = null
+        }
+    }
 
     fun save(into: Bundle) {
         capture()
-        if (!position.isEmpty) into.putBundle("library_position", Bundle(position))
+        val saved = Bundle(position).also(::savePending)
+        if (!saved.isEmpty) into.putBundle("library_position", saved)
     }
 }

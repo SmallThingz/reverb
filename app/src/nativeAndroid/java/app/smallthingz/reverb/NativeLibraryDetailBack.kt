@@ -7,12 +7,13 @@ import android.view.animation.PathInterpolator
 import androidx.activity.BackEventCompat
 import kotlin.math.roundToLong
 
-/** Runs one expanded Library owner's Back transition on the platform animation clock. */
+/** Shared platform clock for the expanded player and the selection toolbar. */
 internal class NativeLibraryDetailBack<T : Any>(
     private val current: () -> T?,
     private val frame: (T, Boolean, Float, Int) -> Unit,
     private val commit: (T) -> Unit,
     private val cancelOwner: (T) -> Unit,
+    private val animateHardwareBack: Boolean = false,
 ) {
     private var owner: T? = null
     private var animator: ValueAnimator? = null
@@ -60,12 +61,20 @@ internal class NativeLibraryDetailBack<T : Any>(
     fun pressed(tracked: Boolean = false): Boolean {
         refresh()
         if (invoking || delivering) return true
-        if (!tracked) {
+        if (!tracked && !animateHardwareBack) {
             clear()
             return false
         }
-        val token = owner ?: return true
+        if (tracked && owner == null) return true
+        val token = owner ?: current() ?: return false
+        val starting = owner == null
+        owner = token
         invoking = true
+        if (starting) {
+            publish(0f)
+            refresh()
+            if (owner !== token) return true
+        }
         animate(1f, (220 * (1f - pose)).roundToLong()) {
             if (owner === token) finish(commitCurrent = current() === token)
         }

@@ -20,6 +20,7 @@ mod blob;
 #[cfg(target_os = "android")]
 mod feedback;
 mod range;
+mod fine_puck;
 mod toolbar_icons;
 mod window;
 

@@ -425,6 +425,7 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "native-ui",
+ "skia-rs-core",
  "smallthingz-native-ui",
  "thiserror",
 ]

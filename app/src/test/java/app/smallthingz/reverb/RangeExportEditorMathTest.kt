@@ -6,7 +6,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class RangeExportEditorMathTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [35], application = android.app.Application::class,
+    shadows = [HomeClearServiceShadow::class], instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+class RangeExportEditorMathTest : HomeEndpointFixture() {
     @Test
     fun blobMorphUsesMeasuredRendererGeometryExactly() {
         assertEquals(0.330f, rangeBlobBaseRadiusFraction(active = true, enabled = true, activity = 0f), 0.000001f)
@@ -48,91 +51,46 @@ class RangeExportEditorMathTest {
 
     @Test
     fun subMinimumTimelineNeverInventsAudioPastTheRealEnd() {
-        assertEquals(0.02f, rangeTimelineDurationSeconds(0.02f), 0f)
-
-        val actual = RangeEditValues(startSeconds = 0f, endSeconds = 0.02f)
-        val moved = adjustRangeEditTarget(
-            values = actual,
-            target = RangeEditTarget.START,
-            requestedSeconds = 0.01f,
-            durationSeconds = 0.02f,
-        )
-        assertEquals(0f, moved.values.startSeconds, 0f)
-        assertEquals(0.02f, moved.values.endSeconds, 0f)
-
-        val resized = resizeRangeSelectionDuration(
-            values = actual,
-            target = RangeEditTarget.END,
-            requestedDurationSeconds = 0.05f,
-            durationSeconds = 0.02f,
-        )
-        assertEquals(0f, resized.values.startSeconds, 0f)
-        assertEquals(0.02f, resized.values.endSeconds, 0f)
+        openRange(.02f.toDouble())
+        assertEquals(.02f, endpoint(true).toFloat(), 0f)
+        assertTrue(moveTo(.01f))
+        assertEquals(RangeEditValues(0f, .02f), values())
+        select(true)
+        resize(.05)
+        assertEquals(RangeEditValues(0f, .02f), values())
     }
 
     @Test
     fun rangeBoundariesPushEachOther_andPreserveMinimumRange() {
-        val initial = RangeEditValues(startSeconds = 20f, endSeconds = 80f)
-        val movedStart = adjustRangeEditTarget(
-            values = initial,
-            target = RangeEditTarget.START,
-            requestedSeconds = 79.99f,
-            durationSeconds = 100f,
-        )
-        assertEquals(79.99f, movedStart.values.startSeconds, 0.0001f)
-        assertEquals(80.04f, movedStart.values.endSeconds, 0.0001f)
-
-        val movedEnd = adjustRangeEditTarget(
-            values = initial,
-            target = RangeEditTarget.END,
-            requestedSeconds = 20.01f,
-            durationSeconds = 100f,
-        )
-        assertEquals(19.96f, movedEnd.values.startSeconds, 0.0001f)
-        assertEquals(20.01f, movedEnd.values.endSeconds, 0.0001f)
-
-        val rightCorner = RangeEditValues(startSeconds = 99.95f, endSeconds = 100f)
-        val pushedAwayFromRight = adjustRangeEditTarget(rightCorner, RangeEditTarget.END, 90f, 100f)
-        assertEquals(89.95f, pushedAwayFromRight.values.startSeconds, 0.0001f)
-        assertEquals(90f, pushedAwayFromRight.values.endSeconds, 0f)
-
-        val leftCorner = RangeEditValues(startSeconds = 0f, endSeconds = 0.05f)
-        val pushedAwayFromLeft = adjustRangeEditTarget(leftCorner, RangeEditTarget.START, 10f, 100f)
-        assertEquals(10f, pushedAwayFromLeft.values.startSeconds, 0f)
-        assertEquals(10.05f, pushedAwayFromLeft.values.endSeconds, 0.0001f)
-
-        val clampedStart = adjustRangeEditTarget(initial, RangeEditTarget.START, -50f, 100f)
-        val clampedEnd = adjustRangeEditTarget(initial, RangeEditTarget.END, 150f, 100f)
-        assertEquals(0f, clampedStart.values.startSeconds, 0f)
-        assertEquals(100f, clampedEnd.values.endSeconds, 0f)
+        openRange(100.0)
+        fun checkMove(start: Float, end: Float, editEnd: Boolean, request: Float, lower: Float, upper: Float) {
+            setValues(start, end)
+            select(editEnd)
+            assertTrue(moveTo(request))
+            assertEquals(lower, values().startSeconds, .0001f)
+            assertEquals(upper, values().endSeconds, .0001f)
+        }
+        checkMove(20f, 80f, false, 79.99f, 79.99f, 80.04f)
+        checkMove(20f, 80f, true, 20.01f, 19.96f, 20.01f)
+        checkMove(99.95f, 100f, true, 90f, 89.95f, 90f)
+        checkMove(0f, .05f, false, 10f, 10f, 10.05f)
+        checkMove(20f, 80f, false, -50f, 0f, 80f)
+        checkMove(20f, 80f, true, 150f, 20f, 100f)
     }
 
     @Test
     fun selectionDurationMovesActiveBoundary_andDefaultsCleanlyToStartSemantics() {
-        val initial = RangeEditValues(startSeconds = 20f, endSeconds = 80f)
-
-        val moveStart = resizeRangeSelectionDuration(
-            values = initial,
-            target = RangeEditTarget.START,
-            requestedDurationSeconds = 25f,
-            durationSeconds = 100f,
-        )
-        assertEquals(55f, moveStart.values.startSeconds, 0f)
-        assertEquals(80f, moveStart.values.endSeconds, 0f)
-
-        val moveEnd = resizeRangeSelectionDuration(
-            values = initial,
-            target = RangeEditTarget.END,
-            requestedDurationSeconds = 25f,
-            durationSeconds = 100f,
-        )
-        assertEquals(20f, moveEnd.values.startSeconds, 0f)
-        assertEquals(45f, moveEnd.values.endSeconds, 0f)
-
-        val clampStart = resizeRangeSelectionDuration(initial, RangeEditTarget.START, 500f, 100f)
-        val clampEnd = resizeRangeSelectionDuration(initial, RangeEditTarget.END, 500f, 100f)
-        assertEquals(0f, clampStart.values.startSeconds, 0f)
-        assertEquals(100f, clampEnd.values.endSeconds, 0f)
+        openRange(100.0)
+        fun checkResize(end: Boolean, request: Double, lower: Float, upper: Float) {
+            setValues(20f, 80f)
+            select(end)
+            resize(request)
+            assertEquals(RangeEditValues(lower, upper), values())
+        }
+        checkResize(false, 25.0, 55f, 80f)
+        checkResize(true, 25.0, 20f, 45f)
+        checkResize(false, 500.0, 0f, 80f)
+        checkResize(true, 500.0, 20f, 100f)
     }
 
     @Test
@@ -356,73 +314,30 @@ class RangeExportEditorMathTest {
 
     @Test
     fun selectionDurationWheelLimit_respectsFixedOppositeBoundary() {
-        val values = RangeEditValues(startSeconds = 120f, endSeconds = 600f)
-
-        assertEquals(
-            600.0,
-            rangeSelectionDurationReachableLimitSeconds(
-                values = values,
-                target = RangeEditTarget.START,
-                timelineDurationSeconds = 900f,
-            ),
-            0.0,
-        )
-        assertEquals(
-            780.0,
-            rangeSelectionDurationReachableLimitSeconds(
-                values = values,
-                target = RangeEditTarget.END,
-                timelineDurationSeconds = 900f,
-            ),
-            0.0,
-        )
+        openRange(900.0)
+        setValues(120f, 600f)
+        select(false)
+        assertEquals(600.0, requireNotNull(wheel()).maximum, 0.0)
+        select(true)
+        assertEquals(780.0, requireNotNull(wheel()).maximum, 0.0)
     }
 
     @Test
     fun selectionDurationWheelLimit_usesStricterReachabilityOrExportLimit() {
-        val tenMinuteEnd = RangeEditValues(startSeconds = 0f, endSeconds = 600f)
-        assertEquals(
-            600.0,
-            rangeSelectionDurationWheelLimitSeconds(
-                values = tenMinuteEnd,
-                target = RangeEditTarget.START,
-                timelineDurationSeconds = 3_600f,
-                exportLimitSeconds = 10_000.0,
-            ),
-            0.0,
-        )
-        assertEquals(
-            500.5,
-            rangeSelectionDurationWheelLimitSeconds(
-                values = tenMinuteEnd,
-                target = RangeEditTarget.START,
-                timelineDurationSeconds = 3_600f,
-                exportLimitSeconds = 500.5,
-            ),
-            0.0,
-        )
+        for (cap in listOf(10_000.0, 500.5)) {
+            val bounds = NativeHomeDurationBounds(3600.0, 0f, 600f, false, cap)
+            assertEquals(minOf(600.0, cap), bounds.maximum, 0.0)
+        }
     }
 
     @Test
     fun wheelReachabilityLimit_matchesDurationClampSoImpossibleElevenMinutesCannotBeShown() {
-        val values = RangeEditValues(startSeconds = 0f, endSeconds = 600f)
-        val wheelLimit = rangeSelectionDurationWheelLimitSeconds(
-            values = values,
-            target = RangeEditTarget.START,
-            timelineDurationSeconds = 600f,
-            exportLimitSeconds = 10_000.0,
-        )
-        val clamped = resizeRangeSelectionDuration(
-            values = values,
-            target = RangeEditTarget.START,
-            requestedDurationSeconds = 660f,
-            durationSeconds = 600f,
-        )
-
-        assertEquals(600.0, wheelLimit, 0.0)
-        assertEquals(600.0, rangeSelectionDurationExactSeconds(
-            clamped.values.startSeconds, clamped.values.endSeconds,
-        ), 0.0)
+        openRange(600.0)
+        select(false)
+        assertEquals(600.0, NativeHomeDurationBounds(600.0, 0f, 600f, false, 10_000.0).maximum, 0.0)
+        assertEquals(600.0, requireNotNull(wheel()).maximum, 0.0)
+        resize(660.0)
+        assertEquals(600.0, endpoint(true) - endpoint(false), 0.0)
     }
 
     @Test

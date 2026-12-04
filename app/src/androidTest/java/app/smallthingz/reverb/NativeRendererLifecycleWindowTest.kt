@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -19,6 +20,78 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NativeRendererLifecycleWindowTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun blockedRenameFocusRetriesOnlyForTheCurrentEditor() {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            lateinit var window: NativeReverbWindow
+            lateinit var host: FrameLayout
+            lateinit var parked: View
+            val row = "recording-a"
+            val field = "$row.name-edit"
+            val anchor = "$row.open"
+            val slots = listOf(NativeLibrarySlot(anchor, "library-recording"))
+            val catalog = NativeLibraryWindow(1, slots, 0, 1, mapOf(anchor to 0, field to 0)) { _, _, _ -> }
+            val page = NativePage("Library", listOf(
+                NativeItem(anchor, "Recording", kind = "library-recording"),
+                NativeItem(field, "Name", "draft", "edit", editorRestoreKey = "session-a"),
+            ), libraryWindow = catalog, detailTarget = LibraryDetailTarget(row, LibraryDetailMode.RENAME))
+            var blocked = 0
+            var acquired = 0
+            val request = NativeLibraryRenameFocus(field) { focus ->
+                focus().also { if (it) acquired++ else blocked++ }
+            }
+            val opening = page.copy(libraryRenameFocus = request)
+            fun await(label: String, condition: () -> Boolean) {
+                val deadline = SystemClock.uptimeMillis() + 5000
+                do {
+                    var met = false
+                    scenario.onActivity { met = condition() }
+                    if (met) return
+                    SystemClock.sleep(16)
+                } while (SystemClock.uptimeMillis() < deadline)
+                fail(label)
+            }
+
+            scenario.onActivity { activity ->
+                host = FrameLayout(activity).apply { descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS }
+                parked = View(activity).apply { isFocusableInTouchMode = true }
+                activity.setContentView(FrameLayout(activity).apply {
+                    addView(host, FrameLayout.LayoutParams(-1, -1))
+                    addView(parked, FrameLayout.LayoutParams(1, 1))
+                })
+                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { _, _ -> true }
+                window.setStarted(true)
+                assertTrue(parked.requestFocus())
+                window.present("library", opening)
+            }
+            try {
+                await("The mounted editor must attempt focus while its ancestor blocks it") { blocked > 0 }
+                scenario.onActivity {
+                    assertTrue(parked.isFocused)
+                    assertEquals(0, acquired)
+                    host.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                    window.present("library", opening)
+                }
+                await("The same opening request must acquire the mounted editor") {
+                    acquired == 1 && host.findViewWithTag<EditText>(field)?.isFocused == true
+                }
+                scenario.onActivity {
+                    assertTrue(parked.requestFocus())
+                    window.present("library", opening)
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity {
+                    assertEquals(1, acquired)
+                    assertTrue(parked.isFocused)
+                    val revoked = NativeLibraryRenameFocus(field) { error("Queued request outlived the rename session") }
+                    window.present("library", page.copy(libraryRenameFocus = revoked))
+                    window.present("library", page.copy(detailTarget = null))
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity { assertTrue(parked.isFocused) }
+            } finally { scenario.onActivity { window.close() } }
+        }
+    }
 
     @Test fun verifiedSelectionSurvivesStopCloseAndAnUnhydratedAboutBackdrop() {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->

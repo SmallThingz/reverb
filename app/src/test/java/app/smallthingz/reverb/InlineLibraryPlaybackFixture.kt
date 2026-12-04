@@ -16,7 +16,6 @@ import java.io.File
 import java.nio.ByteBuffer
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
-import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import org.junit.After
@@ -49,7 +48,8 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 @LooperMode(LooperMode.Mode.PAUSED)
 abstract class InlineLibraryPlaybackFixture {
     private val app: Application get() = RuntimeEnvironment.getApplication()
-    private lateinit var controller: ActivityController<MainActivity>
+    protected lateinit var controller: ActivityController<MainActivity>
+        private set
     internal val activity get() = controller.get()
     internal lateinit var library: NativeLibraryScreen
     internal val detail: NativeLibraryRange? get() = ReflectionHelpers.getField(library, "range")
@@ -124,6 +124,19 @@ abstract class InlineLibraryPlaybackFixture {
         assertEquals(row, range.row)
         mount(range)
         return range
+    }
+
+    internal fun openFromNotification(row: RecordingEntity) {
+        controller.newIntent(RecordingPlaybackRequest.intentFor(activity, row))
+    }
+
+    /** Deliver a catalog refresh while the expanded row owns its range. */
+    internal fun refreshCatalog(row: RecordingEntity) {
+        catalogRows = listOf(row)
+        ReflectionHelpers.callInstanceMethod<Unit>(library, "refresh",
+            ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
+        idle()
+        frame()
     }
 
     internal fun mount(range: NativeLibraryRange) {
@@ -207,16 +220,7 @@ abstract class InlineLibraryPlaybackFixture {
             controller.create()
             val range = open(row)
             controller.withIntent(checkNotNull(nextIntent())).startCommand(0, 1)
-            val deadline = HostTestDeadline(8000)
-            fun player(): MediaPlayer? = ReflectionHelpers.getField(service, "player")
-            while (player() == null && deadline.hasTimeLeft()) { idle(); Thread.sleep(5) }
-            val media = Shadow.extract<ShadowMediaPlayer>(checkNotNull(player()) { "No registered service MediaPlayer" })
-            assertTrue(live.wantsPlayback)
-            assertFalse(live.prepared || live.playing || media.isReallyPlaying)
-            media.setSeekDelay(-1)
-            media.invokePreparedListener()
-            idle()
-            assertTrue(live.playing && media.isReallyPlaying)
+            val media = prepareServicePlayer(service)
             val ownership = ReflectionHelpers.getField<RecordingPlaybackOwnership>(service, "ownership")
             exercise(row, range, media, ownership.seeks)
         } finally {
@@ -229,6 +233,20 @@ abstract class InlineLibraryPlaybackFixture {
             ShadowMediaPlayer.resetStaticState()
             check(file.delete())
         }
+    }
+
+    internal fun prepareServicePlayer(service: RecordingPlaybackService): ShadowMediaPlayer {
+        val deadline = HostTestDeadline(8000)
+        fun player(): MediaPlayer? = ReflectionHelpers.getField(service, "player")
+        while (player() == null && deadline.hasTimeLeft()) { idle(); Thread.sleep(5) }
+        val media = Shadow.extract<ShadowMediaPlayer>(checkNotNull(player()) { "No registered service MediaPlayer" })
+        assertTrue(live.wantsPlayback)
+        assertFalse(live.prepared || live.playing || media.isReallyPlaying)
+        media.setSeekDelay(-1)
+        media.invokePreparedListener()
+        idle()
+        assertTrue(live.playing && media.isReallyPlaying)
+        return media
     }
 
     internal fun gesture(progress: Float) {
@@ -269,6 +287,9 @@ abstract class InlineLibraryPlaybackFixture {
 @Implements(className = "app.smallthingz.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 internal class InlineRangeLayersShadow {
+    @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {}
+    @Implementation fun motion(handle: Long, morph: Float, coarse: Float, detail: Float, phase: Float) {}
+    @Implementation fun retireWaveform(handle: Long) {}
     @Implementation fun body(handle: Long, width: Int, height: Int, density: Float, ink: Int, accent: Int): ByteBuffer? = null
     @Implementation fun releaseBody(handle: Long) {}
 }
@@ -279,6 +300,32 @@ internal class InlineRecordingPreviewShadow {
     data class Preparation(val row: RecordingEntity, val ready: (Int) -> Unit, val failed: (Throwable) -> Unit)
     data class Preview(val row: RecordingEntity, val from: Int, val until: Int, val progress: (PreviewPlaybackSample) -> Unit,
         val finished: () -> Unit, val failed: (Throwable) -> Unit)
+
+    data class Shuttle(val recording: RecordingEntity, val initialSeconds: Double,
+        val authority: RecordingScrubAuthority?, val started: () -> Unit, val failedAfterStart: () -> Unit) {
+        var stopped = false
+        val updates = mutableListOf<Pair<Double, Float>>()
+    }
+
+    private var activeShuttle: Shuttle? = null
+
+    @Implementation fun startRecordingShuttle(context: Context, recording: RecordingEntity,
+        atSeconds: Double, rate: Float, onStarted: () -> Unit, onFailureAfterStart: () -> Unit,
+        onSourceCloseFailure: ((Throwable) -> Unit)?, fromSeconds: Double, untilSeconds: Double,
+        ordinaryAuthority: RecordingScrubAuthority?) {
+        activeShuttle?.stopped = true
+        activeShuttle = Shuttle(recording, atSeconds, ordinaryAuthority, onStarted, onFailureAfterStart)
+            .also(shuttles::add)
+    }
+
+    @Implementation fun updateShuttle(atSeconds: Double, rate: Float, fromSeconds: Double, untilSeconds: Double) {
+        activeShuttle?.updates?.add(atSeconds to rate)
+    }
+
+    @Implementation fun stopShuttle() {
+        activeShuttle?.stopped = true
+        activeShuttle = null
+    }
 
     @Implementation fun prepareRecording(context: Context, recording: RecordingEntity, onPrepared: (Int) -> Unit,
         onError: (Throwable) -> Unit, onSourceCloseFailure: (Throwable) -> Unit) {
@@ -296,28 +343,62 @@ internal class InlineRecordingPreviewShadow {
     companion object {
         val preparations = mutableListOf<Preparation>()
         val previews = mutableListOf<Preview>()
-        fun reset() { preparations.clear(); previews.clear() }
+        val shuttles = mutableListOf<Shuttle>()
+        fun reset() { preparations.clear(); previews.clear(); shuttles.clear() }
     }
 }
 
 // Hold the actual accepted screen commit at its output writer, without writing a recording.
 @Implements(className = "app.smallthingz.reverb.RecordingTrimKt", isInAndroidSdk = false)
 internal class InlineTrimWriterShadow {
+    class Write internal constructor(
+        val context: Context,
+        val row: RecordingEntity,
+        val from: Int,
+        val until: Int,
+        internal val continuation: Continuation<RecordingEntity>,
+    ) {
+        private var token: RecordingOperationToken? = null
+        private var acquired = false
+
+        fun acquireReservation() {
+            check(held === this && !acquired)
+            token = checkNotNull(recordingMutations.tryBegin(row.id))
+            acquired = true
+        }
+
+        fun releaseReservation() {
+            val owned = checkNotNull(token)
+            token = null
+            recordingMutations.finish(owned)
+        }
+
+        fun succeed(copy: RecordingEntity = row.copy(id = row.id + ".trim", displayName = "trim.wav")) =
+            finish(Result.success(copy))
+
+        fun fail(error: Throwable) = finish(Result.failure(error))
+
+        private fun finish(outcome: Result<RecordingEntity>) {
+            check(held === this)
+            if (!acquired && outcome.isSuccess) acquireReservation()
+            held = null
+            if (token != null) releaseReservation()
+            continuation.resumeWith(outcome)
+        }
+    }
+
     companion object {
-        var pending: Continuation<RecordingEntity>? = null
-        private var result: RecordingEntity? = null
+        var held: Write? = null
+            private set
+        val pending: Continuation<RecordingEntity>? get() = held?.continuation
         @JvmStatic @Implementation fun saveTrimmedRecordingCopy(context: Context, row: RecordingEntity,
             start: Int, end: Int, continuation: Continuation<RecordingEntity>): Any {
-            check(pending == null && end > start)
-            pending = continuation
-            result = row.copy(id = row.id + ".trim", displayName = "trim.wav")
+            check(held == null && end > start)
+            held = Write(context, row, start, end, continuation)
             return COROUTINE_SUSPENDED
         }
         fun complete() {
-            val continuation = pending ?: return
-            pending = null
-            continuation.resume(checkNotNull(result))
-            result = null
+            held?.succeed()
         }
     }
 }

@@ -20,7 +20,7 @@ import kotlin.coroutines.CoroutineContext
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [SettingsPublicationEnvironmentShadow::class])
 class NativeSettingsForegroundCoverageTest {
-    private class Fixture : AutoCloseable {
+    internal class Fixture : AutoCloseable {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         private val context = activity.get()
         private val root = object : FrameLayout(context) {

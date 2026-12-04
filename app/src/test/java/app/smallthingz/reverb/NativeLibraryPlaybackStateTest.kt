@@ -1,410 +1,502 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
 import android.app.Application
 import android.content.Context
-import android.view.View
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
+import android.os.Bundle
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
-import org.robolectric.shadows.ShadowLooper
-import smallthingz.ui.runtime.MonotonicFrameClock
-import smallthingz.ui.util.closePreservingPrimaryFailure
+import org.robolectric.util.ReflectionHelpers
 import java.io.File
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.CoroutineContext
+import java.time.Duration
+
+private typealias Fixture = PlaybackStateLibraryFixture
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryPlaybackStateTest {
+    private val app: Application get() = RuntimeEnvironment.getApplication()
     private val a = recording("a")
     private val b = recording("b")
+    private val both = listOf(a, b)
 
-    @Test fun verifiedNotificationExpandsNewRowOnceAndRejectsReusedIdentity() {
-        val activity = Robolectric.buildActivity(Activity::class.java).setup()
-        try {
-            val host = object : View(activity.get()) { override fun hasWindowFocus() = true }
-            activity.get().setContentView(host)
-            var scan = CompletableDeferred<List<RecordingEntity>>()
-            Fixture(listOf(a), host = host, refreshRecordings = { scan.await() }).use { f ->
-                f.lifecycle.currentState = Lifecycle.State.RESUMED
-                f.open()
-                assertEquals(listOf(a), f.latest.recordings)
-                assertTrue(f.controller.navigationAllowed())
-                // The fixture holds the first frame. Admit the real refresh queue without the startup delay.
-                val ready = NativeLibraryController::class.java.getDeclaredField("firstRefreshReady")
-                    .apply { isAccessible = true }.get(f.controller) as BooleanArray
-                ready[0] = true
-                val completed = mutableListOf<RecordingEntity?>()
-                var starts = 0
-                fun request(token: String, rows: List<RecordingEntity>) {
-                    scan = CompletableDeferred()
-                    f.controller.requestPlayback(RecordingPlaybackRequest(token, b.id, b.storageType, b.fileIdentity),
-                        beforePlayback = { starts++ }, finished = { completed.add(it) })
-                    f.settle()
-                    assertTrue(scan.complete(rows))
-                    f.settle()
-                }
-                fun takeStart(): RecordingPlayback.Start {
-                    val intent = checkNotNull(shadowOf(f.context).nextStartedService)
-                    assertEquals(RecordingPlaybackService::class.java.name, intent.component?.className)
-                    return checkNotNull(RecordingPlayback.takeStart(
-                        intent.getLongExtra(RecordingPlaybackService.EXTRA_REQUEST, -1)))
-                }
-                request("new", listOf(a, b))
-                assertEquals(b, takeStart().recording)
-                val expanded = checkNotNull(f.latest.list.expandedOwner)
-                assertEquals(b.id, expanded.recordingId)
-                assertNoAutoStart(expanded)
-                f.controller.dateFormattingChanged()
-                f.settle()
-                assertSame(expanded, f.latest.list.expandedOwner)
-                assertEquals(listOf(b), completed)
-                assertNull(shadowOf(f.context).nextStartedService)
+    private fun recording(name: String): RecordingEntity {
+        val directory = getSavedRecordingsDirectory(app)
+        return RecordingEntity(File(directory, "$name.wav").absolutePath, "$name.wav", "audio/wav",
+            1L, 2_000L, 192_044L, "PCM", RecordingStorageType.FILE, directory.absolutePath, "identity-$name",
+            createdAtMillis = 1L, lastSeenAtMillis = 1L)
+    }
 
-                request("unchanged", listOf(a, b))
-                assertEquals(b, takeStart().recording)
-                assertSame(expanded, f.latest.list.expandedOwner)
-                request("replaced", listOf(a, b.copy(fileIdentity = "replacement")))
-                assertNull(f.latest.list.expandedOwner)
-                assertEquals(listOf(b, b, null), completed)
-                assertEquals(2, starts)
-                assertNull(shadowOf(f.context).nextStartedService)
+    private fun playing(row: RecordingEntity) = RecordingPlaybackState(recording = row, prepared = true,
+        playing = true, wantsPlayback = true, positionMillis = 400, durationMillis = 2_000)
+
+    private fun supersedingStates() = listOf(playing(a).copy(generation = 1),
+        playing(a).copy(transportIntentRevision = 1), playing(a).copy(playing = false, wantsPlayback = true),
+        playing(b), playing(a.copy(fileIdentity = "replacement")))
+
+    private class NotificationFixture(rows: List<RecordingEntity>,
+        plan: suspend (Context, List<RecordingEntity>) -> RecordingDeletionPlan = RecordingDeletionConsent::planDeletion,
+        prompt: (List<RecordingDeletionConsentTarget>) -> Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
+    ) : Fixture(rows, plan = plan, prompt = prompt) {
+        val consumed = mutableListOf<String>()
+        init { open() }
+
+        fun request(token: String, target: RecordingEntity) {
+            val before = scans
+            holdScan()
+            screen.openSavedRecording(RecordingPlaybackRequest(token, target.id, target.storageType, target.fileIdentity)) {
+                consumed += token
             }
-        } finally {
-            RecordingPlayback.stop(b)
-            activity.pause().stop().destroy()
+            idle()
+            assertEquals(before + 1, scans)
+        }
+
+        // Info disables sibling menu input. Enter the same accepted List<Row> deletion boundary
+        // that the native menu uses, keeping the unrelated Info presentation mounted throughout.
+        fun deleteWhileShowingInfo(target: RecordingEntity) {
+            val live = ReflectionHelpers.getField<Map<String, Any>>(screen, "byId").getValue(target.id)
+            screen.javaClass.getDeclaredMethod("delete", List::class.java).apply { isAccessible = true }
+                .invoke(screen, listOf(live))
+            idle()
+        }
+
+        fun detachedNotificationStart(target: RecordingEntity): PlaybackStateLibraryFixture.Opened {
+            val detail = assertControls(target)
+            assertFalse(detail.view.isAttachedToWindow)
+            takeStart(target)
+            noStart()
+            return detail
         }
     }
+
+    @Test fun verifiedNotificationExpandsNewRowOnceAndRejectsReusedIdentity() =
+        NotificationFixture(listOf(a)).use { f ->
+            assertEquals(listOf(a), f.records)
+            assertTrue(f.owner.get().window.decorView.hasWindowFocus())
+            f.request("new", b)
+            f.noStart()
+            f.finishScan(both)
+            val opened = f.detachedNotificationStart(b)
+            assertSame(opened, requireNotNull(f.screen.currentDetailBack()).detail)
+            f.assertControlsOnly(b)
+            f.dateChanged()
+            assertSame(opened, f.assertControls(b))
+            assertEquals(listOf("new"), f.consumed)
+            f.noStart()
+
+            f.request("unchanged", b)
+            f.finishScan(both)
+            f.takeStart(b)
+            assertSame(opened, f.assertControls(b))
+            f.request("replaced", b)
+            f.finishScan(listOf(a, b.copy(fileIdentity = "replacement")))
+            assertTrue(opened.detail.closed)
+            f.assertNoControls()
+            assertEquals(listOf("new", "unchanged", "replaced"), f.consumed)
+            assertEquals(listOf(b, b), f.launches)
+            f.noStart()
+        }
 
     @Test fun verifiedNotificationReplacesInfoWithRequestedControlsOnFocusReturn() =
-        NotificationFixture(listOf(a, b), b).use { f ->
-            f.library.controller.info(a)
-            f.library.settle()
-            assertEquals(a, f.library.latest.infoRecording)
-            f.library.onPublish = { presentation ->
-                if (presentation.list.expandedOwner?.recordingId == b.id) {
-                    assertNull(presentation.infoRecording)
-                    assertNull(presentation.list.infoRecordingId)
-                    assertNull(presentation.list.renameRecordingId)
-                    assertTrue(presentation.list.screenActive)
+        NotificationFixture(both).use { f ->
+            f.menu(a, "info")
+            f.assertInfo(a)
+            f.onInvalidate = {
+                if (f.opened?.row == b) {
+                    val page = f.page()
+                    assertNull(page.libraryInfo)
+                    assertTrue(page.items.none { it.id.endsWith(".location") || it.id.endsWith(".name-edit") })
+                    assertEquals(LibraryDetailMode.PLAYBACK, page.detailTarget?.mode)
+                    assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "active"))
                 }
             }
+            f.focus(false)
+            f.request("focus-deferred", b)
+            f.finishScan(both)
+            f.assertInfo(a)
+            f.noStart()
+            assertTrue(f.consumed.isEmpty())
 
-            f.setWindowFocus(false)
-            f.request("focus-deferred")
-            f.completeRefresh(listOf(a, b))
-            assertEquals(a, f.library.latest.infoRecording)
-            assertNull(f.library.latest.list.expandedOwner)
-            f.assertNoStart()
-            assertTrue(f.completed.isEmpty())
+            f.focus(true)
+            val opened = f.detachedNotificationStart(b)
+            assertSame(opened, requireNotNull(f.screen.currentDetailBack()).detail)
+            f.assertControlsOnly(b)
+            f.dateChanged()
+            assertSame(opened, f.assertControls(b))
+            assertEquals(listOf("focus-deferred"), f.consumed)
+            assertEquals(listOf(b), f.launches)
+            f.noStart()
 
-            f.setWindowFocus(true)
-            assertEquals(b, f.takeStart().recording)
-            val expanded = checkNotNull(f.library.latest.list.expandedOwner)
-            assertEquals(b.id, expanded.recordingId)
-            assertTrue(f.library.controller.isCurrentPlaybackOwner(expanded))
-            assertNoAutoStart(expanded)
-            f.library.controller.dateFormattingChanged()
-            f.library.settle()
-            assertSame(expanded, f.library.latest.list.expandedOwner)
-            assertEquals(listOf(b), f.completed)
-            assertEquals(1, f.starts)
-            f.assertNoStart()
-
-            f.library.controller.info(a)
-            f.library.settle()
-            f.request("stale-with-info")
-            f.completeRefresh(listOf(a, b.copy(fileIdentity = "replacement")))
-            assertEquals(a, f.library.latest.infoRecording)
-            assertNull(f.library.latest.list.expandedOwner)
-            assertEquals(listOf(b, null), f.completed)
-            assertEquals(1, f.starts)
-            f.assertNoStart()
+            f.menu(a, "info")
+            f.request("stale-with-info", b)
+            f.finishScan(listOf(a, b.copy(fileIdentity = "replacement")))
+            f.assertInfo(a)
+            assertEquals(listOf("focus-deferred", "stale-with-info"), f.consumed)
+            assertEquals(listOf(b), f.launches)
+            f.noStart()
         }
 
-    @Test fun directDeleteBlocksMatchingNotificationFromPlanningThroughUndo() {
-        val target = b.copy(id = "content://media/external/audio/media/42", storageType = RecordingStorageType.MEDIASTORE,
-            directoryId = MEDIA_STORE_DIRECTORY_ID)
-        val rows = listOf(a, target)
-        val plan = CompletableDeferred<RecordingDeletionPlan>()
-        NotificationFixture(rows, target, plan = { _, selected ->
-            assertEquals(listOf(target), selected)
-            plan.await()
-        }).use { f ->
-            f.library.controller.info(a)
-            f.library.controller.deleteRecordings(listOf(target))
-            f.request("direct", target)
-            f.completeRefresh(rows)
-            assertEquals(a, f.library.latest.infoRecording)
-            assertTrue(f.completed.isEmpty())
-            f.assertNoStart()
-
-            assertTrue(plan.complete(RecordingDeletionPlan(listOf(target), emptyList())))
-            f.library.settle()
-            assertNotNull(f.library.latest.undo)
-            assertEquals(listOf<RecordingEntity?>(null), f.completed)
-            assertEquals(a, f.library.latest.infoRecording)
-            f.assertNoStart()
+    @Test
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    fun directDeleteBlocksMatchingNotificationFromPlanningThroughUndo() {
+        PlaybackConsentMedia(app, b, writable = true).use { media ->
+            val target = media.row
+            val rows = listOf(a, target)
+            assertFalse(requiresMediaWriteConsent(media.context, target))
+            assertEquals(target, runBlocking { RecordingRepository.snapshotDeletionConsentTarget(media.context, target) }?.recording)
+            val classified = CompletableDeferred<RecordingDeletionPlan>()
+            val gate = CompletableDeferred<Unit>()
+            NotificationFixture(rows, plan = { _, selected ->
+                assertEquals(listOf(target), selected)
+                val plan = RecordingDeletionConsent.planDeletion(media.context, selected)
+                classified.complete(plan)
+                gate.await()
+                plan
+            }, prompt = { error("Writable row unexpectedly requested consent") }).use { f ->
+                try {
+                    f.menu(a, "info")
+                    f.deleteWhileShowingInfo(target)
+                    f.awaitOwner("Writable deletion classification") { classified.isCompleted }
+                    val plan = runBlocking { classified.await() }
+                    assertEquals(listOf(target), plan.undo)
+                    assertTrue(plan.prompt.isEmpty())
+                    f.request("direct", target)
+                    f.finishScan(rows)
+                    f.assertInfo(a)
+                    assertTrue(f.consumed.isEmpty())
+                    f.noStart()
+                    assertTrue(gate.complete(Unit))
+                    f.idle()
+                    assertTrue(f.page().items.single { it.id.endsWith(".undo") }.enabled)
+                    assertFalse(target in f.records)
+                    assertEquals(listOf("direct"), f.consumed)
+                    f.assertInfo(a)
+                    assertTrue(f.launches.isEmpty())
+                    f.noStart()
+                } finally {
+                    gate.complete(Unit)
+                    f.idle()
+                    f.page().items.singleOrNull { it.id.endsWith(".undo") }?.let { f.tap(it.id) }
+                }
+            }
         }
     }
 
-    @Test fun promptDeleteWaitsForSettlementAndFreshNotificationScan() {
-        val target = b.copy(id = "content://media/external/audio/media/42", storageType = RecordingStorageType.MEDIASTORE,
-            directoryId = MEDIA_STORE_DIRECTORY_ID)
-        val rows = listOf(a, target)
-        for (survives in listOf(true, false)) {
-            val plan = CompletableDeferred<RecordingDeletionPlan>()
-            val settled = CompletableDeferred<Unit>()
-            val promptTarget = RecordingDeletionConsentTarget(target,
-                PendingDeletionIntent(target.id, target.sizeBytes, "01".repeat(32), false))
-            NotificationFixture(rows, target, plan = { _, _ -> plan.await() }, prompt = {
-                assertEquals(listOf(promptTarget), it)
-                settled
+    @Test
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    fun promptDeleteWaitsForSettlementAndFreshNotificationScan() {
+        val unrelatedStarts = mutableListOf<List<RecordingEntity>>()
+        val unrelatedCompletions = mutableListOf<List<String>>()
+        for (survives in listOf(true, false)) PlaybackConsentMedia(app, b).use { media ->
+            val target = media.row
+            val rows = listOf(a, target)
+            assertTrue(requiresMediaWriteConsent(media.context, target))
+            val classified = CompletableDeferred<RecordingDeletionPlan>()
+            val gate = CompletableDeferred<Unit>()
+            var receipt: Deferred<Unit>? = null
+            var launch: RecordingDeletionConsentLaunch? = null
+            fun claim() = runBlocking { withTimeout(5000L) {
+                RecordingDeletionConsent.changes.mapNotNull { RecordingDeletionConsent.claim(app) }.first()
+            } }
+            NotificationFixture(rows, plan = { _, selected ->
+                assertEquals(listOf(target), selected)
+                val plan = RecordingDeletionConsent.planDeletion(media.context, selected)
+                classified.complete(plan)
+                gate.await()
+                plan
+            }, prompt = { targets ->
+                assertEquals(listOf(target), targets.map { it.recording })
+                RecordingDeletionConsent.enqueueImmediate(targets).also { receipt = it }
             }).use { f ->
-                f.library.controller.deleteRecordings(listOf(target))
-                f.request("unrelated", a)
-                f.completeRefresh(rows)
-                assertEquals(a, f.takeStart().recording)
-                RecordingPlayback.stop(a)
-                f.library.controller.info(a)
-                f.request("prompt", target)
-                f.completeRefresh(rows)
-                assertTrue(plan.complete(RecordingDeletionPlan(emptyList(), listOf(promptTarget))))
-                f.library.settle()
-                assertEquals(listOf(a), f.completed)
-                assertEquals(a, f.library.latest.infoRecording)
-                f.assertNoStart()
+                try {
+                    f.menu(a, "info")
+                    f.deleteWhileShowingInfo(target)
+                    f.awaitOwner("Foreign MediaStore classification") { classified.isCompleted }
+                    val plan = runBlocking { classified.await() }
+                    assertTrue(plan.undo.isEmpty())
+                    assertEquals(target, plan.prompt.single().recording)
+                    f.request("unrelated", a)
+                    f.finishScan(rows)
+                    // Check both consent outcomes even if classification incorrectly blocks A.
+                    unrelatedStarts += f.launches.toList()
+                    unrelatedCompletions += f.consumed.toList()
+                    if (f.launches.isNotEmpty()) {
+                        f.detachedNotificationStart(a)
+                        RecordingPlayback.stop(a)
+                        f.control("info")
+                    }
+                    f.assertInfo(a)
+                    f.request("prompt", target)
+                    f.finishScan(rows)
+                    assertTrue(gate.complete(Unit))
+                    f.idle()
+                    assertTrue(RecordingDeletionConsent.holdsPlayback(target))
+                    assertFalse(RecordingDeletionConsent.holdsPlayback(a))
+                    assertFalse(requireNotNull(receipt).isCompleted)
+                    launch = claim()
+                    assertEquals(plan.prompt, requireNotNull(launch).targets)
+                    assertEquals(listOf(listOf(android.net.Uri.parse(target.id))), media.requests)
+                    f.assertInfo(a)
+                    assertEquals(unrelatedCompletions.last(), f.consumed)
+                    f.noStart()
 
-                f.holdRefresh()
-                assertTrue(settled.complete(Unit))
-                f.library.settle()
-                assertEquals(listOf(a), f.completed)
-                f.assertNoStart()
-                f.completeRefresh(if (survives) rows else listOf(a))
-                if (survives) {
-                    assertEquals(target, f.takeStart().recording)
-                    assertNull(f.library.latest.infoRecording)
-                } else {
-                    assertEquals(a, f.library.latest.infoRecording)
+                    f.holdScan()
+                    val scans = f.scans
+                    RecordingDeletionConsent.finish(app, requireNotNull(launch).token, granted = !survives)
+                    runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
+                    f.idle()
+                    assertTrue(f.scans > scans)
+                    assertEquals(unrelatedCompletions.last(), f.consumed)
+                    f.noStart()
+                    val survivor = media.catalogRow()
+                    assertEquals(survives, media.payloadPresent)
+                    assertEquals(target.takeIf { survives }, survivor)
+                    f.finishScan(listOfNotNull(a, survivor))
+                    if (survives) f.detachedNotificationStart(target) else f.assertInfo(a)
+                    assertEquals(unrelatedCompletions.last() + "prompt", f.consumed)
+                    assertEquals(unrelatedStarts.last() + listOfNotNull(survivor), f.launches)
+                    f.noStart()
+                } finally {
+                    gate.complete(Unit)
+                    f.idle()
+                    receipt?.takeUnless { it.isCompleted }?.let { pending ->
+                        RecordingDeletionConsent.finish(app, (launch ?: claim()).token, granted = false)
+                        runBlocking { withTimeout(5000L) { pending.await() } }
+                        f.idle()
+                    }
                 }
-                assertEquals(listOf(a, target.takeIf { survives }), f.completed)
-                f.assertNoStart()
             }
         }
+        assertEquals(List(2) { listOf("unrelated") }, unrelatedCompletions)
+        assertEquals(List(2) { listOf(a) }, unrelatedStarts)
     }
 
     @Test fun verifiedNotificationWaitsForRenameAndRechecksAfterItsTerminal() =
-        NotificationFixture(listOf(a, b), b).use { f ->
-            f.library.controller.rename(a)
-            f.library.settle()
-            f.request("rename-deferred")
-            f.completeRefresh(listOf(a, b))
-            assertEquals(a, f.library.latest.renameRecording)
-            assertEquals(a.id, f.library.latest.list.renameRecordingId)
-            assertNull(f.library.latest.list.expandedOwner)
-            assertTrue(f.completed.isEmpty())
-            assertEquals(0, f.starts)
-            f.assertNoStart()
+        NotificationFixture(both).use { f ->
+            val result = CompletableDeferred<RecordingEntity?>()
+            f.rename = { _, row, name ->
+                assertEquals(a, row)
+                assertEquals("Renamed", name)
+                result.await()
+            }
+            f.menu(a, "rename")
+            f.request("rename-deferred", b)
+            f.finishScan(both)
+            assertEquals(a.id, f.screen.saveState().getString("id"))
+            assertEquals(LibraryDetailMode.RENAME, f.page().detailTarget?.mode)
+            assertTrue(f.page().items.single { it.id.endsWith(".name-edit") }.enabled)
+            f.assertNoControls()
+            assertTrue(f.consumed.isEmpty() && f.launches.isEmpty())
+            f.noStart()
 
             val renamed = a.copy(displayName = "Renamed.wav")
-            f.holdRefresh()
-            f.library.controller.renamed(a, renamed)
-            f.library.settle()
-            assertTrue(f.library.latest.recordings.contains(renamed))
-            assertNull(f.library.latest.renameRecording)
-            assertNull(f.library.latest.list.expandedOwner)
-            assertTrue(f.completed.isEmpty())
-            f.assertNoStart()
+            f.control("name-edit", "Renamed")
+            f.holdScan()
+            val scans = f.scans
+            try {
+                f.control("save")
+                assertFalse(f.page().items.single { it.id.endsWith(".save") }.enabled)
+            } finally {
+                assertTrue(result.complete(renamed))
+            }
+            f.idle()
+            assertTrue(f.scans > scans)
+            assertTrue(renamed in f.records)
+            assertNull(f.page().detailTarget)
+            f.assertNoControls()
+            assertTrue(f.consumed.isEmpty())
+            f.noStart()
 
-            f.completeRefresh(listOf(renamed, b))
-            assertEquals(b, f.takeStart().recording)
-            assertEquals(b.id, f.library.latest.list.expandedOwner?.recordingId)
-            assertEquals(listOf(b), f.completed)
-            assertEquals(1, f.starts)
-            f.assertNoStart()
+            f.finishScan(listOf(renamed, b))
+            f.detachedNotificationStart(b)
+            assertEquals(listOf("rename-deferred"), f.consumed)
+            assertEquals(listOf(b), f.launches)
         }
 
-    @Test fun indicatorFollowsActualPlayingRatherThanPendingTransportIntent() = Fixture(listOf(a, b)).use { f ->
+    private fun indicator(f: Fixture, row: RecordingEntity) =
+        f.row(row).value.startsWith(app.getString(R.string.recording_playback_playing) + " · ")
+
+    @Test fun indicatorFollowsActualPlayingRatherThanPendingTransportIntent() = Fixture(both).use { f ->
         f.open()
         f.emit(playing(a).copy(playing = false, wantsPlayback = true))
-        assertNull(f.latest.list.playingRecording)
-        assertNull(f.latest.list.expandedOwner)
-
+        assertFalse(indicator(f, a))
+        f.assertNoControls()
         f.emit(playing(a).copy(wantsPlayback = false))
-        assertEquals(a, f.latest.list.playingRecording)
-        assertNull("Playback starting during an open session must not expand a row", f.latest.list.expandedOwner)
-        val catalog = f.latest.list.items
+        assertTrue(indicator(f, a))
+        f.assertNoControls()
+        val catalog = f.sections
         f.emit(playing(b))
-        assertEquals(b, f.latest.list.playingRecording)
-        assertSame(catalog, f.latest.list.items)
-
+        assertFalse(indicator(f, a))
+        assertTrue(indicator(f, b))
+        assertSame(catalog, f.sections)
         f.emit(playing(b).copy(playing = false, wantsPlayback = true))
-        assertNull(f.latest.list.playingRecording)
-        assertSame(catalog, f.latest.list.items)
+        assertFalse(indicator(f, b))
+        assertSame(catalog, f.sections)
     }
 
     @Test fun positionAndTransportMetadataTicksDoNotPublishRowsOrRebuildCatalog() = Fixture(listOf(a), playing(a)).use { f ->
         f.open()
-        val publications = f.publications.size
-        val catalog = f.latest.list.items
-        val owner = f.latest.list.expandedOwner
+        val opened = f.assertControlsOnly(a)
+        val count = f.publications
+        val catalog = f.sections
+        val slots = f.window().slots
+        val scans = f.scans
         repeat(50) { tick ->
             f.emit(playing(a.copy(displayName = "updated label", lastSeenAtMillis = 99L)).copy(
-                positionMillis = tick + 1,
-                durationMillis = 3_000,
-                transportIntentRevision = tick.toLong(),
+                positionMillis = tick + 1, durationMillis = 3_000, transportIntentRevision = tick.toLong(),
                 wantsPlayback = tick % 2 == 0,
-                playbackAnchor = PlaybackPositionAnchor(tick + 1, tick.toLong(), true, 3_000, 1L, a.id),
-            ))
+                playbackAnchor = PlaybackPositionAnchor(tick + 1, tick.toLong(), true, 3_000, 1L, a.id)))
         }
-        assertEquals(publications, f.publications.size)
-        assertSame(catalog, f.latest.list.items)
-        assertSame(owner, f.latest.list.expandedOwner)
+        assertEquals(50, opened.samples.last().positionMillis)
+        assertEquals(count, f.publications)
+        assertSame(catalog, f.sections)
+        assertSame(slots, f.window().slots)
+        assertEquals(scans, f.scans)
+        assertSame(opened, f.assertControls(a))
     }
 
-    @Test fun hiddenPauseAndSourceSwitchDoNotPublishButReopenUsesLatestServiceState() = Fixture(listOf(a, b), playing(a)).use { f ->
+    @Test fun hiddenPauseAndSourceSwitchDoNotPublishButReopenUsesLatestServiceState() = Fixture(both, playing(a)).use { f ->
         f.open()
         f.hide()
-        val hiddenPublications = f.publications.size
+        val before = f.publications
         f.emit(playing(a).copy(playing = false, wantsPlayback = false))
-        assertEquals("Hidden pause must not publish Library rows", hiddenPublications, f.publications.size)
+        assertEquals(before, f.publications)
         f.emit(playing(b))
-        assertEquals("Hidden source switch must not publish Library rows", hiddenPublications, f.publications.size)
+        assertEquals(before, f.publications)
         f.open()
-        assertEquals(b, f.latest.list.playingRecording)
-        assertEquals(b.id, f.latest.list.expandedOwner?.recordingId)
-        assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
+        val current = f.assertControlsOnly(b)
+        assertEquals(playing(b), current.samples.last())
+        assertEquals(app.getString(R.string.player_pause), f.page().items.single { it.id.endsWith(".play") }.label)
 
         f.hide()
-        val beforePause = f.publications.size
+        val beforePause = f.publications
         f.emit(playing(b).copy(playing = false, wantsPlayback = true))
-        assertEquals(beforePause, f.publications.size)
+        assertEquals(beforePause, f.publications)
         f.open()
-        assertNull(f.latest.list.playingRecording)
-        assertNull(f.latest.list.expandedOwner)
+        f.assertNoControls()
+        assertFalse(indicator(f, b))
     }
 
-    @Test fun reopenSamplesLatestServiceStateBeforeQueuedCollectorDelivery() = Fixture(listOf(a, b), playing(a)).use { f ->
+    @Test fun reopenSamplesLatestServiceStateBeforeQueuedCollectorDelivery() = Fixture(both, playing(a)).use { f ->
         f.open()
         f.hide()
-        f.setPlaybackWithoutDelivery(playing(b))
+        f.holdObserver()
+        f.emit(playing(b))
         f.beginOpen()
-        ShadowLooper.idleMainLooper()
-        assertEquals(b, f.latest.list.playingRecording)
-        assertNull(f.latest.list.expandedOwner)
-        f.finishOpen()
-        assertEquals(b.id, f.latest.list.expandedOwner?.recordingId)
-        assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
+        assertTrue(indicator(f, b))
+        assertFalse(indicator(f, a))
+        f.assertNoControls()
+        f.finishCheap()
+        val restored = f.assertControlsOnly(b)
+        f.releaseObserver()
+        assertSame(restored, f.assertControls(b))
+        assertEquals(playing(b), restored.samples.last())
+        f.noStart()
     }
 
-    @Test fun hideAndReopenPublishesFreshOwnerWithGrantAlreadySpentAndNeverStartsService() = Fixture(listOf(a), playing(a)).use { f ->
-        var publishedOwners = 0
-        f.onPublish = { presentation ->
-            presentation.list.expandedOwner?.let { owner ->
-                publishedOwners++
-                assertEquals(a.id, owner.recordingId)
-                assertNoAutoStart(owner)
+    @Test fun hideAndReopenPublishesFreshOwnerWithGrantAlreadySpentAndNeverStartsService() =
+        Fixture(listOf(a), playing(a)).use { f ->
+            val published = mutableSetOf<String>()
+            f.onInvalidate = {
+                f.opened?.let { opened ->
+                    assertEquals(a.id, opened.row.id)
+                    assertTrue(opened.detail.seeks.isEmpty())
+                    f.noStart()
+                    published += opened.id
+                }
             }
+            f.open()
+            val original = f.assertControlsOnly(a)
+            val oldBack = requireNotNull(f.screen.currentDetailBack())
+            assertSame(original, oldBack.detail)
+            f.hide()
+            assertTrue(original.detail.closed)
+            assertNull(f.screen.currentDetailBack())
+            assertTrue(indicator(f, a))
+            f.assertNoControls()
+            assertEquals(playing(a), RecordingPlayback.state.value)
+
+            f.open()
+            val restored = f.assertControls(a)
+            assertNotSame(original, restored)
+            assertEquals(setOf(original.id, restored.id), published)
+            f.screen.commitDetailBack(oldBack)
+            assertSame(restored, f.opened)
+            f.attach(restored)
+            val ended = playing(a).copy(playing = false, wantsPlayback = false, positionMillis = 2_000)
+            f.emit(ended)
+            assertEquals(app.getString(R.string.player_play), f.page().items.single { it.id.endsWith(".play") }.label)
+            f.detach(restored)
+            f.attach(restored)
+            f.completeDetail(restored)
+            assertSame(restored, f.assertControlsOnly(a))
+            assertEquals(ended, RecordingPlayback.state.value)
+            f.hide()
+            f.open()
+            f.assertNoControls()
         }
-        val ordinaryPlayback = RecordingPlayback.state.value
-        f.open()
-        val original = checkNotNull(f.latest.list.expandedOwner)
-        assertTrue(f.controller.isCurrentPlaybackOwner(original))
-        f.hide()
-        assertNull(f.latest.list.expandedOwner)
-        assertFalse(f.controller.isCurrentPlaybackOwner(original))
-        assertEquals(a, f.latest.list.playingRecording)
-
-        f.open()
-        val restored = checkNotNull(f.latest.list.expandedOwner)
-        assertNotSame(original, restored)
-        assertTrue(publishedOwners >= 2)
-        assertTrue(f.controller.isCurrentPlaybackOwner(restored))
-
-        // Completion after restoration, followed by a recycled row binding, cannot replay audio.
-        f.emit(playing(a).copy(playing = false, wantsPlayback = false, positionMillis = 2_000))
-        assertNull(f.latest.list.playingRecording)
-        assertSame(restored, f.latest.list.expandedOwner)
-        assertNoAutoStart(restored)
-        assertEquals(ordinaryPlayback, RecordingPlayback.state.value)
-        assertNull(shadowOf(f.context).nextStartedService)
-        assertFalse(RecordingPlayback.hasPendingStart())
-        f.hide()
-        f.open()
-        assertNull(f.latest.list.expandedOwner)
-    }
 
     @Test fun manualCollapsePersistsForSameOpenButNextOpenRestoresPlayingControls() = Fixture(listOf(a), playing(a)).use { f ->
         f.open()
-        f.controller.collapse()
-        f.settle()
+        f.control("collapse")
         f.emit(playing(a).copy(positionMillis = 800))
-        f.controller.bind(f.input.copy(active = true))
-        f.settle()
-        assertNull(f.latest.list.expandedOwner)
-        assertEquals(a, f.latest.list.playingRecording)
+        f.screen.start()
+        f.idle()
+        f.assertNoControls()
+        assertTrue(indicator(f, a))
         f.hide()
         f.open()
-        assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
-        assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
+        assertEquals(a, f.assertControlsOnly(a).row)
     }
 
     @Test fun pausedPendingEndedAndStoppedPlaybackNeverRestoreOnReopen() {
-        for (state in listOf(
-            playing(a).copy(playing = false, wantsPlayback = false, positionMillis = 500),
+        for (state in listOf(playing(a).copy(playing = false, wantsPlayback = false, positionMillis = 500),
             playing(a).copy(playing = false, wantsPlayback = true, prepared = false),
             playing(a).copy(playing = false, wantsPlayback = false, positionMillis = 2_000),
-            RecordingPlaybackState(),
-        )) Fixture(listOf(a), playing(a)).use { f ->
+            RecordingPlaybackState())) Fixture(listOf(a), playing(a)).use { f ->
             f.open()
+            f.assertControlsOnly(a)
             f.hide()
             f.emit(state)
             f.open()
-            assertNull("Must not restore $state", f.latest.list.expandedOwner)
-            assertNull(f.latest.list.playingRecording)
+            assertEquals(state, RecordingPlayback.state.value)
+            f.assertNoControls()
+            assertFalse(indicator(f, a))
+            f.noStart()
         }
     }
 
     @Test fun reopenRequiresExactIdStorageNonblankIdentityAndSize() {
-        val mismatches = listOf(
-            a.copy(id = b.id),
-            a.copy(storageType = RecordingStorageType.DOCUMENT),
-            a.copy(fileIdentity = "replacement"),
-            a.copy(fileIdentity = ""),
-            a.copy(fileIdentity = "   "),
-            a.copy(sizeBytes = a.sizeBytes + 1),
-        )
+        val mismatches = listOf(a.copy(id = b.id), a.copy(storageType = RecordingStorageType.DOCUMENT),
+            a.copy(fileIdentity = "replacement"), a.copy(fileIdentity = ""), a.copy(fileIdentity = "   "),
+            a.copy(sizeBytes = a.sizeBytes + 1))
         for (candidate in mismatches) Fixture(listOf(a), playing(candidate)).use { f ->
             f.open()
-            assertEquals(listOf(a), f.latest.recordings)
-            assertNull("Must not restore mismatching playback source $candidate", f.latest.list.expandedOwner)
+            assertEquals(listOf(a), f.records)
+            f.assertNoControls()
+            assertFalse(indicator(f, a))
+            f.noStart()
         }
         for (identity in listOf("", "   ")) {
             val unidentified = a.copy(fileIdentity = identity)
             Fixture(listOf(unidentified), playing(unidentified)).use { f ->
                 f.open()
-                assertNull("Even equal blank identities cannot restore", f.latest.list.expandedOwner)
+                assertEquals(unidentified, f.records.single())
+                f.assertNoControls()
+                f.noStart()
             }
         }
     }
@@ -413,272 +505,345 @@ class NativeLibraryPlaybackStateTest {
         val renamed = a.copy(displayName = "new label", lastSeenAtMillis = 900L)
         Fixture(listOf(renamed), playing(a)).use { f ->
             f.open()
-            assertEquals(renamed.id, f.latest.list.expandedOwner?.recordingId)
-            assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
+            assertEquals(renamed, f.assertControlsOnly(renamed).row)
         }
     }
 
     @Test fun sameIdReplacementPlaybackPublishesNewIdentityWithoutCatalogWork() = Fixture(listOf(a), playing(a)).use { f ->
         f.open()
-        val catalog = f.latest.list.items
-        var count = f.publications.size
+        val catalog = f.sections
+        val slots = f.window().slots
+        val scans = f.scans
+        val opened = f.assertControls(a)
+        var count = f.publications
         for (replacement in listOf(a.copy(fileIdentity = "replacement"), a.copy(sizeBytes = a.sizeBytes + 1),
             a.copy(storageType = RecordingStorageType.DOCUMENT))) {
             f.emit(playing(replacement))
-            assertEquals(++count, f.publications.size)
-            assertEquals(replacement, f.latest.list.playingRecording)
-            assertSame(catalog, f.latest.list.items)
+            assertEquals(++count, f.publications)
+            assertEquals(replacement, opened.samples.last().recording)
+            assertEquals(app.getString(R.string.player_play), f.page().items.single { it.id.endsWith(".play") }.label)
+            assertSame(catalog, f.sections)
+            assertSame(slots, f.window().slots)
+            assertEquals(scans, f.scans)
         }
+    }
+
+    /** Give the reopening screen real retained rows while its next metadata read is suspended. */
+    private fun Fixture.beginPlayingReopen() {
+        open()
+        hide()
+        emit(playing(a))
+        beginOpen()
     }
 
     @Test fun userActionsBeforeReopenReadCompletesKeepTheirOwnPresentation() {
         for (action in listOf("collapse", "rename", "info", "menu", "selection", "trim", "expand")) {
-            Fixture(listOf(a, b), playing(a)).use { f ->
-                f.beginOpen()
+            Fixture(both).use { f ->
+                f.beginPlayingReopen()
+                val id = f.row(b).id
                 when (action) {
-                    "collapse" -> f.controller.collapse()
-                    "rename" -> f.controller.rename(b)
-                    "info" -> f.controller.info(b)
-                    "menu" -> f.controller.longClick(b)
-                    "selection" -> f.controller.toggleSelection(b)
-                    "trim" -> f.controller.trim(b)
-                    "expand" -> f.controller.activate(b)
+                    "collapse" -> f.screen.back()
+                    "rename", "info", "trim" -> f.menu(b, action)
+                    "menu" -> f.tap(id, "long-press")
+                    "selection" -> f.tap(id, "select")
+                    "expand" -> f.tap(id)
                 }
-                f.finishOpen()
+                f.finishCheap()
+                f.finishScan()
                 when (action) {
-                    "rename" -> assertEquals(b.id, f.latest.renameRecording?.id)
-                    "info" -> assertEquals(b.id, f.latest.infoRecording?.id)
-                    "menu" -> assertEquals(b.id, f.latest.menuRecording?.id)
-                    "selection" -> assertEquals(setOf(b.id), f.latest.list.selectedIds)
-                    "trim" -> assertEquals(b.id, f.latest.list.trimRequestRecordingId)
+                    "rename" -> {
+                        assertEquals(b.id, f.screen.saveState().getString("id"))
+                        assertEquals(LibraryDetailMode.RENAME, f.page().detailTarget?.mode)
+                    }
+                    "info" -> f.assertInfo(b)
+                    "menu" -> assertEquals(id, f.page().anchoredMenu?.anchorId)
+                    "selection" -> assertEquals(listOf(id), f.page().items.filter { it.kind == "library-recording-selected" }.map { it.id })
+                    "trim" -> assertTrue(f.assertControls(b).trimming)
+                    "expand" -> {
+                        val manual = f.assertControls(b)
+                        assertFalse(manual.view.isAttachedToWindow)
+                        f.noStart()
+                        f.attach(manual)
+                        f.takeStart(b)
+                    }
                 }
-                assertEquals(action, if (action in listOf("trim", "expand")) b.id else null,
-                    f.latest.list.expandedOwner?.recordingId)
+                assertEquals(action, if (action in listOf("trim", "expand")) b.id else null, f.opened?.row?.id)
                 when (action) {
-                    "rename" -> f.controller.dismissRename()
-                    "info" -> f.controller.dismissInfo()
-                    "menu" -> f.controller.dismissMenu()
-                    "selection" -> f.controller.clearSelection()
-                    "trim" -> f.controller.trimRequestConsumed(b.id)
+                    "rename", "info", "trim" -> f.control("cancel")
+                    "menu" -> f.tap(requireNotNull(f.page().anchoredMenu?.dismissId))
+                    "selection" -> f.tap("library.selection.clear")
                 }
                 f.emit(playing(a).copy(positionMillis = 850))
-                assertNotEquals("Dismissing $action must not resurrect deferred restoration", a.id,
-                    f.latest.list.expandedOwner?.recordingId)
+                assertNotEquals("Dismissing $action restored the opening row", a.id, f.opened?.row?.id)
+                f.noStart()
             }
         }
     }
 
     @Test fun newlyHydratedPlayingRowSurvivesReconciliationOfPreviousVisibleCatalog() {
-        for (previousRows in listOf(listOf(b), listOf(a.copy(fileIdentity = "old-revision"), b))) {
-            Fixture(previousRows, playing(a)).use { f ->
-                assertEquals(previousRows.map { it.id }, f.latest.recordings.map { it.id })
-                f.replaceCatalog(listOf(a, b))
-                var restoredPublications = 0
-                f.onPublish = { presentation ->
-                    presentation.list.expandedOwner?.let {
-                        restoredPublications++
-                        assertEquals(a.id, it.recordingId)
-                        assertNoAutoStart(it)
+        for (previous in listOf(listOf(b), listOf(a.copy(fileIdentity = "old-revision"), b))) {
+            Fixture(previous).use { f ->
+                f.beginPlayingReopen()
+                assertEquals(previous.toSet(), f.records.toSet())
+                f.assertNoControls()
+                var published = 0
+                f.onInvalidate = {
+                    f.opened?.let {
+                        assertEquals(a, it.row)
+                        assertTrue(it.detail.seeks.isEmpty())
+                        f.noStart()
+                        published++
                     }
                 }
-                f.beginOpen()
-                // Deliver the active publication before admitting the catalog-read coroutine.
-                ShadowLooper.idleMainLooper()
-                assertNull("Retained metadata alone cannot restore before hydration", f.latest.list.expandedOwner)
-                f.finishOpen()
-                assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
-                assertEquals("identity-a", f.latest.recordings.single { it.id == a.id }.fileIdentity)
-                assertTrue(restoredPublications > 0)
-                f.settle()
-                assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
+                f.finishCheap(both)
+                assertTrue(published > 0)
+                assertEquals("identity-a", f.records.single { it.id == a.id }.fileIdentity)
+                val opened = f.assertControlsOnly(a)
+                f.finishScan(both)
+                assertSame(opened, f.assertControls(a))
             }
         }
     }
 
     @Test fun manualCollapseBeforeHydrationWinsEvenWhenCatalogReconciliationAddsPlayingRow() =
-        Fixture(listOf(b), playing(a)).use { f ->
-            f.replaceCatalog(listOf(a, b))
-            f.beginOpen()
-            ShadowLooper.idleMainLooper()
-            assertNull(f.latest.list.expandedOwner)
-            f.controller.collapse()
-            f.finishOpen()
-            assertTrue(f.latest.recordings.any { it.id == a.id })
-            assertNull(f.latest.list.expandedOwner)
+        Fixture(listOf(b)).use { f ->
+            f.beginPlayingReopen()
+            f.assertNoControls()
+            f.screen.back()
+            f.finishCheap(both)
+            assertTrue(a in f.records)
+            f.assertNoControls()
+            f.finishScan(both)
             f.emit(playing(a).copy(positionMillis = 900))
-            assertNull(f.latest.list.expandedOwner)
+            f.assertNoControls()
         }
 
     @Test fun restoredControlsRequestOneKeyedRevealAfterTheirPublication() = Fixture(listOf(a), playing(a)).use { f ->
-        val reveals = mutableListOf<String>()
-        f.onPublish = { presentation ->
-            f.controller.takePlaybackRestoreReveal()?.let { id ->
-                assertEquals(id, presentation.list.expandedOwner?.recordingId)
-                assertTrue(presentation.recordings.any { it.id == id })
-                assertNoAutoStart(checkNotNull(presentation.list.expandedOwner))
-                reveals.add(id)
-            }
+        repeat(2) { visit ->
+            f.beginOpen()
+            f.finishCheap()
+            val opened = f.assertControlsOnly(a)
+            val window = f.window()
+            val key = window.slots.single { it.kind == "library-recording" }.id
+            assertEquals(visit, f.placements.size)
+            f.finishScan()
+            assertEquals("A scan completion is not a viewport frame", visit, f.placements.size)
+            val published = f.page()
+            assertEquals(key, requireNotNull(published.detailTarget).key + ".open")
+            assertEquals(opened.id, published.items.single { it.kind == "library-range" }.id)
+            assertEquals(List(visit + 1) { key to 0 }, f.placements)
+            f.page()
+            f.dateChanged()
+            f.emit(playing(a).copy(positionMillis = 950))
+            f.page()
+            assertEquals(visit + 1, f.placements.size)
+            f.noStart()
+            f.hide()
         }
-        f.open()
-        assertEquals(listOf(a.id), reveals)
-        assertNull(f.controller.takePlaybackRestoreReveal())
-        f.controller.dateFormattingChanged()
-        f.settle()
-        f.emit(playing(a).copy(positionMillis = 950))
-        assertEquals(listOf(a.id), reveals)
-        f.hide()
-        f.open()
-        assertEquals(listOf(a.id, a.id), reveals)
     }
 
     @Test fun revealRechecksLivePlaybackIdentityAndUserCancellationBeforeConsumption() {
         for (reason in listOf("pause", "source", "identity", "size", "storage", "scroll", "collapse", "hide")) {
-            Fixture(listOf(a, b), playing(a)).use { f ->
-                f.open()
-                assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
+            Fixture(both, playing(a)).use { f ->
+                f.beginOpen()
+                f.finishCheap()
+                val opened = f.assertControls(a)
+                val beforeFrame = f.window()
+                f.holdObserver()
+                f.finishScan()
+                assertTrue(f.placements.isEmpty())
+                val delivered = opened.samples.size
                 when (reason) {
-                    "pause" -> f.setPlaybackWithoutDelivery(playing(a).copy(playing = false, wantsPlayback = true))
-                    "source" -> f.setPlaybackWithoutDelivery(playing(b))
-                    "identity" -> f.setPlaybackWithoutDelivery(playing(a.copy(fileIdentity = "replacement")))
-                    "size" -> f.setPlaybackWithoutDelivery(playing(a.copy(sizeBytes = a.sizeBytes + 1)))
-                    "storage" -> f.setPlaybackWithoutDelivery(playing(a.copy(storageType = RecordingStorageType.DOCUMENT)))
-                    "scroll" -> f.controller.cancelPlaybackRestore()
-                    "collapse" -> f.controller.collapse()
+                    "pause" -> f.emit(playing(a).copy(playing = false, wantsPlayback = true))
+                    "source" -> f.emit(playing(b))
+                    "identity" -> f.emit(playing(a.copy(fileIdentity = "replacement")))
+                    "size" -> f.emit(playing(a.copy(sizeBytes = a.sizeBytes + 1)))
+                    "storage" -> f.emit(playing(a.copy(storageType = RecordingStorageType.DOCUMENT)))
+                    "scroll" -> beforeFrame.onUserScroll()
+                    "collapse" -> assertTrue(f.screen.back())
                     "hide" -> f.hide()
                 }
-                // Deliberately do not drain the flow collector: viewport admission reads live state.
-                assertNull("Stale reveal must be rejected after $reason", f.controller.takePlaybackRestoreReveal())
-                f.setPlaybackWithoutDelivery(playing(a))
-                assertNull("Rejected reveal cannot be retried after $reason", f.controller.takePlaybackRestoreReveal())
+                assertEquals(delivered, opened.samples.size)
+                f.page()
+                assertTrue("Stale reveal after $reason", f.placements.isEmpty())
+                f.emit(playing(a))
+                f.page()
+                assertTrue("Rejected reveal retried after $reason", f.placements.isEmpty())
+                f.releaseObserver()
+                f.page()
+                assertTrue(f.placements.isEmpty())
             }
         }
     }
 
-    @Test fun userScrollBeforeHydrationCancelsRestoreWithoutChangingTransport() = Fixture(listOf(b), playing(a)).use { f ->
-        f.replaceCatalog(listOf(a, b))
-        f.beginOpen()
-        f.controller.cancelPlaybackRestore()
-        f.finishOpen()
-        assertTrue(f.latest.recordings.any { it.id == a.id })
-        assertEquals(a, f.latest.list.playingRecording)
-        assertNull(f.latest.list.expandedOwner)
-        assertNull(f.controller.takePlaybackRestoreReveal())
+    @Test fun userScrollBeforeHydrationCancelsRestoreWithoutChangingTransport() = Fixture(listOf(b)).use { f ->
+        f.beginPlayingReopen()
+        f.window().onUserScroll()
+        f.finishCheap(both)
+        f.finishScan(both)
+        f.showAll()
+        assertTrue(a in f.records)
+        assertTrue(indicator(f, a))
+        assertEquals(playing(a), RecordingPlayback.state.value)
+        f.assertNoControls()
+        assertTrue(f.placements.isEmpty())
+        f.noStart()
     }
 
     @Test fun openingTransportSupersessionBeforeHydrationNeverRestoresEitherSource() {
-        for (next in listOf(
-            playing(a).copy(generation = 1),
-            playing(a).copy(transportIntentRevision = 1),
-            playing(a).copy(playing = false, wantsPlayback = true),
-            playing(b),
-            playing(a.copy(fileIdentity = "replacement")),
-        )) Fixture(listOf(a, b), playing(a)).use { f ->
+        for (next in supersedingStates()) Fixture(both, playing(a)).use { f ->
+            f.holdObserver()
             f.beginOpen()
-            f.setPlaybackWithoutDelivery(next)
-            f.finishOpen()
-            assertNull("Opening intent was superseded by $next", f.latest.list.expandedOwner)
-            assertNull(f.controller.takePlaybackRestoreReveal())
+            f.emit(next)
+            f.finishCheap()
+            f.assertNoControls()
+            f.finishScan()
+            f.assertNoControls()
+            assertTrue(f.details.isEmpty())
+            assertTrue(f.placements.isEmpty())
+            assertEquals(next, RecordingPlayback.state.value)
+            f.noStart()
         }
     }
 
     @Test fun cheapCatalogMissRetainsOpeningIntentThroughFirstAuthoritativeResult() = Fixture(listOf(b), playing(a)).use { f ->
-        f.open()
-        assertNull(f.latest.list.expandedOwner)
-        assertNull(f.controller.takePlaybackRestoreReveal())
+        f.beginOpen()
+        f.finishCheap()
+        f.assertNoControls()
+        assertTrue(f.placements.isEmpty())
         f.emit(playing(a).copy(positionMillis = 900))
-        f.controller.dateFormattingChanged()
-        f.settle()
-        assertNull(f.latest.list.expandedOwner)
-        f.publishRefreshResult(listOf(a, b))
-        assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
-        assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
-        assertEquals(a.id, f.controller.takePlaybackRestoreReveal())
-        assertNull(f.controller.takePlaybackRestoreReveal())
+        f.dateChanged()
+        f.assertNoControls()
+        f.finishScan(both)
+        val opened = f.assertControlsOnly(a)
+        val key = requireNotNull(f.page().detailTarget).key + ".open"
+        assertEquals(opened.row, a)
+        assertEquals(listOf(key to 0), f.placements)
+        f.page()
+        assertEquals(1, f.placements.size)
     }
 
     @Test fun collapseOrScrollAfterCheapMissCancelsAuthoritativeRecovery() {
         for (scroll in listOf(false, true)) Fixture(listOf(b), playing(a)).use { f ->
-            f.open()
-            assertNull(f.latest.list.expandedOwner)
-            if (scroll) f.controller.cancelPlaybackRestore() else f.controller.collapse()
-            f.publishRefreshResult(listOf(a, b))
-            assertTrue(f.latest.recordings.any { it.id == a.id })
-            assertNull(f.latest.list.expandedOwner)
-            assertNull(f.controller.takePlaybackRestoreReveal())
+            f.beginOpen()
+            f.finishCheap()
+            f.assertNoControls()
+            if (scroll) f.window().onUserScroll() else f.screen.back()
+            f.finishScan(both)
+            assertTrue(a in f.records)
+            f.assertNoControls()
+            assertTrue(f.placements.isEmpty())
+            f.noStart()
         }
     }
 
     @Test fun transportSupersessionAfterCheapMissCancelsAuthoritativeRecovery() {
-        for (next in listOf(
-            playing(a).copy(generation = 1),
-            playing(a).copy(transportIntentRevision = 1),
-            playing(a).copy(playing = false, wantsPlayback = true),
-            playing(b),
-            playing(a.copy(fileIdentity = "replacement")),
-        )) Fixture(emptyList(), playing(a)).use { f ->
-            f.open()
-            assertNull(f.latest.list.expandedOwner)
+        for (next in supersedingStates()) Fixture(emptyList(), playing(a)).use { f ->
+            f.beginOpen()
+            f.finishCheap()
+            f.assertNoControls()
             f.emit(next)
-            f.publishRefreshResult(listOf(checkNotNull(next.recording)))
-            assertEquals(next.recording, f.latest.recordings.single())
-            assertNull("Late catalog recovery cannot restore superseded opening transport $next", f.latest.list.expandedOwner)
-            assertNull(f.controller.takePlaybackRestoreReveal())
+            val current = requireNotNull(next.recording)
+            f.finishScan(listOf(current))
+            f.showAll()
+            assertEquals(current, f.records.single())
+            assertEquals(current.displayName, f.row(current).label)
+            f.assertNoControls()
+            assertTrue(f.placements.isEmpty())
+            f.noStart()
         }
     }
 
     @Test fun firstAuthoritativeMissOrFailureRetiresOpeningIntentBeforeLaterCatalogArrival() {
-        for (result in listOf<List<RecordingEntity>?>(listOf(b), null)) Fixture(listOf(b), playing(a)).use { f ->
-            f.open()
-            assertNull(f.latest.list.expandedOwner)
-            // The successful miss deliberately retains identical rows, exercising the terminal
-            // boundary even when visible-catalog identity/equality has not changed.
-            f.publishRefreshResult(result)
-            assertNull(f.latest.list.expandedOwner)
-            f.controller.bind(f.input.copy(active = true, initialRecordings = listOf(a, b)))
-            f.settle()
-            assertTrue(f.latest.recordings.any { it.id == a.id })
-            assertNull("The first authoritative ${if (result == null) "failure" else "miss"} ended restoration", f.latest.list.expandedOwner)
-            assertNull(f.controller.takePlaybackRestoreReveal())
+        for (failed in listOf(false, true)) Fixture(listOf(b), playing(a)).use { f ->
+            f.beginOpen()
+            f.finishCheap()
+            f.assertNoControls()
+            if (failed) f.failScan() else f.finishScan(listOf(b))
+            f.assertNoControls()
+            f.holdScan()
+            // A user action would itself cancel restoration, masking a stale opening intent.
+            val scans = f.scans
+            f.screen.restoreState(Bundle())
+            f.idle()
+            assertEquals(scans + 1, f.scans)
+            f.finishScan(both)
+            assertTrue(a in f.records)
+            f.assertNoControls()
+            assertTrue(f.placements.isEmpty())
+            f.noStart()
         }
     }
 
-    @Test fun pendingDeletionNeverRestoresEvenIfPlaybackSnapshotHasNotCaughtUp() = Fixture(listOf(a, b), playing(a)).use { f ->
-        f.beginOpen()
-        f.controller.deleteRecordings(listOf(a))
-        f.finishOpen()
-        assertFalse(f.latest.recordings.any { it.id == a.id })
-        assertNull(f.latest.list.expandedOwner)
+    @Test fun pendingDeletionNeverRestoresEvenIfPlaybackSnapshotHasNotCaughtUp() {
+        val stopped = mutableListOf<RecordingEntity>()
+        Fixture(both, stop = { stopped += it }).use { f ->
+            f.beginPlayingReopen()
+            f.menu(a, "delete")
+            try {
+                // Classification may restart the in-flight metadata read; both scans await the same gate.
+                f.finishCheap()
+                f.finishScan()
+                assertEquals(listOf(a), stopped)
+                assertEquals(playing(a), RecordingPlayback.state.value)
+                assertTrue(f.page().items.single { it.id.endsWith(".undo") }.enabled)
+                assertFalse(a in f.records)
+                f.assertNoControls()
+            } finally {
+                f.page().items.singleOrNull { it.id.endsWith(".undo") }?.let { f.tap(it.id) }
+                stopped.forEach(RecordingPlayback::stop)
+            }
+        }
     }
 
     @Test fun deletedCatalogRowAndReusedIdCannotRestoreStalePlaybackOnReopen() {
         for (replacement in listOf<RecordingEntity?>(null, a.copy(fileIdentity = "replacement"))) {
-            Fixture(listOf(a, b), playing(a)).use { f ->
+            Fixture(both, playing(a)).use { f ->
                 f.open()
+                val first = f.assertControlsOnly(a)
                 f.hide()
-                f.replaceCatalog(listOfNotNull(replacement, b))
+                f.catalog = listOfNotNull(replacement, b)
                 f.open()
-                assertEquals(replacement, f.latest.recordings.singleOrNull { it.id == a.id })
-                assertTrue(f.latest.recordings.any { it.id == b.id })
-                assertNull(f.latest.list.expandedOwner)
+                assertTrue(first.detail.closed)
+                assertEquals(replacement, f.records.singleOrNull { it.id == a.id })
+                assertTrue(b in f.records)
+                f.assertNoControls()
+                f.noStart()
             }
         }
     }
 
     @Test fun mutationAndLocalBusyOwnershipSuppressRestoreWithoutDeferredExpansion() {
-        for (global in listOf(false, true)) Fixture(listOf(a), playing(a)).use { f ->
-            val token = if (global) checkNotNull(recordingMutations.tryBegin(a.id)) else null
+        for (global in listOf(false, true)) Fixture(both).use { f ->
+            val result = CompletableDeferred<RecordingEntity?>()
+            val token = if (global) requireNotNull(recordingMutations.tryBegin(a.id)) else null
             try {
-                if (!global) f.controller.localBusy(a.id, true)
+                if (!global) {
+                    f.open()
+                    f.rename = { _, row, _ -> assertEquals(b, row); result.await() }
+                    f.menu(b, "rename")
+                    f.control("name-edit", "renamed")
+                    f.control("save")
+                    assertFalse(f.page().items.single { it.id.endsWith(".save") }.enabled)
+                    f.hide()
+                    // Reopen without a saved editor. The still-running local commit is the only blocker.
+                    f.screen.restoreState(Bundle())
+                }
+                f.emit(playing(a))
                 f.open()
-                assertNull(f.latest.list.expandedOwner)
-                if (token != null) recordingMutations.finish(token) else f.controller.localBusy(a.id, false)
-                f.settle()
-                assertNull("Finishing mutation during the same open must not expand", f.latest.list.expandedOwner)
+                f.assertNoControls()
+                if (token != null) recordingMutations.finish(token)
+                else assertTrue(result.complete(b.copy(displayName = "renamed.wav")))
+                f.idle()
+                f.assertNoControls()
+                f.noStart()
                 f.hide()
                 f.open()
-                assertEquals(a.id, f.latest.list.expandedOwner?.recordingId)
+                f.assertControlsOnly(a)
             } finally {
+                result.complete(null)
                 token?.let(recordingMutations::finish)
+                f.idle()
             }
         }
     }
@@ -686,360 +851,141 @@ class NativeLibraryPlaybackStateTest {
     @Test fun automaticControlsWaitForCurrentActivationWaveformProofButManualExpansionDoesNot() {
         val cached = a.copy(waveformData = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { .4f }),
             waveformRevision = recordingWaveformRevision(a))
-        Fixture(listOf(cached), playing(cached)).use { f ->
-            f.open()
-            val owner = checkNotNull(f.latest.list.expandedOwner)
-            assertTrue(owner.automaticRestore)
-            assertNoAutoStart(owner)
-            assertFalse("Cheap catalog hydration does not authorize waveform IO", f.latest.list.waveformReadAllowed)
-            assertTrue(f.latest.recordings.single().waveformData.isEmpty())
-            f.publishRefreshResult(listOf(cached))
-            assertSame(owner, f.latest.list.expandedOwner)
-            assertTrue(f.latest.list.waveformReadAllowed)
-            assertEquals(cached.waveformData, f.latest.recordings.single().waveformData)
-            f.hide()
-            f.open()
-            assertFalse("An earlier activation's proof cannot authorize this reopen", f.latest.list.waveformReadAllowed)
-            assertNoAutoStart(checkNotNull(f.latest.list.expandedOwner))
-        }
+        val dao = RecordingDatabase.getInstance(app).recordingDao()
+        runBlocking { assertNull(dao.findById(a.id)); dao.upsert(cached) }
+        try {
+            Fixture(listOf(cached), playing(cached)).use { f ->
+                repeat(2) { visit ->
+                    f.beginOpen()
+                    f.finishCheap(runBlocking { RecordingRepository.listKnownMetadata(app) })
+                    val opened = f.assertControlsOnly(cached)
+                    assertTrue("Cheap read on visit $visit authorized waveform IO", opened.detail.waveformReads.isEmpty())
+                    assertEquals(a, f.records.single { it.id == a.id })
+                    assertTrue(opened.row.waveformData.isEmpty())
+                    f.finishScan(listOf(cached))
+                    assertSame(opened, f.assertControls(cached))
+                    assertEquals(listOf(true), opened.automaticReads)
+                    assertEquals(listOf(cached), opened.detail.waveformReads)
+                    assertEquals(cached, f.records.single { it.id == a.id })
+                    f.hide()
+                }
+            }
+        } finally { runBlocking { dao.deleteById(a.id) } }
+
         Fixture(listOf(a)).use { f ->
-            f.open()
-            f.controller.activate(a)
-            f.settle()
-            assertFalse(checkNotNull(f.latest.list.expandedOwner).automaticRestore)
-            assertTrue("Existing manual expansion keeps its waveform admission", f.latest.list.waveformReadAllowed)
+            f.beginOpen()
+            f.finishCheap()
+            f.tap(f.row(a).id)
+            val manual = f.assertControls(a)
+            assertEquals(listOf(false), manual.automaticReads)
+            assertEquals(listOf(a), manual.detail.waveformReads)
+            f.noStart()
+            f.attach(manual)
+            f.takeStart(a)
+            f.completeDetail(manual)
+            f.noStart()
         }
     }
 
     @Test
     @Config(shadows = [JournalHostIoShadow::class])
     fun successfulForegroundDeleteRetainsOnlyCurrentRevisionSurvivorWaveform() {
-        val previousRoot = ServiceStateOsShadow.fixtureRoot
         val target = recording("delete-target")
+        val corrupt = recording("corrupt-survivor")
         val directory = File(target.directoryId)
         val createdDirectory = directory.mkdirs()
         assertTrue(directory.isDirectory)
         assertFalse(File(target.id).exists())
         assertEquals(directory.absolutePath, File(target.id).parent)
-        val waveform = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { 0.4f })
-        val survivor = a.copy(waveformData = waveform, waveformRevision = recordingWaveformRevision(a))
-        val catalogSurvivor = a.copy(displayName = "renamed-survivor.wav")
-        val corrupt = recording("corrupt-survivor")
-        val corruptCache = corrupt.copy(
-            waveformData = waveform.dropLast(1) + "?",
-            waveformRevision = recordingWaveformRevision(corrupt),
-        )
-        val previous = b.copy(waveformData = waveform, waveformRevision = recordingWaveformRevision(b))
-        val replacement = b.copy(fileIdentity = "replacement-b", displayName = "replacement.wav")
-        val catalogReplacement = replacement.copy(
-            waveformData = waveform,
-            waveformRevision = recordingWaveformRevision(replacement),
-        )
-        @Suppress("UNCHECKED_CAST")
-        val saveReadiness = DurableSaveJobs::class.java.getDeclaredField("mutableReadiness")
-            .apply { isAccessible = true }.get(DurableSaveJobs) as MutableStateFlow<DurableSaveJobs.Readiness>
-        val previousReadiness = saveReadiness.value
-        ServiceStateOsShadow.fixtureRoot = directory.canonicalFile.toPath()
+        val waveform = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { .4f })
+        fun cached(row: RecordingEntity) = row.copy(waveformData = waveform, waveformRevision = recordingWaveformRevision(row))
+        val survivor = cached(a)
+        val previous = cached(b)
+        val invalid = cached(corrupt).copy(waveformData = waveform.dropLast(1) + "?")
+        val renamed = a.copy(displayName = "renamed-survivor.wav")
+        val replacement = b.copy(displayName = "replacement.wav", fileIdentity = "replacement-b")
+        val active = listOf(target, survivor, previous, invalid)
+        val durable = listOf(renamed, cached(replacement), invalid)
+        val dao = RecordingDatabase.getInstance(app).recordingDao()
+        val readiness = ReflectionHelpers.getStaticField<MutableStateFlow<DurableSaveJobs.Readiness>>(
+            DurableSaveJobs::class.java, "mutableReadiness")
+        val priorReadiness = readiness.value
+        val priorRoot = ServiceStateOsShadow.fixtureRoot
+        val ids = active.map { it.id }
+        runBlocking { for (id in ids) assertNull(dao.findById(id)) }
         try {
-            // This fixture uses a plain Application, so startup recovery never publishes readiness.
+            ServiceStateOsShadow.fixtureRoot = directory.canonicalFile.toPath()
             DurableSaveJobs.recovered()
-            val activeRows = listOf(target, survivor, previous, corruptCache)
-            Fixture(activeRows).use { f ->
-                f.open()
-                f.publishRefreshResult(activeRows)
-                assertTrue("Expected a loaded presentation after catalog and save recovery",
-                    f.latest.hasLoaded)
-                assertEquals(survivor, f.latest.recordings.single { it.id == survivor.id })
-                assertEquals(corruptCache, f.latest.recordings.single { it.id == corrupt.id })
-
-                f.controller.deleteRecordings(listOf(target))
-                f.settle()
-                assertNotNull(f.latest.undo)
-                // Model a target already removed before commit. Production foreground settlement
-                // checks durable absence in the repository and takes its successful catalog path.
-                f.replaceCatalog(listOf(catalogSurvivor, catalogReplacement, corruptCache))
-                runBlocking { f.controller.finalizeDeletions() }
-                f.settle()
-
-                assertTrue(f.latest.hasLoaded)
-                assertFalse(f.latest.loadFailed)
-                val rows = f.latest.recordings.associateBy { it.id }
-                assertEquals(setOf(survivor.id, replacement.id, corrupt.id), rows.keys)
-                assertEquals(replacement, rows[replacement.id])
-                assertEquals("An exact revision cannot retain malformed data", corrupt, rows[corrupt.id])
-                assertEquals("The current metadata keeps the exact survivor's trusted waveform",
-                    survivor.copy(displayName = catalogSurvivor.displayName), rows[survivor.id])
+            runBlocking { dao.applyChanges(active, emptyList()) }
+            var receipt: Deferred<RecordingDeletionBatchResult>? = null
+            Fixture(active, submit = { context, selected ->
+                assertEquals(listOf(target), selected)
+                check(receipt == null)
+                RecordingRepository.deleteInBackground(context, selected).also { receipt = it }
+            }).use { f ->
+                f.beginOpen()
+                f.finishCheap(runBlocking { RecordingRepository.listKnownMetadata(app) })
+                f.finishScan(runBlocking { dao.listAll() })
+                assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
+                assertEquals(active.toSet(), f.records.toSet())
+                f.menu(target, "delete")
+                assertTrue(f.page().items.single { it.id.endsWith(".undo") }.enabled)
+                assertNull(receipt)
+                // The selected file and catalog entry are both gone when the real Undo deadline
+                // expires. Repository deletion must still prove durable absence of these bytes.
+                runBlocking { dao.applyChanges(durable, listOf(target.id)) }
+                f.readKnown = RecordingRepository::listKnownMetadata
+                f.holdScan()
+                val deadline = requireNotNull(ReflectionHelpers.getField<Job?>(f.screen, "deadline"))
+                val barriers = JournalHostIoShadow.directorySyncAttempts
+                f.main.idleFor(Duration.ofMillis(4501))
+                val result = runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
+                assertEquals(listOf(true), result.outcomes)
+                assertFalse(result.cleanupFailed)
+                assertTrue(JournalHostIoShadow.directorySyncAttempts > barriers)
+                f.awaitOwner("Foreground Undo settlement") { deadline.isCompleted }
+                val metadata = runBlocking {
+                    assertNull(dao.findById(target.id))
+                    assertEquals(durable.toSet(), dao.listAll().toSet())
+                    RecordingRepository.listKnownMetadata(app)
+                }
+                assertEquals(setOf(renamed, replacement, corrupt), metadata.toSet())
+                // A later storage scan could establish new waveform authority. Inspect the
+                // completed foreground transaction while that independent scan is still held.
+                assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
+                assertNull(ReflectionHelpers.getField<String?>(f.screen, "catalogFailure"))
+                assertTrue(f.page().items.none { it.id.endsWith(".undo") })
+                assertEquals(setOf(a.id, b.id, corrupt.id), f.records.map { it.id }.toSet())
+                val expected = setOf(replacement, corrupt, survivor.copy(displayName = renamed.displayName))
+                val published = f.records.toSet()
+                val admitted = published.map { row ->
+                    f.tap(f.row(row).id)
+                    val input = f.assertControls(row).detail.waveformReads.single()
+                    f.control("collapse")
+                    f.noStart()
+                    input
+                }
+                assertEquals("Current metadata and revision-trusted survivor waveforms", expected, published)
+                assertEquals("Waveform inputs admitted by the Library", expected, admitted.toSet())
             }
         } finally {
-            saveReadiness.value = previousReadiness
-            ServiceStateOsShadow.fixtureRoot = previousRoot
-            if (createdDirectory) assertTrue(directory.delete())
+            try { runBlocking { dao.applyChanges(emptyList(), ids) } }
+            finally {
+                readiness.value = priorReadiness
+                ServiceStateOsShadow.fixtureRoot = priorRoot
+                if (createdDirectory) assertTrue(directory.delete())
+            }
         }
     }
 
     @Test fun failedAuthoritativeRefreshDoesNotAdmitAutomaticWaveform() = Fixture(listOf(a), playing(a)).use { f ->
-        f.open()
-        val owner = checkNotNull(f.latest.list.expandedOwner)
-        assertFalse(f.latest.list.waveformReadAllowed)
-        f.publishRefreshResult(null)
-        assertSame(owner, f.latest.list.expandedOwner)
-        assertFalse(f.latest.list.waveformReadAllowed)
-        assertNoAutoStart(owner)
-    }
-
-    private fun assertNoAutoStart(owner: InlinePlaybackRowOwner) {
-        val row = InlinePlayerBookkeeping()
-        var seeks = 0
-        assertFalse(submitInlinePlaybackAutoStart(row, owner, prepared = true,
-            lifecycleResumed = true, blocked = false) { seeks++; row.requestSeek(0, owner) })
-        assertEquals(0, seeks)
-        assertFalse(row.seeks.pending)
-        assertNull(row.seekResumeOwner)
-    }
-
-    private fun playing(recording: RecordingEntity) = RecordingPlaybackState(recording = recording,
-        prepared = true, playing = true, wantsPlayback = true, positionMillis = 400, durationMillis = 2_000)
-
-    private fun recording(name: String): RecordingEntity {
-        val directory = getSavedRecordingsDirectory(RuntimeEnvironment.getApplication())
-        return RecordingEntity(File(directory, "$name.wav").absolutePath, "$name.wav", "audio/wav",
-            1L, 2_000L, 192_044L, "PCM", RecordingStorageType.FILE, directory.absolutePath, "identity-$name",
-            createdAtMillis = 1L, lastSeenAtMillis = 1L)
-    }
-
-    internal class NotificationFixture(
-        rows: List<RecordingEntity>,
-        private val target: RecordingEntity,
-        plan: suspend (Context, List<RecordingEntity>) -> RecordingDeletionPlan = RecordingDeletionConsent::planDeletion,
-        prompt: (List<RecordingDeletionConsentTarget>) -> kotlinx.coroutines.Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
-        ownsCatalog: Boolean = true,
-    ) : AutoCloseable {
-        private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        private var focused = true
-        private val host = object : View(activity.get()) {
-            override fun hasWindowFocus() = focused
-        }
-        private var scan = CompletableDeferred<List<RecordingEntity>>()
-        val library: Fixture
-        val completed = mutableListOf<RecordingEntity?>()
-        var starts = 0
-            private set
-
-        init {
-            activity.get().setContentView(host)
-            library = Fixture(rows, host = host, refreshRecordings = { scan.await() }, plan = plan, prompt = prompt,
-                ownsCatalog = ownsCatalog)
-            library.lifecycle.currentState = Lifecycle.State.RESUMED
-            library.open()
-            assertTrue(library.controller.navigationAllowed())
-            // Keep the startup frame parked, as in the new-row test. Subsequent requests use the real refresh queue.
-            val ready = NativeLibraryController::class.java.getDeclaredField("firstRefreshReady")
-                .apply { isAccessible = true }.get(library.controller) as BooleanArray
-            ready[0] = true
-        }
-
-        fun setWindowFocus(value: Boolean) {
-            focused = value
-            activity.windowFocusChanged(value)
-            library.settle()
-            assertEquals(value, library.controller.navigationAllowed())
-        }
-
-        fun holdRefresh() { scan = CompletableDeferred() }
-
-        fun request(token: String, selected: RecordingEntity = target) =
-            request(RecordingPlaybackRequest(token, selected.id, selected.storageType, selected.fileIdentity))
-
-        fun request(saved: RecordingPlaybackRequest) {
-            holdRefresh()
-            library.controller.requestPlayback(saved,
-                beforePlayback = { starts++ },
-                finished = { completed.add(it) },
-            )
-            library.settle()
-        }
-
-        fun completeRefresh(rows: List<RecordingEntity>) {
-            assertTrue(scan.complete(rows))
-            library.settle()
-        }
-
-        fun takeStart(): RecordingPlayback.Start {
-            val intent = checkNotNull(shadowOf(library.context).nextStartedService)
-            assertEquals(RecordingPlaybackService::class.java.name, intent.component?.className)
-            return checkNotNull(RecordingPlayback.takeStart(
-                intent.getLongExtra(RecordingPlaybackService.EXTRA_REQUEST, -1)))
-        }
-
-        fun assertNoStart() { assertNull(shadowOf(library.context).nextStartedService) }
-
-        override fun close() {
-            try {
-                library.close()
-            } finally {
-                RecordingPlayback.stop(target)
-                activity.pause().stop().destroy()
-            }
-        }
-    }
-
-    internal class Fixture(
-        rows: List<RecordingEntity>,
-        initialPlayback: RecordingPlaybackState = RecordingPlaybackState(),
-        host: View? = null,
-        refreshRecordings: suspend (Context) -> List<RecordingEntity> = RecordingRepository::refresh,
-        plan: suspend (Context, List<RecordingEntity>) -> RecordingDeletionPlan = RecordingDeletionConsent::planDeletion,
-        prompt: (List<RecordingDeletionConsentTarget>) -> kotlinx.coroutines.Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
-        private val ownsCatalog: Boolean = true,
-    ) : LifecycleOwner, AutoCloseable {
-        private val previousFeedback = AppFeedbackCenter.events.value.toList()
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
-        val context: Application = RuntimeEnvironment.getApplication()
-        private val dispatcher = OwnerDispatcher()
-        private val parent = CoroutineScope(dispatcher)
-        private val parentJob = checkNotNull(parent.coroutineContext[Job])
-        private val frames = HeldFrames()
-        private val playback = MutableStateFlow(initialPlayback)
-        private val deletionReceipt = CompletableDeferred<RecordingDeletionBatchResult>()
-        private val dao = RecordingDatabase.getInstance(context).recordingDao()
-        val input = NativeLibraryInput(false, rows, NativeLibraryCallbacks())
-        val publications = mutableListOf<NativeLibraryPresentation>()
-        var onPublish: (NativeLibraryPresentation) -> Unit = {}
-        val latest: NativeLibraryPresentation get() = publications.last()
-        val controller: NativeLibraryController
-
-        init {
-            if (ownsCatalog) replaceCatalog(rows)
-            controller = NativeLibraryController(context, host ?: View(context), this, parent, frames, null, input,
-                submitBackgroundDeletion = { _, _ -> deletionReceipt }, playbackState = playback, refreshRecordings = refreshRecordings,
-                planDeletion = plan, enqueueDeletionPrompt = prompt,
-                publish = { onPublish(it); publications.add(it) })
-            settle()
-        }
-
-        fun replaceCatalog(rows: List<RecordingEntity>) = runBlocking {
-            val retainedIds = rows.map { it.id }.toSet()
-            dao.applyChanges(rows, dao.listAll().map { it.id }.filterNot { it in retainedIds })
-            assertEquals("Fixture rows must survive real catalog decoding", rows.toSet(), dao.listAll().toSet())
-        }
-
-        fun publishRefreshResult(rows: List<RecordingEntity>?) {
-            // Seed only the completed scanner result while its first frame remains parked. The
-            // real queued deliver() still reconciles visible rows, validates opening transport,
-            // spends the auto-start grant, and publishes. This does not test repository scanning.
-            val type = NativeLibraryController::class.java
-            if (rows != null) type.getDeclaredMethod("setRecordings", List::class.java)
-                .apply { isAccessible = true }.invoke(controller, rows)
-            type.getDeclaredMethod("setHasLoaded", java.lang.Boolean.TYPE)
-                .apply { isAccessible = true }.invoke(controller, rows != null)
-            type.getDeclaredMethod("setLoadFailed", java.lang.Boolean.TYPE)
-                .apply { isAccessible = true }.invoke(controller, rows == null)
-            type.getDeclaredField("waveformCatalogReady")
-                .apply { isAccessible = true }.setBoolean(controller, rows != null)
-            type.getDeclaredField("playbackRestoreRefreshFinished")
-                .apply { isAccessible = true }.setBoolean(controller, true)
-            controller.dateFormattingChanged()
-            settle()
-        }
-
-        fun beginOpen() { controller.bind(input.copy(active = true)) }
-        fun finishOpen() {
-            // The real catalog read runs on IO. Drain only owner continuations until it reaches
-            // the held first frame; no scan, 250 ms refresh timer, or provider work is admitted.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (frames.pending.get() == 0) {
-                dispatcher.drain()
-                if (frames.pending.get() != 0) break
-                val remaining = deadline - System.nanoTime()
-                check(remaining > 0) { "Library catalog read did not reach its first frame" }
-                checkNotNull(dispatcher.tasks.poll(remaining, TimeUnit.NANOSECONDS)) {
-                    "Library catalog read did not resume its owner"
-                }.run()
-            }
-            settle()
-        }
-        fun open() { beginOpen(); finishOpen() }
-        fun hide() { controller.bind(input); settle(); assertEquals(0, frames.pending.get()) }
-        fun setPlaybackWithoutDelivery(state: RecordingPlaybackState) { playback.value = state }
-        fun emit(state: RecordingPlaybackState) { playback.value = state; settle() }
-        fun settle() {
-            repeat(20) {
-                dispatcher.drain()
-                ShadowLooper.idleMainLooper()
-                if (dispatcher.tasks.isEmpty()) return
-            }
-            error("Library owner did not settle within twenty dispatch turns")
-        }
-        override fun close() {
-            var failure: Throwable? = null
-            fun cleanup(action: () -> Unit) {
-                failure = closePreservingPrimaryFailure(failure, action)
-            }
-            cleanup { controller.close() }
-            cleanup { parent.cancel() }
-            cleanup { deletionReceipt.cancel() }
-            cleanup(::awaitOwnerCompletion)
-            if (parentJob.isCompleted) {
-                cleanup(::acknowledgeOwnedFeedback)
-                if (ownsCatalog) {
-                    cleanup {
-                        runBlocking { dao.applyChanges(emptyList(), dao.listAll().map { it.id }) }
-                        RecordingDatabase.resetAfterCorruption()
-                    }
-                }
-            }
-            failure?.let { throw it }
-        }
-
-        private fun awaitOwnerCompletion() {
-            // NativeLibraryController's scope is a child of this exact fixture Job. Cancellation
-            // can still be returning from IO; an empty dispatcher queue alone is not completion.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (!parentJob.isCompleted) {
-                settle()
-                if (parentJob.isCompleted) break
-                val remaining = deadline - System.nanoTime()
-                check(remaining > 0) {
-                    "Library owner did not complete: parent=$parentJob; children=${parentJob.children.toList()}; " +
-                        "queued=${dispatcher.tasks.size}; feedback=${AppFeedbackCenter.events.value}"
-                }
-                dispatcher.tasks.poll(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(10)), TimeUnit.NANOSECONDS)?.run()
-            }
-            settle()
-            assertEquals("Library fixture retained a frame waiter after owner completion", 0, frames.pending.get())
-        }
-
-        private fun acknowledgeOwnedFeedback() {
-            val previousIds = previousFeedback.map { it.id }.toSet()
-            val ownedIds = AppFeedbackCenter.events.value.map { it.id }.filterNot { it in previousIds }.toSet()
-            // Rejected notification requests publish real feedback without a feedback host in
-            // this fixture. Retire only its new events after the controller owner has completed.
-            for (ignored in ownedIds) {
-                val head = AppFeedbackCenter.events.value.firstOrNull() ?: break
-                if (head.id !in ownedIds) break
-                AppFeedbackCenter.acknowledge(head.id)
-            }
-            check(AppFeedbackCenter.events.value.none { it.id in ownedIds }) {
-                "Library feedback remains behind a foreign queue head; unrelated feedback was preserved; " +
-                    "previousFeedback=$previousFeedback; ownedIds=$ownedIds; " +
-                    "currentFeedback=${AppFeedbackCenter.events.value}; parent=$parentJob"
-            }
-            assertEquals("Library cleanup must preserve the exact pre-fixture feedback queue",
-                previousFeedback, AppFeedbackCenter.events.value)
-        }
-    }
-
-    private class OwnerDispatcher : CoroutineDispatcher() {
-        val tasks = LinkedBlockingQueue<Runnable>()
-        override fun dispatch(context: CoroutineContext, block: Runnable) { tasks.add(block) }
-        fun drain() { while (true) (tasks.poll() ?: return).run() }
-    }
-
-    private class HeldFrames : MonotonicFrameClock {
-        val pending = AtomicInteger()
-        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = suspendCancellableCoroutine { continuation ->
-            pending.incrementAndGet()
-            continuation.invokeOnCancellation { pending.decrementAndGet() }
-        }
+        f.beginOpen()
+        f.finishCheap()
+        val opened = f.assertControls(a)
+        assertTrue(opened.detail.waveformReads.isEmpty())
+        f.failScan()
+        assertNotNull(ReflectionHelpers.getField<String?>(f.screen, "catalogFailure"))
+        assertSame(opened, f.assertControlsOnly(a))
+        assertTrue(opened.detail.waveformReads.isEmpty())
     }
 }

@@ -35,9 +35,10 @@ internal class NativeHomeRangeInput(
         private set
     var end = duration
         private set
+    private var heldKey = KeyEvent.KEYCODE_UNKNOWN
+    private var heldSince = -1L
     private var relativeRemainder = 0.0
     private var startActive = true
-    private val gap = homeRangeMinimumSeconds(duration)
     private val density = view.resources.displayMetrics.density
     private val slop = ViewConfiguration.get(view.context).scaledTouchSlop
     private var pointer = -1
@@ -102,8 +103,9 @@ internal class NativeHomeRangeInput(
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = android.widget.SeekBar::class.java.name
                 info.contentDescription = view.context.getString(label)
+                val limits = homeRangeEndpointLimits(duration, !startActive)
                 info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
-                    0f, duration.toFloat(), active.toFloat())
+                    limits.start.toFloat(), limits.endInclusive.toFloat(), active.toFloat())
                 info.isScrollable = true
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
                     view.context.getString(otherLabel)))
@@ -127,6 +129,14 @@ internal class NativeHomeRangeInput(
     }
 
     fun bind(lower: Double, upper: Double) {
+        if (lower == upper && lower in 0.0..duration) {
+            val (first, last) = homeRangeMovedEndpoints(duration, !startActive, lower, lower, upper)
+            if (homeRangeEndpointsValid(duration, first, last)) {
+                cancel()
+                update(first, last)
+            }
+            return
+        }
         if (!homeRangeEndpointsValid(duration, lower, upper)) return
         if (pointer >= 0 && lower == originalStart && upper == originalEnd) return
         if (lower == start && upper == end) return
@@ -155,30 +165,9 @@ internal class NativeHomeRangeInput(
         marks.invalidateSelf()
     }
 
-    private fun endpointLimits(): ClosedFloatingPointRange<Double> {
-        val last = duration.toFloat()
-        return if (startActive) {
-            0.0..minOf(last - gap, Math.nextDown(last)).coerceAtLeast(0f).toDouble()
-        } else minOf(gap.toDouble(), duration)..duration
-    }
-
-    private fun seconds(coordinate: Float): Double =
-        if (coordinate == duration.toFloat()) duration else coordinate.toDouble()
-
-    private fun endpoints(requested: Double): Pair<Double, Double> {
-        val coordinate = requested.coerceIn(endpointLimits()).toFloat()
-        return if (startActive) {
-            val minimumEnd = maxOf(coordinate + gap, Math.nextUp(coordinate))
-            seconds(coordinate) to maxOf(end, seconds(minimumEnd.coerceAtMost(duration.toFloat())))
-        } else {
-            val maximumStart = minOf(coordinate - gap, Math.nextDown(coordinate))
-            minOf(start, seconds(maximumStart.coerceAtLeast(0f))) to seconds(coordinate)
-        }
-    }
-
     private fun move(value: Double): Boolean {
         if (!value.isFinite()) return false
-        val (lower, upper) = endpoints(value)
+        val (lower, upper) = homeRangeMovedEndpoints(duration, !startActive, value, start, end)
         if (lower == start && upper == end || !homeRangeEndpointsValid(duration, lower, upper)) return false
         update(lower, upper)
         targetSelected(!startActive)
@@ -190,8 +179,8 @@ internal class NativeHomeRangeInput(
         if (pointer >= 0) cancel()
         begin()
         if (!admitted()) return false
-        val requested = (if (relative) active + relativeRemainder + value else value).coerceIn(endpointLimits())
-        val (lower, upper) = endpoints(requested)
+        val requested = (if (relative) active + relativeRemainder + value else value).coerceIn(homeRangeEndpointLimits(duration, !startActive))
+        val (lower, upper) = homeRangeMovedEndpoints(duration, !startActive, requested, start, end)
         if (!homeRangeEndpointsValid(duration, lower, upper)) return false
         val changed = lower != start || upper != end
         if (changed) update(lower, upper)
@@ -205,14 +194,27 @@ internal class NativeHomeRangeInput(
     }
 
     private fun key(code: Int, event: KeyEvent): Boolean {
-        if (!view.isEnabled || !admitted() || !event.hasNoModifiers()) return false
+        if (!view.isEnabled || !admitted() || !event.hasNoModifiers() || event.isCanceled) {
+            heldKey = KeyEvent.KEYCODE_UNKNOWN
+            return false
+        }
         when (code) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END,
             KeyEvent.KEYCODE_SPACE -> Unit
             else -> return false
         }
-        if (event.action == KeyEvent.ACTION_DOWN) when (code) {
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (code != heldKey || event.downTime != heldSince) return false
+            heldKey = KeyEvent.KEYCODE_UNKNOWN
+            return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        if (event.repeatCount == 0) {
+            heldKey = code
+            heldSince = event.downTime
+        } else if (heldKey != code || heldSince != event.downTime) return false
+        when (code) {
             KeyEvent.KEYCODE_DPAD_LEFT -> adjust(-1.0, relative = true)
             KeyEvent.KEYCODE_DPAD_RIGHT -> adjust(1.0, relative = true)
             KeyEvent.KEYCODE_MOVE_HOME -> adjust(0.0)
@@ -234,6 +236,8 @@ internal class NativeHomeRangeInput(
             MotionEvent.ACTION_DOWN -> {
                 cancel()
                 if (mouse && event.buttonState != MotionEvent.BUTTON_PRIMARY) return true
+                begin()
+                if (!admitted()) return true
                 val x = event.x
                 val startDistance = abs(x - start / duration * view.width)
                 val endDistance = abs(x - end / duration * view.width)
@@ -247,7 +251,6 @@ internal class NativeHomeRangeInput(
                 originalEnd = end
                 lastPosition = active
                 lastTime = event.eventTime
-                begin()
             }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                 val i = event.findPointerIndex(pointer)
@@ -290,6 +293,7 @@ internal class NativeHomeRangeInput(
     }
 
     fun cancel() {
+        heldKey = KeyEvent.KEYCODE_UNKNOWN
         relativeRemainder = 0.0
         if (pointer < 0) return
         if (start != originalStart || end != originalEnd) update(originalStart, originalEnd)

@@ -1,223 +1,192 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
-import android.view.View
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
 import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.nativeui.NativeInlineWaveformMotion
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.yield
-import org.junit.Assert.*
-import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.LooperMode
-import org.robolectric.shadows.ShadowContentResolver
-import org.robolectric.shadows.ShadowLooper
-import smallthingz.ui.components.waveform.ProgressiveWaveformFrame
-import smallthingz.ui.runtime.MonotonicFrameClock
 import java.io.File
 import java.io.FileDescriptor
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowLooper
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
-/** Actual inline owner and WAV pipeline; the fixture controls the provider and independently queues owner and IO work. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, shadows = [RangeMathLoaderShadow::class,
+    RangeMathRasterShadow::class, AutomaticWaveformLayersShadow::class], instrumentedPackages = [
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+    "app.smallthingz.reverb.RangeLayers"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryAutomaticWaveformTest {
+
     @Test fun automaticWarmCacheWaitsForProofThenUsesLatestSameRevisionCacheWithoutOpeningReader() =
         Fixture(warmCache = true).use { f ->
-            assertTrue(f.input.playbackOwner!!.automaticRestore)
-            assertFalse(f.input.waveformReadAllowed)
-            assertEquals("", f.input.recording.waveformData)
+            val range = f.range
+            assertEquals("", range.row.waveformData)
             assertTrue(f.verified.waveformData.isNotBlank())
-            assertTrue(sameNativeInlinePlayerRevision(f.input.recording, f.verified))
-            repeat(3) { f.rebind(f.input) }
-            assertTrue("Deferred waveform must not suppress controls publication", f.presentations.isNotEmpty())
-            assertEquals(1_000, f.latest.state.durationMillis)
-            assertFalse("No loading wobble while awaiting catalog proof", f.latest.waveformLoading)
-            assertFalse(f.latest.waveformMorphStarted)
-            assertEquals(0, f.provider.opens.get())
+            assertEquals(f.verified.copy(waveformData = "", waveformRevision = ""), range.row)
+            repeat(3) { f.bindPage() }
+            assertTrue(f.controlsVisible())
+            assertEquals(1000, range.duration)
+            f.assertDeferred()
+            f.prove()
+            f.assertWaveform(opens = 0, writes = 0)
+            assertSame(range, f.range)
             assertEquals(0, f.provider.queries.get())
-
-            f.allowRead(f.verified)
-            f.awaitWaveform()
-            assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, f.latest.waveform.detail.builtCount)
-            assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, f.latest.waveform.coarse.builtCount)
+            val coarse = f.coarse()
+            f.refresh(f.verified)
+            repeat(3) { f.bindPage() }
+            assertSame(coarse, f.coarse())
             assertEquals(0, f.provider.opens.get())
-            assertEquals(0, f.provider.queries.get())
-            assertTrue(f.cached.isEmpty())
-            val waveform = f.latest.waveform
-            repeat(3) { f.rebind(f.input) }
-            assertSame(waveform, f.latest.waveform)
-            assertEquals(0, f.provider.opens.get())
+            assertEquals(0, f.cacheWrites())
         }
 
     @Test fun automaticUncachedProofAdmitsExactlyOneDetailReaderAndRepeatedBindingDoesNotRestartIt() =
         Fixture().use { f ->
-            assertTrue(f.presentations.isNotEmpty())
-            assertFalse(f.latest.waveformLoading)
-            assertEquals(0, f.provider.opens.get())
-            assertFalse(f.latest.waveformMorphStarted)
-            f.allowRead()
-            f.awaitWaveform()
+            assertTrue(f.controlsVisible())
+            f.assertDeferred()
+            f.prove()
+            f.assertWaveform(1, 1)
+            val cached = f.stored()
+            assertTrue(isValidRecordingWaveformCache(cached, cached.waveformData, cached.waveformRevision))
+            repeat(4) { f.refresh(cached) }
             assertEquals(1, f.provider.opens.get())
-            assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, f.latest.waveform.coarse.builtCount)
-            assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, f.latest.waveform.detail.builtCount)
-            assertTrue(f.latest.waveform.detailAvailable)
-            assertEquals(1, f.cached.size)
-            assertTrue(isValidRecordingWaveformCache(f.cached.single(), f.cached.single().waveformData,
-                f.cached.single().waveformRevision))
-            f.provider.assertClosed()
-            repeat(4) { f.rebind(f.input.copy(recording = f.cached.single())) }
-            assertEquals(1, f.provider.opens.get())
-            assertEquals(1, f.cached.size)
+            assertEquals(1, f.cacheWrites())
         }
 
     @Test fun authoritativeLastSeenRevisionReplacementStillUsesOneAutomaticDetailPass() = Fixture().use { f ->
-        val verified = f.verified.copy(lastSeenAtMillis = f.verified.lastSeenAtMillis + 1)
-        assertFalse(sameNativeInlinePlayerRevision(f.input.recording, verified))
-        assertFalse(f.latest.waveformLoading)
-        assertEquals(0, f.provider.opens.get())
-        f.allowRead(verified)
-        f.awaitWaveform()
-        assertEquals(1, f.provider.opens.get())
-        assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, f.latest.waveform.coarse.builtCount)
-        assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, f.latest.waveform.detail.builtCount)
-        assertEquals(1, f.cached.size)
+        val old = f.range
+        f.assertDeferred()
+        val revision = f.verified.copy(lastSeenAtMillis = f.verified.lastSeenAtMillis + 1)
+        f.prove(revision)
+        assertNotSame(old, f.range)
+        assertEquals(revision.lastSeenAtMillis, f.range.row.lastSeenAtMillis)
+        f.assertWaveform(1, 1)
     }
 
-    @Test fun automaticOwnerCreatedAfterProofStillUsesOneDetailPass() = Fixture(proofAtCreation = true).use { f ->
-        assertTrue(f.input.waveformReadAllowed)
-        assertTrue(f.input.playbackOwner!!.automaticRestore)
-        f.awaitWaveform()
-        assertEquals(1, f.provider.opens.get())
-        assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, f.latest.waveform.coarse.builtCount)
-        assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, f.latest.waveform.detail.builtCount)
+    @Test fun automaticOwnerCreatedAfterProofStillUsesOneDetailPass() = Fixture(cheapMiss = true).use { f ->
+        assertFalse(f.controlsVisible())
+        f.prove()
+        assertTrue(f.controlsVisible())
+        f.assertWaveform(1, 1)
     }
 
     @Test fun closingBeforeProofNeverAdmitsReaderOrLateWaveformPublication() = Fixture().use { f ->
-        assertFalse(f.latest.waveformLoading)
-        assertEquals(0, f.provider.opens.get())
-        val publications = f.presentations.size
-        f.controller.close()
-        f.settle()
-        assertEquals(publications, f.presentations.size)
-        assertEquals(0, f.provider.opens.get())
-        assertEquals(0, f.provider.queries.get())
-        assertTrue(f.cached.isEmpty())
-        assertEquals(0, f.lifecycle.observerCount)
+        f.assertDeferred()
+        f.screen.close()
+        val publications = f.publications
+        f.prove()
+        assertEquals(publications, f.publications)
+        f.assertNoReadOrCache()
+        f.assertObserversReleased()
     }
 
     @Test fun proofWhileHiddenOrWithoutCurrentRowOwnerNeverAdmitsReader() {
         for (reason in listOf("hidden", "detached", "stale-owner")) Fixture().use { f ->
-            if (reason == "stale-owner") f.ownsRow = false
-            f.rebind(f.input.copy(
-                waveformReadAllowed = true,
-                screenActive = reason != "hidden",
-                playbackOwner = f.input.playbackOwner.takeUnless { reason == "detached" },
-            ))
-            repeat(3) { f.rebind(f.input) }
-            assertEquals(reason, 0, f.provider.opens.get())
-            assertEquals(reason, 0, f.provider.queries.get())
-            assertFalse(reason, f.latest.waveformMorphStarted)
-            assertFalse(reason, f.latest.waveformLoading)
-            assertTrue(f.cached.isEmpty())
+            val old = f.range
+            when (reason) {
+                "hidden" -> f.currentRoute = false
+                "detached" -> f.collapse()
+            }
+            f.prove(if (reason == "stale-owner") f.verified.copy(fileIdentity = "replacement") else f.verified)
+            repeat(3) { f.bindPage() }
+            assertFalse(reason, old.loadingWaveform)
+            assertNull(reason, f.motion(old))
+            f.assertNoReadOrCache()
         }
     }
 
     @Test fun proofWhileStoppedWaitsForStartedThenAdmitsExactlyOneReader() = Fixture().use { f ->
-        val owner = f.input.playbackOwner
-        f.lifecycle.currentState = Lifecycle.State.CREATED
+        val owner = f.range
+        f.stopActivity()
+        f.prove()
+        assertSame(owner, f.range)
+        assertTrue(f.controlsVisible() && f.currentRoute)
+        f.assertDeferred()
+        f.startActivity()
+        f.assertWaveform(1, 1)
+        f.stopActivity()
+        f.startActivity()
         f.settle()
-        f.allowRead()
-        assertSame(owner, f.input.playbackOwner)
-        assertTrue(f.input.screenActive)
-        assertTrue(f.input.isCurrentPlaybackOwner(checkNotNull(owner)))
-        assertEquals(0, f.provider.opens.get())
-        assertEquals(0, f.provider.queries.get())
-        assertFalse(f.latest.waveformLoading)
-        assertFalse(f.latest.waveformMorphStarted)
-
-        f.lifecycle.currentState = Lifecycle.State.STARTED
-        f.awaitWaveform()
+        assertSame(owner, f.range)
         assertEquals(1, f.provider.opens.get())
-        assertEquals(1, f.cached.size)
-        f.lifecycle.currentState = Lifecycle.State.CREATED
-        f.lifecycle.currentState = Lifecycle.State.STARTED
-        f.settle()
-        assertEquals("Another start must not repeat the admitted waveform", 1, f.provider.opens.get())
+        assertEquals(1, f.cacheWrites())
     }
 
     @Test fun closeAfterStoppedProofPreventsReadWhenActivityStartsLater() = Fixture().use { f ->
-        f.lifecycle.currentState = Lifecycle.State.CREATED
-        f.allowRead()
-        assertEquals(0, f.provider.opens.get())
-        f.controller.close()
-        val publications = f.presentations.size
-        f.lifecycle.currentState = Lifecycle.State.STARTED
+        f.stopActivity()
+        f.prove()
+        f.assertDeferred()
+        f.screen.close()
+        val publications = f.publications
+        f.startActivity()
         f.settle()
-        assertEquals(publications, f.presentations.size)
-        assertEquals(0, f.provider.opens.get())
-        assertEquals(0, f.provider.queries.get())
-        assertEquals(0, f.lifecycle.observerCount)
-        assertTrue(f.cached.isEmpty())
+        assertEquals(publications, f.publications)
+        f.assertNoReadOrCache()
+        f.assertObserversReleased()
     }
 
     @Test fun stoppingAfterAdmissionButBeforeQueuedJobRunsDefersReaderUntilNextStart() = Fixture().use { f ->
-        f.queueBind(f.input.copy(waveformReadAllowed = true))
-        // The owner has accepted admission, but its build coroutine has not executed yet.
-        f.lifecycle.currentState = Lifecycle.State.CREATED
+        f.queueProof(f.verified)
+        assertTrue(f.range.loadingWaveform)
+        assertTrue(f.ownerQueue.tasks.isNotEmpty())
+        f.stopActivity()
         f.settle()
-        assertEquals(0, f.provider.opens.get())
-        assertEquals(0, f.provider.queries.get())
-        assertFalse(f.latest.waveformLoading)
-        assertFalse(f.latest.waveformMorphStarted)
-
-        f.lifecycle.currentState = Lifecycle.State.STARTED
-        f.awaitWaveform()
-        assertEquals(1, f.provider.opens.get())
-        assertEquals(1, f.cached.size)
+        f.assertDeferred()
+        f.startActivity()
+        f.assertWaveform(1, 1)
     }
 
     @Test fun stoppedQueuedIoDoesNotReadOrCacheAndRestartsOnce() {
         val io = QueuedDispatcher()
         Fixture(waveformIo = io).use { f ->
-            f.allowRead()
+            f.prove()
             assertEquals(1, io.tasks.size)
-            f.lifecycle.currentState = Lifecycle.State.CREATED
+            f.stopActivity()
             io.runOneOnIo()
             f.settle()
-            f.assertNoReadOrCache()
-            assertFalse(f.latest.waveformLoading)
-            assertFalse(f.latest.waveformMorphStarted)
-
-            f.lifecycle.currentState = Lifecycle.State.STARTED
+            f.assertDeferred()
+            f.startActivity()
             f.settle()
             assertEquals(1, io.tasks.size)
             io.runOneOnIo()
-            f.assertOneCompletedRead()
+            f.assertWaveform(1, 1)
         }
     }
 
@@ -225,218 +194,266 @@ class NativeLibraryAutomaticWaveformTest {
         for (change in listOf("restart", "reattach", "restore proof", "new owner", "new revision")) {
             val io = QueuedDispatcher()
             Fixture(waveformIo = io).use { f ->
-                f.allowRead()
+                f.prove()
                 assertEquals(change, 1, io.tasks.size)
-                val previous = f.input
+                val old = f.range
                 when (change) {
-                    "restart" -> {
-                        f.lifecycle.currentState = Lifecycle.State.CREATED
-                        f.lifecycle.currentState = Lifecycle.State.STARTED
-                    }
-                    "reattach" -> {
-                        f.rebind(previous.copy(screenActive = false))
-                        f.rebind(previous)
-                    }
-                    "restore proof" -> {
-                        f.rebind(previous.copy(waveformReadAllowed = false))
-                        f.rebind(previous)
-                    }
-                    "new owner" -> {
-                        val owner = InlinePlaybackRowOwner(f.verified.id, automaticRestore = true)
-                        f.rebind(previous.copy(playbackOwner = owner, isCurrentPlaybackOwner = { it === owner }))
-                    }
-                    "new revision" -> f.allowRead(f.verified.copy(lastSeenAtMillis = f.verified.lastSeenAtMillis + 1))
+                    "restart" -> { f.stopActivity(); f.startActivity() }
+                    "reattach" -> { f.screen.stop(); f.screen.start() }
+                    "restore proof" -> f.refresh(f.verified)
+                    "new owner" -> { f.collapse(); f.screen.stop(); f.screen.start() }
+                    "new revision" -> f.refresh(f.verified.copy(lastSeenAtMillis = f.verified.lastSeenAtMillis + 1))
                 }
-                io.runOneOnIo() // Release only the original worker after eligibility has been restored.
+                f.settle()
+                if (change == "new owner" || change == "new revision") assertNotSame(change, old, f.range)
+                io.runOneOnIo()
                 f.settle()
                 f.assertNoReadOrCache()
                 assertEquals(change, 1, io.tasks.size)
                 io.runOneOnIo()
-                f.assertOneCompletedRead()
+                f.assertWaveform(1, 1)
                 assertTrue(change, io.tasks.isEmpty())
             }
         }
     }
 
     @Test fun manualDefaultStillBuildsCoarseAndDetailWithTwoReaderOpens() = Fixture(automatic = false).use { f ->
-        assertTrue("Manual input keeps its default admission", f.input.waveformReadAllowed)
-        assertFalse(f.input.playbackOwner!!.automaticRestore)
-        f.awaitWaveform()
+        assertTrue(f.controlsVisible())
+        f.assertWaveform(2, 1)
+        repeat(3) { f.bindPage() }
         assertEquals(2, f.provider.opens.get())
-        assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, f.latest.waveform.coarse.builtCount)
-        assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, f.latest.waveform.detail.builtCount)
-        assertEquals(1, f.cached.size)
-        f.provider.assertClosed()
-        repeat(3) { f.rebind(f.input) }
-        assertEquals(2, f.provider.opens.get())
+        assertEquals(1, f.cacheWrites())
     }
 
     private class Fixture(
-        automatic: Boolean = true,
         warmCache: Boolean = false,
-        proofAtCreation: Boolean = false,
-        private val waveformIo: QueuedDispatcher? = null,
-    ) : LifecycleOwner, AutoCloseable {
-        // Waveform admission is independent of RESUMED; avoid issuing manual audio playback.
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
+        private val automatic: Boolean = true,
+        cheapMiss: Boolean = false,
+        private val waveformIo: CoroutineDispatcher = Dispatchers.IO,
+    ) : AutoCloseable {
         private val app: Application = RuntimeEnvironment.getApplication()
-        private val dispatcher = QueuedDispatcher()
-        private val parent = SupervisorJob()
-        private val scope = CoroutineScope(parent + dispatcher)
-        private val previews = linkedSetOf<TimelineAudioPreviewController>()
+        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+        private val mount = FrameLayout(activity.get())
+        private val priorScale = ValueAnimator.getDurationScale()
+        private val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val ownerQueue = QueuedDispatcher()
+        private val database = RecordingDatabase.getInstance(app)
+        private val dao = database.recordingDao()
         private val payload = File.createTempFile("automatic-waveform-", ".wav", app.cacheDir).apply {
             val pcm = ByteArray(8_000 * 2) { index -> if (index % 2 == 0) 0 else 0x40 }
             writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
         }
         val provider = CountingWaveformProvider(payload)
-        private val dao = RecordingDatabase.getInstance(app).recordingDao()
         val verified: RecordingEntity
-        val presentations = mutableListOf<NativeInlinePlayerPresentation>()
-        val cached = mutableListOf<RecordingEntity>()
-        var ownsRow = true
-        var input: NativeInlinePlayerInput
-            private set
-        val controller: NativeRecordingInlinePlayerController
-        val latest: NativeInlinePlayerPresentation get() = presentations.last()
+        private var catalogRow: RecordingEntity
+        var currentRoute = true
+        var publications = 0
+        private val initialObservers = (activity.get().lifecycle as LifecycleRegistry).observerCount
+        private var stopped = false
+        private var resumed = true
+        private var proof = CompletableDeferred<List<RecordingEntity>>()
+        private val ranges = mutableListOf<NativeLibraryRange>()
+        val range: NativeLibraryRange get() = ranges.last()
+        val screen: NativeLibraryScreen
 
         init {
+            activity.get().setContentView(mount)
+            setScale.invoke(null, 0f)
+            AutomaticWaveformLayersShadow.reset()
             provider.attachInfo(app, ProviderInfo().apply { authority = "media" })
             ShadowContentResolver.registerProviderInternal("media", provider)
-            val recording = RecordingEntity(provider.uri.toString(), "waveform.wav", "audio/wav", 1L,
+            val row = RecordingEntity(provider.uri.toString(), "waveform.wav", "audio/wav", 1L,
                 1_000L, payload.length(), "PCM", RecordingStorageType.MEDIASTORE, MEDIA_STORE_DIRECTORY_ID,
                 providerRecordingIdentity(RecordingStorageType.MEDIASTORE, provider.uri.toString(), payload.length(), 9L),
                 createdAtMillis = 1L, lastSeenAtMillis = 1L)
-            verified = if (warmCache) recording.copy(
-                waveformRevision = recordingWaveformRevision(recording),
-                waveformData = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { .4f }),
-            ) else recording
-            runBlocking {
-                dao.upsert(verified)
-                assertEquals(verified, dao.findById(verified.id))
+            verified = if (warmCache) row.copy(waveformRevision = recordingWaveformRevision(row),
+                waveformData = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { .4f })) else row
+            catalogRow = verified
+            runBlocking { dao.upsert(verified) }
+            assertEquals(verified, stored())
+            database.writableDatabase.apply {
+                execSQL("CREATE TABLE waveform_test_writes (id TEXT)")
+                execSQL("CREATE TRIGGER count_waveform_test_writes AFTER UPDATE OF waveformData ON recordings " +
+                    "BEGIN INSERT INTO waveform_test_writes VALUES (NEW.id); END")
             }
-            val playbackOwner = if (automatic) InlinePlaybackRowOwner(recording.id, automaticRestore = true)
-                .apply { consumeInitialAutoStart() } else InlinePlaybackRowOwner(recording.id)
-            val callbacks = NativeInlinePlayerCallbacks({}, {}, {}, cached::add, {},
-                { error("Waveform fixture must not start playback") }, {})
-            val defaults = NativeInlinePlayerInput(
-                librarySnapshotWithoutWaveformTrust(listOf(verified)).single(), false, true, playbackOwner,
-                { ownsRow && it === playbackOwner }, callbacks,
-            )
-            // Omit the optional argument for manual rows to exercise the production default.
-            input = if (automatic) defaults.copy(waveformReadAllowed = proofAtCreation) else defaults
-            controller = NativeRecordingInlinePlayerController(app, View(app), this, scope, input, presentations::add,
-                waveformIo ?: Dispatchers.IO)
-            rememberPreview()
+            val host = object : NativeScreenHost {
+                override val activity = this@Fixture.activity.get()
+                override val isCurrentRoute get() = currentRoute
+                override fun invalidate() { publications++ }
+                override fun navigate(route: String) = error(route)
+                override fun previewTheme(mode: AppThemeMode?) = Unit
+                override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+                override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission")
+            }
+            val playback = if (automatic) RecordingPlaybackState(recording = row, prepared = true,
+                playing = true, wantsPlayback = true, durationMillis = 1000) else RecordingPlaybackState()
+            screen = NativeLibraryScreen(host,
+                knownRecordings = { if (cheapMiss) emptyList() else librarySnapshotWithoutWaveformTrust(listOf(verified)) },
+                refreshRecordings = { proof.await() }, playbackState = MutableStateFlow(playback),
+                openDetail = { context, recording, id, scope, changed, failed ->
+                    NativeLibraryRange(context, recording, id, CoroutineScope(scope.coroutineContext + ownerQueue),
+                        changed, failed, waveformIo).also { range ->
+                        ranges += range
+                        if (automatic) attach(range)
+                    }
+                })
+            screen.start()
             settle()
+            if (!automatic) {
+                val rowId = bindPage().single { it.kind == "library-recording" }.id
+                screen.action(rowId, "")
+                // Manual IO is admitted at expansion. Consume the separate one-shot playback
+                // grant at a paused attachment without launching an audio service.
+                activity.pause()
+                resumed = false
+                attach(range)
+                settle()
+                assertFalse(RecordingPlayback.hasPendingStart())
+            }
         }
 
-        fun allowRead(recording: RecordingEntity = verified) =
-            rebind(input.copy(recording = recording, waveformReadAllowed = true))
-
-        fun rebind(next: NativeInlinePlayerInput) {
-            queueBind(next)
-            settle()
+        private fun attach(range: NativeLibraryRange) {
+            NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
+            range.view.layout(0, 0, 300, 72)
         }
 
-        fun queueBind(next: NativeInlinePlayerInput) {
-            input = next
-            controller.bind(next)
-            rememberPreview()
+        fun cacheWrites() = database.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM waveform_test_writes WHERE id = ?", arrayOf(verified.id)).use {
+            check(it.moveToFirst())
+            it.getInt(0)
+        }
+        fun stored() = runBlocking { checkNotNull(dao.findById(verified.id)) }
+        fun coarse(): FloatArray = ReflectionHelpers.getField(range.view, "lastCoarse")
+        fun motion(owner: NativeLibraryRange): NativeLibraryWaveformMotion? =
+            ReflectionHelpers.getField(owner.view, "waveformMotion")
+
+        fun bindPage(): List<NativeItem> {
+            val page = screen.page()
+            page.libraryWindow?.let { if (it.slots.isNotEmpty()) it.request(it.revision, 0, it.slots.size) }
+            return screen.page().items
+        }
+        fun controlsVisible() = bindPage().any { it.kind == "library-range" }
+        fun collapse() { screen.action(bindPage().single { it.id.endsWith(".collapse") }.id, "") }
+
+        fun queueProof(row: RecordingEntity) {
+            catalogRow = row
+            runBlocking { dao.upsert(row) }
+            check(proof.complete(listOf(row)))
+            ShadowLooper.idleMainLooper()
+        }
+        fun prove(row: RecordingEntity = verified) { queueProof(row); settle() }
+        fun refresh(row: RecordingEntity) {
+            proof = CompletableDeferred()
+            ReflectionHelpers.callInstanceMethod<Unit>(screen, "refresh", ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
+            prove(row)
+        }
+        fun stopActivity() {
+            if (resumed) activity.pause()
+            activity.stop()
+            resumed = false
+            stopped = true
+        }
+        fun startActivity() {
+            activity.restart().start()
+            stopped = false
+        }
+        private fun resumeActivity() {
+            if (stopped) startActivity()
+            if (!resumed) { activity.resume(); resumed = true }
+        }
+
+        fun settle() {
+            repeat(30) {
+                ownerQueue.drain()
+                ShadowLooper.idleMainLooper()
+                if (ownerQueue.tasks.isEmpty()) return
+            }
+            error("Library owner did not settle")
         }
 
         fun assertNoReadOrCache() {
             assertEquals(0, provider.queries.get())
             assertEquals(0, provider.opens.get())
-            assertTrue(cached.isEmpty())
-            assertEquals(verified, runBlocking { dao.findById(verified.id) })
+            assertEquals(0, cacheWrites())
+            assertEquals(catalogRow, stored())
+        }
+        fun assertDeferred() {
+            assertNoReadOrCache()
+            assertFalse(range.loadingWaveform)
+            assertNull("Deferred admission owns no decorative frame clock", motion(range))
         }
 
-        fun assertOneCompletedRead() {
-            awaitWaveform()
-            assertEquals(1, provider.opens.get())
-            val result = cached.single()
-            assertEquals(input.recording.lastSeenAtMillis, result.lastSeenAtMillis)
-            assertTrue(checkNotNull(decodeRecordingWaveform(result.waveformData)).any { it > 0f })
-            assertEquals(result.waveformData, runBlocking { dao.findById(result.id) }?.waveformData)
-            provider.assertClosed()
-        }
-
-        fun awaitWaveform() {
-            runUntil { presentations.isNotEmpty() && !latest.waveformLoading }
-            // Loading=false on failure is insufficient: insist the real WAV reader completed.
-            assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, latest.waveform.detail.builtCount)
-            assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, latest.waveform.coarse.builtCount)
-            assertTrue(latest.waveform.detailAvailable)
-            assertSettledFullWidthFrame()
-        }
-
-        private fun assertSettledFullWidthFrame() = runBlocking {
-            var frame: ProgressiveWaveformFrame? = null
-            val clock = object : MonotonicFrameClock {
-                override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R =
-                    error("Settled zero-scale waveform must not request animation frames")
-            }
-            val motion = NativeInlineWaveformMotion(clock, this, { 0f }) { frame = it }
-            try {
-                motion.bind(latest.waveform, latest.waveformLoading, latest.waveformMorphStarted)
-                yield()
-                val settled = checkNotNull(frame)
-                assertEquals(1f, settled.morphProgress, 0f)
-                assertEquals("The renderer's coarse reveal must cover the whole recording",
-                    1f, settled.visibleCoarseFraction, 0f)
-                assertEquals("Detail reveal must not remain capped by an empty coarse envelope",
-                    1f, settled.visibleDetailFraction, 0f)
-            } finally {
-                motion.close()
-            }
-        }
-
-        fun settle() {
-            repeat(20) {
-                dispatcher.drain()
-                ShadowLooper.idleMainLooper()
-                if (dispatcher.tasks.isEmpty()) return
-            }
-            error("Inline waveform owner did not settle within twenty dispatch turns")
-        }
-
-        private fun runUntil(done: () -> Boolean) {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        fun assertWaveform(opens: Int, writes: Int) {
+            val deadline = HostTestDeadline(8000)
             while (true) {
                 settle()
-                if (done()) return
-                check(System.nanoTime() < deadline) { "Inline waveform did not reach its expected boundary" }
-                dispatcher.tasks.poll(5, TimeUnit.MILLISECONDS)?.run()
+                if (!range.loadingWaveform && cacheWrites() == writes) break
+                check(deadline.hasTimeLeft()) { "Waveform worker failed to complete: opens=${provider.opens}, writes=${cacheWrites()}" }
+                ownerQueue.tasks.poll(5, TimeUnit.MILLISECONDS)?.run()
             }
+            assertEquals(opens, provider.opens.get())
+            assertEquals(writes, cacheWrites())
+            provider.assertClosed()
+            if (writes > 0) {
+                val row = stored()
+                assertEquals(range.row.lastSeenAtMillis, row.lastSeenAtMillis)
+                assertTrue(checkNotNull(decodeRecordingWaveform(row.waveformData)).any { it > 0f })
+            }
+            // The read must finish at STARTED. Resume only to inspect the pixels' input at the JNI boundary.
+            resumeActivity()
+            range.view.draw(Canvas(Bitmap.createBitmap(300, 72, Bitmap.Config.ARGB_8888)))
+            val projection = checkNotNull(AutomaticWaveformLayersShadow.samples)
+            assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, projection.first)
+            assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, projection.second)
+            assertTrue(coarse().any { it > 0f })
+            val detail = ReflectionHelpers.getField<FloatArray>(range.view, "lastDetail")
+            assertEquals(stored().waveformData, encodeRecordingWaveform(detail))
+            val frame = AutomaticWaveformLayersShadow.frames.last()
+            assertEquals(1f, frame.morphProgress, 0f)
+            assertEquals(1f, frame.visibleCoarseFraction, 0f)
+            assertEquals(1f, frame.visibleDetailFraction, 0f)
+            assertFalse(checkNotNull(motion(range)).framePending)
         }
 
-        // Existing lifetime-fixture pattern: reflection is confined to verifying preview cleanup.
-        private fun field(owner: Any, name: String): Any = checkNotNull(owner.javaClass
-            .getDeclaredField(name).apply { isAccessible = true }.get(owner))
-
-        private fun rememberPreview() {
-            previews += field(field(controller, "session"), "fineSeekPreviewController") as TimelineAudioPreviewController
+        fun assertObserversReleased() {
+            resumeActivity()
+            assertEquals(initialObservers, (activity.get().lifecycle as LifecycleRegistry).observerCount)
         }
 
         override fun close() {
             try {
-                controller.close()
-            } finally {
-                scope.cancel()
-                if (waveformIo != null) runBlocking(Dispatchers.IO) { waveformIo.drain() }
-                runUntil { parent.isCompleted }
-                try {
-                    for (preview in previews) for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
-                        assertTrue("Preview $name must terminate", (field(preview, name) as ExecutorService)
-                            .awaitTermination(5, TimeUnit.SECONDS))
-                    }
-                    provider.assertClosed()
-                } finally {
-                    provider.closeLeaked()
-                    runBlocking { dao.deleteById(verified.id) }
-                    RecordingDatabase.resetAfterCorruption()
-                    payload.delete()
+                val scope = ReflectionHelpers.getField<CoroutineScope>(screen, "scope")
+                val parent = checkNotNull(scope.coroutineContext[Job])
+                screen.close()
+                val deadline = HostTestDeadline(8000)
+                while (!parent.isCompleted) {
+                    (waveformIo as? QueuedDispatcher)?.let { io -> runBlocking(Dispatchers.IO) { io.drain() } }
+                    settle()
+                    check(deadline.hasTimeLeft()) { "Library still owns a waveform reader" }
+                    if (!parent.isCompleted) ownerQueue.tasks.poll(5, TimeUnit.MILLISECONDS)?.run()
                 }
+                for (range in ranges) {
+                    val preview = ReflectionHelpers.getField<TimelineAudioPreviewController>(range, "preview")
+                    for (name in listOf("executor", "controlExecutor", "releaseExecutor")) {
+                        val pool = ReflectionHelpers.getField<ExecutorService>(preview, name)
+                        assertTrue("Preview $name must terminate", pool.awaitTermination(5, TimeUnit.SECONDS))
+                    }
+                }
+                provider.assertClosed()
+            } finally {
+                RecordingPlayback.stop(verified)
+                resumeActivity()
+                activity.pause().stop().destroy()
+                setScale.invoke(null, priorScale)
+                provider.closeLeaked()
+                database.writableDatabase.apply {
+                    execSQL("DROP TRIGGER count_waveform_test_writes")
+                    execSQL("DROP TABLE waveform_test_writes")
+                }
+                runBlocking { dao.deleteById(verified.id) }
+                RecordingDatabase.resetAfterCorruption()
+                check(payload.delete())
             }
         }
     }
@@ -503,5 +520,27 @@ class NativeLibraryAutomaticWaveformTest {
             descriptors.forEach { (owner, fd) -> if (fd.valid()) owner.close() }
             cursors.forEach { if (!it.isClosed) it.close() }
         }
+    }
+}
+
+/** Record the values the Android range actually supplies to its native renderer. */
+@Implements(className = "app.smallthingz.reverb.RangeLayers", isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+internal class AutomaticWaveformLayersShadow {
+    @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {
+        assertTrue(coarseBuilt in 0..coarse.size && detailBuilt in 0..detail.size)
+        samples = coarseBuilt to detailBuilt
+    }
+    @Implementation fun motion(handle: Long, morph: Float, coarse: Float, detail: Float, phase: Float) {
+        frames += NativeWaveformFrame(morph, coarse, detail, phase)
+    }
+    @Implementation fun body(handle: Long, w: Int, h: Int, density: Float, ink: Int, accent: Int): ByteBuffer? = null
+    @Implementation fun releaseBody(handle: Long) {}
+    @Implementation fun retireWaveform(handle: Long) {}
+
+    companion object {
+        var samples: Pair<Int, Int>? = null
+        val frames = mutableListOf<NativeWaveformFrame>()
+        fun reset() { samples = null; frames.clear() }
     }
 }

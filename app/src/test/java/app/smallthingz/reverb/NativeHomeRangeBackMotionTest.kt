@@ -136,4 +136,22 @@ class NativeHomeRangeBackMotionTest {
             assertEquals(1f, target.alpha, 0f)
         }
     }
+
+    @Test fun coveringDraftDuringCancellationImmediatelyRestoresTheMountedWaveform() = NativeMotionHostFixture().use {
+        with(Scene(it, 100)) {
+            var mounted: Pair<String, View>? = "draft" to target
+            val released = mutableListOf<String>()
+            val back = NativeHomeRangeBack(host, { mounted }, { source }, { released.add(it) },
+                { error("unexpected commit") }, { error("unexpected nonvisual close") })
+            assertTrue(back.start(0f))
+            back.progress(.6f)
+            back.cancel()
+            assertEquals(0f, target.alpha, 0f)
+            mounted = null
+            back.refresh()
+            assertEquals(1f, target.alpha, 0f)
+            bounds(10, 120, 110, 180)
+            assertEquals(listOf("draft"), released)
+        }
+    }
 }

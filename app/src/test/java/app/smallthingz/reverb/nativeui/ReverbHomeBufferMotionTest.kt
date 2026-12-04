@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.NativeHomeBufferMotion
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.oppositeBufferSlot
 import org.junit.Assert.assertEquals
@@ -19,7 +20,7 @@ class ReverbHomeBufferMotionTest {
             motion.bind(destination, isSaving = false, durationScale = 0f)
             assertEquals(destination, motion.renderedBuffer)
             assertEquals(initial, motion.displayedBuffer)
-            assertTrue("HomeFrameLoop must schedule the outstanding terminal delivery", motion.running)
+            assertTrue("The binding must schedule the outstanding terminal delivery", motion.running)
 
             assertNull(motion.frame(1_032_000_000L, 0f)) // External selection is not a navigation commit.
             assertEquals(destination, motion.displayedBuffer)
@@ -52,13 +53,13 @@ class ReverbHomeBufferMotionTest {
     }
 
     @Test fun activeDragDoesNotScheduleAnimationOrRetireItsTarget() {
-        val motion = ReverbHomeBufferMotion(BufferSlot.ONE_SHOT)
+        val motion = NativeHomeBufferMotion(BufferSlot.ONE_SHOT)
         motion.dragStarted()
         assertTrue(motion.dragged(-400f, 1_000f))
         assertFalse(motion.running)
-        val pose = motion.flipFrame
+        val pose = Triple(motion.degrees, motion.depthScale, motion.pivotFractionX)
         assertNull(motion.frame(1_000_000_000L, 0f))
-        assertEquals(pose, motion.flipFrame)
+        assertEquals(pose, Triple(motion.degrees, motion.depthScale, motion.pivotFractionX))
         assertFalse(motion.running)
         assertTrue(motion.dragged(-100f, 1_000f))
     }
@@ -87,7 +88,7 @@ class ReverbHomeBufferMotionTest {
 
     @Test fun tabNavigationDeliversExactlyOnceAtNormalAndZeroDurationScale() {
         for (scale in listOf(0f, 1f)) {
-            val motion = ReverbHomeBufferMotion(BufferSlot.ONE_SHOT)
+            val motion = NativeHomeBufferMotion(BufferSlot.ONE_SHOT)
             motion.requestSelection(BufferSlot.LOOPING, scale)
             assertTrue(motion.running)
             val first = motion.frame(1_000_000_000L, scale)
@@ -105,7 +106,7 @@ class ReverbHomeBufferMotionTest {
     }
 
     @Test fun cancellingUnmovedDragDoesNotLeavePhantomFrameWork() {
-        val motion = ReverbHomeBufferMotion(BufferSlot.ONE_SHOT)
+        val motion = NativeHomeBufferMotion(BufferSlot.ONE_SHOT)
         motion.dragStarted()
         motion.dragCancelled(0f)
         assertFalse(motion.running)
@@ -114,8 +115,8 @@ class ReverbHomeBufferMotionTest {
         assertEquals(BufferSlot.LOOPING, motion.frame(1_016_000_000L, 0f))
     }
 
-    private fun returningFromCancelledSwipe(initial: BufferSlot): ReverbHomeBufferMotion =
-        ReverbHomeBufferMotion(initial).apply {
+    private fun returningFromCancelledSwipe(initial: BufferSlot): NativeHomeBufferMotion =
+        NativeHomeBufferMotion(initial).apply {
             dragStarted()
             val delta = if (initial == BufferSlot.ONE_SHOT) -400f else 400f
             assertTrue(dragged(delta, 1_000f))
@@ -125,9 +126,9 @@ class ReverbHomeBufferMotionTest {
             assertTrue(running)
         }
 
-    private fun assertNeutralPose(motion: ReverbHomeBufferMotion) {
-        assertEquals(0f, motion.flipFrame.degrees, 0f)
-        assertEquals(1f, motion.flipFrame.depthScale, 0f)
-        assertEquals(.5f, motion.flipFrame.pivotFractionX, 0f)
+    private fun assertNeutralPose(motion: NativeHomeBufferMotion) {
+        assertEquals(0f, motion.degrees, 0f)
+        assertEquals(1f, motion.depthScale, 0f)
+        assertEquals(.5f, motion.pivotFractionX, 0f)
     }
 }

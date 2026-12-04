@@ -1,10 +1,13 @@
 package app.smallthingz.reverb
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.CheckedTextView
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -14,6 +17,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
@@ -55,26 +59,90 @@ class NativeIncidentsMountedScrollTest {
         for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) exercise(direction)
     }
 
-    private fun exercise(direction: Int) {
-        val hostActivity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
-        val store = Store()
-        val selected = store.day.last()
-        val selectedId = "row." + recordingIncidentPresentationKey(selected)
-        val inserted = RecordingIncident(selected.occurredAtMillis + 1_000L)
-        val insertedId = "row." + recordingIncidentPresentationKey(inserted)
-        lateinit var surface: FrameLayout
-        lateinit var window: NativeReverbWindow
-        lateinit var screen: NativeIncidentsScreen
-        var page = NativePage("", emptyList())
-        val actions = mutableListOf<String>()
-        var active = true
-        val render = Runnable {
-            if (active) {
-                page = screen.page()
-                window.present("incidents", page)
+    @Test fun wrappedDetailLastLineAndFollowingActionRemainReachableAtRegularAndLargeFonts() {
+        val description = "Audio input interrupted before recovery. ".repeat(8) + "Final diagnostic line."
+        val incident = RecordingIncident(10_000, description = description)
+        val key = recordingIncidentPresentationKey(incident)
+        val store = Store().apply { records = listOf(incident) }
+        withScreen(View.LAYOUT_DIRECTION_LTR, store) {
+            await("Loaded the incident") { page.items.any { it.id == "row.$key" } }
+            runOnDeviceMain {
+                screen.action("row.$key", "context.open")
+                assertTrue(screen.page().anchoredMenu?.actions?.any { it.id == "context.details" } == true)
+                screen.action("context.details", "")
+            }
+            await("Published complete description") {
+                page.items.any { it.kind == "text" && it.id.startsWith("detail.") && it.label == description }
+            }
+            val original = Configuration(activity.resources.configuration)
+            try {
+                var regularHeight = 0
+                var retained: TextView? = null
+                for ((scale, widthDp, locale) in listOf(Triple(1f, 240, Locale.ENGLISH), Triple(1.8f, 188, Locale.FRENCH))) {
+                    runOnDeviceMain {
+                        val config = Configuration(original).apply { fontScale = scale; setLocale(locale) }
+                        @Suppress("DEPRECATION")
+                        activity.resources.updateConfiguration(config, null)
+                        surface.layoutParams = surface.layoutParams.apply {
+                            width = (widthDp * activity.resources.displayMetrics.density).toInt()
+                        }
+                        surface.dispatchConfigurationChanged(config)
+                        render.run()
+                    }
+                    await("Relayout at ${widthDp}dp and scale $scale") {
+                        surface.width == surface.layoutParams.width && !surface.isLayoutRequested &&
+                            control("copy.$key").isLaidOut && !control("copy.$key").isLayoutRequested
+                    }
+                    runOnDeviceMain {
+                        val viewport = requireNotNull(window.incidentsViewport)
+                        viewport.scrollTo(0, 0)
+                        assertTrue(viewport.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+                    }
+                    await("Accessibility scroll moved the incident viewport") { requireNotNull(window.incidentsViewport).scrollY > 0 }
+                    runOnDeviceMain {
+                        val copy = control("copy.$key")
+                        val controls = copy.parent as ViewGroup
+                        val detail = controls.getChildAt(controls.indexOfChild(copy) - 1) as TextView
+                        assertEquals(description, detail.text.toString())
+                        assertEquals(scale, detail.resources.configuration.fontScale, 0f)
+                        retained?.let { assertSame(it, detail) }
+                        retained = detail
+                        val layout = requireNotNull(detail.layout)
+                        val last = layout.lineCount - 1
+                        assertTrue("Description must soft-wrap", last >= 2)
+                        assertEquals(description.length, layout.getLineEnd(last))
+                        assertEquals(0, layout.getEllipsisCount(last))
+                        val origin = detail.baseline - layout.getLineBaseline(0)
+                        val line = Rect(0, origin + layout.getLineTop(last), detail.width, origin + layout.getLineBottom(last))
+                        assertTrue("Last line fits inside the mounted detail", line.bottom <= detail.height)
+                        assertTrue("Copy follows the final glyphs", detail.top + line.bottom <= copy.top)
+                        if (regularHeight == 0) regularHeight = detail.height else assertTrue(detail.height > regularHeight)
+                        detail.requestRectangleOnScreen(Rect(line), true)
+                        val visible = Rect()
+                        assertTrue(detail.getLocalVisibleRect(visible))
+                        assertTrue("Scroll exposes the entire final line", visible.top <= line.top && visible.bottom >= line.bottom)
+                        assertEquals(description, detail.createAccessibilityNodeInfo().text.toString())
+                        copy.requestRectangleOnScreen(Rect(0, 0, copy.width, copy.height), true)
+                        assertTrue(copy.getLocalVisibleRect(visible))
+                        assertTrue(copy.createAccessibilityNodeInfo().actionList.contains(
+                            AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK))
+                        assertNotNull(window.motionPreview("incidents", page))
+                    }
+                }
+            } finally {
+                runOnDeviceMain {
+                    @Suppress("DEPRECATION")
+                    activity.resources.updateConfiguration(original, null)
+                    surface.dispatchConfigurationChanged(original)
+                }
             }
         }
+    }
+
+    private inner class Mounted(val activity: ComponentActivity, val surface: FrameLayout, val window: NativeReverbWindow,
+                                val screen: NativeIncidentsScreen, val currentPage: () -> NativePage,
+                                val actions: MutableList<String>, val render: Runnable) {
+        val page get() = currentPage()
         fun rows() = page.items.map { it.id }.filter {
             it.startsWith("day.") || it.startsWith("group.") || it.startsWith("row.")
         }
@@ -94,44 +162,15 @@ class NativeIncidentsMountedScrollTest {
                 assertEquals(listOf(id), actions.drop(count))
             }
         }
-        var mounted: NativeReverbWindow? = null
-        var owner: NativeIncidentsScreen? = null
-        try {
-            runOnDeviceMain {
-                val outer = FrameLayout(hostActivity)
-                surface = FrameLayout(hostActivity).apply { layoutDirection = direction }
-                val height = (280 * hostActivity.resources.displayMetrics.density).toInt()
-                outer.addView(surface, FrameLayout.LayoutParams(-1, height))
-                hostActivity.setContentView(outer)
-                val host = object : NativeScreenHost {
-                    override val activity = hostActivity
-                    override fun viewportPosition(rows: List<String>) = window.viewportPosition("incidents", rows)
-                    override fun restoreViewport(rows: List<String>, index: Int, offset: Int) =
-                        window.restoreViewport("incidents", rows, index, offset) { active }
-                    override fun invalidate() {
-                        surface.removeCallbacks(render)
-                        if (active) surface.postOnAnimation(render)
-                    }
-                    override fun navigate(route: String) = error("Unexpected navigation")
-                    override fun previewTheme(mode: AppThemeMode?) {}
-                    override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
-                    override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
-                }
-                val history = NativeIncidentHistory(IncidentHistoryController(store, displayTimeZone = { ZoneOffset.UTC }),
-                    hostActivity.lifecycleScope)
-                window = NativeReverbWindow(hostActivity, surface, NativeBlobBinding(hostActivity)) { id, value ->
-                    actions.add(id)
-                    screen.action(id, value)
-                    true
-                }
-                mounted = window
-                screen = NativeIncidentsScreen(host, history)
-                owner = screen
-                window.setStarted(true)
-                screen.start()
-                render.run()
-            }
+    }
 
+    private fun exercise(direction: Int) {
+        val store = Store()
+        val selected = store.day.last()
+        val selectedId = "row." + recordingIncidentPresentationKey(selected)
+        val inserted = RecordingIncident(selected.occurredAtMillis + 1_000L)
+        val insertedId = "row." + recordingIncidentPresentationKey(inserted)
+        withScreen(direction, store) {
             tap("filter.day")
             tap("filter.day.0")
             tap("selection.start")
@@ -185,6 +224,63 @@ class NativeIncidentsMountedScrollTest {
             }
             tap("selection.delete")
             runOnDeviceMain { assertEquals(listOf(listOf(selected)), store.deletions) }
+        }
+    }
+
+    private fun withScreen(direction: Int, store: Store, checkScreen: Mounted.() -> Unit) {
+        val hostActivity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        lateinit var surface: FrameLayout
+        lateinit var window: NativeReverbWindow
+        lateinit var screen: NativeIncidentsScreen
+        var page = NativePage("", emptyList())
+        val actions = mutableListOf<String>()
+        var active = true
+        val render = Runnable {
+            if (active) {
+                page = screen.page()
+                window.present("incidents", page)
+            }
+        }
+        var mounted: NativeReverbWindow? = null
+        var owner: NativeIncidentsScreen? = null
+        try {
+            runOnDeviceMain {
+                val outer = FrameLayout(hostActivity)
+                surface = FrameLayout(hostActivity).apply { layoutDirection = direction }
+                val height = (280 * hostActivity.resources.displayMetrics.density).toInt()
+                outer.addView(surface, FrameLayout.LayoutParams(-1, height))
+                hostActivity.setContentView(outer)
+                val host = object : NativeScreenHost {
+                    override val activity = hostActivity
+                    override fun viewportPosition(rows: List<String>) = window.viewportPosition("incidents", rows)
+                    override fun restoreViewport(rows: List<String>, index: Int, offset: Int) =
+                        window.restoreViewport("incidents", rows, index, offset) { active }
+                    override fun invalidate() {
+                        surface.removeCallbacks(render)
+                        if (active) surface.postOnAnimation(render)
+                    }
+                    override fun navigate(route: String) = error("Unexpected navigation")
+                    override fun previewTheme(mode: AppThemeMode?) {}
+                    override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+                    override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
+                }
+                val history = NativeIncidentHistory(IncidentHistoryController(store, displayTimeZone = { ZoneOffset.UTC }),
+                    hostActivity.lifecycleScope)
+                window = NativeReverbWindow(hostActivity, surface, NativeBlobBinding(hostActivity)) { id, value ->
+                    actions.add(id)
+                    screen.action(id, value)
+                    true
+                }
+                mounted = window
+                screen = NativeIncidentsScreen(host, history)
+                owner = screen
+                window.setStarted(true)
+                screen.start()
+                render.run()
+            }
+
+            Mounted(hostActivity, surface, window, screen, { page }, actions, render).checkScreen()
         } finally {
             runOnDeviceMain {
                 active = false

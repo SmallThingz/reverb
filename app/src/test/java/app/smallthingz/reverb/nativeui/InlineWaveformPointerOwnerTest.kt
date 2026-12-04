@@ -1,134 +1,207 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePointerConsumption
+import android.view.MotionEvent
+import android.view.ViewGroup
+import app.smallthingz.reverb.Contact
+import app.smallthingz.reverb.InlineLibraryPlaybackFixture
+import app.smallthingz.reverb.InlineRecordingPreviewShadow
+import app.smallthingz.reverb.InlineTrimWriterShadow
+import app.smallthingz.reverb.NativeLibraryRange
+import app.smallthingz.reverb.NativeMotionEvents
+import app.smallthingz.reverb.PlaybackSessionOsShadow
+import app.smallthingz.reverb.RecordingPlayback
+import app.smallthingz.reverb.RecordingScrubAuthority
+import app.smallthingz.reverb.RecordingScrubQuietHandle
 import org.junit.Assert.*
 import org.junit.Test
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
-class InlineWaveformPointerOwnerTest {
-    private val key = InlineWaveformPointerKey("original", 10000, true, false)
-    private fun event(id: Long = 1, x: Float = 12f, pressed: Boolean = true,
-                      wasPressed: Boolean = false, consumed: Boolean = false): NativeDragPointerEvent =
-        NativeDragPointerEvent(listOf(NativeDragPointerChange(id, 1L, Offset(x, 0f), Offset.Zero,
-            pressed, wasPressed, PointerType.Touch, Offset(x, 0f), consumption = NativePointerConsumption(consumed))), Offset.Zero)
-    private fun binding(events: MutableList<String>, key: InlineWaveformPointerKey = this.key, saving: Boolean = false) =
-        InlineWaveformPointerBinding(key, saving, { x, w -> events += "begin:$x/$w" },
-            { x, w -> events += "move:$x/$w" }, { events += "finish:$it" })
+class InlineWaveformPointerOwnerTest : InlineLibraryPlaybackFixture() {
+    private val down = MotionEvent.ACTION_DOWN
+    private val move = MotionEvent.ACTION_MOVE
+    private val up = MotionEvent.ACTION_UP
+    private val contact = Contact(7, 120f, 20f)
 
-    @Test fun immediateDownConsumesThenNormalReleaseCommitsExactlyOnce() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls))
-        val down = event(); owner.dispatch(down, 100)
-        assertTrue(down.changes.single().consumed)
-        val move = event(x = 72f, wasPressed = true); owner.dispatch(move, 100)
-        assertTrue(move.changes.single().consumed)
-        val up = event(x = 73f, pressed = false, wasPressed = true); owner.dispatch(up, 100)
-        assertFalse(up.changes.single().consumed)
-        owner.cancel()
-        assertEquals(listOf("begin:12.0/100.0", "move:72.0/100.0", "finish:true"), calls)
+    private fun retainedRange(): NativeLibraryRange {
+        val range = open(a)
+        expectStart(a)
+        publish(retained(a, 250))
+        assertTrue(RecordingPlayback.canScrub(a))
+        return range
     }
 
-    @Test fun consumedReleaseRevokesResumeButDoesNotDropTerminalSeek() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls)); owner.dispatch(event(consumed = true), 100)
-        owner.dispatch(event(pressed = false, wasPressed = true, consumed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "finish:false"), calls)
+    private fun input(range: NativeLibraryRange) = NativeMotionEvents(range.view::dispatchTouchEvent)
+
+    @Test fun immediateDownConsumesThenNormalReleaseCommitsExactlyOnce() {
+        val range = retainedRange()
+        val stream = input(range)
+        assertTrue(stream.event(down, contact))
+        assertEquals(240, range.cursor)
+        assertTrue(stream.event(move, contact.copy(x = 720f)))
+        assertEquals(1440, range.cursor)
+        assertEquals(250, live.positionMillis)
+        val revision = live.transportIntentRevision
+        stream.event(up, contact.copy(x = 720f))
+        assertEquals(1440, live.positionMillis)
+        stream.event(MotionEvent.ACTION_CANCEL, contact)
+        stream.event(up, contact)
+        assertEquals(revision + 1, live.transportIntentRevision)
+    }
+
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    @Test fun consumedReleaseRevokesResumeButDoesNotDropTerminalSeek() = withPlayer { _, range, media, seeks ->
+        val stream = input(range)
+        assertTrue(stream.event(down, contact))
+        assertTrue(stream.event(move, contact.copy(x = 720f)))
+        stream.event(up, contact.copy(x = 950f), flags = MotionEvent.FLAG_CANCELED)
+        idle()
+        assertTrue(seeks.pending)
+        assertFalse(seeks.resume)
+        assertEquals(1440, media.pendingSeek)
+        media.invokeSeekCompleteListener()
+        idle()
+        assertEquals(1440, media.currentPositionRaw)
+        assertFalse(seeks.pending || live.playing || media.isReallyPlaying)
     }
 
     @Test fun replacingSourceCancelsOldOwnerBeforeInstallingNewActions() {
-        val original = mutableListOf<String>(); val replacement = mutableListOf<String>()
-        val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(original)); owner.dispatch(event(), 100)
-        owner.bind(binding(replacement, key.copy(recordingRevisionKey = "replacement")))
-        owner.dispatch(event(pressed = false, wasPressed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "finish:false"), original)
-        assertTrue(replacement.isEmpty())
-        owner.dispatch(event(id = 2), 100)
-        assertEquals(listOf("begin:12.0/100.0"), replacement)
+        val original = retainedRange()
+        val old = input(original)
+        assertTrue(old.event(down, contact))
+        val revision = a.copy(lastSeenAtMillis = a.lastSeenAtMillis + 1)
+        refreshCatalog(revision)
+        val replacement = checkNotNull(detail)
+        assertNotSame(original, replacement)
+        mount(replacement)
+        old.event(up, contact.copy(x = 900f))
+        assertEquals(250, live.positionMillis)
+        assertFalse(replacement.touchedPosition)
+        val fresh = input(replacement)
+        assertTrue(fresh.event(down, contact))
+        assertTrue(fresh.event(up, contact.copy(x = 600f)))
+        assertEquals(1200, live.positionMillis)
     }
 
     @Test fun sameKeyRefreshKeepsSourceHandlerButReadsLiveSaving() {
-        val original = mutableListOf<String>(); val current = mutableListOf<String>()
-        val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(original)); owner.dispatch(event(), 100)
-        owner.bind(binding(current, saving = true))
-        owner.dispatch(event(x = 44f, wasPressed = true), 100)
-        owner.dispatch(event(pressed = false, wasPressed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "move:44.0/100.0", "finish:true"), original)
-        assertTrue(current.isEmpty())
+        val range = retainedRange()
+        val stream = input(range)
+        val calls = mutableListOf<String>()
+        fun bind(name: String, saving: Boolean) {
+            range.view.bindWaveformInput(false, { _, _ -> calls += "$name down"; !saving },
+                { calls += "$name move" }, { _, resume -> calls += "$name finish $resume" })
+        }
+        bind("first", false)
+        assertTrue(stream.event(down, contact))
+        bind("latest", true)
+        assertTrue(stream.event(move, contact.copy(x = 440f)))
+        assertTrue(stream.event(up, contact))
+        assertFalse(stream.event(down, contact))
+        assertEquals(listOf("first down", "first move", "first finish true", "latest down"), calls)
     }
 
     @Test fun rejectedSavingDownWaitsForAllUpWithoutConsuming() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls, saving = true))
-        val down = event(); owner.dispatch(down, 100); assertFalse(down.changes.single().consumed)
-        owner.bind(binding(calls))
-        owner.dispatch(event(wasPressed = true), 100)
-        owner.dispatch(event(pressed = false, wasPressed = true), 100)
-        assertTrue(calls.isEmpty())
-        owner.dispatch(event(id = 2), 100)
-        assertEquals(listOf("begin:12.0/100.0"), calls)
+        val range = retainedRange()
+        action("trim")
+        InlineRecordingPreviewShadow.preparations.single().ready(2000)
+        action("save")
+        assertNotNull(InlineTrimWriterShadow.pending)
+        val stream = input(range)
+        assertFalse(stream.event(down, contact))
+        InlineTrimWriterShadow.complete()
+        idle()
+        frame()
+        assertSame(range, detail)
+        assertFalse(range.trimming)
+        publish(retained(a, 250))
+        stream.event(move, contact.copy(x = 700f))
+        stream.event(up, contact)
+        assertEquals(250, live.positionMillis)
+        assertTrue(stream.event(down, contact))
+        assertTrue(stream.event(up, contact))
+        assertEquals(240, live.positionMillis)
     }
 
     @Test fun disappearingPointerAndExplicitDetachEachFinishOnlyTheirOwnedGesture() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls)); owner.dispatch(event(), 100)
-        owner.dispatch(event(id = 2, wasPressed = true), 100)
-        owner.cancel(); owner.cancel()
-        assertEquals(listOf("begin:12.0/100.0", "finish:false"), calls)
-        owner.dispatch(event(id = 3), 100); owner.cancel(); owner.cancel()
-        assertEquals(listOf("begin:12.0/100.0", "finish:false", "begin:12.0/100.0", "finish:false"), calls)
+        val range = retainedRange()
+        val stream = input(range)
+        val retired = mutableListOf<String>()
+        fun observe(label: String) {
+            val authority = ReflectionHelpers.getField<RecordingScrubAuthority>(range, "ordinaryGesture")
+            assertTrue(authority.attach(object : RecordingScrubQuietHandle {
+                override fun retire() { retired += "$label retire" }
+                override fun requestQuiet() { retired += "$label quiet" }
+            }))
+        }
+        assertTrue(stream.event(down, contact))
+        observe("missing")
+        stream.event(move, contact.copy(id = 9, x = 900f))
+        stream.event(up, contact)
+        assertEquals(250, live.positionMillis)
+        assertFalse(range.touchedPosition)
+        assertTrue(stream.event(down, contact))
+        observe("detach")
+        (range.view.parent as ViewGroup).removeView(range.view)
+        stream.event(MotionEvent.ACTION_CANCEL, contact)
+        mount(range)
+        stream.event(up, contact)
+        assertEquals(250, live.positionMillis)
+        assertFalse(range.touchedPosition)
+        assertEquals(listOf("missing retire", "missing quiet", "detach retire", "detach quiet"), retired)
     }
+
     @Test fun detachedHandlerIsRecreatedFromTheLatestBinding() {
-        val first = mutableListOf<String>(); val latest = mutableListOf<String>()
-        val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(first)); owner.dispatch(event(), 100)
-        owner.bind(binding(latest)); owner.detached()
-        owner.dispatch(event(id = 2), 100)
-        assertEquals(listOf("begin:12.0/100.0", "finish:false"), first)
-        assertEquals(listOf("begin:12.0/100.0"), latest)
+        val range = retainedRange()
+        val stream = input(range)
+        assertTrue(stream.event(down, contact))
+        val latest = mutableListOf<String>()
+        range.view.bindWaveformInput(false, { _, _ -> latest += "down"; true },
+            { latest += "move" }, { _, resume -> latest += "finish $resume" })
+        reattach(range)
+        stream.event(up, contact)
+        assertTrue(latest.isEmpty())
+        assertEquals(250, live.positionMillis)
+        assertTrue(stream.event(down, contact))
+        stream.event(up, contact)
+        assertEquals(listOf("down", "finish true"), latest)
     }
 
     @Test fun secondaryMouseDownIsAdmittedWithoutPrimaryButtonRestriction() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls))
-        val down = NativeDragPointerEvent(listOf(NativeDragPointerChange(7, 1L,
-            Offset(36f, 0f), Offset.Zero, true, false, PointerType.Mouse, Offset(36f, 0f))),
-            Offset.Zero, primaryMouseButtonPressed = false)
-        owner.dispatch(down, 100)
-        assertTrue(down.changes.single().consumed)
-        val up = NativeDragPointerEvent(listOf(NativeDragPointerChange(7, 2L,
-            Offset(36f, 0f), Offset(36f, 0f), false, true, PointerType.Mouse, Offset(36f, 0f))),
-            Offset.Zero, primaryMouseButtonPressed = false)
-        owner.dispatch(up, 100)
-        assertEquals(listOf("begin:36.0/100.0", "finish:true"), calls)
+        val stream = input(retainedRange())
+        val mouse = contact.copy(x = 360f)
+        assertTrue(stream.event(down, mouse, mouse = true, buttons = MotionEvent.BUTTON_SECONDARY))
+        stream.event(up, mouse, mouse = true)
+        assertEquals(720, live.positionMillis)
     }
 
     @Test fun retainedReadinessAdmitsDownWithoutChangingPreparedPointerIdentity() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        val retained = binding(calls, key.copy(prepared = false)).copy(ready = true)
-        owner.bind(retained)
-        val down = event(); owner.dispatch(down, 100)
-        assertTrue(down.changes.single().consumed)
-        owner.bind(retained)
-        owner.dispatch(event(x = 44f, wasPressed = true), 100)
-        owner.dispatch(event(pressed = false, wasPressed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "move:44.0/100.0", "finish:true"), calls)
+        val range = retainedRange()
+        assertFalse(live.prepared)
+        val stream = input(range)
+        assertTrue(stream.event(down, contact))
+        frame()
+        assertSame(range, detail)
+        assertTrue(stream.event(move, contact.copy(x = 440f)))
+        assertEquals(880, range.cursor)
+        stream.event(up, contact.copy(x = 440f))
+        assertEquals(880, live.positionMillis)
+        assertFalse(live.prepared || live.playing)
     }
 
-    @Test fun preparedToRetainedIdleCancelsHeldPointerBeforeNewRetainedGesture() {
-        val calls = mutableListOf<String>(); val owner = InlineWaveformPointerOwner()
-        owner.bind(binding(calls)); owner.dispatch(event(), 100)
-        owner.bind(binding(calls, key.copy(prepared = false)).copy(ready = true))
-        owner.dispatch(event(x = 44f, wasPressed = true), 100)
-        owner.dispatch(event(pressed = false, wasPressed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "finish:false"), calls)
-        owner.dispatch(event(id = 2), 100)
-        owner.dispatch(event(id = 2, pressed = false, wasPressed = true), 100)
-        assertEquals(listOf("begin:12.0/100.0", "finish:false", "begin:12.0/100.0", "finish:true"), calls)
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    @Test fun preparedToRetainedIdleCancelsHeldPointerBeforeNewRetainedGesture() = withPlayer { row, range, _, queue ->
+        val stream = input(range)
+        assertTrue(live.prepared)
+        assertTrue(stream.event(down, contact))
+        RecordingPlayback.stop(row)
+        publish(retained(row, 250))
+        stream.event(move, contact.copy(x = 440f))
+        stream.event(up, contact)
+        assertEquals(250, live.positionMillis)
+        assertFalse(queue.pending || queue.resume)
+        assertTrue(stream.event(down, contact))
+        stream.event(up, contact)
+        assertEquals(240, live.positionMillis)
+        assertFalse(live.playing || live.prepared)
     }
-
 }

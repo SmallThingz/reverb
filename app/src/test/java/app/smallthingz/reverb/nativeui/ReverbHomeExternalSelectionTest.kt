@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.NativeHomeBufferMotion
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.oppositeBufferSlot
 import org.junit.Assert.assertEquals
@@ -12,14 +13,14 @@ class ReverbHomeExternalSelectionTest {
     @Test fun externalReturnBeforeAndAfterMidpointReversesWithoutCommitting() {
         for (source in BufferSlot.entries) for (elapsed in listOf(20L, 200L)) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.bind(target, false, 1f)
             assertNull(motion.frame(0L, 1f))
             assertNull(motion.frame(elapsed * 1_000_000L, 1f))
             assertEquals(if (elapsed == 20L) source else target, motion.renderedBuffer)
-            val pose = motion.flipFrame
+            val pose = Triple(motion.degrees, motion.depthScale, motion.pivotFractionX)
             motion.bind(source, false, 1f)
-            assertEquals("Retarget must preserve the current physical pose", pose, motion.flipFrame)
+            assertEquals("Retarget must preserve the current physical pose", pose, Triple(motion.degrees, motion.depthScale, motion.pivotFractionX))
             motion.bind(source, false, 1f)
             assertNull(motion.frame((elapsed + 260L) * 1_000_000L, 1f))
             assertSettled(motion, source)
@@ -31,7 +32,7 @@ class ReverbHomeExternalSelectionTest {
 
     @Test fun externalReturnBeforeAnyFrameRetiresAtNormalAndZeroScale() {
         for (source in BufferSlot.entries) for (scale in listOf(0f, 1f)) {
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.bind(oppositeBufferSlot(source), false, scale)
             // The owner may be paused and therefore deliver no intermediate frames.
             motion.bind(source, false, scale)
@@ -43,7 +44,7 @@ class ReverbHomeExternalSelectionTest {
 
     @Test fun externalReturnAfterSamplingCanDisableAnimationImmediately() {
         for (source in BufferSlot.entries) {
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.bind(oppositeBufferSlot(source), false, 1f)
             motion.frame(0L, 1f)
             motion.frame(200_000_000L, 1f)
@@ -57,7 +58,7 @@ class ReverbHomeExternalSelectionTest {
     @Test fun rapidExternalAlternationSettlesAtTheLatestAuthority() {
         for (source in BufferSlot.entries) for (sample in listOf(false, true)) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.bind(target, false, 1f)
             if (sample) { motion.frame(0L, 1f); motion.frame(40_000_000L, 1f) }
             motion.bind(source, false, 1f)
@@ -72,7 +73,7 @@ class ReverbHomeExternalSelectionTest {
     @Test fun unchangedExternalSelectionCannotCancelManualNavigationOrDuplicateItsCommit() {
         for (source in BufferSlot.entries) for (scale in listOf(0f, 1f)) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.requestSelection(target, scale)
             motion.bind(source, false, scale)
             val first = motion.frame(0L, scale)
@@ -89,7 +90,7 @@ class ReverbHomeExternalSelectionTest {
     @Test fun changedExternalSelectionTakesOwnershipFromPendingManualCommit() {
         for (source in BufferSlot.entries) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.requestSelection(target, 1f)
             motion.frame(0L, 1f)
             motion.frame(40_000_000L, 1f)
@@ -106,7 +107,7 @@ class ReverbHomeExternalSelectionTest {
     @Test fun changedAuthorityRetiresDragOwnershipForForwardAndReturnTargets() {
         for (source in BufferSlot.entries) for (returnToSource in listOf(false, true)) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             if (returnToSource) {
                 // Manual navigation has not yet been acknowledged by external selection.
                 motion.requestSelection(target, 0f)
@@ -129,7 +130,7 @@ class ReverbHomeExternalSelectionTest {
     @Test fun savingUpdatesGateLocalNavigationButDoNotDiscardExternalAuthority() {
         for (source in BufferSlot.entries) {
             val target = oppositeBufferSlot(source)
-            val motion = ReverbHomeBufferMotion(source)
+            val motion = NativeHomeBufferMotion(source)
             motion.bind(source, true, 1f)
             motion.requestSelection(target, 1f)
             assertSettled(motion, source)
@@ -148,12 +149,12 @@ class ReverbHomeExternalSelectionTest {
         }
     }
 
-    private fun assertSettled(motion: ReverbHomeBufferMotion, slot: BufferSlot) {
+    private fun assertSettled(motion: NativeHomeBufferMotion, slot: BufferSlot) {
         assertEquals(slot, motion.displayedBuffer)
         assertEquals(slot, motion.renderedBuffer)
         assertFalse(motion.running)
-        assertEquals(0f, motion.flipFrame.degrees, 0f)
-        assertEquals(1f, motion.flipFrame.depthScale, 0f)
-        assertEquals(.5f, motion.flipFrame.pivotFractionX, 0f)
+        assertEquals(0f, motion.degrees, 0f)
+        assertEquals(1f, motion.depthScale, 0f)
+        assertEquals(.5f, motion.pivotFractionX, 0f)
     }
 }

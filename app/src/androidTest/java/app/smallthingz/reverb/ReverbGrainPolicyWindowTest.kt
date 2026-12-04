@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.content.Intent
+import android.os.SystemClock
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
@@ -126,7 +127,16 @@ class ReverbGrainPolicyWindowTest {
                 assertTrue(anchor.isAttachedToWindow && anchor.width > 0 && anchor.height > 0)
                 assertTrue(menu.show(anchor, null, model, false, { true }, { actions.add(it) }))
             }
-            instrumentation.waitForIdleSync()
+            val deadline = SystemClock.uptimeMillis() + 5000
+            var focused = false
+            do {
+                runOnDeviceMain {
+                    val panel = menu.panel
+                    focused = panel != null && panel.isLaidOut && panel.hasWindowFocus()
+                }
+                if (!focused) SystemClock.sleep(16)
+            } while (!focused && SystemClock.uptimeMillis() < deadline)
+            assertTrue("The retained menu must acquire window focus before selecting an action", focused)
             runOnDeviceMain {
                 val panel = requireNotNull(menu.panel)
                 val second = requireNotNull(panel.findViewWithTag<View>("two"))

@@ -20,6 +20,7 @@ internal class NativeHomeBufferMotion(initialSelection: BufferSlot) {
     var progress = 0f
         private set
     val running get() = target != null && !dragging
+    val displayedBuffer get() = source
     val renderedBuffer get() = target?.takeIf { progress >= .5f } ?: source
     val pivotFractionX get() = .5f
     val degrees: Float get() {
@@ -44,8 +45,10 @@ internal class NativeHomeBufferMotion(initialSelection: BufferSlot) {
         previous = null
     }
 
-    fun bind(selectedBuffer: BufferSlot, isSaving: Boolean) {
-        if (isSaving && dragging) dragCancelled()
+    fun bind(selectedBuffer: BufferSlot, isSaving: Boolean, durationScale: Float = 1f) {
+        // A saving change ends pointer ownership. A released selection is validated
+        // by Home at terminal delivery, when saving may already have finished.
+        if (isSaving && dragging) dragCancelled(durationScale)
         saving = isSaving
         if (selectedBuffer == observed) return
         val wasSettling = running
@@ -54,14 +57,14 @@ internal class NativeHomeBufferMotion(initialSelection: BufferSlot) {
         pending = false
         if (selectedBuffer != source) target = selectedBuffer
         val end = if (selectedBuffer == source) 0f else 1f
-        if (target != null && (!wasSettling || goal != end)) settle(end)
+        if (target != null && (!wasSettling || goal != end)) settle(end, durationScale)
     }
 
-    fun requestSelection(next: BufferSlot) {
+    fun requestSelection(next: BufferSlot, durationScale: Float = 1f) {
         if (saving || target != null || next == source) return
         target = next
         pending = true
-        settle(1f)
+        settle(1f, durationScale)
     }
 
     fun dragStarted() {
@@ -79,29 +82,31 @@ internal class NativeHomeBufferMotion(initialSelection: BufferSlot) {
         return true
     }
 
-    fun dragEnded() {
+    fun dragEnded(durationScale: Float = 1f) {
         if (!dragging) return
         pending = progress >= .16f
         dragging = false
-        if (pending) settle(1f) else returnToSource()
+        if (pending) settle(1f, durationScale) else returnToSource(durationScale)
     }
 
-    fun dragCancelled() {
+    fun dragCancelled(durationScale: Float = 1f) {
         if (!dragging) return
         dragging = false
-        returnToSource()
+        returnToSource(durationScale)
     }
 
-    private fun returnToSource() {
+    private fun returnToSource(durationScale: Float) {
         pending = false
-        if (progress <= .001f) retire() else settle(0f)
+        if (progress <= .001f) retire() else settle(0f, durationScale)
     }
 
-    private fun settle(end: Float) {
+    private fun settle(end: Float, durationScale: Float) {
+        // A retarget starts at the last delivered frame, even if the next frame is late.
+        // At zero scale the sampled face changes immediately; frame() still owns delivery.
+        if (previous != null && durationScale <= 0f) progress = end
         from = progress
         goal = end
         elapsed = 0.0
-        previous = null
     }
 
     fun frame(timeNanos: Long, durationScale: Float): BufferSlot? {

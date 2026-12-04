@@ -128,11 +128,20 @@ internal class LibraryScreenFixture(
         var pending: Pair<Int, Int>? = null
         override val selectedStart get() = pending?.first ?: start
         override val selectedEnd get() = pending?.second ?: end
+        override val gestureActive = false
+        override fun boundary(isStart: Boolean, millis: Int) {
+            if (isStart) start = millis else end = millis
+            cursor = millis
+        }
+        override val fineSeekKey: Any = Any()
+        override fun beginFineSeek(initialRate: Float, admitted: () -> Boolean): NativeFineSeekGesture? = null
+        override fun cancelFineSeek() = Unit
         var interactiveTrims = 0
         var closed = false
         val waveformReads = mutableListOf<RecordingEntity>()
         val seeks = mutableListOf<Int>()
         override fun loadWaveform(recording: RecordingEntity) { waveformReads += recording }
+        override fun setResumed(resumed: Boolean) = Unit
         override fun playback(state: RecordingPlaybackState) = Unit
         override fun trim() { interactiveTrims++; trimming = true }
         override fun restoreTrim(from: Int, until: Int) { trimming = true; pending = from to until }

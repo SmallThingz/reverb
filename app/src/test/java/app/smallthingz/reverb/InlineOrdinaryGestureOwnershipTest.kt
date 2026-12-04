@@ -2,6 +2,8 @@ package app.smallthingz.reverb
 
 import android.media.MediaPlayer
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import org.junit.Assert.*
 import org.junit.Test
 import org.robolectric.annotation.Config
@@ -84,11 +86,74 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
         touch(range, MotionEvent.ACTION_DOWN, 400f)
         reattach(range)
         touch(range, MotionEvent.ACTION_UP, 900f)
+        assertFalse(range.touchedPosition)
+
+        touch(range, MotionEvent.ACTION_DOWN, 400f)
+        (range.view.parent as ViewGroup).removeView(range.view)
+        assertFalse(range.view.isAttachedToWindow)
+        touch(range, MotionEvent.ACTION_UP, 900f)
+        // A retained reference to this measured view cannot begin another service gesture.
+        touch(range, MotionEvent.ACTION_DOWN, 300f)
+        touch(range, MotionEvent.ACTION_UP, 800f)
+        assertFalse(range.touchedPosition)
+        touch(range, MotionEvent.ACTION_DOWN, 300f)
+        mount(range)
+        assertTrue(range.view.isAttachedToWindow)
+        touch(range, MotionEvent.ACTION_UP, 800f)
+        assertFalse(range.touchedPosition)
+
+        // Android can deliver the final UP for a different pointer after the first finger lifts.
+        val input = NativeMotionEvents(range.view::dispatchTouchEvent)
+        val first = Contact(7, 120f, 20f)
+        val second = Contact(11, 950f, 20f)
+        assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+        input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
+        input.event(MotionEvent.ACTION_POINTER_UP, first, second)
+        input.event(MotionEvent.ACTION_UP, second)
         idle()
         assertFalse(range.touchedPosition)
         assertEquals(paused, live)
         assertFalse(queue.pending || queue.resume || media.isReallyPlaying)
         assertEquals(-1, media.pendingSeek)
+
+        fun assertStaleReleaseAfter(interrupt: () -> Unit) {
+            assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+            interrupt()
+            assertTrue(range.view.isAttachedToWindow && range.view.isShown && range.view.isEnabled)
+            input.event(MotionEvent.ACTION_UP, first.copy(x = 900f))
+            idle()
+            assertFalse(range.touchedPosition)
+            assertEquals(paused, live)
+            assertFalse(queue.pending || queue.resume || media.isReallyPlaying)
+            assertEquals(-1, media.pendingSeek)
+        }
+        for (target in listOf(range.view, range.view.parent as ViewGroup)) {
+            assertStaleReleaseAfter {
+                target.visibility = View.INVISIBLE
+                assertTrue(range.view.isAttachedToWindow)
+                assertFalse(range.view.isShown)
+                target.visibility = View.VISIBLE
+            }
+        }
+        assertStaleReleaseAfter {
+            range.view.isEnabled = false
+            assertFalse(range.view.isEnabled)
+            range.view.isEnabled = true
+        }
+
+        // A fresh single-finger sequence on the same reattached view owns one paused seek.
+        assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+        assertTrue(input.event(MotionEvent.ACTION_UP, first.copy(x = 750f)))
+        idle()
+        assertTrue(range.touchedPosition)
+        assertEquals(paused.generation, live.generation)
+        assertTrue(queue.pending)
+        assertFalse(queue.resume || live.wantsPlayback)
+        assertEquals(1500, media.pendingSeek)
+        media.invokeSeekCompleteListener()
+        idle()
+        assertFalse(queue.pending || live.playing || media.isReallyPlaying)
+        assertEquals(1500, media.currentPositionRaw)
         noStart()
     }
 }

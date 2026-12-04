@@ -102,6 +102,7 @@ class LibraryMenuPointerOriginTest {
             anchors.add(id to origin)
         }
         private val keys = NativeWindowActionFocus()
+        private var checkedAnchors = 0
         private var downTime = 0L
 
         init {
@@ -153,7 +154,9 @@ class LibraryMenuPointerOriginTest {
 
         fun checkMenu(id: String, expected: PointF?) {
             runOnDeviceMain {
-                val (actualId, origin) = anchors.last()
+                assertEquals("Each opening gesture must publish exactly one fresh anchor",
+                    checkedAnchors + 1, anchors.size)
+                val (actualId, origin) = anchors[checkedAnchors++]
                 assertEquals(id, actualId)
                 assertEquals(expected, origin)
                 val model = NativeAnchoredMenuModel(id, listOf(NativeItem("edit", "Edit")))

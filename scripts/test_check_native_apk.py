@@ -40,7 +40,7 @@ def callback(owner, name):
 
 
 def managed(owner):
-    return ''.join(method(name, sig, 'PUBLIC STATIC' if
+    return ''.join(method(name, sig, 'PRIVATE' if owner == gate.WINDOW and name == 'incidentDetailHeights' else 'PUBLIC STATIC' if
                    (owner in gate.STATIC_OWNERS and name != '<init>') or name == 'applyRadioState'
                    else 'PUBLIC') for name, sig in gate.MANAGED.get(owner, {}).items())
 
@@ -60,6 +60,9 @@ def other_classes():
                       '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
                       '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
         blocks.append(dex_class(owner, interface + natives + managed(owner) + loader, parent))
+    calls = ''.join(call(gate.FINE_SEEK, name, sig).replace('invoke-direct', 'invoke-virtual')
+                    for name, sig in gate.EXPORTED[gate.FINE_SEEK].items())
+    blocks.append(dex_class(gate.APP + 'NativeFineSeekPuck;', calls))
     return ''.join(blocks)
 
 
@@ -244,7 +247,15 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False):
     }
     if typography:
         sources['ReverbAndroidTypography.java'] = """package app.smallthingz.reverb.nativeui;
-            class ReverbAndroidTypography {private static native float convert(float v,float d,float scale,boolean inverse);}"""
+            class ReverbAndroidTypography {
+                private static native float convert(float v,float d,float scale,boolean inverse);
+                static void bind(android.widget.TextView view,String kind) {}
+            }"""
+        sources['ReverbSettingsAppearance.java'] = """package app.smallthingz.reverb.nativeui;
+            class ReverbSettingsAppearance {
+                static void bindEditor(android.widget.EditText view,int accent) {}
+                static void bindEditor(android.widget.EditText view,int accent,float width,int alpha) {}
+            }"""
     if legacy_blob:
         sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace(
             '"smallthingz_ui_jni"', '"smallthingz_inspection_jni"')
@@ -285,7 +296,7 @@ class NativeAnchoredMenu {
             menu_capture = d8_fixture(root / 'menu-capture', successor_source, typography=True)
             gate.check_dex(menu_capture.items(), gate.MENU_CAPTURE)
             with self.assertRaisesRegex(ValueError, 'NativeHomeDurationWheel'):
-                gate.check_dex(menu_capture.items())
+                gate.check_dex(menu_capture.items(), gate.RENAME_CAPTURE)
             successor_source += '''
 class NativeLibraryRenameField {
     static long measureParts(FrameLayout layer, int width) {return width;}
@@ -295,7 +306,91 @@ class NativeHomeDurationWheel {
                                          int height, int[] output);
 }
 '''
-            good = d8_fixture(root / 'good', successor_source, typography=True)
+            successor_source = successor_source.replace('private void dispatch(',
+                'private int[] captureControlInputs() {return new int[11];} '
+                'private int[] incidentDetailHeights() {return new int[0];} private void dispatch(')
+            fine_seek = """
+final class NativeFineSeekRust {
+    final native long create();
+    final native void close(long handle);
+    final native void step(long handle, int op, int width, int height, int logicalHeight,
+        float density, float slop, float duration, boolean compact, boolean enabled, long key,
+        float x, float y, long nanos, float[] output);
+}
+"""
+            range_updates = """
+    native void progress(long handle, float[] coarse, int coarseBuilt, float[] detail, int detailBuilt);
+    native void motion(long handle, float morph, float coarse, float detail, float phase);
+"""
+            successor_source = successor_source.replace('class RangeLayers {', 'class RangeLayers {' + range_updates)
+            successor_source += fine_seek
+            caller = """
+class NativeFineSeekPuck {
+    void exercise(NativeFineSeekRust puck) {
+        long handle = puck.create();
+        puck.step(handle,1,2,3,4,1f,2f,3f,true,false,5L,6f,7f,8L,new float[64]);
+        puck.close(handle);
+    }
+}
+"""
+            good = d8_fixture(root / 'good', successor_source + caller, typography=True)
+            body = good[gate.WINDOW]
+            header = r"(name\s*: 'captureControlInputs'\s+type\s*: ')\(\)\[I('\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
+            for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'), ('()[I', 'PRIVATE NATIVE')):
+                wrong, hits = re.subn(header, r'\g<1>' + sig + r'\g<2>' + flags + ')', body)
+                self.assertEqual(hits, 1)
+                with self.assertRaisesRegex(ValueError, 'captureControlInputs'):
+                    gate.check_dex((good | {gate.WINDOW: wrong}).items())
+            incident = header.replace('captureControlInputs', 'incidentDetailHeights')
+            for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'),
+                               ('()[I', 'PRIVATE NATIVE'), ('()[I', 'PUBLIC')):
+                wrong, hits = re.subn(incident, r'\g<1>' + sig + r'\g<2>' + flags + ')', body)
+                self.assertEqual(hits, 1)
+                with self.assertRaisesRegex(ValueError, 'incidentDetailHeights'):
+                    gate.check_dex((good | {gate.WINDOW: wrong}).items())
+            caller_owner = gate.APP + 'NativeFineSeekPuck;'
+            for name in ('create', 'step', 'close'):
+                wrong = good[caller_owner].replace(gate.FINE_SEEK + '.' + name + ':', 'Lother/Owner;.' + name + ':')
+                self.assertNotEqual(wrong, good[caller_owner])
+                with self.assertRaisesRegex(ValueError, 'missing instance invocation.*' + name):
+                    gate.check_dex((good | {caller_owner: wrong}).items())
+            before_fine_seek = {owner: body for owner, body in good.items() if owner != gate.FINE_SEEK}
+            gate.check_dex(before_fine_seek.items(), gate.RENAME_CAPTURE)
+            with self.assertRaisesRegex(ValueError, 'NativeFineSeekRust'):
+                gate.check_dex(before_fine_seek.items())
+            for label, changed in (
+                ('static', fine_seek.replace('final native', 'static final native')),
+                ('signature', fine_seek.replace('long create()', 'int create()')
+                                       .replace('close(long', 'close(int')
+                                       .replace('long nanos, float[]', 'int nanos, double[]')),
+            ):
+                range_change = (range_updates.replace('native void', 'static native void') if label == 'static'
+                                else range_updates.replace('int coarseBuilt', 'long coarseBuilt')
+                                                  .replace('float phase', 'double phase'))
+                variant = successor_source.replace(fine_seek, changed).replace(range_updates, range_change)
+                bad = d8_fixture(root / ('native-' + label), variant, typography=True)
+                for owner, name in ((gate.FINE_SEEK, 'create'), (gate.FINE_SEEK, 'close'), (gate.FINE_SEEK, 'step'),
+                                    (gate.RANGE, 'progress'), (gate.RANGE, 'motion')):
+                    declaration = r"name\s*: '" + name + r"'\s+type\s*: '[^']+'\s+access\s*: [^\n]+"
+                    replacement = re.search(declaration, bad[owner]).group()
+                    wrong, hits = re.subn(declaration, replacement, good[owner])
+                    self.assertEqual(hits, 1)
+                    with self.subTest(method=name, change=label), self.assertRaisesRegex(ValueError, name):
+                        gate.check_dex((good | {owner: wrong}).items())
+            for owner, name, signature in (
+                (gate.TYPOGRAPHY, 'bind', '(Landroid/widget/TextView;Ljava/lang/String;)V'),
+                (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
+            ):
+                self.assertTrue({owner[1:-1], name, signature} <= gate.lookup_literals())
+                header = r"(type\s*: '" + re.escape(signature) + r"'\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
+                for wrong in (good[owner].replace(signature, '()I'),
+                              re.sub(header, r'\g<1>PUBLIC)', good[owner]),
+                              re.sub(header, r'\g<1>STATIC NATIVE)', good[owner])):
+                    self.assertNotEqual(good[owner], wrong)
+                    broken = good | {owner: wrong}
+                    with self.assertRaisesRegex(ValueError, name):
+                        gate.check_dex(broken.items())
+                    gate.check_dex(broken.items(), gate.RENAME_CAPTURE)
             rename = good[gate.RENAME_FIELD]
             for wrong in (rename.replace('STATIC', ''), rename.replace('STATIC', 'STATIC NATIVE'),
                           rename.replace('(Landroid/widget/FrameLayout;I)J', '(Landroid/widget/FrameLayout;I)I')):
@@ -475,6 +570,33 @@ class PackageBoundaryTest(unittest.TestCase):
         for profile in (gate.MENU_CAPTURE, gate.LINKED_SHIM_CAPTURE, gate.STATIC_SHIM_CAPTURE, gate.CAPTURE):
             self.assertNotIn('measureParts', gate.lookup_literals(profile))
             self.assertNotIn(gate.RENAME_FIELD, gate.contract_tables(profile)[1])
+
+    def test_capture_control_packet_order_and_bound(self):
+        src = Path(gate.__file__).resolve().parents[1] / 'app/src'
+        managed = src / 'nativeAndroid/java/app/smallthingz/reverb'
+        style = (managed / 'NativeCaptureControlStyle.kt').read_text()
+        window = (managed / 'NativeReverbWindow.kt').read_text()
+        rust = (src / 'main/rust/reverb-ui/src/window.rs').read_text()
+        gate.check_capture_packet(style, window, rust)
+        for changed, native in ((style.replace('actionSizeDp, one, loop)', 'actionSizeDp, loop, one)'), rust),
+                                (style, rust.replace('[0; 11]', '[0; 12]'))):
+            with self.assertRaisesRegex(ValueError, 'capture control packet'):
+                gate.check_capture_packet(changed, window, native)
+        self.assertNotIn('captureControlInputs', gate.EXPORTED[gate.WINDOW])
+        self.assertIn('captureControlInputs', gate.lookup_literals())
+        self.assertNotIn('captureControlInputs', gate.lookup_literals(gate.RENAME_CAPTURE))
+
+    def test_incident_heights_use_managed_window_receiver(self):
+        name = 'incidentDetailHeights'
+        window = '@Keep private fun incidentDetailHeights(): IntArray = detailHeights'
+        rust = 'env.call_method(self.callbacks.owner.as_obj(), jni_str!("incidentDetailHeights"), jni_sig!("()[I"), &[])'
+        gate.check_incident_lookup(window, rust)
+        for broken in (rust.replace('.owner.', '.dialog.'), rust.replace('()[I', '()[J')):
+            with self.assertRaisesRegex(ValueError, name):
+                gate.check_incident_lookup(window, broken)
+        self.assertIn(name, gate.lookup_literals())
+        self.assertNotIn(name, gate.EXPORTED[gate.WINDOW])
+        self.assertNotIn(name, gate.lookup_literals(gate.RENAME_CAPTURE))
 
     def test_range_frame_export_cannot_be_substituted_between_contracts(self):
         path = self.root / gate.RENDERER_LIB

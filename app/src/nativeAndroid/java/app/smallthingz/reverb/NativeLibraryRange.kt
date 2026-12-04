@@ -9,7 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlin.math.roundToInt
 
 internal class NativeLibraryRange(
@@ -19,6 +20,7 @@ internal class NativeLibraryRange(
     private val scope: CoroutineScope,
     private val changed: () -> Unit,
     private val failed: (Throwable) -> Unit,
+    private val waveformIo: CoroutineDispatcher = Dispatchers.IO,
 ) : NativeLibraryDetail {
     override var duration = row.durationMillis.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         private set
@@ -32,7 +34,7 @@ internal class NativeLibraryRange(
         private set
     override var previewPlaying = false
         private set
-    override var loadingWaveform = true
+    override var loadingWaveform = false
         private set
     override var prepared = false
         private set
@@ -47,74 +49,343 @@ internal class NativeLibraryRange(
     private var ordinaryGesture: RecordingScrubAuthority? = null
     private var activeStart = true
     private var gestureStart: Boolean? = null
-    override val view = NativeLibraryRangeView(context, ::beginGesture, ::cancelGesture, ::finishGesture)
+    private var fineSeek: FineSeek? = null
+    override var fineSeekKey: Any = Any()
+        private set
+    override val gestureActive get() = ordinaryGesture != null || gestureStart != null || fineSeek != null
+    private var resumeTrimAfterWaveform = false
+    override val view = NativeLibraryRangeView(context, { _, _ -> }, ::cancelGesture, {}, ::cancelFineSeek)
 
-    private fun beginGesture(fraction: Float, width: Int) {
+    private fun bindWaveformInput() {
+        view.bindWaveformInput(trimming, ::beginGesture, ::moveGesture, ::finishGesture)
+    }
+
+    private fun beginGesture(fraction: Float, width: Int): Boolean {
+        if (closed || !view.hostResumed || !view.isEnabled || width <= 0 || duration <= 0 ||
+            (trimming && !prepared)) return false
+        cancelFineSeek()
         cancelGesture()
-        if (!trimming) {
-            ordinaryGesture = RecordingPlayback.acquireScrub(row)
-            return
+        if (trimming) {
+            val threshold = (duration * (24f * context.resources.displayMetrics.density) / width)
+                .roundToInt().coerceAtLeast(1)
+            activeStart = nativeTrimTargetsStart((duration * fraction).toInt(), start, end, threshold, activeStart)
+            gestureStart = activeStart
+            fineSeekKey = Any()
+            resumeTrimAfterWaveform = previewPlaying
+            stopPreview()
+        } else {
+            val owner = RecordingPlayback.acquireScrub(row) ?: return false
+            ordinaryGesture = owner
+            if (owner.resumePlayback) RecordingPlayback.suspendForGesture(row, owner)
         }
-        if (!prepared) return
-        val down = (duration * fraction).toInt()
-        val threshold = (duration * (24f * context.resources.displayMetrics.density) / width)
-            .roundToInt().coerceAtLeast(1)
-        gestureStart = nativeTrimTargetsStart(down, start, end, threshold, activeStart)
+        moveGesture(fraction)
+        return true
+    }
+
+    private fun moveGesture(fraction: Float) {
+        val millis = (fraction.toDouble() * duration).roundToInt().coerceIn(0, duration)
+        if (trimming) {
+            val handle = gestureStart ?: return
+            val boundary = (fraction * duration).toInt()
+            if (handle) setBounds(boundary, end) else setBounds(start, boundary)
+            cursor = if (handle) start else end
+        } else {
+            val owner = ordinaryGesture ?: return
+            if (!RecordingPlayback.isScrubCurrent(row, owner)) { cancelGesture(); return }
+            cursor = millis
+        }
+        stoppedAnchor()
+        changed()
     }
 
     private fun cancelGesture() {
-        ordinaryGesture?.let(RecordingPlayback::finishScrub)
+        val owner = ordinaryGesture
         ordinaryGesture = null
         gestureStart = null
-    }
-
-    private fun finishGesture(fraction: Float) {
-        try {
-            if (trimming) {
-                gestureStart?.let { boundary(it, (fraction * duration).toInt()) }
-            } else {
-                val owner = ordinaryGesture ?: return
-                if (RecordingPlayback.isScrubCurrent(row, owner)) {
-                    seek((fraction.toDouble() * duration).roundToInt())
-                }
+        resumeTrimAfterWaveform = false
+        if (owner != null) {
+            RecordingPlayback.finishScrub(owner)
+            val live = RecordingPlayback.state.value
+            if (!closed && !trimming && live.matches(row)) {
+                cursor = live.positionMillis.coerceIn(0, duration)
+                previewAnchor = null
+                paint()
             }
-        } finally {
-            cancelGesture()
         }
     }
 
+    private fun acceptsFineInput() = !closed && view.hostResumed && view.isEnabled && view.isAttachedToWindow &&
+        view.isShown && view.hasWindowFocus() && duration > 0 && (!trimming || prepared)
+
+    private fun revokeFineKey() {
+        cancelFineSeek()
+        fineSeekKey = Any()
+    }
+
+    override fun cancelFineSeek() { fineSeek?.cancel() }
+
+    override fun beginFineSeek(initialRate: Float, admitted: () -> Boolean): NativeFineSeekGesture? {
+        if (!initialRate.isFinite() || !acceptsFineInput() || !admitted()) return null
+        fineSeek?.let { if (it.current()) return null else it.cancel() }
+        cancelGesture()
+        val authority = if (trimming) null else RecordingPlayback.acquireScrub(row) ?: return null
+        val resume = authority?.resumePlayback ?: previewPlaying
+        if (trimming) {
+            stopPreview()
+            cursor = if (activeStart) start else end
+        } else {
+            val state = RecordingPlayback.state.value
+            cursor = (state.playbackAnchor?.positionAt(SystemClock.elapsedRealtime()) ?: state.positionMillis).coerceIn(0, duration)
+        }
+        val session = FineSeek(authority, resume, admitted)
+        fineSeek = session
+        stoppedAnchor()
+        try {
+            session.startAudio(initialRate)
+        } catch (failure: Exception) {
+            session.cancel()
+            failed(failure)
+            return null
+        }
+        return session
+    }
+
+    private inner class FineSeek(
+        private val authority: RecordingScrubAuthority?,
+        private val resume: Boolean,
+        private val admitted: () -> Boolean,
+    ) : NativeFineSeekGesture {
+        private val position = NativeFineSeekPosition()
+        private val key = fineSeekKey
+        private val trim = trimming
+        private val fromStart = activeStart
+        private val transport = RecordingPlayback.state.value
+        private val seconds get() = cursor / 1000.0
+        private val gap get() = minOf(duration, 50)
+        private val minimum get() = if (trim && !fromStart) gap / 1000.0 else 0.0
+        private val maximum get() = (if (trim && fromStart) duration - gap else duration) / 1000.0
+        private val audioStart get() = if (trim) start / 1000.0 else 0.0
+        private val audioEnd get() = if (trim) end / 1000.0 else Double.POSITIVE_INFINITY
+
+        fun current(): Boolean {
+            if (fineSeek !== this || key !== fineSeekKey || !acceptsFineInput() || !admitted()) return false
+            if (authority != null) return RecordingPlayback.isScrubCurrent(row, authority)
+            val live = RecordingPlayback.state.value
+            return trimming && live.generation == transport.generation && live.transportIntentRevision == transport.transportIntentRevision
+        }
+
+        fun startAudio(rate: Float) {
+            preview.startRecordingShuttle(context, row, seconds, rate, fromSeconds = audioStart, untilSeconds = audioEnd,
+                ordinaryAuthority = authority, onStarted = {
+                    if (!current()) cancel()
+                    else if (authority != null && resume) RecordingPlayback.suspendForGesture(row, authority)
+                }, onFailureAfterStart = {
+                    // The service keeps sounding until the first queued grain took over.
+                    if (current() && resume && (authority == null || authority.playbackSuspended)) finish() else cancel()
+                })
+        }
+
+        override fun commit(deltaSeconds: Float, toleranceSeconds: Float): Boolean {
+            if (!current()) { cancel(); return false }
+            return position.advance(seconds, deltaSeconds, minimum, maximum) { requested ->
+                val millis = (requested * 1000.0).roundToInt()
+                if (trim && fromStart) setBounds(millis, end)
+                else if (trim) setBounds(start, millis)
+                cursor = millis
+                touchedPosition = true
+                stoppedAnchor()
+                changed()
+                seconds
+            }
+        }
+
+        override fun shuttle(rate: Float, pendingSeconds: Float): Boolean {
+            if (!current()) { cancel(); return false }
+            if (!rate.isFinite() || !pendingSeconds.isFinite()) return false
+            val projected = position.project(seconds, pendingSeconds, minimum, maximum)
+            preview.updateShuttle(projected, rate, fromSeconds = audioStart, untilSeconds = audioEnd)
+            return true
+        }
+
+        private fun retire() {
+            fineSeek = null
+            try { preview.stopShuttle() } finally { authority?.let(RecordingPlayback::finishScrub) }
+        }
+
+        override fun finish(): Boolean {
+            if (!current()) { cancel(); return false }
+            retire()
+            if (!trim) RecordingPlayback.seek(row, cursor, resume)
+            else if (resume) {
+                cursor = if (fromStart) start else (end - 3000).coerceAtLeast(start)
+                togglePreview()
+            }
+            paint()
+            changed()
+            return true
+        }
+
+        override fun cancel() {
+            if (fineSeek !== this) return
+            retire()
+            val state = RecordingPlayback.state.value
+            if (!trim && state.matches(row)) {
+                cursor = state.positionMillis.coerceIn(0, duration)
+                previewAnchor = null
+            }
+            if (!closed) { paint(); changed() }
+        }
+    }
+
+    private fun finishGesture(fraction: Float, allowResume: Boolean) {
+        val owner = ordinaryGesture
+        val handle = gestureStart
+        if (owner == null && handle == null) return
+        if (owner != null && !RecordingPlayback.isScrubCurrent(row, owner)) { cancelGesture(); return }
+        moveGesture(fraction)
+        val at = cursor
+        val resume = allowResume && (owner?.resumePlayback ?: resumeTrimAfterWaveform)
+        ordinaryGesture = null
+        gestureStart = null
+        resumeTrimAfterWaveform = false
+        touchedPosition = true
+        if (owner != null) {
+            RecordingPlayback.finishScrub(owner)
+            RecordingPlayback.seek(row, at, resume)
+        } else if (resume) {
+            cursor = if (handle == true) start else (end - 3000).coerceAtLeast(start)
+            togglePreview()
+        }
+        changed()
+    }
+
     init {
+        bindWaveformInput()
         view.tag = id
         NativeLibraryRangeSlots.publish(id, view)
     }
     private var load: Job? = null
-    override fun loadWaveform(recording: RecordingEntity) {
-        if (closed || load != null || !sameRecordingActionTarget(row, recording)) return
-        load = scope.launch { readWaveform(recording) }
+    private var waveformFinished = false
+
+    override fun loadWaveform(recording: RecordingEntity) = loadWaveform(recording, automatic = false)
+
+    override fun loadWaveform(recording: RecordingEntity, automatic: Boolean) {
+        if (closed || waveformFinished || load != null || !sameRecordingActionTarget(row, recording) ||
+            row.fileIdentity != recording.fileIdentity || row.lastSeenAtMillis != recording.lastSeenAtMillis ||
+            row.sizeBytes != recording.sizeBytes || row.durationMillis != recording.durationMillis) return
+        // Install ownership before an immediate main dispatcher can finish a cached read.
+        val task = scope.launch(start = CoroutineStart.LAZY) { readWaveform(recording, automatic) }
+        loadingWaveform = true
+        load = task
+        task.start()
     }
 
-    private suspend fun readWaveform(row: RecordingEntity) {
+    override fun revokeWaveform() {
+        val previous = load ?: return
+        load = null
+        previous.cancel()
+        if (loadingWaveform) {
+            loadingWaveform = false
+            view.waveformProgress(FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS), 0,
+                FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS), 0, false, false)
+            changed()
+        }
+    }
+
+    suspend fun awaitWaveform() { load?.join() }
+
+    private suspend fun readWaveform(recording: RecordingEntity, automatic: Boolean) {
+        val owner = currentCoroutineContext()[Job]!!
+        var coarse = FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
+        var detail = FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS)
+        var coarseBuilt = 0
+        var detailBuilt = 0
+        fun publish(loading: Boolean) {
+            if (load === owner && !closed)
+                view.waveformProgress(coarse, coarseBuilt, detail, detailBuilt, loading, true)
+        }
         try {
             val app = context.applicationContext
-            val cached = isValidRecordingWaveformCache(row, row.waveformData, row.waveformRevision)
-            val detail = withContext(Dispatchers.IO) {
-                if (cached) checkNotNull(decodeRecordingWaveform(row.waveformData)) else {
-                    val job = currentCoroutineContext()[Job]!!
-                    readRecordingWaveformEnvelopeProgressive(app, row, RangeWaveformPass.DETAIL,
-                        RecordingReadCleanup.Propagate) { _, _ -> job.ensureActive(); true }
+            val cached = if (recording.waveformRevision == recordingWaveformRevision(recording) &&
+                recording.waveformRevision.isNotBlank()) decodeRecordingWaveform(recording.waveformData) else null
+            if (cached != null) {
+                detail = cached
+                detailBuilt = cached.size
+            } else {
+                publish(true)
+                buildProgressiveWaveform(
+                    ioDispatcher = waveformIo,
+                    firstPass = if (automatic) RangeWaveformPass.DETAIL else RangeWaveformPass.COARSE,
+                    readPass = { pass, bucket ->
+                        owner.ensureActive()
+                        readRecordingWaveformEnvelopeProgressive(app, recording, pass, RecordingReadCleanup.Propagate) { i, value ->
+                            owner.ensureActive()
+                            bucket(i, value)
+                        }
+                    },
+                ) { pass, update ->
+                    if (pass == RangeWaveformPass.COARSE) {
+                        coarse = update.values
+                        coarseBuilt = update.builtCount
+                    } else {
+                        detail = update.values
+                        detailBuilt = update.builtCount
+                    }
+                    publish(true)
                 }
             }
-            view.samples(coarseWaveformFromDetail(detail), detail)
-            paint()
-            if (!cached) RecordingRepository.cacheWaveform(app, row, encodeRecordingWaveform(detail), recordingWaveformRevision(row))
+            if (automatic || cached != null) {
+                coarse = coarseWaveformFromDetail(detail)
+                coarseBuilt = coarse.size
+            }
+            owner.ensureActive()
+            if (cached == null && detailBuilt == detail.size) {
+                RecordingRepository.cacheWaveform(app, recording, encodeRecordingWaveform(detail), recordingWaveformRevision(recording))
+            }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { failed(error) }
-        finally { loadingWaveform = false; if (!closed) changed() }
+        catch (error: Exception) { if (load === owner && !closed) failed(error) }
+        finally {
+            if (load === owner && !closed && owner.isActive) {
+                waveformFinished = true
+                loadingWaveform = false
+                publish(false)
+                changed()
+            }
+        }
+    }
+
+    override fun setResumed(resumed: Boolean) {
+        view.setResumed(resumed)
+        if (!resumed && previewPlaying) {
+            stopPreview()
+            changed()
+        }
     }
 
     override fun playback(state: RecordingPlaybackState) {
+        val previous = service
         service = state
+        if (!view.hostResumed) {
+            if (!trimming && state.matches(row)) {
+                cursor = state.positionMillis
+                if (state.durationMillis > 0) { duration = state.durationMillis; end = duration }
+            }
+            return
+        }
+        val interactionChanged = (previous.matches(row) || state.matches(row) || trimming) &&
+            (previous.generation != state.generation || previous.transportIntentRevision != state.transportIntentRevision ||
+                previous.matches(row) != state.matches(row))
+        if (interactionChanged) {
+            revokeFineKey()
+            changed()
+        }
+        fineSeek?.let { if (it.current()) return else it.cancel() }
         if (trimming && (state.playing || state.wantsPlayback) && previewPlaying) stopPreview()
+        val pointer = ordinaryGesture
+        if (pointer != null) {
+            if (RecordingPlayback.isScrubCurrent(row, pointer)) return
+            cancelGesture()
+        }
         if (!trimming && state.matches(row)) {
             cursor = state.positionMillis
             if (state.durationMillis > 0) { duration = state.durationMillis; end = duration }
@@ -131,11 +402,13 @@ internal class NativeLibraryRange(
 
     private fun enterTrim(restoredStart: Int, restoredEnd: Int, interactive: Boolean) {
         if (trimming || !canEnterInlineTrim(duration)) return
+        revokeFineKey()
         cancelGesture()
         activeStart = true
         if (interactive) RecordingPlayback.pauseCurrent()
         pendingInterval = restoredStart to restoredEnd
         trimming = true
+        bindWaveformInput()
         start = 0
         end = duration
         cursor = 0
@@ -156,8 +429,9 @@ internal class NativeLibraryRange(
         changed()
     }
 
-    fun boundary(isStart: Boolean, millis: Int) {
+    override fun boundary(isStart: Boolean, millis: Int) {
         if (!prepared || !trimming) return
+        revokeFineKey()
         stopPreview()
         activeStart = isStart
         if (isStart) setBounds(millis, end) else setBounds(start, millis)
@@ -168,6 +442,7 @@ internal class NativeLibraryRange(
 
     override fun interval(lower: Int, upper: Int) {
         if (!prepared || !trimming || lower < 0 || upper > duration || lower >= upper) return
+        revokeFineKey()
         stopPreview()
         if (lower == start && upper != end) activeStart = false
         if (upper == end && lower != start) activeStart = true
@@ -186,6 +461,7 @@ internal class NativeLibraryRange(
 
     override fun seek(millis: Int) {
         if (duration <= 0) return
+        cancelFineSeek()
         touchedPosition = true
         if (trimming) {
             stopPreview()
@@ -206,7 +482,8 @@ internal class NativeLibraryRange(
     }
 
     override fun togglePreview() {
-        if (!prepared || !trimming) return
+        if (!view.hostResumed || !prepared || !trimming) return
+        cancelFineSeek()
         if (previewPlaying) { stopPreview(); changed(); return }
         val token = ++generation
         val from = if (cursor in start until end) cursor else start
@@ -239,12 +516,14 @@ internal class NativeLibraryRange(
     }
 
     override fun leaveTrim() {
+        revokeFineKey()
         cancelGesture()
         stopPreview()
         generation++
         preview.stop()
         prepared = false
         trimming = false
+        bindWaveformInput()
         pendingInterval = null
         touchedPosition = false
         start = 0
@@ -255,7 +534,8 @@ internal class NativeLibraryRange(
     }
 
     private fun paint() {
-        val anchor = if (trimming) previewAnchor else service.takeIf { it.matches(row) }?.playbackAnchor
+        if (!view.hostResumed) return
+        val anchor = if (trimming || fineSeek != null || ordinaryGesture != null) previewAnchor else service.takeIf { it.matches(row) }?.playbackAnchor
             ?: previewAnchor.takeIf { touchedPosition }
         view.bind(duration, start, end, anchor)
     }
@@ -263,6 +543,7 @@ internal class NativeLibraryRange(
     override fun close() {
         if (closed) return
         closed = true
+        cancelFineSeek()
         generation++
         load?.cancel()
         try { preview.close() } finally {

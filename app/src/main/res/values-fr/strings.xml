@@ -24,6 +24,7 @@
     <string name="format_wav">WAV</string>
     <string name="sample_rate_label">Fréquence</string>
     <string name="audio_source_label">Source</string>
+    <string name="open_options">Ouvrir les options</string>
     <string name="channel_mode_label">Canaux</string>
     <string name="channel_mode_mono">Mono</string>
     <string name="channel_mode_stereo">Stéréo</string>

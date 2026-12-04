@@ -42,9 +42,12 @@ internal class NativeHomeRangeContent(
     private val durationMs = (durationSeconds * 1000).roundToInt().coerceAtLeast(1)
     private val view: NativeLibraryRangeView = NativeLibraryRangeView(context, { _, _ -> }, ::cancelInput, {})
     private val opening = NativeHomeRangeOpening(view, ::readIfMeasured)
+    val fineInputReady: Boolean
+        get() = !closed && !covered && !opening.blocking && view.tag == id && view.isEnabled &&
+            view.isAttachedToWindow && view.isShown && view.hasWindowFocus() && admitsInput()
+
     private val input = NativeHomeRangeInput(view, durationSeconds,
-        admitted = { !closed && !covered && !opening.blocking && view.isAttachedToWindow && view.isShown &&
-            view.hasWindowFocus() && admitsInput() },
+        admitted = { fineInputReady },
         begin = { opening.yieldToInput(); onGestureStart?.invoke() },
         preview = { position, rate ->
             source?.takeIf { !closed && !covered && admitsInput() }?.let { snapshot ->

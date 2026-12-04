@@ -173,6 +173,48 @@ class NativeOnboardingRenderedRecoveryTest {
         }
     }
 
+    @Test fun backFallsThroughWhileContinueFromSettledPageZeroIsPending() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.initialize()
+            fixture.start()
+            fixture.awaitPage(0)
+            fixture.click(R.string.onboarding_continue)
+            // Same main-thread turn: Next was accepted and the viewport has yet to settle.
+            val pager = requireNotNull(fixture.screen.page().onboardingPager)
+            assertEquals(0, pager.settledPage)
+            assertEquals(1, requireNotNull(pager.targetPage))
+            assertFalse(fixture.screen.back())
+        } finally {
+            withContext(NonCancellable) { fixture.close() }
+        }
+    }
+
+    @Test fun compactFooterIsFullyVisibleBeforeAnyScrollToItsControls() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.initialize()
+            fixture.start()
+            for (step in 0..2) {
+                fixture.awaitPage(step)
+                fixture.frame()
+                val forward = if (step < 2) R.string.onboarding_continue else R.string.onboarding_get_started
+                val controls = if (step == 0) listOf(forward) else listOf(R.string.onboarding_back, forward)
+                for (label in controls) {
+                    val view = fixture.control(label)
+                    val visible = Rect()
+                    assertTrue("Step $step footer is offscreen: ${fixture.activity.getString(label)}",
+                        view.getLocalVisibleRect(visible))
+                    assertEquals(Rect(0, 0, view.width, view.height), visible)
+                    assertTrue(view.createAccessibilityNodeInfo().isVisibleToUser)
+                }
+                if (step < 2) fixture.click(forward)
+            }
+        } finally {
+            withContext(NonCancellable) { fixture.close() }
+        }
+    }
+
     internal class IoGate(private val failure: IOException?) {
         val entered = CountDownLatch(1)
         private val released = CountDownLatch(1)

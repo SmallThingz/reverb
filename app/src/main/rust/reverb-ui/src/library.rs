@@ -33,7 +33,7 @@ pub fn layout<'a>(
     let mut bounds = Vec::new();
     while let Some((id, kind)) = items.next() {
         let height = px(match kind {
-            "library-range" => 96,
+            "library-range" | "fine-seek" => 96,
             "heading" => 44,
             "text" | "edit" => 64,
             _ => 56,
@@ -51,6 +51,56 @@ pub fn layout<'a>(
         y = bottom.saturating_add(gap);
     }
     (bounds, y)
+}
+
+/// Physical pixels for the expanded trim card. Font scaling has already been applied
+/// to text rows; the waveform and the gap below it retain their appearance dimensions.
+#[derive(Clone, Copy)]
+pub(crate) struct TrimGeometry {
+    pub inset: i32,
+    pub wave_height: i32,
+    pub control_gap: i32,
+}
+
+impl TrimGeometry {
+    pub(crate) fn inset_for(self, width: i32) -> i32 {
+        self.inset.min((width - 1).max(0) / 2)
+    }
+
+    pub(crate) fn place(self, rects: &mut [IRect], wave: usize, cancel: usize, save: usize,
+        measured: (i32, i32), gap: i32) -> i32 {
+        let outer = rects[wave];
+        let inset = self.inset_for(outer.right - outer.left);
+        let left = outer.left + inset;
+        let right = outer.right - inset;
+        rects[wave] = IRect::new(left, outer.top, right, outer.top + self.wave_height);
+        let shift = rects[wave].bottom + self.control_gap - rects[wave + 1].top;
+        for rect in &mut rects[wave + 1..] {
+            rect.top += shift;
+            rect.bottom += shift;
+        }
+        let first = cancel.min(save);
+        let last = cancel.max(save);
+        let top = rects[first].top;
+        let previous_bottom = rects[last].bottom;
+        let (signed_cancel, save_height) = measured;
+        let cancel_height = signed_cancel.abs();
+        if signed_cancel < 0 {
+            rects[cancel] = IRect::new(left, top, right, top + cancel_height);
+            let save_top = rects[cancel].bottom + gap;
+            rects[save] = IRect::new(left, save_top, right, save_top + save_height);
+        } else {
+            let middle = left + (right - left - gap).max(0) / 2;
+            rects[cancel] = IRect::new(left, top, middle, top + cancel_height);
+            rects[save] = IRect::new(middle + gap, top, right, top + save_height);
+        }
+        let footer_shift = rects[cancel].bottom.max(rects[save].bottom) - previous_bottom;
+        for rect in &mut rects[last + 1..] {
+            rect.top += footer_shift;
+            rect.bottom += footer_shift;
+        }
+        shift + footer_shift
+    }
 }
 
 pub fn mount_range(env: &mut Env, fields: &JObject, id: &str, bounds: IRect) -> Result<(), Error> {

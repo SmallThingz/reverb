@@ -100,6 +100,7 @@ internal fun quickSettingsTileActionRevision(renderedRevision: Long, currentRevi
     currentRevision?.takeIf { it == renderedRevision }
 
 internal class QuickSettingsTileDeleteTarget(val option: QuickSaveTileOption, val editRevision: Long) {
+    val openingId = java.util.UUID.randomUUID().toString()
     fun canConfirm(
         currentTarget: QuickSettingsTileDeleteTarget?,
         currentRevision: Long?,

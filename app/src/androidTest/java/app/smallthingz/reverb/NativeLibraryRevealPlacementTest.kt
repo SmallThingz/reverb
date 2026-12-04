@@ -63,17 +63,42 @@ class NativeLibraryRevealPlacementTest {
                 viewport.scrollBy(0, screenY(anchor) - screenY(viewport) - viewport.height / 2)
             }
             instrumentation.waitForIdleSync()
-            runOnDeviceMain { assertTrue(checkNotNull(row()).performLongClick()) }
+            var pageWindowId = -1
+            runOnDeviceMain {
+                val anchor = checkNotNull(row())
+                val node = anchor.createAccessibilityNodeInfo()
+                try {
+                    pageWindowId = node.windowId
+                    assertTrue(pageWindowId >= 0)
+                } finally {
+                    node.recycle()
+                }
+                assertTrue(anchor.performLongClick())
+            }
             val automation = instrumentation.uiAutomation
             val deadline = SystemClock.uptimeMillis() + 5000
             do {
                 val root = automation.rootInActiveWindow
-                val action = root?.findAccessibilityNodeInfosByText(label)?.singleOrNull {
-                    it.text?.toString() == label && it.isVisibleToUser && it.isEnabled && it.isClickable
-                }
-                if (action != null) {
-                    assertTrue(action.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                    return
+                if (root != null) {
+                    try {
+                        if (root.packageName == activity.packageName && root.windowId != pageWindowId) {
+                            val matches = root.findAccessibilityNodeInfosByText(label)
+                            try {
+                                val action = matches.singleOrNull {
+                                    it.windowId == root.windowId && it.className == Button::class.java.name &&
+                                        it.text?.toString() == label && it.isVisibleToUser && it.isEnabled && it.isClickable
+                                }
+                                if (action != null) {
+                                    assertTrue(action.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                                    return
+                                }
+                            } finally {
+                                matches.forEach { it.recycle() }
+                            }
+                        }
+                    } finally {
+                        root.recycle()
+                    }
                 }
                 SystemClock.sleep(16)
             } while (SystemClock.uptimeMillis() < deadline)

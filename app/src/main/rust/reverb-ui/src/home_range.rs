@@ -1,71 +1,64 @@
-//! The waveform belongs to the draft. Only the view kind identifies its mount.
+//! Android supplies the height of the body after measuring the fixed export bar and IME.
 use crate::window::{Page, Scene};
-use native_ui::IRect;
 
 pub(crate) fn layout(page: &Page, scene: &mut Scene) {
-    let margin = scene.dp(16.).min(scene.width / 8);
-    let left = margin;
-    let right = scene.width - margin;
-    let gap = scene.dp(8.);
+    let body = scene.height;
+    let compact = (body as f32) / scene.density < 390.;
+    let wheel = if compact { 0 } else { scene.dp(160.).min(body) };
+    let wheel_gap = if compact { 0 } else { scene.dp(4.).min(body - wheel) };
+    let timeline = scene.dp(if compact { 232. } else { 250. }).min(body - wheel - wheel_gap);
+    let remaining = body - wheel - wheel_gap - timeline;
+    let gap = scene.dp(if compact { 2. } else { 8. }).min(remaining);
+    let puck = scene.dp(if compact { 120. } else { 132. }).min(remaining - gap);
+    let top = (remaining - gap - puck + 1) / 2;
+    let timeline_top = top + wheel + wheel_gap;
+    let puck_top = timeline_top + timeline + gap;
+    let wave = scene.dp(146.).min(timeline);
+    let wave_top = timeline_top + scene.dp(42.);
+    let side = scene.dp(12.).min(scene.width / 2);
+    let wheel_side = scene.dp(24.).min(scene.width / 2);
+    let right = scene.width - side;
+
+    // Retain the Android text editors. Use the timeline's lower band if it fits, or
+    // extend the scroll content after the released body when the IME leaves little room.
     let scale = scene.font_scale.max(1.);
-    let row = scene.dp(56. * scale);
-    let paired = right - left >= scene.dp(248. * scale);
-    let wave_height = scene.dp(if scene.height < scene.dp(390.) { 232. } else { 250. });
-    let wheel_height = scene.dp(160.);
-    let preparing = page.items.iter().any(|item| item.id == "range.preparing");
-    let mut slots = Vec::new();
-    let mut y = margin;
-    let explicit_heading = page.items.iter().any(|item| item.id == "range.heading");
-    let title = !explicit_heading && !page.title.is_empty();
-    if title { y += row + gap; }
-    // The start and end editors share a row on wider screens, as do Cancel and Submit.
-    for group in [
-        &["range.heading"][..], &["range.duration"], &[], &["range.start", "range.end"],
-        &["range.preview"], &["draft.cancel", "range.submit"],
-    ] {
-        let mut indices = Vec::new();
-        if group.is_empty() {
-            indices.extend(page.items.iter().enumerate().filter(|(_, item)|
-                item.kind == "library-range" || item.id == "range.preparing").map(|(i, _)| i));
-        } else {
-            indices.extend(group.iter().filter_map(|id| page.items.iter().position(|item| item.id == *id)));
-        }
-        let height = if group.is_empty() { wave_height } else { row };
-        if preparing && indices.is_empty() {
-            // Preserve the future waveform and footer positions without mounting draft inputs.
-            y += match group {
-                ["range.duration"] => wheel_height + gap,
-                ["range.start", "range.end"] => (row + gap) * if paired { 1 } else { 2 },
-                ["range.preview"] => row + gap,
-                _ => 0,
-            };
-        }
-        if paired && indices.len() == 2 && group.len() == 2 {
-            let mid = left + (right - left - gap) / 2;
-            let first = IRect::new(left, y, mid, y + height);
-            let last = IRect::new(mid + gap, y, right, y + height);
-            let (a, b) = if scene.rtl { (last, first) } else { (first, last) };
-            slots.push((indices[0], a));
-            slots.push((indices[1], b));
-            y += height + gap;
-        } else {
-            for index in indices {
-                let height = if page.items[index].kind == "home-duration" { wheel_height } else { height };
-                slots.push((index, IRect::new(left, y, right, y + height)));
-                y += height + gap;
+    let field = scene.dp(48. * scale);
+    let paired = right - side >= scene.dp(248. * scale);
+    let field_gap = scene.dp(4.);
+    let field_height = if paired { field } else { 2 * field + field_gap };
+    let field_top = if timeline_top + timeline - wave_top - wave >= field_height {
+        timeline_top + timeline - field_height
+    } else {
+        (puck_top + puck).max(wave_top + wave)
+    };
+    let mid = side + (right - side - field_gap).max(0) / 2;
+    let has_puck = page.items.iter().any(|i| i.kind == "fine-seek");
+    for (index, item) in page.items.iter().enumerate() {
+        match (item.kind.as_str(), item.id.as_str()) {
+            (_, "range.duration") if !compact =>
+                scene.item(index, wheel_side, top, scene.width - wheel_side, top + wheel),
+            ("library-range", _) | (_, "range.preparing") =>
+                scene.item(index, side, wave_top, right, wave_top + wave),
+            ("fine-seek", _) => scene.item(index, 0, puck_top, scene.width, puck_top + puck),
+            (_, "range.start" | "range.end") => {
+                let end = item.id == "range.end";
+                let (left, top, right) = if !paired {
+                    (side, field_top + if end { field + field_gap } else { 0 }, right)
+                } else if end != scene.rtl {
+                    (mid + field_gap, field_top, right)
+                } else {
+                    (side, field_top, mid)
+                };
+                scene.item(index, left, top, right, top + field);
             }
+            // An editor with no usable puck still exposes its existing playback action.
+            (_, "range.preview") if !has_puck || puck == 0 => {
+                let y = (field_top + field_height).max(puck_top + puck);
+                scene.item(index, side, y, right, y + field);
+            }
+            // The fixed footer owns Cancel, the selected buffer and Export. The title
+            // is a page declaration, and the mounted puck already owns play/pause.
+            _ => {}
         }
-    }
-    for index in 0..page.items.len() {
-        if !slots.iter().any(|(placed, _)| *placed == index) {
-            slots.push((index, IRect::new(left, y, right, y + row)));
-            y += row + gap;
-        }
-    }
-    let inset = ((scene.height - (y - gap + margin)) / 2).max(0);
-    if title { scene.title(left, margin + inset, right, margin + inset + row); }
-    slots.sort_by_key(|(index, _)| *index);
-    for (index, r) in slots {
-        scene.item(index, r.left, r.top + inset, r.right, r.bottom + inset);
     }
 }

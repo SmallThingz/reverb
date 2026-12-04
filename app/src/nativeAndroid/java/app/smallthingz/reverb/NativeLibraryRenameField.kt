@@ -53,17 +53,14 @@ private class RenameEditor(context: Context) : EditText(context) {
  * separate rectangles so reveal and the next recording use the same pixels as layout. */
 @Keep
 internal class NativeLibraryRenameField private constructor(
-    context: Context, item: NativeItem, dark: Boolean,
+    context: Context, item: NativeItem,
 ) : ViewGroup(context) {
     private val actionId = item.id
     private val restoreKey = item.editorRestoreKey
     private val editor = RenameEditor(context)
     private val support = TextView(context)
     private var dispatch: ((String, String) -> Unit)? = null
-    private val palette = NativeReaderPalette.resolve(context, dark)
-    private val errorInk = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorError)).let {
-        try { it.getColor(0, palette.onSurface) } finally { it.recycle() }
-    }
+    private var boundDark: Boolean? = null
     private var invalid: Boolean? = null
     private var typography: Pair<Float, Float>? = null
 
@@ -74,10 +71,7 @@ internal class NativeLibraryRenameField private constructor(
         addView(support)
         support.includeFontPadding = false
         support.gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        support.setTextColor(errorInk)
         support.tag = actionId.removeSuffix(".name-edit") + ".name-error"
-        editor.setTextColor(palette.onSurface)
-        editor.setHintTextColor(palette.onSurfaceVariant)
         editor.doAfterTextChanged { if (editor.isEnabled) dispatch?.invoke(actionId, it.toString()) }
         editor.setOnEditorActionListener { _, action, _ ->
             if (action != EditorInfo.IME_ACTION_DONE || !editor.isEnabled || dispatch == null) false
@@ -88,7 +82,7 @@ internal class NativeLibraryRenameField private constructor(
         }
     }
 
-    private fun bind(item: NativeItem, message: String?, send: ((String, String) -> Unit)?) {
+    private fun bind(item: NativeItem, message: String?, dark: Boolean, send: ((String, String) -> Unit)?) {
         dispatch = null
         val config = resources.displayMetrics.density to resources.configuration.fontScale
         val resized = typography != config
@@ -102,8 +96,18 @@ internal class NativeLibraryRenameField private constructor(
             support.setPaddingRelative(dp(16), 0, dp(16), 0)
         }
         val hasError = message != null
-        if (resized || invalid != hasError) {
+        if (boundDark != dark || resized || invalid != hasError) {
+            boundDark = dark
             invalid = hasError
+            val palette = NativeReaderPalette.resolve(context, dark)
+            val colors = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorError, android.R.attr.textColorHighlight))
+            val errorInk = try {
+                editor.highlightColor = colors.getColor(1, editor.highlightColor)
+                colors.getColor(0, palette.onSurface)
+            } finally { colors.recycle() }
+            editor.setTextColor(palette.onSurface)
+            editor.setHintTextColor(palette.onSurfaceVariant)
+            support.setTextColor(errorInk)
             fun edge(color: Int, thickness: Int) = GradientDrawable().apply {
                 cornerRadius = dp(4).toFloat()
                 setColor(Color.TRANSPARENT)
@@ -189,11 +193,11 @@ internal class NativeLibraryRenameField private constructor(
             val retained = old?.takeIf { item != null && it.actionId == item.id && it.restoreKey == item.editorRestoreKey }
             if (old != null && retained == null) retire(layer)
             if (item == null) return null
-            val field = retained ?: NativeLibraryRenameField(layer.context, item, dark).also {
+            val field = retained ?: NativeLibraryRenameField(layer.context, item).also {
                 layer.addView(it, FrameLayout.LayoutParams(0, 0))
             }
             val message = items.firstOrNull { it.kind == "text" && it.id == field.support.tag }?.label
-            field.bind(item, message, send)
+            field.bind(item, message, dark, send)
             return field
         }
 

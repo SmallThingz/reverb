@@ -1,96 +1,110 @@
 package app.smallthingz.reverb.nativeui
 
-import app.smallthingz.reverb.InlinePlaybackRowOwner
-import app.smallthingz.reverb.InlinePlayerBookkeeping
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import app.smallthingz.reverb.InlineLibraryPlaybackFixture
+import app.smallthingz.reverb.InlineRecordingPreviewShadow
+import app.smallthingz.reverb.InlineTrimWriterShadow
 import app.smallthingz.reverb.InlineTrimUiCallbackGate
-import app.smallthingz.reverb.submitInlinePlaybackAutoStart
+import app.smallthingz.reverb.NativeInlineTrimSave
+import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.reverb.PlaybackSessionOsShadow
+import app.smallthingz.reverb.RecordingPlayback
 import org.junit.Assert.*
 import org.junit.Test
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
-class NativeLibraryPlayerBindingTest {
+class NativeLibraryPlayerBindingTest : InlineLibraryPlaybackFixture() {
     @Test
     fun initialDetachedBind_preservesUnusedGrantUntilFirstAttachment() {
-        val owner = InlinePlaybackRowOwner("fixture")
-        var attached = false
-        var creations = 0
-        var controller: InlinePlayerBookkeeping? = null
-        fun bind() {
-            controller = bindAttachedLibraryPlayer(controller, attached,
-                create = {
-                    creations++
-                    InlinePlayerBookkeeping().apply {
-                        // The real controller's initial bind retires a hidden expansion.
-                        if (!attached) retireExpansion {}
-                    }
-                },
-                bindExisting = { if (!attached) it.revokeResume() })
+        val row = rowId(a)
+        library.action(row, "")
+        val admitted = checkNotNull(detail)
+        repeat(2) {
+            frame()
+            assertSame(admitted, detail)
+            assertFalse(admitted.view.isAttachedToWindow)
+            noStart()
         }
-
-        bind()
-        bind() // RecyclerView can deliver another model update before attachment.
-        assertNull(controller)
-        assertEquals(0, creations)
-        attached = true
-        bind()
-        val admitted = checkNotNull(controller)
-        var starts = 0
-        assertTrue(submitInlinePlaybackAutoStart(admitted, owner, true, true, false) { starts++ })
-        bind()
-        assertSame(admitted, controller)
-        assertFalse(submitInlinePlaybackAutoStart(admitted, owner, true, true, false) { starts++ })
-        assertEquals(1, creations)
-        assertEquals(1, starts)
+        mount(admitted)
+        expectStart(a)
+        reattach(admitted)
+        noStart()
     }
 
     @Test
-    fun existingController_detachStillPausesAndKeepsAcceptedTrimReceiver() {
-        val owner = InlinePlaybackRowOwner("fixture")
-        val playback = InlinePlayerBookkeeping()
-        val trimReceiver = InlineTrimUiCallbackGate({}, {}, visible = true)
-        val controller = playback to trimReceiver
-        assertTrue(submitInlinePlaybackAutoStart(playback, owner, true, true, false) {
-            playback.requestSeek(1_000, owner)
-        })
-        playback.resumeAfterScrub = true
-        var pauses = 0
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    fun existingController_detachStillPausesAndKeepsAcceptedTrimReceiver() = withPlayer { row, range, media, seeks ->
+        val parent = range.view.parent as ViewGroup
+        RecordingPlayback.seek(row, 1000, true)
+        assertTrue(seeks.pending)
+        idle()
+        val gesture = checkNotNull(range.beginFineSeek(1f) { true })
+        val shuttle = InlineRecordingPreviewShadow.shuttles.single()
+        shuttle.started()
+        parent.removeView(range.view)
+        assertSame(range, detail)
+        assertTrue(shuttle.stopped)
+        assertFalse(gesture.finish())
+        assertTrue(seeks.pending)
+        media.invokeSeekCompleteListener()
+        idle()
+        assertFalse(seeks.pending)
+        assertFalse(media.isReallyPlaying || live.wantsPlayback)
+        mount(range)
+        noStart()
 
-        val detached = bindAttachedLibraryPlayer(controller, attached = false,
-            create = { error("An existing controller must not be replaced on detach") },
-            bindExisting = {
-                pauses++
-                it.first.revokeResume()
-                it.second.setVisible(false)
-            })
-        assertSame(controller, detached)
-        assertSame(trimReceiver, checkNotNull(detached).second)
-        assertTrue(trimReceiver.attached)
-        assertFalse(trimReceiver.visible)
-        assertNull(playback.seekResumeOwner)
-        assertFalse(playback.resumeAfterScrub)
-        assertTrue(playback.seeks.pending) // Native completion can drain the accepted seek.
-        assertEquals(1, pauses)
-
-        val reattached = bindAttachedLibraryPlayer(detached, attached = true,
-            create = { error("Reattachment must reuse the controller") },
-            bindExisting = { it.second.setVisible(true) })
-        assertSame(controller, reattached)
-        assertTrue(trimReceiver.visible)
-        assertFalse(submitInlinePlaybackAutoStart(playback, owner, true, true, false) {
-            error("A consumed expansion grant must not be rearmed")
-        })
+        action("trim")
+        InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
+        action("save")
+        val receipt = checkNotNull(InlineTrimWriterShadow.pending)
+        val trim = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+        val receiver = checkNotNull(trim.active)
+        val callbacks = ReflectionHelpers.getField<InlineTrimUiCallbackGate>(receiver, "uiCallbacks")
+        parent.removeView(range.view)
+        assertSame(receipt, InlineTrimWriterShadow.pending)
+        assertSame(receiver, trim.active)
+        assertFalse(ReflectionHelpers.getField<Boolean>(callbacks, "visible"))
+        mount(range)
+        assertTrue(ReflectionHelpers.getField<Boolean>(callbacks, "visible"))
+        assertSame(range, detail)
+        InlineTrimWriterShadow.complete()
+        idle()
+        assertNull(InlineTrimWriterShadow.pending)
+        assertNull(trim.active)
+        assertFalse(range.trimming)
+        assertSame(range, detail)
+        assertEquals("trim.wav", library.page().items.single { it.id == "library.notice" }.label)
+        noStart()
     }
 
     @Test
-    fun recycledController_doesNotReplayConsumedExpansionOnAttachment() {
-        val owner = InlinePlaybackRowOwner("fixture")
-        assertTrue(submitInlinePlaybackAutoStart(InlinePlayerBookkeeping(), owner, true, true, false) {})
-        val detached = bindAttachedLibraryPlayer<InlinePlayerBookkeeping>(null, attached = false,
-            create = { error("A detached replacement must remain unconstructed") }, bindExisting = {})
-        val replacement = checkNotNull(bindAttachedLibraryPlayer(detached, attached = true,
-            create = { InlinePlayerBookkeeping() }, bindExisting = {}))
-        assertTrue(replacement.initialAutoStartPending)
-        assertFalse(submitInlinePlaybackAutoStart(replacement, owner, true, true, false) {
-            error("Recycling cannot grant a second initial playback")
-        })
+    @Config(shadows = [PlaybackSessionOsShadow::class])
+    fun recycledController_doesNotReplayConsumedExpansionOnAttachment() = withPlayer { row, first, media, _ ->
+        val generation = live.generation
+        val occupiedSlot = library.page().items.single { it.kind == "library-range" }.id
+        val secondParent = FrameLayout(activity)
+        (first.view.parent as ViewGroup).addView(secondParent)
+        NativeLibraryRangeSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
+        assertSame(secondParent, first.view.parent)
+        noStart()
+
+        // A catalog revision replaces the physical view while the same row remains expanded.
+        refreshCatalog(row.copy(lastSeenAtMillis = row.lastSeenAtMillis + 1))
+        val replacement = checkNotNull(detail)
+        assertNotSame(first, replacement)
+        assertNull(first.view.parent)
+        NativeLibraryRangeSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
+        assertEquals(0, secondParent.childCount)
+        mount(replacement)
+        assertTrue(replacement.view.isAttachedToWindow)
+        noStart()
+        action("collapse")
+        assertNull(replacement.view.parent)
+        assertNull(detail)
+        assertEquals(generation, live.generation)
+        assertTrue(live.matches(row) && live.playing && media.isReallyPlaying)
+        noStart()
     }
 }

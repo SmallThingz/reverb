@@ -1,109 +1,85 @@
 package app.smallthingz.reverb.nativeui
 
-import android.app.Application
-import android.view.View
-import androidx.activity.OnBackPressedDispatcher
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.InlineTrimResultReceiver
-import app.smallthingz.reverb.NativeLibraryCallbacks
-import app.smallthingz.reverb.NativeLibraryController
-import app.smallthingz.reverb.NativeLibraryInput
+import android.content.Context
+import android.view.Choreographer
+import android.view.ViewGroup
+import app.smallthingz.reverb.InlineLibraryPlaybackFixture
+import app.smallthingz.reverb.InlineRecordingPreviewShadow
+import app.smallthingz.reverb.InlineTrimWriterShadow
+import app.smallthingz.reverb.NativeInlineTrimSave
+import app.smallthingz.reverb.NativeLibraryDetail
+import app.smallthingz.reverb.NativeLibraryRange
+import app.smallthingz.reverb.NativeLibraryWaveformMotion
 import app.smallthingz.reverb.RecordingEntity
-import app.smallthingz.reverb.RecordingStorageType
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.cancel
 import org.junit.Assert.*
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
-class NativeLibraryPlayerLeaseTest {
+class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
     @Test fun retainedLoadingLeaseStopsFramesOnDetachAndScreenInactivity() {
-        val context = RuntimeEnvironment.getApplication()
-        val root = View(context)
-        val lifecycle = object : LifecycleOwner {
-            override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+        // Park the decoder at the IO boundary. The physical view uses its normal display clock.
+        val reads = ArrayDeque<Runnable>()
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) { reads.addLast(block) }
         }
-        val frames = NativeInlineWaveformMotionTest.ManualFrames()
-        val dispatcher = QueuedDispatcher()
-        val scope = CoroutineScope(dispatcher)
-        val recording = RecordingEntity("/synthetic/lease.wav", "Fixture", "audio/wav", 1L, 1_000L,
-            32_044L, "PCM", RecordingStorageType.FILE, "/synthetic")
-        val library = NativeLibraryController(context, root, lifecycle, scope, frames, null,
-            NativeLibraryInput(false, emptyList(), NativeLibraryCallbacks()), publish = {})
-        val lease = NativeLibraryPlayerLease(context, recording.id, ReverbViewEnvironment(context, false),
-            library, lifecycle, OnBackPressedDispatcher(), scope, frames, { 1f }, root, {})
-        fun bind(active: Boolean = true) = lease.bind(recording, owner = null, expanded = true,
-            screenActive = active, trimRequested = false)
+        val factory: (Context, RecordingEntity, String, CoroutineScope, () -> Unit, (Throwable) -> Unit) -> NativeLibraryDetail =
+            { context, row, id, scope, changed, failed -> NativeLibraryRange(context, row, id, scope, changed, failed, io) }
+        ReflectionHelpers.setField(library, "openDetail", factory)
+        library.action(rowId(a), "")
+        val range = checkNotNull(detail)
         try {
-            bind()
-            assertNull(lease.currentPresentation)
-            assertEquals(0, frames.pendingCount)
-
-            lease.setPresentationAttached(true)
-            bind()
-            assertTrue(checkNotNull(lease.currentPresentation).waveformLoading)
-            dispatcher.startMotion()
-            assertEquals(1, frames.pendingCount)
-            val controller = checkNotNull(field(lease, "controller"))
-            @Suppress("UNCHECKED_CAST")
-            val receiverSlot = field(controller, "activeTrimReceiver") as AtomicReference<InlineTrimResultReceiver?>
-            var delivered = 0
-            val accepted = InlineTrimResultReceiver(onSaved = { delivered++ }, onFailed = { throw it },
-                uiVisible = true, onDetachedSuccess = { error("Reattached result must use the visible receiver") },
-                onDetachedFailure = { throw it }, onTerminal = { receiverSlot.compareAndSet(it, null) })
-            receiverSlot.set(accepted)
-
-            lease.setPresentationAttached(false)
-            assertEquals(0, frames.pendingCount)
-            bind()
-            assertFalse(lease.screenActive)
-            assertSame(controller, field(lease, "controller"))
-            assertSame(accepted, receiverSlot.get())
-
-            lease.setPresentationAttached(true)
-            assertEquals(0, frames.pendingCount)
-            bind()
-            dispatcher.startMotion()
-            assertEquals(1, frames.pendingCount)
-            assertSame(controller, field(lease, "controller"))
-            assertSame(accepted, receiverSlot.get())
-            accepted.terminal(Result.success(recording))
-            assertEquals(1, delivered)
-            assertNull(receiverSlot.get())
-
-            bind(active = false)
-            assertEquals(0, frames.pendingCount)
-            bind()
-            dispatcher.startMotion()
-            assertEquals(1, frames.pendingCount)
-            lease.closePresentation()
-            assertEquals(0, frames.pendingCount)
+            assertFalse(range.view.isAttachedToWindow)
+            assertTrue(range.loadingWaveform && reads.isNotEmpty())
+            val motion = ReflectionHelpers.getField<NativeLibraryWaveformMotion>(range.view, "waveformMotion")
+            fun pending() = ReflectionHelpers.getField<Choreographer.FrameCallback?>(motion, "pending")
+            assertFalse(motion.framePending)
+            mount(range)
+            expectStart(a)
+            assertTrue(motion.framePending)
+            action("trim")
+            InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
+            action("save")
+            val accepted = checkNotNull(InlineTrimWriterShadow.held)
+            val trim = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+            val receiver = checkNotNull(trim.active)
+            val queued = checkNotNull(pending())
+            (range.view.parent as ViewGroup).removeView(range.view)
+            assertFalse(motion.framePending)
+            queued.doFrame(1_000_000_000L)
+            assertFalse(motion.framePending)
+            assertSame(range, detail)
+            assertSame(accepted, InlineTrimWriterShadow.held)
+            assertSame(receiver, trim.active)
+            mount(range)
+            assertTrue(motion.framePending)
+            assertNotSame(queued, pending())
+            assertSame(range, detail)
+            assertSame(receiver, trim.active)
+            accepted.succeed()
+            idle()
+            assertFalse(range.trimming)
+            assertNull(InlineTrimWriterShadow.held)
+            assertNull(trim.active)
+            assertSame(range, detail)
+            controller.pause()
+            assertFalse(motion.framePending)
+            controller.resume()
+            assertTrue(motion.framePending)
+            val last = checkNotNull(pending())
+            action("collapse")
+            assertNull(detail)
+            assertNull(range.view.parent)
+            assertFalse(motion.framePending)
+            last.doFrame(2_000_000_000L)
+            assertFalse(motion.framePending)
+            noStart()
         } finally {
-            try { lease.closePresentation() } finally {
-                try { library.close() } finally { scope.cancel() }
-            }
+            library.close()
+            while (reads.isNotEmpty()) reads.removeFirst().run()
+            idle()
         }
-    }
-
-    private fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name)
-        .apply { isAccessible = true }.get(owner)
-
-    private class QueuedDispatcher : CoroutineDispatcher() {
-        private val pending = ArrayDeque<Runnable>()
-        override fun dispatch(context: CoroutineContext, block: Runnable) { pending.addLast(block) }
-
-        // Bind queues the decorative job after the initial controller launches. Keep those
-        // suspended so the real lease stays loading without starting a decoder or playback.
-        fun startMotion() = pending.removeLast().run()
     }
 }

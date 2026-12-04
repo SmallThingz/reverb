@@ -1,584 +1,568 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
-import android.app.Activity
-import android.content.Context
-import android.view.Choreographer
-import android.view.View
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.recyclerview.widget.RecyclerView
+import android.widget.FrameLayout
+import android.widget.TextView
 import app.smallthingz.reverb.*
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
+import java.io.DataInputStream
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Robolectric
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
-import smallthingz.ui.platform.AndroidUiFrameClock
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.unit.Density
-import kotlin.coroutines.CoroutineContext
+import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryProgressWorkTest {
-    @Test fun progressTopologyGuardRejectsOtherStateAndCatalogChanges() = Fixture(100, true).use { f ->
-        f.deliver(listOf(f.job))
-        val before = f.presentation
-        f.deliver(listOf(f.job.copy(progress = .5f)))
-        val progress = f.presentation
-        assertTrue(libraryOnlySaveProgressChanged(before, progress))
-        assertFalse(libraryOnlySaveProgressChanged(null, progress))
-        assertFalse(libraryOnlySaveProgressChanged(before, before))
-        val row = f.recordings.first()
-        val changedRows = listOf(
-            progress.list.copy(screenActive = false),
-            progress.list.copy(selectionActive = !progress.list.selectionActive),
-            progress.list.copy(activeMutationIds = setOf(row.id)),
-            progress.list.copy(localOperationBusyIds = setOf(row.id)),
-            progress.list.copy(expandedOwner = InlinePlaybackRowOwner(row.id)),
-            progress.list.copy(trimRequestRecordingId = row.id),
-            progress.list.copy(infoRecordingId = row.id),
-            progress.list.copy(renameRecordingId = row.id),
-            progress.list.copy(playingRecording = row),
-            progress.list.copy(waveformReadAllowed = false),
-        )
-        changedRows.forEach { assertFalse(libraryOnlySaveProgressChanged(before, progress.copy(list = it))) }
-        assertFalse(libraryOnlySaveProgressChanged(before, progress.copy(menuRecording = row)))
-        assertFalse(libraryOnlySaveProgressChanged(before, progress.copy(undo = NativeLibraryUndoNotice("Undo", 1))))
-        assertFalse(libraryOnlySaveProgressChanged(before, progress.copy(loadFailed = !progress.loadFailed)))
-        f.deliver(listOf(f.job.copy(progress = .5f, displayName = "Changed title")))
-        assertFalse(libraryOnlySaveProgressChanged(before, f.presentation))
-        f.deliver(listOf(f.job.copy(phase = SavePhase.FAILED, error = "Failure")))
-        assertFalse(libraryOnlySaveProgressChanged(before, f.presentation))
-        f.catalog(listOf(row.copy(displayName = "Renamed")) + f.recordings.drop(1))
-        f.deliver(listOf(f.job.copy(progress = .6f)))
-        assertFalse(libraryOnlySaveProgressChanged(before, f.presentation))
+    private val job = PendingSave("progress-work", "Saving", 1000, 2000, SavePhase.SAVING, 0f)
+    private val second = job.copy(id = "progress-work-second", displayName = "Second", startedAtMillis = 999)
+    private val jobId = "save-job:" + job.id
+    private val secondId = "save-job:" + second.id
+    private val retry = "save-jobs-retry"
+    private val recovery = "save-job-recovery"
+    private val locations = mutableListOf<RecordingEntity>()
+
+    private fun fixture(count: Int, seed: Boolean = true, start: Boolean = true,
+                        test: LibraryScreenFixture.() -> Unit) {
+        DurableSaveJobs.recovered()
+        try {
+            if (seed) DurableSaveJobs.publish(job)
+            LibraryScreenFixture(rowIo = Dispatchers.Main.immediate, describeLocation = { _, row ->
+                locations += row
+                row.id
+            }).use {
+                it.catalog = List(count) { i -> it.recording("Track-$i") }
+                if (start) {
+                    it.start()
+                    val size = it.page().window.slots.size
+                    if (size > 0) it.show(0, minOf(32, size))
+                }
+                it.test()
+            }
+        } finally {
+            for (owned in listOf(job, second)) {
+                if (DurableSaveJobs.state.value.any { it.id == owned.id && it.publishedRecordingId != null })
+                    DurableSaveJobs.publish(owned)
+                DurableSaveJobs.remove(owned.id)
+            }
+            DurableSaveJobs.recovered()
+        }
     }
 
-    @Test fun progressBindsRetainRealTextLeasesWhilePhaseAndRecyclingStillRefresh() = Fixture(100, false).use { f ->
-        val host = Robolectric.buildActivity(Activity::class.java).setup()
-        try {
-            host.get().setContentView(f.view)
-            f.deliver(listOf(f.job))
-            f.place()
-            f.flushNodes()
-            f.bindTextOwner()
-            val leases = f.textLeases()
-            assertTrue("Real paragraph/merged-row leases must be installed", leases.isNotEmpty())
-            val refreshes = f.nodeRefreshes
-            repeat(30) { index ->
-                val fraction = (index + 1) / 31f
-                f.deliver(listOf(f.job.copy(progress = fraction)))
-                f.place()
-                f.flushNodes()
-                assertEquals(fraction, f.pendingTarget(), 0f)
-                assertEquals("Progress alone must not rescan the real accessibility owner", refreshes, f.nodeRefreshes)
-                val current = f.textLeases()
-                assertEquals(leases.keys, current.keys)
-                leases.forEach { (view, lease) -> assertSame(lease, current[view]) }
+    private val NativePage.window get() = checkNotNull(libraryWindow)
+    private fun NativePage.summaries() = items.filter { it.kind.startsWith("library-recording") }
+    private fun NativePage.item(id: String) = items.single { it.id == id }
+    private fun NativePage.field(suffix: String) = items.single { it.id.endsWith(".$suffix") }
+    private fun LibraryScreenFixture.publish(next: PendingSave) {
+        DurableSaveJobs.publish(next)
+        idle()
+    }
+    private fun LibraryScreenFixture.show(first: Int, end: Int): NativePage {
+        val current = page().window
+        current.request(current.revision, first, end)
+        return page().also {
+            assertEquals(first, it.window.first)
+            assertEquals(end, it.window.endExclusive)
+        }
+    }
+    private fun LibraryScreenFixture.percent(sample: Float): String {
+        val context = host.activity
+        return context.getString(R.string.save_job_progress, context.getString(R.string.save_job_materializing),
+            (sample * 100).toInt())
+    }
+    private fun LibraryScreenFixture.play(record: RecordingEntity?) {
+        transport.value = if (record == null) RecordingPlaybackState() else RecordingPlaybackState(
+            recording = record, prepared = true, playing = true, wantsPlayback = true, durationMillis = 2000)
+        idle()
+    }
+
+    // Observe the screen's own finished section entries and lookup table. Packet equality alone
+    // cannot detect rebuilding both and throwing the equal result away in WindowState.replace.
+    private fun NativeLibraryScreen.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }
+    private fun NativeLibraryScreen.stored(name: String): Any = field(name).get(this)
+    private class RecordingLookups(index: Map<String, Any>) : Map<String, Any> by index {
+        private val source = index
+        var reads = 0
+        override fun get(key: String): Any? {
+            reads++
+            return source[key]
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    private fun LibraryScreenFixture.sections() = screen.stored("sections") as List<LibraryListItem>
+    private fun LibraryScreenFixture.finished() = sections().filter {
+        it is LibraryListItem.Header || it is LibraryListItem.Recording
+    }
+
+    // Pass through the real screen's descriptors, preserving reference changes between frames.
+    // This also exposes descriptor traversal by the measured position/restore path.
+    private class Packets {
+        val host = NativeLibraryWindowHost()
+        var reads = 0
+        var replacements = 0
+        private var source: List<NativeLibrarySlot>? = null
+        private lateinit var counted: List<NativeLibrarySlot>
+
+        fun send(page: NativePage): Int {
+            val window = checkNotNull(page.libraryWindow)
+            val slots = window.slots
+            if (source !== slots) {
+                source = slots
+                counted = object : AbstractList<NativeLibrarySlot>() {
+                    override val size get() = slots.size
+                    override fun get(index: Int) = slots[index].also {
+                        reads++
+                    }
+                }
             }
-            // Changed text still updates the existing live semantic nodes; no text/value cache.
-            f.deliver(listOf(f.job.copy(displayName = "Updated pending title", progress = .8f)))
-            f.place()
-            f.flushNodes()
-            assertTrue(f.nodeRefreshes > refreshes)
-            val labels = f.textLeases().keys.filterIsInstance<smallthingz.ui.text.view.ParagraphView>()
-            assertTrue(labels.any { view ->
-                val node = checkNotNull(view.createAccessibilityNodeInfo())
-                try { node.text?.toString() == "Updated pending title" } finally { node.recycle() }
-            })
-            val afterTitle = f.nodeRefreshes
-            f.deliver(listOf(f.job.copy(phase = SavePhase.FAILED, error = "Failure")))
-            f.place()
-            f.flushNodes()
-            assertTrue("Removing spinner/adding Retry keeps topology refresh", f.nodeRefreshes > afterTitle)
-            val afterFailure = f.nodeRefreshes
-            f.view.restorePosition(NativeListSavedPosition(20, 11))
-            f.place()
-            f.flushNodes()
-            assertTrue("Detached/recycled holders must retire their bindings", f.nodeRefreshes > afterFailure)
-            f.deliver(listOf(f.job.copy(progress = .9f)))
-            f.view.restorePosition(NativeListSavedPosition(0, 0))
-            f.place()
-            f.flushNodes()
-            assertEquals(.9f, f.pendingTarget(), 0f)
-            assertTrue(f.textLeases().isNotEmpty())
-        } finally { host.pause().stop().destroy() }
+            host.publish(window.copy(slots = counted))
+            val bytes = host.packet(byteArrayOf(), page.items)
+            val mode = DataInputStream(bytes.inputStream()).use { input ->
+                val mode = input.readUnsignedByte()
+                if (mode == 2) {
+                    replacements++
+                    assertEquals(slots.size, input.readInt())
+                    input.readFully(ByteArray(slots.size))
+                } else assertEquals(1, mode)
+                for (item in page.items) {
+                    assertEquals(item.id, window.itemRows[item.id]?.plus(1) ?: 0, input.readInt())
+                }
+                assertEquals(-1, input.read())
+                mode
+            }
+            host.presented()
+            return mode
+        }
+    }
+
+    @Test fun progressTopologyGuardRejectsOtherStateAndCatalogChanges() = fixture(100) {
+        val target = catalog.first()
+        val id = row(target).id
+        val initial = page()
+        val packets = Packets()
+        assertEquals(2, packets.send(initial))
+        val posted = invalidations
+        publish(job.copy(progress = .1f))
+        val progress = page()
+        assertEquals(percent(.1f), progress.item(jobId).value)
+        assertEquals(initial.items.filterNot { it.id == jobId }, progress.items.filterNot { it.id == jobId })
+        assertEquals(1, packets.send(progress))
+        assertEquals(posted + 1, invalidations)
+        publish(job.copy(progress = .101f))
+        assertEquals(progress, page())
+        assertEquals(posted + 1, invalidations)
+
+        // Each transition arrives together with a new percentage, before sampling the page.
+        var step = 11
+        fun simultaneous(change: () -> Unit): NativePage {
+            val before = page()
+            change()
+            val sample = step++ / 100f
+            publish(job.copy(progress = sample))
+            val after = page()
+            assertEquals(percent(sample), after.item(jobId).value)
+            assertNotEquals(before.copy(items = before.items.filterNot { it.id == jobId }),
+                after.copy(items = after.items.filterNot { it.id == jobId }))
+            return after
+        }
+        assertEquals("library-recording-selected", simultaneous { tap(id, "select") }.item(id).kind)
+        tap("library.selection.clear")
+        val beforeLock = page()
+        val lock = checkNotNull(recordingMutations.tryBegin(target.id))
+        try {
+            val sample = step++ / 100f
+            publish(job.copy(progress = sample))
+            assertEquals(percent(sample), page().item(jobId).value)
+            assertTrue(beforeLock.item(id).enabled)
+            assertFalse(page().item(id).enabled)
+        } finally { recordingMutations.finish(lock) }
+        assertTrue(page().item(id).enabled)
+        assertEquals(id, simultaneous { tap(id, "long-press") }.anchoredMenu?.anchorId)
+        val info = simultaneous { tap("$id.info") }
+        assertEquals(LibraryDetailMode.INFO, info.detailTarget?.mode)
+        assertEquals(host.activity.getString(R.string.recording_details_loading), info.field("location").value)
+        tap(page().field("cancel").id)
+        assertEquals("edit", simultaneous { menu(target, "rename") }.field("name-edit").kind)
+        val rename = CompletableDeferred<RecordingEntity?>()
+        renameRecording = { _, _, _ -> rename.await() }
+        try {
+            assertFalse(simultaneous { tap(page().field("save").id) }.field("name-edit").enabled)
+        } finally { rename.complete(null); idle() }
+        tap(page().field("cancel").id)
+        assertTrue(simultaneous { play(target) }.item(id).value.startsWith(host.activity.getString(R.string.recording_playback_playing)))
+        val expanded = simultaneous { tap(id) }
+        assertEquals(details.single().id, expanded.items.single { it.kind == "library-range" }.id)
+        val owner = details.single()
+        assertEquals("edit", simultaneous { tap(page().field("trim").id) }.field("end").kind)
+        assertTrue(screen.back())
+        tap(page().field("collapse").id)
+        assertTrue(owner.closed)
+        val undo = simultaneous { menu(target, "delete") }.field("undo")
+        assertTrue(undo.value.contains(target.displayName))
+        tap(undo.id)
+
+        publish(job.copy(displayName = "New title", progress = .5f))
+        assertEquals("New title", page().item(jobId).label)
+        publish(job.copy(phase = SavePhase.FAILED, error = "Encoder failed"))
+        var shown = show(0, 20)
+        assertEquals("Encoder failed", shown.item(jobId).value)
+        assertTrue(shown.item(retry).enabled)
+        val gate = CompletableDeferred<List<RecordingEntity>>()
+        scanGate = gate
+        tap("library.refresh")
+        val priorEvents = AppFeedbackCenter.events.value
+        try {
+            gate.completeExceptionally(IOException("Catalog unavailable"))
+            idle()
+            publish(job.copy(progress = .6f))
+            shown = show(0, 20)
+            assertTrue(shown.item("library-catalog-recovery").label.contains("Catalog unavailable"))
+            assertTrue(shown.item(retry).enabled)
+        } finally {
+            AppFeedbackCenter.events.value.filterNot { it in priorEvents }.forEach { AppFeedbackCenter.acknowledge(it.id) }
+        }
+        scanGate = null
+        catalog = listOf(target.copy(displayName = "Renamed.wav")) + catalog.drop(1)
+        tap("library.refresh")
+        assertEquals("Renamed.wav", page().item(id).label)
+        play(null)
+        screen.stop()
+        val stopped = invalidations
+        publish(job.copy(progress = .7f))
+        screen.action(id, "select")
+        assertEquals(stopped, invalidations)
+        start()
+        assertEquals(percent(.7f), show(0, 20).item(jobId).value)
+        assertEquals("library-recording", page().item(id).kind)
     }
 
     @Test fun thirtyProgressDeliveriesDoNotTouchFinishedCatalogAtAnySizeVisibleOrHidden() {
-        for (count in listOf(0, 100, 1000)) for (active in listOf(true, false)) {
-            Fixture(count, active).use { f ->
-                f.deliver(listOf(f.job))
-                f.place()
-                val initial = f.snapshot
-                val entriesContainer = f.entries()
-                val recordingsMap = f.recordingsMap()
-                val entries = f.entries().toList()
-                val revision = f.revision()
-                val initialDiffs = f.work.diffs
-                val initialCreated = f.work.created
-                assertEquals(1, initialDiffs)
-                assertEquals(count, initialCreated)
-                f.work.binds.clear()
-                f.changes.clear()
-                val position = f.view.savePosition()
-                repeat(30) { step ->
-                    val pending = f.job.copy(progress = (step + 1) / 31f)
-                    f.deliver(listOf(pending))
-                    f.place()
-                    assertEquals(pending, (f.snapshot.pending.single() as LibraryListItem.Pending).save)
-                    assertSame(initial.finished, f.snapshot.finished)
-                    assertSame(initial.structure, f.snapshot.structure)
-                    assertSame(entriesContainer, f.entries())
-                    assertSame(recordingsMap, f.recordingsMap())
-                    assertEquals(position, f.view.savePosition())
-                    assertEquals(revision, f.revision())
-                    assertEquals(initialDiffs, f.work.diffs)
-                    assertEquals(initialCreated, f.work.created)
-                    entries.indices.drop(1).forEach { assertSame(entries[it], f.entries()[it]) }
-                }
-                assertEquals(List(30) { 0 to 1 }, f.changes)
-                assertTrue(f.work.binds.isNotEmpty())
-                assertTrue(f.work.binds.all { it == "save-job:pending" })
-                assertEquals(if (count == 0) emptySet<String>() else setOf(f.recordings[0].id),
-                    f.presentation.list.selectedIds)
-                // Readmission samples the latest pending value without a structural rebuild.
-                f.active = true
-                f.deliver(listOf(f.job.copy(progress = 30 / 31f)))
-                f.place()
-                assertTrue(f.presentation.list.screenActive)
-                assertEquals(initialDiffs, f.work.diffs)
-            }
-        }
-    }
-
-    @Test fun offscreenPendingHolderReturnsWithLatestProgressWithoutFinishedRebuild() = Fixture(100, false).use { f ->
-        val host = Robolectric.buildActivity(Activity::class.java).setup()
-        try {
-            host.get().setContentView(f.view)
-            f.deliver(listOf(f.job.copy(progress = 0.1f)))
-            f.place()
-            assertTrue(f.view.isAttachedToWindow)
-            assertEquals(0.1f, f.pendingTarget(), 0f)
-            val entries = f.entries()
-            val recordings = f.recordingsMap()
-            val diffs = f.work.diffs
-            val created = f.work.created
-            f.view.restorePosition(NativeListSavedPosition(20, 11))
-            f.place()
-            assertNull(f.view.scrollView.findViewHolderForAdapterPosition(0))
-            val position = f.view.savePosition()
-            repeat(30) {
-                f.deliver(listOf(f.job.copy(progress = (it + 1) / 31f)))
-                f.place()
-                assertEquals(position, f.view.savePosition())
-                assertEquals(diffs, f.work.diffs)
-                assertEquals(created, f.work.created)
-                assertSame(entries, f.entries())
-                assertSame(recordings, f.recordingsMap())
-            }
-            f.active = true
-            f.deliver(listOf(f.job.copy(progress = 30 / 31f)))
-            f.view.restorePosition(NativeListSavedPosition(0, 0))
-            f.place()
-            assertEquals(30 / 31f, f.pendingTarget(), 0f)
-            assertEquals(diffs, f.work.diffs)
-            assertEquals(created, f.work.created)
-        } finally { host.pause().stop().destroy() }
-    }
-
-    @Test fun progressPreservesScrolledAnchorAndInlineLeaseButRealChangesStillDiff() = Fixture(100, true).use { f ->
-        f.deliver(listOf(f.job))
-        f.place()
-        f.view.restorePosition(NativeListSavedPosition(12, 17))
-        f.place()
-        val anchor = f.view.savePosition()
-        val anchorId = f.adapter.getItemId(anchor.firstVisibleItemIndex)
-        f.infoId = f.recordings[10].id
-        f.deliver(listOf(f.job.copy(progress = 0.2f))) // Progress and modal state change together.
-        f.place()
-        val leases = f.leases.toList()
-        assertTrue(leases.isNotEmpty())
-        val diffs = f.work.diffs
-        repeat(30) {
-            f.deliver(listOf(f.job.copy(progress = (it + 1) / 31f)))
-            f.place()
-            assertEquals(anchor, f.view.savePosition())
-            assertEquals(anchorId, f.adapter.getItemId(anchor.firstVisibleItemIndex))
-            assertEquals(leases, f.leases)
-            assertEquals(diffs, f.work.diffs)
-        }
-        f.infoId = null
-        f.deliver(listOf(f.job.copy(phase = SavePhase.FAILED, error = "retry")))
-        assertEquals(diffs, f.work.diffs) // Retry membership only changes the pending prefix.
-        assertTrue(f.snapshot.pending.any { it === LibraryListItem.RetryFailedSaves })
-        f.deliver(listOf(f.job, f.job.copy(id = "second")))
-        assertEquals(diffs, f.work.diffs)
-        f.deliver(listOf(f.job.copy(id = "second"), f.job))
-        assertEquals(diffs, f.work.diffs) // Same count, changed prefix order.
-        val oldStructure = f.snapshot.structure
-        val renamed = f.recordings[0].copy(displayName = "enriched name")
-        f.catalog(listOf(renamed) + f.recordings.drop(1))
-        f.deliver(listOf(f.job.copy(id = "second"), f.job))
-        assertNotSame(oldStructure, f.snapshot.structure)
-        assertEquals(diffs + 1, f.work.diffs)
-        assertSame(renamed, f.snapshot.finished.filterIsInstance<LibraryListItem.Recording>().first().recording)
-        f.set("saveJobsReadiness", DurableSaveJobs.Readiness(recoveryFailure = "unavailable"))
-        f.deliver(listOf(f.job))
-        assertTrue(f.snapshot.pending.first() is LibraryListItem.SaveRecoveryStatus)
-        f.set("saveJobsReadiness", DurableSaveJobs.Readiness(loaded = true))
-        val published = f.recording("published").copy(fileIdentity = "fixture-identity")
-        f.catalog(listOf(published) + f.recordings)
-        f.deliver(listOf(f.job.copy(publishedRecordingId = published.id,
-            publishedRecordingIdentity = published.fileIdentity, terminallyRetired = true)))
-        assertTrue(f.snapshot.pending.isEmpty())
-        assertEquals(101, f.snapshot.finished.count { it is LibraryListItem.Recording })
-        assertEquals(1, f.snapshot.finished.filterIsInstance<LibraryListItem.Recording>().count { it.recording.id == published.id })
-        f.place()
-        assertEquals(anchorId, f.adapter.getItemId(f.view.savePosition().firstVisibleItemIndex))
-    }
-
-    @Test fun pendingStructureReusesFinishedEntriesAndInvalidatesOnlyTheBoundaryHeader() =
-        Fixture(1000, true).use { f ->
-            f.deliver(emptyList())
-            f.place()
-            val initial = f.snapshot
-            val entries = f.entries().toList()
-            val ids = entries.indices.map { f.adapter.getItemId(it) }
-            val recordings = f.recordingsMap()
-            val revision = f.revision()
-            val diffs = f.work.diffs
-            val created = f.work.created
-            assertEquals(1000, created)
-            assertEquals(8, f.headerLabelTop(0))
-
-            fun assertFinishedRetained(prefixSize: Int) {
-                assertEquals(prefixSize, f.snapshot.pending.size)
-                assertSame(initial.finished, f.snapshot.finished)
-                assertSame(recordings, f.recordingsMap())
-                assertEquals(revision, f.revision())
-                assertEquals(created, f.work.created)
-                assertEquals(diffs, f.work.diffs)
-                val current = f.entries()
-                assertEquals(entries.size + prefixSize, current.size)
-                for (index in entries.indices) {
-                    assertSame(entries[index], current[index + prefixSize])
-                    assertEquals(ids[index], f.adapter.getItemId(index + prefixSize))
-                }
-            }
-
-            f.changes.clear()
-            f.deliver(listOf(f.job))
-            assertFinishedRetained(1)
-            assertEquals(listOf(1 to 1), f.changes)
-            f.place()
-            assertEquals(NativeListSavedPosition(0, 0), f.view.savePosition())
-            assertEquals(28, f.headerLabelTop(1))
-            val jobId = f.adapter.getItemId(0)
-
-            f.deliver(listOf(f.job.copy(phase = SavePhase.FAILED, error = "retry")))
-            assertFinishedRetained(2)
-            assertSame(LibraryListItem.RetryFailedSaves, f.snapshot.pending.first())
-            assertEquals(jobId, f.adapter.getItemId(1))
-            val retryId = f.adapter.getItemId(0)
-
-            f.set("saveJobsReadiness", DurableSaveJobs.Readiness(recoveryFailure = "unavailable"))
-            f.deliver(listOf(f.job))
-            assertFinishedRetained(3)
-            assertTrue(f.snapshot.pending.first() is LibraryListItem.SaveRecoveryStatus)
-            assertEquals(retryId, f.adapter.getItemId(1))
-            assertEquals(jobId, f.adapter.getItemId(2))
-
-            f.set("saveJobsReadiness", DurableSaveJobs.Readiness(loaded = true))
-            val second = f.job.copy(id = "second")
-            f.deliver(listOf(f.job, second))
-            assertFinishedRetained(2)
-            val secondId = f.adapter.getItemId(1)
-            f.deliver(listOf(second, f.job))
-            assertFinishedRetained(2)
-            assertEquals(secondId, f.adapter.getItemId(0))
-            assertEquals(jobId, f.adapter.getItemId(1))
-
-            f.place()
-            f.changes.clear()
-            f.deliver(emptyList())
-            assertFinishedRetained(0)
-            assertEquals(listOf(0 to 1), f.changes)
-            f.place()
-            assertEquals(NativeListSavedPosition(0, 0), f.view.savePosition())
-            assertEquals(8, f.headerLabelTop(0))
-
-            f.deliver(listOf(f.job))
-            val anchorIndex = 60
-            val anchorId = ids[anchorIndex]
-            assertTrue(f.view.revealRecording(f.recordings[anchorIndex - 1].id))
-            f.place()
-            assertEquals(anchorId, f.adapter.getItemId(f.view.savePosition().firstVisibleItemIndex))
-            f.deliver(emptyList())
-            f.place()
-            assertFinishedRetained(0)
-            assertEquals(anchorIndex, f.view.savePosition().firstVisibleItemIndex)
-            assertEquals(anchorId, f.adapter.getItemId(anchorIndex))
-        }
-
-    @Test fun playingOnlyChangesRefreshAffectedCachedRowsWithoutRebindingUnrelatedRows() = Fixture(100, true).use { f ->
-        f.deliver(emptyList())
-        @Suppress("UNCHECKED_CAST")
-        val adapter = f.adapter as RecyclerView.Adapter<RecyclerView.ViewHolder>
-        val targets = f.recordings.take(3).map { it.copy(fileIdentity = "identity-${it.id}") }
-        f.catalog(targets + f.recordings.drop(3))
-        f.deliver(emptyList())
-        val holders = targets.map { recording ->
-            val index = f.entries().indexOfFirst { Fixture.get(checkNotNull(it), "recording") == recording }
-            assertTrue(index >= 0)
-            adapter.createViewHolder(f.view.scrollView, adapter.getItemViewType(index)).also {
-                adapter.bindViewHolder(it, index)
-            }
-        }
-        try {
-            val diffs = f.work.diffs
-            val created = f.work.created
-            f.work.binds.clear()
-            f.view.submit(f.presentation.list.copy(playingRecording = targets[0]))
-            adapter.onViewAttachedToWindow(holders[2])
-            assertTrue("Unrelated cached row must not fully bind for playback", f.work.binds.isEmpty())
-            adapter.onViewAttachedToWindow(holders[0])
-            assertEquals(1, f.work.binds.size)
-            assertTrue((Fixture.get(checkNotNull(Fixture.get(holders[0], "binding")), "row") as LibraryRecordingRow).isPlaying)
-            f.work.binds.clear()
-            f.view.submit(f.presentation.list.copy(playingRecording = targets[1]))
-            adapter.onViewAttachedToWindow(holders[2])
-            assertTrue(f.work.binds.isEmpty())
-            adapter.onViewAttachedToWindow(holders[0])
-            adapter.onViewAttachedToWindow(holders[1])
-            assertEquals(2, f.work.binds.size)
-            assertFalse((Fixture.get(checkNotNull(Fixture.get(holders[0], "binding")), "row") as LibraryRecordingRow).isPlaying)
-            assertTrue((Fixture.get(checkNotNull(Fixture.get(holders[1], "binding")), "row") as LibraryRecordingRow).isPlaying)
-            assertEquals(diffs, f.work.diffs)
-            assertEquals(created, f.work.created)
-        } finally { holders.forEach(adapter::onViewRecycled) }
-    }
-
-    @Test fun waveformProofRefreshesOnlyTheExpandedCachedHolder() =
-        Fixture(100, true, allowPlayback = true).use { f ->
-            f.deliver(emptyList())
-            val target = f.recordings[0]
-            val owner = InlinePlaybackRowOwner(target.id, automaticRestore = true).apply { consumeInitialAutoStart() }
-            val waiting = f.presentation.list.copy(expandedOwner = owner, waveformReadAllowed = false)
-            f.view.submit(waiting)
-
+        val repeatedWork = mutableListOf<String>()
+        for (count in listOf(0, 100, 1000)) for (visible in listOf(true, false)) fixture(count) {
+            val selected = catalog.firstOrNull()?.let { row(it).id }
+            if (selected != null) tap(selected, "select")
+            val initial = page()
+            val packets = Packets()
+            assertEquals(2, packets.send(initial))
+            val slotCount = count + (if (count > 0) 1 else 0) + 1
+            assertEquals(slotCount, packets.reads)
+            assertEquals(slotCount, initial.window.slots.size)
+            val entries = sections()
+            assertEquals(count, entries.count { it is LibraryListItem.Recording })
+            // Count lookups from the actual screen publication as well as descriptor reads
+            // from the packet. A bounded packet can still recompute every finished caption.
             @Suppress("UNCHECKED_CAST")
-            val adapter = f.adapter as RecyclerView.Adapter<RecyclerView.ViewHolder>
-            val holders = f.recordings.take(2).map { recording ->
-                val index = f.entries().indexOfFirst { Fixture.get(checkNotNull(it), "recording") == recording }
-                assertTrue(index >= 0)
-                adapter.createViewHolder(f.view.scrollView, adapter.getItemViewType(index)).also {
-                    adapter.bindViewHolder(it, index)
-                    adapter.onViewAttachedToWindow(it)
-                    adapter.onViewDetachedFromWindow(it)
+            val index = RecordingLookups(screen.stored("byId") as Map<String, Any>)
+            screen.field("byId").set(screen, index)
+            val scansBefore = scans
+            val hydrated = initial.items.filterNot { it.id == jobId }
+            // Keep the Library owner subscribed across Activity visibility loss.
+            if (!visible) owner.pause().stop()
+            try {
+                repeat(30) { n ->
+                    val sample = (n + 1) / 31f
+                    val before = invalidations
+                    publish(job.copy(progress = sample))
+                    val next = page()
+                    assertEquals(before + 1, invalidations)
+                    assertEquals(percent(sample), next.item(jobId).value)
+                    assertEquals(hydrated, next.items.filterNot { it.id == jobId })
+                    assertSame(entries, sections())
+                    assertSame(index, screen.stored("byId"))
+                    assertSame(initial.window.slots, next.window.slots)
+                    assertEquals(initial.window, next.window)
+                    assertEquals(1, packets.send(next))
                 }
-            }
-            try {
-                assertEquals(listOf(false), f.playbackWaveformAdmissions)
-                val bindingRevision = f.bindingRevision()
-                val diffs = f.work.diffs
-                val created = f.work.created
-                f.work.binds.clear()
-
-                f.view.submit(waiting.copy(waveformReadAllowed = true))
-                assertEquals(bindingRevision, f.bindingRevision())
-                adapter.onViewAttachedToWindow(holders[1])
-                assertTrue(f.work.binds.isEmpty())
-                assertEquals(listOf(false), f.playbackWaveformAdmissions)
-
-                adapter.onViewAttachedToWindow(holders[0])
-                assertEquals(listOf("recording:${target.id}"), f.work.binds)
-                assertEquals(listOf(false, true), f.playbackWaveformAdmissions)
-                assertEquals(diffs, f.work.diffs)
-                assertEquals(created, f.work.created)
-            } finally { holders.forEach(adapter::onViewRecycled) }
+            } finally { if (!visible) owner.restart().start().resume() }
+            if (index.reads != 0) repeatedWork += "$count recordings, visible=$visible: ${index.reads} finished-row lookups"
+            val latest = page()
+            assertEquals(percent(30 / 31f), latest.item(jobId).value)
+            assertEquals(listOfNotNull(selected), latest.summaries().filter { it.kind == "library-recording-selected" }.map { it.id })
+            assertEquals(scansBefore, scans)
+            assertEquals(1, packets.replacements)
+            assertEquals(slotCount, packets.reads)
         }
-
-    @Test fun keyedReopenRevealAttachesOffscreenControlsAndExistingCancellationStopsLaterJump() =
-        Fixture(100, true, allowPlayback = true).use { f ->
-            val host = Robolectric.buildActivity(Activity::class.java).setup()
-            try {
-                host.get().setContentView(f.view)
-                val target = f.recordings[80].copy(fileIdentity = "playing-identity")
-                f.catalog(f.recordings.map { if (it.id == target.id) target else it })
-                f.deliver(emptyList())
-                f.place()
-                assertNull(f.view.attachedRecordingAnchor(target.id))
-                val owner = InlinePlaybackRowOwner(target.id).apply { consumeInitialAutoStart() }
-                f.view.submit(f.presentation.list.copy(expandedOwner = owner, playingRecording = target))
-                val diffs = f.work.diffs
-                assertTrue(f.view.revealRecording(target.id))
-                f.place()
-                assertNotNull(f.view.attachedRecordingAnchor(target.id))
-                assertTrue("The restored controls must receive visible-owner admission",
-                    f.playbackBindings.any { it.first == target.id && it.second })
-                assertFalse("Viewport work must not renew autoplay", owner.consumeInitialAutoStart())
-                assertEquals(diffs, f.work.diffs)
-                f.view.openAtTop()
-                f.place()
-                assertNull(f.view.attachedRecordingAnchor(target.id))
-                assertTrue(f.view.revealRecording(target.id))
-                f.view.cancelPendingRecordingReveal()
-                f.place()
-                assertNull(f.view.pendingRecordingRevealId)
-                assertNull(f.view.attachedRecordingAnchor(target.id))
-            } finally { host.pause().stop().destroy() }
-        }
-
-    private class Work : LibraryListWorkObserver {
-        var diffs = 0
-        var created = 0
-        val binds = mutableListOf<String>()
-        override fun finishedEntryCreated() { created++ }
-        override fun catalogDiff() { diffs++ }
-        override fun rowBound(key: String) { binds.add(key) }
+        assertTrue(repeatedWork.joinToString("\n"), repeatedWork.isEmpty())
     }
 
-    private class Fixture(count: Int, var active: Boolean, private val allowPlayback: Boolean = false) : LifecycleOwner, AutoCloseable {
-        override val lifecycle = LifecycleRegistry(this)
-        private val context = RuntimeEnvironment.getApplication()
-        private val frames = AndroidUiFrameClock(Choreographer.getInstance())
-        private val viewScope = CoroutineScope(Dispatchers.Main.immediate + frames)
-        // Isolate synchronous controller delivery. Repository/collector/physical-operation effects
-        // are deliberately parked; these tests do not qualify flow transport or storage refresh.
-        private val ownerScope = CoroutineScope(object : CoroutineDispatcher() {
-            override fun dispatch(context: CoroutineContext, block: Runnable) = Unit
-        })
-        val recordings = List(count) { recording("row-$it") }
-        val job = PendingSave("pending", "Saving", 1_700_000_000_000L, 1000L, SavePhase.SAVING, 0f)
-        var infoId: String? = null
-        val leases = mutableListOf<LibraryInlineExpansionLease>()
-        val playbackBindings = mutableListOf<Pair<String, Boolean>>()
-        val playbackWaveformAdmissions = mutableListOf<Boolean>()
-        val leaseCloses = java.util.IdentityHashMap<LibraryInlineExpansionLease, Int>()
-        val work = Work()
-        val changes = mutableListOf<Pair<Int, Int>>()
-        var nodeRefreshes = 0
-        private var textOwner: NativePageTextAccessibilityOwner? = null
-        val view = ReverbLibraryListView(context,
-            ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context), ReverbPalette.fallback(false)),
-            viewScope, View(context), LibraryRecordingRowActions(null, null, null), object : LibraryInlineExpansionHost {
-                override fun create(context: Context, recordingId: String): LibraryInlineExpansionLease {
-                    check(allowPlayback)
-                    return createLease(playback = true)
-                }
-                override fun createInfo(context: Context, recordingId: String) = createLease(playback = false)
-            }, {}, onRowNodesChanged = {
-                nodeRefreshes++
-                textOwner?.refresh()
-            })
-        private fun createLease(playback: Boolean) = object : LibraryInlineExpansionLease {
-            override val view = View(context).apply { if (playback) minimumHeight = 80 }
-            override fun bind(recording: RecordingEntity, owner: InlinePlaybackRowOwner?, expanded: Boolean,
-                screenActive: Boolean, trimRequested: Boolean) =
-                bind(recording, owner, expanded, screenActive, trimRequested, waveformReadAllowed = true)
-            override fun bind(recording: RecordingEntity, owner: InlinePlaybackRowOwner?, expanded: Boolean,
-                screenActive: Boolean, trimRequested: Boolean, waveformReadAllowed: Boolean) {
-                if (!playback) return
-                playbackBindings.add(recording.id to (expanded && screenActive))
-                if (expanded && screenActive) playbackWaveformAdmissions.add(waveformReadAllowed)
+    @Test fun offscreenPendingHolderReturnsWithLatestProgressWithoutFinishedRebuild() = fixture(100) {
+        publish(job.copy(progress = .1f))
+        val top = page()
+        assertEquals(percent(.1f), top.item(jobId).value)
+        val packets = Packets()
+        packets.send(top)
+        val away = show(20, 30)
+        assertFalse(away.window.itemRows.containsKey(jobId))
+        assertEquals(10, away.summaries().size)
+        val entries = sections()
+        val index = screen.stored("byId")
+        val scansBefore = scans
+        val rows = away.window.slots.map { it.id }
+        packets.send(away)
+        // Known mixed row extents stand in for the renderer's measured packet.
+        val starts = IntArray(rows.size + 1) { 120 + it * 62 + (if (it > 0) 8 else 0) }
+        packets.host.measured(starts, 0, 0)
+        val y = checkNotNull(packets.host.restoreY(rows, 20, 11, false))
+        val afterMeasurement = packets.reads
+        repeat(30) { n ->
+            publish(job.copy(progress = (n + 1) / 31f))
+            val current = page()
+            assertEquals(away, current)
+            assertEquals(1, packets.send(current))
+            assertArrayEquals(intArrayOf(20, 11), packets.host.position(rows, y, false))
+            assertSame(entries, sections())
+            assertSame(index, screen.stored("byId"))
+        }
+        val returned = show(0, 10)
+        assertEquals(percent(30 / 31f), returned.item(jobId).value)
+        assertEquals(0, returned.window.itemRows.getValue(jobId))
+        assertEquals(1, packets.send(returned))
+        assertEquals(scansBefore, scans)
+        assertEquals("Scrolled progress traversed a previously measured catalog", afterMeasurement, packets.reads)
+    }
+
+    @Test fun progressPreservesScrolledAnchorAndInlineLeaseButRealChangesStillDiff() = fixture(100) {
+        val before = page()
+        val target = catalog[10]
+        val id = row(target).id
+        val at = before.window.itemRows.getValue(id)
+        show(at, at + 12)
+        menu(target, "info")
+        val info = checkNotNull(page().libraryInfo)
+        val anchor = TextView(host.activity).apply { tag = page().field("location").id }
+        host.activity.setContentView(anchor)
+        assertTrue(anchor.isAttachedToWindow)
+        info.mount(anchor)
+        idle()
+        val expanded = page()
+        assertEquals(target.id, expanded.field("location").value)
+        val packets = Packets()
+        packets.send(expanded)
+        val slots = expanded.window.slots
+        val ids = slots.map { it.id }
+        fun geometry(size: Int, detailIndex: Int) = IntArray(size + 1) {
+            100 + 60 * it + if (it > detailIndex) 240 else 0
+        }
+        packets.host.measured(geometry(slots.size, at), 0, 0)
+        val y = checkNotNull(packets.host.restoreY(ids, at, 17, false))
+        val afterMeasurement = packets.reads
+        val scansBefore = scans
+        repeat(30) { n ->
+            publish(job.copy(progress = (n + 1) / 31f))
+            val current = page()
+            assertEquals(expanded, current)
+            assertEquals(1, packets.send(current))
+            assertArrayEquals(intArrayOf(at, 17), packets.host.position(ids, y, false))
+            val live = checkNotNull(current.libraryInfo)
+            assertSame(info, live)
+            live.mount(anchor)
+            assertEquals(listOf(target), locations)
+        }
+        assertEquals(scansBefore, scans)
+        val repeatedDescriptorReads = packets.reads - afterMeasurement
+        tap(page().field("cancel").id)
+        assertNull(page().libraryInfo)
+        info.mount(anchor)
+        idle()
+        assertEquals(listOf(target), locations)
+        publish(job.copy(phase = SavePhase.FAILED, error = "Retry"))
+        assertEquals(retry, page().window.slots.first().id)
+        publish(job)
+        publish(second)
+        assertEquals(listOf(jobId, secondId), page().window.slots.take(2).map { it.id })
+        publish(second.copy(startedAtMillis = job.startedAtMillis + 1))
+        assertEquals(listOf(secondId, jobId), page().window.slots.take(2).map { it.id })
+        val old = finished()
+        val enriched = catalog.first().copy(displayName = "Enriched.wav")
+        catalog = listOf(enriched) + catalog.drop(1)
+        val beforeRefresh = scans
+        tap("library.refresh")
+        assertEquals(beforeRefresh + 1, scans)
+        val changed = finished().filterIsInstance<LibraryListItem.Recording>().first()
+        assertNotSame(old.filterIsInstance<LibraryListItem.Recording>().first(), changed)
+        assertSame(enriched, changed.recording)
+
+        DurableSaveJobs.remove(second.id)
+        val output = recording("Published")
+        catalog = listOf(output) + catalog
+        publish(job.copy(publishedRecordingId = output.id, publishedRecordingIdentity = output.fileIdentity))
+        assertFalse(finished().filterIsInstance<LibraryListItem.Recording>().any { it.recording.id == output.id })
+        assertTrue(page().window.slots.any { it.id == jobId })
+        DurableSaveJobs.remove(job.id)
+        idle()
+        val handoff = page()
+        val recordings = finished().filterIsInstance<LibraryListItem.Recording>()
+        assertFalse(handoff.window.slots.any { it.id == jobId })
+        assertEquals(101, recordings.size)
+        assertEquals(1, recordings.count { it.recording.id == output.id })
+        val newIds = handoff.window.slots.map { it.id }
+        val index = newIds.indexOf(id)
+        assertTrue(index >= 0)
+        packets.send(handoff)
+        val nextStarts = geometry(newIds.size, newIds.size)
+        val correctedY = packets.host.measured(nextStarts, 0, y) ?: y
+        assertArrayEquals(intArrayOf(index, 17), packets.host.position(newIds, correctedY, false))
+        assertEquals("Progress revisited finished descriptors for an unchanged measured anchor", 0, repeatedDescriptorReads)
+    }
+
+    @Test fun pendingStructureReusesFinishedEntriesAndInvalidatesOnlyTheBoundaryHeader() = fixture(1000, seed = false) {
+        val initial = page()
+        val entries = finished()
+        val slots = initial.window.slots
+        assertEquals(1001, slots.size)
+        assertEquals("heading", slots.first().kind)
+        val index = screen.stored("byId")
+        // Preserve the production list type here: a segmented catalog may expose its retained
+        // suffix directly to the encoder. Measure the actual bytes sent ahead of the row map.
+        val encoder = NativeLibraryWindowHost()
+        fun catalogBytes(shown: NativePage): Int {
+            encoder.publish(shown.window)
+            val bytes = encoder.packet(byteArrayOf(), shown.items)
+            encoder.presented()
+            val metadataSize = bytes.size - Int.SIZE_BYTES * shown.items.size
+            assertTrue(metadataSize > 0)
+            DataInputStream(bytes.inputStream(metadataSize, bytes.size - metadataSize)).use { rows ->
+                for (item in shown.items) assertEquals(item.id, shown.window.itemRows[item.id]?.plus(1) ?: 0, rows.readInt())
             }
-            override fun setEnvironment(environment: ReverbViewEnvironment) = Unit
-            override fun setPresentationAttached(attached: Boolean) = Unit
-            override fun closePresentation() { leaseCloses[this] = checkNotNull(leaseCloses[this]) + 1 }
-        }.also { leases.add(it); leaseCloses[it] = 0 }
-        val adapter get() = checkNotNull(view.scrollView.adapter)
-        lateinit var presentation: NativeLibraryPresentation
-        val snapshot get() = presentation.list.items as LibraryListSnapshot
-        private val owner = NativeLibraryController(context, View(context), this, ownerScope, frames, null,
-            NativeLibraryInput(false, recordings, NativeLibraryCallbacks())) {
-                presentation = it.copy(list = it.list.copy(screenActive = active, infoRecordingId = infoId))
-                view.submit(presentation.list)
+            return metadataSize
+        }
+        assertEquals(1 + Int.SIZE_BYTES + slots.size, catalogBytes(initial))
+        val scansBefore = scans
+        val gaps = mutableListOf<String>()
+        fun verify(stage: String, vararg prefix: String) {
+            val shown = page()
+            val current = shown.window.slots
+            val actual = current.dropLast(slots.size).map { it.id }
+            if (actual != prefix.toList()) gaps += "$stage prefix $actual, expected ${prefix.toList()}"
+            assertEquals(slots.map { it.id }, current.takeLast(slots.size).map { it.id })
+            val finished = finished()
+            assertEquals(entries.size, finished.size)
+            val rebuilt = entries.indices.count { entries[it] !== finished[it] }
+            val newSlots = current.takeLast(slots.size)
+            val recreated = slots.indices.count { slots[it] !== newSlots[it] }
+            if (rebuilt != 0 || recreated != 0) gaps += "$stage rebuilt $rebuilt finished entries and $recreated descriptors"
+            if (screen.stored("byId") !== index) gaps += "$stage replaced the recording lookup table"
+            val bytes = catalogBytes(shown)
+            if (bytes >= slots.size) gaps += "$stage sent $bytes catalog bytes for a prefix of ${actual.size} and an unchanged suffix of ${slots.size}"
+        }
+        publish(job)
+        verify("insert", jobId)
+        publish(job.copy(phase = SavePhase.FAILED, error = "Failure"))
+        verify("failed", retry, jobId)
+        DurableSaveJobs.recovered("Unavailable")
+        publish(job)
+        verify("recovery", recovery, retry, jobId)
+        DurableSaveJobs.recovered()
+        publish(second)
+        verify("two jobs", jobId, secondId)
+        publish(second.copy(startedAtMillis = 1001))
+        verify("reorder", secondId, jobId)
+        val scrolled = show(62, 72)
+        val anchor = scrolled.window.slots[62].id
+        assertEquals(slots[60].id, anchor)
+        DurableSaveJobs.remove(second.id)
+        DurableSaveJobs.remove(job.id)
+        idle()
+        verify("remove")
+        val returned = page().window
+        assertEquals(60, returned.first)
+        assertEquals(anchor, returned.slots[returned.first].id)
+        if (scans != scansBefore) gaps += "prefix changes started ${scans - scansBefore} extra catalog scans"
+        assertTrue(gaps.joinToString("\n"), gaps.isEmpty())
+    }
+
+    @Test fun playingOnlyChangesRefreshAffectedCachedRowsWithoutRebindingUnrelatedRows() = fixture(100, seed = false) {
+        val targets = catalog.take(3)
+        val initial = show(1, 4)
+        val ids = initial.summaries().map { it.id }
+        assertEquals(targets.map { it.displayName }, initial.summaries().map { it.label })
+        val packets = Packets()
+        packets.send(initial)
+        val scansBefore = scans
+        var prior = initial
+        for ((playing, affected) in listOf(0 to setOf(ids[0]), 1 to setOf(ids[0], ids[1]), -1 to setOf(ids[1]))) {
+            val cached = show(40, 43)
+            assertEquals(1, packets.send(cached))
+            play(targets.getOrNull(playing))
+            assertEquals(cached.items, page().items)
+            val next = show(1, 4)
+            val changed = next.summaries().filter { it != prior.item(it.id) }.map { it.id }
+            assertEquals(affected.size, changed.size)
+            assertEquals(affected, changed.toSet())
+            for ((i, id) in ids.withIndex()) {
+                val metadata = initial.item(id).value
+                val caption = if (i == playing) host.activity.getString(R.string.recording_playback_playing) + " · " + metadata else metadata
+                assertEquals(caption, next.item(id).value)
             }
-        init {
-            view.workObserver = work
-            set("saveJobsReadiness", DurableSaveJobs.Readiness(loaded = true))
-            if (recordings.isNotEmpty()) {
-                @Suppress("UNCHECKED_CAST")
-                val selected = get(owner, "selectedIds") as MutableMap<String, RecordingEntity>
-                selected[recordings[0].id] = recordings[0]
-            }
-            adapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
-                override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) {
-                    changes.add(positionStart to itemCount)
-                }
-            })
+            assertSame(initial.window.slots, next.window.slots)
+            assertEquals(1, packets.send(next))
+            prior = next
         }
-        fun set(name: String, value: Any) {
-            NativeLibraryController::class.java.getDeclaredField(name).apply { isAccessible = true }.set(owner, value)
+        assertEquals(1, packets.replacements)
+        assertEquals(initial.window.slots.size, packets.reads)
+        assertEquals(scansBefore, scans)
+    }
+
+    @Test fun waveformProofRefreshesOnlyTheExpandedCachedHolder() = fixture(100, seed = false, start = false) {
+        val target = catalog.first()
+        val proof = CompletableDeferred<List<RecordingEntity>>()
+        scanGate = proof
+        play(target)
+        start()
+        val owner = details.single()
+        owner.loadingWaveform = false
+        val waiting = show(40, 43)
+        val packets = Packets()
+        packets.send(waiting)
+        assertEquals(3, waiting.summaries().size)
+        assertTrue(owner.waveformReads.isEmpty())
+        assertNull(waiting.detailTarget)
+        assertFalse(waiting.editorsReady)
+        assertEquals(1, waiting.window.itemRows[owner.id])
+        assertTrue(waiting.window.first > 1)
+        val mounts = FrameLayout(host.activity)
+        host.activity.setContentView(mounts)
+        mounts.addView(owner.view)
+        assertTrue(owner.view.isAttachedToWindow)
+        assertTrue(owner.waveformReads.isEmpty())
+        mounts.removeView(owner.view)
+        assertFalse(owner.view.isAttachedToWindow)
+        proof.complete(catalog)
+        idle()
+        val detachedReads = owner.waveformReads.toList()
+        val unrelated = TextView(host.activity).apply { text = waiting.summaries().first().label }
+        mounts.addView(unrelated)
+        assertTrue(unrelated.isAttachedToWindow)
+        packets.send(page())
+        val readsWithOnlyNeighbor = owner.waveformReads.toList()
+        mounts.addView(owner.view)
+        idle()
+        assertTrue(owner.view.isAttachedToWindow)
+        val verified = page()
+        assertEquals(listOf(target), owner.waveformReads)
+        assertEquals(LibraryDetailMode.PLAYBACK, verified.detailTarget?.mode)
+        assertTrue(verified.editorsReady)
+        assertEquals(waiting.summaries(), verified.summaries())
+        assertSame(waiting.window.slots, verified.window.slots)
+        assertEquals(1, packets.send(verified))
+        for (first in listOf(1, 70, 1)) {
+            val current = show(first, first + 3)
+            assertSame(owner, details.single())
+            assertEquals(1, current.window.itemRows[owner.id])
+            assertEquals(listOf(target), owner.waveformReads)
+            assertEquals(1, packets.send(current))
         }
-        fun deliver(jobs: List<PendingSave>) {
-            set("pendingSaves", jobs)
-            set("pendingItemsDirty", true)
-            val outputs = pendingSaveOutputIdentities(jobs)
-            if (outputs != get(owner, "pendingOutputIdentities")) {
-                set("pendingOutputIdentities", outputs)
-                set("visibleDirty", true)
-            }
-            NativeLibraryController::class.java.getDeclaredMethod("deliver").apply { isAccessible = true }.invoke(owner)
-        }
-        fun catalog(rows: List<RecordingEntity>) {
-            NativeLibraryController::class.java.getDeclaredMethod("setRecordings", List::class.java)
-                .apply { isAccessible = true }.invoke(owner, rows)
-        }
-        fun bindTextOwner() {
-            val clips = smallthingz.ui.text.view.NativeTextSemanticsClipPolicy {
-                smallthingz.ui.text.view.NativeTextSemanticsClip.Unclipped
-            }
-            textOwner = NativeWindowTextAccessibilityOwner(view, clips).bindContent(view, clips) { true }
-        }
-        fun flushNodes() = org.robolectric.shadows.ShadowLooper.idleMainLooper()
-        @Suppress("UNCHECKED_CAST")
-        fun textLeases(): Map<View, AutoCloseable> =
-            (get(checkNotNull(textOwner), "leases") as Map<View, AutoCloseable>).toMap()
-        fun entries() = get(adapter, "entries") as List<*>
-        fun recordingsMap() = get(adapter, "recordingsById")
-        fun headerLabelTop(position: Int): Int {
-            val header = checkNotNull(view.scrollView.findViewHolderForAdapterPosition(position))
-                .itemView as ReverbLibraryHeaderView
-            return header.getChildAt(0).top
-        }
-        fun pendingTarget(): Float {
-            val holder = checkNotNull(view.scrollView.findViewHolderForAdapterPosition(0))
-            return get(checkNotNull(get(holder, "presentation")), "target") as Float
-        }
-        private fun rowUpdates() = get(view, "rowUpdates") as NativeLibraryListUpdates<*>
-        fun revision() = rowUpdates().revision
-        fun bindingRevision() = rowUpdates().bindingRevision
-        fun place() {
-            view.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY))
-            view.layout(0, 0, 400, 500)
-        }
-        fun recording(id: String) = RecordingEntity("/synthetic/$id.wav", "$id.wav", "audio/wav",
-            1_700_000_000_000L, 1000L, 32044L, "PCM", RecordingStorageType.FILE, "/synthetic")
-        override fun close() {
-            try { owner.close() } finally {
-                try {
-                    textOwner?.close()
-                    view.dispose()
-                    leases.forEach { assertEquals("Each created inline lease retires once", 1, leaseCloses[it]) }
-                } finally { ownerScope.cancel(); viewScope.cancel() }
-            }
-        }
-        companion object {
-            fun get(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name)
-                .apply { isAccessible = true }.get(target)
-        }
+        assertEquals(waiting.window.slots.size, packets.reads)
+        tap(page().field("collapse").id)
+        assertTrue(owner.closed)
+        assertFalse(page().items.any { it.id == owner.id })
+        assertTrue(starts.isEmpty())
+        assertEquals("Catalog proof admitted a read while the expanded owner was detached", emptyList<RecordingEntity>(), detachedReads)
+        assertEquals("Mounting an unrelated row admitted a waveform", emptyList<RecordingEntity>(), readsWithOnlyNeighbor)
     }
 }

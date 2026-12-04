@@ -106,6 +106,7 @@ internal class NativeHomeScreen(
         val openingSource: NativeHomeRangeSource?, var warning: ExportRange? = null) {
         var content: NativeHomeRangeContent? = null
         var preview: NativeHomeRangePreview? = null
+        var fine: NativeHomeFineSeek? = null
         var playbackWatch: Job? = null
         var editingEnd = false
         var closingInteractively = false
@@ -113,6 +114,13 @@ internal class NativeHomeScreen(
             config.channelCount, config.sampleFormat)
         lateinit var beginDuration: () -> NativeHomeDurationEdit?
         var durationEdit: NativeHomeDurationEdit? = null
+
+        fun pinnedEndpoints(): Pair<Double, Double> {
+            val available = snapshot.durationSeconds
+            val first = start.toFloat()
+            val last = end.toFloat()
+            return rangeSnapshotStartSeconds(available, first, last) to rangeSnapshotEndSeconds(available, first, last)
+        }
 
         fun durationBounds(): NativeHomeDurationBounds? {
             val available = snapshot.durationSeconds
@@ -506,15 +514,17 @@ internal class NativeHomeScreen(
             NativeItem("permission.detail", permissionMessage(missing), kind = "text"),
             NativeItem("permission.allow", text(if (needsSettings(missing)) R.string.open_settings else R.string.allow),
                 enabled = !permissionRequestPending()), nav), sheet = sheet)
-        if (preparingRange != null) return NativePage(text(R.string.export_range_title), listOf(
+        preparingRange?.let { pending -> return NativePage(text(R.string.export_range_title), listOf(
             NativeItem("range.heading", text(R.string.export_range_title), kind = "heading"),
             NativeItem("range.preparing", text(R.string.preparing_audio_selection), kind = "text"),
+            NativeItem("range.buffer", label(pending.slot), kind = "text"),
             NativeItem("draft.cancel", text(R.string.common_cancel)),
-            NativeItem("range.submit", text(R.string.export), enabled = false)), sheet = sheet)
+            NativeItem("range.submit", text(R.string.export), enabled = false)), sheet = sheet) }
         draft?.takeUnless { it.full }?.let { d ->
             val content = checkNotNull(d.content)
             val valid = validRange(d)
             val duration = d.durationBounds()
+            val fine = checkNotNull(d.fine).model(valid && d.durationEdit == null)
             return NativePage(text(R.string.export_range_title), listOf(
                 NativeItem("range.heading", text(R.string.export_range_title), kind = "heading"),
                 NativeItem("range.duration", text(R.string.range_export_duration),
@@ -526,7 +536,10 @@ internal class NativeHomeScreen(
                 NativeItem(content.id, text(R.string.export_range_title), kind = "library-range"),
                 NativeItem("range.start", text(R.string.range_start_accessibility), d.start, "edit", editorRestoreKey = content.id + ".start"),
                 NativeItem("range.end", text(R.string.range_end_accessibility), d.end, "edit", editorRestoreKey = content.id + ".end"),
+                NativeItem(content.id + ".fine-seek", text(if (fine.playing) R.string.player_pause else R.string.player_play),
+                    kind = "fine-seek", enabled = fine.enabled, fineSeek = fine),
                 NativeItem("range.preview", text(if (d.preview?.playing == true) R.string.player_pause else R.string.player_play), enabled = valid),
+                NativeItem("range.buffer", label(d.slot), kind = "text"),
                 NativeItem("draft.cancel", text(R.string.common_cancel)), NativeItem("range.submit", text(R.string.export),
                     enabled = valid)), sheet = sheet)
         }
@@ -647,15 +660,19 @@ internal class NativeHomeScreen(
             }
             "range.start", "range.end" -> draft?.let { d ->
                 if (d.durationEdit != null) return
+                d.fine?.revoke()
                 d.content?.cancelInput()
                 d.preview?.resetCursor()
                 d.editingEnd = id == "range.end"
                 d.content?.setEditingEnd(d.editingEnd)
                 if (d.editingEnd) d.end = value else d.start = value
-                if (validRange(d)) d.content?.bind(d.start.toDouble(), d.end.toDouble())
+                val start = d.start.toDoubleOrNull()
+                val end = d.end.toDoubleOrNull()
+                if (start != null && end != null) d.content?.bind(start, end)
             }
             "range.preview" -> draft?.let { d ->
                 if (d.durationEdit == null && canPlayRange(d) && validRange(d)) {
+                    d.fine?.revoke()
                     d.content?.cancelInput()
                     d.preview?.toggle(d.start.toDouble(), d.end.toDouble(), d.editingEnd)
                 }
@@ -750,13 +767,17 @@ internal class NativeHomeScreen(
         if (d.closingInteractively) return d.openingSource
         if (!canPlayRange(d)) return null
         d.closingInteractively = true
+        d.fine?.revoke()
         d.durationEdit?.finish(null)
         d.preview?.pause()
         return content.takeOverOpening()
     }
 
     internal fun cancelRangeBack(id: String) {
-        draft?.takeIf { it.content?.id == id }?.closingInteractively = false
+        draft?.takeIf { it.content?.id == id && it.closingInteractively }?.let {
+            it.closingInteractively = false
+            publish()
+        }
     }
 
     internal fun commitRangeBack(id: String): Boolean {
@@ -791,6 +812,7 @@ internal class NativeHomeScreen(
         content.admitsInput = { canPlayRange(d) && d.durationEdit == null }
         content.onTargetSelected = { editingEnd ->
             if (canPlayRange(d) && d.durationEdit == null && d.editingEnd != editingEnd) {
+                d.fine?.revoke()
                 d.editingEnd = editingEnd
                 publish()
             }
@@ -813,9 +835,23 @@ internal class NativeHomeScreen(
                     FeedbackTone.ERROR)
             })
         d.preview = preview
+        d.fine = NativeHomeFineSeek(d.snapshot.durationSeconds, preview,
+            ready = { content.fineInputReady && validRange(d) },
+            editingEnd = { d.editingEnd },
+            endpoints = d::pinnedEndpoints,
+            apply = { start, end ->
+                val (previousStart, previousEnd) = d.pinnedEndpoints()
+                if (previousStart != start) d.start = start.toString()
+                if (previousEnd != end) d.end = end.toString()
+                content.bind(start, end)
+                publish()
+            },
+            cancelMarker = content::cancelInput)
         content.onGestureStart = {
+            d.fine?.revoke()
             preview.pause()
             if (canPlayRange(d)) RecordingPlayback.pauseCurrent()
+            publish()
         }
         activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(rangeFocus)
         d.playbackWatch = activity.lifecycleScope.launch {
@@ -840,14 +876,17 @@ internal class NativeHomeScreen(
                     if (bounds.editingEnd) d.end = endpoint.toString() else d.start = endpoint.toString()
                     content.bind(d.start.toDouble(), d.end.toDouble())
                     d.preview?.resetCursor()
-                    publish()
                 } finally {
-                    if (d.durationEdit === this) d.durationEdit = null
+                    if (d.durationEdit === this) {
+                        d.durationEdit = null
+                        publish()
+                    }
                 }
             }
         }
         d.durationEdit = edit
         try {
+            d.fine?.revoke()
             content.cancelInput()
             content.onGestureStart?.invoke()
             return edit.takeIf { d.durationEdit === it && canPlayRange(d) }.also {
@@ -860,12 +899,17 @@ internal class NativeHomeScreen(
     }
 
     private fun suspendRangeInput() {
-        draft?.durationEdit?.finish(null)
-        draft?.content?.cancelInput()
-        draft?.preview?.pause()
+        val d = draft ?: return
+        d.fine?.revoke()
+        d.durationEdit?.finish(null)
+        d.content?.cancelInput()
+        d.preview?.pause()
+        publish()
     }
 
     private fun retireRangeContent(d: ExportDraft) {
+        d.fine?.revoke()
+        d.fine = null
         d.durationEdit?.finish(null)
         val content = d.content ?: return
         d.content = null

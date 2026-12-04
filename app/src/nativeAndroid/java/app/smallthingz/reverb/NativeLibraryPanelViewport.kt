@@ -62,7 +62,7 @@ internal open class NativeLibraryPanelViewport(
             toolbarId = -1
             reserved = admitsDismiss() && inBody(event.y) &&
                 nativeLibraryDismissEdge(event.x, width) &&
-                !(catalogThumb && event.x >= width - 18f * density)
+                !canStartThumbDrag(event.x, event.y)
             if (reserved) {
                 ownerId = event.getPointerId(0)
                 originY = event.y
@@ -84,7 +84,8 @@ internal open class NativeLibraryPanelViewport(
             return true
         }
         when (action) {
-            MotionEvent.ACTION_POINTER_DOWN -> if (!inBody(event.getY(i)) && toolbarId < 0) {
+            MotionEvent.ACTION_POINTER_DOWN -> if (!inBody(event.getY(i)) && toolbarId < 0 &&
+                !canStartThumbDrag(event.getX(i), event.getY(i))) {
                 cancelOwnerDown(event)
                 toolbarId = event.getPointerId(i)
                 toolbarDown = event.eventTime

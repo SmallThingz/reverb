@@ -6,6 +6,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -162,9 +163,23 @@ class NativeSettingsDropdownWindowTest {
                 centeredIndex = index
                 index >= 53 && now - centeredAt >= 150
             }
+            var beforeStep = -1
+            lateinit var previousSelection: View
             runOnDeviceMain {
+                beforeStep = index
+                previousSelection = children(panel).single { it.isSelected }
+                assertTrue(panel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null))
+            }
+            awaitUi { index == beforeStep - 1 }
+            runOnDeviceMain {
+                assertFalse(previousSelection.isSelected)
+                val selected = children(panel).single { it.isSelected }
+                assertTrue(selected.createAccessibilityNodeInfo().isSelected)
+                val anchorOrigin = IntArray(2).also(anchor::getLocationOnScreen)
+                val selectedOrigin = IntArray(2).also(selected::getLocationOnScreen)
+                assertArrayEquals("The selected row must occupy the field slot after a step", anchorOrigin, selectedOrigin)
                 // Press the settled center while the owner disables its field.
-                held = children(panel).single { it.isSelected }
+                held = selected
                 touch(MotionEvent.ACTION_DOWN, held.width / 4f, held.y + held.height / 2f)
                 val count = accepted.size
                 enabled = false

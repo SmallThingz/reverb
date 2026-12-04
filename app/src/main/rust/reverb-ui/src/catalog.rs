@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use native_ui::IRect;
 use crate::{library, scenes, window::{Item, Page, Scene, Result, WindowError}};
 
+pub(crate) enum MeasuredParts { Rename, TrimFooter }
+
 pub(crate) struct Update {
     pub kinds: Option<Vec<u8>>,
     pub rows: Vec<Option<usize>>,
@@ -33,7 +35,7 @@ impl Catalog {
     }
 
     pub fn layout(&mut self, page: &Page, scene: &mut Scene,
-        mut measure_rename: impl FnMut(i32) -> Result<(i32, i32)>) -> Result<()> {
+        trim: Option<library::TrimGeometry>, mut measure: impl FnMut(MeasuredParts, i32) -> Result<(i32, i32)>) -> Result<()> {
         let mut preamble = Page { route: page.route.clone(), title: page.title.clone(), items: Vec::new() };
         let mut indices = Vec::new();
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -73,8 +75,11 @@ impl Catalog {
                 let old_bottom = scaled(rect.bottom);
                 rect.top = scaled(rect.top) + delta;
                 rect.bottom = old_bottom + delta;
-                if item.rename_editor() {
-                    let (outline, message) = measure_rename(rect.right - rect.left)?;
+                if item.kind == "fine-seek" {
+                    // The physical drawing band is independent of editor font scaling.
+                    rect.bottom = rect.top + px(96.).min(scene.height.max(0));
+                } else if item.rename_editor() {
+                    let (outline, message) = measure(MeasuredParts::Rename, rect.right - rect.left)?;
                     rect.bottom = rect.top + outline;
                     support = Some((rect.bottom, message));
                 } else if item.rename_support() {
@@ -83,6 +88,26 @@ impl Catalog {
                     rect.bottom = top + height;
                 }
                 delta = rect.bottom - old_bottom;
+            }
+            if let Some(trim) = trim {
+                let heading = children.iter().position(|&i| page.items[i].id.ends_with(".trim-heading"));
+                if let Some(heading) = heading {
+                    let wave = children.iter().position(|&i| page.items[i].kind == "library-range");
+                    let footer = |suffix: &str| children.iter().position(|&i|
+                        page.items[i].kind == "library-trim-button" && page.items[i].id.ends_with(suffix));
+                    if let (Some(wave), Some(cancel), Some(save)) = (wave, footer(".cancel"), footer(".save")) {
+                        if wave >= cancel.min(save) { return Err(WindowError::Invalid("Invalid trim footer order")); }
+                        let width = rects[wave].right - rects[wave].left;
+                        let inset = trim.inset_for(width);
+                        rects[heading].left += inset;
+                        rects[heading].right -= inset;
+                        let parts = measure(MeasuredParts::TrimFooter, width - 2 * inset)?;
+                        if parts.0 == 0 || parts.0 == i32::MIN || parts.1 <= 0 {
+                            return Err(WindowError::Invalid("Unmeasured trim actions"));
+                        }
+                        delta += trim.place(&mut rects, wave, cancel, save, parts, px(6.));
+                    }
+                }
             }
             let extent = scaled(end) + delta;
             if extent != nominal(self.kinds[slot]) { corrections.insert(slot, extent); }

@@ -8,6 +8,8 @@ import java.lang.ref.WeakReference
 /** The screen owns each view; the window supplies only its physical bounds and current parent. */
 @Keep
 internal object NativeLibraryRangeSlots {
+    private val previewPlane = Any()
+    fun markPreview(host: FrameLayout) { host.tag = previewPlane }
     private val ranges = mutableMapOf<String, WeakReference<NativeLibraryRangeView>>()
     fun publish(id: String, view: NativeLibraryRangeView) { ranges[id] = WeakReference(view) }
     fun retire(id: String) {
@@ -17,6 +19,7 @@ internal object NativeLibraryRangeSlots {
 
     @JvmStatic
     fun mount(host: FrameLayout, id: String, x: Int, y: Int, width: Int, height: Int) {
+        if (host.tag === previewPlane) return
         val view = ranges[id]?.get() ?: return
         val bounds = FrameLayout.LayoutParams(width.coerceAtLeast(0), height.coerceAtLeast(0)).apply {
             gravity = android.view.Gravity.TOP or android.view.Gravity.LEFT

@@ -8,10 +8,14 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import androidx.activity.ComponentActivity
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CopyOnWriteArrayList
@@ -24,6 +28,18 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeHomeRangeWindowTest {
+    private fun page(content: NativeHomeRangeContent, toggle: () -> Unit = {}) = NativePage("Range Export", listOf(
+        NativeItem("range.heading", "Range Export", kind = "heading"),
+        NativeItem("range.duration", "Duration", kind = "home-duration",
+            durationWheel = NativeHomeDurationModel(7.0, 12.0) { null }),
+        NativeItem(content.id, "Waveform", kind = "library-range"),
+        NativeItem("range.start", "Start", "2", "edit", editorRestoreKey = content.id + ".start"),
+        NativeItem("range.end", "End", "9", "edit", editorRestoreKey = content.id + ".end"),
+        NativeItem(content.id + ".fine-seek", "Play", kind = "fine-seek",
+            fineSeek = NativeFineSeekModel(content.id, 12f, false, true, false, { null }, toggle)),
+        NativeItem("range.preview", "Play"), NativeItem("range.buffer", "One-shot", kind = "text"),
+        NativeItem("draft.cancel", "Cancel"), NativeItem("range.submit", "Export")))
+
     @Test fun opaqueDraftRangeRetainsItsLiveViewAcrossRelayoutAndMotionPreview() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -38,6 +54,9 @@ class NativeHomeRangeWindowTest {
         lateinit var window: NativeReverbWindow
         var opened: NativeReverbWindow? = null
         lateinit var view: NativeLibraryRangeView
+        lateinit var puck: NativeFineSeekPuck
+        lateinit var start: EditText
+        var toggles = 0
         var detaches = 0
 
         fun owner() = NativeHomeRangeContent(activity, 12.0, { pass, onBucket ->
@@ -48,14 +67,6 @@ class NativeHomeRangeWindowTest {
                 amplitude
             }.also { samples.countDown() }
         }, { start, end -> changes.add(start to end) }).also { it.bind(2.0, 9.0); owners.add(it) }
-        fun page(content: NativeHomeRangeContent) = NativePage("Range Export", listOf(
-            NativeItem("range.heading", "Range Export", kind = "heading"),
-            NativeItem("range.duration", "Duration", "7", "text"),
-            NativeItem(content.id, "Waveform", kind = "library-range"),
-            NativeItem("range.start", "Start", "2", "edit"),
-            NativeItem("range.end", "End", "9", "edit"),
-            NativeItem("range.preview", "Play"), NativeItem("draft.cancel", "Cancel"),
-            NativeItem("range.submit", "Export")))
         try {
             runOnDeviceMain {
                 val root = FrameLayout(activity)
@@ -65,7 +76,7 @@ class NativeHomeRangeWindowTest {
                 window = NativeReverbWindow(activity, frame, NativeBlobBinding(activity)) { _, _ -> true }
                 opened = window
                 window.setStarted(true)
-                window.present("home", page(owner()))
+                window.present("home", page(owner()) { toggles++ })
             }
             assertTrue("Both waveform passes must run on a mounted, measured view", samples.await(10, TimeUnit.SECONDS))
             instrumentation.waitForIdleSync()
@@ -74,14 +85,22 @@ class NativeHomeRangeWindowTest {
                 view = requireNotNull(frame.findViewWithTag<NativeLibraryRangeView>(draft.id))
                 assertTrue(view.isAttachedToWindow && view.width > 0 && view.height > px(96))
                 assertEquals(draft.id to view, window.mountedHomeRange())
-                view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                puck = requireNotNull(frame.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                start = requireNotNull(frame.findViewWithTag<EditText>("range.start"))
+                val viewport = frame.getChildAt(0) as ScrollView
+                viewport.scrollTo(0, 0)
+                val listener = object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) {}
                     override fun onViewDetachedFromWindow(v: View) { detaches++ }
-                })
+                }
+                for (leaf in listOf(view, puck, start)) leaf.addOnAttachStateChangeListener(listener)
                 val parent = view.parent
-                val picture = requireNotNull(window.motionPreview("home", page(draft)))
+                val picture = requireNotNull(window.motionPreview("home", page(draft) { error("Preview owns no input") }))
                 assertSame(parent, view.parent)
+                assertSame(parent, puck.parent)
                 assertEquals(0, detaches)
+                assertTrue(puck.performClick())
+                assertEquals(1, toggles)
 
                 // The inert picture must contain the actual range. Use an opaque foreground
                 // pixel of the live endpoint away from all controls and the group edges.
@@ -98,6 +117,18 @@ class NativeHomeRangeWindowTest {
                     requireNotNull(x) { "Expected an opaque pixel on the live endpoint" }
                     assertTrue(android.graphics.Color.red(live.getPixel(x, middle)) > 0)
                     assertEquals(live.getPixel(x, middle), preview.getPixel(view.left + x, view.top + middle))
+                    val puckImage = Bitmap.createBitmap(puck.width, puck.height, Bitmap.Config.ARGB_8888)
+                    try {
+                        puck.draw(Canvas(puckImage))
+                        val cx = puck.width / 2
+                        val cy = puck.height / 2
+                        val glyph = puckImage.getPixel(cx, cy)
+                        val disc = puckImage.getPixel(cx - px(10), cy)
+                        assertEquals(255, android.graphics.Color.alpha(glyph))
+                        assertNotEquals(glyph, disc)
+                        assertEquals(glyph, preview.getPixel(puck.left + cx, puck.top + cy))
+                        assertEquals(disc, preview.getPixel(puck.left + cx - px(10), puck.top + cy))
+                    } finally { puckImage.recycle() }
                 } finally { live.recycle(); preview.recycle() }
 
                 frame.layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -110,16 +141,22 @@ class NativeHomeRangeWindowTest {
                 assertEquals(0, detaches)
                 assertTrue(view.width < px(230) && view.height >= px(96))
                 val viewport = frame.getChildAt(0) as ScrollView
+                viewport.scrollTo(0, 0)
+                assertEquals(px(42), view.top)
+                assertEquals(viewport.height, view.height)
                 assertTrue("Controls must remain reachable in a short viewport", viewport.canScrollVertically(1))
-                val export = ArrayList<View>().also {
-                    frame.findViewsWithText(it, "Export", View.FIND_VIEWS_WITH_TEXT)
-                }.filterIsInstance<android.widget.Button>().single()
-                val buttonRect = Rect(0, 0, export.width, export.height)
-                export.requestRectangleOnScreen(buttonRect, true)
-                export.getDrawingRect(buttonRect)
-                viewport.offsetDescendantRectToMyCoords(export, buttonRect)
-                assertTrue(viewport.scrollY > 0 && buttonRect.top >= viewport.scrollY &&
-                    buttonRect.bottom <= viewport.scrollY + viewport.height)
+                val export = requireNotNull(frame.findViewWithTag<Button>("range.submit"))
+                assertNull(viewport.findViewWithTag<View>("range.submit"))
+                val fixed = Rect()
+                assertTrue(export.getGlobalVisibleRect(fixed))
+                viewport.scrollTo(0, viewport.getChildAt(0).height)
+                assertTrue(viewport.scrollY > 0)
+                val afterScroll = Rect()
+                assertTrue(export.getGlobalVisibleRect(afterScroll))
+                assertEquals(fixed, afterScroll)
+                assertSame(puck, frame.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                assertSame(start, frame.findViewWithTag<EditText>("range.start"))
+                assertNull(frame.findViewWithTag<View>("range.duration"))
                 for (id in listOf("range.start", "range.end")) {
                     val edit = requireNotNull(frame.findViewWithTag<EditText>(id))
                     assertTrue(edit.isFocusable && edit.createAccessibilityNodeInfo().isEditable)
@@ -137,6 +174,10 @@ class NativeHomeRangeWindowTest {
 
                 window.present("home", NativePage("Home", emptyList()))
                 assertNull(view.parent)
+                assertNull(puck.parent)
+                assertFalse(puck.performClick())
+                assertNull(frame.findViewWithTag<View>("range.submit"))
+                assertFalse(export.isEnabled)
                 assertNull(window.mountedHomeRange())
                 assertFalse(view.performAccessibilityAction(android.R.id.accessibilityActionSetProgress, value))
                 window.present("home", page(draft))
@@ -158,6 +199,155 @@ class NativeHomeRangeWindowTest {
                     owners.forEach { it.close() }
                     activity.finish()
                 }
+            }
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 30)
+    fun measuredBodyAndFixedFooterFollowImeInsetsAcrossWheelThreshold() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        val density = activity.resources.displayMetrics.density
+        fun dp(n: Int) = (n * density).roundToInt()
+        val threshold = kotlin.math.ceil(390.0 * density).toInt()
+        lateinit var host: NativeWindowInsetsFrame
+        lateinit var window: NativeReverbWindow
+        lateinit var draft: NativeHomeRangeContent
+        lateinit var start: EditText
+        lateinit var wave: NativeLibraryRangeView
+        lateinit var puck: NativeFineSeekPuck
+        lateinit var fixed: Button
+        var opened: NativeReverbWindow? = null
+        var owner: NativeHomeRangeContent? = null
+        val actions = mutableListOf<String>()
+
+        fun resize(body: Int) {
+            runOnDeviceMain {
+                val ime = host.height - body - dp(70) - dp(18)
+                val type = WindowInsetsCompat.Type.ime()
+                ViewCompat.dispatchApplyWindowInsets(host, WindowInsetsCompat.Builder()
+                    .setInsets(type, Insets.of(0, 0, 0, ime)).setVisible(type, ime > 0).build())
+                assertEquals(ime, host.paddingBottom)
+            }
+            instrumentation.waitForIdleSync()
+        }
+        fun assertFooter(body: Int) {
+            val viewport = host.getChildAt(0) as ScrollView
+            val footer = requireNotNull(host.findViewWithTag<View>("range.footer"))
+            assertEquals(body, viewport.height)
+            assertEquals(viewport.bottom, footer.top)
+            assertEquals(host.height - host.paddingBottom, footer.bottom)
+            assertEquals(dp(70) + dp(18), footer.height)
+            assertNull(viewport.findViewWithTag<View>("draft.cancel"))
+            assertNull(viewport.findViewWithTag<View>("range.submit"))
+            val close = requireNotNull(host.findViewWithTag<Button>("draft.cancel"))
+            val export = requireNotNull(host.findViewWithTag<Button>("range.submit"))
+            assertEquals(dp(50), close.height)
+            assertEquals(close.top, export.top)
+            assertTrue(kotlin.math.abs(dp(70) - close.height - close.top * 2) <= 1)
+            assertEquals("One-shot", host.findViewWithTag<android.widget.TextView>("range.buffer").text.toString())
+        }
+
+        try {
+            runOnDeviceMain {
+                val root = FrameLayout(activity)
+                host = NativeWindowInsetsFrame(activity)
+                root.addView(host, FrameLayout.LayoutParams(dp(320), dp(720)))
+                activity.setContentView(root)
+                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { id, _ -> actions.add(id) }
+                opened = window
+                window.setStarted(true)
+                window.present("home", NativePage("Range Export", listOf(
+                    NativeItem("range.preparing", "Preparing", kind = "text"),
+                    NativeItem("range.buffer", "One-shot", kind = "text"), NativeItem("draft.cancel", "Cancel"),
+                    NativeItem("range.submit", "Export", enabled = false))))
+            }
+            instrumentation.waitForIdleSync()
+            resize(dp(594))
+            runOnDeviceMain {
+                assertFooter(dp(594))
+                assertTrue(host.findViewWithTag<Button>("draft.cancel").isEnabled)
+                assertFalse(host.findViewWithTag<Button>("range.submit").isEnabled)
+                assertNull(host.findViewWithTag<View>("range.duration"))
+                draft = NativeHomeRangeContent(activity, 12.0, { pass, _ -> FloatArray(pass.bucketCount) }, { _, _ -> })
+                owner = draft
+                window.present("home", page(draft))
+            }
+            instrumentation.waitForIdleSync()
+            runOnDeviceMain {
+                assertFooter(dp(594))
+                wave = requireNotNull(host.findViewWithTag<NativeLibraryRangeView>(draft.id))
+                puck = requireNotNull(host.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                start = requireNotNull(host.findViewWithTag<EditText>("range.start"))
+                fixed = requireNotNull(host.findViewWithTag<Button>("range.submit"))
+                val wheel = requireNotNull(host.findViewWithTag<NativeHomeDurationWheel>("range.duration"))
+                assertEquals(dp(160), wheel.height)
+                assertEquals(dp(24), wheel.left)
+                assertEquals(host.width - dp(24), wheel.right)
+                assertEquals(dp(146), wave.height)
+                assertEquals(dp(12), wave.left)
+                assertEquals(wheel.bottom + dp(4) + dp(42), wave.top)
+                assertEquals(dp(132), puck.height)
+                assertEquals(0, puck.left)
+                assertEquals(host.width, puck.right)
+                assertEquals(wheel.bottom + dp(4) + dp(250) + dp(8), puck.top)
+                assertNull(host.findViewWithTag<View>("range.preview"))
+                assertTrue(start.requestFocusFromTouch())
+                start.setSelection(0, 1)
+            }
+
+            resize(threshold - 1)
+            runOnDeviceMain {
+                assertFooter(threshold - 1)
+                assertSame(start, host.findViewWithTag<EditText>("range.start"))
+                assertTrue(start.isFocused)
+                assertEquals(0, start.selectionStart)
+                assertEquals(1, start.selectionEnd)
+                assertNull(host.findViewWithTag<View>("range.duration"))
+                assertSame(puck, host.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                assertEquals(dp(120), puck.height)
+                assertEquals(wave.top - dp(42) + dp(232) + dp(2), puck.top)
+                assertSame(wave, window.mountedHomeRange()?.second)
+                assertSame(fixed, host.findViewWithTag<Button>("range.submit"))
+            }
+
+            resize(threshold)
+            runOnDeviceMain {
+                assertFooter(threshold)
+                assertEquals(dp(160), host.findViewWithTag<NativeHomeDurationWheel>("range.duration").height)
+                assertSame(puck, host.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                assertEquals(0, puck.height)
+                assertFalse(puck.isShown)
+                assertTrue(host.findViewWithTag<Button>("range.preview").isShown)
+                assertTrue(start.isFocused)
+                assertEquals(1, start.selectionEnd)
+                host.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+
+            resize(dp(300))
+            runOnDeviceMain {
+                assertFooter(dp(300))
+                assertSame(puck, host.findViewWithTag<NativeFineSeekPuck>(draft.id + ".fine-seek"))
+                assertTrue(puck.isShown)
+                assertEquals(dp(300) - dp(232) - dp(2), puck.height)
+                assertNull(host.findViewWithTag<View>("range.preview"))
+                assertTrue(host.findViewWithTag<Button>("draft.cancel").left > fixed.left)
+                assertTrue(fixed.performClick())
+                assertEquals(listOf("range.submit"), actions)
+            }
+            resize(dp(594))
+            runOnDeviceMain {
+                assertEquals(dp(132), puck.height)
+                assertSame(start, host.findViewWithTag<EditText>("range.start"))
+                assertTrue(start.isFocused)
+                assertEquals(0, start.selectionStart)
+                assertEquals(1, start.selectionEnd)
+            }
+        } finally {
+            runOnDeviceMain {
+                try { opened?.close() } finally { owner?.close(); activity.finish() }
             }
         }
     }

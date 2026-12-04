@@ -1,111 +1,155 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
-import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Rect
+import android.os.Looper
+import android.view.Gravity
 import android.view.View
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import app.smallthingz.reverb.NativeBlobBinding
+import app.smallthingz.reverb.NativeItem
+import app.smallthingz.reverb.NativePage
+import app.smallthingz.reverb.NativeReverbWindow
+import app.smallthingz.reverb.NativeCaptureControlStyle
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import smallthingz.ui.components.NativeBufferSegmentStyle
-import smallthingz.ui.components.NativeCaptureControlSurface
-import smallthingz.ui.components.NativeCaptureControlsStyle
-import smallthingz.ui.components.NativeColorScheme
-import smallthingz.ui.input.phase.NativeViewPointerHitLayout
+import org.robolectric.annotation.LooperMode
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeCaptureControlSurfaceLayoutTest {
-    @Test fun defaultRowsPreserveFractionalDensityAndConstrainedRtlPlacement() {
-        val surface = CaptureSurface(RuntimeEnvironment.getApplication())
-        surface.bind(1.1f)
-        surface.place(350, 150)
-
-        assertEquals(282, surface.width)
-        assertEquals(123, surface.height)
-        assertEquals(listOf(Rect(15, 15, 138, 44), Rect(145, 15, 267, 44)), surface.segments.map(View::bounds))
+    @Test @Config(qualifiers = "176dpi")
+    fun defaultRowsPreserveFractionalDensityAndConstrainedRtlPlacement() = mounted { surface ->
+        assertEquals(1.1f, surface.frame.resources.displayMetrics.density, .0001f)
+        surface.place(350)
+        surface.measureSelectors()
+        surface.assertSize(282, 123)
+        assertEquals(listOf(Rect(15, 15, 138, 44), Rect(145, 15, 267, 44)), surface.selectorBounds())
         assertEquals(listOf(Rect(9, 55, 68, 114), Rect(77, 55, 136, 114),
-            Rect(145, 55, 204, 114), Rect(213, 55, 272, 114)), surface.actions.map(View::bounds))
+            Rect(145, 55, 204, 114), Rect(213, 55, 272, 114)), surface.actionBounds())
 
-        surface.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        surface.place(200, 150)
-
-        assertEquals(200, surface.width)
-        assertEquals(View.LAYOUT_DIRECTION_RTL, surface.layoutDirection)
-        // Narrow rows share the available width instead of starving later controls.
-        // Selector gaps leave 179px (90/89); action gaps yield so all four retain 50px.
-        assertEquals(listOf(Rect(103, 15, 193, 44), Rect(7, 15, 96, 44)), surface.segments.map(View::bounds))
+        surface.frame.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        surface.place(200)
+        assertEquals(View.LAYOUT_DIRECTION_RTL, surface.frame.layoutDirection)
+        surface.assertSize(200, 123)
+        assertEquals(listOf(Rect(103, 15, 193, 44), Rect(7, 15, 96, 44)), surface.selectorBounds())
         assertEquals(listOf(Rect(150, 55, 200, 114), Rect(100, 55, 150, 114),
-            Rect(50, 55, 100, 114), Rect(0, 55, 50, 114)), surface.actions.map(View::bounds))
+            Rect(50, 55, 100, 114), Rect(0, 55, 50, 114)), surface.actionBounds())
     }
 
-    @Test fun appearanceRebindRelayoutsTheSameChildrenAndPreservesTheirAction() {
-        val surface = CaptureSurface(RuntimeEnvironment.getApplication())
-        val segment = surface.segments.first()
-        val action = surface.actions.first()
-        var clicks = 0
-        action.setOnClickListener { clicks++ }
-        surface.bind(1.25f)
-        surface.place(350, 150)
+    @Test @Config(qualifiers = "200dpi")
+    fun appearanceRebindRelayoutsTheSameChildrenAndPreservesTheirAction() = mounted { surface ->
+        assertEquals(1.25f, surface.frame.resources.displayMetrics.density, .0001f)
+        surface.place(350)
+        surface.measureSelectors()
+        val selectors = surface.selectors
+        val actions = surface.actions
+        val action = actions.first()
         assertTrue(action.performClick())
+        assertEquals(listOf("home.full.one"), surface.dispatched)
 
-        val style = NativeCaptureControlsStyle.Default.copy(
-            widthDp = 240, heightDp = 100, selectorWidthDp = 200, selectorHeightDp = 48,
-            selectorSpacingDp = 4, actionHeightDp = 60, actionSpacingDp = 5, actionSizeDp = 40,
+        surface.window.captureControlStyle = NativeCaptureControlStyle(
+            preferredWidthDp = 240, preferredHeightDp = 100, selectorWidthDp = 200, selectorHeightDp = 48,
+            selectorSpacingDp = 4, segmentWidthDp = 96, actionHeightDp = 60, actionSpacingDp = 5, actionSizeDp = 40,
         )
-        surface.bind(1.25f, style, NativeBufferSegmentStyle(preferredWidthDp = 96))
-        surface.place(350, 150)
-
-        assertEquals(300, surface.width)
-        assertEquals(125, surface.height)
-        assertSame(segment, surface.placedChild(0))
-        assertSame(action, surface.placedChild(2))
-        assertEquals(listOf(Rect(30, 16, 150, 45), Rect(155, 16, 270, 45)), surface.segments.map(View::bounds))
+        surface.settle()
+        surface.assertSize(300, 125)
+        selectors.zip(surface.selectors).forEach { (before, after) -> assertSame(before, after) }
+        actions.zip(surface.actions).forEach { (before, after) -> assertSame(before, after) }
+        assertEquals(listOf(Rect(30, 16, 150, 45), Rect(155, 16, 270, 45)), surface.selectorBounds())
         assertEquals(listOf(Rect(6, 63, 56, 113), Rect(62, 63, 112, 113),
-            Rect(118, 63, 168, 113), Rect(174, 63, 224, 113)), surface.actions.map(View::bounds))
+            Rect(118, 63, 168, 113), Rect(174, 63, 224, 113)), surface.actionBounds())
         assertTrue(action.performClick())
-        assertEquals(2, clicks)
+        assertEquals(listOf("home.full.one", "home.full.one"), surface.dispatched)
     }
 
-    private class CaptureSurface(context: Context) : NativeCaptureControlSurface(context) {
-        val segments = List(2) {
-            object : View(context) {
-                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                    setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), resolveSize(29, heightMeasureSpec))
-                }
+    private fun mounted(check: (CaptureSurface) -> Unit) {
+        val app = RuntimeEnvironment.getApplication() as Application
+        val originalFlags = app.applicationInfo.flags
+        app.applicationInfo.flags = originalFlags or ApplicationInfo.FLAG_SUPPORTS_RTL
+        try {
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+            try {
+                CaptureSurface(controller.get()).use(check)
+            } finally {
+                controller.pause().stop().destroy()
             }
+        } finally {
+            app.applicationInfo.flags = originalFlags
         }
-        val actions = List(4) { View(context) }
-        private val palette = NativeColorScheme.fallback(false)
+    }
+
+    private class CaptureSurface(activity: ComponentActivity) : AutoCloseable {
+        val frame = FrameLayout(activity)
+        val dispatched = mutableListOf<String>()
+        val window = NativeReverbWindow(activity, frame, NativeBlobBinding(activity)) { id, _ ->
+            dispatched.add(id)
+        }
+        private val outer = FrameLayout(activity)
+        private val selectorIds = listOf("home.select.one", "home.select.loop")
+        private val actionIds = listOf("home.full.one", "home.range.one", "home.clear.one", "nav:library")
+        val selectors get() = selectorIds.map { requireNotNull(frame.findViewWithTag<TextView>(it)) }
+        val actions get() = actionIds.map { requireNotNull(frame.findViewWithTag<View>(it)) }
+        private val page = NativePage("Home", listOf(NativeItem("home.capture.one", "Capture", kind = "blob")) +
+            selectorIds.map { NativeItem(it, it, kind = "choice") } +
+            actionIds.map { NativeItem(it, it) })
 
         init {
-            layoutDirection = LAYOUT_DIRECTION_LTR
-            addControlRows(segments, actions)
+            outer.addView(frame, FrameLayout.LayoutParams(350, 350, Gravity.LEFT or Gravity.TOP))
+            activity.setContentView(outer)
+            frame.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            window.setStarted(true)
+            window.present("home", page)
         }
 
-        override fun childHitLayouts(): List<NativeViewPointerHitLayout> = emptyList()
-
-        fun bind(
-            density: Float,
-            style: NativeCaptureControlsStyle = NativeCaptureControlsStyle.Default,
-            segmentStyle: NativeBufferSegmentStyle = NativeBufferSegmentStyle(),
-        ) = bindSurface(palette, density, style, segmentStyle)
-
-        fun place(maxWidth: Int, maxHeight: Int) {
-            measure(MeasureSpec.makeMeasureSpec(maxWidth, MeasureSpec.AT_MOST),
-                MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
-            layout(0, 0, measuredWidth, measuredHeight)
+        fun place(width: Int) {
+            frame.layoutParams = FrameLayout.LayoutParams(width, 350, Gravity.LEFT or Gravity.TOP)
+            settle()
         }
 
-        fun placedChild(index: Int): View = content.getChildAt(index)
+        fun measureSelectors() {
+            // Use the actual TextViews' preferred height under Android AT_MOST measurement.
+            selectors.forEach { it.setHeight(29) }
+            settle()
+        }
+
+        fun settle() {
+            val width = frame.layoutParams.width
+            repeat(4) {
+                val exact = View.MeasureSpec.EXACTLY
+                frame.measure(View.MeasureSpec.makeMeasureSpec(width, exact), View.MeasureSpec.makeMeasureSpec(350, exact))
+                frame.layout(0, 0, width, 350)
+                shadowOf(Looper.getMainLooper()).idleFor(17, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        private val bounds: Rect get() = requireNotNull(window.captureControlBounds)
+        fun assertSize(width: Int, height: Int) {
+            assertEquals(width, bounds.width())
+            assertEquals(height, bounds.height())
+        }
+
+        private fun relative(view: View): Rect = Rect(0, 0, view.width, view.height).also {
+            frame.offsetDescendantRectToMyCoords(view, it)
+            val origin = bounds
+            it.offset(-origin.left, -origin.top)
+        }
+
+        fun selectorBounds() = selectors.map(::relative)
+        fun actionBounds() = actions.map(::relative)
+        override fun close() = window.close()
     }
 }
-
-private fun View.bounds() = Rect(left, top, right, bottom)

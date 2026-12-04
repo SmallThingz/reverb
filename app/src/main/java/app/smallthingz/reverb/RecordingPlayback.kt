@@ -64,6 +64,7 @@ internal object RecordingPlayback {
 
     internal fun takeStart(token: Long): Start? = pending?.takeIf { it.token == token }?.also { pending = null }
     internal fun hasPendingStart(): Boolean = pending != null
+    internal val startRequestRevision: Long get() = nextRequest
     internal fun cancelPendingStartFor(owner: RecordingPlaybackService) {
         val request = pending ?: return
         if (service === owner && owner.ownsRecording(request.recording)) pending = null

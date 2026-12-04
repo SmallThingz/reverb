@@ -14,7 +14,8 @@ internal class NativeDropdownDeviceFixture(override val activity: ComponentActiv
     val surface = FrameLayout(activity)
     val content: FrameLayout
     val screen = NativeSettingsScreen(this)
-    private val renderer: NativeReverbWindow
+    val renderer: NativeReverbWindow
+    private var publishedSheet: NativeConfirmationSheet? = null
     private var active = true
     override val isCurrentRoute get() = active
     val actions = mutableListOf<Pair<String, String>>()
@@ -23,16 +24,26 @@ internal class NativeDropdownDeviceFixture(override val activity: ComponentActiv
     init {
         activity.setContentView(surface)
         content = activity.findViewById(android.R.id.content)
-        renderer = NativeReverbWindow(activity, surface, NativeBlobBinding(activity)) { id, key ->
-            actions += id to key
-            screen.action(id, key)
-            true
-        }
+        renderer = NativeReverbWindow(activity, surface, NativeBlobBinding(activity), onAction = ::dispatch)
         renderer.setStarted(true)
     }
 
+    private fun dispatch(id: String, key: String): Boolean {
+        publishedSheet?.let {
+            if (!it.admits(id) || !renderer.consumeConfirmationAction(id)) return false
+            publishedSheet = null
+        }
+        actions += id to key
+        screen.action(id, key)
+        return true
+    }
+
     override fun invalidate() {
-        if (active) renderer.present("settings", presentation(screen.page()))
+        if (active) {
+            val page = presentation(screen.page())
+            publishedSheet = page.sheet
+            renderer.present("settings", page)
+        }
     }
     override fun navigate(route: String) = error("Unexpected navigation to $route")
     override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")

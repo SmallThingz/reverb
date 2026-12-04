@@ -1,5 +1,31 @@
 //! Compact topic and occurrence rows within each local event day.
 use native_ui::IRect;
+use crate::window::{Item, Page, Scene, Result, WindowError};
+
+pub(crate) fn detail_text(item: &Item) -> bool {
+    item.kind == "text" && item.id.starts_with("detail.")
+}
+
+/// Android measured the styled detail children at their final widths. At this point scene
+/// coordinates already include font scaling, so apply these physical heights directly.
+pub(crate) fn fit_detail_heights(page: &Page, scene: &mut Scene, heights: &[i32]) -> Result<()> {
+    if heights.len() != page.items.iter().filter(|item| detail_text(item)).count() ||
+        heights.iter().any(|height| *height < 0) {
+        return Err(WindowError::Invalid("Invalid Incidents detail measurements"));
+    }
+    let mut heights = heights.iter();
+    let mut offset = 0;
+    for (index, bounds) in &mut scene.placements {
+        bounds.top += offset;
+        bounds.bottom += offset;
+        if detail_text(&page.items[*index]) {
+            let bottom = bounds.top + heights.next().expect("one height per detail");
+            offset += bottom - bounds.bottom;
+            bounds.bottom = bottom;
+        }
+    }
+    Ok(())
+}
 
 pub fn layout<'a>(
     items: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -36,7 +62,8 @@ pub fn layout<'a>(
                 (20 + 22 * lines as i32).max(48)
             }
             "row" => 56,
-            "detail" => 96,
+            "detail" if kind == "text" => 24, // Provisional until the mounted TextView is measured.
+            "detail" => 96, // Existing Close action.
             _ if kind == "text" => 64,
             _ => 52,
         };

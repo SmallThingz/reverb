@@ -67,7 +67,16 @@ class HomeClearServiceShadow {
 }
 
 abstract class HomeRecorderFixture {
-    internal val controller = Robolectric.buildActivity(HomeClearBindingActivity::class.java).setup()
+    internal val controller = run {
+        // setup() registers the decor. Legacy graphics needs ADD_FLAG_APP_VISIBLE at that point.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        try {
+            Robolectric.buildActivity(HomeClearBindingActivity::class.java).setup()
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
+    }
     internal val activity = controller.get()
     internal val blob = NativeBlobBinding(activity)
     internal var onInvalidated: () -> Unit = {}

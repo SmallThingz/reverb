@@ -22,33 +22,69 @@ class NativeLibraryAnchoredMenuAdmissionTest {
         val page = f.page()
         val request = checkNotNull(page.libraryRenameFocus)
         assertEquals(page.items.single { it.id.endsWith(".name-edit") }.id, request.fieldId)
-        assertFalse(request.consume())
+        assertFalse(request.tryAcquire { error("Caller lacks focus") })
         assertSame(request, f.page().libraryRenameFocus)
         f.owner.windowFocusChanged(true)
         f.idle()
-        assertTrue(request.consume())
-        assertFalse(request.consume())
+        assertFalse(request.tryAcquire { false })
+        assertSame(request, f.page().libraryRenameFocus)
+        assertTrue(request.tryAcquire {
+            assertFalse(request.tryAcquire { error("Reentrant acquisition") })
+            true
+        })
+        assertFalse(request.tryAcquire { error("Already acquired") })
         assertNull(f.page().libraryRenameFocus)
 
         assertTrue(f.screen.back())
         f.menu(f.a, "rename")
         val reopened = checkNotNull(f.page().libraryRenameFocus)
         assertNotSame(request, reopened)
-        assertFalse(request.consume())
+        assertFalse(request.tryAcquire { error("Retired session") })
         f.screen.stop()
         f.start()
-        assertFalse(reopened.consume())
+        assertFalse(reopened.tryAcquire { error("Restored session") })
         assertNull(f.page().libraryRenameFocus)
         assertTrue(f.page().items.any { it.id.endsWith(".name-edit") })
     }
 
-    @Test fun expandedPlayerRenameDoesNotRequestTheKeyboard() = LibraryScreenFixture().use { f ->
+    @Test fun acquiringFocusCannotSpendAReplacementRenameRequest() = LibraryScreenFixture().use { f ->
+        f.start()
+        f.menu(f.a, "rename")
+        val original = checkNotNull(f.page().libraryRenameFocus)
+        assertFalse(original.tryAcquire {
+            assertTrue(f.screen.back())
+            f.menu(f.a, "rename")
+            true
+        })
+        val replacement = checkNotNull(f.page().libraryRenameFocus)
+        assertNotSame(original, replacement)
+        assertTrue(replacement.tryAcquire { true })
+    }
+
+    @Test fun onlyTheCurrentExpandedRenamePressCanAcquireFocus() = LibraryScreenFixture().use { f ->
         f.transport.value = RecordingPlaybackState(recording = f.a, playing = true, generation = 1)
         f.start()
-        f.tap(f.page().items.single { it.id.endsWith(".rename") }.id)
+        val first = f.details.single()
+        val oldRename = f.page().items.single { it.id.endsWith(".rename") }.id
+        assertTrue(f.screen.back())
+        var delivered = false
+        f.screen.openSavedRecording(RecordingPlaybackRequest("reopen", f.a.id, f.a.storageType, f.a.fileIdentity)) {
+            delivered = true
+        }
+        f.idle()
+        assertTrue(delivered)
+        assertNotSame(first, f.details.last())
+        f.screen.action(oldRename, "")
+        val player = f.page()
+        assertNull(player.libraryRenameFocus)
+        f.tap(player.items.single { it.id.endsWith(".rename") }.id)
         val page = f.page()
-        assertTrue(page.items.any { it.id.endsWith(".name-edit") })
-        assertNull(page.libraryRenameFocus)
+        val request = checkNotNull(page.libraryRenameFocus)
+        assertEquals(page.items.single { it.id.endsWith(".name-edit") }.id, request.fieldId)
+        assertSame(request, f.page().libraryRenameFocus)
+        assertTrue(request.tryAcquire { true })
+        assertFalse(request.tryAcquire { error("Already acquired") })
+        assertNull(f.page().libraryRenameFocus)
     }
 
     @Test fun heldRecordingRejectsPreviouslyEnabledActionAndKeepsOutsideDismissal() = LibraryScreenFixture().use { f ->

@@ -54,6 +54,10 @@ internal class NativeWindowInsetsFrame(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w == 0 || h == 0) {
+            pageMaterial = null
+            statusMaterial = null
+        }
         updateBounds()
     }
 

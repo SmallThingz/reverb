@@ -16,6 +16,28 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeHomeRangeInputTest {
+    @Test fun collapsedTextSeedsTheMarkerWithoutCommittingUntilAnExplicitAction() = runOnDeviceMain {
+        val view = View(InstrumentationRegistry.getInstrumentation().targetContext)
+        val duration = 16_777_216.25
+        val changes = mutableListOf<Pair<Double, Double>>()
+        val input = NativeHomeRangeInput(view, duration, { true }, {}, { _, _ -> }, {},
+            { _, _ -> }, { start, end -> changes += start to end })
+        try {
+            fun setProgress(seconds: Float) = view.performAccessibilityAction(
+                android.R.id.accessibilityActionSetProgress,
+                Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, seconds) })
+            input.bind(0.0, 0.0)
+            assertTrue(changes.isEmpty())
+            assertTrue(setProgress(0f))
+            assertEquals(0.0 to .05f.toDouble(), changes.single())
+            input.setEditingEnd(true)
+            input.bind(duration, duration)
+            assertEquals(1, changes.size)
+            assertTrue(setProgress(duration.toFloat()))
+            assertEquals(Math.nextDown(duration.toFloat()).toDouble() to duration, changes.last())
+        } finally { input.close() }
+    }
+
     @Test fun relativeEndpointStepsRetainOnlyAdmittedSubFloatMotion() = runOnDeviceMain {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val view = View(context)

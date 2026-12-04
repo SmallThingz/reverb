@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
@@ -17,6 +18,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import kotlin.math.roundToInt
+import org.smallthingz.ui.NativeSurfaceMaterial
 
 /** Sample the published screen, including controls above the decoration plane. */
 @RunWith(AndroidJUnit4::class)
@@ -63,7 +65,7 @@ class NativeSettingsForegroundWindowTest {
         } finally { bitmap.recycle() }
     }
 
-    private fun checkGrain(scene: View, target: View, patch: Rect, ink: Int? = null): IntArray {
+    private fun checkGrain(scene: View, target: View, patch: Rect, ink: Int? = null, expectedFill: Int? = null): IntArray {
         val material = target.background as? LayerDrawable ?: error("Missing layered foreground on ${target.javaClass.name}")
         val grain = (0 until material.numberOfLayers).map { material.getDrawable(it) }
             .filterIsInstance<ShapeDrawable>().single { it.paint.shader != null }
@@ -72,6 +74,7 @@ class NativeSettingsForegroundWindowTest {
         val actual = pixels(scene, patch)
         val flat = try { grain.paint.alpha = 0; pixels(scene, patch) } finally { grain.paint.alpha = alpha }
         assertEquals("Patch must contain only the target fill when its grain is removed", 1, flat.toSet().size)
+        if (expectedFill != null) assertEquals("Released calibration fill", expectedFill, flat.first())
         val base = material.getDrawable(0) as GradientDrawable
         assertEquals(requireNotNull(base.color).defaultColor, flat.first())
         assertTrue("The actual control plane must reveal this material", actual.indices.count { actual[it] != flat[it] } > actual.size / 20)
@@ -80,11 +83,11 @@ class NativeSettingsForegroundWindowTest {
         return actual
     }
 
-    private fun NativeDropdownDeviceFixture.roundTrip(ready: () -> Boolean, sample: () -> IntArray) {
+    private fun NativeDropdownDeviceFixture.roundTrip(ready: () -> Boolean, sample: (Boolean) -> IntArray) {
         val samples = mutableListOf<IntArray>()
         for (dark in listOf(true, false, true)) {
             theme(dark, ready)
-            runOnDeviceMain { samples += sample() }
+            runOnDeviceMain { samples += sample(dark) }
         }
         assertFalse(samples[0].contentEquals(samples[1]))
         assertArrayEquals(samples[0], samples[2])
@@ -138,16 +141,75 @@ class NativeSettingsForegroundWindowTest {
             await("silence toggle") { screen.page().items.any { it.id == "silence" && it.enabled } }
             runOnDeviceMain { if (!item("silence").checked) screen.action("silence", "") }
             fun button() = descendants(surface).filterIsInstance<NativeCalibrationPressButton>().single()
-            roundTrip({ descendants(surface).filterIsInstance<NativeCalibrationPressButton>().any { it.width > 0 && it.isEnabled } }) {
+            roundTrip({ descendants(surface).filterIsInstance<NativeCalibrationPressButton>().any { it.width > 0 && it.isEnabled } }) { dark ->
                 val button = button()
                 assertFalse(settingsOwner.calibration.running)
                 val x = (8 * button.resources.displayMetrics.density).roundToInt()
                 val y = button.height / 2
                 // Render the button alone. A textured backdrop cannot satisfy this assertion.
-                val result = checkGrain(button, button, Rect(x, y - 8, x + 3, y + 8), button.currentTextColor)
+                val primary = NativeSurfaceMaterial.color(activity, dark, NativeSurfaceMaterial.FILLED_FILL)
+                val field = NativeSurfaceMaterial.color(activity, dark, NativeSurfaceMaterial.NEUTRAL_FILL)
+                // Released CalibrationAppearance.actionOpacity is .12, packed into sRGB alpha.
+                val opacity = (.12f * 255).roundToInt() / 255f
+                fun channel(top: Int, bottom: Int) = (bottom + (top - bottom) * opacity).roundToInt()
+                val fill = Color.rgb(channel(Color.red(primary), Color.red(field)),
+                    channel(Color.green(primary), Color.green(field)), channel(Color.blue(primary), Color.blue(field)))
+                val result = checkGrain(button, button, Rect(x, y - 8, x + 3, y + 8), button.currentTextColor, fill)
                 invalidate()
                 assertSame(button, button())
                 result
+            }
+        }
+
+    @Test fun calibrationProgressReusesMaterialAndRetiredPressCannotCancelAnotherSample() =
+        withNativeDropdownDevice {
+            await("silence toggle") { screen.page().items.any { it.id == "silence" && it.enabled } }
+            runOnDeviceMain { if (!item("silence").checked) screen.action("silence", "") }
+            fun button() = descendants(surface).filterIsInstance<NativeCalibrationPressButton>().single()
+            await("mounted calibration") { descendants(surface).any { it is NativeCalibrationPressButton && it.width > 0 } }
+            runOnDeviceMain {
+                // Replace only sampler readings; no microphone or durable Settings write.
+                var sample = 7L
+                var fraction = .25f
+                presentation = { page -> page.copy(items = page.items.map {
+                    if (it.id == "calibration.press") it.copy(value = "timed", calibrationSampleId = sample,
+                        calibrationProgress = fraction) else it
+                }) }
+                invalidate()
+                val retained = button()
+                val material = retained.background
+                val ripple = retained.foreground
+                assertTrue(ripple is android.graphics.drawable.RippleDrawable)
+                assertEquals(.25f, retained.createAccessibilityNodeInfo().rangeInfo.current, 0f)
+                val y = retained.height / 2
+                val patch = Rect(retained.width * 5 / 8, y - 6, retained.width * 5 / 8 + 3, y + 6)
+                val before = pixels(retained, patch)
+                fraction = .85f
+                invalidate()
+                assertSame(retained, button())
+                assertSame(material, retained.background)
+                assertSame(ripple, retained.foreground)
+                assertEquals(.85f, retained.createAccessibilityNodeInfo().rangeInfo.current, 0f)
+                assertFalse(before.contentEquals(pixels(retained, patch)))
+
+                val start = android.os.SystemClock.uptimeMillis()
+                fun touch(action: Int, elapsed: Long) {
+                    val event = android.view.MotionEvent.obtain(start, start + elapsed, action, 8f, y.toFloat(), 0)
+                    try { retained.dispatchTouchEvent(event) } finally { event.recycle() }
+                }
+                val calls = actions.size
+                touch(android.view.MotionEvent.ACTION_DOWN, 0)
+                sample++
+                invalidate()
+                touch(android.view.MotionEvent.ACTION_UP, 48)
+                assertEquals(calls, actions.size)
+                presentation = { page -> page.copy(items = page.items.filterNot {
+                    it.kind == "settings-curve" || it.kind == "settings-calibration"
+                }) }
+                invalidate()
+                assertFalse(retained.isAttachedToWindow)
+                assertFalse(retained.performClick())
+                assertEquals(calls, actions.size)
             }
         }
 
@@ -169,12 +231,26 @@ class NativeSettingsForegroundWindowTest {
             } }) { sample(create()) }
             runOnDeviceMain { assertTrue(create().performClick()) }
             await("real child editor capacity") { surface.findViewWithTag<EditText>("tile.seconds")?.width?.let { it > 0 } == true }
-            val target = run { var value: String? = null
-                runOnDeviceMain { value = item("tile.seconds").value }; requireNotNull(value) }
+            fun inlineOwner(): NativeQuickTileInlineOwner {
+                val tiles = NativeSettingsScreen::class.java.getDeclaredField("tiles").run {
+                    isAccessible = true; get(screen) as NativeQuickSettingsTilesOwner
+                }
+                return requireNotNull(tiles.inline)
+            }
+            lateinit var original: NativeQuickTileInlineOwner
+            lateinit var draft: QuickSettingsTileEditorTarget
+            lateinit var seconds: String
+            runOnDeviceMain {
+                original = inlineOwner()
+                draft = original.target
+                seconds = item("tile.seconds").value
+            }
             roundTrip({ surface.findViewWithTag<View>("tile.seconds")?.width?.let { it > 0 } == true }) {
                 val editor = surface.findViewWithTag<EditText>("tile.seconds")
                 assertTrue(settingsOwner.quickTileEditorState.editorOpen)
-                assertEquals(target, editor.text.toString())
+                assertSame(original, inlineOwner())
+                assertSame(draft, inlineOwner().target)
+                assertEquals(seconds, editor.text.toString())
                 sample(editor)
             }
         }

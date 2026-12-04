@@ -33,6 +33,7 @@ internal fun rejectedPlaybackMessage(context: Context) = actionableErrorMessage(
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryFeedbackFailureTest {
     @Test fun rowOpenAndExpandedPlayEachQueueOneServiceCauseWhileUndoIsVisible() = LibraryScreenFixture().use { f ->
+        f.serviceAccepts = false
         f.catalog = List(100) { f.recording("row$it") }
         f.start()
         val window = checkNotNull(f.page().libraryWindow)
@@ -40,9 +41,9 @@ class NativeLibraryFeedbackFailureTest {
         f.menu(f.catalog[83], "delete")
         val open = f.row(f.catalog[84]).id
         val expected = rejectedPlaybackMessage(f.host.activity)
-        fun checkAttempt(id: String) {
+        fun checkAttempt(attempt: () -> Unit) {
             val before = AppFeedbackCenter.events.value
-            f.tap(id)
+            attempt()
             val added = AppFeedbackCenter.events.value.filterNot { it in before }
             val event = added.single()
             try {
@@ -55,8 +56,13 @@ class NativeLibraryFeedbackFailureTest {
                 AppFeedbackCenter.acknowledge(event.id)
             }
         }
-        checkAttempt(open)
-        checkAttempt(f.page().items.single { it.id.endsWith(".play") }.id)
+        checkAttempt {
+            f.tap(open)
+            assertTrue(f.starts.isEmpty())
+            f.host.activity.setContentView(f.details.last().view)
+            f.idle()
+        }
+        checkAttempt { f.tap(f.page().items.single { it.id.endsWith(".play") }.id) }
     }
 
     @Test fun catalogRetryAfterLoadingRowsQueuesOneErrorWithTheProviderCause() = LibraryScreenFixture().use { f ->

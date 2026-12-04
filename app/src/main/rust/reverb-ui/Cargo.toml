@@ -9,6 +9,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
+skia-rs-core = { path = "../../../../../native-ui/crates/skia-rs-core" }
 jni = "=0.22.4"
 thiserror = "2"
 native-ui = { path = "../../../../../native-ui/crates/native-ui", default-features = false, features = ["raster", "text-field-declaration"] }

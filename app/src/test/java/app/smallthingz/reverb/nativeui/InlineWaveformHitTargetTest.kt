@@ -1,92 +1,117 @@
 package app.smallthingz.reverb.nativeui
 
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import app.smallthingz.reverb.InlineLibraryPlaybackFixture
+import app.smallthingz.reverb.InlineRecordingPreviewShadow
+import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.reverb.NativeMotionEvents
 import org.junit.Assert.*
 import org.junit.Test
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.geometry.Size
-import smallthingz.ui.input.phase.*
-import smallthingz.ui.input.pointer.PointerType
+import org.robolectric.annotation.Config
 
-class InlineWaveformHitTargetTest {
-    private val width = 922f
-    private val minimum = 48f * 421f / 160f
-    private val height = 337f
+@Config(qualifiers = "421dpi")
+class InlineWaveformHitTargetTest : InlineLibraryPlaybackFixture() {
+    private val left = 80
+    private val width = 922
+    private val height = 337
 
-    private class Node(private val owner: InlineWaveformPointerOwner? = null) : NativePhasePointerNode {
-        override val attached = true
-        override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) {
-            if (pass == NativePointerPass.MAIN) owner?.dispatch(event, 922)
+    private inner class Scene(trim: Boolean = true, clipEnd: Int = width + 80) {
+        val range = open(a)
+        val root = FrameLayout(activity)
+        val player = FrameLayout(activity)
+        val input = NativeMotionEvents(root::dispatchTouchEvent)
+
+        init {
+            expectStart(a)
+            if (trim) {
+                action("trim")
+                InlineRecordingPreviewShadow.preparations.single().ready(2000)
+            } else publish(retained(a, 250))
+            val host = range.view.parent as FrameLayout
+            host.addView(root)
+            root.addView(player, FrameLayout.LayoutParams(left + clipEnd, height))
+            NativeLibraryRangeSlots.mount(player, range.id, left, 0, width, height)
+            layout()
+            assertTrue(range.view.isAttachedToWindow && range.view.isShown)
+            assertEquals(width, range.view.width)
         }
-        override fun cancel() { owner?.cancel() }
+
+        fun layout() {
+            val w = left + width + 160
+            fun exact(n: Int) = View.MeasureSpec.makeMeasureSpec(n, View.MeasureSpec.EXACTLY)
+            root.measure(exact(w), exact(height))
+            root.layout(0, 0, w, height)
+        }
+
+        fun send(action: Int, x: Float) = input.one(action, left + x, 160f)
+
+        fun dragFrom(x: Float, expectedStart: Boolean) {
+            range.interval(0, 2000)
+            assertTrue("DOWN at waveform x=$x", send(MotionEvent.ACTION_DOWN, x))
+            assertTrue(send(MotionEvent.ACTION_MOVE, width / 2f))
+            assertEquals(if (expectedStart) 1000 else 0, range.start)
+            assertEquals(if (expectedStart) 2000 else 1000, range.end)
+            assertTrue(send(MotionEvent.ACTION_UP, width / 2f))
+        }
     }
-    private class Layout(
-        override val size: Size,
-        override val minimumTouchTarget: Size = Size.Zero,
-        override val nodes: List<NativePhasePointerNode> = emptyList(),
-        override val childrenInHitOrder: List<NativePointerHitLayout> = emptyList(),
-        private val origin: Offset = Offset.Zero,
-        private val clip: Boolean = false,
-    ) : NativePointerHitLayout {
-        override val placed = true
-        override fun screenToLocal(screen: Offset) = screen - origin
-        override fun withinLayerBounds(local: Offset) = !clip ||
-            (local.x >= 0f && local.y >= 0f && local.x < size.width && local.y < size.height)
-    }
-    private fun timeline(node: Node, trim: Boolean = true) = Layout(Size(width, height),
-        inlineWaveformMinimumTouchTarget(width, minimum, trim), listOf(node))
-    private fun hit(layout: NativePointerHitLayout, x: Float) =
-        nativePointerHitPath(layout, Offset(x, 160f), PointerType.Touch)
 
     @Test fun bothBoundaryCentersAndVisibleOuterHalvesReachTheWaveformOwner() {
-        val node = Node()
-        val layout = timeline(node)
-        for (x in listOf(-6f * 421f / 160f, 0f, width, width + 6f * 421f / 160f)) {
-            assertEquals("visible boundary at $x", listOf(node), hit(layout, x))
+        val scene = Scene()
+        val density = activity.resources.displayMetrics.density
+        assertEquals(421f / 160f, density, .001f)
+        for (x in listOf(-6f * density, 0f, width.toFloat(), width + 6f * density)) {
+            scene.dragFrom(x, expectedStart = x <= 0)
         }
-        assertTrue(hit(layout, width + minimum / 2f + 1f).isEmpty())
+        assertFalse(scene.send(MotionEvent.ACTION_DOWN, width + 24f * density + 1f))
     }
 
     @Test fun endCenterDownRetainsOneOwnerWhileDraggingInwardAndReleasing() {
-        val calls = mutableListOf<String>()
-        val owner = InlineWaveformPointerOwner()
-        owner.bind(InlineWaveformPointerBinding(InlineWaveformPointerKey("two-second", 2000, true, true),
-            false, { x, w -> calls += "begin:${(2000f * (x / w).coerceIn(0f, 1f)).toInt()}" },
-            { x, w -> calls += "move:${(2000f * (x / w).coerceIn(0f, 1f)).toInt()}" },
-            { calls += "finish:$it" }))
-        val node = Node(owner)
-        val tree = NativePointerPhaseTree()
-        tree.add(1L, hit(timeline(node), width))
-        fun dispatch(x: Float, pressed: Boolean, previous: Boolean) {
-            val point = Offset(x, 160f)
-            val event = NativeDragPointerEvent(listOf(NativeDragPointerChange(1L, 1L, point,
-                point, pressed, previous, PointerType.Touch, point)), Offset.Zero)
-            tree.dispatch { _, _ -> event }
-        }
-        dispatch(width, true, false)
-        dispatch(width / 2f, true, true)
-        dispatch(width / 2f, false, true)
-        tree.release(setOf(1L)); tree.cancel()
-        assertEquals(listOf("begin:2000", "move:1000", "finish:true"), calls)
+        val scene = Scene()
+        var clicks = 0
+        scene.range.view.setOnClickListener { clicks++ }
+        scene.dragFrom(width.toFloat(), expectedStart = false)
+        scene.send(MotionEvent.ACTION_CANCEL, 0f)
+        assertEquals(1, clicks)
+        assertEquals(1000, scene.range.end)
+        assertEquals(1000, scene.range.cursor)
     }
 
     @Test fun ordinaryWaveformKeepsItsOriginalBounds() {
-        val node = Node(); val layout = timeline(node, trim = false)
-        assertEquals(listOf(node), hit(layout, width - 1f))
-        assertTrue(hit(layout, width).isEmpty())
-        assertTrue(hit(layout, -1f).isEmpty())
+        val scene = Scene(trim = false)
+        assertTrue(scene.send(MotionEvent.ACTION_DOWN, width - 1f))
+        assertTrue(scene.send(MotionEvent.ACTION_UP, width / 2f))
+        assertEquals(1000, live.positionMillis)
+        assertFalse(scene.send(MotionEvent.ACTION_DOWN, width.toFloat()))
+        assertFalse(scene.send(MotionEvent.ACTION_DOWN, -1f))
     }
 
     @Test fun directSiblingStillWinsOverExpandedTimelineNearHit() {
-        val waveform = Node(); val sibling = Node()
-        val root = Layout(Size(1100f, height), childrenInHitOrder = listOf(
-            timeline(waveform), Layout(Size(40f, height), nodes = listOf(sibling), origin = Offset(width, 0f))))
-        assertEquals(listOf(sibling), hit(root, width + 4f))
+        val scene = Scene()
+        val hits = mutableListOf<Int>()
+        val sibling = View(activity).apply { setOnTouchListener { _, e -> hits += e.actionMasked; true } }
+        scene.player.addView(sibling, 0, FrameLayout.LayoutParams(40, height).apply { leftMargin = left + width })
+        scene.layout()
+        assertTrue(scene.send(MotionEvent.ACTION_DOWN, width + 4f))
+        assertTrue(scene.send(MotionEvent.ACTION_UP, width + 4f))
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), hits)
+        assertEquals(2000, scene.range.end)
     }
 
     @Test fun ancestorClipStillRejectsExpandedTargetOutsideThePlayer() {
-        val node = Node()
-        val root = Layout(Size(width + 20f, height), childrenInHitOrder = listOf(timeline(node)), clip = true)
-        assertEquals(listOf(node), hit(root, width + 10f))
-        assertTrue(hit(root, width + 21f).isEmpty())
+        val scene = Scene(clipEnd = width + 20)
+        scene.dragFrom(width + 10f, expectedStart = false)
+        assertFalse(scene.send(MotionEvent.ACTION_DOWN, width + 21f))
+        assertEquals(1000, scene.range.end)
+
+        // The production catalog uses a full-width input plane over the painted card.
+        // Widen that plane; a touch outside the supplied card edge must still miss.
+        scene.player.layoutParams = FrameLayout.LayoutParams(left + width + 80, height)
+        scene.layout()
+        val inset = (14f * activity.resources.displayMetrics.density).toInt()
+        scene.range.view.trimCardInsetPx = inset
+        scene.dragFrom(width + inset - 1f, expectedStart = false)
+        assertFalse(scene.send(MotionEvent.ACTION_DOWN, width + inset + 1f))
     }
 }

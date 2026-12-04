@@ -1,7 +1,11 @@
 package app.smallthingz.reverb
 
+import android.content.Intent
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.widget.FrameLayout
+import android.view.ViewTreeObserver
+import androidx.activity.ComponentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -11,6 +15,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -18,9 +24,47 @@ import org.junit.runner.RunWith
 class NativeLibraryRangeGestureTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
+    private lateinit var activity: ComponentActivity
+    private lateinit var host: FrameLayout
+
+    @Before fun openWindow() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        activity = instrumentation.startActivitySync(Intent(context, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        val focused = CountDownLatch(1)
+        runOnDeviceMain {
+            host = FrameLayout(activity)
+            activity.setContentView(host)
+            if (host.hasWindowFocus()) focused.countDown() else {
+                host.viewTreeObserver.addOnWindowFocusChangeListener(object : ViewTreeObserver.OnWindowFocusChangeListener {
+                    override fun onWindowFocusChanged(hasFocus: Boolean) {
+                        if (hasFocus) {
+                            host.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+                            focused.countDown()
+                        }
+                    }
+                })
+            }
+        }
+        assertTrue("Activity did not gain window focus", focused.await(10, TimeUnit.SECONDS))
+        instrumentation.waitForIdleSync()
+    }
+
+    @After fun closeWindow() = runOnDeviceMain {
+        if (::activity.isInitialized) activity.finish()
+    }
+
+    private fun mount(range: NativeLibraryRange) {
+        assertTrue(host.width > 0)
+        host.addView(range.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 64))
+        range.view.layout(0, 0, host.width, 64)
+        assertTrue(range.view.isAttachedToWindow && range.view.hasWindowFocus() && range.view.isShown)
+    }
+
     private fun touch(range: NativeLibraryRange, action: Int, millis: Int) {
         val now = SystemClock.uptimeMillis()
-        val x = millis.toFloat() * range.view.width / range.duration
+        // Aim inside the millisecond bucket; trim maps physical pixels by truncation.
+        val x = ((millis + 0.125) / range.duration).coerceIn(0.0, 1.0).toFloat() * range.view.width
         val event = MotionEvent.obtain(now, now, action, x, 10f, 0)
         try { range.view.dispatchTouchEvent(event) } finally { event.recycle() }
     }
@@ -37,7 +81,7 @@ class NativeLibraryRangeGestureTest {
     @Test fun ordinaryReleaseRequiresTheOriginalLiveOwner() = runOnDeviceMain {
         val scope = MainScope()
         val row = recording("gesture-recording", 1000, 16044, "original")
-        val range = NativeLibraryRange(context, row, "gesture", scope, {}, { throw it })
+        val range = NativeLibraryRange(activity, row, "gesture", scope, {}, { throw it })
         val service = RecordingPlaybackService()
         RecordingPlayback.attach(service)
         val idle = RecordingPlaybackState(recording = row, durationMillis = 1000, positionMillis = 175, generation = 14)
@@ -46,7 +90,7 @@ class NativeLibraryRangeGestureTest {
             range.playback(state)
         }
         try {
-            range.view.layout(0, 0, 1000, 64)
+            mount(range)
             publish(idle)
             touch(range, MotionEvent.ACTION_DOWN, 100)
             publish(idle.copy(generation = 15))
@@ -105,9 +149,9 @@ class NativeLibraryRangeGestureTest {
             }
             val row = recording(file.path, duration, file.length(), resolveFileIdentity(file))
             runOnDeviceMain {
-                range = NativeLibraryRange(context, row, file.name, scope,
+                range = NativeLibraryRange(activity, row, file.name, scope,
                     { if (range.prepared) ready.countDown() }, { error.set(it); ready.countDown() })
-                range.view.layout(0, 0, 10000, 64)
+                mount(range)
                 range.restoreTrim(0, duration)
             }
             assertTrue("real WAV preparation timed out", ready.await(10, TimeUnit.SECONDS))

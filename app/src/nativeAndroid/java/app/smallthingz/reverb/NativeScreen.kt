@@ -13,6 +13,8 @@ internal data class NativePage(
     val detailTarget: LibraryDetailTarget? = null,
     val anchoredMenu: NativeAnchoredMenuModel? = null,
     val libraryRenameFocus: NativeLibraryRenameFocus? = null,
+    val libraryInfo: NativeLibraryInfoPresentation? = null,
+    val onboardingPager: NativeOnboardingPagerModel? = null,
 )
 
 internal data class NativeItem(
@@ -27,6 +29,12 @@ internal data class NativeItem(
     val dropdown: NativeSettingsDropdownModel? = null,
     val validationError: String? = null,
     val durationWheel: NativeHomeDurationModel? = null,
+    val fineSeek: NativeFineSeekModel? = null,
+    val calibrationProgress: Float? = null,
+    val calibrationSampleId: Long? = null,
+    val trimBoundaryProgress: NativeTrimBoundaryProgress? = null,
+    val saveJobPhase: SavePhase? = null,
+    val saveJobStatus: String? = null,
 )
 
 internal interface NativeScreenHost {
@@ -39,6 +47,10 @@ internal interface NativeScreenHost {
     /** Row index and pixel offset in the supplied ordered section/row IDs. */
     fun viewportPosition(rows: List<String>): IntArray? = null
     fun restoreViewport(rows: List<String>, index: Int, offset: Int) {}
+    fun restoreLibraryReveal(rows: List<String>, index: Int, placement: NativeLibraryRevealPlacement) {
+        restoreViewport(rows, index, 0)
+        placement.finish()
+    }
     fun invalidate()
     fun previewTheme(mode: AppThemeMode?)
     fun launchPicker(code: Int, intent: Intent)

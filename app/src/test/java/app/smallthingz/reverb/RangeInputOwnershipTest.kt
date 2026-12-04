@@ -1,56 +1,59 @@
 package app.smallthingz.reverb
 
+import android.view.MotionEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class RangeInputOwnershipTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [35], application = android.app.Application::class,
+    shadows = [HomeClearServiceShadow::class], instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+class RangeInputOwnershipTest : HomeEndpointFixture() {
+    private var time = 1L
+    private var down = time
+
+    private fun touch(action: Int, seconds: Float) {
+        time += 16
+        if (action == MotionEvent.ACTION_DOWN) down = time
+        val event = MotionEvent.obtain(down, time, action, seconds * 10, 40f, 0)
+        try { marker.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+
     @Test
     fun bodyEntryWhileWheelIsActiveDoesNotEditOrCancelTheWheelOwner() {
-        val wheel = RangeDurationWheelInteraction().begin(RangeEditTarget.END)
-        val retired = mutableListOf<Boolean>()
-        val body = RangeInputGesture({ true }, { wheel }, { retired += it })
-
-        assertFalse(body.perform { error("body must not select or scrub") })
-        assertFalse(body.finish { error("body must not audition or resume") })
-        assertEquals(listOf(false), retired)
-        assertEquals(RangeEditTarget.END, wheel.commitTarget())
+        openRange(100.0)
+        marker.layout(0, 0, 1000, 80)
+        setValues(30f, 80f)
+        val edit = requireNotNull(requireNotNull(wheel()).begin())
+        content().onGestureStart = { error("blocked body must not pause or scrub") }
+        touch(MotionEvent.ACTION_DOWN, 30f)
+        touch(MotionEvent.ACTION_UP, 35f)
+        assertTrue(selectedEnd)
+        assertEquals(RangeEditValues(30f, 80f), values())
+        edit.finish(25.0)
+        assertEquals(RangeEditValues(30f, 55f), values())
     }
 
     @Test
     fun completedWheelBetweenBodyCallbacksRetiresMoveAndReleaseButAllowsFreshBody() {
-        for (changed in listOf(false, true)) {
-            for (releaseNext in listOf(false, true)) {
-                var wheel = RangeDurationWheelInteraction()
-                var values = RangeEditValues(30f, 80f)
-                val retired = mutableListOf<Boolean>()
-                val body = RangeInputGesture({ true }, { wheel }, { retired += it })
-                assertTrue(body.perform {
-                    values = adjustRangeEditTarget(values, RangeEditTarget.START, 35f, 100f).values
-                })
-
-                wheel = wheel.begin(RangeEditTarget.START)
-                if (changed) values = resizeRangeSelectionDuration(
-                    values, requireNotNull(wheel.commitTarget()), 25f, 100f,
-                ).values
-                wheel = wheel.end()
-                val wheelValues = values
-
-                if (!releaseNext) assertFalse(body.perform {
-                    values = adjustRangeEditTarget(values, RangeEditTarget.START, 40f, 100f).values
-                })
-                assertFalse(body.finish { error("old body must not resume") })
-                assertEquals(wheelValues, values)
-                assertEquals(listOf(false), retired)
-
-                val fresh = RangeInputGesture({ true }, { wheel }, { error("fresh body is admitted") })
-                assertTrue(fresh.perform {
-                    values = adjustRangeEditTarget(values, RangeEditTarget.START, values.startSeconds + 1f, 100f).values
-                })
-                assertTrue(fresh.finish {})
-                assertEquals(wheelValues.startSeconds + 1f, values.startSeconds, 0f)
-            }
+        openRange(100.0)
+        marker.layout(0, 0, 1000, 80)
+        for (changed in listOf(false, true)) for (releaseNext in listOf(false, true)) {
+            setValues(30f, 80f)
+            select(false)
+            assertTrue(moveTo(35f))
+            touch(MotionEvent.ACTION_DOWN, 35f)
+            val owner = requireNotNull(requireNotNull(wheel()).begin())
+            owner.finish(if (changed) 25.0 else null)
+            val expected = RangeEditValues(if (changed) 55f else 35f, 80f)
+            assertEquals(expected, values())
+            if (!releaseNext) touch(MotionEvent.ACTION_MOVE, 40f)
+            touch(MotionEvent.ACTION_UP, 40f)
+            assertEquals(expected, values())
+            touch(MotionEvent.ACTION_DOWN, expected.startSeconds)
+            touch(MotionEvent.ACTION_UP, expected.startSeconds + 1)
+            assertEquals(RangeEditValues(expected.startSeconds + 1, 80f), values())
         }
     }
 

@@ -15,7 +15,7 @@ internal class NativeWindowAnchoredMenu(
     private val dispatch: (String, String) -> Boolean,
 ) {
     private data class Anchor(val route: String, val view: View, val id: String, val origin: PointF?)
-    private class Publication(val route: String, val model: NativeAnchoredMenuModel, val anchor: Anchor?) {
+    private class Publication(val route: String, val model: NativeAnchoredMenuModel, var anchor: Anchor?) {
         var dark: Boolean? = null
         var finished = false
         var dismissRequested = false
@@ -61,6 +61,14 @@ internal class NativeWindowAnchoredMenu(
         trigger = null
         permit = null
         menu?.close()
+    }
+
+    fun retireAnchor() {
+        trigger = null
+        val publication = current ?: return
+        publication.anchor = null
+        menu?.close()
+        dismissAfterLayout(publication)
     }
 
     private fun admitted(p: Publication) = current === p && !p.finished && live(p.route) &&

@@ -12,6 +12,10 @@ import androidx.lifecycle.lifecycleScope
 internal class NativeSettingsScreen(private val host: NativeScreenHost) : NativeScreen {
     private val activity get() = host.activity
     private var restored: Bundle? = null
+    private var observingFocus = false
+    private val loadingFocus = android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+        if (active && owner?.state?.hydrationPending == true) host.invalidate()
+    }
     private var active = false
     private var closed = false
     private var pickerKey = UUID.randomUUID().toString()
@@ -67,6 +71,10 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
 
     override fun start() {
         active = true
+        if (!observingFocus) {
+            activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(loadingFocus)
+            observingFocus = true
+        }
         if (owner == null) {
             val o = NativeSettingsOwner(activity, activity.window.decorView, activity.lifecycle, activity.lifecycleScope,
                 initiallyActive = true, savedDraft = restoredList("draft").orEmpty(),
@@ -113,7 +121,10 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                     canonical.clear()
                     if (dirty) o.navigationAction(o.state.activation)
                 } else o?.navigationAction(o.state.activation)
-            } else activity.onBackPressedDispatcher.onBackPressed()
+            } else if (activity.window.decorView.hasWindowFocus() &&
+                (o?.state?.interactionReady == true || o?.canUseHydrationToolbarBack() == true)) {
+                activity.onBackPressedDispatcher.onBackPressed()
+            }
         }
         result.button("save", activity.getString(R.string.done),
             enabled = ready && dirty && !hasInvalid && o?.settingsCommitBlocked == false) {
@@ -235,9 +246,11 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                     sampling.running -> R.string.common_cancel
                     else -> R.string.silence_calibrate
                 }
+                val sampleId = sampling.sampleId
                 interactive(NativeItem("calibration.press", activity.getString(label),
                     value = if (sampling.holding) "holding" else if (sampling.running) "timed" else "idle", kind = "settings-calibration",
-                    enabled = allowed || sampling.running)) { event ->
+                    enabled = allowed || sampling.running, calibrationProgress = sampling.progress,
+                    calibrationSampleId = sampleId)) { event ->
                     when (event) {
                         "down" -> pressedSampleId = if (allowed && o.beginHeldCalibration()) sampling.heldSampleId else null
                         "tap", "release", "cancel" -> {
@@ -251,7 +264,9 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                                 }
                             }
                         }
-                        "click" -> if (sampling.running) sampling.cancel() else if (allowed) o.beginTimedCalibration()
+                        "click" -> if (sampleId == sampling.sampleId && o.featureInputReady(session)) {
+                            if (sampling.running) sampling.cancel() else if (allowed) o.beginTimedCalibration()
+                        }
                     }
                 }
                 val clearanceText = editorText("clearance", config.clearanceDb.toString())
@@ -373,7 +388,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         val deleting = t.editorState.deleting
         val inline = t.inline
         if (deleting != null) {
-            val suffix = "${deleting.option.slot}.${deleting.option.revision}"
+            val suffix = "${deleting.option.slot}.${deleting.option.revision}.${deleting.openingId}"
             val cancel = NativeItem("tile.cancel.$suffix", activity.getString(R.string.common_cancel),
                 enabled = !t.editorState.deletingBusy)
             val delete = NativeItem("tile.confirm.$suffix", activity.getString(R.string.tiles_ui_delete),
@@ -475,7 +490,14 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         return !readyToLeave
     }
 
+    private fun releaseLoadingFocus() {
+        if (!observingFocus) return
+        activity.window.decorView.viewTreeObserver.removeOnWindowFocusChangeListener(loadingFocus)
+        observingFocus = false
+    }
+
     override fun stop() {
+        releaseLoadingFocus()
         owner?.calibration?.takeIf { it.holding }?.cancel()
         invalidBack.reset()
         invalidBackHint = false
@@ -487,6 +509,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     }
 
     override fun close() {
+        releaseLoadingFocus()
         closed = true
         picker?.unregister()
         picker = null

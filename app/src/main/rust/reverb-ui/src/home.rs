@@ -1,5 +1,9 @@
 //! Geometry of the stationary Home surface. Inputs and outputs are physical pixels.
-use native_ui::IRect;
+use native_ui::{
+    layout::{CaptureControlLayout, CaptureControlRow, CaptureControlRowStyle, LayoutDirection, MeasureSpec, MeasureSpecs},
+    units::Density,
+    IRect, ISize,
+};
 
 #[path = "home_duration.rs"]
 mod duration;
@@ -50,27 +54,88 @@ pub fn permission_layout(id: &str, width: i32, height: i32, density: f32, rtl: b
     })
 }
 
-/// The full reachable swipe area above the stationary selector and action cluster.
+/// Physical window coordinates. Android measures the two retained selectors at the widths
+/// and shared AT_MOST height in `selector_measure` before final placement.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct CaptureRows {
+    pub surface: IRect,
+    pub swipe: IRect,
+    pub selector_measure: [i32; 3],
+    selectors: [IRect; 2],
+    actions: [IRect; 4],
+}
+
+impl CaptureRows {
+    pub(crate) fn measure(
+        width: i32, height: i32, density: f32, rtl: bool,
+        style: CaptureControlRowStyle, selector_heights: Option<[i32; 2]>,
+    ) -> Option<Self> {
+        if width <= 0 || height < 0 || selector_heights.is_some_and(|pair| pair.iter().any(|&h| h < 0)) {
+            return None;
+        }
+        let layout = CaptureControlLayout::new(style, Density::new(density))?;
+        let px = |dp: i32| (dp as f32 * density).round() as i32;
+        let gutter = px(18);
+        let available = width.saturating_sub(gutter.saturating_mul(2)).max(0);
+        let top = minimum_height(density).min(height);
+
+        // The parent can give up its side gutters to preserve the four action targets.
+        let target = px(style.action_size).min((48. * density).ceil() as i32);
+        let target_row_width = target.saturating_mul(4).saturating_add(px(style.action_spacing).saturating_mul(5));
+        let size = layout.measure_size(MeasureSpecs {
+            width: MeasureSpec::at_most(available.max(width.min(target_row_width))),
+            height: MeasureSpec::at_most(height - top),
+        });
+        let body_height = (height - top - size.height).saturating_sub(gutter).max(0);
+        let swipe = IRect::from_xywh(gutter.min(width / 2), top, available, body_height);
+        let surface = IRect::from_xywh((width - size.width + 1) / 2, swipe.bottom, size.width, size.height);
+        let direction = if rtl { LayoutDirection::RightToLeft } else { LayoutDirection::LeftToRight };
+        let (specs, selectors) = measure_and_place_row(layout, CaptureControlRow::Selectors, surface, direction, selector_heights);
+        let (_, actions) = measure_and_place_row(layout, CaptureControlRow::Actions, surface, direction, None);
+        Some(Self {
+            surface, swipe, selectors, actions,
+            selector_measure: [specs[0].width.size(), specs[1].width.size(), specs[0].height.size()],
+        })
+    }
+}
+
+fn measure_and_place_row<const N: usize>(
+    layout: CaptureControlLayout, row: CaptureControlRow, surface: IRect,
+    direction: LayoutDirection, measured_heights: Option<[i32; N]>,
+) -> ([MeasureSpecs; N], [IRect; N]) {
+    let mut specs = [MeasureSpecs { width: MeasureSpec::Exactly(0), height: MeasureSpec::Exactly(0) }; N];
+    layout.measure_row(row, surface.size(), &mut specs, |out, constraints| *out = constraints);
+    let mut bounds = std::array::from_fn(|i| {
+        let spec = specs[i];
+        let height = measured_heights.as_ref().map_or(spec.height.size(), |heights| heights[i]);
+        IRect::from_xywh(0, 0, spec.width.size(), spec.height.resolve(height))
+    });
+    layout.place_row(row, surface.size(), direction, &mut bounds, |r| r.size(), |r, origin| {
+        *r = IRect::from_xywh(surface.left + origin.x, surface.top + origin.y, r.width(), r.height());
+    });
+    (specs, bounds)
+}
+
 pub(crate) fn swipe_bounds(width: i32, height: i32, density: f32) -> IRect {
-    let top = minimum_height(density).min(height.max(0));
-    let gutter = (18. * density).round() as i32;
-    let available = (width - 2 * gutter).max(0);
-    let remaining = (height - top - (112. * density).round() as i32 - gutter).max(0);
-    IRect::from_xywh(gutter.min(width / 2), top, available, remaining)
+    CaptureRows::measure(width, height, density, false, CaptureControlRowStyle::default(), None)
+        .map_or(IRect::empty(), |rows| rows.swipe)
 }
 
 /// Capture controls are stationary while the selected buffer changes.
 pub fn layout(id: &str, width: i32, height: i32, density: f32, rtl: bool) -> Option<IRect> {
-    if width <= 0 || !density.is_finite() || density <= 0.0 {
-        return None;
-    }
+    let rows = CaptureRows::measure(width, height, density, rtl, CaptureControlRowStyle::default(), None)?;
+    layout_with_rows(id, width, height, density, rtl, &rows)
+}
+
+pub(crate) fn layout_with_rows(
+    id: &str, width: i32, _height: i32, density: f32, rtl: bool, rows: &CaptureRows,
+) -> Option<IRect> {
     if let Some(bounds) = toolbar(id, width, density, rtl) { return Some(bounds); }
     let px = |dp: f32| (dp * density).round() as i32;
-    let swipe = swipe_bounds(width, height, density);
+    let swipe = rows.swipe;
     let top = swipe.top;
     let gutter = swipe.left;
     let available = swipe.width();
-    let cluster_height = px(112.).min((height - swipe.top).max(0));
     let blob_height = swipe.height();
     let cluster_top = swipe.bottom;
     let blob = px((available as f32 / density * 0.90).min(blob_height as f32 / density * 0.94).min(372.));
@@ -83,47 +148,17 @@ pub fn layout(id: &str, width: i32, height: i32, density: f32, rtl: bool) -> Opt
         IRect::new(width - r.right, r.top, width - r.left, r.bottom)
     } else { r };
 
-    // The four actions may reclaim the side gutters to preserve 48dp touch targets.
-    let target = px(54.).min((48. * density).ceil() as i32);
-    let cluster = px(256.).min(available.max(width.min(4 * target + 5 * px(8.))));
-    let cluster_left = half(width - cluster);
-    let control = |selector: bool, index: i32| {
-        let (n, w, h, spacing, preferred) = if selector {
-            (2, px(242.).min(cluster), px(54.).min(cluster_height), px(6.), px(112.))
-        } else {
-            (4, cluster, px(70.).min(cluster_height), px(8.), px(54.))
-        };
-        let minimum = if !selector { target } else if w < px(242.) { preferred } else { 0 };
-        let gap = if selector { spacing.min((w - n).max(0) / (n + 1)) }
-            else { spacing.min((w - n * target).max(0) / (n + 1)) };
-        let mut remaining = w - (n + 1) * gap;
-        let (share, extra) = (remaining / n, remaining % n);
-        let mut start = gap;
-        let mut child = 0;
-        for i in 0..=index {
-            child = if share < minimum { share + i32::from(i < extra) }
-                else { preferred.min(remaining - minimum * (n - 1 - i)) };
-            if i < index { start += child + gap; }
-            remaining -= child;
-        }
-        let x = cluster_left + half(cluster - w) + if rtl { w - start - child } else { start };
-        let inner = (h - 2 * spacing).max(0);
-        let child_h = if selector { inner } else { inner.min(preferred) };
-        let y = cluster_top + if selector { 0 } else { cluster_height - h }
-            + spacing.min(h / 2) + half(inner - child_h);
-        IRect::from_xywh(x, y, child, child_h)
-    };
     let status_bottom = (cluster_top - px(12.)).max(top);
     Some(match id {
-        "home.select.one" => control(true, 0),
-        "home.select.loop" => control(true, 1),
+        "home.select.one" => rows.selectors[0],
+        "home.select.loop" => rows.selectors[1],
         id if id.starts_with("home.capture.") => IRect::from_xywh(blob_left, blob_top, blob, blob),
         "home.primary" => centered(blob, px(25.0), cy + px(6.0)),
         "home.secondary" => centered(blob, px(21.0), cy + px(30.0)),
-        id if id.starts_with("home.full.") => control(false, 0),
-        id if id.starts_with("home.range.") => control(false, 1),
-        id if id.starts_with("home.clear.") => control(false, 2),
-        "nav:library" => control(false, 3),
+        id if id.starts_with("home.full.") => rows.actions[0],
+        id if id.starts_with("home.range.") => rows.actions[1],
+        id if id.starts_with("home.clear.") => rows.actions[2],
+        "nav:library" => rows.actions[3],
         // Show nonblocking feedback between the blob and fixed control cluster. An operation
         // with a Cancel action shares the same strip with its logical-end control.
         "home.status" => physical(IRect::new(gutter, (status_bottom - px(48.0)).max(top), (width - gutter - px(80.0)).max(gutter), status_bottom)),
@@ -136,6 +171,22 @@ pub fn layout(id: &str, width: i32, height: i32, density: f32, rtl: bool) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_selector_heights_reuse_the_provisional_surface_and_leave_actions_fixed() {
+        let measure = |heights| {
+            CaptureRows::measure(350, 350, 1.1, false, CaptureControlRowStyle::default(), heights).unwrap()
+        };
+        let provisional = measure(None);
+        assert_eq!(provisional.selector_measure, [123, 122, 45]);
+        let measured = measure(Some([29, 8]));
+        assert_eq!(measured.surface, provisional.surface);
+        assert_eq!(measured.swipe.bottom, measured.surface.top);
+        assert_eq!(measured.actions, provisional.actions);
+        let origin = measured.surface;
+        assert_eq!(measured.selectors[0], IRect::from_xywh(origin.left + 15, origin.top + 15, 123, 29));
+        assert_eq!(measured.selectors[1], IRect::from_xywh(origin.left + 145, origin.top + 26, 122, 8));
+    }
 
     #[test]
     fn released_421dpi_home_bounds_after_the_host_applies_the_top_inset() {

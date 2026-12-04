@@ -1,6 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
-import android.animation.ValueAnimator
+import android.provider.Settings
 import android.app.Application
 import android.graphics.Picture
 import android.view.MotionEvent
@@ -11,7 +11,10 @@ import app.smallthingz.reverb.HomeRecorderFixture
 import app.smallthingz.reverb.NativeMotionEvents
 import app.smallthingz.reverb.NativeScreenMotion
 import app.smallthingz.reverb.RetentionMode
+import app.smallthingz.reverb.ReverbService.BufferSlot
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import org.junit.Assert.*
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +33,7 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     private val touch = NativeMotionEvents(host::dispatchTouchEvent)
     private val child get() = layer.getChildAt(0) as NativeMeasuredBlob
     private val actions = mutableListOf<String>()
+    private val commits = mutableListOf<BufferSlot>()
     private val moves = mutableListOf<Float>()
     private lateinit var service: HomeClearServiceShadow
     private var reads = 0
@@ -47,14 +51,25 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         val recorder = recorder()
         connect(recorder)
         service = Shadow.extract(recorder)
+        val deliver = checkNotNull(blob.onBufferSelectionCommitted)
+        blob.onBufferSelectionCommitted = { slot ->
+            commits += slot
+            deliver(slot)
+        }
+        onInvalidated = { mount() }
         publish(false)
     }
 
-    private fun publish(saving: Boolean) {
+    @After fun releaseWindow() {
+        onInvalidated = {}
+        blob.unmount()
+    }
+
+    private fun publish(saving: Boolean, active: BufferSlot? = null) {
         if (reads == service.reads.size) poll()
         assertTrue("Expected a recorder state request", reads < service.reads.size)
         while (reads < service.reads.size) service.reads[reads++].state(
-            1, false, null, 0f, 0L, 0f, 0L, true, false, true, RetentionMode.TIME, saving)
+            1, active != null, active, 0f, 0L, 0f, 0L, true, false, true, RetentionMode.TIME, saving)
         mount()
         assertEquals(!saving, screen.page().items.single { it.id == "nav:library" }.enabled)
     }
@@ -75,6 +90,7 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
 
     private fun select(slot: String) {
         screen.action("home.select.$slot", "")
+        settle()
         mount()
         assertSelected(slot)
     }
@@ -91,21 +107,28 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     }
 
     private fun scenarios(run: () -> Unit) {
-        val previous = ValueAnimator.getDurationScale()
-        val setter = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
-            .apply { isAccessible = true }
+        val resolver = activity.contentResolver
+        val key = Settings.Global.ANIMATOR_DURATION_SCALE
+        val previous = Settings.Global.getString(resolver, key)
         try {
             for (scale in listOf(0f, 1f)) for (slot in listOf("one", "loop")) {
-                setter.invoke(null, scale)
+                Settings.Global.putFloat(resolver, key, scale)
                 source = slot
                 publish(false)
                 select(source)
                 actions.clear()
                 moves.clear()
+                commits.clear()
+                // Hold a real outstanding poll so changing the saving key after UP
+                // cannot accidentally run the entire animation before publication.
+                if (reads == service.reads.size) poll()
                 run()
             }
-        } finally { setter.invoke(null, previous) }
+        } finally { Settings.Global.putString(resolver, key, previous) }
     }
+
+    private fun settle() = main.idleFor(400, MILLISECONDS)
+    private val targetSlot get() = if (target == "one") BufferSlot.ONE_SHOT else BufferSlot.LOOPING
 
     private fun down() { assertTrue(touch.one(MotionEvent.ACTION_DOWN, 200f, 100f)); assertTrue(child.isPressed) }
     private fun drag() {
@@ -126,12 +149,16 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
         assertTrue(child.mounted)
     }
     private fun assertNoRelease() {
+        settle()
+        assertTrue(commits.toString(), commits.isEmpty())
         assertTrue(actions.toString(), actions.isEmpty())
         assertFalse(child.isPressed)
         assertSelected(source)
     }
     private fun assertOneRelease() {
-        assertEquals(listOf("home.select.$target"), actions)
+        settle()
+        assertEquals(listOf(targetSlot), commits)
+        assertTrue(actions.toString(), actions.isEmpty())
         assertSelected(target)
     }
 
@@ -166,28 +193,43 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     }
 
     @Test fun repeatedRetirementDoesNotTakeOverProgrammaticSettling() = scenarios {
-        select(target)
+        screen.action("home.select.$target", "")
         publish(true)
         reattach()
         publish(false)
-        assertTrue(actions.isEmpty())
-        assertSelected(target)
+        assertOneRelease()
     }
 
     @Test fun completedDragKeepsItsAcceptedCommitAcrossSavingAndDetach() = scenarios {
         drag(); up()
-        assertOneRelease()
+        assertTrue(commits.isEmpty())
         publish(true)
         reattach()
         publish(false)
         assertOneRelease()
     }
 
+    @Test fun savingAtTerminalRejectsReleasedSelectionAndRestoresTheMountedFace() = scenarios {
+        drag()
+        up()
+        assertTrue(commits.isEmpty())
+        publish(true)
+        settle()
+        assertEquals(listOf(targetSlot), commits)
+        assertSelected(source)
+        publish(false)
+        settle()
+        assertSelected(source)
+        assertEquals(listOf(targetSlot), commits)
+        assertTrue(actions.isEmpty())
+    }
+
     @Test fun externalSelectionTakeoverKeepsItsOwnTransitionAcrossKeyReset() = scenarios {
         drag()
-        select(target)
-        publish(true)
+        publish(true, active = targetSlot)
         up()
+        settle()
+        assertTrue(commits.isEmpty())
         assertSelected(target)
         assertTrue(actions.isEmpty())
     }

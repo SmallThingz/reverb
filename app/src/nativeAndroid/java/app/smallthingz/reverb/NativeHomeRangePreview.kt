@@ -1,6 +1,40 @@
 package app.smallthingz.reverb
 
 import android.os.SystemClock
+import kotlin.math.roundToInt
+
+/** Maps the transport's seconds to the same bounded integer axis used by the Home waveform. */
+internal class NativeHomeRangePreviewClock(
+    private val duration: Double, private val from: Double, private val end: Double,
+    private val identity: Any,
+) {
+    private val ticks = (duration * 1_000).roundToInt().coerceAtLeast(1)
+    private val realtimeAxis = duration * 1_000 <= Int.MAX_VALUE.toDouble()
+    private fun coordinate(seconds: Double) = (seconds / duration * ticks).roundToInt()
+    private val first = coordinate(from)
+    private val last = coordinate(end)
+    private var latest: PreviewPlaybackSample? = null
+
+    fun sample(value: PreviewPlaybackSample, epoch: Long): PlaybackPositionAnchor {
+        latest = value
+        val position = coordinate(value.positionSeconds.coerceIn(from, end))
+        val queued = coordinate(value.queuedUntilSeconds.coerceIn(from, end)).coerceAtLeast(position)
+        return PlaybackPositionAnchor(position, value.sampledAtElapsedRealtimeMillis, realtimeAxis,
+            queued, epoch, identity, first)
+    }
+
+    fun paused(now: Long, epoch: Long): PlaybackPositionAnchor? {
+        val sample = latest ?: return null
+        val position = sample.positionSeconds.coerceIn(from, end)
+        val queued = sample.queuedUntilSeconds.coerceIn(position, end)
+        val at = sample.sampledAtElapsedRealtimeMillis
+        val elapsedSeconds = if (at >= 0 && now >= at) (now - at) / 1_000.0 else 0.0
+        val stopped = coordinate(minOf(position + elapsedSeconds, queued))
+        return PlaybackPositionAnchor(stopped, now, false, coordinate(queued), epoch, identity, first)
+    }
+
+    fun finished(now: Long, epoch: Long) = PlaybackPositionAnchor(last, now, false, last, epoch, identity, first)
+}
 
 /** Playback borrows the draft snapshot. Only transport clock samples advance the waveform cursor. */
 internal class NativeHomeRangePreview(
@@ -14,6 +48,7 @@ internal class NativeHomeRangePreview(
     private val identity = Any()
     private var epoch = 0L
     private var anchor: PlaybackPositionAnchor? = null
+    private var clock: NativeHomeRangePreviewClock? = null
     private var closed = false
     var playing = false
         private set
@@ -27,25 +62,21 @@ internal class NativeHomeRangePreview(
         val from = if (endBoundary) maxOf(start, end - 3.0) else start
         if (!from.isFinite() || !end.isFinite() || from < 0 || from >= end || end > snapshot.durationSeconds) return
         val token = ++epoch
-        val first = (from * 1000).toInt()
-        val last = (end * 1000).toInt()
+        val session = NativeHomeRangePreviewClock(snapshot.durationSeconds, from, end, identity)
+        clock = session
         RecordingPlayback.pauseCurrent()
         if (anchor != null) show(null)
         playing = true
         val accepted = player.play(snapshot, from, end,
             onStarted = {},
             onClockSample = { sample ->
-                if (epoch == token) {
-                    val position = (sample.positionSeconds * 1000).toInt().coerceIn(first, last)
-                    val queued = (sample.queuedUntilSeconds * 1000).toInt().coerceIn(position, last)
-                    show(PlaybackPositionAnchor(position, sample.sampledAtElapsedRealtimeMillis,
-                        true, queued, token, identity, first))
-                }
+                if (epoch == token) show(session.sample(sample, token))
             },
             onFinished = {
                 if (epoch == token) {
                     playing = false
-                    show(PlaybackPositionAnchor(last, SystemClock.elapsedRealtime(), false, last, token, identity, first))
+                    clock = null
+                    show(session.finished(SystemClock.elapsedRealtime(), token))
                     changed()
                 }
             },
@@ -57,6 +88,7 @@ internal class NativeHomeRangePreview(
             })
         if (!accepted) {
             playing = false
+            clock = null
             show(null)
             failed(null)
         }
@@ -73,9 +105,9 @@ internal class NativeHomeRangePreview(
         ++epoch
         playing = false
         player.stop()
-        val now = SystemClock.elapsedRealtime()
-        show(anchor?.let { it.copy(positionMillis = it.positionAt(now), sampledAtElapsedRealtimeMillis = now,
-            playing = false, epoch = epoch) })
+        val stopped = clock?.paused(SystemClock.elapsedRealtime(), epoch)
+        clock = null
+        show(stopped)
         changed()
     }
 
@@ -84,11 +116,20 @@ internal class NativeHomeRangePreview(
         if (anchor != null) show(null)
     }
 
+    fun startShuttle(position: Double, rate: Float, start: Double, end: Double) =
+        player.startShuttle(snapshot, position, rate, start, end)
+
+    fun updateShuttle(position: Double, rate: Float, start: Double, end: Double) =
+        player.updateShuttle(position, rate, start, end)
+
+    fun stopShuttle() = player.stopShuttle()
+
     override fun close() {
         if (closed) return
         closed = true
         ++epoch
         playing = false
+        clock = null
         player.close()
     }
 }

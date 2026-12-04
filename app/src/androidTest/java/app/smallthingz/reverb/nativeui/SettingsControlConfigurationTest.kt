@@ -39,9 +39,11 @@ class SettingsControlConfigurationTest {
                 configure(Configuration(original).apply { setLocale(Locale.ENGLISH); fontScale = 1f })
                 val rows = labels.keys.associateWith { anchor("choice.$it") }
                 val before = caption(rows.getValue("channels")).text.toString()
+                val englishOpen = activity.getString(R.string.open_options)
                 val sizes = rows.mapValues { caption(it.value).textSize }
                 configure(Configuration(original).apply { setLocale(Locale.FRENCH); fontScale = 1.8f })
                 assertNotEquals(before, caption(rows.getValue("channels")).text.toString())
+                assertNotEquals(englishOpen, activity.getString(R.string.open_options))
                 val reference = NativeSettingsDropdownSlots { _, _ -> fail("Unexpected reference click") }
                 try {
                     val layer = FrameLayout(activity)
