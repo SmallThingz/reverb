@@ -212,9 +212,15 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         if (ownsPanelBack) reset()
     }
 
-    /** Covered Range previews must validate their draft and bounds on the return trip. */
     fun discardHomePicture() {
         home = null
+    }
+
+    fun retireCoveredHome() {
+        home = null
+        // The retired Range can be the source of the Library opening or the destination of Back.
+        if (ownsPanelBack) finishSettlement()
+        else if (entering && panel == "library" && !openingOverLibrary) reset()
     }
 
     /** Called before the renderer switches pages, after the navigation owner accepts. */

@@ -387,6 +387,7 @@ internal class NativeHomeScreen(
     }
 
     private fun disconnect() {
+        val lostCoveredRange = liveCoveredRangeId() != null
         if (coveredByLibrary) lastPage = null
         service?.let { recorder ->
             detachedClear = clearStatus?.let { DetachedClear(WeakReference(recorder), it) }
@@ -408,6 +409,7 @@ internal class NativeHomeScreen(
         saveReceiver?.detachUi()
         saveReceiver = null
         savingHere = false
+        if (lostCoveredRange) host.invalidate()
     }
 
     /** A warm recording notification can cover a pinned editor until Home is revealed or the Activity stops. */
@@ -428,10 +430,14 @@ internal class NativeHomeScreen(
         return true
     }
 
-    internal fun coveredRangePreviewPage(): NativePage? {
+    private fun liveCoveredRangeId(): String? {
         // Both replacing the service and abandoning the draft retire its export epoch.
         if (!started || closed || service == null || coveredRangeEpoch != exportEpoch) return null
-        val id = draft?.content?.id ?: return null
+        return draft?.content?.id
+    }
+
+    internal fun coveredRangePreviewPage(): NativePage? {
+        val id = liveCoveredRangeId() ?: return null
         return buildPage().takeIf { page ->
             page.sheet == null && page.items.any { it.kind == "library-range" && it.id == id }
         }

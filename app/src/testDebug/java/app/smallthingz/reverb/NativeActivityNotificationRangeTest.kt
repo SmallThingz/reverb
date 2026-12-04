@@ -1,12 +1,16 @@
 package app.smallthingz.reverb
 
 import android.Manifest.permission.RECORD_AUDIO
+import android.animation.ValueAnimator
 import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
+import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Picture
+import android.graphics.drawable.ColorDrawable
 import android.os.Looper
 import android.view.View
 import androidx.activity.BackEventCompat
@@ -115,7 +119,36 @@ class NativeActivityNotificationRangeTest {
     fun serviceDisconnectRevokesPreviouslyCapturedRangeBeforeLibraryBackWithoutFocusLoss() =
         exercise(CoverCase.DISCONNECT)
 
-    private enum class CoverCase { RETURN, STOP, REFOCUS, PENDING_LAYOUT, DISCONNECT }
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun disconnectDuringLibraryBackDragKeepsLibraryThroughCancelAndFreshBack() =
+        exercise(CoverCase.DRAG_CANCEL)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun disconnectDuringLibraryBackDragLetsTheCurrentInvocationReturnToLiveHome() =
+        exercise(CoverCase.DRAG_INVOKE)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun disconnectDuringAcceptedLibraryBackFinishesOnceToLiveHome() = exerciseWithAnimations(CoverCase.SETTLING)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun disconnectDuringNotificationEntryDropsTheRangeSourceOnTheFirstLiveLibraryFrame() =
+        exerciseWithAnimations(CoverCase.FORWARD_ENTRY)
+
+    private fun exerciseWithAnimations(scenario: CoverCase) {
+        val previousScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            setScale.invoke(null, 1f)
+            exercise(scenario)
+        } finally {
+            setScale.invoke(null, previousScale)
+        }
+    }
+
+    private enum class CoverCase(val disconnectDuringBack: Boolean = false) {
+        RETURN, STOP, REFOCUS, PENDING_LAYOUT, DISCONNECT, FORWARD_ENTRY, DRAG_CANCEL(true), DRAG_INVOKE(true), SETTLING(true)
+    }
 
     private fun frame(picture: Picture) = Bitmap.createBitmap(picture.width, picture.height, Bitmap.Config.ARGB_8888).also {
         Canvas(it).drawPicture(picture)
@@ -201,7 +234,8 @@ class NativeActivityNotificationRangeTest {
                     }
                 }
                 val page = requireNotNull(activity.nativeScreenPage())
-                val homeConnection = if (scenario == CoverCase.DISCONNECT) {
+                val entering = scenario == CoverCase.FORWARD_ENTRY
+                val homeConnection = if (entering || scenario == CoverCase.DISCONNECT || scenario.disconnectDuringBack) {
                     application.boundServiceConnections.single {
                         it !in previousConnections && it.javaClass.name.substringBefore('$') == CaptureServiceUiOwner::class.java.name
                     }
@@ -221,21 +255,27 @@ class NativeActivityNotificationRangeTest {
                     } finally { submit.alpha = alpha }
                     withFooterAction
                 } else null
-                tapNotification(controller) {
-                    if (scenario == CoverCase.PENDING_LAYOUT) {
-                        assertNotNull(renderer.motionPreview("home", page))
-                        assertTrue(motion.hasWindowFocus())
-                        motion.content.requestLayout()
-                        assertTrue(motion.content.isLayoutRequested)
+                if (entering) {
+                    disconnectDuringEntry(controller, motion, renderer, home, requireNotNull(homeConnection), slot)
+                } else {
+                    tapNotification(controller) {
+                        if (scenario == CoverCase.PENDING_LAYOUT) {
+                            assertNotNull(renderer.motionPreview("home", page))
+                            assertTrue(motion.hasWindowFocus())
+                            motion.content.requestLayout()
+                            assertTrue(motion.content.isLayoutRequested)
+                        }
                     }
+                    await("notification routed to Library") { activity.nativeScreenRoute() == "library" }
+                    assertPinned()
                 }
-                await("notification routed to Library") { activity.nativeScreenRoute() == "library" }
                 assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
-                assertPinned()
                 if (scenario == CoverCase.STOP) {
                     controller.pause().stop()
                     stopped = true
-                } else {
+                } else if (scenario.disconnectDuringBack) {
+                    disconnectDuringBack(scenario, activity, motion, renderer, home, requireNotNull(homeConnection), slot)
+                } else if (!entering) {
                     if (live != null) {
                         controller.windowFocusChanged(false)
                         controller.windowFocusChanged(true)
@@ -319,6 +359,175 @@ class NativeActivityNotificationRangeTest {
             application.setComponentNameAndServiceForBindServiceForIntent(intent, null, null)
             if (!granted) application.denyPermissions(RECORD_AUDIO)
             assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
+        }
+    }
+
+    private fun disconnectDuringEntry(controller: ActivityController<MainActivity>, motion: NativeScreenMotion,
+                                      renderer: NativeReverbWindow, home: NativeHomeScreen,
+                                      connection: ServiceConnection, slot: String) {
+        val activity = controller.get()
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val marker = ColorDrawable(Color.CYAN).apply { setBounds(4, 4, 12, 12) }
+        try {
+            tapNotification(controller) {
+                assertTrue(requireNotNull(motion.content.findViewWithTag<View>(slot)).isShown)
+                motion.content.overlay.add(marker)
+            }
+        } finally {
+            motion.content.overlay.remove(marker)
+        }
+        // nativeScreenRoute() is deliberately null during motion. Waiting for "library" there
+        // would miss the period when real Library content and the captured Range are both drawn.
+        await("first presented Library page with an unfinished forward entry") {
+            val pose = ReflectionHelpers.getField<Float>(motion, "pose")
+            motion.moving && ReflectionHelpers.getField<Boolean>(motion, "destinationPresented") &&
+                motion.height * pose > 12f && motion.height * (1f - pose) > 12f
+        }
+        assertTrue(ReflectionHelpers.getField<Boolean>(motion, "entering"))
+        assertTrue(ReflectionHelpers.getField<Boolean>(motion, "committed"))
+        assertEquals("library", ReflectionHelpers.getField<String>(motion, "panel"))
+        val library = owners.getValue("library")
+        val filesTitle = activity.getString(R.string.files_tab)
+        assertEquals(filesTitle, ReflectionHelpers.getField<NativePage>(activity, "presented").title)
+        assertEquals(listOf("home", "library"), routes.snapshot())
+        assertEquals(slot, requireNotNull(home.coveredRangePreviewPage()).items.single { it.kind == "library-range" }.id)
+
+        val sample = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        fun pixel(y: Float = 8f, draw: (Canvas) -> Unit): Int {
+            sample.eraseColor(Color.TRANSPARENT)
+            draw(Canvas(sample).apply { translate(-8f, -y) })
+            return sample.getPixel(0, 0)
+        }
+        val libraryMarker = ColorDrawable(Color.MAGENTA).apply { setBounds(4, 4, 12, 12) }
+        motion.content.overlay.add(libraryMarker)
+        try {
+            val source = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
+            assertEquals("The recorded source is the range that was on screen", Color.CYAN, pixel { it.drawPicture(source) })
+            val libraryTop = motion.height * (1f - ReflectionHelpers.getField<Float>(motion, "pose"))
+            assertEquals("The entry still exposes the outgoing range", Color.CYAN, pixel { motion.draw(it) })
+            assertEquals("Live Library is already visible below the range", Color.MAGENTA, pixel(libraryTop + 8f, motion::draw))
+            connection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
+            assertEquals("The first draw after disconnect uses live Library", Color.MAGENTA, pixel { motion.draw(it) })
+            fun assertSameLibrary() {
+                assertFalse(motion.moving)
+                assertEquals(listOf("home", "library"), routes.snapshot())
+                assertEquals("library", activity.nativeScreenRoute())
+                assertEquals(filesTitle, requireNotNull(activity.nativeScreenPage()).title)
+                assertSame(library, owners.getValue("library"))
+                assertSame(home, owners.getValue("home"))
+            }
+            assertSameLibrary()
+            assertNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
+            assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
+            assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
+            assertNull(home.coveredRangePreviewPage())
+            assertNull(NativeLibraryRangeSlots.published(slot))
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            assertSameLibrary()
+        } finally {
+            motion.content.overlay.remove(libraryMarker)
+            sample.recycle()
+        }
+    }
+
+    private fun disconnectDuringBack(scenario: CoverCase, activity: MainActivity, motion: NativeScreenMotion,
+                                     renderer: NativeReverbWindow, home: NativeHomeScreen,
+                                     connection: ServiceConnection, slot: String) {
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val library = owners.getValue("library")
+        val dispatcher = activity.onBackPressedDispatcher
+        val start = BackEventCompat(1f, 10f, 0f, BackEventCompat.EDGE_LEFT)
+        val drag = BackEventCompat(24f, 10f, .4f, BackEventCompat.EDGE_LEFT)
+        val covered = requireNotNull(home.coveredRangePreviewPage())
+        assertEquals(slot, covered.items.single { it.kind == "library-range" }.id)
+        val picture = requireNotNull(renderer.motionPreview("home", covered))
+        dispatcher.dispatchOnBackStarted(start)
+        dispatcher.dispatchOnBackProgressed(drag)
+        assertTrue(motion.ownsPanelBack)
+        assertEquals(.6f, ReflectionHelpers.getField<Float>(motion, "pose"), .0001f)
+        assertSame(picture, ReflectionHelpers.getField<Picture?>(motion, "destination"))
+        assertEquals(listOf("home", "library"), routes.snapshot())
+
+        // Add a pixel to the live child only after Motion has recorded both pictures.
+        val marker = ColorDrawable(Color.MAGENTA).apply { setBounds(4, 4, 12, 12) }
+        val sample = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        fun displayedPixel(): Int {
+            sample.eraseColor(Color.TRANSPARENT)
+            val canvas = Canvas(sample)
+            canvas.translate(-(motion.content.left + 8f), -(motion.content.top + 8f))
+            motion.draw(canvas)
+            return sample.getPixel(0, 0)
+        }
+        fun assertLiveHome() {
+            assertEquals(listOf("home"), routes.snapshot())
+            assertEquals("home", activity.nativeScreenRoute())
+            assertSame(home, owners.getValue("home"))
+            assertFalse("library" in owners)
+            val items = requireNotNull(activity.nativeScreenPage()).items
+            assertTrue(items.any { it.id == "home.select.one" })
+            assertFalse(items.any { it.kind == "library-range" })
+            assertNull(motion.content.findViewWithTag<View>(slot))
+            assertFalse(motion.moving)
+            assertFalse(activity.isFinishing)
+        }
+        motion.content.overlay.add(marker)
+        try {
+            assertNotEquals("The drag draws the acquired pictures", Color.MAGENTA, displayedPixel())
+            var completions = 0
+            if (scenario == CoverCase.SETTLING) {
+                dispatcher.onBackPressed()
+                assertTrue(motion.closingToHome)
+                assertSame(picture, ReflectionHelpers.getField<Picture?>(motion, "destination"))
+                assertEquals(listOf("home", "library"), routes.snapshot())
+                // Count even a second callback whose Activity revision guard would suppress another pop.
+                val finish = requireNotNull(ReflectionHelpers.getField<(() -> Unit)?>(motion, "terminalBack"))
+                val counted = {
+                    completions++
+                    finish()
+                }
+                ReflectionHelpers.setField(motion, "terminalBack", counted)
+            }
+
+            connection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
+            // No looper advance or new Back event between disconnect and this draw.
+            assertEquals("Disconnect exposes the live child on the first draw", Color.MAGENTA, displayedPixel())
+            assertFalse(motion.moving)
+            assertFalse(motion.ownsPanelBack)
+            assertNull(ReflectionHelpers.getField<Picture?>(motion, "destination"))
+            assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
+            assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
+            assertNull(home.coveredRangePreviewPage())
+            assertNull(NativeLibraryRangeSlots.published(slot))
+            if (scenario == CoverCase.SETTLING) {
+                assertEquals(1, completions)
+            } else {
+                fun assertLibrary() {
+                    assertEquals(listOf("home", "library"), routes.snapshot())
+                    assertEquals("library", activity.nativeScreenRoute())
+                    assertSame(library, owners.getValue("library"))
+                    assertFalse(motion.moving)
+                }
+                assertLibrary()
+                if (scenario == CoverCase.DRAG_CANCEL) {
+                    dispatcher.dispatchOnBackCancelled()
+                    assertLibrary()
+                    dispatcher.dispatchOnBackStarted(start)
+                    dispatcher.dispatchOnBackProgressed(drag)
+                    assertLibrary()
+                }
+                dispatcher.onBackPressed()
+            }
+            assertLiveHome()
+            if (scenario == CoverCase.SETTLING) {
+                shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+                assertEquals("The old settle cannot finish again", 1, completions)
+                assertLiveHome()
+            }
+        } finally {
+            motion.content.overlay.remove(marker)
+            sample.recycle()
         }
     }
 }

@@ -111,6 +111,16 @@ class MainActivity : ComponentActivity() {
                 // A child can acquire and release Back again before the next display frame.
                 owners[destination]?.let(::refreshPanelBackEligibility)
                 requestRender()
+            } else if (destination == "home" && !closed) {
+                val covered = coveredHomeRange ?: return
+                if (covered.coveredRangePreviewPage() == null) {
+                    renderer.clearCoveredHomeRangePreview()
+                    motion.retireCoveredHome()
+                    if (started && routes.current == "library" && presented == null) {
+                        root.removeCallbacks(renderFrame)
+                        renderFrame.run()
+                    }
+                }
             }
         }
         override fun launchPicker(code: Int, intent: Intent) =
