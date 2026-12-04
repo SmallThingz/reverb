@@ -1,7 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.view.Choreographer
+import android.view.View
 import android.view.ViewGroup
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
@@ -35,10 +37,19 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
             assertTrue(range.loadingWaveform && reads.isNotEmpty())
             val motion = ReflectionHelpers.getField<NativeLibraryWaveformMotion>(range.view, "waveformMotion")
             fun pending() = ReflectionHelpers.getField<Choreographer.FrameCallback?>(motion, "pending")
+            fun assertMountedLoadingFrame() {
+                assertTrue("Decoder must still be parked", range.loadingWaveform && reads.isNotEmpty())
+                assertTrue("Mounted range must be resumed", range.view.hostResumed)
+                assertTrue(range.view.isAttachedToWindow && range.view.isShown)
+                assertEquals("Waveform window visibility", View.VISIBLE, range.view.windowVisibility)
+                assertTrue("Loading animation must be enabled", ValueAnimator.getDurationScale() > 0f)
+                assertSame(motion, ReflectionHelpers.getField<NativeLibraryWaveformMotion>(range.view, "waveformMotion"))
+                assertTrue("Visible loading waveform must own a frame", motion.framePending)
+            }
             assertFalse(motion.framePending)
             mount(range)
             expectStart(a)
-            assertTrue(motion.framePending)
+            assertMountedLoadingFrame()
             action("trim")
             InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
             action("save")
@@ -54,7 +65,7 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
             assertSame(accepted, InlineTrimWriterShadow.held)
             assertSame(receiver, trim.active)
             mount(range)
-            assertTrue(motion.framePending)
+            assertMountedLoadingFrame()
             assertNotSame(queued, pending())
             assertSame(range, detail)
             assertSame(receiver, trim.active)
@@ -67,7 +78,7 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
             controller.pause()
             assertFalse(motion.framePending)
             controller.resume()
-            assertTrue(motion.framePending)
+            assertMountedLoadingFrame()
             val last = checkNotNull(pending())
             action("collapse")
             assertNull(detail)

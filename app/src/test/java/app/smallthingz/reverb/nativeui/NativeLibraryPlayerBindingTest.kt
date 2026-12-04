@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
@@ -69,6 +70,8 @@ class NativeLibraryPlayerBindingTest : InlineLibraryPlaybackFixture() {
         mount(range)
         assertTrue(ReflectionHelpers.getField<Boolean>(callbacks, "visible"))
         assertSame(range, detail)
+        assertTrue("The saved row must be attached and shown", range.view.isAttachedToWindow && range.view.isShown)
+        assertEquals("Window visibility at trim completion", View.VISIBLE, range.view.windowVisibility)
         InlineTrimWriterShadow.complete()
         idle()
         assertNull(InlineTrimWriterShadow.pending)
