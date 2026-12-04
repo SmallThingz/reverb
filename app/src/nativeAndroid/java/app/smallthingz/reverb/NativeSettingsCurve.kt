@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.util.TypedValue
 import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlin.math.roundToInt
 import android.view.KeyEvent
@@ -70,17 +71,7 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
             if (color.resourceId == 0) color.data else context.getColor(color.resourceId)
         } else ink
         contentDescription = item.label
-        describePoint()
         invalidate()
-    }
-
-    private fun describePoint() {
-        val i = gesture.selected
-        val p = gesture.points[i]
-        // API 28/29 expose the value alongside the description.
-        val value = context.getString(R.string.silence_curve_accessibility_value, i + 1, gesture.points.size, p.hz, p.db)
-        if (android.os.Build.VERSION.SDK_INT >= 30) stateDescription = value
-        else contentDescription = "${context.getString(R.string.silence_graph_description)} $value"
     }
 
     override fun getAccessibilityClassName(): CharSequence = SeekBar::class.java.name
@@ -181,8 +172,7 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
     private fun emitSelection() {
         val p = gesture.points[gesture.selected]
         publish("${model?.revision}:${gesture.selected}:${p.hz}:${p.db}")
-        describePoint()
-        invalidate()
+        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -204,8 +194,7 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
             gesture.move(event.getX(index), event.getY(index))
             if (event.actionMasked == MotionEvent.ACTION_UP) {
                 val edit = gesture.finish()
-                pointer = -1
-                parent?.requestDisallowInterceptTouchEvent(false)
+                releasePointer()
                 if (edit != null) { emitSelection(); performClick() }
             }
             invalidate()
@@ -216,7 +205,10 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
         val index = gesture.selected
-        val db = gesture.points[index].db
+        val point = gesture.points[index]
+        val db = point.db
+        info.text = context.getString(R.string.silence_curve_accessibility_value,
+            index + 1, gesture.points.size, point.hz, db)
         info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(
             AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT, SILENCE_MIN_DB.toFloat(), 0f, db.toFloat())
         if (!isEnabled) return
@@ -240,28 +232,35 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
             AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> gesture.adjustCutoff(-1) != null
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> gesture.adjustCutoff(1) != null
             AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id -> {
-                val db = arguments?.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, Float.NaN)
-                db != null && db.isFinite() && gesture.setCutoff(db.roundToInt()) != null
+                val db = arguments?.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, Float.NaN) ?: return false
+                if (!db.isFinite()) return false
+                gesture.setCutoff(db.roundToInt()) != null
             }
             else -> return super.performAccessibilityAction(action, arguments)
         }
-        if (changed) emitSelection()
-        return changed
+        return finishControlEdit(changed)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (!isEnabled) return super.onKeyDown(keyCode, event)
-        when (keyCode) {
+        val changed = when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 val step = if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
-                if (event.isShiftPressed) gesture.adjustFrequency(step) else gesture.selectPoint(gesture.selected + step)
+                if (event.isShiftPressed) gesture.adjustFrequency(step) != null else gesture.selectPoint(gesture.selected + step)
             }
-            KeyEvent.KEYCODE_DPAD_UP -> gesture.adjustCutoff(1)
-            KeyEvent.KEYCODE_DPAD_DOWN -> gesture.adjustCutoff(-1)
+            KeyEvent.KEYCODE_DPAD_UP -> gesture.adjustCutoff(1) != null
+            KeyEvent.KEYCODE_DPAD_DOWN -> gesture.adjustCutoff(-1) != null
             else -> return super.onKeyDown(keyCode, event)
         }
-        emitSelection()
+        finishControlEdit(changed)
         return true
+    }
+
+    private fun finishControlEdit(changed: Boolean): Boolean {
+        releasePointer()
+        invalidate()
+        if (changed) emitSelection()
+        return changed
     }
 
     override fun performClick(): Boolean {
@@ -270,10 +269,14 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
         return true
     }
 
-    fun cancelDrag() {
-        gesture.cancel()
+    private fun releasePointer() {
         if (pointer != -1) parent?.requestDisallowInterceptTouchEvent(false)
         pointer = -1
+    }
+
+    fun cancelDrag() {
+        gesture.cancel()
+        releasePointer()
         invalidate()
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
