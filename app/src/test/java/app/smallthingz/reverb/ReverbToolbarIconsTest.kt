@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,10 +9,13 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.LayerDrawable
 import android.view.ContextThemeWrapper
 import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.widget.Button
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -112,33 +116,43 @@ class ReverbToolbarIconsTest {
     }
 
     @Test fun incidentHistoryChangesGlyphAndOutlineWithoutChangingButtonSemantics() {
-        val button = Button(context).apply { isAllCaps = false }
-        button.text = "Incidents"
-        button.setTextColor(Color.WHITE)
-        var clicks = 0
-        button.setOnClickListener { clicks++ }
-        val attrs = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorError))
-        val error = try { attrs.getColor(0, 0) } finally { attrs.recycle() }
-        assertNotEquals(0, error)
-        for (alert in listOf(false, true, false)) {
-            bind(button, if (alert) "incidents-alert" else "incidents", 23, false)
-            val picture = render(requireNotNull(button.foreground), 46)
-            val expectedInk = if (alert) error else Color.WHITE
-            assertTrue((12 until 34).any { y -> (12 until 34).any { x -> picture.getPixel(x, y) == expectedInk } })
-            val border = picture.getPixel(23, 0)
-            assertTrue(kotlin.math.abs(Color.alpha(border) - if (alert) 140 else 255) <= 2)
-            val expectedEdge = if (alert) error else normalEdge
-            for (shift in listOf(0, 8, 16)) {
-                assertTrue(kotlin.math.abs((border ushr shift and 255) - (expectedEdge ushr shift and 255)) <= 2)
+        val host = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            val themed = ContextThemeWrapper(host.get(), R.style.Theme_Reverb_Dark)
+            val button = Button(themed).apply { isAllCaps = false }
+            button.text = "Incidents"
+            button.setTextColor(Color.WHITE)
+            var clicks = 0
+            button.setOnClickListener { clicks++ }
+            host.get().setContentView(button, ViewGroup.LayoutParams(46, 46))
+            assertTrue(button.isAttachedToWindow)
+            assertTrue(button.createAccessibilityNodeInfo().isClickable)
+            val attrs = themed.obtainStyledAttributes(intArrayOf(android.R.attr.colorError))
+            val error = try { attrs.getColor(0, 0) } finally { attrs.recycle() }
+            assertNotEquals(0, error)
+            for (alert in listOf(false, true, false)) {
+                bind(button, if (alert) "incidents-alert" else "incidents", 23, false)
+                val picture = render(requireNotNull(button.foreground), 46)
+                val expectedInk = if (alert) error else Color.WHITE
+                assertTrue((12 until 34).any { y -> (12 until 34).any { x -> picture.getPixel(x, y) == expectedInk } })
+                val border = picture.getPixel(23, 0)
+                assertTrue(kotlin.math.abs(Color.alpha(border) - if (alert) 140 else 255) <= 2)
+                val expectedEdge = if (alert) error else normalEdge
+                for (shift in listOf(0, 8, 16)) {
+                    assertTrue(kotlin.math.abs((border ushr shift and 255) - (expectedEdge ushr shift and 255)) <= 2)
+                }
+                val node = button.createAccessibilityNodeInfo()
+                assertEquals("Incidents", node.text.toString())
+                assertFalse(node.isCheckable)
+                assertFalse(node.isChecked)
+                assertTrue(node.isClickable)
+                assertTrue(AccessibilityAction.ACTION_CLICK in node.actionList)
             }
-            val node = button.createAccessibilityNodeInfo()
-            assertEquals("Incidents", node.text.toString())
-            assertFalse(node.isCheckable)
-            assertFalse(node.isChecked)
-            assertTrue(node.isClickable)
+            button.performClick()
+            assertEquals(1, clicks)
+        } finally {
+            host.pause().stop().destroy()
         }
-        button.performClick()
-        assertEquals(1, clicks)
     }
 
     @Test fun centeredBackMirrorsTheGlyphAndKeepsItsCenterInRtl() {

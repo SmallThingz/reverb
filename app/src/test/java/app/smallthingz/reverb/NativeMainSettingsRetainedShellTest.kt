@@ -1,16 +1,21 @@
 package app.smallthingz.reverb
 
+import android.app.Application
+import android.content.Intent
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.graphics.Picture
 import android.os.Bundle
 import androidx.activity.BackEventCompat
 import kotlinx.coroutines.Job
+import org.junit.After
+import org.junit.Before
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
@@ -19,6 +24,20 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], shadows = [SettingsPublicationEnvironmentShadow::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeMainSettingsRetainedShellTest {
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+    private lateinit var binder: ReverbService.BackgroundRecorderBinder
+    private lateinit var component: ComponentName
+
+    @Before fun registerRecorderBinding() {
+        component = ComponentName(app, ReverbService::class.java)
+        binder = Robolectric.buildService(ReverbService::class.java).get().BackgroundRecorderBinder()
+        shadowOf(app).setComponentNameAndServiceForBindServiceForIntent(Intent().setComponent(component), component, binder)
+    }
+
+    @After fun clearRecorderBinding() {
+        shadowOf(app).setComponentNameAndServiceForBindServiceForIntent(Intent(app, ReverbService::class.java), null, null)
+    }
+
     private inline fun <reified T> field(target: Any, name: String): T =
         target.javaClass.getDeclaredField(name).run { isAccessible = true; get(target) as T }
 
@@ -70,8 +89,6 @@ class NativeMainSettingsRetainedShellTest {
             val renderer = field<NativeReverbWindow>(activity, "renderer")
             val hostFactory = MainActivity::class.java.getDeclaredMethod("screenHost", String::class.java)
                 .apply { isAccessible = true }
-            val binder = Robolectric.buildService(ReverbService::class.java).get().BackgroundRecorderBinder()
-            val component = ComponentName(activity, ReverbService::class.java)
             val jobs = mutableSetOf<Job>()
             val connections = mutableSetOf<ServiceConnection>()
             var observerCount: Int? = null
