@@ -427,7 +427,9 @@ mod android {
             for (slot, (kind, checked, enabled, readout, item)) in styles.into_iter().enumerate() {
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
                     let child = child_at(env, &controls, slot)?;
-                    if matches!(self.page.route.as_str(), "library" | "home" | "settings" | "incidents") {
+                    // native-ui owns a radio's unkeyed ChoiceId tag and validates it on every rebind.
+                    if matches!(children[slot].content, Content::Button { .. } | Content::Text { .. })
+                        && matches!(self.page.route.as_str(), "library" | "home" | "settings" | "incidents") {
                         let tagged = match self.page.route.as_str() {
                             "settings" => item.filter(|i| matches!(i.id.as_str(), "nav:back" | "undo" | "save")),
                             "incidents" => item.filter(|i| matches!(i.id.as_str(), "back" | "selection.start" | "selection.all")),
