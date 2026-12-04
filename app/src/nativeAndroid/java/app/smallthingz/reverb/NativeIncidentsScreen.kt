@@ -44,7 +44,7 @@ internal class NativeIncidentsScreen(
                     if (state.canMutate) {
                         selection.reconcile(state.history.rows, dayFilter)
                         if (state.history.rows.none { it.key == openedRow }) openedRow = null
-                        menuTarget?.let { if (resolveMenuRow(it) == null) closeMenu() }
+                        menuTarget?.let { if (visibleOccurrence(it) == null) closeMenu() }
                     }
                     if (active) { updateTimer(); host.invalidate() }
                 }
@@ -170,14 +170,15 @@ internal class NativeIncidentsScreen(
                         val label = row.liveEnd?.takeIf { it.ongoing }?.labelAt(elapsed) ?: row.timeLabel
                         interactive(NativeItem("row.$key", label, row.processLabel, "toggle",
                             checked = if (selecting) key in selection else row.incident.acknowledged)) { command ->
+                            val current = visibleOccurrence(row) ?: return@interactive
                             when (command) {
-                                "context.open" -> menuTarget = resolveMenuRow(row)
+                                "context.open" -> menuTarget = current
                                 "", "true", "false" -> if (controller.state.canMutate) {
                                     if (selecting) {
-                                        selection.toggle(row)
+                                        selection.toggle(current)
                                         selection.reconcile(controller.state.history.rows, dayFilter)
                                     }
-                                    else controller.toggleAcknowledged(row.incident)
+                                    else controller.toggleAcknowledged(current.incident)
                                 } else openedRow = key
                                 else -> Unit
                             }
@@ -186,11 +187,15 @@ internal class NativeIncidentsScreen(
                         for ((index, line) in details(row, elapsed).lineSequence().withIndex()) {
                             text("detail.$key.$index", line)
                         }
-                        button("copy.$key", context.getString(R.string.incident_copy)) { copy(row) }
-                        button("delete.$key", context.getString(R.string.delete_recording), enabled = ready) {
-                            controller.delete(row.incident)
+                        button("copy.$key", context.getString(R.string.incident_copy)) {
+                            if (openedRow == key) visibleOccurrence(row)?.let(::copy)
                         }
-                        button("detail.close.$key", context.getString(R.string.done)) { openedRow = null }
+                        button("delete.$key", context.getString(R.string.delete_recording), enabled = ready) {
+                            if (openedRow == key) visibleOccurrence(row)?.let { controller.delete(it.incident) }
+                        }
+                        button("detail.close.$key", context.getString(R.string.done)) {
+                            if (openedRow == key) openedRow = null
+                        }
                     }
                 }
             }
@@ -212,7 +217,7 @@ internal class NativeIncidentsScreen(
             val rows = page.items.map { it.id }.filter { it.startsWith("day.") || it.startsWith("group.") || it.startsWith("row.") }
             viewport.bind(rows, host)
         }
-        val menuRow = menuTarget?.let(::resolveMenuRow)
+        val menuRow = menuTarget?.let(::visibleOccurrence)
         if (menuRow == null) closeMenu()
         publishedMenu = menuRow?.let {
             NativeAnchoredMenuModel("row.${it.key}", listOf(
@@ -224,7 +229,7 @@ internal class NativeIncidentsScreen(
         return page.copy(anchoredMenu = publishedMenu)
     }
 
-    private fun resolveMenuRow(target: IncidentPresentation): IncidentPresentation? {
+    private fun visibleOccurrence(target: IncidentPresentation): IncidentPresentation? {
         if (!active || !host.isCurrentRoute || choosingDay || deleting != null) return null
         return controller.state.history.rows.singleOrNull {
             it.key == target.key && it.epochDay == target.epochDay && (dayFilter == null || it.epochDay == dayFilter) &&
@@ -262,7 +267,7 @@ internal class NativeIncidentsScreen(
                 closeMenu()
             } else {
                 if (menu.actions.none { it.id == id && it.enabled }) return
-                val current = resolveMenuRow(target)
+                val current = visibleOccurrence(target)
                 closeMenu()
                 if (current != null) when (id) {
                     "context.copy" -> copy(current)

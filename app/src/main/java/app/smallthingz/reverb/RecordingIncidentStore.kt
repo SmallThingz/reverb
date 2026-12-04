@@ -340,6 +340,12 @@ internal fun recordingIncidentHasSessionIdentity(
     incident: RecordingIncident,
 ): Boolean = incident.pid > 0 && incident.captureArmedAtMillis > 0L
 
+private fun recordingIncidentProcessesConflict(left: RecordingIncident, right: RecordingIncident): Boolean {
+    if (left.pid > 0 && right.pid > 0 && left.pid != right.pid) return true
+    return left.processStartedAtMillis > 0L && right.processStartedAtMillis > 0L &&
+        left.processStartedAtMillis != right.processStartedAtMillis
+}
+
 internal fun recordingIncidentReferenceMatches(
     candidate: RecordingIncident,
     reference: RecordingIncident,
@@ -349,22 +355,14 @@ internal fun recordingIncidentReferenceMatches(
         return candidate.pid == reference.pid && candidate.processStartedAtMillis == reference.processStartedAtMillis &&
             candidate.observationId > 0L && candidate.observationId == reference.observationId
     }
-    if (recordingIncidentsShareCaptureSession(candidate, reference)) return true
-    if (candidate.kind == RecordingIncidentKind.UNEXPECTED_ERROR &&
-        ((candidate.pid > 0 && reference.pid > 0 && candidate.pid != reference.pid) ||
-            (candidate.processStartedAtMillis > 0L && reference.processStartedAtMillis > 0L &&
-                candidate.processStartedAtMillis != reference.processStartedAtMillis))
-    ) return false
-
-    // Exact interruption timestamp is retained only as a legacy identity fallback. Once both
-    // records carry capture-session identity, a session mismatch is authoritative even when two
-    // independent incidents happen to land on the same wall-clock millisecond.
     if (recordingIncidentHasSessionIdentity(candidate) &&
         recordingIncidentHasSessionIdentity(reference)
     ) {
-        return false
+        return recordingIncidentsShareCaptureSession(candidate, reference)
     }
-    return candidate.occurredAtMillis == reference.occurredAtMillis
+    // A legacy timestamp can fill in missing identity, but cannot override a known different process.
+    return candidate.occurredAtMillis == reference.occurredAtMillis &&
+        !recordingIncidentProcessesConflict(candidate, reference)
 }
 
 /** Shared mutation authority: retain legacy compatibility, but never choose an arbitrary match. */

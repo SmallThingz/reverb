@@ -70,6 +70,38 @@ class NativeIncidentAnchoredMenuTest {
             assertEquals(listOf(listOf(updated)), f.store.deletions)
         }
 
+    @Test fun detailActionsRecheckTheLiveOccurrenceBeforeTheNextPresentation() =
+        NativeIncidentsOwnerFixture().use { f ->
+            val target = RecordingIncident(10_000L, pid = 27, processStartedAtMillis = 1)
+            val anotherDay = RecordingIncident(90_000_000L)
+            f.store.records = listOf(target, anotherDay)
+            f.open()
+            val key = recordingIncidentPresentationKey(target)
+            val rowId = "row.$key"
+            f.screen.action(rowId, "context.open")
+            f.screen.page()
+            f.screen.action("context.details", "")
+            assertTrue(f.screen.page().items.any { it.id == "delete.$key" && it.enabled })
+
+            // Publish to the controller, keeping the previously mounted controls for this turn.
+            val enriched = target.copy(resumedAtMillis = 12_000L)
+            f.store.records = listOf(enriched, anotherDay)
+            f.store.revisions.value++
+            f.idle()
+            f.screen.action("delete.$key", "")
+            assertEquals(listOf(listOf(enriched)), f.store.deletions)
+
+            val replacement = enriched.copy(processStartedAtMillis = 2)
+            f.store.records = listOf(replacement, anotherDay)
+            f.store.revisions.value++
+            f.idle()
+            assertTrue(f.history.controller.state.history.rows.any { it.incident == replacement })
+            f.screen.action("delete.$key", "")
+            f.screen.action(rowId, "true") // The store fixture rejects any acknowledgement.
+            assertEquals(listOf(listOf(enriched)), f.store.deletions)
+            assertFalse(f.screen.page().items.any { it.id == "delete.$key" })
+        }
+
     @Test fun heldHistoryDisablesMutationButDismissDoesNotRequireMutationAdmission() =
         NativeIncidentsOwnerFixture().use { f ->
             f.open()
