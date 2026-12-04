@@ -191,6 +191,42 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         }
     }
 
+    @Test fun durationFloorKeepsTheOriginWhenResizingEitherEndpoint() {
+        start()
+        store().use { source ->
+            val minimum = .05f.toDouble()
+            val pinned = source.snapshot(72_000.0)
+            range(ONE_SHOT, pinned)
+            screen.action("range.start", "0")
+            screen.action("range.end", "1")
+            screen.action("range.duration", "-1")
+            assertEquals(0.0, item("range.start").value.toDouble(), 0.0)
+            assertEquals(minimum, item("range.end").value.toDouble(), 0.0)
+
+            screen.action("range.start", "0")
+            screen.action("range.duration", "-1")
+            assertEquals(0.0, item("range.start").value.toDouble(), 0.0)
+            assertEquals(minimum, item("range.end").value.toDouble(), 0.0)
+            assertTrue(screen.back())
+            assertClosed(pinned)
+        }
+    }
+
+    @Test fun exactCapJustBelowTheFloatMinimumWinsForBothEndpoints() {
+        val end = .05f
+        val cap = .05
+        assertTrue(end.toDouble() > cap)
+        for (request in listOf(-1.0, 1.0)) {
+            fun resize(editEnd: Boolean) = requireNotNull(
+                NativeHomeDurationBounds(72_000.0, 0f, end, editEnd, cap).resizedEndpoint(request))
+            assertEquals(Math.nextDown(end).toDouble(), resize(true), 0.0)
+            val start = resize(false)
+            assertTrue(start > 0.0)
+            assertTrue(end.toDouble() - start <= cap)
+            assertTrue(end.toDouble() - Math.nextDown(start.toFloat()).toDouble() > cap)
+        }
+    }
+
     @Test fun handoffRetiresOnlyCaptureVisualizationAndReturningHomeRegistersOnce() {
         start(recording = true)
         val host = FrameLayout(activity)

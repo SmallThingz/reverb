@@ -23,7 +23,8 @@ internal class NativeHomeDurationBounds(
     /** Choose the closest service-representable endpoint inside the exact cap. */
     fun resizedEndpoint(request: Double): Double? {
         if (!request.isFinite() || !maximum.isFinite() || maximum <= 0.0) return null
-        val amount = request.coerceIn(minOf(.05, maximum), maximum)
+        val minimum = minOf(homeRangeMinimumSeconds(available).toDouble(), maximum)
+        val amount = request.coerceIn(minimum, maximum)
         if (editingEnd) {
             var candidate = (first + amount).coerceAtMost(available).toFloat()
             if (candidate <= start) candidate = Math.nextUp(start)
