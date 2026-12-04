@@ -5,12 +5,15 @@ import android.graphics.PointF
 import app.smallthingz.reverb.NativeFineSeekRateFixture
 import app.smallthingz.reverb.NativeFineSeekRateFixture.Contact
 import app.smallthingz.reverb.NativeFineSeekRateFixture.Geometry
+import app.smallthingz.reverb.NativeWindowFineSeek
 import app.smallthingz.reverb.PreviewFixtureCleanup
 import app.smallthingz.reverb.ReverbAndroidRuntime
 import app.smallthingz.reverb.releasedFineSeekDisplayDelta
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -27,8 +30,8 @@ class NativeSpringFineSeekStateTest {
     private val owners = mutableListOf<NativeFineSeekRateFixture>()
 
     private fun harness(slop: Float = 10f, initialEnabled: Boolean = true, durationSeconds: Float = 100f,
-        onInvalidate: () -> Unit = {}) = NativeFineSeekRateFixture(durationSeconds, slop, initialEnabled,
-            onInvalidate).also(owners::add)
+        windowSlot: NativeWindowFineSeek? = null, onInvalidate: () -> Unit = {}) =
+        NativeFineSeekRateFixture(durationSeconds, slop, initialEnabled, onInvalidate, windowSlot).also(owners::add)
 
     @Before fun loadProductionRenderer() = ReverbAndroidRuntime.ensureLoaded()
 
@@ -128,7 +131,10 @@ class NativeSpringFineSeekStateTest {
     }
 
     @Test fun releaseClearsTheGestureAndBindingWhenItsCancelCallbackThrows() {
-        val h = harness()
+        val slot = NativeWindowFineSeek()
+        val h = harness(windowSlot = slot)
+        val retired = checkNotNull(slot.view)
+        val retiredHandle = h.handle
         val failure = IllegalStateException("cancel failed")
         var cancelled = 0
         h.bind(h.binding("retired").copy(cancelInput = {
@@ -137,16 +143,37 @@ class NativeSpringFineSeekStateTest {
         }))
         h.send(event(266f, 60f, true, false))
         assertTrue(h.dragging)
+        assertEquals(1, h.queuedFrames)
 
-        assertSame(failure, runCatching(h::closePuck).exceptionOrNull())
-        h.send(event(266f, 60f, true, false))
+        assertSame(failure, runCatching(slot::clear).exceptionOrNull())
+        assertNull(slot.view)
+        assertNull(retired.parent)
+        assertFalse(retired.isAttachedToWindow)
+        assertEquals(listOf("retired"), h.resourceCancels)
+        assertEquals(1, cancelled)
+        val beforeStaleInput = h.events.toList()
+        retired.bind(h.binding("stale"), dark = false)
+        assertFalse(retired.isEnabled)
+        assertFalse(retired.isClickable)
+        assertFalse(retired.isFocusable)
+        h.send(event(266f, 60f, true, false), expectClosed = true)
+        assertEquals(beforeStaleInput, h.events)
         assertFalse(h.dragging)
         assertFalse(h.needsFrames)
-        assertEquals(0f, h.horizontalPull, 0f)
-        h.closePuck()
+        h.assertClosedAndCleared(retiredHandle)
+        slot.clear()
         assertEquals(1, cancelled)
+        assertEquals(listOf("retired"), h.resourceCancels)
 
         h.bind(h.binding("reopened"))
+        val reopened = checkNotNull(slot.view)
+        assertNotSame(retired, reopened)
+        assertTrue(retiredHandle != h.handle)
+        assertTrue(reopened.isAttachedToWindow && reopened.hasWindowFocus())
+        assertFalse(h.dragging)
+        assertFalse(h.needsFrames)
+        assertEquals(0, h.queuedFrames)
+        assertEquals(0f, h.horizontalPull, 0f)
         h.send(event(266f, 60f, true, false))
         assertTrue(h.dragging)
         assertEquals("reopened:begin", h.events.last())
@@ -154,6 +181,7 @@ class NativeSpringFineSeekStateTest {
 
     @Test fun pointerFailureRemainsPrimaryWhenCancelReentersReleaseAndThrows() {
         val h = harness()
+        val retiredHandle = h.handle
         val primary = IllegalStateException("begin failed")
         val cleanup = IllegalStateException("cancel failed")
         var cancelled = 0
@@ -169,9 +197,11 @@ class NativeSpringFineSeekStateTest {
         assertEquals(listOf(cleanup), primary.suppressed.toList())
         assertFalse(h.dragging)
         assertFalse(h.needsFrames)
+        h.assertClosedAndCleared(retiredHandle)
+        assertTrue(h.resourceCancels.isEmpty()) // Begin threw before returning a gesture resource.
         h.cancel()
         h.closePuck()
-        h.send(event(266f, 60f, false, true))
+        h.send(event(266f, 60f, false, true), expectClosed = true)
         assertEquals(1, cancelled)
         assertFalse(h.events.any { it.endsWith(":end") || it.endsWith(":toggle") })
     }
@@ -186,9 +216,18 @@ class NativeSpringFineSeekStateTest {
         failInvalidation = true
         assertSame(expected, runCatching(state::cancel).exceptionOrNull())
         failInvalidation = false
+        assertFalse(state.dragging)
+        assertFalse(state.needsFrames)
+        assertEquals(0f, state.horizontalPull, 0f)
+        assertEquals(0f, state.rawVerticalPull, 0f)
+        assertEquals(0, state.queuedFrames)
+        assertEquals(1, cancelled)
+        assertEquals(listOf("throwing"), state.resourceCancels)
         state.cancel()
         state.closePuck()
         assertEquals(1, cancelled)
+        assertEquals(listOf("throwing"), state.resourceCancels)
+        assertEquals(0, state.queuedFrames)
         assertFalse(state.dragging)
         assertFalse(state.needsFrames)
     }
@@ -200,6 +239,7 @@ class NativeSpringFineSeekStateTest {
         var ended = 0
         var cancelled = 0
         val state = harness(onInvalidate = { if (failInvalidation) throw visualFailure })
+        val retiredHandle = state.handle
         state.bind(state.binding("normal-up",
             onEnd = {
                 ended++
@@ -226,10 +266,11 @@ class NativeSpringFineSeekStateTest {
         assertEquals(listOf("normal-up:start", "normal-up:begin", "normal-up:commit", "normal-up:end"), state.events)
         assertFalse(state.dragging)
         assertFalse(state.needsFrames)
-        assertEquals(0f, state.horizontalPull, 0f)
+        state.assertClosedAndCleared(retiredHandle)
+        assertTrue(state.resourceCancels.isEmpty()) // End owned the already finishing gesture.
         state.cancel()
         state.closePuck()
-        state.send(event(266f, 60f, false, true))
+        state.send(event(266f, 60f, false, true), expectClosed = true)
         assertEquals(1, ended)
         assertEquals(0, cancelled)
     }

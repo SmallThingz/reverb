@@ -40,14 +40,23 @@ impl Host for Effects {
         Ok(())
     }
     fn action(&mut self, _: &mut Controller, action: Action) -> ResultOf<()> {
-        self.actions.push(match action {
+        let mut words = match action {
             Action::Begin(_, rate) => [1., rate, 0.],
             Action::Commit(_, delta, tolerance) => [2., delta, tolerance],
             Action::Shuttle(_, rate, pending) => [3., rate, pending],
             Action::End(_) => [4., 0., 0.], Action::Cancel(_) => [5., 0., 0.],
             Action::Toggle(_) => [6., 0., 0.],
+            Action::Invalidate => [7., 0., 0.],
             _ => return Ok(()),
-        });
+        };
+        // stop_drag redraws before delivering End/Cancel. Android must claim the
+        // terminal callback before redrawing, since either callback can reenter.
+        if matches!(action, Action::End(_) | Action::Cancel(_))
+            && self.actions.last().is_some_and(|previous| previous[0] == 7.) {
+            self.actions.pop();
+            words[1] = 1.;
+        }
+        self.actions.push(words);
         Ok(())
     }
 }
@@ -235,7 +244,12 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeFineSeekRust_step<'a>(
                     tap_consumed = route.tap_consumed;
                 }
                 4 => { c.frame(e,nanos).ok()?; }
-                5 => { c.cancel(e).ok()?; puck.root = PointerPhaseRoot::default(); puck.previous.fill(None); puck.tap_owner = None; }
+                5 | 7 => {
+                    if op == 5 { c.cancel(e) } else { c.release(e) }.ok()?;
+                    puck.root = PointerPhaseRoot::default();
+                    puck.previous.fill(None);
+                    puck.tap_owner = None;
+                }
                 _ => {}
             }
             let pull = c.pull();

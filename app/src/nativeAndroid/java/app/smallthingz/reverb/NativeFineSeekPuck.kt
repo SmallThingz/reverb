@@ -44,12 +44,15 @@ internal open class NativeFineSeekPuck(
     private var closed = false
     private var model: NativeFineSeekModel? = null
     private var generation = 0L
+    private var inputEpoch = 0L
+    // Cancellation stops an in-flight effect packet. Only a new owner protects
+    // the replacement run from cleanup if the old callback subsequently throws.
+    private var ownerEpoch = 0L
     private var gesture: NativeFineSeekGesture? = null
     private var pointer = MotionEvent.INVALID_POINTER_ID
     private var compactTap = false
     private var pointerBinding: NativeFineSeekModel? = null
     private var admission: (() -> Boolean)? = null
-    private var suppressCancellation = false
     private var scheduled = false
     private var dispatching = false
     private var dark = false
@@ -72,9 +75,31 @@ internal open class NativeFineSeekPuck(
             update(6)
         }
 
-    private val frame = Choreographer.FrameCallback {
+    private var frame: Choreographer.FrameCallback? = null
+
+    private fun syncFrames() {
+        if (state[10] == 0f || !admitted()) {
+            stopFrames()
+            return
+        }
+        if (scheduled) return
+        val current = frame ?: object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (this !== frame || !scheduled) return
+                scheduled = false
+                if (admitted()) update(4, time = frameTimeNanos)
+            }
+        }.also { frame = it }
+        scheduled = true
+        clock.post(current)
+    }
+
+    private fun stopFrames() {
+        val previous = frame
+        frame = null
+        val remove = scheduled
         scheduled = false
-        if (admitted()) update(4, time = it)
+        if (remove && previous != null) clock.remove(previous)
     }
 
     fun bind(model: NativeFineSeekModel, dark: Boolean) {
@@ -87,10 +112,12 @@ internal open class NativeFineSeekPuck(
         this.model = model
         if (old == null || old.interactionKey != model.interactionKey || old.compact != model.compact ||
             old.enabled != model.enabled || old.durationSeconds != model.durationSeconds) {
-            cancelInput()
-            if (closed) return
             generation++
+            ownerEpoch++
             pointerBinding = null
+            cancelInput()
+            if (closed || this.model !== model) return
+            stopFrames()
         }
         this.dark = dark
         isEnabled = model.enabled
@@ -103,15 +130,17 @@ internal open class NativeFineSeekPuck(
     private fun admitted() = !closed && model?.enabled == true && isAttachedToWindow &&
         isShown && windowVisibility == VISIBLE && hasWindowFocus()
 
-    private fun update(op: Int, x: Float = 0f, y: Float = 0f, time: Long = 0L, input: MotionEvent? = null) {
+    private fun step(bound: NativeFineSeekModel, op: Int, output: FloatArray, x: Float = 0f,
+                     y: Float = 0f, time: Long = 0L) {
+        NativeFineSeekRust.step(handle, op, width, height, verticalGestureHeightPx ?: -1,
+            resources.displayMetrics.density, slop, bound.durationSeconds, bound.compact, bound.enabled,
+            generation, x, y, time, output)
+    }
+
+    private fun update(op: Int, x: Float = 0f, y: Float = 0f, time: Long = 0L, input: MotionEvent? = null,
+                       notifyCancellation: Boolean = true) {
         val bound = model ?: return
         if (closed || handle == 0L) return
-        if (op in 2..4 && admission?.invoke() == false) {
-            // A newer wheel/marker generation owns the transport. Only retire local input.
-            suppressCancellation = true
-            try { cancelInput() } finally { suppressCancellation = false }
-            return
-        }
         // A commit can synchronously publish, replace, or retire this same View.
         val nested = dispatching
         val output = when {
@@ -134,16 +163,22 @@ internal open class NativeFineSeekPuck(
                 output[offset + 4] = input.getToolType(i).toFloat()
             }
         }
-        NativeFineSeekRust.step(handle, op, width, height, verticalGestureHeightPx ?: -1,
-            resources.displayMetrics.density, slop, bound.durationSeconds, bound.compact, bound.enabled,
-            generation, x, y, time, output)
-        if (output !== state) output.copyInto(state, endIndex = 44)
-        if (input != null && output[63] != 0f) compactTap = false
-        val key = generation
+        val epoch = inputEpoch
+        val owner = ownerEpoch
         dispatching = true
         try {
+            val revoked = op in 2..4 && admission?.invoke() == false
+            if (closed || epoch != inputEpoch) return
+            if (revoked) {
+                // A newer wheel/marker generation owns the transport. Only retire local input.
+                cancelInput(notifyCancellation = false)
+                return
+            }
+            step(bound, op, output, x, y, time)
+            if (output !== state) output.copyInto(state, endIndex = 44)
+            if (input != null && output[63] != 0f) compactTap = false
             for (i in 0 until output[43].toInt()) {
-                if (closed || generation != key) break
+                if (closed || inputEpoch != epoch) break
                 val offset = 44 + 3 * i
                 val a = output[offset + 1]
                 val b = output[offset + 2]
@@ -152,9 +187,11 @@ internal open class NativeFineSeekPuck(
                         compactTap = false
                         val callbacks = pointerBinding ?: bound
                         callbacks.interactionStart()
-                        if (closed || generation != key) break
-                        val next = if (admitted() && admission?.invoke() != false) callbacks.begin(a) else null
-                        if (closed || generation != key) {
+                        if (closed || inputEpoch != epoch) break
+                        val accepted = admitted() && admission?.invoke() != false
+                        if (closed || inputEpoch != epoch) break
+                        val next = if (accepted) callbacks.begin(a) else null
+                        if (closed || inputEpoch != epoch) {
                             next?.cancel()
                             break
                         }
@@ -162,49 +199,64 @@ internal open class NativeFineSeekPuck(
                         if (next == null) { cancelInput(); break }
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
-                    2 -> if (gesture?.commit(a, b) != true) { cancelInput(); break }
-                    3 -> if (gesture?.shuttle(a, b) != true) { cancelInput(); break }
-                    4 -> {
-                        val completed = gesture
-                        gesture = null
-                        if (completed?.finish() == false) completed.cancel()
+                    2 -> if (gesture?.commit(a, b) != true && inputEpoch == epoch) { cancelInput(); break }
+                    3 -> if (gesture?.shuttle(a, b) != true && inputEpoch == epoch) { cancelInput(); break }
+                    4 -> deliverTerminal(end = true, redraw = a != 0f, cancelBinding = null)
+                    5 -> deliverTerminal(end = false, redraw = a != 0f,
+                        cancelBinding = if (notifyCancellation) model?.cancelInput else null)
+                    6 -> if (admitted() && admission?.invoke() != false && inputEpoch == epoch) {
+                        dispatchToggle(pointerBinding ?: bound)
                     }
-                    5 -> {
-                        try { retireGesture() } finally {
-                            if (!suppressCancellation) model?.cancelInput?.invoke()
-                        }
-                    }
-                    6 -> if (admitted() && admission?.invoke() != false) {
-                        super.performClick()
-                        (pointerBinding ?: bound).toggle()
-                    }
+                    7 -> invalidate()
                 }
             }
+            if (!closed && inputEpoch == epoch) {
+                // A rejected final commit can arrive after Rust has already ended the run.
+                if (op == 5 && gesture != null) deliverTerminal(end = false, redraw = false,
+                    cancelBinding = if (notifyCancellation) model?.cancelInput else null)
+                if (op == 6) invalidate() // Geometry, focus or visibility changed outside the controller.
+                syncFrames()
+            }
+        } catch (failure: Throwable) {
+            if (!closed && ownerEpoch == owner) retireController(failure, notifyCancellation)
+            throw failure
         } finally {
             dispatching = nested
-            invalidate()
-            if (state[10] != 0f && !scheduled && admitted()) {
-                scheduled = true
-                clock.post(frame)
-            }
         }
     }
 
-    private fun retireGesture() {
-        val previous = gesture
+    private fun deliverTerminal(end: Boolean, redraw: Boolean, cancelBinding: (() -> Unit)?) {
+        val resource = gesture
         gesture = null
-        previous?.cancel()
+        val epoch = inputEpoch
+        var failure = closePreservingPrimaryFailure(null) {
+            if (redraw) {
+                invalidate()
+                if (inputEpoch == epoch) syncFrames()
+            }
+        }
+        failure = closePreservingPrimaryFailure(failure) {
+            if (end) {
+                if (resource?.finish() == false) resource.cancel()
+            } else {
+                resource?.cancel()
+            }
+        }
+        closePreservingPrimaryFailure(failure) { cancelBinding?.invoke() }?.let { throw it }
     }
 
-    private fun cancelInput() {
+    private fun clearPointer() {
         streamActive = false
         pointer = MotionEvent.INVALID_POINTER_ID
         compactTap = false
+        admission = null
+    }
+
+    private fun cancelInput(notifyCancellation: Boolean = true) {
+        inputEpoch++
+        clearPointer()
         parent?.requestDisallowInterceptTouchEvent(false)
-        try { update(5) } finally {
-            admission = null
-            retireGesture()
-        }
+        update(5, notifyCancellation = notifyCancellation)
     }
 
     private fun overPuck(x: Float, y: Float) = x >= state[0] && y >= state[1] && x < state[2] && y < state[3]
@@ -215,20 +267,31 @@ internal open class NativeFineSeekPuck(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (event.isFromSource(InputDevice.SOURCE_MOUSE) && event.buttonState != MotionEvent.BUTTON_PRIMARY) return false
+                val previousOwner = ownerEpoch
                 cancelInput()
+                if (previousOwner != ownerEpoch) return true
+                if (!admitted()) return false
                 val bound = model ?: return false
+                val owner = ++ownerEpoch
                 if (pointerBinding == null) pointerBinding = bound
                 if (!bound.compact) {
-                    admission = bound.captureAdmission()
-                    if (admission?.invoke() != true) {
-                        admission = null
-                        bound.cancelInput()
-                        return true
+                    val epoch = inputEpoch
+                    try {
+                        val accepts = bound.captureAdmission()
+                        if (closed || inputEpoch != epoch) return true
+                        val accepted = accepts()
+                        if (closed || inputEpoch != epoch) return true
+                        if (!accepted) { bound.cancelInput(); return true }
+                        admission = accepts
+                    } catch (failure: Throwable) {
+                        if (!closed && ownerEpoch == owner) retireController(failure)
+                        throw failure
                     }
                 }
                 streamActive = true
                 pointer = event.getPointerId(0)
                 compactTap = bound.compact && overPuck(event.x, event.y)
+                stopFrames()
                 update(1, event.x, event.y, input = event)
             }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP,
@@ -239,27 +302,32 @@ internal open class NativeFineSeekPuck(
                 val up = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_POINTER_UP
                 val ownerUp = up && event.getPointerId(event.actionIndex) == pointer
                 val bound = model
+                val epoch = inputEpoch
                 update(if (up) 3 else 2, event.x, event.y, input = event)
+                if (epoch != inputEpoch) return true
+                // The click may synchronously start a new DOWN on this same view.
+                if (event.actionMasked == MotionEvent.ACTION_UP) streamActive = false
                 if (ownerUp) {
                     val tap = compactTap
                     compactTap = false
                     admission = null
                     pointer = MotionEvent.INVALID_POINTER_ID
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    if (tap && bound === model) performClick()
+                    if (tap && bound === model && epoch == inputEpoch) performClick()
                 }
-                if (event.actionMasked == MotionEvent.ACTION_UP) streamActive = false
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancelInput()
         }
         return true
     }
 
-    override fun performClick(): Boolean {
-        val active = model ?: return false
+    override fun performClick(): Boolean = model?.let { dispatchToggle(it) } ?: false
+
+    private fun dispatchToggle(active: NativeFineSeekModel): Boolean {
         if (!admitted()) return false
+        val epoch = inputEpoch
         super.performClick()
-        active.toggle()
+        if (epoch == inputEpoch && admitted()) active.toggle()
         return true
     }
 
@@ -274,29 +342,64 @@ internal open class NativeFineSeekPuck(
         if (!isVisible) suspendInput() else update(6)
     }
     override fun onDetachedFromWindow() {
-        suspendInput()
-        super.onDetachedFromWindow()
+        val failure = closePreservingPrimaryFailure(null) { suspendInput() }
+        closePreservingPrimaryFailure(failure) { super.onDetachedFromWindow() }?.let { throw it }
     }
     private fun suspendInput() {
-        cancelInput()
-        if (scheduled) clock.remove(frame)
-        scheduled = false
+        val failure = closePreservingPrimaryFailure(null) { cancelInput() }
+        closePreservingPrimaryFailure(failure) { stopFrames() }?.let { throw it }
     }
     override fun close() {
         if (closed) return
         closed = true
-        parent?.requestDisallowInterceptTouchEvent(false)
+        retireController(null)
+    }
+
+    private fun retireController(primary: Throwable?, notifyCancellation: Boolean = true) {
+        val bound = model
+        val resource = gesture
+        val permanent = closed
+        var cancelBinding = resource != null
+        var redrawBeforeCancel = false
+        gesture = null
+        pointerBinding = null
+        clearPointer()
+        inputEpoch++
+        ownerEpoch++
         generation++
-        try { retireGesture() } finally {
-            if (scheduled) clock.remove(frame)
-            scheduled = false
-            if (handle != 0L) NativeFineSeekRust.close(handle)
+        var failure = closePreservingPrimaryFailure(primary) { stopFrames() }
+        if (handle != 0L && bound != null) {
+            failure = closePreservingPrimaryFailure(failure) {
+                step(bound, 7, state)
+                for (i in 0 until state[43].toInt()) {
+                    val offset = 44 + 3 * i
+                    if (state[offset] == 5f) {
+                        cancelBinding = true
+                        redrawBeforeCancel = state[offset + 1] != 0f
+                    }
+                }
+                // A still-mounted field can accept a fresh DOWN after the failed run.
+                // Restoring its binding is not a new enabled-state notification.
+                if (!permanent) step(bound, 0, state)
+            }
+        }
+        if (permanent) {
+            val retired = handle
             handle = 0L
             model = null
-            isEnabled = false
-            isClickable = false
-            isFocusable = false
+            state.fill(0f)
+            failure = closePreservingPrimaryFailure(failure) { if (retired != 0L) NativeFineSeekRust.close(retired) }
         }
+        failure = closePreservingPrimaryFailure(failure) { parent?.requestDisallowInterceptTouchEvent(false) }
+        if (redrawBeforeCancel) failure = closePreservingPrimaryFailure(failure) { invalidate() }
+        failure = closePreservingPrimaryFailure(failure) { resource?.cancel() }
+        if (cancelBinding && notifyCancellation) failure = closePreservingPrimaryFailure(failure) { bound?.cancelInput?.invoke() }
+        if (permanent) {
+            failure = closePreservingPrimaryFailure(failure) { isEnabled = false }
+            failure = closePreservingPrimaryFailure(failure) { isClickable = false }
+            failure = closePreservingPrimaryFailure(failure) { isFocusable = false }
+        }
+        closePreservingPrimaryFailure(failure) { invalidate() }?.let { throw it }
     }
 
     override fun onDraw(canvas: Canvas) {
