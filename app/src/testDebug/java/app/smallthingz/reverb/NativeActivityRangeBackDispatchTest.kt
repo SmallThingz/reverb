@@ -2,11 +2,15 @@ package app.smallthingz.reverb
 
 import android.animation.ValueAnimator
 import android.app.Application
+import android.graphics.Picture
 import android.os.Bundle
+import android.os.Looper
 import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
+import java.time.Duration
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,11 +18,15 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeActivityRangeBackDispatchTest {
     private fun withActivity(routes: ArrayList<String> = arrayListOf("home"), animationScale: Float = 0f,
@@ -27,7 +35,7 @@ class NativeActivityRangeBackDispatchTest {
             block(controller.get(), host, delegated) { controller.windowFocusChanged(it) }
         }
 
-    private fun withController(routes: ArrayList<String>, animationScale: Float,
+    private fun withController(routes: ArrayList<String>, animationScale: Float, mountedPanel: Boolean = false,
                                block: (ActivityController<MainActivity>, FrameLayout, () -> Int) -> Unit) {
         val app: Application = RuntimeEnvironment.getApplication()
         val prefs = getRecorderPreferences(app)
@@ -49,9 +57,16 @@ class NativeActivityRangeBackDispatchTest {
             controller.create(saved).start().resume()
             try {
                 fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
-                (field("renderer").get(activity) as NativeReverbWindow).setStarted(false)
-                (field("insetHost").get(activity) as NativeWindowInsetsFrame).setMaterialTheme(null)
-                controller.visible().windowFocusChanged(true)
+                if (mountedPanel) {
+                    controller.visible()
+                    val motion = field("motion").get(activity) as NativeScreenMotion
+                    awaitPanel(activity, motion, "attached Incidents window") { motion.isAttachedToWindow }
+                    controller.windowFocusChanged(true)
+                } else {
+                    (field("renderer").get(activity) as NativeReverbWindow).setStarted(false)
+                    (field("insetHost").get(activity) as NativeWindowInsetsFrame).setMaterialTheme(null)
+                    controller.visible().windowFocusChanged(true)
+                }
                 (field("renderFrame").get(activity) as Runnable).run()
                 val host = field("root").get(activity) as FrameLayout
                 block(controller, host) { delegated }
@@ -61,6 +76,65 @@ class NativeActivityRangeBackDispatchTest {
                 assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
             }
         }
+    }
+
+    private fun panelState(activity: MainActivity, motion: NativeScreenMotion): String {
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+        val destination = ReflectionHelpers.getField<Picture?>(motion, "destination")
+        val back = motion.content.findViewWithTag<Button>("back")
+        val owner = owners[routes.current]
+        val tracked = ReflectionHelpers.getField<NativeScreen?>(activity, "trackedPanel")
+        return "routes=${routes.snapshot()} started=${ReflectionHelpers.getField<Boolean>(activity, "started")} " +
+            "presented=${ReflectionHelpers.getField<NativePage?>(activity, "presented") != null} " +
+            "ownerAllowsBack=${owner?.previewsRouteBack} trackedOwner=${owner != null && tracked === owner} " +
+            "rendererStarted=${ReflectionHelpers.getField<Boolean>(renderer, "started")} " +
+            "focused=${motion.hasWindowFocus()} viewport=${motion.width}x${motion.height} " +
+            "mountedBack=${back?.width}x${back?.height} moving=${motion.moving} " +
+            "ownsBack=${motion.ownsPanelBack} destination=${destination?.width}x${destination?.height} " +
+            "pose=${ReflectionHelpers.getField<Float>(motion, "pose")}"
+    }
+
+    private fun awaitPanel(activity: MainActivity, motion: NativeScreenMotion, expected: String, ready: () -> Boolean) {
+        val main = shadowOf(Looper.getMainLooper())
+        repeat(90) {
+            if (ready()) return
+            main.idleFor(Duration.ofMillis(16))
+        }
+        assertTrue("Waiting for $expected; ${panelState(activity, motion)}", ready())
+    }
+
+    private fun withIncidentsPanel(animationScale: Float,
+                                   block: (ActivityController<MainActivity>, NativeScreenMotion, () -> Int) -> Unit) =
+        withController(arrayListOf("home", "incidents"), animationScale, mountedPanel = true) { controller, host, delegated ->
+            val activity = controller.get()
+            val motion = host.parent as NativeScreenMotion
+            awaitPanel(activity, motion, "focused, measured Incidents Back button") {
+                val back = host.findViewWithTag<Button>("back")
+                activity.nativeScreenRoute() == "incidents" && host.hasWindowFocus() && back != null &&
+                    back.isAttachedToWindow && back.isShown && back.isEnabled && back.width > 0 && back.height > 0
+            }
+            // Restoring the stack does not record a prior Home frame. Exercise MainActivity's
+            // actual Home preview supplier before starting the gesture on the mounted screen.
+            awaitPanel(activity, motion, "Home preview matching the mounted viewport") {
+                motion.preview("home")?.let {
+                    it.width > 0 && it.height > 0 && it.width == host.width && it.height == host.height
+                } == true
+            }
+            block(controller, motion, delegated)
+        }
+
+    private fun firstPanelProgress(activity: MainActivity, motion: NativeScreenMotion, raw: Float): String {
+        val dispatcher = activity.onBackPressedDispatcher
+        val before = panelState(activity, motion)
+        dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
+        val start = panelState(activity, motion)
+        val picture = ReflectionHelpers.getField<Picture?>(motion, "destination")
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, raw, BackEventCompat.EDGE_LEFT))
+        val evidence = "before: $before; start: $start; progress($raw): ${panelState(activity, motion)}"
+        assertTrue(evidence, picture != null && picture.width > 0 && picture.height > 0 && motion.ownsPanelBack)
+        return evidence
     }
 
     private fun waveform(host: FrameLayout) = View(host.context).also {
@@ -179,17 +253,15 @@ class NativeActivityRangeBackDispatchTest {
     }
 
     @Test fun genericPanelRetakeAnchorsTheFirstDeliveredProgressDuringRollback() =
-        withActivity(arrayListOf("home", "incidents"), animationScale = 1f) { activity, _, delegated, _ ->
+        withIncidentsPanel(animationScale = 1f) { controller, motion, delegated ->
+            val activity = controller.get()
             val dispatcher = activity.onBackPressedDispatcher
-            val motion = MainActivity::class.java.getDeclaredField("motion")
-                .apply { isAccessible = true }.get(activity) as NativeScreenMotion
             val pose = NativeScreenMotion::class.java.getDeclaredField("pose").apply { isAccessible = true }
             val animator = NativeScreenMotion::class.java.getDeclaredField("animator").apply { isAccessible = true }
             fun event(raw: Float) = BackEventCompat(0f, 0f, raw, BackEventCompat.EDGE_LEFT)
             assertEquals("incidents", activity.nativeScreenRoute())
-            dispatcher.dispatchOnBackStarted(event(0f))
-            dispatcher.dispatchOnBackProgressed(event(.7f))
-            assertEquals(.3f, pose.getFloat(motion), .0001f)
+            val evidence = firstPanelProgress(activity, motion, .7f)
+            assertEquals(evidence, .3f, pose.getFloat(motion), .0001f)
             dispatcher.dispatchOnBackCancelled()
             val rollback = animator.get(motion) as ValueAnimator
             rollback.pause()
@@ -211,17 +283,15 @@ class NativeActivityRangeBackDispatchTest {
         }
 
     @Test fun savedRecordingIntentInvalidatesIncidentsGestureBeforeLibraryReceivesFreshBack() =
-        withController(arrayListOf("home", "incidents"), animationScale = 0f) { controller, _, delegated ->
+        withIncidentsPanel(animationScale = 0f) { controller, motion, delegated ->
             val activity = controller.get()
             val dispatcher = activity.onBackPressedDispatcher
             fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
             val routes = field("routes").get(activity) as NativeRouteStack
-            val motion = field("motion").get(activity) as NativeScreenMotion
             val render = field("renderFrame").get(activity) as Runnable
             assertEquals("incidents", activity.nativeScreenRoute())
-            dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
-            dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, .4f, BackEventCompat.EDGE_LEFT))
-            assertTrue(motion.moving)
+            val evidence = firstPanelProgress(activity, motion, .4f)
+            assertTrue(evidence, motion.moving)
 
             // Use the save notification's production intent factory. An uncatalogued recording
             // keeps Library at list level so a fresh hardware Back has an observable route pop.
