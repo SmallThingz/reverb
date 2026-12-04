@@ -15,6 +15,7 @@ import app.smallthingz.reverb.SavePhase
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,7 +62,16 @@ class PendingSaveProgressTest {
     private fun present(sample: Float?, phase: SavePhase = SavePhase.SAVING): String {
         DurableSaveJobs.publish(job.copy(phase = phase, progress = sample))
         main.idle()
-        val row = screen.page().items.single { it.id == rowId }
+        var page = screen.page()
+        val window = requireNotNull(page.libraryWindow)
+        val index = window.slots.indexOfFirst { it.id == rowId }
+        assertTrue("Missing pending job slot $rowId in ${window.slots}", index >= 0)
+        if (index !in window.first until window.endExclusive) {
+            window.request(window.revision, index, index + 1)
+            main.idle()
+            page = screen.page()
+        }
+        val row = page.items.single { it.id == rowId }
         assertEquals(job.displayName, row.label)
         return row.value
     }
@@ -87,7 +97,9 @@ class PendingSaveProgressTest {
         assertEquals(percent(5), present(.05f))
         DurableSaveJobs.remove(job.id)
         main.idle()
-        assertFalse(screen.page().items.any { it.id == rowId })
+        val removed = screen.page()
+        assertFalse(requireNotNull(removed.libraryWindow).slots.any { it.id == rowId })
+        assertFalse(removed.items.any { it.id == rowId })
         assertEquals(percent(1), present(.01f))
     }
 }

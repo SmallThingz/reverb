@@ -38,7 +38,16 @@ class RangeFineSeekScreenCoordinatesTest {
         val cleanup = PreviewFixtureCleanup()
         var fine: NativeFineSeekPuck? = null
         try {
-            activity.setup().visible()
+            // The non-graphics Robolectric WindowSession reads this flag at registration.
+            val visibilityOption = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.getProperty(visibilityOption)
+            try {
+                System.setProperty(visibilityOption, "true")
+                activity.setup().visible()
+            } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityOption)
+                else System.setProperty(visibilityOption, previousVisibility)
+            }
             val context = activity.get()
             val host = FrameLayout(context)
             val input = FrameLayout(context)
@@ -83,6 +92,8 @@ class RangeFineSeekScreenCoordinatesTest {
             host.layout(0, 0, 1080, 2400)
             activity.windowFocusChanged(true)
             assertTrue("Puck must have window focus", control.hasWindowFocus())
+            assertEquals("Registered window must be visible", View.VISIBLE, control.windowVisibility)
+            assertTrue("Mounted puck must be shown and enabled", control.isShown && control.isEnabled)
             assertTrue("Real root must be attached", input.isAttachedToWindow)
             assertTrue("Real fine View must be attached", control.isAttachedToWindow)
             assertArrayEquals("Fixture must represent the recorded root inset", intArrayOf(0, 100), location(input))
@@ -111,7 +122,9 @@ class RangeFineSeekScreenCoordinatesTest {
                     assertEquals(screenX, event.rawX, 0f)
                     assertEquals(1767f, event.rawY, 0f)
                     assertEquals(1667f, event.y, 0f)
-                    assertTrue(MotionEvent.actionToString(action), input.dispatchTouchEvent(event))
+                    val handled = input.dispatchTouchEvent(event)
+                    assertTrue("${MotionEvent.actionToString(action)} field deliveries=$delivered " +
+                        "window=${control.windowVisibility} focused=${control.hasWindowFocus()}", handled)
                 } finally {
                     event.recycle()
                 }

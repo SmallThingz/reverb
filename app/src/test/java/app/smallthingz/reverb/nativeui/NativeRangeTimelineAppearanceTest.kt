@@ -31,7 +31,8 @@ class NativeRangeTimelineAppearanceTest {
             val host = FrameLayout(context)
             activity.setContentView(host)
             val density = context.resources.displayMetrics.density
-            assertEquals(1.3f, density, 0f)
+            assertEquals(208, context.resources.displayMetrics.densityDpi)
+            assertEquals(1.3f, density, Math.ulp(1.3f))
             val timeline = Rect(0, 0, 300, 250)
             NativeHomeRangeContent(context, 120.0, { pass, _ -> FloatArray(pass.bucketCount) }, { _, _ -> }).use { owner ->
                 owner.bind(30.0, 120.0)
