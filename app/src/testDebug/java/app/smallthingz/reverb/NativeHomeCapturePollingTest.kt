@@ -159,16 +159,26 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
             touch(MotionEvent.ACTION_MOVE, held, 120f)
             touch(MotionEvent.ACTION_MOVE, held + 10, 80f)
             assertEquals(listOf(ONE_SHOT), recorder.snapshotSlots)
+            val audition = ReflectionHelpers.getField<NativeBlobAudition>(blob, "audition")
+            assertNotNull(ReflectionHelpers.getField<Any?>(audition, "token"))
             touch(MotionEvent.ACTION_CANCEL, held + 20, 80f)
+            assertNull("CANCEL must retire the audition immediately", ReflectionHelpers.getField<Any?>(audition, "token"))
             assertTrue(actions.isEmpty())
             assertTrue(item("home.select.one").checked)
 
-            // A service reply arriving after cancellation must release the pinned snapshot.
             PersistentAudioChunkStore(temp.newFolder(), overwriteOldest = false, directorySync = {}).use { store ->
+                fun livePins(): Int = synchronized(store) { ReflectionHelpers.getField(store, "activeRangeLeases") }
                 ReverbService.TimelineSnapshot(store.RangeLease(store, emptyList(), 0, 1000, 1.0)).use { late ->
+                    assertEquals(1, livePins())
                     assertEquals(1, late.channelCount)
                     recorder.snapshotReply(late)
+                    assertNull("A canceled reply must not start playback", ReflectionHelpers.getField<Any?>(audition, "transport"))
+                    // The IO worker owns the close. Observe its release before fixture cleanup can close the lease.
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                    while (livePins() > 0 && System.nanoTime() < deadline) Thread.sleep(10)
+                    assertEquals("The canceled audition still pins its snapshot", 0, livePins())
                     assertThrows(IllegalStateException::class.java) { late.channelCount }
+                    assertFalse(store.hasRangeLeaseCloseFailure())
                 }
             }
 

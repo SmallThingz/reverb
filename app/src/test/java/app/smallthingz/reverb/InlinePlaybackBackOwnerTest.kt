@@ -43,9 +43,9 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
             val window = checkNotNull(library.page().libraryWindow)
             return window.slots[window.itemRows.getValue(owner.id)].id
         }
+        val slot = rowId(a)
         val original = open(a)
-        val slot = slotId(original)
-        assertEquals(rowId(a), slot)
+        assertEquals(slot, slotId(original))
         expectStart(a)
         gesture(.5f)
         press()
