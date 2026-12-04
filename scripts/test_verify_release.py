@@ -163,7 +163,9 @@ def tiny_elf(abi, segments=((1, 0, 0, 0x4000), (1, 0x100, 0x4100, 0x4000)), *, t
 
 
 def native_fixtures():
-    return {f'lib/{abi}/libreverb_file_move.so': (tiny_elf(abi), zipfile.ZIP_STORED) for abi in ABI_ELF}
+    return {f'lib/{abi}/{name}': (tiny_elf(abi), zipfile.ZIP_STORED)
+            for abi in ABI_ELF for name in ('libreverb_file_move.so', 'libsmallthingz_native_ui.so',
+                                            'libsmallthingz_inspection_jni.so')}
 
 
 def signing_entry(block_id, value=b'x'):
@@ -215,8 +217,8 @@ class NativeLibrariesTests(unittest.TestCase):
         self.assertEqual(self.verify(libraries), sorted(ABI_ELF))
 
     def test_empty_missing_and_extra_abis(self):
-        missing = native_fixtures()
-        del missing['lib/x86/libreverb_file_move.so']
+        missing = {path: entry for path, entry in native_fixtures().items()
+                   if not path.startswith('lib/x86/')}
         extra = native_fixtures()
         extra['lib/mips/libextra.so'] = (b'', zipfile.ZIP_STORED)
         for libraries, message in (({}, r'missing .*arm64-v8a'),
@@ -224,6 +226,16 @@ class NativeLibrariesTests(unittest.TestCase):
                                    (extra, r"unexpected \['mips'\]")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 self.verify(libraries)
+
+    def test_backend_and_android_adapter_required_for_each_abi(self):
+        for abi in ABI_ELF:
+            for name in ('libsmallthingz_native_ui.so', 'libsmallthingz_inspection_jni.so'):
+                path = f'lib/{abi}/{name}'
+                with self.subTest(path=path):
+                    libraries = native_fixtures()
+                    del libraries[path]
+                    with self.assertRaisesRegex(ValueError, path):
+                        self.verify(libraries)
 
     def test_required_library_name_and_stored_packaging(self):
         libraries = native_fixtures()
