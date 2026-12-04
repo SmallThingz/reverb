@@ -70,7 +70,9 @@ internal open class NativeLibraryPanelViewport(
                 distance = 0f
                 draggingDown = false
                 ownerDownSent = true
-                super.dispatchTouchEvent(event) // Stop any fling; an edge tap can still click a child.
+                // The reserved edge owns the drag. Its child can still receive a tap during a catalog fling.
+                cancelCatalogMotion()
+                super.dispatchTouchEvent(event)
                 return true
             }
         }

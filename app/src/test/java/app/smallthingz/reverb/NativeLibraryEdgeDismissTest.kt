@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
 import android.app.Application
 import android.os.Looper
 import android.view.MotionEvent
@@ -13,6 +14,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
@@ -74,6 +77,50 @@ class NativeLibraryEdgeDismissTest {
             assertEquals(if (step == 0) 0 else 1, s.cancels)
             assertEquals(if (step == 2) 1 else 0, s.dismissals)
             assertEquals(500, s.viewport.scrollY)
+        }
+    }
+
+    @Test fun reservedEdgeTapDuringCatalogFlingStopsScrollingAndClicksChildOnce() {
+        val main = shadowOf(Looper.getMainLooper())
+        val frame = Duration.ofMillis(16)
+        val oldDelay = ShadowChoreographer.getFrameDelay()
+        val oldPaused = ShadowChoreographer.isPaused()
+        val oldScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            setScale.invoke(null, 1f)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(frame)
+            for (x in listOf(65f, 435f)) Stream().use { s ->
+                s.x = x
+                s.viewport.catalogThumb = true
+                s.viewport.fling(1500)
+                main.idleFor(frame.multipliedBy(3))
+                val first = s.viewport.scrollY
+                main.idleFor(frame)
+                val atDown = s.viewport.scrollY
+                assertTrue("Catalog must be moving immediately before DOWN at x=$x", first > 500 && atDown > first)
+
+                s.down()
+                val dy = s.slop / 2
+                s.move(dy)
+                main.idleFor(frame)
+                assertEquals(atDown, s.viewport.scrollY)
+                assertEquals(0, s.clicks)
+                s.up(dy)
+                main.idleFor(frame.multipliedBy(3))
+                assertEquals("Released edge tap at x=$x", 1, s.clicks)
+                assertEquals(0, s.cancels)
+                assertEquals(0, s.dismissals)
+                assertFalse(s.host.motion.closingToHome)
+                assertEquals(listOf("home", "library"), s.host.routes.snapshot())
+                assertEquals(atDown, s.viewport.scrollY)
+            }
+        } finally {
+            ShadowChoreographer.setFrameDelay(oldDelay)
+            ShadowChoreographer.setPaused(oldPaused)
+            setScale.invoke(null, oldScale)
         }
     }
 
