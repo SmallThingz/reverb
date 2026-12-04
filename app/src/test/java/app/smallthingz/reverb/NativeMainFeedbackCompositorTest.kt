@@ -12,6 +12,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.Looper
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.BackEventCompat
@@ -34,6 +35,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -51,22 +54,36 @@ class NativeMainFeedbackCompositorTest {
     private val row = RecordingEntity("/fixture/a.wav", "A.wav", "audio/wav", 1, 2000, 32044,
         "PCM", RecordingStorageType.FILE, "/fixture", "a")
 
-    private fun frames(count: Int = 1) = repeat(count) { main.idleFor(Duration.ofMillis(17)) }
+    private val frameInterval = Duration.ofMillis(16)
+
+    private fun frames(count: Int = 1) = repeat(count) {
+        if (ShadowChoreographer.isPaused()) {
+            ShadowSystemClock.advanceBy(frameInterval)
+            main.idle()
+        } else {
+            main.idleFor(frameInterval)
+        }
+    }
 
     private fun withMain(route: String, exercise: (ActivityController<MainActivity>) -> Unit) {
         val prefs = getRecorderPreferences(RuntimeEnvironment.getApplication())
         val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
         val scale = ValueAnimator.getDurationScale()
+        val previousPaused = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
         val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
             .apply { isAccessible = true }
         val controller = Robolectric.buildActivity(MainActivity::class.java)
         try {
+            val app = RuntimeEnvironment.getApplication()
+            shadowOf(app).declareComponentUnbindable(ComponentName(app, ReverbService::class.java))
             assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
             setScale.invoke(null, 1f)
+            ShadowChoreographer.setPaused(false)
             val stack = if (route == "home") arrayListOf("home") else arrayListOf("home", route)
             controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, stack) })
             activity = controller.get()
-            if (route == "library" || route == "home") {
+            if (route == "library") {
                 val library = ReflectionHelpers.callInstanceMethod<NativeLibraryScreen>(activity, "owner",
                     ReflectionHelpers.ClassParameter.from(String::class.java, "library"))
                 val catalog: suspend (Context) -> List<RecordingEntity> = { listOf(row) }
@@ -80,11 +97,15 @@ class NativeMainFeedbackCompositorTest {
             controller.start().resume().visible().windowFocusChanged(true)
             frames(3)
             assertEquals(route, activity.nativeScreenRoute())
-            assertTrue(motion.hasWindowFocus() && motion.width > 0 && motion.height > 0)
+            assertTrue(motion.isAttachedToWindow && motion.hasWindowFocus() && motion.width > 0 && motion.height > 0)
             assertTrue(AppFeedbackCenter.events.value.isEmpty())
+            ShadowChoreographer.setFrameDelay(frameInterval)
+            ShadowChoreographer.setPaused(true)
             exercise(controller)
         } finally {
             try { controller.close() } finally {
+                ShadowChoreographer.setFrameDelay(previousDelay)
+                ShadowChoreographer.setPaused(previousPaused)
                 AppFeedbackCenter.events.value.filter { it.message == message }.forEach(AppFeedbackCenter::acknowledgeDisplayed)
                 setScale.invoke(null, scale)
                 assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
@@ -268,17 +289,29 @@ class NativeMainFeedbackCompositorTest {
 
         startBack()
         activity.onBackPressedDispatcher.onBackPressed()
+        val acceptedAt = android.os.SystemClock.uptimeMillis()
+        val close = animator
+        fun assertClosing(stage: String) {
+            val active = ReflectionHelpers.getField<ValueAnimator?>(motion, "animator")
+            val pose = ReflectionHelpers.getField<Float>(motion, "pose")
+            val elapsed = android.os.SystemClock.uptimeMillis() - acceptedAt
+            val state = "$stage elapsed=${elapsed}ms playTime=${close.currentPlayTime}/${close.duration} " +
+                "route=${activity.nativeNavigationObservation()?.first} pose=$pose sameAnimator=${active === close}"
+            assertTrue(state, motion.closingToHome && active === close && pose > 0f)
+        }
+        assertClosing("Library Back accepted")
         frames(3)
         val shown = requireNotNull(mountedCard()) { "Accepted Library close did not release queued feedback" }
+        assertClosing("Feedback mounted before inset dispatch")
         navigationInset(29)
-        assertTrue(motion.closingToHome)
+        assertClosing("Inset applied to outgoing Library")
         checkPlacement(shown, 49)
         assertPaintedAboveMotion(shown)
-        animator.setCurrentFraction(.85f)
+        close.setCurrentFraction(.85f)
         val remaining = ReflectionHelpers.getField<Float>(motion, "pose")
         assertTrue("Expected a positive last portion of Library, observed $remaining", remaining > 0f && remaining < .1f)
         checkPlacement(shown, 49)
-        animator.end()
+        close.end()
         frames()
         checkPlacement(shown, 104)
         assertEquals("home", activity.nativeScreenRoute())
@@ -289,7 +322,6 @@ class NativeMainFeedbackCompositorTest {
         // Capture the new owner's target while that read is still behind the real save barrier.
         processSettingsCommitBarrier.runAcceptedSave {
             withMain("library") { controller ->
-                shadowOf(activity.application).declareComponentUnbindable(ComponentName(activity, ReverbService::class.java))
                 val header = requireNotNull(motion.content.findViewWithTag<View>("nav:settings"))
                 assertTrue(header.isShown && header.isEnabled)
                 assertTrue(header.performClick())
@@ -324,10 +356,31 @@ class NativeMainFeedbackCompositorTest {
             } else null
             val previous = motion.content.foreground
             val pixels = Bitmap.createBitmap(motion.width, motion.height, Bitmap.Config.ARGB_8888)
+            var firstLibraryAnimator: ValueAnimator? = null
+            val firstLibraryDraw = ViewTreeObserver.OnPreDrawListener {
+                if (route == "library" && firstLibraryAnimator == null && motion.moving &&
+                    ReflectionHelpers.getField<Boolean>(motion, "destinationPresented")) {
+                    val back = requireNotNull(motion.content.findViewWithTag<View>("nav:back")) {
+                        "The first Library pre-draw has no mounted Back button"
+                    }
+                    val bounds = Rect()
+                    assertTrue("Library Back at first pre-draw: ${back.width}x${back.height}",
+                        back.isAttachedToWindow && back.isLaidOut && back.width > 0 && back.height > 0 &&
+                            back.getGlobalVisibleRect(bounds))
+                    firstLibraryAnimator = animator
+                }
+                true
+            }
             try {
+                if (route == "library") motion.viewTreeObserver.addOnPreDrawListener(firstLibraryDraw)
                 motion.content.foreground = ColorDrawable(old)
                 assertTrue(activity.dispatchNativeAction("nav:$route", ""))
                 frames(2)
+                if (route == "library") {
+                    repeat(3) { if (firstLibraryAnimator == null && motion.moving) frames() }
+                    assertNotNull("The incoming Library did not reach pre-draw during entry", firstLibraryAnimator)
+                    assertSame(firstLibraryAnimator, animator)
+                }
                 assertTrue(motion.moving)
                 animator.setCurrentFraction(.5f)
                 motion.content.foreground = ColorDrawable(next)
@@ -362,6 +415,7 @@ class NativeMainFeedbackCompositorTest {
                 checkPlacement(shown, during)
                 assertPaintedAboveMotion(shown)
             } finally {
+                if (route == "library") motion.viewTreeObserver.removeOnPreDrawListener(firstLibraryDraw)
                 motion.content.foreground = previous
                 pixels.recycle()
             }

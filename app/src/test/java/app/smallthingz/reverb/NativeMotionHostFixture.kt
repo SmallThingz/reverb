@@ -11,7 +11,7 @@ import androidx.activity.OnBackPressedCallback
 import org.robolectric.Robolectric
 
 /** Feed actual Android events to the production host. Advance the platform animator without sleeping. */
-internal class NativeMotionHostFixture : AutoCloseable {
+internal class NativeMotionHostFixture(beforeWindowFocus: ((View) -> Unit)? = null) : AutoCloseable {
     private val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     val activity = owner.get()
     val motion = NativeScreenMotion(activity)
@@ -33,7 +33,9 @@ internal class NativeMotionHostFixture : AutoCloseable {
             }
         })
         activity.setContentView(motion)
-        owner.visible().windowFocusChanged(true)
+        owner.visible()
+        beforeWindowFocus?.invoke(activity.window.decorView)
+        owner.windowFocusChanged(true)
         val exact = View.MeasureSpec.EXACTLY
         motion.measure(View.MeasureSpec.makeMeasureSpec(500, exact), View.MeasureSpec.makeMeasureSpec(1000, exact))
         motion.layout(0, 0, 500, 1000)

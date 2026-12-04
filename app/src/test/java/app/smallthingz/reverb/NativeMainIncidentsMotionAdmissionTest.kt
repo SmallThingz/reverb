@@ -28,6 +28,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.util.ReflectionHelpers
 
@@ -164,10 +165,12 @@ class NativeMainIncidentsMotionAdmissionTest {
                 if (ready()) return
                 main.idleFor(Duration.ofMillis(16))
             }
-            assertTrue("$description (route=${routes.current}, moving=${motion.moving}, pose=$pose)", ready())
+            assertTrue("$description (route=${routes.current}, moving=${motion.moving}, pose=$pose, " +
+                "attached=${motion.isAttachedToWindow}, focused=${motion.hasWindowFocus()}, " +
+                "size=${motion.width}x${motion.height}, animator=$animator, scale=${ValueAnimator.getDurationScale()})", ready())
         }
 
-        fun click(view: View) {
+        private fun performClick(view: View) {
             assertTrue("Attached and measured action: $view", view.isAttachedToWindow && view.width > 0 && view.height > 0)
             val node = view.createAccessibilityNodeInfo()
             try {
@@ -178,6 +181,10 @@ class NativeMainIncidentsMotionAdmissionTest {
                 node.recycle()
             }
             assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        }
+
+        fun click(view: View) {
+            performClick(view)
             main.idle()
         }
 
@@ -186,13 +193,17 @@ class NativeMainIncidentsMotionAdmissionTest {
                 activity.nativeScreenRoute() == "home" &&
                     motion.content.findViewWithTag<Button>("nav:incidents")?.isLaidOut == true
             }
-            click(requireNotNull(motion.content.findViewWithTag<Button>("nav:incidents")))
-            await("Incidents entry animator") { animator != null }
+            performClick(requireNotNull(motion.content.findViewWithTag<Button>("nav:incidents")))
+            await("Incidents entry animator") { routes.current == "incidents" && motion.moving && animator != null }
+            val entry = requireNotNull(animator)
             hold(.4f)
+            val held = pose
             await("Hydrated Select and Clear buttons on the moving panel") {
                 select?.let { it.isLaidOut && it.isEnabled } == true &&
                     sibling(R.string.incidents_clear_all)?.let { it.isLaidOut && it.isEnabled } == true
             }
+            assertSame("Incidents entry must still own the hydrated header", entry, animator)
+            assertEquals(held, pose, 0f)
         }
 
         fun hold(fraction: Float) = requireNotNull(animator).run {
@@ -275,7 +286,6 @@ class NativeMainIncidentsMotionAdmissionTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java)
         try {
             assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
-            setScale.invoke(null, 1f)
             controller.create()
             val activity = controller.get()
             val store = Store(activity)
@@ -285,7 +295,23 @@ class NativeMainIncidentsMotionAdmissionTest {
             controller.start().resume().visible()
             mounted.await("Attached Main window") { mounted.motion.isAttachedToWindow }
             controller.windowFocusChanged(true)
-            mounted.exercise()
+            mounted.await("Focused and measured Main window") {
+                mounted.motion.isAttachedToWindow && mounted.motion.hasWindowFocus() &&
+                    mounted.motion.width > 0 && mounted.motion.height > 0
+            }
+            // Main presents the new route on a frame. Keep its entry animator observable
+            // while the mounted Select and Clear controls receive their own layout frames.
+            val oldDelay = ShadowChoreographer.getFrameDelay()
+            val oldPaused = ShadowChoreographer.isPaused()
+            try {
+                setScale.invoke(null, 1f)
+                ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+                ShadowChoreographer.setPaused(true)
+                mounted.exercise()
+            } finally {
+                ShadowChoreographer.setFrameDelay(oldDelay)
+                ShadowChoreographer.setPaused(oldPaused)
+            }
         } finally {
             try { controller.close() } finally {
                 setScale.invoke(null, oldScale)

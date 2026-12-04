@@ -140,24 +140,13 @@ class NativeActivityNotificationRangeTest {
 
     private fun exerciseWithAnimations(scenario: CoverCase) {
         val previousScale = ValueAnimator.getDurationScale()
-        val paced = scenario == CoverCase.FORWARD_ENTRY
-        val previousPaused = ShadowChoreographer.isPaused()
-        val previousDelay = ShadowChoreographer.getFrameDelay()
         val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
             .apply { isAccessible = true }
         try {
-            if (paced) {
-                ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-                ShadowChoreographer.setPaused(true)
-            }
             setScale.invoke(null, 1f)
             exercise(scenario)
         } finally {
             setScale.invoke(null, previousScale)
-            if (paced) {
-                ShadowChoreographer.setFrameDelay(previousDelay)
-                ShadowChoreographer.setPaused(previousPaused)
-            }
         }
     }
 
@@ -333,7 +322,14 @@ class NativeActivityNotificationRangeTest {
                     }
                 } else null
                 if (entering) {
-                    disconnectDuringEntry(controller, motion, renderer, home, requireNotNull(homeConnection), slot)
+                    val previousDelay = ShadowChoreographer.getFrameDelay()
+                    val previousPaused = ShadowChoreographer.isPaused()
+                    try {
+                        disconnectDuringEntry(controller, motion, renderer, home, requireNotNull(homeConnection), slot)
+                    } finally {
+                        ShadowChoreographer.setFrameDelay(previousDelay)
+                        ShadowChoreographer.setPaused(previousPaused)
+                    }
                 } else {
                     if (scenario == CoverCase.REFOCUS) {
                         val sample = captureNotificationCover(controller, motion, renderer, page, slot)
@@ -488,7 +484,19 @@ class NativeActivityNotificationRangeTest {
         val host = motion.content
         val wave = requireNotNull(host.findViewWithTag<View>(slot))
         val export = requireNotNull(host.findViewWithTag<View>("range.submit"))
-        tapNotification(controller) { assertTrue(wave.isShown && export.isShown) }
+        tapNotification(controller) {
+            val decor = activity.window.decorView
+            assertEquals("home", activity.nativeScreenRoute())
+            assertTrue("Home window must be attached and focused", decor.isAttachedToWindow && decor.hasWindowFocus())
+            for (view in listOf(wave, export)) {
+                assertSame(decor, view.rootView)
+                assertTrue("Home control ${view.tag} must be visible and measured", view.isAttachedToWindow &&
+                    view.isShown && view.width > 0 && view.height > 0)
+            }
+            // The next call delivers the notification intent. Activity attachment has completed.
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
+        }
         val acquired = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
         assertSame(wave, host.findViewWithTag<View>(slot))
         assertSame(export, host.findViewWithTag<View>("range.submit"))
