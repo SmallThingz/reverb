@@ -39,7 +39,13 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
     }
 
     @Test fun sameRecordingReopenedDuringSettle_cannotLendItsOwnerToOldBack() {
+        fun slotId(owner: NativeLibraryRange): String {
+            val window = checkNotNull(library.page().libraryWindow)
+            return window.slots[window.itemRows.getValue(owner.id)].id
+        }
         val original = open(a)
+        val slot = slotId(original)
+        assertEquals(rowId(a), slot)
         expectStart(a)
         gesture(.5f)
         press()
@@ -49,7 +55,9 @@ class InlinePlaybackBackOwnerTest : InlineLibraryPlaybackFixture() {
         expectStart(b)
         val reopened = open(a)
         expectStart(a)
-        assertEquals(original.id, reopened.id)
+        assertEquals(slot, slotId(reopened))
+        assertEquals(original.row, reopened.row)
+        assertNotEquals(original.id, reopened.id)
         assertNotSame(original, reopened)
         outgoing.end()
         assertSame(reopened, detail)

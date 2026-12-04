@@ -84,9 +84,9 @@ class InlineTrimBoundaryActionTest : InlineLibraryPlaybackFixture() {
         action("trim")
         val startId = actionId("start")
         val applyId = actionId("apply")
-        fun denied() {
+        fun denied(request: String = "300") {
             val before = Triple(editor.start, editor.end, editor.previewPlaying)
-            library.action(startId, "300")
+            library.action(startId, request)
             library.action(applyId, "")
             assertEquals(before, Triple(editor.start, editor.end, editor.previewPlaying))
         }
@@ -94,19 +94,28 @@ class InlineTrimBoundaryActionTest : InlineLibraryPlaybackFixture() {
         InlineRecordingPreviewShadow.preparations.single().ready(2000)
         frame()
         action("play")
+        assertTrue(editor.previewPlaying)
+        val expectedInterval = editor.start to editor.end
         editor.view.visibility = View.INVISIBLE
-        denied()
+        denied("625")
         editor.view.visibility = View.VISIBLE
-        touch(editor, MotionEvent.ACTION_DOWN, 0f)
+        assertTrue("Waveform rejected DOWN", touch(editor, MotionEvent.ACTION_DOWN, 0f))
+        assertTrue("DOWN did not acquire the trim gesture", editor.gestureActive)
+        assertFalse(editor.previewPlaying)
         denied()
-        touch(editor, MotionEvent.ACTION_CANCEL, 0f)
+        assertTrue("Denied edit retired the trim gesture", editor.gestureActive)
+        assertTrue("Waveform rejected CANCEL", touch(editor, MotionEvent.ACTION_CANCEL, 0f))
+        assertFalse("CANCEL left the trim gesture active", editor.gestureActive)
+        assertFalse(editor.previewPlaying)
         controller.pause()
         denied()
         controller.resume()
         frame()
         action("save")
         denied()
-        requireNotNull(InlineTrimWriterShadow.held).succeed()
+        val write = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals("Rejected edits reached the trim writer", expectedInterval, write.from to write.until)
+        write.succeed()
         idle()
         denied() // Current row, outside trim mode.
         action("collapse")

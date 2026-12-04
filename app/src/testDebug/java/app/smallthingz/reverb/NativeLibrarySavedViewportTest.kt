@@ -3,12 +3,14 @@ package app.smallthingz.reverb
 import android.app.Application
 import android.os.Bundle
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], application = Application::class)
@@ -22,23 +24,78 @@ class NativeLibrarySavedViewportTest {
         })
     }
 
-    @Test fun independentlyRestoresPopulatedAndEmptyBranchesInEitherOrder() {
+    private fun withJournalReadiness(loaded: Boolean, test: () -> Unit) {
+        val readiness = ReflectionHelpers.getStaticField<MutableStateFlow<DurableSaveJobs.Readiness>>(
+            DurableSaveJobs::class.java, "mutableReadiness")
+        val previous = readiness.value
+        try {
+            readiness.value = DurableSaveJobs.Readiness(loaded = loaded)
+            test()
+        } finally {
+            readiness.value = previous
+        }
+    }
+
+    private fun assertSaved(f: LibraryScreenFixture, index: Int, offset: Int) {
+        val saved = checkNotNull(f.screen.saveState().getBundle("library_position"))
+        assertArrayEquals(intArrayOf(index, offset), saved.getIntArray("list"))
+        assertEquals(90, saved.getInt("empty"))
+    }
+
+    private fun LibraryScreenFixture.expectedPlacement(empty: Boolean): Pair<String, Int> {
+        val shown = page()
+        val slots = checkNotNull(shown.libraryWindow).slots
+        if (!empty) return slots[7].id to 31
+        assertTrue(slots.isEmpty())
+        assertEquals(host.activity.getString(R.string.reverb_library_empty),
+            shown.items.single { it.id == "library.status" }.label)
+        return "library.status" to 90
+    }
+
+    @Test fun independentlyRestoresPopulatedAndEmptyBranchesInEitherOrder() = withJournalReadiness(loaded = true) {
         for (emptyFirst in listOf(true, false)) LibraryScreenFixture().use { f ->
             val records = List(15) { f.recording("item$it") }
             f.screen.restoreState(legacy())
             f.catalog = if (emptyFirst) emptyList() else records
             f.start()
-            val first = checkNotNull(f.page().libraryWindow)
-            val populated = if (!emptyFirst) first.slots[7].id to 31 else null
-            assertEquals(if (emptyFirst) "library.status" to 90 else populated, f.placements.single())
-            val saved = checkNotNull(f.screen.saveState().getBundle("library_position"))
-            assertArrayEquals(intArrayOf(7, 31), saved.getIntArray("list"))
-            assertEquals(90, saved.getInt("empty"))
+            val first = f.expectedPlacement(emptyFirst)
+            assertEquals(listOf(first), f.placements)
+            assertSaved(f, 7, 31)
             f.catalog = if (emptyFirst) records else emptyList()
             f.tap("library.refresh")
-            val second = checkNotNull(f.page().libraryWindow)
-            assertEquals(if (emptyFirst) second.slots[7].id to 31 else "library.status" to 90, f.placements.last())
-            assertEquals(2, f.placements.size)
+            val second = f.expectedPlacement(!emptyFirst)
+            assertEquals(listOf(first, second), f.placements)
+            assertSaved(f, 7, 31)
+        }
+    }
+
+    @Test fun journalRecoveryUsesTheListPositionUntilTheEmptyCatalogIsReady() = withJournalReadiness(loaded = false) {
+        LibraryScreenFixture().use { f ->
+            assertEquals(DurableSaveJobs.Readiness(), DurableSaveJobs.readiness.value)
+            f.catalog = emptyList()
+            f.screen.restoreState(legacy())
+            f.start()
+            val recovering = f.page()
+            assertEquals(listOf("save-job-recovery"), checkNotNull(recovering.libraryWindow).slots.map { it.id })
+            assertEquals(f.host.activity.getString(R.string.save_jobs_recovering),
+                recovering.items.single { it.id == "save-job-recovery" }.label)
+            val initial = "save-job-recovery" to 31
+            assertEquals(listOf(initial), f.placements)
+            f.measured = intArrayOf(0, 4)
+            assertSaved(f, 0, 4)
+            DurableSaveJobs.recovered("Journal temporarily unavailable")
+            f.idle()
+            val failed = f.pageShowingSlot("save-jobs-retry")
+            assertEquals(listOf("save-job-recovery", "save-jobs-retry"), checkNotNull(failed.libraryWindow).slots.map { it.id })
+            assertTrue(failed.items.single { it.id == "save-jobs-retry" }.enabled)
+            assertEquals(listOf(initial), f.placements)
+            assertSaved(f, 0, 4)
+            f.measured = null
+            DurableSaveJobs.recovered()
+            f.idle()
+            val settled = f.expectedPlacement(empty = true)
+            assertEquals(listOf(initial, settled), f.placements)
+            assertSaved(f, 0, 4)
         }
     }
 

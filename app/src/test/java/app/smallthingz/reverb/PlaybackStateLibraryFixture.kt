@@ -299,6 +299,58 @@ internal open class PlaybackStateLibraryFixture(
         }
     }
 }
+/** The DB captures its managed FILE roots at construction. Use this method's application for
+ * both SQLite and repository reads, and return any pre-existing helper to its owner afterwards. */
+internal fun withPlaybackFileCatalog(app: Application, rows: List<RecordingEntity>, test: (RecordingDao) -> Unit) {
+    val singleton = RecordingDatabase::class.java.getDeclaredField("instance").apply { isAccessible = true }
+    val (previous, database) = synchronized(RecordingDatabase) {
+        val saved = singleton.get(null)
+        singleton.set(null, null)
+        try {
+            saved to RecordingDatabase.getInstance(app)
+        } catch (failure: Throwable) {
+            singleton.set(null, saved)
+            throw failure
+        }
+    }
+    try {
+        val sqlite = database.writableDatabase
+        assertEquals(app.getDatabasePath(DATABASE_FILE_NAME).canonicalFile, File(sqlite.path).canonicalFile)
+        val directory = getSavedRecordingsDirectory(app).absolutePath
+        val managed = ReflectionHelpers.getField<Set<String>>(database, "managedFileDirectoryIds")
+        assertTrue("FILE directory $directory outside database roots $managed", directory in managed)
+        val expected = rows.associate { row ->
+            assertEquals(RecordingStorageType.FILE, row.storageType)
+            assertEquals(directory, row.directoryId)
+            assertEquals(directory, File(row.id).parent)
+            row.id to row.directoryId
+        }
+        fun storedLocations(): Map<String, String> = sqlite.rawQuery("SELECT id, directoryId FROM recordings", null).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1))
+            }
+        }
+        assertEquals("Raw SQLite rows before seeding", emptyMap<String, String>(), storedLocations())
+        val dao = database.recordingDao()
+        try {
+            runBlocking {
+                for (row in rows) assertNull(dao.findById(row.id))
+                dao.applyChanges(rows, emptyList())
+            }
+            assertEquals("Raw SQLite FILE locations", expected, storedLocations())
+            assertEquals("FILE rows decoded by the production DAO", rows.toSet(), runBlocking { dao.listAll() }.toSet())
+            test(dao)
+        } finally {
+            runBlocking { dao.applyChanges(emptyList(), expected.keys.toList()) }
+        }
+    } finally {
+        synchronized(RecordingDatabase) {
+            check(singleton.get(null) === database)
+            try { RecordingDatabase.resetAfterCorruption() } finally { singleton.set(null, previous) }
+        }
+    }
+}
+
 /** A single foreign MediaStore row. Production snapshots its descriptor, builds the Android
  * write request and owns the receipt and journal through the user's actual consent result. */
 internal class PlaybackConsentMedia(private val app: Application, template: RecordingEntity, writable: Boolean = false) : AutoCloseable {

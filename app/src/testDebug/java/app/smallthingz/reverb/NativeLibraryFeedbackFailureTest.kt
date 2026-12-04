@@ -67,6 +67,7 @@ class NativeLibraryFeedbackFailureTest {
 
     @Test fun catalogRetryAfterLoadingRowsQueuesOneErrorWithTheProviderCause() = LibraryScreenFixture().use { f ->
         f.start()
+        val originalId = f.row(f.a).id
         val failure = IOException("Catalog read interrupted by provider")
         val before = AppFeedbackCenter.events.value
         val scan = CompletableDeferred<List<RecordingEntity>>()
@@ -79,7 +80,9 @@ class NativeLibraryFeedbackFailureTest {
             val context = f.host.activity
             assertEquals(actionableErrorMessage(context, context.getString(R.string.recordings_refresh_failed), failure), event.message)
             assertEquals(FeedbackTone.ERROR, event.tone)
-            assertEquals(f.a.displayName, f.row(f.a).label)
+            val shown = f.pageShowingSlot(originalId)
+            val retained = shown.items.single { it.id == originalId && it.kind.startsWith("library-recording") }
+            assertEquals(f.a.displayName, retained.label)
             f.scanGate = null
             f.tap("library.refresh")
             assertEquals(listOf(event), AppFeedbackCenter.events.value.filterNot { it in before })

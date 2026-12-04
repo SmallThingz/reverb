@@ -9,8 +9,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.Implementation
-import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 
 class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
@@ -152,40 +151,41 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
             noStart()
         }
 
-    @Config(shadows = [PlaybackSessionOsShadow::class, LibraryLifetimeRasterShadow::class])
+    @Config(shadows = [PlaybackSessionOsShadow::class])
     @Test fun anotherVisibleObserverAdvancesTheServiceWithoutRebindingThePausedWindow() =
         withPlayer { row, original, media, _ ->
+            val raster = Shadow.extract<RangeMathRasterShadow>(NativeLibraryRaster)
             val visibleOwner = Any()
             RecordingPlayback.observePosition(visibleOwner, true)
             try {
                 idle()
-                assertTrue(LibraryLifetimeRasterShadow.binds > 0)
+                assertTrue(raster.binds > 0)
                 controller.pause()
                 val beforeResume = try {
                     idle()
-                    val pausedBinds = LibraryLifetimeRasterShadow.binds
+                    val pausedBinds = raster.binds
                     val position = live.positionMillis
                     assertTrue(progressQueued())
                     advancePastTwoTicks()
                     assertTrue(live.playing && live.positionMillis > position)
-                    assertEquals(pausedBinds, LibraryLifetimeRasterShadow.binds)
+                    assertEquals(pausedBinds, raster.binds)
                     pausedBinds
                 } finally { controller.resume() }
                 idle()
-                assertTrue(LibraryLifetimeRasterShadow.binds > beforeResume)
+                assertTrue(raster.binds > beforeResume)
                 assertSame(original, detail)
                 assertTrue(live.matches(row) && media.isReallyPlaying)
                 assertEquals(live.positionMillis, original.cursor)
                 (original.view.parent as ViewGroup).removeView(original.view)
                 idle()
-                val detachedBinds = LibraryLifetimeRasterShadow.binds
+                val detachedBinds = raster.binds
                 val detachedAt = live.positionMillis
                 advancePastTwoTicks()
                 assertTrue(live.playing && live.positionMillis > detachedAt)
-                assertEquals(detachedBinds, LibraryLifetimeRasterShadow.binds)
+                assertEquals(detachedBinds, raster.binds)
                 mount(original)
                 idle()
-                assertTrue(LibraryLifetimeRasterShadow.binds > detachedBinds)
+                assertTrue(raster.binds > detachedBinds)
                 assertEquals(live.positionMillis, original.cursor)
                 noStart()
             } finally { RecordingPlayback.observePosition(visibleOwner, false) }
@@ -235,20 +235,5 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
         assertFalse(original.previewPlaying)
         assertEquals(1, InlineRecordingPreviewShadow.previews.size)
         noStart()
-    }
-}
-
-/** Count actual cursor binds crossing the managed/raster boundary. */
-@Implements(NativeLibraryRaster::class, isInAndroidSdk = false)
-@Suppress("UNUSED_PARAMETER")
-class LibraryLifetimeRasterShadow {
-    @Implementation fun create(): Long = 1L
-    @Implementation fun release(handle: Long) {}
-    @Implementation fun bind(handle: Long, duration: Int, start: Int, end: Int, transport: Long, epoch: Long,
-        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int) { binds++ }
-
-    companion object {
-        var binds = 0
-            private set
     }
 }

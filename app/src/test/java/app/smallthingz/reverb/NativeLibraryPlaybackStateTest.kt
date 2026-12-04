@@ -862,13 +862,14 @@ class NativeLibraryPlaybackStateTest {
     @Test fun automaticControlsWaitForCurrentActivationWaveformProofButManualExpansionDoesNot() {
         val cached = a.copy(waveformData = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS) { .4f }),
             waveformRevision = recordingWaveformRevision(a))
-        val dao = RecordingDatabase.getInstance(app).recordingDao()
-        runBlocking { assertNull(dao.findById(a.id)); dao.upsert(cached) }
-        try {
+        withPlaybackFileCatalog(app, listOf(cached)) { dao ->
+            assertEquals(cached, runBlocking { dao.findById(a.id) })
             Fixture(listOf(cached), playing(cached)).use { f ->
                 repeat(2) { visit ->
                     f.beginOpen()
-                    f.finishCheap(runBlocking { RecordingRepository.listKnownMetadata(app) })
+                    val metadata = runBlocking { RecordingRepository.listKnownMetadata(app) }
+                    assertEquals("Cheap catalog on visit $visit", listOf(a), metadata)
+                    f.finishCheap(metadata)
                     val opened = f.assertControlsOnly(cached)
                     assertTrue("Cheap read on visit $visit authorized waveform IO", opened.detail.waveformReads.isEmpty())
                     assertEquals(a, f.records.single { it.id == a.id })
@@ -881,7 +882,7 @@ class NativeLibraryPlaybackStateTest {
                     f.hide()
                 }
             }
-        } finally { runBlocking { dao.deleteById(a.id) } }
+        }
 
         Fixture(listOf(a)).use { f ->
             f.beginOpen()
@@ -917,80 +918,79 @@ class NativeLibraryPlaybackStateTest {
         val replacement = b.copy(displayName = "replacement.wav", fileIdentity = "replacement-b")
         val active = listOf(target, survivor, previous, invalid)
         val durable = listOf(renamed, cached(replacement), invalid)
-        val dao = RecordingDatabase.getInstance(app).recordingDao()
         val readiness = ReflectionHelpers.getStaticField<MutableStateFlow<DurableSaveJobs.Readiness>>(
             DurableSaveJobs::class.java, "mutableReadiness")
         val priorReadiness = readiness.value
         val priorRoot = ServiceStateOsShadow.fixtureRoot
-        val ids = active.map { it.id }
-        runBlocking { for (id in ids) assertNull(dao.findById(id)) }
         try {
             ServiceStateOsShadow.fixtureRoot = directory.canonicalFile.toPath()
             DurableSaveJobs.recovered()
-            runBlocking { dao.applyChanges(active, emptyList()) }
-            var receipt: Deferred<RecordingDeletionBatchResult>? = null
-            Fixture(active, submit = { context, selected ->
-                assertEquals(listOf(target), selected)
-                check(receipt == null)
-                RecordingRepository.deleteInBackground(context, selected).also { receipt = it }
-            }).use { f ->
-                f.beginOpen()
-                f.finishCheap(runBlocking { RecordingRepository.listKnownMetadata(app) })
-                f.finishScan(runBlocking { dao.listAll() })
-                assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
-                assertEquals(active.toSet(), f.records.toSet())
-                f.menu(target, "delete")
-                assertTrue(f.page().items.single { it.id.endsWith(".undo") }.enabled)
-                assertNull(receipt)
-                // The selected file and catalog entry are both gone when the real Undo deadline
-                // expires. Repository deletion must still prove durable absence of these bytes.
-                runBlocking { dao.applyChanges(durable, listOf(target.id)) }
-                f.readKnown = RecordingRepository::listKnownMetadata
-                f.holdScan()
-                val deadline = requireNotNull(ReflectionHelpers.getField<Job?>(f.screen, "deadline"))
-                val expiresAt = requireNotNull(ReflectionHelpers.getField<Long?>(f.screen, "deadlineUptime"))
-                val remaining = expiresAt - SystemClock.uptimeMillis()
-                assertTrue("Expected a scheduled foreground Undo deadline", expiresAt < Long.MAX_VALUE && remaining > 0L)
-                val barriers = JournalHostIoShadow.directorySyncAttempts
-                f.main.idleFor(Duration.ofMillis(remaining - 1))
-                assertNull(receipt)
-                f.main.idleFor(Duration.ofMillis(1))
-                val result = runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
-                assertEquals(listOf(true), result.outcomes)
-                assertFalse(result.cleanupFailed)
-                assertTrue(JournalHostIoShadow.directorySyncAttempts > barriers)
-                f.awaitOwner("Foreground Undo settlement") { deadline.isCompleted }
-                val metadata = runBlocking {
-                    assertNull(dao.findById(target.id))
-                    assertEquals(durable.toSet(), dao.listAll().toSet())
-                    RecordingRepository.listKnownMetadata(app)
+            withPlaybackFileCatalog(app, active) { dao ->
+                var receipt: Deferred<RecordingDeletionBatchResult>? = null
+                Fixture(active, submit = { context, selected ->
+                    assertEquals(listOf(target), selected)
+                    check(receipt == null)
+                    RecordingRepository.deleteInBackground(context, selected).also { receipt = it }
+                }).use { f ->
+                    f.beginOpen()
+                    val cheap = runBlocking { RecordingRepository.listKnownMetadata(app) }
+                    assertEquals("Initial metadata projection", setOf(target, a, b, corrupt), cheap.toSet())
+                    f.finishCheap(cheap)
+                    val authoritative = runBlocking { dao.listAll() }
+                    assertEquals("Authoritative catalog before deletion", active.toSet(), authoritative.toSet())
+                    f.finishScan(authoritative)
+                    assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
+                    assertEquals(active.toSet(), f.records.toSet())
+                    f.menu(target, "delete")
+                    assertTrue(f.page().items.single { it.id.endsWith(".undo") }.enabled)
+                    assertNull(receipt)
+                    // The selected file and catalog entry are both gone when the real Undo deadline
+                    // expires. Repository deletion must still prove durable absence of these bytes.
+                    runBlocking { dao.applyChanges(durable, listOf(target.id)) }
+                    f.readKnown = RecordingRepository::listKnownMetadata
+                    f.holdScan()
+                    val deadline = requireNotNull(ReflectionHelpers.getField<Job?>(f.screen, "deadline"))
+                    val expiresAt = requireNotNull(ReflectionHelpers.getField<Long?>(f.screen, "deadlineUptime"))
+                    val remaining = expiresAt - SystemClock.uptimeMillis()
+                    assertTrue("Expected a scheduled foreground Undo deadline", expiresAt < Long.MAX_VALUE && remaining > 0L)
+                    val barriers = JournalHostIoShadow.directorySyncAttempts
+                    f.main.idleFor(Duration.ofMillis(remaining - 1))
+                    assertNull(receipt)
+                    f.main.idleFor(Duration.ofMillis(1))
+                    val result = runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
+                    assertEquals(listOf(true), result.outcomes)
+                    assertFalse(result.cleanupFailed)
+                    assertTrue(JournalHostIoShadow.directorySyncAttempts > barriers)
+                    f.awaitOwner("Foreground Undo settlement") { deadline.isCompleted }
+                    val metadata = runBlocking {
+                        assertNull(dao.findById(target.id))
+                        assertEquals(durable.toSet(), dao.listAll().toSet())
+                        RecordingRepository.listKnownMetadata(app)
+                    }
+                    assertEquals(setOf(renamed, replacement, corrupt), metadata.toSet())
+                    // A later storage scan could establish new waveform authority. Inspect the
+                    // completed foreground transaction while that independent scan is still held.
+                    assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
+                    assertNull(ReflectionHelpers.getField<String?>(f.screen, "catalogFailure"))
+                    assertTrue(f.page().items.none { it.id.endsWith(".undo") })
+                    assertEquals(setOf(a.id, b.id, corrupt.id), f.records.map { it.id }.toSet())
+                    val expected = setOf(replacement, corrupt, survivor.copy(displayName = renamed.displayName))
+                    val published = f.records.toSet()
+                    val admitted = published.map { row ->
+                        f.tap(f.row(row).id)
+                        val input = f.assertControls(row).detail.waveformReads.single()
+                        f.control("collapse")
+                        f.noStart()
+                        input
+                    }
+                    assertEquals("Current metadata and revision-trusted survivor waveforms", expected, published)
+                    assertEquals("Waveform inputs admitted by the Library", expected, admitted.toSet())
                 }
-                assertEquals(setOf(renamed, replacement, corrupt), metadata.toSet())
-                // A later storage scan could establish new waveform authority. Inspect the
-                // completed foreground transaction while that independent scan is still held.
-                assertTrue(ReflectionHelpers.getField<Boolean>(f.screen, "loaded"))
-                assertNull(ReflectionHelpers.getField<String?>(f.screen, "catalogFailure"))
-                assertTrue(f.page().items.none { it.id.endsWith(".undo") })
-                assertEquals(setOf(a.id, b.id, corrupt.id), f.records.map { it.id }.toSet())
-                val expected = setOf(replacement, corrupt, survivor.copy(displayName = renamed.displayName))
-                val published = f.records.toSet()
-                val admitted = published.map { row ->
-                    f.tap(f.row(row).id)
-                    val input = f.assertControls(row).detail.waveformReads.single()
-                    f.control("collapse")
-                    f.noStart()
-                    input
-                }
-                assertEquals("Current metadata and revision-trusted survivor waveforms", expected, published)
-                assertEquals("Waveform inputs admitted by the Library", expected, admitted.toSet())
             }
         } finally {
-            try { runBlocking { dao.applyChanges(emptyList(), ids) } }
-            finally {
-                readiness.value = priorReadiness
-                ServiceStateOsShadow.fixtureRoot = priorRoot
-                if (createdDirectory) assertTrue(directory.delete())
-            }
+            readiness.value = priorReadiness
+            ServiceStateOsShadow.fixtureRoot = priorRoot
+            if (createdDirectory) assertTrue(directory.delete())
         }
     }
 

@@ -111,6 +111,9 @@ class NativeLibraryDetailLifecycleTest {
         f.menu(f.a, "trim")
         val first = f.details.single()
         assertEquals(1, first.interactiveTrims)
+        f.host.activity.setContentView(first.view)
+        f.idle()
+        assertTrue(first.view.isAttachedToWindow && first.view.isShown && first.view.hasWindowFocus())
         first.prepared = true
         first.interval(125, 1700)
         val field = f.page().items.single { it.id.endsWith(".start") }

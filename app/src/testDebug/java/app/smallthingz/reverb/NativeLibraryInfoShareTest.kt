@@ -28,6 +28,7 @@ class NativeLibraryInfoShareTest {
     private class RowIo : CoroutineDispatcher() {
         private val pending = ArrayDeque<Runnable>()
         override fun dispatch(context: CoroutineContext, block: Runnable) { pending.addLast(block) }
+        val queued get() = pending.size
         fun runNext() { pending.removeFirst().run() }
     }
 
@@ -45,10 +46,10 @@ class NativeLibraryInfoShareTest {
                 f.menu(record, "info")
                 fun location() = f.page().items.single { it.id.endsWith(".location") }.value
                 assertEquals(f.host.activity.getString(R.string.recording_details_loading), location())
-                val anchor = android.view.View(f.host.activity)
-                f.host.activity.setContentView(anchor)
-                assertTrue(anchor.isAttachedToWindow && anchor.isShown)
-                checkNotNull(f.page().libraryInfo).mount(anchor)
+                assertEquals(0, io.queued)
+                f.mountInfoLocation()
+                f.idle()
+                assertEquals("Only the mounted Info row starts a lookup", 1, io.queued)
                 io.runNext()
                 f.idle()
                 assertEquals(record.id, location())

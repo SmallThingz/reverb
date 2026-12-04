@@ -8,6 +8,7 @@ import android.content.pm.PermissionInfo
 import android.os.Build
 import android.os.Looper
 import android.view.View
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -40,7 +41,16 @@ internal class LibraryScreenFixture(
     rowIo: CoroutineDispatcher = Dispatchers.IO,
     describeLocation: (Context, RecordingEntity) -> String = ::describeRecordingLocation,
 ) : AutoCloseable {
-    val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+    val owner = run {
+        // Robolectric's legacy WindowSession fixes APP_VISIBLE when it first registers the decor.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        try {
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
+    }
     init { grantDeclaredReceiverPermission(owner.get()) }
     private val main = shadowOf(Looper.getMainLooper())
     fun idle() { main.idle() }
@@ -90,6 +100,37 @@ internal class LibraryScreenFixture(
         codecSummary = "PCM", directoryId = "Music", storageType = RecordingStorageType.FILE, fileIdentity = "inode-$name")
     fun start() { screen.start(); idle() }
     fun page() = screen.page()
+
+    fun pageShowingSlot(id: String): NativePage {
+        val initial = page()
+        val window = checkNotNull(initial.libraryWindow)
+        val index = window.slots.indexOfFirst { it.id == id }
+        check(index >= 0) { "No catalog slot $id at revision ${window.revision}" }
+        if (index in window.first until window.endExclusive) return initial
+        window.request(window.revision, index, index + 1)
+        idle()
+        return page().also { shown ->
+            val visible = checkNotNull(shown.libraryWindow)
+            assertEquals(window.revision, visible.revision)
+            assertEquals(id, visible.slots[index].id)
+            assertTrue(index in visible.first until visible.endExclusive)
+        }
+    }
+
+    fun mountInfoLocation() {
+        val target = checkNotNull(page().detailTarget)
+        assertEquals(LibraryDetailMode.INFO, target.mode)
+        val rowId = target.key + ".open"
+        val shown = pageShowingSlot(rowId)
+        val window = checkNotNull(shown.libraryWindow)
+        val location = shown.items.single { it.id == target.key + ".location" }
+        assertEquals(rowId, window.slots[window.itemRows.getValue(location.id)].id)
+        val label = TextView(host.activity).apply { tag = location.id; text = location.value }
+        host.activity.setContentView(label)
+        assertTrue(label.isAttachedToWindow && label.isShown && label.windowVisibility == View.VISIBLE)
+        checkNotNull(shown.libraryInfo).mount(label)
+    }
+
     fun row(record: RecordingEntity) = page().items.single { it.label == record.displayName && it.kind.startsWith("library-recording") }
     fun tap(id: String, value: String = "") {
         val shown = page()

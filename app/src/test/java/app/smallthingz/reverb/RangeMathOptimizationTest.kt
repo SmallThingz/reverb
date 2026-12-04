@@ -192,10 +192,13 @@ class RangeMathLoaderShadow {
 @Implements(NativeLibraryRaster::class, isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 class RangeMathRasterShadow {
+    var binds = 0
+        private set
+
     @Implementation fun create(): Long = 1
     @Implementation fun release(handle: Long) {}
     @Implementation fun bind(handle: Long, duration: Int, start: Int, end: Int, transport: Long, epoch: Long,
-        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int) {}
+        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int) { binds++ }
 }
 
 @Implements(TimelineAudioPreviewController::class, isInAndroidSdk = false)

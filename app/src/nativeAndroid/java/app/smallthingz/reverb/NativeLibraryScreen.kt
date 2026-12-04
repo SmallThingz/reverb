@@ -869,11 +869,15 @@ internal class NativeLibraryScreen(
         return start >= 0 && end <= editor.duration && start < end
     }
 
+    private fun trimBoundaryInputAvailable(editor: NativeLibraryDetail) = editor.trimming && editor.prepared &&
+        !editor.gestureActive && detailBackTarget?.detail !== editor && callerCanNavigate() && editor.view.let {
+            it.isAttachedToWindow && it.isShown && it.windowVisibility == View.VISIBLE && it.isEnabled && it.hasWindowFocus()
+        }
+
     private fun applyTimes(editor: NativeLibraryDetail): Boolean {
         if (timeDrafts.isEmpty()) return true
         if (editor.trimming) {
-            if (!editor.prepared || editor.gestureActive || !foreground() || !editor.view.isAttachedToWindow ||
-                !editor.view.hasWindowFocus() || !editor.view.isShown || !editor.view.isEnabled) return false
+            if (!trimBoundaryInputAvailable(editor)) return false
             if (trimDraftValid(editor)) {
                 val from = timeDrafts["start"]
                 val until = timeDrafts["end"]
@@ -1362,8 +1366,7 @@ internal class NativeLibraryScreen(
                             val start = key == "start"
                             val apply = boundaryActions.getOrPut(key) {
                                 { at ->
-                                    if (current() && ready() && !editor.gestureActive && callerCanNavigate() &&
-                                        editor.view.isAttachedToWindow && editor.view.isShown && editor.view.isEnabled) {
+                                    if (current() && ready() && trimBoundaryInputAvailable(editor)) {
                                         timeDrafts.remove(key)
                                         editor.boundary(start, at)
                                         true
@@ -1374,7 +1377,8 @@ internal class NativeLibraryScreen(
                         } else null
                         add(row.key + "." + key, string(res), timeDrafts[key] ?: nativeLibraryTimeInput(millis), "edit",
                             ready(), editorField = key, trimProgress = progress) { value ->
-                            if (current() && ready() && !editor.gestureActive) {
+                            val acceptsEdit = if (trimming) trimBoundaryInputAvailable(editor) else !editor.gestureActive
+                            if (current() && ready() && acceptsEdit) {
                                 val wasValid = !trimming || trimDraftValid(editor)
                                 timeDrafts[key] = value.take(16)
                                 if (trimming && wasValid != trimDraftValid(editor)) changed()

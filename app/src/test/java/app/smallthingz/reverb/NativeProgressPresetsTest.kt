@@ -23,16 +23,9 @@ class NativeProgressPresetsTest {
             fun read(sample: Float?, phase: SavePhase = SavePhase.SAVING): String {
                 DurableSaveJobs.publish(job.copy(progress = sample, phase = phase))
                 f.idle()
-                var page = f.page()
-                val window = requireNotNull(page.libraryWindow)
-                val slot = window.slots.indexOfFirst { it.id == id }
-                assertTrue("Published job $id is missing from the catalog", slot >= 0)
-                if (slot !in window.first until window.endExclusive) {
-                    window.request(window.revision, slot, slot + 1)
-                    f.idle()
-                    page = f.page()
-                }
-                assertEquals(slot, requireNotNull(page.libraryWindow).itemRows.getValue(id))
+                val page = f.pageShowingSlot(id)
+                val window = checkNotNull(page.libraryWindow)
+                assertEquals(id, window.slots[window.itemRows.getValue(id)].id)
                 val item = page.items.single { it.id == id }
                 assertEquals(job.displayName, item.label)
                 return item.value
