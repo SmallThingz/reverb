@@ -275,6 +275,11 @@ pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &s
         if !env.is_instance_of(view, jni_str!("android/widget/TextView"))? { return Ok(()); }
         let ink = if !enabled { theme.muted } else if dialog { theme.dialog_ink } else { theme.ink };
         env.call_method(view, jni_str!("setTextColor"), jni_sig!("(I)V"), &[(ink as i32).into()])?;
+        // Android mounts a stock Button. Keep the full caption, including hard breaks,
+        // on that same accessible action and wrap within its scene bounds.
+        if env.is_instance_of(view, jni_str!("android/widget/Button"))? {
+            env.call_method(view, jni_str!("setSingleLine"), jni_sig!("(Z)V"), &[false.into()])?;
+        }
         let text_kind = env.new_string(kind)?;
         env.call_static_method(jni_str!("app/smallthingz/reverb/nativeui/ReverbAndroidTypography"),
             jni_str!("bind"), jni_sig!("(Landroid/widget/TextView;Ljava/lang/String;)V"),

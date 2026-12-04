@@ -303,7 +303,7 @@ mod android {
                     }
                     "text" | "heading" => Content::Text { text: &captions[index] },
                     "choice" | "toggle" => Content::Radio { choice: &choices[index] },
-                    _ => Content::Button { label: &captions[index], label_layout: ButtonLabelLayout::Wrap,
+                    _ => Content::Button { label: &captions[index], label_layout: ButtonLabelLayout::PlatformDefault,
                         action: ActionId(self.tokens[index]), enabled: item.enabled },
                 };
                 styles.push((item.kind.as_str(), item.checked, item.enabled, matches!(item.id.as_str(), "home.primary" | "home.secondary"), Some(item)));
@@ -373,7 +373,7 @@ mod android {
                 let item = &self.page.items[index];
                 let token = self.tokens[index];
                 let node = Node { bounds, background: None, content: Content::Button {
-                    label: &captions[index], label_layout: ButtonLabelLayout::Wrap,
+                    label: &captions[index], label_layout: ButtonLabelLayout::PlatformDefault,
                     action: ActionId(token), enabled: item.enabled,
                 }};
                 let row = match self.recordings.entry(token) {
