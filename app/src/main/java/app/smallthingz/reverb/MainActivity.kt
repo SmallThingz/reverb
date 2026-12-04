@@ -308,7 +308,7 @@ class MainActivity : ComponentActivity() {
         if (!started || closed || isFinishing || motion.moving) return false
         val page = presented ?: return false
         page.sheet?.let { sheet ->
-            if (!sheet.admits(id)) return false
+            if (!sheet.admits(id) || !renderer.consumeConfirmationAction(id)) return false
             // The next frame may publish another sheet over the same route.
             // A second tap must not reuse the just-dispatched confirmation.
             presented = null

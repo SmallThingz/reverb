@@ -1,14 +1,21 @@
 package app.smallthingz.reverb
 
-import android.test.InstrumentationTestCase
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-@Suppress("DEPRECATION")
-class NativeFeedbackOverlayTest : InstrumentationTestCase() {
-    fun testCardStaysInViewportAndClearsWithoutMovingContent() = runTestOnUiThread {
+@RunWith(AndroidJUnit4::class)
+class NativeFeedbackOverlayTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test
+    fun testCardStaysInViewportAndClearsWithoutMovingContent() = runOnDeviceMain {
         val context = instrumentation.targetContext
         val host = FrameLayout(context)
         val viewport = ScrollView(context)

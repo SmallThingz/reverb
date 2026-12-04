@@ -4,35 +4,22 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.app.Activity
-import android.app.Instrumentation
-import android.os.Bundle
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.smallthingz.reverb.runOnDeviceMain
+import org.junit.Test
+import org.junit.runner.RunWith
 import android.view.MotionEvent
 
-/** Runs inside the installed app process against the packaged Rust library. */
-class NativeMeasuredBlobGraphicsTest : Instrumentation() {
-    override fun onCreate(arguments: Bundle?) {
-        super.onCreate(arguments)
-        start()
-    }
+/** Exercises the packaged Rust contour and the real Android gesture adapter. */
+@RunWith(AndroidJUnit4::class)
+class NativeMeasuredBlobGraphicsTest {
+    private val checks get() = NativeMeasuredBlobChecks(InstrumentationRegistry.getInstrumentation().targetContext)
 
-    override fun onStart() {
-        var result: Result<Unit> = Result.success(Unit)
-        runOnMainSync {
-            result = runCatching {
-                NativeMeasuredBlobChecks(targetContext).run {
-                    testCanvasMaterialAndTransparentMarginsAtBothScales()
-                    testHorizontalSeekKeepsTapDistinctAndClampsToEnd()
-                    testMouseButtonLossCancelsScrub()
-                    testHoldScrubsWithoutChangingBufferOrCapture()
-                }
-            }
-        }
-        finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
-            putString("stream", result.exceptionOrNull()?.stackTraceToString() ?: "Blob graphics and gesture checks passed")
-        })
-    }
-
+    @Test fun materialAndTransparentMargins() = runOnDeviceMain { checks.testCanvasMaterialAndTransparentMarginsAtBothScales() }
+    @Test fun tapAndSeekEnd() = runOnDeviceMain { checks.testHorizontalSeekKeepsTapDistinctAndClampsToEnd() }
+    @Test fun mouseCancellation() = runOnDeviceMain { checks.testMouseButtonLossCancelsScrub() }
+    @Test fun heldScrub() = runOnDeviceMain { checks.testHoldScrubsWithoutChangingBufferOrCapture() }
 }
 
 internal class NativeMeasuredBlobChecks(private val context: Context) {

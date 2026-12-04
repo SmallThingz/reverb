@@ -16,7 +16,7 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeConfirmationWindow_crea
     width: i32, title_id: i32, title: JString<'a>, message_id: i32, message: JString<'a>,
 ) -> JObject<'a> {
     incoming.with_env(|env| -> Result<_, MountError> {
-        let dialog = env.new_object(jni_str!("androidx/activity/ComponentDialog"),
+        let dialog = env.new_object(jni_str!("app/smallthingz/reverb/NativeConfirmationDialog"),
             jni_sig!("(Landroid/content/Context;I)V"), &[(&activity).into(), theme.into()])?;
         env.call_method(&dialog, jni_str!("setTitle"), jni_sig!("(Ljava/lang/CharSequence;)V"), &[(&title).into()])?;
         env.call_method(&dialog, jni_str!("setContentView"), jni_sig!("(I)V"), &[layout.into()])?;

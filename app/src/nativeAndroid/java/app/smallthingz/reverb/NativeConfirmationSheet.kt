@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.Keep
+import androidx.lifecycle.Lifecycle
 import kotlin.math.roundToInt
 
 internal data class NativeConfirmationSheet(
@@ -18,13 +19,20 @@ internal data class NativeConfirmationSheet(
     fun admits(id: String): Boolean = actions.any { it.id == id && it.enabled }
 }
 
+/** Android routes an outside touch to cancel(). Ask the owner while this window still has focus. */
+@Keep
+internal class NativeConfirmationDialog(context: Context, theme: Int) : ComponentDialog(context, theme) {
+    var requestCancel: (() -> Unit)? = null
+    override fun cancel() { requestCancel?.invoke() }
+}
+
 /** Routes window events to the screen that supplied the current sheet. */
 @Keep
 internal class NativeConfirmationWindow(
     private val activity: ComponentActivity,
-    private val dispatch: (String) -> Unit,
+    private val dispatch: (String) -> Boolean,
 ) : AutoCloseable {
-    private var dialog: ComponentDialog? = null
+    private var dialog: NativeConfirmationDialog? = null
     private var current: NativeConfirmationSheet? = null
     private var mountedDark = false
     private var mountedWidth = 0
@@ -45,11 +53,19 @@ internal class NativeConfirmationWindow(
         current = sheet
         mountedDark = dark
         mountedWidth = width
-        var admitted = false
+        var dispatching = false
         fun select(id: String) {
-            if (dialog !== window || admitted || !sheet.admits(id)) return
-            admitted = true
-            dispatch(id)
+            val decor = window.window?.decorView ?: return
+            if (dispatching || dialog !== window || current !== sheet || !sheet.admits(id) ||
+                !window.isShowing || !decor.isAttachedToWindow || !decor.isShown ||
+                decor.windowVisibility != View.VISIBLE || !decor.hasWindowFocus() ||
+                !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+            dispatching = true
+            try {
+                if (dispatch(id) && dialog === window) close()
+            } finally {
+                dispatching = false
+            }
         }
         sheet.actions.forEachIndexed { index, item ->
             val destructive = item.id == sheet.destructiveId
@@ -73,7 +89,7 @@ internal class NativeConfirmationWindow(
         window.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (dismissible) window.cancel() }
         })
-        window.setOnCancelListener { select(sheet.dismissId) }
+        window.requestCancel = { select(sheet.dismissId) }
         window.show()
     }
 
@@ -81,12 +97,12 @@ internal class NativeConfirmationWindow(
         val previous = dialog
         dialog = null
         current = null
-        previous?.setOnCancelListener(null)
+        previous?.requestCancel = null
         previous?.dismiss()
     }
 
     private external fun createDialog(context: Context, theme: Int, layout: Int, width: Int,
-        titleId: Int, title: String, messageId: Int, message: String): ComponentDialog
+        titleId: Int, title: String, messageId: Int, message: String): NativeConfirmationDialog
     private external fun addAction(window: ComponentDialog, hostId: Int, label: String, enabled: Boolean,
         destructive: Boolean, icon: Int, primary: Boolean, dark: Boolean, density: Float, listener: View.OnClickListener)
     private external fun layoutActions(window: ComponentDialog, hostId: Int, width: Int, density: Float, rtl: Boolean)

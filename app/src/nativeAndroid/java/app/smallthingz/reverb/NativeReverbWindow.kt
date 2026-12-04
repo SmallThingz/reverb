@@ -33,7 +33,7 @@ internal class NativeReverbWindow(
     private val activity: ComponentActivity,
     private val host: FrameLayout,
     private val blobBinding: NativeBlobBinding,
-    private val onAction: (String, String) -> Unit,
+    private val onAction: (String, String) -> Boolean,
 ) : AutoCloseable {
     private var handle = 0L
     private var closed = false
@@ -44,6 +44,7 @@ internal class NativeReverbWindow(
     private var showingAbout = false
     private var sheet: NativeConfirmationSheet? = null
     private var confirmation: NativeConfirmationWindow? = null
+    private var dispatchingConfirmation: String? = null
     private var restoreKeyboard: EditText? = null
     private var restoredBackdrop = NativeAboutBackdrop.restore(
         activity.savedStateRegistry.consumeRestoredStateForKey(NativeAboutBackdrop.KEY))
@@ -387,12 +388,7 @@ internal class NativeReverbWindow(
         val current = confirmation ?: run {
             val destination = route
             lateinit var window: NativeConfirmationWindow
-            window = NativeConfirmationWindow(activity) { id ->
-                if (confirmation === window && route == destination && started && !closed && !showingAbout &&
-                    activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    sheet?.actions?.firstOrNull { it.id == id && it.enabled }?.let { onAction(id, it.value) }
-                }
-            }
+            window = NativeConfirmationWindow(activity) { id -> deliverConfirmation(window, destination, id) }
             // The dialog owns focus and Back. Keep the caller's draft and IME visibility for its return.
             if (pendingEditors == null) pendingEditors = snapshotEditors()
             confirmation = window
@@ -403,6 +399,26 @@ internal class NativeReverbWindow(
             window
         }
         current.bind(model, dark)
+    }
+
+    /** Called by the Activity before dispatching a modal ID. A page button or stale menu
+     * cannot acquire the permission that exists only while the current dialog is delivering. */
+    internal fun consumeConfirmationAction(id: String): Boolean {
+        if (dispatchingConfirmation != id) return false
+        dispatchingConfirmation = null
+        return true
+    }
+
+    private fun deliverConfirmation(window: NativeConfirmationWindow, destination: String, id: String): Boolean {
+        if (confirmation !== window || route != destination || !started || closed || showingAbout ||
+            dispatchingConfirmation != null || !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        val action = sheet?.actions?.firstOrNull { it.id == id && it.enabled } ?: return false
+        dispatchingConfirmation = id
+        return try {
+            onAction(id, action.value) && dispatchingConfirmation == null
+        } finally {
+            dispatchingConfirmation = null
+        }
     }
 
     private fun showRestoredKeyboard() {
