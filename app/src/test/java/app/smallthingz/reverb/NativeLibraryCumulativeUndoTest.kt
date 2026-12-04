@@ -79,6 +79,17 @@ class NativeLibraryCumulativeUndoTest {
         fun undo() = items().single { it.id.endsWith(".undo") }.id
         fun advance(ms: Long) = main.idleFor(Duration.ofMillis(ms))
         fun row(record: RecordingEntity) = items().single { it.kind == "library-recording" && it.label == record.displayName }
+        fun showRecording(id: String, record: RecordingEntity): NativeItem {
+            val window = requireNotNull(screen.page().libraryWindow)
+            val slot = window.slots.indexOfFirst { it.id == id && it.kind == "library-recording" }
+            assertTrue("Missing catalog slot for ${record.id}: ${window.slots}", slot >= 0)
+            if (slot !in window.first until window.endExclusive) {
+                window.request(window.revision, slot, slot + 1)
+                main.idle()
+            }
+            return row(record).also { assertEquals(id, it.id) }
+        }
+
         fun tap(id: String, value: String = "") {
             val page = screen.page()
             assertTrue((page.anchoredMenu?.actions ?: page.items).any { it.id == id && it.enabled })
@@ -161,6 +172,7 @@ class NativeLibraryCumulativeUndoTest {
 
     @Test fun malformedReceiptsProtectTheWholeCatalogThroughFailedRefreshUntilReconciliation() {
         for (outcomes in listOf(emptyList(), listOf(true, false))) Fixture().use { f ->
+            val rowId = f.row(a).id
             f.reportedOutcomes = outcomes
             f.delete(a)
             f.scanFailure = java.io.IOException("catalog temporarily unavailable")
@@ -169,16 +181,16 @@ class NativeLibraryCumulativeUndoTest {
                 f.screen.start()
                 f.main.idle()
             }
-            assertFalse(f.row(a).enabled)
+            assertFalse(f.showRecording(rowId, a).enabled)
             assertTrue(f.items().none { it.id.endsWith(".undo") })
             f.screen.stop()
             f.screen.start()
             f.main.idle()
-            assertFalse(f.row(a).enabled)
+            assertFalse(f.showRecording(rowId, a).enabled)
             assertEquals(listOf(listOf(a)), f.submissions)
             f.scanFailure = null
             f.tap("library.refresh")
-            assertTrue(f.row(a).enabled)
+            assertTrue(f.showRecording(rowId, a).enabled)
             assertEquals(listOf(listOf(a)), f.submissions)
         }
     }

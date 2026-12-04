@@ -148,9 +148,7 @@ class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
         assertEquals(expected, frozen)
         assertSame(frozen, screen.rangeOpeningSource)
         assertNull(blob.captureOpeningSource())
-        main.idle()
-
-        val (id, view) = requireNotNull(mounted())
+        val (id, view) = awaitMountedRange()
         val content = read<NativeHomeRangeContent>(read<Any>(screen, "draft"), "content")
         val snapshot = read<ReverbService.TimelineSnapshot>(content, "source")
         assertEquals(4.0, snapshot.durationSeconds, .0001)
@@ -204,8 +202,7 @@ class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
         val next = liveSource()
         assertTrue(next.radius < frozen.radius)
         prepare()
-        main.idle()
-        val (nextId, nextView) = requireNotNull(mounted())
+        val (nextId, nextView) = awaitMountedRange()
         assertNotEquals(id, nextId)
         assertNotSame(view, nextView)
         assertEquals(next, screen.rangeOpeningSource)
@@ -254,6 +251,34 @@ class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
         fun measuredBlob() = host.getChildAt(0) as NativeMeasuredBlob
         fun mounted(): Pair<String, NativeLibraryRangeView>? =
             wave?.takeIf { it.parent === host && it.isAttachedToWindow }?.let { (it.tag as String) to it }
+
+        fun awaitMountedRange(): Pair<String, NativeLibraryRangeView> {
+            // Removing the blob can queue a traversal ahead of the audio work and its main-thread reply.
+            // Stop at the first mounted frame so the test still observes the opening animation.
+            val observations = mutableListOf<String>()
+            main.idle()
+            for (frame in 0..12) {
+                val page = screen.page()
+                val rangeId = page.items.singleOrNull { it.kind == "library-range" }?.id
+                val draft = read<Any?>(screen, "draft")
+                val snapshot = draft?.let { read<ReverbService.TimelineSnapshot>(it, "snapshot") }
+                val attached = host.isAttachedToWindow
+                val pair = mounted()
+                observations += "frame=$frame page=${page.title} preparing=${page.items.any { it.id == "range.preparing" }} " +
+                    "snapshotSeconds=${snapshot?.durationSeconds} range=$rangeId wave=${wave?.tag} " +
+                    "parentMatches=${wave?.parent === host} waveAttached=${wave?.isAttachedToWindow} " +
+                    "hostAttached=$attached reserved=${screen.rangeOpeningSource != null}"
+                assertTrue(observations.last(), attached)
+                if (pair != null) {
+                    assertNotNull(observations.last(), snapshot)
+                    assertEquals(observations.last(), rangeId, pair.first)
+                    return pair
+                }
+                if (frame < 12) advanceFrames(1)
+            }
+            throw AssertionError("Range did not mount: ${observations.joinToString("\n")}\n" +
+                "notice=${read<String?>(screen, "notice")} feedback=${newEvents.map { it.message }}")
+        }
 
         // Use the same two slot entry points as NativeReverbWindow. Keep the scene measured
         // while the real service posts its state, acquisition and visualization callbacks.

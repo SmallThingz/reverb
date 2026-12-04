@@ -119,23 +119,39 @@ class NativeLibraryControllerLifetimeTest {
     @Test fun reopenedDirectTargetsStayPendingUntilTheirBackgroundReceiptSettles() = Fixture().use { f ->
         val plan = CompletableDeferred<RecordingDeletionPlan>()
         f.plan = { plan.await() }
+        val accepted = listOf(file, writable)
+        val ids = accepted.map { f.row(it).id }
+        assertEquals(accepted.size, ids.toSet().size)
         f.selectDelete(file)
         val stale = f.selectDelete(writable)
         f.screen.stop()
         f.screen.start()
         plan.complete(partition(listOf(writable)))
         f.idle()
-        val accepted = listOf(file, writable)
         assertEquals(listOf(accepted), f.submitted)
         assertEquals(accepted, f.pending())
         f.screen.action(stale, "")
         assertEquals(listOf(listOf(writable)), f.planned)
         assertFalse(f.receipt.isCompleted)
+        assertTrue(checkNotNull(f.screen.page().libraryWindow).slots.none { it.id in ids })
         assertTrue(f.receipt.complete(RecordingDeletionBatchResult(listOf(false, false), false)))
         f.idle()
         assertTrue(f.pending().isEmpty())
         assertTrue(f.deletion.acceptsDeletions)
-        accepted.forEach { assertTrue(f.row(it).enabled) }
+        for ((row, id) in accepted.zip(ids)) {
+            val window = checkNotNull(f.screen.page().libraryWindow)
+            val slot = window.slots.indexOfFirst { it.id == id && it.kind == "library-recording" }
+            assertTrue("Missing restored slot for ${row.id} ($id): ${window.slots}", slot >= 0)
+            window.request(window.revision, slot, slot + 1)
+            f.idle()
+            val page = f.screen.page()
+            val visible = checkNotNull(page.libraryWindow)
+            assertTrue(id, slot in visible.first until visible.endExclusive)
+            assertEquals(slot, visible.itemRows[id])
+            val survivor = page.items.single { it.id == id && it.kind == "library-recording" }
+            assertEquals(row.displayName, survivor.label)
+            assertTrue(id, survivor.enabled)
+        }
         f.screen.close()
         assertEquals(listOf(accepted), f.submitted)
     }

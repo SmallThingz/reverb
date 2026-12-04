@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -322,10 +323,16 @@ class NativeOnboardingPagerTest {
         val enteringFling = Report(1, -.44f, 1, true)
         assertEquals(listOf(enteringFling, enteringFling), admission)
         assertEquals(560f, absolutePixels, .0001f)
-        // The first nonzero-scale fling frame starts at zero play time.
-        frames(1)
-        assertEquals(560f, absolutePixels, .0001f)
-        assertEquals(admission, reports)
+        // Release posted the fling first. Observe its first vsync before a second
+        // vsync at the idleFor deadline can advance the spring.
+        var firstFrame: Pair<Float, List<Report>>? = null
+        val clock = Choreographer.getInstance()
+        val sample = Choreographer.FrameCallback { firstFrame = absolutePixels to reports.toList() }
+        clock.postFrameCallback(sample)
+        try { frames(1) } finally { clock.removeFrameCallback(sample) }
+        val (firstPixels, firstReports) = checkNotNull(firstFrame) { "First fling frame was not dispatched" }
+        assertEquals(560f, firstPixels, .0001f)
+        assertEquals(admission, firstReports)
         frames(5)
         assertTrue(absolutePixels > 560f && absolutePixels < 1000f)
         assertTrue(last.moving)
