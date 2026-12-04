@@ -6,10 +6,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.lifecycle.Lifecycle
@@ -188,10 +190,10 @@ class NativeSettingsPublicationOwnerTest {
         repeat(6) { index ->
             val seconds = 31 + index
             f.published.clear()
-            assertTrue(f.setProgress(wheel, seconds))
+            f.acceptProgress(wheel, seconds)
             assertEquals(seconds, f.owner.snapshot.quickSaveSeconds)
             assertEquals(listOf(seconds), f.published)
-            assertSame(wheel, f.wheel())
+            assertSame(wheel, f.mountedWheel())
         }
     }
 
@@ -204,7 +206,9 @@ class NativeSettingsPublicationOwnerTest {
                 val event = MotionEvent.obtain(start, start + 8L, action, column.width * .5f, y, 0)
                 return try { column.dispatchTouchEvent(event) } finally { event.recycle() }
             }
-            assertTrue(touch(MotionEvent.ACTION_DOWN, column.height * .5f))
+            f.assertInputReady(old, column)
+            val downHandled = touch(MotionEvent.ACTION_DOWN, column.height * .5f)
+            assertTrue("Seconds column rejected DOWN. ${f.publicationState()}", downHandled)
             assertTrue(f.owner.notificationDurationInteraction.pending)
             f.hide()
             assertFalse(f.owner.notificationDurationInteraction.pending)
@@ -217,7 +221,7 @@ class NativeSettingsPublicationOwnerTest {
             touch(MotionEvent.ACTION_UP, column.height * .9f)
             assertEquals(30, f.owner.snapshot.quickSaveSeconds)
             assertFalse(f.setProgress(old, 90))
-            assertTrue(f.setProgress(next, 31))
+            f.acceptProgress(next, 31)
         }
         val last = f.wheel()
         f.retire()
@@ -231,10 +235,12 @@ class NativeSettingsPublicationOwnerTest {
     @Test fun rendererFailureAfterCommitDoesNotLeaveOwnerPublicationGateHeld() = Fixture().use { f ->
         val wheel = f.wheel()
         val expected = IllegalStateException("fixture renderer failure")
+        f.published.clear()
         f.renderFailure = expected
-        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.setProgress(wheel, 31) })
+        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.acceptProgress(wheel, 31) })
         assertEquals(31, f.owner.snapshot.quickSaveSeconds)
-        assertTrue(f.setProgress(wheel, 32))
+        assertEquals(listOf(31), f.published)
+        f.acceptProgress(wheel, 32)
         assertEquals(32, f.published.last())
         assertEquals(0, NativeSettingsOwner::class.java.getDeclaredField("draftReconciliationDepth")
             .apply { isAccessible = true }.getInt(f.owner))
@@ -256,17 +262,23 @@ class NativeSettingsPublicationOwnerTest {
         }
     }
 
-    private class WindowRoot(context: Context) : FrameLayout(context) {
-        override fun hasWindowFocus() = true // Only focus is simulated; attachment is the real window.
-    }
-
     private class Fixture : LifecycleOwner, AutoCloseable {
-        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+        private val activity = run {
+            // The legacy Robolectric window session samples APP_VISIBLE when the decor is registered.
+            val option = "robolectric.areWindowsMarkedVisible"
+            val previous = System.setProperty(option, "true")
+            try {
+                Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+            } finally {
+                if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+            }
+        }
         private val slots = NativeSettingsDurationSlots()
         private var mounted = false
+        private var boundDuration: NativeSettingsDurationModel? = null
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         val context = CountingContext(activity.get())
-        val root = WindowRoot(context).also { activity.get().setContentView(it) }
+        val root = FrameLayout(activity.get()).also { activity.get().setContentView(it) }
         // Hydration uses an explicit immutable fixture read below. Background storage scans and
         // hydration retries are parked; this is not IO/cancellation or physical Service coverage.
         private val scope = CoroutineScope(object : CoroutineDispatcher() {
@@ -307,20 +319,54 @@ class NativeSettingsPublicationOwnerTest {
         }
         private fun placeWheel(page: NativePage) {
             slots.retain(page.items)
-            val item = page.items.singleOrNull { it.id == "quick.duration" } ?: return
-            slots.bind(root, item, intArrayOf(0, 0, 0, 320, 160), 0, true, false)
+            val item = page.items.singleOrNull { it.id == "quick.duration" }
+            if (item != null) slots.bind(root, item, intArrayOf(0, 0, 0, 320, 160), 0, true, false)
+            boundDuration = item?.settingsDuration
         }
 
         fun wheel(): NativeSettingsDurationWheel {
             mounted = true
             placeWheel(screen.page())
-            val wheel = requireNotNull(root.findViewWithTag<NativeSettingsDurationWheel>("quick.duration"))
-            val exact = android.view.View.MeasureSpec.EXACTLY
-            wheel.measure(android.view.View.MeasureSpec.makeMeasureSpec(320, exact),
-                android.view.View.MeasureSpec.makeMeasureSpec(160, exact))
-            wheel.layout(0, 0, 320, 160)
-            assertTrue(wheel.isAttachedToWindow && wheel.hasWindowFocus())
-            return wheel
+            val decor = activity.get().window.decorView
+            val metrics = decor.resources.displayMetrics
+            fun exact(pixels: Int) = View.MeasureSpec.makeMeasureSpec(pixels, View.MeasureSpec.EXACTLY)
+            decor.measure(exact(maxOf(320, metrics.widthPixels)), exact(maxOf(160, metrics.heightPixels)))
+            decor.layout(0, 0, decor.measuredWidth, decor.measuredHeight)
+            return mountedWheel()
+        }
+
+        fun mountedWheel() = requireNotNull(root.findViewWithTag<NativeSettingsDurationWheel>("quick.duration"))
+
+        fun publicationState() = "bound=${boundDuration?.revision}, live=${boundDuration?.readOwner?.invoke()}, max=${boundDuration?.maximum}, " +
+            "draft=${owner.state.editRevision}, seconds=${owner.snapshot.quickSaveSeconds}, " +
+            "pending=${owner.notificationDurationInteraction.pending}, published=$published"
+
+        fun assertInputReady(wheel: NativeSettingsDurationWheel, receiver: View) {
+            val model = requireNotNull(boundDuration)
+            val visible = Rect()
+            val onScreen = receiver.getGlobalVisibleRect(visible)
+            val status = "receiver=${receiver.javaClass.simpleName} ${receiver.width}x${receiver.height}, " +
+                "attached=${receiver.isAttachedToWindow}, shown=${receiver.isShown}, window=${receiver.windowVisibility}, " +
+                "focus=${receiver.hasWindowFocus()}, enabled=${receiver.isEnabled}, rect=$visible, ${publicationState()}"
+            assertSame(status, mountedWheel(), wheel)
+            assertSame(status, root, wheel.parent)
+            if (receiver !== wheel) assertSame(status, wheel, receiver.parent)
+            assertTrue(status, receiver.isAttachedToWindow && receiver.isShown && receiver.hasWindowFocus() &&
+                receiver.windowVisibility == View.VISIBLE && receiver.isEnabled && wheel.isEnabled && onScreen)
+            assertEquals(status, 320, wheel.width)
+            assertEquals(status, 160, wheel.height)
+            assertSame(status, owner.notificationDurationInteraction, model.interaction)
+            assertFalse(status, model.interaction.pending)
+            assertEquals(status, owner.snapshot.quickSaveSeconds, model.seconds)
+            assertEquals(status, owner.state.editRevision, model.revision)
+            assertEquals(status, model.revision, model.readOwner())
+        }
+
+        fun acceptProgress(wheel: NativeSettingsDurationWheel, seconds: Int) {
+            assertInputReady(wheel, wheel)
+            assertTrue("Requested $seconds seconds. ${publicationState()}", seconds in 1..requireNotNull(boundDuration).maximum)
+            val accepted = setProgress(wheel, seconds)
+            assertTrue("SET_PROGRESS($seconds) returned false. ${publicationState()}", accepted)
         }
 
         fun setProgress(wheel: NativeSettingsDurationWheel, seconds: Int) =
@@ -336,7 +382,9 @@ class NativeSettingsPublicationOwnerTest {
         fun hide() {
             screen.stop()
             panelActive = false
+            mounted = false
             slots.clear()
+            boundDuration = null
             owner.setActive(false)
         }
         fun reopen() {
