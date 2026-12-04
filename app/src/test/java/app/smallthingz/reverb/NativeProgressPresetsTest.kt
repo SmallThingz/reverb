@@ -23,7 +23,17 @@ class NativeProgressPresetsTest {
             fun read(sample: Float?, phase: SavePhase = SavePhase.SAVING): String {
                 DurableSaveJobs.publish(job.copy(progress = sample, phase = phase))
                 f.idle()
-                val item = f.page().items.single { it.id == id }
+                var page = f.page()
+                val window = requireNotNull(page.libraryWindow)
+                val slot = window.slots.indexOfFirst { it.id == id }
+                assertTrue("Published job $id is missing from the catalog", slot >= 0)
+                if (slot !in window.first until window.endExclusive) {
+                    window.request(window.revision, slot, slot + 1)
+                    f.idle()
+                    page = f.page()
+                }
+                assertEquals(slot, requireNotNull(page.libraryWindow).itemRows.getValue(id))
+                val item = page.items.single { it.id == id }
                 assertEquals(job.displayName, item.label)
                 return item.value
             }
@@ -43,7 +53,9 @@ class NativeProgressPresetsTest {
                     assertEquals(percent(5), read(.05f))
                     DurableSaveJobs.remove(job.id)
                     f.idle()
-                    assertFalse(f.page().items.any { it.id == id })
+                    val afterRemoval = f.page()
+                    assertFalse(requireNotNull(afterRemoval.libraryWindow).slots.any { it.id == id })
+                    assertFalse(afterRemoval.items.any { it.id == id })
                 }
             } finally {
                 setScale.invoke(null, original)

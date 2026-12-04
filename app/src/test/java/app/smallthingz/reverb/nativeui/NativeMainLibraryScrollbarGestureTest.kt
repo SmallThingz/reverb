@@ -114,7 +114,7 @@ class NativeMainLibraryScrollbarGestureTest {
         }
     }
 
-    @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders() = CatalogWindowFixture(0).use { f ->
+    @Test fun incidentsKeepsTheCheckboxAndArbitratesThumbAndListInBothOrders(): Unit = CatalogWindowFixture(0).use { f ->
         val store = FixtureIncidentHistory(f.activity)
         val history = NativeIncidentHistory(IncidentHistoryController(store), f.activity.lifecycleScope)
         f.screen = NativeIncidentsScreen(f.library.host, history)
