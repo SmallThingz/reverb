@@ -472,24 +472,28 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        retireBackGestures()
-        motion.retire()
         started = false
-        insetHost.setMaterialTheme(null)
-        updateFeedbackVisibility()
         root.removeCallbacks(renderFrame)
         refreshPending = false
-        try {
-            owners[routes.current]?.stop()
-        } finally {
-            val covered = coveredHomeRange
-            coveredHomeRange = null
-            covered?.stop()
-        }
-        renderer.setStarted(false)
         presented = null
+        val covered = coveredHomeRange
+        coveredHomeRange = null
         BootResumeActivity.mainStopped(this)
-        super.onStop()
+
+        // A failure releasing one owner must not strand the other owner or the mounted window.
+        var failure: Throwable? = null
+        fun release(block: () -> Unit) {
+            failure = closePreservingPrimaryFailure(failure, block)
+        }
+        release(::retireBackGestures)
+        release(motion::retire)
+        release { insetHost.setMaterialTheme(null) }
+        release(::updateFeedbackVisibility)
+        release { owners[routes.current]?.stop() }
+        release { covered?.stop() }
+        release { renderer.setStarted(false) }
+        release { super.onStop() }
+        failure?.let { throw it }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -545,6 +549,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         closed = true
+        BootResumeActivity.mainStopped(this)
         // A failed native unmount must not strand a service binding or a consent callback.
         var failure: Throwable? = null
         fun release(block: () -> Unit) {

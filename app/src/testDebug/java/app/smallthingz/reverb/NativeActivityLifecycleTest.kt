@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserManager
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,6 +19,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowEnvironment
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -42,6 +44,58 @@ class NativeActivityLifecycleTest {
 
     private fun completeOnboarding() {
         assertTrue(getRecorderPreferences(app).edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+    }
+
+    @Test fun failingScreenStopStillRetiresCoveredHomeRendererAndFrameworkRegistration() {
+        completeOnboarding()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        val boot = ReflectionHelpers.getStaticField<StartedMainOwners>(BootResumeActivity::class.java, "startedMains")
+        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen>>(activity, "owners")
+        val home = owners.getValue("home") as NativeHomeScreen
+        val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+        val error = IllegalStateException("injected departing screen failure")
+        // Arrange the two actual stop owners without acquiring PCM or launching a provider.
+        // Only the active Library's failing stop is injected.
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        assertTrue(routes.openSavedRecordingLibrary())
+        ReflectionHelpers.setField(activity, "coveredHomeRange", home)
+        owners["library"] = object : NativeScreen {
+            override fun page() = NativePage("Library", emptyList())
+            override fun action(id: String, value: String) = Unit
+            override fun stop() { throw error }
+        }
+        try {
+            assertTrue(boot.contains(activity))
+            assertTrue(ReflectionHelpers.getField<Boolean>(home, "started"))
+            assertTrue(ReflectionHelpers.getField<Boolean>(renderer, "started"))
+            controller.pause()
+            val failure = assertThrows(Throwable::class.java) { controller.stop() }
+            assertTrue(generateSequence(failure) { it.cause }.any { it === error })
+            assertFalse(boot.contains(activity))
+            assertNull(ReflectionHelpers.getField<NativeHomeScreen?>(activity, "coveredHomeRange"))
+            assertFalse(ReflectionHelpers.getField<Boolean>(home, "started"))
+            assertFalse(ReflectionHelpers.getField<Boolean>(renderer, "started"))
+            assertTrue("Activity.onStop must reach the framework superclass", ReflectionHelpers.getField<Boolean>(activity, "mCalled"))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test fun destroyWithdrawsAnOutstandingBootVisibilityRegistration() {
+        completeOnboarding()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        val boot = ReflectionHelpers.getStaticField<StartedMainOwners>(BootResumeActivity::class.java, "startedMains")
+        controller.pause().stop()
+        assertFalse(boot.contains(activity))
+        BootResumeActivity.mainStarted(activity) { false }
+        try {
+            controller.destroy()
+            assertFalse(boot.contains(activity))
+        } finally {
+            BootResumeActivity.mainStopped(activity)
+        }
     }
 
     @Test fun replacementAtSameLocationCannotRetargetAnOlderSavedNotification() {
@@ -79,6 +133,48 @@ class NativeActivityLifecycleTest {
         activity.stop().destroy()
         // Back from the recording must not expose a settings draft or a dismissed overlay.
         assertEquals(listOf("home", "library"), state.getStringArrayList(NATIVE_ROUTES))
+    }
+
+    @Test fun unfinishedNotificationSurvivesPhysicalStopButExplicitLibraryBackRetiresIt() {
+        completeOnboarding()
+        val saved = Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "library")) }
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create(saved)
+        val activity = controller.get()
+        val host = MainActivity::class.java.getDeclaredMethod("screenHost", String::class.java)
+            .apply { isAccessible = true }.invoke(activity, "library") as NativeScreenHost
+        val catalog = CompletableDeferred<List<RecordingEntity>>()
+        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen>>(activity, "owners")
+        val library = NativeLibraryScreen(host, knownRecordings = { emptyList() }, refreshRecordings = { catalog.await() },
+            playSaved = { _, _ -> fail("Playback before catalog verification") })
+        owners["library"] = library
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        fun pending() = ReflectionHelpers.getField<RecordingPlaybackRequest?>(activity, "playbackRequest")
+        controller.start().resume()
+        try {
+            controller.newIntent(notification("old"))
+            val oldCompletion = ReflectionHelpers.getField<() -> Unit>(library, "consumed")
+            controller.newIntent(notification("latest"))
+            val latest = requireNotNull(pending())
+            assertEquals("latest", latest.fileIdentity)
+            oldCompletion()
+            assertEquals(latest, pending())
+
+            controller.pause().stop()
+            assertEquals(latest, pending())
+            controller.restart().start().resume()
+            assertEquals("library", routes.current)
+            assertEquals(latest, pending())
+
+            activity.onBackPressedDispatcher.onBackPressed()
+            assertEquals("home", routes.current)
+            assertNull(pending())
+            controller.pause().stop().restart().start().resume()
+            assertEquals("home", routes.current)
+            assertFalse(owners.containsKey("library"))
+        } finally {
+            controller.pause().stop().destroy()
+            catalog.cancel()
+        }
     }
 
     @Test fun restoredIncidentsSelectionConsumesBackBeforeReturningToItsLibraryCaller() {

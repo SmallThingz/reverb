@@ -499,6 +499,7 @@ internal class NativeLibraryScreen(
         retireShare()
         RecordingPlayback.observePosition(this, false)
         playbackRoute.invalidateProof()
+        if (!host.isCurrentRoute && playbackRoute.request != null) finishRequest()
         if (promptReceipt == null || !host.isCurrentRoute || activity.isFinishing) retireDeletionOwner()
     }
 
