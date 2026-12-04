@@ -178,12 +178,19 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
             val mapped = map(this, viewport)
             val action = event.actionMasked
             if (action == MotionEvent.ACTION_DOWN) {
+                // Android can offer a second pointer to this sibling as a fresh DOWN.
+                // Keep it on the viewport's existing thumb stream.
+                if (viewport.isThumbDragging) return false
                 point[0] = event.x
                 point[1] = event.y
                 if (mapped) {
                     forward.mapPoints(point)
-                    if (point[0] in 0f..viewport.width.toFloat() && point[1] in 0f..viewport.height.toFloat() &&
-                        card.contains(point[0] + viewport.scrollX, point[1] + viewport.scrollY)) return false
+                    val x = point[0]
+                    val y = point[1]
+                    if (x >= 0f && x < viewport.width && y >= 0f && y < viewport.height &&
+                        (card.contains(x + viewport.scrollX, y + viewport.scrollY) || viewport.canStartThumbDrag(x, y))) {
+                        return false
+                    }
                 }
                 stream = true
                 tap = mapped

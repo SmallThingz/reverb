@@ -41,6 +41,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowApplication
 import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
@@ -390,6 +391,6 @@ class NativeMainLibraryScrollbarGestureTest {
 
 /** The case runs the real save hydration under its scoped journal before starting MainActivity. */
 @Implements(ReverbApplication::class, isInAndroidSdk = false)
-class CatalogApplicationShadow {
+class CatalogApplicationShadow : ShadowApplication() {
     @Implementation fun onCreate() = Unit
 }

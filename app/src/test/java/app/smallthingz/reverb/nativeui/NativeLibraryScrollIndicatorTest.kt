@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -46,10 +47,17 @@ internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
     init {
         outer.addView(board, FrameLayout.LayoutParams(400, 500))
         activity.setContentView(outer)
+        layout()
         library.catalog = List(count) { library.recording("Recording $it") }
         library.start()
         window.setStarted(true)
         settle()
+        // The first native presentation can publish the content minimum during viewport layout.
+        val content = viewport.getChildAt(0)
+        if (content.height < content.minimumHeight) {
+            content.requestLayout()
+            layout()
+        }
     }
 
     fun render() { window.present(route, screen.page()) }
@@ -94,10 +102,12 @@ internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
             ViewConfiguration.getScrollBarFadeDuration() + 1L))
     }
 
-    fun wake() {
+    fun wake(): Int {
         val y = viewport.scrollY
         viewport.scrollBy(0, if (viewport.canScrollVertically(1)) 1 else -1)
+        val delta = viewport.scrollY - y
         viewport.scrollTo(0, y)
+        return delta
     }
 
     private val thumbColumn get() = viewport.width - (viewport.thumbRightInsetDp + 1.5f).toInt()
@@ -121,12 +131,24 @@ internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
     // Find the thumb from the difference between an awake and a faded frame at the same scrollY.
     fun thumb(): Contact {
         val x = thumbColumn
+        val startTime = SystemClock.uptimeMillis()
         fade()
         val before = column(x)
-        wake()
+        val wakeTime = SystemClock.uptimeMillis()
+        val delta = wake()
         val after = column(x)
+        val drawTime = SystemClock.uptimeMillis()
         val ink = before.indices.filter { before[it] != after[it] }
-        check(ink.isNotEmpty()) { "Missing painted physical-right thumb at $x, scrollY=${viewport.scrollY}" }
+        check(ink.isNotEmpty()) {
+            val content = viewport.getChildAt(0)
+            val model = screen.page().libraryWindow
+            "Missing painted physical-right thumb at $x, scrollY=${viewport.scrollY}, wakeDelta=$delta, " +
+                "viewport=${bounds(viewport)}, catalogThumb=${viewport.catalogThumb}, contentHeight=${content.height}, " +
+                "measuredHeight=${content.measuredHeight}, minimumHeight=${content.minimumHeight}, " +
+                "slots=${model?.slots?.size}, window=[${model?.first},${model?.endExclusive}), " +
+                "uptime(start,wake,draw)=($startTime,$wakeTime,$drawTime), " +
+                "delay=${viewport.scrollBarDefaultDelayBeforeFade}, fade=${ViewConfiguration.getScrollBarFadeDuration()}"
+        }
         return Contact(7, x.toFloat(), (ink.first() + ink.last()) / 2f)
     }
 

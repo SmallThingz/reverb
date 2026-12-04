@@ -13,11 +13,13 @@ import app.smallthingz.reverb.NativeLibraryDetail
 import app.smallthingz.reverb.NativeLibraryRange
 import app.smallthingz.reverb.NativeLibraryWaveformMotion
 import app.smallthingz.reverb.RecordingEntity
+import java.time.Duration
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.*
 import org.junit.Test
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.util.ReflectionHelpers
 
 class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
@@ -32,7 +34,13 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
         ReflectionHelpers.setField(library, "openDetail", factory)
         library.action(rowId(a), "")
         val range = checkNotNull(detail)
+        val previousFrameDelay = ShadowChoreographer.getFrameDelay()
+        val previousVsyncPaused = ShadowChoreographer.isPaused()
         try {
+            // A mounted, loading waveform requests another vsync on every frame. Keep the
+            // next vsync in virtual time so idle() can drain the trim terminal at the current time.
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
             assertFalse(range.view.isAttachedToWindow)
             assertTrue(range.loadingWaveform && reads.isNotEmpty())
             val motion = ReflectionHelpers.getField<NativeLibraryWaveformMotion>(range.view, "waveformMotion")
@@ -88,9 +96,14 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
             assertFalse(motion.framePending)
             noStart()
         } finally {
-            library.close()
-            while (reads.isNotEmpty()) reads.removeFirst().run()
-            idle()
+            try {
+                library.close()
+                while (reads.isNotEmpty()) reads.removeFirst().run()
+                idle()
+            } finally {
+                ShadowChoreographer.setFrameDelay(previousFrameDelay)
+                ShadowChoreographer.setPaused(previousVsyncPaused)
+            }
         }
     }
 }

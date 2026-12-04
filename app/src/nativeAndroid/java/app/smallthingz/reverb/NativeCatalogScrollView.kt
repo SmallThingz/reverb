@@ -125,7 +125,7 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
         return false
     }
 
-    protected fun canStartThumbDrag(x: Float, y: Float): Boolean {
+    internal fun canStartThumbDrag(x: Float, y: Float): Boolean {
         if (!catalogThumb || maximum <= 0 || travel <= 0 ||
             android.os.SystemClock.uptimeMillis() >= visibleUntil + ViewConfiguration.getScrollBarFadeDuration()) return false
         val right = width - thumbRightInsetDp * density
