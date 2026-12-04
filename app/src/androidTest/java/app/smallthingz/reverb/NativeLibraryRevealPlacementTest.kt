@@ -37,6 +37,7 @@ class NativeLibraryRevealPlacementTest {
         lateinit var screen: NativeLibraryScreen
         lateinit var window: NativeReverbWindow
         var publish = true
+        var presented: NativePage? = null
         lateinit var host: FrameLayout
         var opened: NativeReverbWindow? = null
         var startedScreen: NativeLibraryScreen? = null
@@ -84,11 +85,33 @@ class NativeLibraryRevealPlacementTest {
                 val outer = FrameLayout(activity)
                 outer.addView(host, FrameLayout.LayoutParams(-1, (200 * activity.resources.displayMetrics.density).roundToInt()))
                 activity.setContentView(outer)
-                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { id, value -> screen.action(id, value) }
+                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { id, value ->
+                    val page = presented
+                    val menu = page?.anchoredMenu
+                    val admitted = when {
+                        !publish || page == null || page.sheet != null -> false
+                        menu == null -> page.items.any { it.id == id && it.enabled }
+                        else -> (id == menu.dismissId || menu.actions.any { it.id == id && it.enabled }) &&
+                            window.consumeAnchoredMenuAction(id)
+                    }
+                    if (admitted) {
+                        if (menu != null) presented = null
+                        screen.action(id, value)
+                    }
+                    admitted
+                }
                 opened = window
                 screen = NativeLibraryScreen(object : NativeScreenHost {
                     override val activity = activity
-                    override fun invalidate() { host.post { if (publish) window.present("library", screen.page()) } }
+                    override fun invalidate() {
+                        host.post {
+                            if (publish) {
+                                val page = screen.page()
+                                window.present("library", page)
+                                presented = page
+                            }
+                        }
+                    }
                     override fun navigate(route: String) = error(route)
                     override fun previewTheme(mode: AppThemeMode?) = Unit
                     override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")

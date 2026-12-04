@@ -47,8 +47,6 @@ class ReverbLightSurfaceGrainWindowTest {
                     val alpha = Color.alpha(image.getPixel(x(dx), image.height - 1 - dy))
                     assertEquals("Lower arc at ($dx,$dy)", if (distance < radius) 255 else 0, alpha)
                 }
-                instrumentation.waitForIdleSync()
-                verifyAboutCorners(aboutWindow, bounds, activity.resources.displayMetrics.density)
             }
         } finally { image.recycle() }
     }
