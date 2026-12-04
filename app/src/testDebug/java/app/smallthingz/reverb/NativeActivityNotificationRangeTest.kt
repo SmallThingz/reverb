@@ -6,6 +6,8 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.Looper
 import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -99,6 +101,16 @@ class NativeActivityNotificationRangeTest {
         assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
         store.sealActiveChunk()
         val storeProbe = Shadow.extract<NotificationRangeStoreProbe>(store)
+        val releaseScope = ReflectionHelpers.getStaticField<CoroutineScope>(
+            Class.forName("app.smallthingz.reverb.RecordingSaveNotificationKt"), "backgroundRecordingResultScope")
+        val releaseParent = requireNotNull(releaseScope.coroutineContext[Job])
+        val existingJobs = releaseParent.children.toSet()
+        fun awaitSubmittedReleases() {
+            // The owner launches release off main. Drain already-submitted jobs before
+            // asserting zero or exactly one call, including duplicate closes queued by destroy.
+            val submitted = releaseParent.children.filterNot { it in existingJobs }.toList()
+            if (submitted.isNotEmpty()) await("submitted recording result jobs") { submitted.all { it.isCompleted } }
+        }
         fun livePins(): Int = synchronized(store) { ReflectionHelpers.getField(store, "activeRangeLeases") }
         assertEquals(0, livePins())
         val prefs = getRecorderPreferences(app)
@@ -139,6 +151,7 @@ class NativeActivityNotificationRangeTest {
                 val lease = ReflectionHelpers.getField<PersistentAudioChunkStore.RangeLease>(snapshot, "lease")
                 released = Shadow.extract(lease)
                 fun assertPinned() {
+                    awaitSubmittedReleases()
                     assertSame(home, owners["home"])
                     assertSame(draft, currentDraft())
                     assertSame(snapshot, ReflectionHelpers.getField<ReverbService.TimelineSnapshot>(draft, "snapshot"))
@@ -164,12 +177,15 @@ class NativeActivityNotificationRangeTest {
                     assertTrue(activity.dispatchNativeAction("draft.cancel", ""))
                 }
                 await("original lease released") { released.releases.get() == 1 && livePins() == 0 }
+                awaitSubmittedReleases()
+                assertEquals(1, released.releases.get())
                 assertNull(currentDraft())
                 assertThrows(IllegalStateException::class.java) { snapshot.channelCount }
             } finally {
                 if (!stopped) controller.pause().stop()
                 controller.destroy()
             }
+            awaitSubmittedReleases()
             assertEquals(1, storeProbe.acquisitions.get())
             assertEquals(1, released.releases.get())
             assertEquals(0, livePins())

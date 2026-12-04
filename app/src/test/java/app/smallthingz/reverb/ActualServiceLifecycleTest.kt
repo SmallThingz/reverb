@@ -1881,8 +1881,14 @@ class ActualServiceLifecycleTest {
             if (!sentinel.await(3, TimeUnit.SECONDS)) releaseWriter.countDown()
         }
         val worker = field(service, "durableSaveAdmissionExecutor") as ExecutorService
-        val resultScope = Class.forName("app.smallthingz.reverb.CaptureScreenKt")
-            .getDeclaredField("backgroundRecordingResultScope").apply { isAccessible = true }.get(null) as CoroutineScope
+        val loader = ReverbService::class.java.classLoader
+        val notificationOwner = try {
+            Class.forName("app.smallthingz.reverb.RecordingSaveNotificationKt", false, loader)
+        } catch (_: ClassNotFoundException) {
+            Class.forName("app.smallthingz.reverb.CaptureScreenKt", false, loader)
+        }
+        val resultScope = notificationOwner.getDeclaredField("backgroundRecordingResultScope")
+            .apply { isAccessible = true }.get(null) as CoroutineScope
         val priorResultJobs = children(resultScope)
         check(priorResultJobs.isEmpty()) { "Background result delivery already owned" }
         val incidentScope = RecordingIncidentStore::class.java.getDeclaredField("historyMutationScope")

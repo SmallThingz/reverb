@@ -62,8 +62,12 @@ class QuickSaveTileHandoffTest {
         val workerJob = requireNotNull(worker.coroutineContext[Job])
         val actor = workerJob.children.toSet()
         check(actor.size == 1) { "Quick Save worker is not pristine" }
-        val resultScope = field(Class.forName("app.smallthingz.reverb.CaptureScreenKt"),
-            "backgroundRecordingResultScope").get(null) as CoroutineScope
+        val notificationOwner = try {
+            Class.forName("app.smallthingz.reverb.RecordingSaveNotificationKt", false, loader)
+        } catch (_: ClassNotFoundException) {
+            Class.forName("app.smallthingz.reverb.CaptureScreenKt", false, loader)
+        }
+        val resultScope = field(notificationOwner, "backgroundRecordingResultScope").get(null) as CoroutineScope
         val resultJob = requireNotNull(resultScope.coroutineContext[Job])
         check(resultJob.children.none())
         val starts = mutableListOf<Intent>()
