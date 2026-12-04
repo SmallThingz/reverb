@@ -334,6 +334,21 @@ class NativeFineSeekPuck {
 }
 """
             good = d8_fixture(root / 'good', successor_source + caller, typography=True)
+            probes = """
+                final native void geometry(int w,int h,int logical,float density,float start,float delta,float[] out);
+                final native void sampleHorizontal(int w,int h,int logical,float density,float pull,long elapsed,float[] out);
+            """
+            leaked = d8_fixture(root / 'leaked-probes', (successor_source + caller).replace(
+                'final class NativeFineSeekRust {', 'final class NativeFineSeekRust {' + probes) +
+                'class NativeFineSeekProbe {' + probes + '} class NativeFineSeekPhaseProbe {}', typography=True)
+            for owner in gate.HOST_PROBES:
+                with self.assertRaisesRegex(ValueError, 'host-only class'):
+                    gate.check_dex((good | {owner: leaked[owner]}).items())
+            for retain, remove in (('geometry', 'sampleHorizontal'), ('sampleHorizontal', 'geometry')):
+                body = leaked[gate.FINE_SEEK].replace(remove, 'unused')
+                with self.assertRaisesRegex(ValueError, retain):
+                    gate.check_dex((good | {gate.FINE_SEEK: body}).items())
+                gate.check_dex((good | {gate.FINE_SEEK: body}).items(), gate.INCIDENT_CAPTURE)
             body = good[gate.WINDOW]
             header = r"(name\s*: 'captureControlInputs'\s+type\s*: ')\(\)\[I('\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
             for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'), ('()[I', 'PRIVATE NATIVE')):
@@ -487,6 +502,14 @@ class NativeFineSeekPuck {
 
 
 class ManifestBoundaryTest(unittest.TestCase):
+    def test_explicit_variant_matches_actual_debuggable_flag(self):
+        for variant, xml in (('release', manifest()), ('debug', manifest().replace(
+                '<application>', '<application android:debuggable="true">'))):
+            gate.check_apk_variant(xml, variant)
+            for wrong in (None, 'release' if variant == 'debug' else 'debug'):
+                with self.assertRaises(ValueError):
+                    gate.check_apk_variant(xml, wrong)
+
     def test_normal_launcher(self):
         gate.check_manifest(manifest())
 
@@ -522,7 +545,7 @@ class PackageBoundaryTest(unittest.TestCase):
                 for lib in (gate.RENDERER_LIB, gate.MOVE_LIB, gate.SURFACE_LIB):
                     missing = f'lib/{abi}/{lib}'
                     with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
-                        gate.check_apk(self.apk(missing), 'apkanalyzer', 'dexdump')
+                        gate.check_apk(self.apk(missing), 'apkanalyzer', 'dexdump', variant='release')
 
     def test_filename_and_strings_do_not_establish_elf_abi_or_exports(self):
         lib = self.root / 'libreverb_ui.so'
@@ -685,7 +708,7 @@ class PackageBoundaryTest(unittest.TestCase):
             material.write_bytes(b'other ABI or revision')
             with self.subTest(abi=abi), patch.object(gate, 'run', return_value=manifest()), \
                     patch.object(gate, 'check_library'), self.assertRaisesRegex(ValueError, abi + '/' + gate.SURFACE_LIB):
-                gate.check_apk(apk, 'apkanalyzer', 'dexdump', references)
+                gate.check_apk(apk, 'apkanalyzer', 'dexdump', references, variant='release')
             material.write_bytes(b'fixture')
 
     def test_substituted_renderer_with_matching_symbols(self):
@@ -719,7 +742,7 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_qualification_runner_cli_accepts_selected_sources_and_resolved_bridge(self):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
-        subprocess.run([sys.executable, gate.__file__, '--source-only', '--receipts', self.root], check=True)
+        subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
 
     def test_selected_obsolete_package(self):
         owner = self.receipts()
@@ -816,6 +839,17 @@ class DynamicMaterialLinkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing material definitions|must be defined solely'):
             gate.check_surface_linkage('fixture', self.reports())
 
+    def test_android_libraries_exclude_host_probe_symbols(self):
+        for owner, method in (('NativeFineSeekProbe', 'geometry'), ('NativeFineSeekProbe', 'sampleHorizontal'),
+                              ('NativeFineSeekRust', 'geometry'), ('NativeFineSeekRust', 'sampleHorizontal'),
+                              ('NativeFineSeekPhaseProbe', 'fixturePhase')):
+            name = f'Java_app_smallthingz_reverb_{owner}_{method}'
+            self.link(self.helper, self.api_source([name]))
+            reports = self.reports()
+            with self.assertRaisesRegex(ValueError, name):
+                gate.check_surface_linkage('x86_64', reports)
+            gate.check_surface_linkage('x86_64', reports, gate.INCIDENT_CAPTURE)
+
     def test_weak_definition_and_weak_undefined_are_not_the_contract(self):
         symbol = self.api[0]
         self.link(self.renderer, self.api_source(self.api).replace('int ' + symbol, '__attribute__((weak)) int ' + symbol))
@@ -858,9 +892,10 @@ class DynamicMaterialLinkTest(unittest.TestCase):
 
         pack()
         with (patch.dict(gate.ABIS, {abi: (2, 62)}, clear=True),
-              patch.object(gate, 'check_manifest'), patch.object(gate, 'check_library'), patch.object(gate, 'check_dex')):
+              patch.object(gate, 'check_manifest'), patch.object(gate, 'check_apk_variant'),
+              patch.object(gate, 'check_library'), patch.object(gate, 'check_dex')):
             def check(ref=paired, contract='current'):
-                gate.check_apk(apk, 'true', 'unused', ref, contract)
+                gate.check_apk(apk, 'true', 'unused', ref, contract, variant='debug')
             check()
             import hashlib
             import json

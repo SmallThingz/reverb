@@ -84,13 +84,20 @@ class NativeLibraryProgressWorkTest {
             gate?.await() ?: catalog
         }, playSaved = { _, row -> starts += row }, playbackState = transport)
 
-        private fun present() { window.present("library", screen.page()) }
+        var presented: NativePage? = null
+            private set
+
+        fun present() {
+            val page = screen.page()
+            window.present("library", page)
+            presented = page
+        }
         fun start() {
             activity.setContentView(frame)
             window.setStarted(true)
             screen.start()
         }
-        fun model() = checkNotNull(screen.page().libraryWindow)
+        fun model() = checkNotNull(presented?.libraryWindow)
         override fun close() {
             active = false
             try { screen.close() } finally { window.close() }
@@ -126,10 +133,18 @@ class NativeLibraryProgressWorkTest {
         fun percent(sample: Float) = activity.getString(R.string.save_job_progress,
             activity.getString(R.string.save_job_materializing), (sample * 100).toInt())
         fun update(next: PendingSave) = runOnDeviceMain { DurableSaveJobs.publish(next) }
-        fun readout(title: String, value: String): TextView {
-            val expected = "$title\n$value"
+        fun readout(save: PendingSave, value: String): TextView {
+            val expected = "${save.displayName}\n$value"
+            val status = save.error ?: activity.getString(when (save.phase) {
+                SavePhase.SAVING -> R.string.save_job_materializing
+                SavePhase.RECOVERING -> R.string.save_job_recovering
+                SavePhase.QUEUED -> R.string.save_job_queued
+                SavePhase.FAILED -> R.string.save_job_failed
+            })
             awaitLayout("Missing measured save text $expected") {
-                tagged(jobId)?.let { it.text.toString() == expected && it.height > 0 && it.getGlobalVisibleRect(Rect()) } == true
+                val item = presented?.items?.singleOrNull { it.id == jobId }
+                item != null && item.saveJobPhase == save.phase && item.saveJobStatus == status && item.value == value &&
+                    tagged(jobId)?.let { it.text.toString() == expected && it.height > 0 && it.getGlobalVisibleRect(Rect()) } == true
             }
             lateinit var view: TextView
             runOnDeviceMain {
@@ -169,7 +184,7 @@ class NativeLibraryProgressWorkTest {
             var initialInsets = emptyList<Int>()
             runOnDeviceMain { initialInsets = headingInsets() }
             update(job)
-            val pending = readout(job.displayName, percent(0f))
+            val pending = readout(job, percent(0f))
             var pendingWrites = 0
             var labels = emptyMap<String, TextView>()
             var finished = emptyMap<String, Button>()
@@ -195,7 +210,7 @@ class NativeLibraryProgressWorkTest {
             repeat(30) { n ->
                 val sample = (n + 1) / 31f
                 update(job.copy(progress = sample))
-                assertSame("Progress replaced the pending text owner", pending, readout(job.displayName, percent(sample)))
+                assertSame("Progress replaced the pending text owner", pending, readout(job, percent(sample)))
                 runOnDeviceMain {
                     val mounted = views().filterIsInstance<Button>().filter { it.text.startsWith("Track ") }
                         .associateBy { it.text.toString().substringBefore('\n') }
@@ -233,9 +248,17 @@ class NativeLibraryProgressWorkTest {
             if (switched != mapOf(firstName to 1, nextName to 1)) gaps += "Playback switch text writes $switched"
             val renamed = job.copy(displayName = "Updated pending title", progress = .98f)
             update(renamed)
-            readout(renamed.displayName, percent(.98f))
-            update(renamed.copy(phase = SavePhase.FAILED, error = "Save failed"))
-            val failed = readout(renamed.displayName, "Save failed")
+            readout(renamed, percent(.98f))
+            val reported = renamed.copy(error = "Waiting for storage")
+            val reporting = activity.getString(R.string.save_job_progress, "Waiting for storage", 98)
+            update(reported)
+            readout(reported, reporting)
+            val recovering = reported.copy(phase = SavePhase.RECOVERING)
+            update(recovering)
+            readout(recovering, reporting)
+            val failure = renamed.copy(phase = SavePhase.FAILED, error = "Save failed")
+            update(failure)
+            val failed = readout(failure, "Save failed")
             awaitLayout("Retry did not mount after failure") { tagged("save-jobs-retry") is Button }
             lateinit var retry: Button
             runOnDeviceMain {
@@ -243,9 +266,21 @@ class NativeLibraryProgressWorkTest {
                 val node = retry.createAccessibilityNodeInfo()
                 try { assertTrue(node.isVisibleToUser && node.isClickable && node.isEnabled) } finally { node.recycle() }
             }
-            scroll(22, 11)
+            // Place a partially visible recording beyond the entire initial hydrated window.
+            var away = 0
+            lateinit var anchorId: String
+            runOnDeviceMain {
+                val current = model()
+                away = (current.endExclusive + current.slots.lastIndex) / 2
+                assertTrue(away >= current.endExclusive)
+                assertEquals("library-recording", current.slots[away].kind)
+                anchorId = current.slots[away].id
+            }
+            scroll(away, 11)
             awaitLayout("Scrolled viewport retained the pending text or first recording") {
-                model().first > 1 && tagged(jobId) == null && !finished.getValue(firstName).isAttachedToWindow
+                val rows = model().slots.map { it.id }
+                window.viewportPosition("library", rows)?.contentEquals(intArrayOf(away, 11)) == true &&
+                    model().first > 1 && tagged(jobId) == null && !finished.getValue(firstName).isAttachedToWindow
             }
             runOnDeviceMain {
                 assertFalse(failed.isAttachedToWindow && failed.tag == jobId)
@@ -259,10 +294,11 @@ class NativeLibraryProgressWorkTest {
             update(job.copy(progress = latest))
             awaitLayout("Retry removal moved the measured recording anchor") {
                 val ids = model().slots.map { it.id }
-                window.viewportPosition("library", ids)?.contentEquals(intArrayOf(21, 11)) == true && tagged(jobId) == null
+                ids.indexOf(anchorId) == away - 1 &&
+                    window.viewportPosition("library", ids)?.contentEquals(intArrayOf(away - 1, 11)) == true && tagged(jobId) == null
             }
             scroll(0, 0)
-            readout(job.displayName, percent(latest))
+            readout(job, percent(latest))
             runOnDeviceMain {
                 assertNull(tagged("save-jobs-retry"))
                 val current = views().filterIsInstance<Button>().single { it.text.toString().substringBefore('\n') == firstName }
@@ -302,7 +338,7 @@ class NativeLibraryProgressWorkTest {
             }
             fun visible(view: View) = view.isAttachedToWindow && view.getGlobalVisibleRect(Rect())
             awaitLayout("Initial top window did not settle") {
-                val current = model()
+                val current = presented?.libraryWindow ?: return@awaitLayout false
                 current.slots.size == 102 && window.libraryViewport?.height?.let { it > 0 } == true &&
                     current.endExclusive < 82
             }
@@ -311,7 +347,7 @@ class NativeLibraryProgressWorkTest {
                 val current = model()
                 // Two date headers precede track 80.
                 rowId = current.slots[82].id
-                assertFalse(screen.page().items.any { it.id == rowId })
+                assertFalse(checkNotNull(presented).items.any { it.id == rowId })
                 screen.stop()
                 startRevision = RecordingPlayback.startRequestRevision
                 gate = proof
@@ -320,14 +356,14 @@ class NativeLibraryProgressWorkTest {
                 screen.start()
             }
             awaitLayout("Opening playback did not pin its physical range") {
-                val page = screen.page()
+                val page = presented ?: return@awaitLayout false
                 val id = page.items.singleOrNull { it.kind == "library-range" }?.id
                 val mounted = id?.let { window.libraryViewport?.findViewWithTag<NativeLibraryRangeView>(it) }
                 if (mounted != null && mounted.height > 0 && mounted.isAttachedToWindow) range = mounted
                 mounted != null && mounted.isAttachedToWindow && mounted.height > 0
             }
             runOnDeviceMain {
-                val waiting = screen.page()
+                val waiting = checkNotNull(presented)
                 slots = model().slots
                 revision = model().revision
                 scansBefore = scans
@@ -348,7 +384,7 @@ class NativeLibraryProgressWorkTest {
                 if (interrupt == Interrupt.BEFORE_PLACEMENT) {
                     // Issue the keyed restore through the real host, then interrupt on this
                     // same main-loop turn before its posted measurement/scroll can execute.
-                    window.present("library", screen.page())
+                    present()
                     val issued = placements.single()
                     assertTrue(issued.active)
                     userScroll()
@@ -356,7 +392,7 @@ class NativeLibraryProgressWorkTest {
                 }
             }
             awaitLayout("Verified Library page did not publish") {
-                val page = screen.page()
+                val page = presented ?: return@awaitLayout false
                 page.detailTarget?.mode == LibraryDetailMode.PLAYBACK && page.editorsReady
             }
             // Allow both the posted viewport restore and the detail pre-draw placement to run.
@@ -367,7 +403,7 @@ class NativeLibraryProgressWorkTest {
                 visible(range) && 82 in model().first until model().endExclusive
             }
             runOnDeviceMain {
-                val ready = screen.page()
+                val ready = checkNotNull(presented)
                 assertSame(slots, model().slots)
                 assertEquals(revision, model().revision)
                 assertEquals(scansBefore, scans)

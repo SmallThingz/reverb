@@ -4,8 +4,10 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -20,9 +22,29 @@ import kotlin.math.roundToLong
 
 internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(context) {
     private var model: NativeOnboardingPagerModel? = null
+    private var lastForward = false
     private var position = 0f
+        set(value) {
+            val before = (field * width).roundToLong()
+            val after = (value * width).roundToLong()
+            if (after != before) lastForward = after > before
+            field = value
+        }
+    private var revealAnimation: ValueAnimator? = null
     private var animation: ValueAnimator? = null
     private var requested: Int? = null
+    private var handledModelTarget: Int? = null
+    private data class PageRequest(val index: Int, val fraction: Float)
+    private var pendingPlacement: PageRequest? = null
+    private var hasLayout = false
+    private var fling: FlingFrame? = null
+    private val moving get() = dragging || animation != null || fling != null
+    val targetPage: Int get() = if (!moving) currentPage else fling?.explicitTarget ?: requested ?:
+        if (width > 0 && abs(currentPageOffsetFraction) >=
+            nativePagerPositionThresholdFraction(width, resources.displayMetrics.density)) {
+            ((pixels / width).toInt() + if (lastForward) 1 else 0).coerceIn(0, childCount - 1)
+        } else currentPage
+    private var fractionalDelta = 0f
     private var backPreview = false
     private var dragging = false
     private var rejected = false
@@ -34,14 +56,50 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     private val sign get() = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1 else 1
     private val pixels get() = (position * width).roundToLong()
     private val page get() = if (width > 0) nativePagerCurrentPage(pixels, width) else position.roundToInt()
-    val admitsActions get() = !backPreview && model?.enabled == true && !dragging && animation == null &&
+    val admitsActions get() = pendingPlacement == null && !backPreview && model?.enabled == true && !moving &&
         isShown && isAttachedToWindow && windowVisibility == VISIBLE && width > 0 && height > 0
-    val currentPage get() = page
-    val currentPageOffsetFraction get() = if (width > 0) (pixels - page * width.toLong()).toFloat() / width else position - page
+    val currentPage get() = pendingPlacement?.index ?: page
+    val currentPageOffsetFraction get() = pendingPlacement?.fraction ?: if (width > 0) (pixels - page * width.toLong()).toFloat() / width else position - page
     var settledPage = 0
         private set
-    private data class Report(val page: Int, val offset: Float, val moving: Boolean, val visible: Boolean)
+    private data class Report(val page: Int, val offset: Float, val moving: Boolean, val visible: Boolean, val target: Int)
     private var last: Report? = null
+
+    private val reveal = NativeOnboardingPagerReveal(this, { pixels }, { lastForward },
+        { model?.enabled == true && model?.targetPage == null && !dragging && fling == null && !backPreview &&
+            isAttachedToWindow && isShown && windowVisibility == VISIBLE && width > 0 && height > 0 &&
+            (animation == null || animation === revealAnimation) },
+        { target, live -> animateToPage(target, live) },
+        ::stopRevealAnimation)
+
+    private fun stopRevealAnimation() {
+        if (revealAnimation == null || animation !== revealAnimation) return
+        stopAnimation()
+        // A replacement request runs on the next frame. Reconcile a lone revocation
+        // after those callbacks, so a takeover never sees an intermediate idle page.
+        postOnAnimation {
+            post {
+                if (isAttachedToWindow && model != null && !backPreview && !moving &&
+                    last?.moving == true) update()
+            }
+        }
+    }
+
+    override fun requestChildFocus(child: View, focused: View) {
+        super.requestChildFocus(child, focused)
+        reveal.focusChanged(focused)
+    }
+
+    override fun clearChildFocus(child: View) {
+        super.clearChildFocus(child)
+        reveal.focusChanged(findFocus())
+    }
+
+    override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean =
+        reveal.rectangle(child, rectangle)
+
+    override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean, source: Int): Boolean =
+        reveal.rectangle(child, rectangle, source == View.RECTANGLE_ON_SCREEN_REQUEST_SOURCE_INPUT_FOCUS)
 
     init {
         tag = "onboarding.pager"
@@ -50,18 +108,42 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     }
 
     fun bind(next: NativeOnboardingPagerModel) {
-        if (model == null) settledPage = next.settledPage
-        if (model == null) position = (next.currentPage + next.offsetFraction).coerceIn(0f, next.pages.lastIndex.toFloat())
+        val initial = model == null
         model = next
+        if (initial) {
+            settledPage = next.settledPage
+            requestScrollToPage(next.currentPage, next.offsetFraction)
+            handledModelTarget = null
+        }
+        if (next.targetPage == null) handledModelTarget = null
         if (!next.enabled) {
+            reveal.cancel()
             stopAnimation()
             dragging = false
         }
         update()
     }
 
+    fun requestScrollToPage(page: Int, fraction: Float = 0f) {
+        require(fraction in -0.5f..0.5f)
+        if (backPreview) return
+        val lastPage = model?.pages?.lastIndex ?: childCount - 1
+        if (lastPage < 0) return
+        reveal.cancel()
+        stopAnimation()
+        dragging = false
+        rejected = true
+        requested = null
+        handledModelTarget = model?.targetPage
+        fractionalDelta = 0f
+        pendingPlacement = PageRequest(page.coerceIn(0, lastPage), fraction)
+        requestLayout()
+    }
+
     fun startBackPlacement(source: Int) {
+        pendingPlacement = null
         backPreview = true
+        reveal.cancel()
         stopAnimation()
         dragging = false
         rejected = true
@@ -81,10 +163,13 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     }
 
     private fun placePages() {
+        val placed = if (width == 0) childCount - 1..childCount - 1 else nativeOnboardingPlacedPages(width, pixels)
         for (i in 0 until childCount) {
             val child = getChildAt(i)
-            child.translationX = sign * (i - position) * width
-            child.importantForAccessibility = if (width > 0 && i in nativeOnboardingPlacedPages(width, pixels)) IMPORTANT_FOR_ACCESSIBILITY_AUTO else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            val translation = sign * (i.toLong() * width - pixels).toFloat()
+            if (child.translationX != translation) child.translationX = translation
+            val importance = if (hasLayout && i in placed) IMPORTANT_FOR_ACCESSIBILITY_AUTO else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            if (child.importantForAccessibility != importance) child.importantForAccessibility = importance
         }
     }
 
@@ -92,29 +177,91 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
         val current = model ?: return
         if (backPreview) return
         val visible = isAttachedToWindow && isShown && windowVisibility == VISIBLE && width > 0 && height > 0
-        placePages()
+        if (pendingPlacement == null) placePages()
         val target = current.targetPage
-        if (visible && current.enabled && target != null && target != requested) {
-            animateToPage(target)
-            return
+        if (visible && pendingPlacement == null && current.enabled && target != null &&
+            target != handledModelTarget && childCount > 0) {
+            handledModelTarget = target
+            val destination = target.coerceIn(0, childCount - 1)
+            if (!dragging && (destination != page || currentPageOffsetFraction != 0f)) {
+                animateToPage(destination)
+                return
+            }
         }
-        val report = Report(page, currentPageOffsetFraction, dragging || animation != null, visible)
-        if (!report.moving && visible) settledPage = page
-        if (report != last) {
+        publishPosition()
+        if (animation == null) requested = null
+    }
+
+    private fun publishPosition(force: Boolean = false) {
+        val current = model ?: return
+        if (backPreview) return
+        val visible = isAttachedToWindow && isShown && windowVisibility == VISIBLE && width > 0 && height > 0
+        val report = Report(currentPage, currentPageOffsetFraction, moving, visible && pendingPlacement == null, targetPage)
+        if (!report.moving && report.visible) settledPage = page
+        if (force || report != last) {
             last = report
             current.onPosition(report.page, report.offset, report.moving, report.visible)
         }
-        if (target == null) requested = null
+    }
+
+    fun consumeLogicalDelta(deltaPx: Float): Float {
+        if (width <= 0 || childCount == 0 || pendingPlacement != null || backPreview ||
+            model?.enabled != true || !deltaPx.isFinite()) return 0f
+        val accumulated = deltaPx + fractionalDelta
+        val rounded = accumulated.roundToLong()
+        fractionalDelta = accumulated - rounded
+        if (abs(deltaPx) < 1e-4f) return deltaPx
+        val before = pixels
+        val applied = rounded.coerceIn(-before, (childCount - 1L) * width - before)
+        if (applied != 0L) {
+            position = (before + applied).toFloat() / width
+            update()
+        }
+        return if (applied == rounded) deltaPx else applied.toFloat()
+    }
+
+    private inner class FlingFrame(val motion: NativeOnboardingPagerMotion) : Choreographer.FrameCallback {
+        var explicitTarget: Int? = null
+            private set
+
+        fun reportRemainingTarget() {
+            val displacement = if (width > 0) motion.remainingDistancePx / width else 0f
+            val next = (currentPage + displacement.roundToInt()).coerceIn(0, childCount - 1)
+            if (explicitTarget == next) return
+            explicitTarget = next
+            publishPosition(force = true)
+        }
+
+        private val clock = Choreographer.getInstance()
+
+        fun schedule() = clock.postFrameCallback(this)
+        fun cancel() = clock.removeFrameCallback(this)
+
+        override fun doFrame(frameTimeNanos: Long) {
+            if (fling !== this) return
+            val residual = motion.frame(frameTimeNanos, ValueAnimator.getDurationScale(), ::consumeLogicalDelta)
+            if (fling !== this) return
+            reportRemainingTarget()
+            if (fling !== this) return
+            if (residual == null) schedule() else {
+                fling = null
+                publishPosition()
+            }
+        }
     }
 
     private fun stopAnimation() {
+        fling?.cancel()
+        fling = null
         val old = animation
         animation = null
+        revealAnimation = null
         old?.cancel()
     }
 
-    private fun animateToPage(target: Int) {
+    private fun animateToPage(target: Int, live: (() -> Boolean)? = null) {
         if (model?.enabled != true || width <= 0 || target !in 0 until childCount) return
+        if (live == null) reveal.cancel() else if (!live()) return
         stopAnimation()
         requested = target
         if (position == target.toFloat()) {
@@ -123,25 +270,49 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
         }
         val animator = ValueAnimator.ofFloat(position, target.toFloat())
         animation = animator
+        if (live != null) revealAnimation = animator
         animator.duration = 240
         animator.addUpdateListener {
+            if (animation !== it) return@addUpdateListener
+            if (live != null && !live()) {
+                stopAnimation()
+                update()
+                return@addUpdateListener
+            }
             position = it.animatedValue as Float
             update()
         }
         animator.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(value: Animator) {
                 if (animation !== value) return
+                val maySnap = live?.invoke() != false
                 animation = null
-                position = target.toFloat()
+                revealAnimation = null
+                if (maySnap) position = target.toFloat()
                 update()
             }
         })
         update()
-        animator.start()
+        if (animation === animator) animator.start()
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
+        val request = pendingPlacement
+        hasLayout = true
+        pendingPlacement = null
+        if (width == 0 && childCount > 0) {
+            requested = null
+            stopAnimation()
+            dragging = false
+            position = (childCount - 1).toFloat()
+            settledPage = childCount - 1
+        } else if (request != null && width > 0) {
+            val offset = request.index.toLong() * width - (-request.fraction * width).roundToInt()
+            position = offset.coerceIn(0, (childCount - 1L) * width).toFloat() / width
+            settledPage = page
+            lastForward = false
+        }
         update()
     }
 
@@ -158,6 +329,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     fun retire() {
         val current = model ?: return
         model = null
+        reveal.cancel()
         stopAnimation()
         dragging = false
         velocity?.recycle()
@@ -167,6 +339,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     }
 
     override fun onDetachedFromWindow() {
+        reveal.cancel()
         stopAnimation()
         dragging = false
         velocity?.recycle()
@@ -212,6 +385,8 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
             if (abs(dy) > slop && abs(dy) >= abs(dx)) rejected = true
             if (rejected || abs(dx) <= slop || abs(dx) <= abs(dy)) return false
             dragging = true
+            requested = null
+            reveal.cancel()
             stopAnimation()
             parent?.requestDisallowInterceptTouchEvent(true)
         }
@@ -226,15 +401,28 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
 
     private fun finishDrag(event: MotionEvent, cancel: Boolean) {
         dragging = false
-        velocity?.computeCurrentVelocity(1000)
-        val speed = -sign * (velocity?.xVelocity ?: 0f)
+        val physicalVelocity = if (cancel) 0f else {
+            velocity?.computeCurrentVelocity(1000)
+            velocity?.xVelocity ?: 0f
+        }
+        val speed = -sign * physicalVelocity
         val dx = event.x - downX
         val dy = event.y - downY
         val bounds = nativePagerSnapBounds(pixels, width, position < childCount - 1, position > 0,
             nativePagerScrollingForward(speed, dx, dy))
         val delta = nativePagerFinalSnapDistance(bounds, speed, dx, dy, width, resources.displayMetrics.density, sign < 0)
-        val target = if (cancel || width <= 0) page else ((pixels + delta) / width).roundToInt()
-        animateToPage(target.coerceIn(0, childCount - 1))
+        if (width > 0 && childCount > 0 && model?.enabled == true) {
+            stopAnimation()
+            // The sampler pins physical direction and converts release velocity exactly once.
+            val frame = FlingFrame(NativeOnboardingPagerMotion(delta, physicalVelocity, sign < 0))
+            fractionalDelta = 0f
+            fling = frame
+            publishPosition(force = true)
+            if (fling !== frame) return
+            frame.reportRemainingTarget()
+            if (fling === frame) frame.schedule()
+            return
+        }
         update()
     }
 
@@ -264,7 +452,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
         info.actionList.toList().forEach { info.removeAction(it) }
         info.addAction(if (info.isAccessibilityFocused) AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS else AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
         if (!info.isScrollable) return
-        if (pixels > 0) {
+        if (pixels > 0 || (hasLayout && width == 0 && childCount > 1)) {
             info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
             info.addAction(if (sign > 0) AccessibilityAction.ACTION_SCROLL_LEFT else AccessibilityAction.ACTION_SCROLL_RIGHT)
         }
@@ -340,10 +528,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
         for (index in candidates) {
             val other = getChildAt(index) as android.view.ViewGroup
             val candidate = focusCandidate(other, direction) ?: continue
-            if (candidate.requestFocus(direction)) {
-                animateToPage(index)
-                return true
-            }
+            if (candidate.requestFocus(direction)) return true
         }
         return false
     }

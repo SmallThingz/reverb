@@ -1,32 +1,64 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.components.NativeSpringFineSeekGeometry
-import app.smallthingz.reverb.rangeFineTuneVerticalDragPull
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import android.view.View
+import android.widget.FrameLayout
+import app.smallthingz.reverb.InlineLibraryPlaybackFixture
+import app.smallthingz.reverb.InlineRecordingPreviewShadow
+import app.smallthingz.reverb.NativeFineSeekPuck
+import app.smallthingz.reverb.NativeFineSeekProbe
+import app.smallthingz.reverb.NativeReverbWindow
+import app.smallthingz.reverb.ReverbAndroidRuntime
+import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import kotlin.math.roundToInt
 
-class InlineFineSeekCompactGeometryTest {
+@Config(qualifiers = "en-w360dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class InlineFineSeekCompactGeometryTest : InlineLibraryPlaybackFixture() {
+    private class Geometry(width: Int, height: Int, density: Float, logicalHeight: Int = -1, deltaY: Float = 0f) {
+        private val values = FloatArray(7).also {
+            NativeFineSeekProbe.geometry(width, height, logicalHeight, density, .2f, deltaY, it)
+        }
+        val inputTravel get() = values[0]
+        val gestureTravel get() = values[1]
+        val drawTravel get() = values[2]
+        val rawPull get() = values[3]
+        val hitWidth get() = values[4]
+        val hitHeight get() = values[5]
+        val restingTop get() = values[6]
+    }
+
+    @Before fun loadHostRenderer() {
+        ReverbAndroidRuntime.ensureLoaded()
+        // The fixture shadows the platform loader so the host product JNI needs an explicit load.
+        System.loadLibrary("reverb_ui")
+    }
+
     @Test fun visualBandShrinkPreservesTheOriginalLogicalVerticalGestureGain() {
+        assertMountedLibraryGeometry()
         for (density in listOf(1f, 1.5f, 2.75f)) {
+            fun px(dp: Float) = (dp * density).roundToInt()
             for (originalDp in listOf(104f, 120f)) {
                 for (availableDp in listOf(32f, 64f, 80f, 96f, 100f, 104f, 120f, 160f)) {
-                    val available = (availableDp * density).roundToInt()
-                    val originalHeight = minOf((originalDp * density).roundToInt(), available)
-                    val visualHeight = minOf((96f * density).roundToInt(), available)
-                    val original = NativeSpringFineSeekGeometry(300, originalHeight, density)
-                    val compact = NativeSpringFineSeekGeometry(300, visualHeight, density, originalHeight)
-                    assertEquals(original.inputVerticalTravel, compact.verticalGestureTravel, 0f)
+                    val available = px(availableDp)
+                    val originalHeight = minOf(px(originalDp), available)
+                    val visualHeight = minOf(px(96f), available)
                     for (deltaDp in listOf(-120f, -30f, 0f, 45f, 240f)) {
-                        val before = rangeFineTuneVerticalDragPull(.2f, deltaDp * density,
-                            original.inputVerticalTravel * 2.35f)
-                        val after = rangeFineTuneVerticalDragPull(.2f, deltaDp * density,
-                            compact.verticalGestureTravel * 2.35f)
-                        assertEquals(before, after, 0f)
+                        val dy = deltaDp * density
+                        val original = Geometry(300, originalHeight, density, deltaY = dy)
+                        val compact = Geometry(300, visualHeight, density, originalHeight, dy)
+                        val sample = "density=$density logical=$originalDp available=$availableDp delta=$deltaDp"
+                        assertEquals(sample, original.inputTravel, compact.gestureTravel, 0f)
+                        assertEquals(sample, .2f + dy / (original.inputTravel * 2.35f), original.rawPull, 0f)
+                        assertEquals(sample, original.rawPull, compact.rawPull, 0f)
+                        assertEquals(sample, minOf(visualHeight, px(64f)).toFloat(), compact.hitHeight, 0f)
+                        if (availableDp >= 64f) assertTrue(sample, compact.hitHeight >= px(48f))
                     }
-                    assertEquals(minOf(visualHeight, (64f * density).roundToInt()), compact.hitHeight)
-                    if (availableDp >= 64f) assertTrue(compact.hitHeight >= (48f * density).roundToInt())
                 }
             }
         }
@@ -34,15 +66,69 @@ class InlineFineSeekCompactGeometryTest {
 
     @Test fun untouchedCallersKeepTheirOriginalGainAndPuckGeometry() {
         for (height in listOf(32, 64, 104, 120, 132)) {
-            val original = NativeSpringFineSeekGeometry(320, height, 1f)
-            assertEquals(original.inputVerticalTravel, original.verticalGestureTravel, 0f)
+            val original = Geometry(320, height, 1f)
+            assertEquals(original.inputTravel, original.gestureTravel, 0f)
         }
-        val compact = NativeSpringFineSeekGeometry(320, 96, 1f, 120)
-        assertEquals(64, compact.hitHeight)
-        assertEquals(64, compact.hitWidth)
-        assertEquals(14f, compact.drawVerticalTravel, 0f)
-        assertEquals(14f, compact.inputVerticalTravel, 0f)
-        assertEquals(26f, compact.verticalGestureTravel, 0f)
-        assertEquals(16, compact.puckTop(0f))
+        val compact = Geometry(320, 96, 1f, 120)
+        assertEquals(64f, compact.hitHeight, 0f)
+        assertEquals(64f, compact.hitWidth, 0f)
+        assertEquals(14f, compact.drawTravel, 0f)
+        assertEquals(14f, compact.inputTravel, 0f)
+        assertEquals(26f, compact.gestureTravel, 0f)
+        assertEquals(16f, compact.restingTop, 0f)
+    }
+
+    private fun assertMountedLibraryGeometry() {
+        val range = open(a)
+        val root = ReflectionHelpers.getField<FrameLayout>(activity, "root")
+        val window = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+        fun layout() {
+            root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1400, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, 360, 1400)
+        }
+        fun render() {
+            layout()
+            window.present("library", library.page())
+            layout()
+            ReflectionHelpers.callInstanceMethod<Unit>(window, "render",
+                ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
+            layout()
+        }
+        window.setStarted(true)
+        frame()
+        render()
+        val viewport = checkNotNull(window.libraryViewport)
+        val originalBottom = viewport.paddingBottom
+        try {
+            for (logicalDp in listOf(120, 104)) {
+                if (logicalDp == 104) {
+                    action("trim")
+                    InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
+                }
+                for (available in listOf(160, 100, 64)) {
+                    val bottom = viewport.height - viewport.paddingTop - available
+                    assertTrue("Viewport must fit the requested mdpi height", bottom >= 0)
+                    viewport.setPadding(viewport.paddingLeft, viewport.paddingTop, viewport.paddingRight, bottom)
+                    render()
+                    val puck = checkNotNull(root.findViewWithTag<NativeFineSeekPuck>(range.id + ".fine-seek"))
+                    assertSame(range.view, root.findViewWithTag<View>(range.id))
+                    assertSame(range.view.parent, puck.parent)
+                    assertTrue(range.view.isAttachedToWindow && range.view.height > 0 && puck.top >= range.view.bottom)
+                    assertEquals(1f, puck.resources.displayMetrics.density, 0f)
+                    assertEquals(minOf(96, available), puck.height)
+                    val logical = checkNotNull(puck.verticalGestureHeightPx)
+                    assertEquals(minOf(logicalDp, available), logical)
+
+                    val expected = Geometry(puck.width, puck.height, 1f, logical)
+                    val state = ReflectionHelpers.getField<FloatArray>(puck, "state")
+                    assertEquals(expected.hitWidth, state[2] - state[0], 0f)
+                    assertEquals(expected.hitHeight, state[3] - state[1], 0f)
+                    assertEquals(expected.restingTop, state[1], 0f)
+                }
+            }
+        } finally {
+            viewport.setPadding(viewport.paddingLeft, viewport.paddingTop, viewport.paddingRight, originalBottom)
+        }
     }
 }

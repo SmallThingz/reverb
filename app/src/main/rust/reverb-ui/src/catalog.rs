@@ -5,14 +5,24 @@ use crate::{library, scenes, window::{Item, Page, Scene, Result, WindowError}};
 
 pub(crate) enum MeasuredParts { Rename, TrimFooter }
 
+pub(crate) enum Kinds {
+    Retain,
+    Full(Vec<u8>),
+    ReplacePrefix { previous: usize, kinds: Vec<u8> },
+}
+
 pub(crate) struct Update {
-    pub kinds: Option<Vec<u8>>,
+    pub kinds: Kinds,
     pub rows: Vec<Option<usize>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Catalog {
-    kinds: Vec<u8>,
+    // Preserve the full packet's backing allocation. Subsequent prefix packets only
+    // change the first slice; finished rows keep their original bytes and offsets.
+    full: Option<Vec<u8>>,
+    prefix: Vec<u8>,
+    finished_from: Option<usize>,
     rows: Vec<Option<usize>>,
     metrics: Option<(i32, u32, u32)>,
     corrections: BTreeMap<usize, i32>,
@@ -22,13 +32,38 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     pub fn bind(&mut self, update: Update) -> Result<()> {
-        let count = update.kinds.as_ref().unwrap_or(&self.kinds).len();
+        let old_len = self.full.as_ref().map(Vec::len);
+        let count = match &update.kinds {
+            Kinds::Full(bytes) => bytes.len(),
+            Kinds::Retain => {
+                let total = old_len.ok_or(WindowError::Invalid("Missing full Library catalog"))?;
+                total - self.finished_from.unwrap_or(0) + self.prefix.len()
+            }
+            Kinds::ReplacePrefix { previous, kinds } => {
+                let total = old_len.ok_or(WindowError::Invalid("Missing full Library catalog"))?;
+                let split = self.finished_from.unwrap_or(*previous);
+                if split > total || (self.finished_from.is_some() && *previous != self.prefix.len()) {
+                    return Err(WindowError::Invalid("Stale Library catalog prefix"));
+                }
+                (total - split).checked_add(kinds.len()).ok_or(WindowError::Invalid("Library catalog too large"))?
+            }
+        };
         if update.rows.iter().flatten().any(|&i| i >= count) {
             return Err(WindowError::Invalid("Library item outside its catalog"));
         }
-        if let Some(kinds) = update.kinds {
-            self.kinds = kinds;
-            self.metrics = None;
+        match update.kinds {
+            Kinds::Full(bytes) => {
+                self.full = Some(bytes);
+                self.prefix = Vec::new();
+                self.finished_from = None;
+                self.metrics = None;
+            }
+            Kinds::ReplacePrefix { previous, kinds } => {
+                self.finished_from.get_or_insert(previous);
+                self.prefix = kinds;
+                self.metrics = None;
+            }
+            Kinds::Retain => {}
         }
         self.rows = update.rows;
         Ok(())
@@ -36,6 +71,8 @@ impl Catalog {
 
     pub fn layout(&mut self, page: &Page, scene: &mut Scene,
         trim: Option<library::TrimGeometry>, mut measure: impl FnMut(MeasuredParts, i32) -> Result<(i32, i32)>) -> Result<()> {
+        let finished = &self.full.as_deref().unwrap_or_default()[self.finished_from.unwrap_or(0)..];
+        let prefix = &self.prefix;
         let mut preamble = Page { route: page.route.clone(), title: page.title.clone(), items: Vec::new() };
         let mut indices = Vec::new();
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -110,14 +147,15 @@ impl Catalog {
                 }
             }
             let extent = scaled(end) + delta;
-            if extent != nominal(self.kinds[slot]) { corrections.insert(slot, extent); }
+            let kind = if slot < prefix.len() { prefix[slot] } else { finished[slot - prefix.len()] };
+            if extent != nominal(kind) { corrections.insert(slot, extent); }
             measured.push((slot, children, rects));
         }
         let metrics = (anchor.top, scene.density.to_bits(), scale.to_bits());
         if self.metrics != Some(metrics) || self.corrections != corrections {
             self.starts.clear();
             let mut top = anchor.top;
-            for (slot, &kind) in self.kinds.iter().enumerate() {
+            for (slot, &kind) in prefix.iter().chain(finished).enumerate() {
                 self.starts.push(top);
                 let extent = corrections.get(&slot).copied().unwrap_or_else(|| nominal(kind));
                 top = top.checked_add(extent).ok_or(WindowError::Invalid("Library catalog too tall"))?;
@@ -135,5 +173,46 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::window::Page;
+
+    // A genuine page packet with no hydrated controls. Sections are carried in the trailer.
+    fn decode(trailer: &[u8]) -> Result<Update> {
+        let mut bytes = b"\0\0\0\x07library\0\0\0\0\0\0\0\0".to_vec();
+        bytes.extend_from_slice(trailer);
+        Page::decode(&bytes)?.1.ok_or(WindowError::Invalid("Missing test catalog"))
+    }
+
+    #[test]
+    fn prefix_packets_keep_the_full_allocation_and_reject_stale_or_truncated_changes() {
+        let mut catalog = Catalog::default();
+        let first = [3, 0, 0, 0, 1, 0, 0, 0, 2, 2, 1];
+        assert!(catalog.bind(decode(&first).unwrap()).is_err());
+        catalog.bind(decode(&[2, 0, 0, 0, 4, 2, 1, 0, 0]).unwrap()).unwrap();
+        let backing = catalog.full.as_ref().unwrap().as_ptr();
+        catalog.bind(decode(&first).unwrap()).unwrap();
+        assert_eq!(catalog.prefix, [2, 1]);
+        assert_eq!(catalog.finished_from, Some(1));
+        assert_eq!(catalog.full.as_ref().unwrap().as_ptr(), backing);
+        assert!(decode(&first[..first.len() - 1]).is_err());
+        // A replay expects one prior prefix entry. The accepted prefix now has two.
+        assert!(catalog.bind(decode(&first).unwrap()).is_err());
+        let mut outside = decode(&[3, 0, 0, 0, 2, 0, 0, 0, 0]).unwrap();
+        outside.rows = vec![Some(3)];
+        assert!(catalog.bind(outside).is_err());
+        assert_eq!(catalog.prefix, [2, 1]);
+        catalog.bind(decode(&[3, 0, 0, 0, 2, 0, 0, 0, 0]).unwrap()).unwrap();
+        assert!(catalog.prefix.is_empty());
+        assert_eq!(&catalog.full.as_ref().unwrap()[1..], &[1, 0, 0]);
+        assert_eq!(catalog.full.as_ref().unwrap().as_ptr(), backing);
+        catalog.bind(decode(&[1]).unwrap()).unwrap();
+        catalog.bind(decode(&[2, 0, 0, 0, 1, 3]).unwrap()).unwrap();
+        assert_eq!(catalog.finished_from, None);
+        assert_eq!(catalog.full.unwrap(), [3]);
     }
 }

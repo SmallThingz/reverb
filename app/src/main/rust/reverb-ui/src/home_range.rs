@@ -37,8 +37,11 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
         match (item.kind.as_str(), item.id.as_str()) {
             (_, "range.duration") if !compact =>
                 scene.item(index, wheel_side, top, scene.width - wheel_side, top + wheel),
-            ("library-range", _) | (_, "range.preparing") =>
-                scene.item(index, side, wave_top, right, wave_top + wave),
+            // The Home host uses this outer timeline to place the waveform and its sibling
+            // targets with the active appearance. Coordinates are unscrolled fieldsHost pixels.
+            ("library-range", _) => scene.item(index, 0, timeline_top, scene.width, timeline_top + timeline),
+            // Preparation has no controls or custom appearance yet. Paint its interior directly.
+            (_, "range.preparing") => scene.item(index, side, wave_top, right, wave_top + wave),
             ("fine-seek", _) => scene.item(index, 0, puck_top, scene.width, puck_top + puck),
             (_, "range.start" | "range.end") => {
                 let end = item.id == "range.end";

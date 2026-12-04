@@ -44,7 +44,18 @@ internal class NativeHomeRangePreview(
     private val failed: (Throwable?) -> Unit,
     releaseFailed: (Throwable) -> Unit,
 ) : AutoCloseable {
-    private val player = TimelineAudioPreviewController(onTrackReleaseFailure = releaseFailed)
+    // The controller filters by transport generation before dispatching on main. Home's
+    // gesture can end after the worker posts its failure but before main receives it.
+    private var shuttleOwned = false
+    private val player = TimelineAudioPreviewController(
+        onTrackReleaseFailure = releaseFailed,
+        onShuttleFailure = { error ->
+            if (shuttleOwned) {
+                shuttleOwned = false
+                failed(error)
+            }
+        },
+    )
     private val identity = Any()
     private var epoch = 0L
     private var anchor: PlaybackPositionAnchor? = null
@@ -61,6 +72,7 @@ internal class NativeHomeRangePreview(
         }
         val from = if (endBoundary) maxOf(start, end - 3.0) else start
         if (!from.isFinite() || !end.isFinite() || from < 0 || from >= end || end > snapshot.durationSeconds) return
+        stopShuttle()
         val token = ++epoch
         val session = NativeHomeRangePreviewClock(snapshot.durationSeconds, from, end, identity)
         clock = session
@@ -101,6 +113,7 @@ internal class NativeHomeRangePreview(
     }
 
     fun pause() {
+        stopShuttle()
         if (!playing) return
         ++epoch
         playing = false
@@ -116,17 +129,26 @@ internal class NativeHomeRangePreview(
         if (anchor != null) show(null)
     }
 
-    fun startShuttle(position: Double, rate: Float, start: Double, end: Double) =
+    fun startShuttle(position: Double, rate: Float, start: Double, end: Double) {
+        if (closed) return
+        shuttleOwned = true
         player.startShuttle(snapshot, position, rate, start, end)
+    }
 
-    fun updateShuttle(position: Double, rate: Float, start: Double, end: Double) =
-        player.updateShuttle(position, rate, start, end)
+    fun updateShuttle(position: Double, rate: Float, start: Double, end: Double) {
+        if (shuttleOwned) player.updateShuttle(position, rate, start, end)
+    }
 
-    fun stopShuttle() = player.stopShuttle()
+    fun stopShuttle() {
+        if (!shuttleOwned) return
+        shuttleOwned = false
+        player.stopShuttle()
+    }
 
     override fun close() {
         if (closed) return
         closed = true
+        shuttleOwned = false
         ++epoch
         playing = false
         clock = null

@@ -124,6 +124,25 @@ class NativeHomeRangeInputTest {
                 assertEquals(false, targets.last())
                 assertEquals(5, admissions)
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, view.importantForAccessibility)
+
+                val controls = requireNotNull(nativeHomeTimelineControls(view))
+                val height = (250 * context.resources.displayMetrics.density).toInt()
+                controls.mount(parent, android.graphics.Rect(0, 0, width, height)) { true }
+                val exact = View.MeasureSpec.EXACTLY
+                parent.measure(View.MeasureSpec.makeMeasureSpec(width, exact), View.MeasureSpec.makeMeasureSpec(height, exact))
+                parent.layout(0, 0, width, height)
+                val target = controls.endpoint(false)
+                val down = target.left + target.width * .75f
+                val delta = controls.timelineWidthPixels() * .1f
+                fun endpointEvent(action: Int, hostX: Float) {
+                    val event = MotionEvent.obtain(0L, 32L, action, hostX - target.left, target.height * .5f, 0)
+                    try { assertTrue(target.dispatchTouchEvent(event)) } finally { event.recycle() }
+                }
+                endpointEvent(MotionEvent.ACTION_DOWN, down)
+                endpointEvent(MotionEvent.ACTION_MOVE, down + delta)
+                endpointEvent(MotionEvent.ACTION_UP, down + delta)
+                assertEquals(41.0, changes.last().first, .0001)
+                assertEquals(50.0, changes.last().second, 0.0)
             } finally { owner.close() }
             assertEquals(0, parent.childCount)
         } } finally { runOnDeviceMain { context.finish() } }

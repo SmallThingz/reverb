@@ -102,21 +102,42 @@ class NativeHomeRangeWindowTest {
                 assertTrue(puck.performClick())
                 assertEquals(1, toggles)
 
-                // The inert picture must contain the actual range. Use an opaque foreground
-                // pixel of the live endpoint away from all controls and the group edges.
                 val live = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                val composed = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
                 val preview = Bitmap.createBitmap(picture.width, picture.height, Bitmap.Config.ARGB_8888)
                 try {
                     view.draw(Canvas(live))
+                    frame.draw(Canvas(composed))
                     picture.draw(Canvas(preview))
+                    fun hostBounds(child: View) = Rect(0, 0, child.width, child.height).also {
+                        frame.offsetDescendantRectToMyCoords(child, it)
+                    }
+                    fun scanline(bitmap: Bitmap, rect: Rect) = IntArray(rect.width()).also {
+                        bitmap.getPixels(it, 0, it.size, rect.left, rect.centerY(), it.size, 1)
+                    }
+                    val wave = hostBounds(view)
                     val middle = view.height / 2
-                    val endpoint = view.width / 6
-                    val x = (endpoint - px(3)..endpoint + px(3)).filter {
+                    val hostRow = scanline(composed, wave)
+                    assertArrayEquals("Composed waveform and endpoints", hostRow, scanline(preview, wave))
+
+                    // The selected material is fully opaque near the gradient midpoint.
+                    // Check it against the bare waveform outside all four sibling bounds.
+                    val center = view.width / 2
+                    val x = requireNotNull((center - px(2)..center + px(2)).firstOrNull {
                         android.graphics.Color.alpha(live.getPixel(it, middle)) == 255
-                    }.maxByOrNull { android.graphics.Color.red(live.getPixel(it, middle)) }
-                    requireNotNull(x) { "Expected an opaque pixel on the live endpoint" }
-                    assertTrue(android.graphics.Color.red(live.getPixel(x, middle)) > 0)
-                    assertEquals(live.getPixel(x, middle), preview.getPixel(view.left + x, view.top + middle))
+                    }) { "Expected opaque selected waveform material between the endpoint targets" }
+                    val controls = requireNotNull(nativeHomeTimelineControls(view))
+                    for (end in listOf(false, true)) {
+                        val target = hostBounds(controls.endpoint(end))
+                        val bubble = hostBounds(controls.bubble(end))
+                        val markerX = wave.left + (wave.width() * (if (end) 9 else 2) / 12)
+                        assertTrue(target.contains(markerX, wave.centerY()))
+                        assertFalse(target.contains(wave.left + x, wave.centerY()))
+                        assertFalse(bubble.contains(wave.left + x, wave.centerY()))
+                        assertTrue(bubble.width() > 0 && bubble.height() > 0)
+                        assertArrayEquals("Timestamp bubble", scanline(composed, bubble), scanline(preview, bubble))
+                    }
+                    assertEquals(live.getPixel(x, middle), hostRow[x])
                     val puckImage = Bitmap.createBitmap(puck.width, puck.height, Bitmap.Config.ARGB_8888)
                     try {
                         puck.draw(Canvas(puckImage))
@@ -129,7 +150,7 @@ class NativeHomeRangeWindowTest {
                         assertEquals(glyph, preview.getPixel(puck.left + cx, puck.top + cy))
                         assertEquals(disc, preview.getPixel(puck.left + cx - px(10), puck.top + cy))
                     } finally { puckImage.recycle() }
-                } finally { live.recycle(); preview.recycle() }
+                } finally { live.recycle(); composed.recycle(); preview.recycle() }
 
                 frame.layoutDirection = View.LAYOUT_DIRECTION_RTL
                 frame.layoutParams = FrameLayout.LayoutParams(px(230), px(190))

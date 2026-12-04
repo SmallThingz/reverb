@@ -35,6 +35,7 @@ internal class NativeLibraryRangeView(
     // Its measured inset supplies the horizontal clip when there is no card ViewGroup.
     var trimCardInsetPx: Int? = null
     private var waveformInput: NativeLibraryWaveformInput? = null
+    var timeReadout: NativeLibraryTimeReadout? = null
     private var touchPointer = MotionEvent.INVALID_POINTER_ID
     private var bitmap: Bitmap? = null
     private val geometry = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())
@@ -202,6 +203,7 @@ internal class NativeLibraryRangeView(
     }
 
     override fun onDetachedFromWindow() {
+        timeReadout?.unbind()
         waveformInput?.detachHalo()
         waveformMotion?.setPresentationActive(false)
         retireBody()
@@ -311,6 +313,8 @@ internal class NativeLibraryRangeView(
     override fun close() {
         if (closed) return
         closed = true
+        timeReadout?.unbind()
+        timeReadout = null
         waveformInput?.detachHalo()
         waveformMotion?.close()
         cancelInput()

@@ -1,52 +1,125 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.geometry.Rect
+import android.view.MotionEvent
+import android.view.View
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [35], application = android.app.Application::class,
-    shadows = [HomeClearServiceShadow::class], instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+    qualifiers = "mdpi", shadows = [HomeClearServiceShadow::class, OwnershipPreviewShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.TimelineAudioPreviewController"])
 class RangeExportEditorMathTest : HomeEndpointFixture() {
     @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun blobMorphUsesMeasuredRendererGeometryExactly() {
-        assertEquals(0.330f, rangeBlobBaseRadiusFraction(active = true, enabled = true, activity = 0f), 0.000001f)
-        assertEquals(0.348f, rangeBlobBaseRadiusFraction(active = true, enabled = true, activity = 1f), 0.000001f)
-        assertEquals(0.1843f, rangeBlobBaseRadiusFraction(active = false, enabled = true, activity = 1f), 0.000001f)
-        assertEquals(0.1796f, rangeBlobBaseRadiusFraction(active = false, enabled = false, activity = 1f), 0.000001f)
+        val root = android.widget.FrameLayout(activity)
+        activity.setContentView(root)
+        root.layout(10, 20, 1010, 2020)
+        blob.mount(root, NativeItem("home.capture.one", "Capture"), 200, 300, 800, 900, false) { _, _ -> }
+        val view = root.getChildAt(0) as app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+        view.layout(200, 300, 800, 900)
 
-        val source = rangeMorphSourceGeometry(
-            rootBoundsInRoot = Rect(10f, 20f, 1010f, 2020f),
-            blobBoundsInRoot = Rect(210f, 320f, 810f, 920f),
-            active = true,
-            enabled = true,
-            activity = 0f,
-        )!!
-        assertEquals(396f, source.bodyDiameterPx, 0.0001f)
-        assertEquals(500f, source.centerXInLocalPx, 0.0001f)
-        assertEquals(600f, source.centerYInLocalPx, 0.0001f)
+        fun checkRadius(compact: Boolean, enabled: Boolean, activityLevel: Float, fraction: Float) {
+            view.setMaterial(-1, -1, -1, compact, enabled)
+            view.submitFrame(activityLevel, FloatArray(8), false)
+            assertEquals(fraction, view.measuredBaseRadius() / 600f, 0.000001f)
+        }
+        checkRadius(false, true, 0f, 0.330f)
+        val origin = IntArray(2)
+        root.getLocationInWindow(origin)
+        val source = checkNotNull(blob.captureOpeningSource())
+        assertEquals(396f, 2f * source.radius, 0.0001f)
+        assertEquals(500f, source.cx - origin[0], 0.0001f)
+        assertEquals(600f, source.cy - origin[1], 0.0001f)
+        checkRadius(false, true, 1f, 0.348f)
+        checkRadius(true, true, 1f, 0.1843f)
+        checkRadius(true, false, 1f, 0.1796f)
 
-        assertEquals(0.4f, rangeBlobMorphStartScaleX(200f, 500f), 0.0001f)
-        val renderedSource = rangeMorphSourceGeometry(
-            rootBoundsInRoot = Rect(10f, 20f, 610f, 820f),
-            blobBoundsInRoot = Rect(160f, 220f, 460f, 520f),
-            active = false,
-            enabled = true,
-            activity = 0f,
-            renderedBaseRadiusFraction = 0.25f,
-        )!!
-        assertEquals(150f, renderedSource.bodyDiameterPx, 0.0001f)
+        // Capture has no injected radius fraction. The opening accepts a frozen radius in pixels.
+        root.layout(10, 20, 610, 820)
+        view.layout(150, 200, 450, 500)
+        val measured = checkNotNull(blob.captureOpeningSource())
+        assertEquals(300f * 0.1796f, measured.radius, 0.0001f)
+        view.visibility = android.view.View.INVISIBLE
+        val host = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+        host.layout(0, 0, 1000, 1000)
+        val target = android.view.View(activity)
+        host.addView(target)
+        target.layout(0, 177, 500, 323)
+        val location = IntArray(2)
+        host.getLocationInWindow(location)
+        var requests = 0
+        val opening = NativeHomeRangeOpening(target) { requests++ }
+        fun start(radius: Float) {
+            opening.prepare(NativeHomeRangeSource(location[0] + 100f, location[1] + 100f, radius, measured.window))
+            assertFalse(opening.readyToSample())
+        }
+        try {
+            start(300f * 0.25f)
+            assertEquals(150, openingInk(host).width())
+        } finally {
+            opening.cancel()
+        }
 
-        assertEquals(200f / 146f, rangeBlobMorphStartScaleY(200f, 146f), 0.0001f)
-        assertEquals(-150f, rangeBlobMorphTranslation(0f, 100f, 250f), 0.0001f)
-        assertEquals(-75f, rangeBlobMorphTranslation(0.5f, 100f, 250f), 0.0001f)
-        assertEquals(0f, rangeBlobMorphTranslation(1f, 100f, 250f), 0.0001f)
-        assertTrue(RANGE_BLOB_MORPH_HANDOFF_PROGRESS in 0.05f..0.10f)
-        assertEquals(128, rangeWaveformRenderPointCount(512, 0.5f))
-        assertEquals(256, rangeWaveformRenderPointCount(512, 0.9f))
-        assertEquals(512, rangeWaveformRenderPointCount(512, 1f))
+        // A fresh owner plays each opening once. Seek its production animator to exact fractions.
+        val motion = NativeHomeRangeOpening(target) { requests++ }
+        try {
+            motion.prepare(NativeHomeRangeSource(location[0] + 100f, location[1] + 100f, 100f, measured.window))
+            assertFalse(motion.readyToSample())
+            val animator = NativeHomeRangeOpening::class.java.getDeclaredField("animation")
+                .apply { isAccessible = true }.get(motion) as android.animation.ValueAnimator
+            val start = openingInk(host)
+            assertEquals(0.4f, start.width() / 500f, 0.0001f)
+            assertEquals(200f / 146f, start.height() / 146f, 0.0001f)
+            fun checkOffset(expected: Float) {
+                val ink = openingInk(host)
+                assertEquals(expected, ink.exactCenterX() - 250f, 0.5f)
+                assertEquals(expected, ink.exactCenterY() - 250f, 0.5f)
+            }
+            checkOffset(-150f)
+            animator.setCurrentFraction(0.5f)
+            checkOffset(-75f)
+            // The center follows smoothstep. The opening draws 128 intervals (129 positions
+            // per edge) throughout. The released 512-sample case used 128, 256 and 512 points at .5, .9 and 1.
+            motion.samplesAvailable(FloatArray(512) { 1f })
+            animator.setCurrentFraction(0.9f)
+            assertEquals(0, requests)
+            animator.setCurrentFraction(0.959f)
+            assertEquals(0, requests)
+            animator.setCurrentFraction(0.96f)
+            assertEquals(1, requests)
+            animator.setCurrentFraction(1f)
+            checkOffset(0f)
+            // Sample request at .96 replaces the released .05–.10 handoff check.
+            // After the 760 ms movement, a separate 140 ms reveal exposes the sampled envelope.
+        } finally {
+            motion.cancel()
+        }
+    }
+
+    private fun openingInk(host: android.view.ViewGroup): android.graphics.Rect {
+        val bitmap = android.graphics.Bitmap.createBitmap(512, 400, android.graphics.Bitmap.Config.ARGB_8888)
+        try {
+            host.draw(android.graphics.Canvas(bitmap))
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            val bounds = android.graphics.Rect()
+            for (y in 0 until bitmap.height) {
+                for (x in 0 until bitmap.width) {
+                    if (android.graphics.Color.alpha(pixels[y * bitmap.width + x]) >= 128) {
+                        bounds.union(x, y, x + 1, y + 1)
+                    }
+                }
+            }
+            assertFalse("Opening material must be visible", bounds.isEmpty)
+            return bounds
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test
@@ -93,222 +166,138 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
         checkResize(true, 500.0, 20f, 100f)
     }
 
+    private fun startMarkerCase() {
+        openRange(100.0)
+        marker.layout(0, 0, 1000, 80)
+        setValues(30f, 80f)
+        select(false)
+    }
+
+    private var eventTime = 0L
+    private var gestureDownTime = 0L
+
+    private fun send(action: Int, seconds: Float, target: View = marker) {
+        eventTime += 16
+        if (action == MotionEvent.ACTION_DOWN) gestureDownTime = eventTime
+        val event = MotionEvent.obtain(gestureDownTime, eventTime, action, seconds * 10f, 40f, 0)
+        try { target.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+
     @Test
     fun selectionDurationWheel_pinsOwnerAndCanInvalidateDelayedCommit() {
-        val values = RangeEditValues(startSeconds = 30f, endSeconds = 80f)
-        var interaction = RangeDurationWheelInteraction().begin(RangeEditTarget.START)
-        assertTrue(interaction.active)
-        assertEquals(1L, interaction.generation)
-        assertEquals(RangeEditTarget.START, interaction.target)
-        assertEquals(RangeEditTarget.START, interaction.commitTarget())
-
-        val committed = resizeRangeSelectionDuration(
-            values = values,
-            target = requireNotNull(interaction.commitTarget()),
-            requestedDurationSeconds = 25f,
-            durationSeconds = 100f,
-        )
-        assertEquals(55f, committed.values.startSeconds, 0f)
-        assertEquals(80f, committed.values.endSeconds, 0f)
-
-        interaction = interaction.invalidateCommit()
-        assertTrue(interaction.active)
-        assertEquals(RangeEditTarget.START, interaction.target)
-        assertEquals(null, interaction.commitTarget())
-
-        interaction = interaction.end()
-        assertFalse(interaction.active)
-        assertEquals(null, interaction.target)
-        assertEquals(1L, interaction.generation)
-        interaction = interaction.begin(RangeEditTarget.END)
-        assertEquals(2L, interaction.generation)
+        startMarkerCase()
+        val first = requireNotNull(requireNotNull(wheel()).begin())
+        assertEquals(null, requireNotNull(wheel()).begin())
+        select(true)
+        first.finish(25.0)
+        assertEquals(RangeEditValues(55f, 80f), values())
+        val cancelled = requireNotNull(requireNotNull(wheel()).begin())
+        cancelled.finish(null)
+        select(true)
+        val next = requireNotNull(requireNotNull(wheel()).begin())
+        cancelled.finish(1.0)
+        assertEquals(RangeEditValues(55f, 80f), values())
+        next.finish(10.0)
+        assertEquals(RangeEditValues(55f, 65f), values())
     }
 
     @Test
     fun markerInputBeforeRedraw_preservesPendingWheelCommit() {
-        var interaction = RangeDurationWheelInteraction().begin(RangeEditTarget.START)
-        var values = RangeEditValues(30f, 80f)
-        var lastTarget = RangeEditTarget.START
-        var cancellations = 0
-        var auditions = 0
-        val gesture = RangeInputGesture(
-            interactionAllowed = { true },
-            durationInteraction = { interaction },
-            onCancel = { cancellations++ },
-        )
-
-        assertFalse(gesture.perform {
-            interaction = interaction.invalidateCommit()
-            lastTarget = RangeEditTarget.END
-            values = adjustRangeEditTarget(values, lastTarget, 90f, 100f).values
-        })
-        assertFalse(gesture.finish { auditions++ })
-        assertEquals(RangeEditTarget.START, lastTarget)
-        assertEquals(RangeEditValues(30f, 80f), values)
-        assertEquals(1, cancellations)
-        assertEquals(0, auditions)
-
-        values = resizeRangeSelectionDuration(
-            values, requireNotNull(interaction.commitTarget()), 25f, 100f,
-        ).values
-        interaction = interaction.end()
-        assertEquals(RangeEditValues(55f, 80f), values)
-        assertFalse(interaction.active)
+        startMarkerCase()
+        val edit = requireNotNull(requireNotNull(wheel()).begin())
+        content().onGestureStart = { error("retired marker started audio") }
+        send(MotionEvent.ACTION_DOWN, 80f)
+        send(MotionEvent.ACTION_UP, 90f)
+        assertFalse(selectedEnd)
+        assertEquals(RangeEditValues(30f, 80f), values())
+        edit.finish(25.0)
+        assertEquals(RangeEditValues(55f, 80f), values())
     }
 
     @Test
     fun wheelTakeoverDuringMarkerDrag_revokesResumeAndCannotReviveOldGesture() {
-        var interaction = RangeDurationWheelInteraction()
-        var values = RangeEditValues(30f, 80f)
-        var resumeAfterScrub = true
-        var cancellations = 0
-        var resumes = 0
-        val gesture = RangeInputGesture(
-            interactionAllowed = { true },
-            durationInteraction = { interaction },
-            onCancel = { cancellations++; resumeAfterScrub = false },
-        )
-        assertTrue(gesture.perform {
-            values = adjustRangeEditTarget(values, RangeEditTarget.START, 35f, 100f).values
-        })
-
-        interaction = interaction.begin(RangeEditTarget.START)
-        assertFalse(gesture.perform {
-            interaction = interaction.invalidateCommit()
-            values = adjustRangeEditTarget(values, RangeEditTarget.START, 40f, 100f).values
-        })
-        assertEquals(RangeEditTarget.START, interaction.commitTarget())
-        assertEquals(RangeEditValues(35f, 80f), values)
-        assertFalse(resumeAfterScrub)
-
-        interaction = interaction.end()
-        assertFalse(gesture.finish { resumes++ })
-        assertFalse(gesture.perform { error("retired gesture must remain terminal") })
-        gesture.cancel()
-        assertEquals(1, cancellations)
-        assertEquals(0, resumes)
-
-        val nextGesture = RangeInputGesture({ true }, { interaction }, { error("new gesture is admitted") })
-        assertTrue(nextGesture.perform {
-            values = adjustRangeEditTarget(values, RangeEditTarget.START, 40f, 100f).values
-        })
-        assertTrue(nextGesture.finish { resumes++ })
-        assertEquals(RangeEditValues(40f, 80f), values)
-        assertEquals(1, resumes)
+        startMarkerCase()
+        assertTrue(moveTo(35f))
+        send(MotionEvent.ACTION_DOWN, 35f)
+        val edit = requireNotNull(requireNotNull(wheel()).begin())
+        send(MotionEvent.ACTION_MOVE, 40f)
+        assertEquals(RangeEditValues(35f, 80f), values())
+        edit.finish(null)
+        send(MotionEvent.ACTION_UP, 40f)
+        send(MotionEvent.ACTION_CANCEL, 40f)
+        assertEquals(RangeEditValues(35f, 80f), values())
+        send(MotionEvent.ACTION_DOWN, 35f)
+        send(MotionEvent.ACTION_UP, 40f)
+        assertEquals(RangeEditValues(40f, 80f), values())
     }
 
     @Test
     fun markerTerminalRechecksWheelOwnerAndExplicitAdmission() {
-        for (wheelTakeover in listOf(true, false)) {
-            var interaction = RangeDurationWheelInteraction()
-            var enabled = true
-            var cancellations = 0
-            var auditions = 0
-            val gesture = RangeInputGesture(
-                interactionAllowed = { enabled },
-                durationInteraction = { interaction },
-                onCancel = { cancellations++ },
-            )
-            assertTrue(gesture.perform {})
-            if (wheelTakeover) interaction = interaction.begin(RangeEditTarget.END) else enabled = false
-
-            assertFalse(gesture.finish { auditions++ })
-            assertFalse(gesture.finish { auditions++ })
-            assertEquals(1, cancellations)
-            assertEquals(0, auditions)
-            if (wheelTakeover) assertEquals(RangeEditTarget.END, interaction.commitTarget())
+        startMarkerCase()
+        for (takeover in listOf(true, false)) {
+            select(true)
+            send(MotionEvent.ACTION_DOWN, 80f)
+            val admission = content().admitsInput
+            val edit = if (takeover) requireNotNull(requireNotNull(wheel()).begin()) else null
+            if (!takeover) content().admitsInput = { false }
+            try {
+                repeat(2) { send(MotionEvent.ACTION_UP, 70f) }
+                assertEquals(RangeEditValues(30f, 80f), values())
+                edit?.finish(25.0)
+                if (takeover) assertEquals(RangeEditValues(30f, 55f), values())
+            } finally {
+                content().admitsInput = admission
+                setValues(30f, 80f)
+            }
         }
+    }
+
+    private fun markerTerminals(cancel: Boolean): List<String> {
+        val view = View(activity)
+        val events = mutableListOf<String>()
+        val input = NativeHomeRangeInput(view, 100.0, admitted = { true },
+            begin = { events += "select" }, preview = { _, _ -> }, endGesture = { events += "end" },
+            paintRange = { _, _ -> events += "edit" }, commit = { _, _ -> events += "release" })
+        try {
+            view.layout(0, 0, 1000, 80)
+            send(MotionEvent.ACTION_DOWN, 0f, view)
+            if (cancel) send(MotionEvent.ACTION_CANCEL, 0f, view)
+            repeat(2) { send(MotionEvent.ACTION_UP, 10f, view) }
+            input.cancel()
+            return events
+        } finally { input.close() }
     }
 
     @Test
     fun cancelledMarkerGesture_neverRunsNormalFinallyAction() {
-        var resumeAfterScrub = true
-        var cancellations = 0
-        val gesture = RangeInputGesture(
-            interactionAllowed = { true },
-            durationInteraction = { RangeDurationWheelInteraction() },
-            onCancel = { cancellations++; resumeAfterScrub = false },
-        )
-        assertTrue(gesture.perform {})
-        gesture.cancel()
-        assertFalse(gesture.finish { error("cancelled release must not resume or audition") })
-        gesture.cancel()
-        assertFalse(resumeAfterScrub)
-        assertEquals(1, cancellations)
+        assertEquals(listOf("select", "end"), markerTerminals(cancel = true))
     }
 
     @Test
     fun uninterruptedMarkerGesture_keepsActionsAndOneNormalTerminal() {
-        val events = mutableListOf<String>()
-        val gesture = RangeInputGesture({ true }, { RangeDurationWheelInteraction() }, { events += "cancel" })
-        assertTrue(gesture.perform { events += "select" })
-        assertTrue(gesture.perform { events += "edit" })
-        assertTrue(gesture.finish { events += "release" })
-        assertFalse(gesture.finish { events += "duplicate release" })
-        gesture.cancel()
-        assertEquals(listOf("select", "edit", "release"), events)
+        assertEquals(listOf("select", "edit", "end", "release"), markerTerminals(cancel = false))
     }
 
     @Test
     fun completedWheelInteractionBetweenMarkerCallbacks_retiresOldOriginAndAllowsFreshGestures() {
-        for (commitDuration in listOf(false, true)) {
-            for (releaseIsNextEvent in listOf(false, true)) {
-                var interaction = RangeDurationWheelInteraction()
-                var values = RangeEditValues(30f, 80f)
-                var resumeAfterScrub = true
-                var cancellations = 0
-                val oldGesture = RangeInputGesture(
-                    interactionAllowed = { true },
-                    durationInteraction = { interaction },
-                    onCancel = { cancellations++; resumeAfterScrub = false },
-                )
-                assertTrue(oldGesture.perform {
-                    values = adjustRangeEditTarget(values, RangeEditTarget.START, 35f, 100f).values
-                })
-
-                // Integer-detent generic scroll completes without a suspended marker event.
-                // Profile/unchanged interactions still take ownership even without a value commit.
-                interaction = interaction.begin(RangeEditTarget.START)
-                if (commitDuration) {
-                    values = resizeRangeSelectionDuration(
-                        values, requireNotNull(interaction.commitTarget()), 25f, 100f,
-                    ).values
-                }
-                interaction = interaction.end()
-                assertFalse(interaction.active)
-                val wheelValues = values
-                if (releaseIsNextEvent) {
-                    assertFalse(oldGesture.finish { error("old marker must not resume or audition") })
-                    assertFalse(oldGesture.perform { error("old marker must remain terminal") })
-                } else {
-                    assertFalse(oldGesture.perform {
-                        interaction = interaction.invalidateCommit()
-                        values = adjustRangeEditTarget(values, RangeEditTarget.START, 40f, 100f).values
-                    })
-                    assertFalse(oldGesture.finish { error("old marker must not resume or audition") })
-                }
-                assertEquals(wheelValues, values)
-                assertFalse(resumeAfterScrub)
-                assertEquals(1, cancellations)
-
-                val retainedGeneration = interaction.generation
-                repeat(2) {
-                    val freshGesture = RangeInputGesture(
-                        interactionAllowed = { true },
-                        durationInteraction = { interaction },
-                        onCancel = { error("fresh marker must be admitted") },
-                    )
-                    assertTrue(freshGesture.perform {
-                        interaction = interaction.invalidateCommit()
-                        values = adjustRangeEditTarget(
-                            values, RangeEditTarget.START, values.startSeconds + 1f, 100f,
-                        ).values
-                    })
-                    assertTrue(freshGesture.finish {})
-                }
-                assertEquals(wheelValues.startSeconds + 2f, values.startSeconds, 0f)
-                assertEquals(retainedGeneration, interaction.generation)
+        startMarkerCase()
+        for (change in listOf(false, true)) for (releaseNext in listOf(false, true)) {
+            setValues(30f, 80f)
+            select(false)
+            assertTrue(moveTo(35f))
+            send(MotionEvent.ACTION_DOWN, 35f)
+            val edit = requireNotNull(requireNotNull(wheel()).begin())
+            edit.finish(if (change) 25.0 else null)
+            val wheelStart = if (change) 55f else 35f
+            if (!releaseNext) send(MotionEvent.ACTION_MOVE, 40f)
+            send(MotionEvent.ACTION_UP, 40f)
+            if (releaseNext) send(MotionEvent.ACTION_MOVE, 40f)
+            assertEquals(RangeEditValues(wheelStart, 80f), values())
+            repeat(2) { i ->
+                send(MotionEvent.ACTION_DOWN, wheelStart + i)
+                send(MotionEvent.ACTION_UP, wheelStart + i + 1)
             }
+            assertEquals(RangeEditValues(wheelStart + 2f, 80f), values())
         }
     }
 
@@ -342,78 +331,81 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
 
     @Test
     fun boundaryCursorPreview_playsForwardFromStart_andLeadInToEnd() {
-        assertEquals(
-            BoundaryCursorPreviewWindow(10f, 30f),
-            boundaryCursorPreviewWindow(10f, 30f, endBoundaryActive = false),
-        )
-        assertEquals(
-            BoundaryCursorPreviewWindow(27f, 30f),
-            boundaryCursorPreviewWindow(10f, 30f, endBoundaryActive = true),
-        )
-        assertEquals(
-            BoundaryCursorPreviewWindow(28.5f, 30f),
-            boundaryCursorPreviewWindow(28.5f, 30f, endBoundaryActive = true),
-        )
+        openRange(40.0)
+        val draft = org.robolectric.util.ReflectionHelpers.getField<Any>(screen, "draft")
+        val preview = org.robolectric.util.ReflectionHelpers.getField<NativeHomeRangePreview>(draft, "preview")
+        fun window(start: Double, endBoundary: Boolean): Pair<Float, Float> {
+            preview.toggle(start, 30.0, endBoundary)
+            try {
+                val clock = org.robolectric.util.ReflectionHelpers.getField<NativeHomeRangePreviewClock>(preview, "clock")
+                val window = clock.finished(0L, 0L)
+                return window.startMillis / 1000f to window.endMillis / 1000f
+            } finally {
+                preview.pause()
+            }
+        }
+        assertEquals(10f to 30f, window(10.0, false))
+        assertEquals(27f to 30f, window(10.0, true))
+        assertEquals(28.5f to 30f, window(28.5, true))
     }
 
     @Test
     fun fineTuneHasNearZeroDeadZoneAndAggressiveHorizontalEdges() {
-        assertEquals(0f, rangeFineTuneTimelineRate(0f, 0f), 0f)
-        assertTrue(rangeFineTuneTimelineRate(0.006f, 0f) > 0f)
-        assertTrue(rangeFineTuneTimelineRate(-0.006f, 0f) < 0f)
-        val near = rangeFineTuneTimelineRate(0.05f, 0f)
-        val middle = rangeFineTuneTimelineRate(0.5f, 0f)
-        val edge = rangeFineTuneTimelineRate(1f, 0f)
+        assertEquals(0f, timelineRateAt(0f, 0f), 0f)
+        assertTrue(timelineRateAt(0.006f, 0f) > 0f)
+        assertTrue(timelineRateAt(-0.006f, 0f) < 0f)
+        val near = timelineRateAt(0.05f, 0f)
+        val middle = timelineRateAt(0.5f, 0f)
+        val edge = timelineRateAt(1f, 0f)
         assertTrue(middle > near * 2f)
         assertTrue(edge > middle * 8f)
     }
 
     @Test
     fun fineTuneVerticalAxisControlsPrecisionAndSpeed() {
-        val center = rangeFineTuneTimelineRate(0.45f, 0f)
-        val fastUp = rangeFineTuneTimelineRate(0.45f, -0.65f)
-        val preciseDown = rangeFineTuneTimelineRate(0.45f, 0.65f)
+        val center = timelineRateAt(0.45f, 0f)
+        val fastUp = timelineRateAt(0.45f, -0.65f)
+        val preciseDown = timelineRateAt(0.45f, 0.65f)
         assertTrue(fastUp > center * 2f)
         assertTrue(preciseDown < center * 0.35f)
-        assertTrue(rangeFineTuneTimelineRate(-0.45f, -0.65f) < -center * 2f)
+        assertTrue(timelineRateAt(-0.45f, -0.65f) < -center * 2f)
     }
 
     @Test
     fun fineTuneMovementIsTimelineRelative() {
-        val shortDelta = rangeFineTuneDeltaSeconds(
-            horizontalPull = 0.6f,
-            verticalPull = 0f,
-            durationSeconds = 30f,
-            dtSeconds = 0.25f,
-        )
-        val longDelta = rangeFineTuneDeltaSeconds(
-            horizontalPull = 0.6f,
-            verticalPull = 0f,
-            durationSeconds = 300f,
-            dtSeconds = 0.25f,
-        )
+        fun distance(duration: Float): Float {
+            ReverbAndroidRuntime.ensureLoaded()
+            return NativeFineSeekRateFixture(duration).use { puck ->
+                // A .372 visual pull requests a .6 timeline pull.
+                val pull = .6f * .62f
+                puck.press(pull, anchorY = 108f)
+                puck.frame(1_000_000_000L)
+                for (frame in 1..5) puck.frame(1_000_000_000L + frame * 50_000_000L)
+                val expected = releasedFineSeekDisplayDelta(pull, 0f, duration, .25f)
+                assertEquals(expected, puck.displaySeconds.toFloat(), .0001f)
+                puck.displaySeconds.toFloat()
+            }
+        }
+        val shortDelta = distance(30f)
+        val longDelta = distance(300f)
         assertTrue(shortDelta > 0f)
         assertEquals(shortDelta * 10f, longDelta, 0.0001f)
-        assertEquals(
-            shortDelta / 30f,
-            longDelta / 300f,
-            0.000001f,
-        )
+        assertEquals(shortDelta / 30f, longDelta / 300f, 0.000001f)
     }
 
 
     @Test
     fun fineTuneShuttleRateUsesActualSourceTimeVelocity() {
-        val short = rangeFineTuneShuttleRate(0.50f, 0f, 20f)
-        val long = rangeFineTuneShuttleRate(0.50f, 0f, 200f)
+        val short = shuttleRate(0.50f, 0f, 20f)
+        val long = shuttleRate(0.50f, 0f, 200f)
         assertTrue(short > 0f)
         assertEquals(short * 10f, long, 0.0001f)
-        assertEquals(-short, rangeFineTuneShuttleRate(-0.50f, 0f, 20f), 0.0001f)
-        assertTrue(rangeFineTuneShuttleRate(0.50f, -0.65f, 20f) > short)
-        assertTrue(rangeFineTuneShuttleRate(0.50f, 0.65f, 20f) < short)
+        assertEquals(-short, shuttleRate(-0.50f, 0f, 20f), 0.0001f)
+        assertTrue(shuttleRate(0.50f, -0.65f, 20f) > short)
+        assertTrue(shuttleRate(0.50f, 0.65f, 20f) < short)
 
-        val shortClipEdge = rangeFineTuneShuttleRate(1f, 0f, 20f)
-        val longClipEdge = rangeFineTuneShuttleRate(1f, 0f, 200f)
+        val shortClipEdge = shuttleRate(1f, 0f, 20f)
+        val longClipEdge = shuttleRate(1f, 0f, 200f)
         assertTrue(shortClipEdge in 1f..1.3f)
         assertTrue(shuttleAudibleSpeed(shortClipEdge) in 1f..1.03f)
         assertTrue(longClipEdge > 3f)
@@ -422,61 +414,81 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
 
     @Test
     fun fineAdjustAudioTargetTracksSelectedBoundaryAndHonorsBounds() {
-        val values = RangeEditValues(startSeconds = 10f, endSeconds = 30f)
-        assertEquals(10.25f, projectRangeFineSeekPosition(
-            position = FineSeekPosition(),
-            values = values,
-            target = RangeEditTarget.START,
-            pendingDeltaSeconds = 0.25f,
-            durationSeconds = 40f,
-        ).toFloat(), 0.0001f)
-        assertEquals(39.95f, projectRangeFineSeekPosition(
-            position = FineSeekPosition(),
-            values = values,
-            target = RangeEditTarget.START,
-            pendingDeltaSeconds = 100f,
-            durationSeconds = 40f,
-        ).toFloat(), 0.0001f)
-        assertEquals(0.05f, projectRangeFineSeekPosition(
-            position = FineSeekPosition(),
-            values = values,
-            target = RangeEditTarget.END,
-            pendingDeltaSeconds = -100f,
-            durationSeconds = 40f,
-        ).toFloat(), 0.0001f)
+        openRange(40.0)
+        setValues(10f, 30f)
+        fun project(end: Boolean, pending: Float): Float {
+            select(end)
+            val limits = homeRangeEndpointLimits(40.0, selectedEnd)
+            return NativeFineSeekPosition().project(endpoint(selectedEnd), pending, limits.start, limits.endInclusive).toFloat()
+        }
+        assertEquals(10.25f, project(false, 0.25f), 0.0001f)
+        assertEquals(39.95f, project(false, 100f), 0.0001f)
+        assertEquals(0.05f, project(true, -100f), 0.0001f)
     }
 
     @Test
     fun fineTunePuckKeepsLargeHitTargetAndSeparatesTapFromDrag() {
-        assertEquals(24f, RANGE_FINE_TUNE_PUCK_RADIUS_DP, 0f)
-        assertEquals(32f, RANGE_FINE_TUNE_PUCK_HIT_RADIUS_DP, 0f)
-        assertTrue(rangeFineTunePuckContains(100f, 100f, 100f, 100f, 32f))
-        assertTrue(rangeFineTunePuckContains(124f, 100f, 100f, 100f, 32f))
-        assertFalse(rangeFineTunePuckContains(133f, 100f, 100f, 100f, 32f))
-        assertFalse(rangeFineTuneMovementExceedsSlop(3f, 4f, 8f))
-        assertTrue(rangeFineTuneMovementExceedsSlop(7f, 7f, 8f))
+        fun frame(x: Float, moveX: Float = x, moveY: Float = 100f): FloatArray {
+            ReverbAndroidRuntime.ensureLoaded()
+            val handle = NativeFineSeekRust.create()
+            val result = FloatArray(64)
+            fun step(op: Int, px: Float, py: Float) = NativeFineSeekRust.step(handle, op, 200, 200, -1,
+                1f, 8f, 60f, false, true, 1L, px, py, 0L, result)
+            try {
+                step(0, 100f, 100f)
+                step(1, x, 100f)
+                if (moveX != x || moveY != 100f) step(2, moveX, moveY)
+                return result
+            } finally {
+                NativeFineSeekRust.close(handle)
+            }
+        }
+        val center = frame(100f)
+        assertEquals(24f, center[6], 0f)
+        assertEquals(32f, (center[2] - center[0]) / 2f, 0f)
+        fun inside(x: Float) = frame(x)[11] == 0f
+        assertTrue(inside(100f))
+        assertTrue(inside(124f))
+        assertFalse(inside(133f))
+        assertFalse(frame(100f, 103f, 104f)[11] != 0f)
+        assertTrue(frame(100f, 107f, 107f)[11] != 0f)
     }
 
     @Test
     fun fineTunePuckTracksTouchXWithoutVisualGain() {
-        val width = 200f
-        val travel = 80f
-        val pointerX = 142f
-        val pull = rangeFineTuneHorizontalTouchPull(pointerX, width, travel)
-        val puckX = width * 0.5f + pull * travel
-        assertEquals(pointerX, puckX, 0.0001f)
-
-        val beyondRight = rangeFineTuneHorizontalTouchPull(199f, width, travel)
-        val clampedPuckX = width * 0.5f + beyondRight * travel
-        assertTrue(clampedPuckX < 199f)
-        assertEquals(180f, clampedPuckX, 0.0001f)
+        ReverbAndroidRuntime.ensureLoaded()
+        val density = 20f / 34f // 10dp inset + 24dp radius leaves 80px of travel.
+        val handle = NativeFineSeekRust.create()
+        val frame = FloatArray(64)
+        fun step(op: Int, x: Float) = NativeFineSeekRust.step(handle, op, 200, 100, -1,
+            density, 8f, 60f, false, true, 1L, x, 50f, 0L, frame)
+        try {
+            step(0, 100f)
+            step(1, 100f)
+            for ((x, expectedCenter) in listOf(142f to 142f, 199f to 180f)) {
+                step(2, x)
+                val sample = FloatArray(4)
+                val pull = ((x - 100f) / 80f).coerceIn(-1f, 1f)
+                NativeFineSeekProbe.sampleHorizontal(200, 100, -1, density, pull, 0L, sample)
+                assertEquals(80f, sample[0], .0001f)
+                assertEquals(80f, sample[1], .0001f)
+                assertEquals(expectedCenter - 19f, sample[2], 0f) // 38px measured hit child
+                assertEquals(sample[2], frame[0], 0f)
+                assertEquals(expectedCenter, frame[4], .0001f)
+                assertEquals(1f, sample[3], .0001f)
+            }
+            assertTrue(frame[4] < 199f)
+        } finally {
+            NativeFineSeekRust.close(handle)
+        }
     }
 
     @Test
     fun fineTuneSeekGainIsSeparateFromPuckGeometry() {
-        assertEquals(0.5f, rangeFineTuneSeekPull(0.31f), 0.0001f)
-        assertEquals(1f, rangeFineTuneSeekPull(0.80f), 0f)
-        val vertical = rangeFineTuneVerticalDragPull(
+        // The transport saturates while the drawn puck continues tracking the pointer.
+        assertTrue(shuttleRate(.31f, 0f, 20f) < shuttleRate(.80f, 0f, 20f))
+        assertEquals(shuttleRate(1f, 0f, 20f), shuttleRate(.80f, 0f, 20f), 0f)
+        val vertical = verticalDrag(
             startRawVertical = 0f,
             dragDeltaY = 30f,
             verticalTravel = 40f * 2.35f,
@@ -487,25 +499,76 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
     @Test
     fun fineTuneVerticalForceFieldGetsStifferNearHorizontalEdges() {
         val rawY = 0.9f
-        val centerY = rangeFineTuneConstrainedY(rawY, 0f)
-        val edgeY = rangeFineTuneConstrainedY(rawY, 0.95f)
+        val centerY = puckOffsetY(rawY, 0f)
+        val edgeY = puckOffsetY(rawY, 0.95f)
         assertTrue(centerY > 0f)
         assertTrue(edgeY > 0f)
         assertTrue(edgeY < centerY)
-        assertTrue(rangeFineTuneConstrainedY(-rawY, 0.95f) < 0f)
+        assertTrue(puckOffsetY(-rawY, 0.95f) < 0f)
     }
 
     @Test
     fun fineTuneVerticalDragRemainsRelativeAndLowSensitivity() {
         assertEquals(
             -0.22f,
-            rangeFineTuneVerticalDragPull(-0.22f, 0f, 40f),
+            verticalDrag(-0.22f, 0f, 40f),
             0f,
         )
         assertEquals(
             -0.02f,
-            rangeFineTuneVerticalDragPull(-0.22f, 8f, 40f),
+            verticalDrag(-0.22f, 8f, 40f),
             0.0001f,
         )
+    }
+
+    private fun timelineRateAt(timelinePull: Float, rawY: Float) =
+        shuttleRate(timelinePull * .62f, rawY, 1f)
+
+    private fun shuttleRate(pull: Float, rawY: Float, duration: Float): Float {
+        ReverbAndroidRuntime.ensureLoaded()
+        return NativeFineSeekRateFixture(duration).use { puck ->
+            // Begin outside the puck even at zero X, with room to move in either direction.
+            puck.press(pull, anchorY = if (rawY > 0f) 12f else 108f)
+            assertEquals(releasedFineSeekDisplayDelta(pull, 0f, duration, 1f), puck.beginRates.single(), .00001f)
+            if (rawY != 0f) puck.move(pull, rawY)
+            puck.frame(1_000_000_000L)
+            puck.frame(1_020_000_000L)
+            val rate = puck.shuttleRates.single()
+            val vertical = releasedFineSeekConstrainedY(pull, rawY)
+            assertEquals(releasedFineSeekDisplayDelta(pull, vertical, duration, 1f), rate, .00001f)
+            rate
+        }
+    }
+
+    private fun puckOffsetY(rawY: Float, horizontal: Float): Float {
+        ReverbAndroidRuntime.ensureLoaded()
+        val geometry = FloatArray(7)
+        val sample = FloatArray(4)
+        NativeFineSeekProbe.geometry(200, 200, 88, 1f, 0f, 0f, geometry)
+        NativeFineSeekProbe.sampleHorizontal(200, 200, 88, 1f, 0f, 0L, sample)
+        val handle = NativeFineSeekRust.create()
+        try {
+            val frame = FloatArray(64)
+            fun step(op: Int, x: Float, y: Float) = NativeFineSeekRust.step(handle, op, 200, 200, 88,
+                1f, 8f, 20f, false, true, 1L, x, y, 0L, frame)
+            step(0, 100f, 100f)
+            step(1, 100f, 100f)
+            step(2, 100f + horizontal * sample[0], 100f + rawY * geometry[1] * 2.35f)
+            assertEquals(1f, frame[11], 0f)
+            return frame[5] - 100f
+        } finally {
+            NativeFineSeekRust.close(handle)
+        }
+    }
+
+    private fun verticalDrag(startRawVertical: Float, dragDeltaY: Float, verticalTravel: Float): Float {
+        ReverbAndroidRuntime.ensureLoaded()
+        // At a logical height of 148px, choose density so the inset and puck radius
+        // leave the requested vertical travel after the controller's 2.35 multiplier.
+        val density = (74f - verticalTravel / 2.35f) / 34f
+        val geometry = FloatArray(7)
+        NativeFineSeekProbe.geometry(200, 148, 148, density, startRawVertical, dragDeltaY, geometry)
+        assertEquals(verticalTravel, geometry[1] * 2.35f, 0.0001f)
+        return geometry[3]
     }
 }

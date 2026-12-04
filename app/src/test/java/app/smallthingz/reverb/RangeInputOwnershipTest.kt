@@ -1,6 +1,9 @@
 package app.smallthingz.reverb
 
+import android.view.Choreographer
 import android.view.MotionEvent
+import android.widget.FrameLayout
+import org.robolectric.util.ReflectionHelpers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,7 +11,8 @@ import org.junit.Test
 
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [35], application = android.app.Application::class,
-    shadows = [HomeClearServiceShadow::class], instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+    qualifiers = "mdpi", shadows = [HomeClearServiceShadow::class, OwnershipPreviewShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.TimelineAudioPreviewController"])
 class RangeInputOwnershipTest : HomeEndpointFixture() {
     private var time = 1L
     private var down = time
@@ -57,187 +61,304 @@ class RangeInputOwnershipTest : HomeEndpointFixture() {
         }
     }
 
+    private fun fine() = requireNotNull(screen.page().items.single { it.id == content().id + ".fine-seek" }.fineSeek)
+
+    private fun openPuckRange() {
+        openRange(276.0)
+        setValues(30f, 80f)
+        select(false)
+    }
+
+    private fun beginWheel() = requireNotNull(requireNotNull(wheel()).begin())
+
+    // At full horizontal pull on a 300 x 120 mdpi field, these vertical offsets
+    // give the indicated source rates for a 276-second clip. DOWN is at y = 0.
+    private val rate15_625 = 2.326626f
+    private val rate25 = -32.83481f
+    private val rate12_5 = 12.715572f
+    private val rate50 = -218.30614f
+    private val rate3_125 = 85.55123f
+
+    private inner class Puck(duration: Float = 276f) : NativeFineSeekClock, AutoCloseable {
+        private val root = activity.findViewById<FrameLayout>(android.R.id.content)
+        private val view = NativeFineSeekPuck(activity, this)
+        private var callback: Choreographer.FrameCallback? = null
+        private var nanos = 1L
+        val commits = mutableListOf<Float>()
+        val pending = mutableListOf<Float>()
+        val cancelledWithCurrentKey = mutableListOf<Boolean>()
+        val deniedWithCurrentKey = mutableListOf<Boolean>()
+        var finishes = 0
+        var taps = 0
+
+        init {
+            val home = fine()
+            root.addView(view, FrameLayout.LayoutParams(300, 120))
+            view.layout(0, 0, 300, 120)
+            view.bind(home.copy(durationSeconds = duration, toggle = { taps++; home.toggle() },
+                captureAdmission = {
+                    val admitted = home.captureAdmission()
+                    fun checkAdmission(): Boolean = admitted().also { allowed ->
+                        if (!allowed) deniedWithCurrentKey += fine().interactionKey === home.interactionKey
+                    }
+                    ::checkAdmission
+                }, begin = { rate ->
+                home.begin(rate)?.let { gesture ->
+                    object : NativeFineSeekGesture {
+                        override fun commit(deltaSeconds: Float, toleranceSeconds: Float): Boolean {
+                            commits += deltaSeconds
+                            return gesture.commit(deltaSeconds, toleranceSeconds)
+                        }
+                        override fun shuttle(rate: Float, pendingSeconds: Float): Boolean {
+                            pending += pendingSeconds
+                            return gesture.shuttle(rate, pendingSeconds)
+                        }
+                        override fun finish(): Boolean {
+                            finishes++
+                            return gesture.finish()
+                        }
+                        override fun cancel() {
+                            cancelledWithCurrentKey += fine().interactionKey === home.interactionKey
+                            gesture.cancel()
+                        }
+                    }
+                }
+            }), false)
+        }
+
+        override fun post(frame: Choreographer.FrameCallback) { callback = frame }
+        override fun remove(frame: Choreographer.FrameCallback) {
+            if (callback === frame) callback = null
+        }
+        fun frame(ms: Int) {
+            nanos += ms * 1_000_000L
+            val next = requireNotNull(callback)
+            callback = null
+            next.doFrame(nanos)
+        }
+        fun send(action: Int, x: Float = 299f, y: Float = 0f) {
+            val event = MotionEvent.obtain(1L, ++time, action, x, y, 0)
+            try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        fun start() {
+            send(MotionEvent.ACTION_DOWN)
+            frame(0)
+        }
+        fun pull(y: Float, reverse: Boolean = false) =
+            send(MotionEvent.ACTION_MOVE, if (reverse) 0f else 299f, y)
+        fun consumeMove() {
+            val handle = ReflectionHelpers.getField<Long>(view, "handle")
+            NativeFineSeekPhaseProbe.arm(handle, 0L)
+            try { send(MotionEvent.ACTION_MOVE, 151f, 60f) } finally { NativeFineSeekPhaseProbe.clear(handle) }
+        }
+        override fun close() {
+            try { view.close() } finally { root.removeView(view) }
+        }
+    }
+
     @Test
     fun nextPuckFrameAfterImmediateWheelTransactionCannotCommitOrShuttleWithoutPointerEvent() {
+        openPuckRange()
         for (changed in listOf(false, true)) {
-            var wheel = RangeDurationWheelInteraction()
-            var selectedStart = 30f
-            var newerPreviewPlaying = false
-            val retired = mutableListOf<Boolean>()
-            val commits = mutableListOf<Float>()
-            val shuttles = mutableListOf<Float>()
-            val puck = FineSeekInputSession(
-                createInputGesture = { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-                onCancel = { _, stillCurrent ->
-                    retired += stillCurrent
-                    if (stillCurrent) newerPreviewPlaying = false
-                },
-            )
-            assertTrue(puck.perform {})
-            assertTrue(puck.frame(0.25f, 16_000_000L, { commits += it }, { shuttles += it }))
-            assertTrue(commits.isEmpty())
-            assertEquals(listOf(0.25f), shuttles)
-
-            // The same native generic-scroll callback begins, optionally commits, and ends.
-            wheel = wheel.begin(RangeEditTarget.START)
-            if (changed) selectedStart = 55f
-            wheel = wheel.end()
-            newerPreviewPlaying = true
-            val wheelStart = selectedStart
-
-            assertFalse(puck.frame(
-                0.5f, 20_000_000L,
-                { delta -> selectedStart += delta; commits += delta },
-                { shuttles += it },
-            ))
-            assertFalse(puck.finishFineAdjust(
-                { delta -> selectedStart += delta; commits += delta },
-                { error("retired puck must not resume") },
-            ))
-            assertEquals(wheelStart, selectedStart, 0f)
-            assertTrue(commits.isEmpty())
-            assertEquals(listOf(0.25f), shuttles)
-            assertEquals(listOf(false), retired)
-            assertTrue(newerPreviewPlaying)
-
-            val fresh = FineSeekInputSession(
-                { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-                { _, _ -> error("fresh puck is admitted") },
-            )
-            assertTrue(fresh.frame(0.125f, 40_000_000L, { commits += it }, {}))
-            assertTrue(fresh.finishFineAdjust({ commits += it }, {}))
-            assertEquals(listOf(0.125f), commits) // No pending delta leaks from the retired puck.
+            select(false, 30.0)
+            Puck().use { old ->
+                old.start()
+                old.pull(rate15_625)
+                old.frame(16)
+                assertTrue(old.commits.isEmpty())
+                assertEquals(listOf(.25f), old.pending)
+                old.pull(rate25)
+                beginWheel().finish(if (changed) 25.0 else null)
+                val start = if (changed) 55f else 30f
+                fine().toggle()
+                assertTrue(fine().playing)
+                old.frame(20)
+                old.send(MotionEvent.ACTION_UP)
+                assertEquals(RangeEditValues(start, 80f), values())
+                assertTrue(old.commits.isEmpty())
+                assertEquals(listOf(.25f), old.pending)
+                assertEquals(listOf(false), old.cancelledWithCurrentKey)
+                assertEquals(0, old.finishes)
+                assertTrue(fine().playing)
+                fine().toggle()
+                Puck().use { fresh ->
+                    fresh.start()
+                    fresh.pull(rate3_125)
+                    fresh.frame(40)
+                    fresh.send(MotionEvent.ACTION_UP)
+                    assertEquals(listOf(.125f), fresh.commits)
+                    assertEquals(start + .125f, values().startSeconds, 0f)
+                }
+            }
         }
     }
 
     @Test
     fun puckReleaseAfterWheelTakeoverDiscardsPendingDeltaBeforeAnyNextFrame() {
-        for (completeWheel in listOf(false, true)) {
-            var wheel = RangeDurationWheelInteraction()
-            val retired = mutableListOf<Boolean>()
-            var commits = 0
-            val puck = FineSeekInputSession(
-                { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-                { _, stillCurrent -> retired += stillCurrent },
-            )
-            assertTrue(puck.frame(0.25f, 10_000_000L, { commits++ }, {}))
-            wheel = wheel.begin(RangeEditTarget.START)
-            if (completeWheel) wheel = wheel.end()
-
-            assertFalse(puck.finishFineAdjust({ commits++ }, { error("old release must not resume") }))
-            assertFalse(puck.perform { error("old pointer cannot restart fine adjustment") })
-            puck.cancel()
-            assertEquals(0, commits)
-            assertEquals(listOf(false), retired)
+        openPuckRange()
+        for (completeWheel in listOf(false, true)) Puck().use { old ->
+            old.start()
+            old.pull(rate25)
+            old.frame(10)
+            assertEquals(listOf(.25f), old.pending)
+            val wheel = beginWheel()
+            if (completeWheel) wheel.finish(null)
+            old.send(MotionEvent.ACTION_UP)
+            old.send(MotionEvent.ACTION_MOVE)
+            old.send(MotionEvent.ACTION_CANCEL)
+            assertEquals(listOf(false), old.cancelledWithCurrentKey)
+            assertEquals(0, old.finishes)
+            assertTrue(old.commits.isEmpty())
+            assertEquals(RangeEditValues(30f, 80f), values())
+            if (!completeWheel) wheel.finish(null)
         }
     }
 
     @Test
     fun normalPuckFramesCoalesceAndReleaseFlushesExactRemainderOnce() {
-        val wheel = RangeDurationWheelInteraction()
-        val commits = mutableListOf<Float>()
-        val shuttles = mutableListOf<Float>()
-        var ends = 0
-        val puck = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-            { _, _ -> error("normal gesture is not cancelled") },
-        )
-        assertTrue(puck.perform {})
-        assertTrue(puck.frame(0.25f, 16_000_000L, { commits += it }, { shuttles += it }))
-        assertTrue(puck.frame(0.5f, 20_000_000L, { commits += it }, { shuttles += it }))
-        assertTrue(puck.frame(-0.125f, 10_000_000L, { commits += it }, { shuttles += it }))
-        assertTrue(puck.finishFineAdjust({ commits += it }, { ends++ }))
-        assertFalse(puck.frame(100f, 40_000_000L, { commits += it }, { shuttles += it }))
-        assertFalse(puck.finishFineAdjust({ commits += it }, { ends++ }))
-        puck.cancel()
-
-        assertEquals(listOf(0.75f, -0.125f), commits)
-        assertEquals(listOf(0.25f, 0f, -0.125f), shuttles)
-        assertEquals(1, ends)
+        openPuckRange()
+        Puck().use { puck ->
+            puck.start()
+            puck.pull(rate15_625)
+            puck.frame(16)
+            puck.pull(rate25)
+            puck.frame(20)
+            puck.pull(rate12_5, reverse = true)
+            puck.frame(10)
+            assertEquals(listOf(.75f), puck.commits)
+            puck.send(MotionEvent.ACTION_UP)
+            puck.frame(40)
+            puck.send(MotionEvent.ACTION_UP)
+            puck.send(MotionEvent.ACTION_CANCEL)
+            assertEquals(listOf(.75f, -.125f), puck.commits)
+            assertEquals(listOf(.25f, 0f, -.125f), puck.pending)
+            assertEquals(1, puck.finishes)
+            assertTrue(puck.cancelledWithCurrentKey.isEmpty())
+            assertEquals(30.625f, values().startSeconds, 0f)
+        }
     }
 
     @Test
     fun readinessLossCancelsCurrentPuckOnceAndNeverFlushesOrResumes() {
-        var ready = true
-        val wheel = RangeDurationWheelInteraction()
-        val retired = mutableListOf<Boolean>()
-        val puck = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ ready }, { wheel }, onCancel) },
-            { _, stillCurrent -> retired += stillCurrent },
-        )
-        assertTrue(puck.frame(0.5f, 10_000_000L, { error("not due") }, {}))
-        ready = false
-
-        assertFalse(puck.frame(0.5f, 30_000_000L, { error("no cancelled commit") }, { error("no cancelled shuttle") }))
-        assertFalse(puck.finishFineAdjust({ error("no final delta") }, { error("no cancelled resume") }))
-        puck.cancel()
-        assertEquals(listOf(true), retired)
+        openPuckRange()
+        fine().toggle()
+        Puck().use { puck ->
+            puck.start()
+            puck.pull(rate50)
+            puck.frame(10)
+            assertEquals(listOf(.5f), puck.pending)
+            content().admitsInput = { false }
+            puck.frame(30)
+            puck.send(MotionEvent.ACTION_UP)
+            puck.send(MotionEvent.ACTION_CANCEL)
+            assertEquals(listOf(true), puck.cancelledWithCurrentKey)
+            assertEquals(0, puck.finishes)
+            assertTrue(puck.commits.isEmpty())
+            assertEquals(listOf(.5f), puck.pending)
+            assertFalse(fine().playing)
+            assertEquals(30f, values().startSeconds, 0f)
+        }
     }
 
     @Test
     fun heldPuckTapCannotPlayAfterWheelTransactionButFreshTapCan() {
-        var wheel = RangeDurationWheelInteraction()
-        var taps = 0
-        val retired = mutableListOf<Boolean>()
-        val oldTap = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-            { _, stillCurrent -> retired += stillCurrent },
-        )
-        assertTrue(oldTap.perform {})
-        wheel = wheel.begin(RangeEditTarget.END).end()
-
-        assertFalse(oldTap.finishPointerTap { taps++ })
-        assertEquals(listOf(false), retired)
-        val freshTap = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-            { _, _ -> error("fresh tap is admitted") },
-        )
-        assertTrue(freshTap.perform {})
-        assertTrue(freshTap.finishPointerTap { taps++ })
-        assertFalse(freshTap.finishPointerTap { taps++ })
-        assertEquals(1, taps)
+        openPuckRange()
+        select(true)
+        Puck().use { old ->
+            old.send(MotionEvent.ACTION_DOWN, 150f, 60f)
+            beginWheel().finish(null)
+            old.send(MotionEvent.ACTION_UP, 150f, 60f)
+            assertEquals(listOf(false), old.deniedWithCurrentKey)
+            assertEquals(0, old.taps)
+            assertFalse(fine().playing)
+        }
+        Puck().use { fresh ->
+            fresh.send(MotionEvent.ACTION_DOWN, 150f, 60f)
+            repeat(2) { fresh.send(MotionEvent.ACTION_UP, 150f, 60f) }
+            assertEquals(1, fresh.taps)
+            assertTrue(fine().playing)
+        }
     }
 
     @Test
     fun lateRetirementDoesNotTouchAnotherSessionsAccumulator() {
-        var wheel = RangeDurationWheelInteraction()
-        val old = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-            { _, stillCurrent -> assertFalse(stillCurrent) },
-        )
-        assertTrue(old.frame(20f, 10_000_000L, { error("not due") }, {}))
-        wheel = wheel.begin(RangeEditTarget.START).end()
-        val freshCommits = mutableListOf<Float>()
-        val fresh = FineSeekInputSession(
-            { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-            { _, _ -> error("fresh session must survive") },
-        )
-        assertTrue(fresh.frame(0.25f, 20_000_000L, { freshCommits += it }, {}))
-        old.cancel()
-        assertFalse(old.finishFineAdjust({ error("old final delta") }, { error("old end") }))
-        assertTrue(fresh.frame(0.5f, 20_000_000L, { freshCommits += it }, {}))
-        assertTrue(fresh.finishFineAdjust({ freshCommits += it }, {}))
-        assertEquals(listOf(0.75f), freshCommits)
+        openPuckRange()
+        Puck(276f * 80).use { old ->
+            old.start()
+            old.pull(rate25)
+            old.frame(10)
+            assertEquals(listOf(20f), old.pending)
+            beginWheel().finish(null)
+            Puck().use { fresh ->
+                fresh.start()
+                fresh.pull(rate12_5)
+                fresh.frame(20)
+                assertEquals(listOf(.25f), fresh.pending)
+                old.send(MotionEvent.ACTION_CANCEL)
+                old.send(MotionEvent.ACTION_UP)
+                assertEquals(listOf(false), old.cancelledWithCurrentKey)
+                assertTrue(old.commits.isEmpty())
+                assertEquals(0, old.finishes)
+                fresh.pull(rate25)
+                fresh.frame(20)
+                fresh.send(MotionEvent.ACTION_UP)
+                assertEquals(listOf(.75f), fresh.commits)
+                assertEquals(30.75f, values().startSeconds, 0f)
+                assertEquals(1, fresh.finishes)
+            }
+        }
     }
 
     @Test
     fun pointerTapUsesLiveSquareBoundsAndCannotRecoverAfterLeavingOrConsumption() {
-        assertTrue(fineSeekPointerTapInsideBounds(31f, 31f, 0f, 0f, 32f))
-        assertFalse(rangeFineTunePuckContains(31f, 31f, 0f, 0f, 32f))
-        assertTrue(fineSeekPointerTapInsideBounds(31f, 0f, 0f, 0f, 32f))
-        assertFalse(fineSeekPointerTapInsideBounds(31f, 0f, -2f, 0f, 32f))
-        for (consumed in listOf(false, true)) {
-            val wheel = RangeDurationWheelInteraction()
-            var taps = 0
-            val tap = FineSeekInputSession(
-                { onCancel -> RangeInputGesture({ true }, { wheel }, onCancel) },
-                { _, _ -> error("only tap eligibility is cancelled") },
-            )
-            assertTrue(tap.perform {})
-            tap.observePointerTap(insideBounds = consumed, consumed = consumed)
-            tap.observePointerTap(insideBounds = true, consumed = false)
-            assertTrue(tap.finishPointerTap { taps++ })
-            assertEquals(0, taps)
+        // At mdpi the hit radius is 32 px. Keep the finger in field coordinates
+        // while reducing the width by four pixels to move the center left by two.
+        ReverbAndroidRuntime.ensureLoaded()
+        fun nativeOutcome(width: Int, downX: Float, downY: Float, upX: Float, upY: Float): Pair<Boolean, Boolean> {
+            val handle = NativeFineSeekRust.create()
+            val packet = FloatArray(64)
+            fun step(op: Int, x: Float, y: Float) = NativeFineSeekRust.step(handle, op, width, 120, -1,
+                1f, 8f, 276f, false, true, 1L, x, y, 0L, packet)
+            try {
+                step(0, 0f, 0f)
+                step(1, downX, downY)
+                val draggingAtDown = packet[11] != 0f
+                step(3, upX, upY)
+                val toggled = (0 until packet[43].toInt()).any { packet[44 + 3 * it] == 6f }
+                return draggingAtDown to toggled
+            } finally {
+                NativeFineSeekRust.close(handle)
+            }
         }
+        // A release at (+31, +31) qualifies as a tap. A down there starts a drag.
+        assertEquals(false to true, nativeOutcome(300, 150f, 60f, 181f, 91f))
+        assertEquals(true to false, nativeOutcome(300, 181f, 91f, 181f, 91f))
+        // The same release at (+31, 0) misses once the center moves from 150 to 148.
+        assertEquals(false to true, nativeOutcome(300, 150f, 60f, 181f, 60f))
+        assertEquals(false to false, nativeOutcome(296, 150f, 60f, 181f, 60f))
+        openPuckRange()
+        for (consumed in listOf(false, true)) Puck().use { puck ->
+            val x = if (consumed) 150f else 181f
+            puck.send(MotionEvent.ACTION_DOWN, x, 60f)
+            if (consumed) puck.consumeMove() else puck.send(MotionEvent.ACTION_MOVE, 183f, 60f)
+            puck.send(MotionEvent.ACTION_MOVE, x, 60f)
+            puck.send(MotionEvent.ACTION_UP, x, 60f)
+            assertEquals(0, puck.taps)
+            assertTrue(puck.cancelledWithCurrentKey.isEmpty())
+            assertEquals(0, puck.finishes)
+            assertFalse(fine().playing)
+        }
+    }
+}
+
+@org.robolectric.annotation.Implements(TimelineAudioPreviewController::class, isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+internal class OwnershipPreviewShadow {
+    @org.robolectric.annotation.Implementation
+    fun play(snapshot: ReverbService.TimelineSnapshot, fromSeconds: Double, untilSeconds: Double,
+             onProgress: ((Double) -> Unit)?, onStarted: () -> Unit, onFinished: () -> Unit,
+             onError: (Throwable) -> Unit, onClockSample: ((PreviewPlaybackSample) -> Unit)?): Boolean {
+        onStarted()
+        return true
     }
 }

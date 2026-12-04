@@ -30,6 +30,7 @@ internal class NativeHomeRangeInput(
     private val paintRange: (Double, Double) -> Unit,
     private val commit: (Double, Double) -> Unit,
     private val targetSelected: (Boolean) -> Unit = {},
+    private val menuAdmitted: () -> Boolean = { false },
 ) : AutoCloseable {
     var start = 0.0
         private set
@@ -174,6 +175,29 @@ internal class NativeHomeRangeInput(
         return true
     }
 
+    val editingEnd: Boolean get() = !startActive
+
+    fun editEndpoint(editingEnd: Boolean, requested: Double?, menu: Boolean): Boolean {
+        val ready = if (menu) menuAdmitted else admitted
+        if (requested != null && !requested.isFinite() || !ready()) return false
+        cancel()
+        begin()
+        if (!ready()) return false
+        setEditingEnd(editingEnd)
+        if (requested == null) {
+            targetSelected(editingEnd)
+            return true
+        }
+        val (lower, upper) = homeRangeMovedEndpoints(duration, editingEnd, requested, start, end)
+        if (!homeRangeEndpointsValid(duration, lower, upper)) return false
+        targetSelected(editingEnd)
+        if (!ready()) return false
+        if (lower != start || upper != end) update(lower, upper)
+        commit(lower, upper)
+        view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
+        return true
+    }
+
     private fun adjust(value: Double, relative: Boolean = false): Boolean {
         if (!value.isFinite() || !admitted()) return false
         if (pointer >= 0) cancel()
@@ -224,9 +248,23 @@ internal class NativeHomeRangeInput(
         return true
     }
 
-    private fun position(x: Float) = (x / view.width).coerceIn(0f, 1f).toDouble() * duration
+    var waveformPosition: ((Float) -> Double)? = null
+    private fun position(x: Float) = waveformPosition?.invoke(x)
+        ?: ((x / view.width).coerceIn(0f, 1f).toDouble() * duration)
 
-    private fun touch(event: MotionEvent): Boolean {
+    fun endpointTouch(endpoint: View, editingEnd: Boolean, event: MotionEvent): Boolean {
+        if (!endpoint.isEnabled || !endpoint.isShown || endpoint.parent == null || endpoint.parent !== view.parent) {
+            cancel()
+            return false
+        }
+        val local = MotionEvent.obtain(event)
+        return try {
+            local.offsetLocation((endpoint.left - view.left).toFloat(), (endpoint.top - view.top).toFloat())
+            touch(local, editingEnd)
+        } finally { local.recycle() }
+    }
+
+    private fun touch(event: MotionEvent, endpointEnd: Boolean? = null): Boolean {
         if (!view.isEnabled || !admitted() || view.width <= 0 || event.flags and MotionEvent.FLAG_CANCELED != 0) {
             cancel()
             return true
@@ -241,7 +279,8 @@ internal class NativeHomeRangeInput(
                 val x = event.x
                 val startDistance = abs(x - start / duration * view.width)
                 val endDistance = abs(x - end / duration * view.width)
-                if (min(startDistance, endDistance) <= 24 * density && startDistance != endDistance)
+                if (endpointEnd != null) select(!endpointEnd)
+                else if (min(startDistance, endDistance) <= 24 * density && startDistance != endDistance)
                     select(startDistance < endDistance)
                 if (!admitted()) return true
                 pointer = event.getPointerId(0)
@@ -258,6 +297,13 @@ internal class NativeHomeRangeInput(
                 val x = event.getX(i)
                 val dx = abs(x - downX)
                 val dy = abs(event.getY(i) - downY)
+                fun requestedPosition(): Double {
+                    if (endpointEnd == null) return position(x)
+                    val origin = if (endpointEnd) originalEnd else originalStart
+                    val width = (view as? NativeLibraryRangeView)?.let(::nativeHomeTimelineControls)
+                        ?.timelineWidthPixels() ?: view.width.toFloat()
+                    return origin + (x - downX) / width * duration
+                }
                 if (!dragging && dy > slop && dy > dx ||
                     mouse && event.actionMasked == MotionEvent.ACTION_MOVE && event.buttonState != MotionEvent.BUTTON_PRIMARY) {
                     cancel()
@@ -268,11 +314,12 @@ internal class NativeHomeRangeInput(
                     view.parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    move(position(x))
+                    val editing = endpointEnd == null || dragging
+                    if (editing) move(requestedPosition())
                     finish()
-                    if (admitted()) commit(start, end)
+                    if (editing && admitted()) commit(start, end)
                     view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
-                } else if (dragging && move(position(x))) {
+                } else if (dragging && move(requestedPosition())) {
                     val elapsed = (event.eventTime - lastTime).coerceAtLeast(1L)
                     preview(active, ((active - lastPosition) * 1000 / elapsed).toFloat())
                     lastTime = event.eventTime

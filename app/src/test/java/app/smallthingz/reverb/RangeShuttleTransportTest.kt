@@ -3,6 +3,8 @@ package app.smallthingz.reverb
 import android.app.Application
 import android.media.AudioTrack
 import android.os.Looper
+import android.widget.FrameLayout
+import androidx.lifecycle.lifecycleScope
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -11,14 +13,14 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
@@ -26,22 +28,25 @@ import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowAudioTrack
+import org.robolectric.util.ReflectionHelpers
 
-/** Real editor -> controller -> AudioTrack API; only the platform sink is simulated. */
+/** Drive the native Home gesture and the Library prepared WAV transport through AudioTrack. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class,
-    shadows = [JournalHostIoShadow::class, RangeTransportTrackShadow::class])
+    shadows = [JournalHostIoShadow::class, RangeTransportTrackShadow::class, HomeClearServiceShadow::class,
+        RangeMathLoaderShadow::class, RangeMathRasterShadow::class, InlineRangeLayersShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.ReverbAndroidRuntime",
+        "app.smallthingz.reverb.NativeLibraryRaster", "app.smallthingz.reverb.RangeLayers"])
 @LooperMode(LooperMode.Mode.PAUSED)
-class RangeShuttleTransportTest {
-    private val additionalControllers = mutableListOf<Pair<TimelineAudioPreviewController, CopyOnWriteArrayList<Throwable>>>()
+class RangeShuttleTransportTest : RangeShuttleHomeFixture() {
 
     @Test fun observationsTagPositiveThenZeroCountersWithNewTransportEpoch() =
-        fixture(RangeEditTarget.START) { state ->
-            state.beginFineAdjust(1f)
+        homeFixture(editEnd = false) { state ->
+            val gesture = begin(1f)
             reached(RangeTransportTrackShadow.oldWriteEntered)
             RangeTransportTrackShadow.allowOldWrite.countDown()
             assertTrue(RangeTransportTrackShadow.played.tryAcquire(5, TimeUnit.SECONDS))
-            val preview = controller(state)
+            val preview = audio(state)
             fun observeWhen(predicate: (PreviewTrackObservation) -> Boolean): PreviewTrackObservation {
                 val deadline = HostTestDeadline(5_000)
                 while (deadline.hasTimeLeft()) {
@@ -68,27 +73,28 @@ class RangeShuttleTransportTest {
             assertEquals(empty.transportEpoch, resumed.transportEpoch)
             assertTrue(resumed.acceptedWriteFrames >= resumed.playbackHeadFrames)
             assertEquals(1, RangeTransportTrackShadow.tracks.size)
-            state.endFineAdjust()
+            assertTrue(gesture.finish())
         }
 
     @Test fun movingStartForwardReusesTrackAndFlushesLateOldWriteBeforeNewSelectionPlays() =
-        contractingGesture(RangeEditTarget.START, 1f)
+        contractingGesture(editEnd = false, rate = 1f)
 
     @Test fun movingEndBackwardReusesTrackAndDiscardsOldReverseTailBeforeNewSelectionPlays() =
-        contractingGesture(RangeEditTarget.END, -1f)
+        contractingGesture(editEnd = true, rate = -1f)
 
-    private fun contractingGesture(target: RangeEditTarget, rate: Float) = fixture(target) { state ->
-        state.selectTarget(target)
-        state.beginFineAdjust(rate)
+    private fun contractingGesture(editEnd: Boolean, rate: Float) = homeFixture(editEnd) {
+        val endpoint = if (editEnd) "range.end" else "range.start"
+        screen.action(endpoint, if (editEnd) "1.0" else "0.0")
+        val gesture = begin(rate)
         reached(RangeTransportTrackShadow.oldWriteEntered)
         val track = RangeTransportTrackShadow.tracks.single()
         assertEquals(96_000, track.platformTrack.sampleRate)
         repeat(40) {
-            state.fineAdjust(rate * .01f)
-            state.updateFineAdjustShuttle(rate)
+            assertTrue(gesture.commit(rate * .01f, 0f))
+            assertTrue(gesture.shuttle(rate, 0f))
         }
-        assertEquals(if (target == RangeEditTarget.START) .4f else .6f,
-            state.targetSeconds(target), .00001f)
+        assertEquals(if (editEnd) .6f else .4f,
+            screen.page().items.single { it.id == endpoint }.value.toFloat(), .00001f)
         reached(RangeTransportTrackShadow.paused)
         assertTrue(track.playedQueues.isEmpty())
         RangeTransportTrackShadow.allowOldWrite.countDown()
@@ -103,69 +109,152 @@ class RangeShuttleTransportTest {
         assertTrue(track.events.indexOf("flush") < track.events.indexOf("play"))
 
         // Exercise another contraction after reset/playing, not only the coalesced startup.
-        state.fineAdjust(rate * .02f)
-        state.updateFineAdjustShuttle(rate)
+        assertTrue(gesture.commit(rate * .02f, 0f))
+        assertTrue(gesture.shuttle(rate, 0f))
         assertTrue("A second reset must re-prime", RangeTransportTrackShadow.played.tryAcquire(5, TimeUnit.SECONDS))
         assertSame(track, RangeTransportTrackShadow.tracks.single())
         assertEquals(2, track.flushes)
         assertBoundedPcm(track.playedQueues.last())
-        state.endFineAdjust()
+        assertTrue(gesture.finish())
     }
 
     @Test fun cancellationWhileResetWaitsForOldWriteNeverReprimesOrResumes() {
-        for (cancel in listOf<(RangeExportEditorState) -> Unit>(
-            { it.endFineAdjust() }, { it.pausePreview() }, { it.setPlaybackAllowed(false) }, { it.close() },
-        )) fixture(RangeEditTarget.START) { state ->
-            state.beginFineAdjust(1f)
+        for (loss in listOf("gesture end", "pause", "lifecycle", "close")) homeFixture(editEnd = false) { state ->
+            val gesture = begin(1f)
             reached(RangeTransportTrackShadow.oldWriteEntered)
-            state.fineAdjust(.4f)
-            state.updateFineAdjustShuttle(1f)
+            assertTrue(gesture.commit(.4f, 0f))
+            assertTrue(gesture.shuttle(1f, 0f))
             reached(RangeTransportTrackShadow.paused)
-            cancel(state)
-            RangeTransportTrackShadow.allowOldWrite.countDown()
-            state.updateFineAdjustShuttle(1f)
-            state.close()
-            assertTrue(PreviewFixtureCleanup().stopWorkers(controller(state)))
-            assertFalse(state.isPlaying)
-            assertEquals(1, RangeTransportTrackShadow.tracks.size)
-            assertTrue(RangeTransportTrackShadow.tracks.single().playedQueues.isEmpty())
+            when (loss) {
+                "gesture end" -> assertTrue(gesture.finish())
+                "pause" -> state.pause()
+                "lifecycle" -> controller.pause()
+                "close" -> screen.action("draft.cancel", "")
+            }
+            try {
+                RangeTransportTrackShadow.allowOldWrite.countDown()
+                gesture.shuttle(1f, 0f)
+                screen.stop()
+                assertTrue(PreviewFixtureCleanup().stopWorkers(audio(state)))
+                assertFalse(state.playing)
+                assertEquals(1, RangeTransportTrackShadow.tracks.size)
+                assertTrue(RangeTransportTrackShadow.tracks.single().playedQueues.isEmpty())
+            } finally { if (loss == "lifecycle") controller.resume() }
         }
     }
 
     @Test fun directionReversalStillRetiresPhysicalOwnerAndNeverPlaysItsLateWrite() =
-        fixture(RangeEditTarget.START) { state ->
-            state.beginFineAdjust(1f)
+        homeFixture(editEnd = false) {
+            val gesture = begin(1f)
             reached(RangeTransportTrackShadow.oldWriteEntered)
-            controller(state).updateShuttle(.5, -1f, 0.0, 1.0)
+            assertTrue(gesture.shuttle(-1f, .5f))
             reached(RangeTransportTrackShadow.paused)
             RangeTransportTrackShadow.allowOldWrite.countDown()
             assertTrue(RangeTransportTrackShadow.played.tryAcquire(5, TimeUnit.SECONDS))
             assertEquals(2, RangeTransportTrackShadow.tracks.size)
             assertTrue(RangeTransportTrackShadow.tracks.first().playedQueues.isEmpty())
-            state.endFineAdjust()
+            assertTrue(gesture.finish())
         }
 
-    @Test fun trimContractionResetFailureRecoversSameGestureExactlyOnce() =
+    @Test fun trimContractionResetFailureRecoversSameGestureExactlyOnce() {
         resetFailureRecovery("current")
+        recoverMountedTrimPreview()
+        rejectedLibraryHandoff(cancelled = false)
+    }
 
-    @Test fun cancellationAfterResetFailurePostsRecoverySuppressesItsDelivery() =
+    @Test fun cancellationAfterResetFailurePostsRecoverySuppressesItsDelivery() {
         resetFailureRecovery("cancel-after-post")
+        rejectedLibraryHandoff(cancelled = true)
+    }
 
     @Test fun reversalDuringResetFailureCannotRecoverTheReplacedGesture() =
         resetFailureRecovery("reverse-before-failure")
 
+    private fun recoverMountedTrimPreview() {
+        val failure = IllegalStateException("trim flush failed")
+        libraryFixture(expectedResetFailure = failure) { range, owner ->
+            RangeTransportTrackShadow.allowOldWrite.countDown()
+            range.togglePreview()
+            assertTrue(RangeTransportTrackShadow.played.tryAcquire(5, TimeUnit.SECONDS))
+            // Keep the ordinary preview's completion queued. The trim gesture takes
+            // over an audible preview and therefore has a real obligation to resume.
+            assertTrue(range.previewPlaying)
+            val gesture = checkNotNull(range.beginFineSeek(1f) { true })
+            awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
+            val shuttle = RangeTransportTrackShadow.tracks.last()
+            assertFalse(range.previewPlaying)
+            RangeTransportTrackShadow.resetFailure = failure
+            RangeTransportTrackShadow.failureAt = "flush"
+            assertTrue(gesture.commit(.3f, 0f))
+            assertEquals(400, range.start)
+            assertTrue(gesture.shuttle(1f, 0f))
+            reached(RangeTransportTrackShadow.failureEntered)
+            RangeTransportTrackShadow.allowFailure.countDown()
+            awaitWorker(owner)
+            assertTrue(range.gestureActive)
+            awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 2 }
+            assertFalse(range.gestureActive)
+            assertFalse(gesture.finish())
+            main.idle()
+            assertEquals(3, RangeTransportTrackShadow.tracks.size)
+            assertEquals(1, shuttle.playedQueues.size)
+            assertEquals(1, RangeTransportTrackShadow.tracks.last().playedQueues.size)
+        }
+    }
+
+    /** Fail the real trim owner's main-thread handoff after the worker has primed PCM.
+     * A callback exception retires the gesture through Library recovery. Cancellation
+     * belongs to the input owner and must not synthesize that recovery callback. */
+    private fun rejectedLibraryHandoff(cancelled: Boolean) = libraryFixture { range, owner ->
+        val input = Job()
+        var failHandoff = false
+        var attempted = 0
+        var handoffLooper: Looper? = null
+        var primed = false
+        try {
+            val gesture = checkNotNull(range.beginFineSeek(1f) {
+                if (failHandoff) {
+                    failHandoff = false
+                    attempted++
+                    primed = RangeTransportTrackShadow.tracks.single().queuedPcm().isNotEmpty()
+                    handoffLooper = Looper.myLooper()
+                    input.ensureActive()
+                    throw IllegalStateException("Library handoff rejected")
+                }
+                true
+            })
+            reached(RangeTransportTrackShadow.oldWriteEntered)
+            val track = RangeTransportTrackShadow.tracks.single()
+            if (cancelled) input.cancel()
+            failHandoff = true
+            RangeTransportTrackShadow.allowOldWrite.countDown()
+            awaitMainCondition { attempted == 1 }
+            awaitWorker(owner)
+            main.idle()
+            assertEquals(1, attempted)
+            assertSame(Looper.getMainLooper(), handoffLooper)
+            assertTrue(primed)
+            assertTrue("Rejected handoff must stay silent", track.playedQueues.isEmpty())
+            assertEquals("Only the failed handoff should run Library recovery", cancelled, range.gestureActive)
+            gesture.cancel()
+            main.idle()
+            assertFalse(range.gestureActive)
+            assertFalse(range.previewPlaying)
+            assertEquals(1, attempted)
+        } finally { input.cancel() }
+    }
+
     private fun resetFailureRecovery(interruption: String) {
         for (stage in listOf("pause", "flush")) {
             val failure = IllegalStateException("injected reset $stage failure")
-            fixture(RangeEditTarget.START, expectedResetFailure = failure) { state ->
-                val owner = controller(state)
-                val recording = trimRecording()
+            libraryFixture(expectedResetFailure = failure) { range, owner ->
+                val recording = range.row
                 var started = 0
                 var recovered = 0
                 RangeTransportTrackShadow.allowOldWrite.countDown()
                 // Null ordinaryAuthority is the real Library trim route. Its callback is
                 // still required when an already-audible, resume-intending trim fails.
-                owner.startRecordingShuttle(RuntimeEnvironment.getApplication(), recording,
+                owner.startRecordingShuttle(activity, recording,
                     atSeconds = .1, rate = 1f, fromSeconds = .1, untilSeconds = .9,
                     onStarted = { started++ }, onFailureAfterStart = { recovered++ })
                 awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
@@ -187,9 +276,7 @@ class RangeShuttleTransportTest {
                 }
                 // The worker posts recovery before exiting. Keep main paused until the
                 // barrier, so cancellation-after-post deterministically wins delivery.
-                val worker = TimelineAudioPreviewController::class.java.getDeclaredField("executor")
-                    .apply { isAccessible = true }.get(owner) as ExecutorService
-                worker.submit {}.get(5, TimeUnit.SECONDS)
+                awaitWorker(owner)
                 if (interruption == "cancel-after-post") owner.stop()
                 shadowOf(Looper.getMainLooper()).idle()
                 assertEquals(if (interruption == "current") 1 else 0, recovered)
@@ -201,93 +288,63 @@ class RangeShuttleTransportTest {
     }
 
     @Test fun delayedNonunityResetPrimesStaleCommandOnSameTrackWithoutRepeatingHandoff() =
-        fixture(RangeEditTarget.START) { _ ->
-            val now = AtomicLong(0L)
-            val cleanup = PreviewFixtureCleanup()
-            val failures = CopyOnWriteArrayList<Throwable>()
-            val owner = TimelineAudioPreviewController(
-                onTrackReleaseFailure = { failures += it }, shuttleNowNanos = now::get)
-                .also { additionalControllers += it to failures }
+        withClockedLibrary { range, owner, now ->
             var started = 0
-            try {
-                RangeTransportTrackShadow.allowOldWrite.countDown()
-                owner.startRecordingShuttle(RuntimeEnvironment.getApplication(), trimRecording(sentinelPrefix = true),
-                    atSeconds = .1, rate = 2f, fromSeconds = .1, untilSeconds = .9,
-                    onStarted = { started++ }, onFailureAfterStart = { fail("Unexpected shuttle recovery") },
-                    onSourceCloseFailure = { failures += it })
-                awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
-                assertEquals(1, started)
-                val track = RangeTransportTrackShadow.tracks.single()
-                assertExcludedSentinel(track.playedQueues.single())
-                RangeTransportTrackShadow.holdNextFlush = true
-                owner.updateShuttle(.4, 2f, .4, .9)
-                reached(RangeTransportTrackShadow.flushEntered)
-                // Command and clock are aligned: publication was at zero; the native
-                // reset is held until it is well past the 24 ms projection window.
-                now.set(100_000_000L)
-                RangeTransportTrackShadow.allowFlush.countDown()
-                awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 2 }
-                assertSame(track, RangeTransportTrackShadow.tracks.single())
-                assertEquals(1, track.flushes)
-                assertEquals("Re-prime must not repeat Library handoff", 1, started)
-                assertBoundedPcm(track.playedQueues.last())
-            } catch (error: Throwable) {
-                cleanup.record(error)
-            } finally {
-                RangeTransportTrackShadow.allowFlush.countDown()
-                // The outer fixture owns this controller through worker termination.
-            }
-            cleanup.throwIfFailed()
+            RangeTransportTrackShadow.allowOldWrite.countDown()
+            owner.startRecordingShuttle(activity, range.row,
+                atSeconds = .1, rate = 2f, fromSeconds = .1, untilSeconds = .9,
+                onStarted = { started++ }, onFailureAfterStart = { fail("Unexpected shuttle recovery") })
+            awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
+            assertEquals(1, started)
+            val track = RangeTransportTrackShadow.tracks.single()
+            assertExcludedSentinel(track.playedQueues.single())
+            RangeTransportTrackShadow.holdNextFlush = true
+            owner.updateShuttle(.4, 2f, .4, .9)
+            reached(RangeTransportTrackShadow.flushEntered)
+            // Command and clock are aligned: publication was at zero; the native
+            // reset is held until it is well past the 24 ms projection window.
+            now.set(100_000_000L)
+            RangeTransportTrackShadow.allowFlush.countDown()
+            awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 2 }
+            assertSame(track, RangeTransportTrackShadow.tracks.single())
+            assertEquals(1, track.flushes)
+            assertEquals("Re-prime must not repeat Library handoff", 1, started)
+            assertBoundedPcm(track.playedQueues.last())
         }
 
     @Test fun staleNonunityReprimeRejectsPendingOldHandoffAndDeliversReplacementOnce() =
-        fixture(RangeEditTarget.START) { _ ->
-            val now = AtomicLong(0L)
-            val cleanup = PreviewFixtureCleanup()
-            val failures = CopyOnWriteArrayList<Throwable>()
-            val owner = TimelineAudioPreviewController(
-                onTrackReleaseFailure = { failures += it }, shuttleNowNanos = now::get)
-                .also { additionalControllers += it to failures }
+        withClockedLibrary { range, owner, now ->
             var started = 0
-            try {
-                val main = shadowOf(Looper.getMainLooper())
-                main.idle() // No unrelated due main work can stand in for the handoff below.
-                RangeTransportTrackShadow.allowOldWrite.countDown()
-                owner.startRecordingShuttle(RuntimeEnvironment.getApplication(), trimRecording(sentinelPrefix = true),
-                    atSeconds = .1, rate = 2f, fromSeconds = .1, untilSeconds = .9,
-                    onStarted = { started++ }, onFailureAfterStart = { fail("Unexpected shuttle recovery") },
-                    onSourceCloseFailure = { failures += it })
-                val deadline = HostTestDeadline(5_000)
-                while (main.isIdle && deadline.hasTimeLeft()) Thread.sleep(1L)
-                assertFalse("Initial handoff must be queued without main dispatch", main.isIdle)
-                assertEquals(0, started)
-                val track = RangeTransportTrackShadow.tracks.single()
-                assertTrue(track.playedQueues.isEmpty())
-                assertExcludedSentinel(track.queuedPcm())
-                RangeTransportTrackShadow.holdNextFlush = true
-                owner.updateShuttle(.4, 2f, .4, .9)
-                reached(RangeTransportTrackShadow.flushEntered)
-                now.set(100_000_000L)
-                RangeTransportTrackShadow.allowFlush.countDown()
-                // FIFO main delivery: the first task is still the initial handoff. It
-                // must reject its old epoch even if a replacement callback is now queued.
-                main.runOneTask()
-                assertEquals("Old queued handoff must not act", 0, started)
-                assertTrue("Old primed PCM must never play", track.playedQueues.isEmpty())
-                awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
-                assertSame(track, RangeTransportTrackShadow.tracks.single())
-                assertEquals(1, track.flushes)
-                assertEquals(1, started)
-                assertBoundedPcm(track.playedQueues.single())
-                main.idle()
-                assertEquals("Only the replacement may hand off", 1, started)
-            } catch (error: Throwable) {
-                cleanup.record(error)
-            } finally {
-                RangeTransportTrackShadow.allowFlush.countDown()
-                // The outer fixture owns this controller through worker termination.
-            }
-            cleanup.throwIfFailed()
+            owner.startRecordingShuttle(activity, range.row,
+                atSeconds = .1, rate = 2f, fromSeconds = .1, untilSeconds = .9,
+                onStarted = { started++ }, onFailureAfterStart = { fail("Unexpected shuttle recovery") })
+            reached(RangeTransportTrackShadow.oldWriteEntered)
+            main.idle() // Drain unrelated work while the first write is still held.
+            RangeTransportTrackShadow.allowOldWrite.countDown()
+            val deadline = HostTestDeadline(5_000)
+            while (main.isIdle && deadline.hasTimeLeft()) Thread.sleep(1L)
+            assertFalse("Initial handoff must be queued without main dispatch", main.isIdle)
+            assertEquals(0, started)
+            val track = RangeTransportTrackShadow.tracks.single()
+            assertTrue(track.playedQueues.isEmpty())
+            assertExcludedSentinel(track.queuedPcm())
+            RangeTransportTrackShadow.holdNextFlush = true
+            owner.updateShuttle(.4, 2f, .4, .9)
+            reached(RangeTransportTrackShadow.flushEntered)
+            now.set(100_000_000L)
+            RangeTransportTrackShadow.allowFlush.countDown()
+            // FIFO main delivery: the first task is still the initial handoff. It
+            // must reject its old epoch even if a replacement callback is now queued.
+            main.runOneTask()
+            assertEquals("Old queued handoff must not act", 0, started)
+            assertTrue("Old primed PCM must never play", track.playedQueues.isEmpty())
+            awaitMainCondition { RangeTransportTrackShadow.played.availablePermits() == 1 }
+            assertSame(track, RangeTransportTrackShadow.tracks.single())
+            assertEquals(1, track.flushes)
+            assertEquals(1, started)
+            assertBoundedPcm(track.playedQueues.single())
+            main.idle()
+            assertEquals("Only the replacement may hand off", 1, started)
         }
 
     private fun assertExcludedSentinel(bytes: ByteArray) {
@@ -344,73 +401,99 @@ class RangeShuttleTransportTest {
 
     private fun reached(latch: CountDownLatch) = assertTrue(latch.await(5, TimeUnit.SECONDS))
 
-    private fun controller(state: RangeExportEditorState) = RangeExportEditorState::class.java
-        .getDeclaredField("previewController").apply { isAccessible = true }.get(state) as TimelineAudioPreviewController
+    private fun withClockedLibrary(test: (NativeLibraryRange, TimelineAudioPreviewController, AtomicLong) -> Unit) {
+        val now = AtomicLong()
+        libraryFixture(sentinelPrefix = true) { range, owner ->
+            // Control only elapsed transport time. The range keeps its own prepared reader and controller.
+            ReflectionHelpers.setField(owner, "shuttleNowNanos", now::get)
+            test(range, owner, now)
+        }
+    }
 
-    private fun fixture(target: RangeEditTarget, expectedResetFailure: Throwable? = null,
-                        test: (RangeExportEditorState) -> Unit) {
+    private fun libraryFixture(expectedResetFailure: Throwable? = null, sentinelPrefix: Boolean = false,
+                               test: (NativeLibraryRange, TimelineAudioPreviewController) -> Unit) =
+        tracksFixture(expectedResetFailure) {
+            val row = trimRecording(sentinelPrefix)
+            val range = NativeLibraryRange(activity, row, row.id, activity.lifecycleScope, {}, { failures += it })
+            closeOwner = range::close
+            val player = ReflectionHelpers.getField<TimelineAudioPreviewController>(range, "preview")
+            owner = player
+            val host = FrameLayout(activity)
+            activity.setContentView(host)
+            NativeLibraryRangeSlots.mount(host, range.id, 0, 0, 240, 96)
+            range.restoreTrim(100, 900)
+            awaitMainCondition { range.prepared }
+            assertEquals(100, range.start)
+            assertEquals(900, range.end)
+            test(range, player)
+        }
+
+    private fun homeFixture(editEnd: Boolean, test: (NativeHomeRangePreview) -> Unit) = tracksFixture {
+        val root = checkNotNull(ServiceStateOsShadow.fixtureRoot)
+        val store = PersistentAudioChunkStore(File(root.toFile(), "chunks"), overwriteOldest = false, directorySync = {})
+        closeStore = store::close
+        val pcm = ByteBuffer.allocate(96_000 * 2).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(96_000) { frame ->
+            val excluded = if (editEnd) frame >= 58_560 else frame < 37_440
+            pcm.putShort((if (excluded) 30_000 else 1_234).toShort())
+        }
+        store.configure(RetentionMode.SIZE, 2_000_000L, 96_000, 1, PcmSampleFormat.PCM_16)
+        assertEquals(pcm.capacity(), store.append(pcm.array(), 0, pcm.capacity()))
+        store.sealActiveChunk()
+        val pin = ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 1.0)))
+        closePin = pin::close
+        closeOwner = screen::stop
+        val preview = mountHome(pin, failures, failures)
+        closePin = { assertPinReleased(pin) }
+        owner = audio(preview)
+        test(preview)
+    }
+
+    private class TrackRun {
+        val failures = CopyOnWriteArrayList<Throwable>()
+        var owner: TimelineAudioPreviewController? = null
+        var closeOwner: () -> Unit = {}
+        var closePin: () -> Unit = {}
+        var closeStore: () -> Unit = {}
+    }
+
+    private fun unblockTracks() {
+        RangeTransportTrackShadow.allowOldWrite.countDown()
+        RangeTransportTrackShadow.allowFailure.countDown()
+        RangeTransportTrackShadow.allowFlush.countDown()
+    }
+
+    private fun tracksFixture(expectedResetFailure: Throwable? = null,
+                              test: TrackRun.() -> Unit) {
         check(ServiceStateOsShadow.fixtureRoot == null)
-        check(additionalControllers.isEmpty())
         val root = Files.createTempDirectory("range-transport-")
         val cleanup = PreviewFixtureCleanup()
-        val failures = CopyOnWriteArrayList<Throwable>()
-        var state: RangeExportEditorState? = null
-        var snapshot: ReverbService.TimelineSnapshot? = null
-        var store: PersistentAudioChunkStore? = null
-        var drained = true
+        val run = TrackRun()
+        RangeTransportTrackShadow.reset()
         try {
             JournalHostIoShadow.reset()
             ServiceStateOsShadow.fixtureRoot = root
-            RangeTransportTrackShadow.reset()
             ShadowAudioTrack.setMinBufferSize(256)
-            val pcm = ByteBuffer.allocate(96_000 * 2).order(ByteOrder.LITTLE_ENDIAN)
-            repeat(96_000) { frame ->
-                val excluded = if (target == RangeEditTarget.START) frame < 37_440 else frame >= 58_560
-                pcm.putShort((if (excluded) 30_000 else 1_234).toShort())
-            }
-            val ownedStore = PersistentAudioChunkStore(File(root.toFile(), "chunks"),
-                overwriteOldest = false, directorySync = {}).also { store = it }
-            ownedStore.configure(RetentionMode.SIZE, 2_000_000L, 96_000, 1, PcmSampleFormat.PCM_16)
-            assertEquals(pcm.capacity(), ownedStore.append(pcm.array(), 0, pcm.capacity()))
-            ownedStore.sealActiveChunk()
-            val ownedSnapshot = ReverbService.TimelineSnapshot(checkNotNull(ownedStore.acquireRange(0.0, 1.0)))
-                .also { snapshot = it }
-            val editor = RangeExportEditorState(1f, onPreviewReleaseFailure = { failures += it },
-                onPreviewFailure = { failures += it }).also { state = it }
-            editor.attachSnapshot(ownedSnapshot)
-            test(editor)
+            run.test()
         } catch (error: Throwable) {
             cleanup.record(error)
         } finally {
-            RangeTransportTrackShadow.allowOldWrite.countDown()
-            RangeTransportTrackShadow.allowFailure.countDown()
-            RangeTransportTrackShadow.allowFlush.countDown()
-            state?.let { editor ->
-                if (!cleanup.attempt { editor.close() }) drained = false
-                if (!cleanup.stopWorkers(controller(editor))) drained = false
-            }
-            for ((owner, reportedFailures) in additionalControllers) {
-                if (!cleanup.attempt { owner.close() }) drained = false
-                if (!cleanup.stopWorkers(owner)) drained = false
-                reportedFailures.forEach(cleanup::record)
-            }
-            cleanup.attempt { shadowOf(Looper.getMainLooper()).idle() }
+            unblockTracks()
+            val closed = cleanup.attempt(run.closeOwner)
+            val drained = run.owner?.let(cleanup::stopWorkers) ?: true
+            cleanup.attempt { main.idle() }
             if (expectedResetFailure != null) cleanup.attempt {
-                assertEquals("Report the original reset failure once", 1,
-                    failures.count { it === expectedResetFailure })
+                assertEquals("Report the original reset failure once", 1, run.failures.count { it === expectedResetFailure })
             }
-            failures.filterNot { it === expectedResetFailure }.forEach(cleanup::record)
-            if (drained) {
-                RangeTransportTrackShadow.tracks.forEach { track ->
-                    cleanup.attempt {
-                        assertEquals("One terminal release per physical track", 1, track.events.count { it == "release" })
-                    }
+            run.failures.filterNot { it === expectedResetFailure }.forEach(cleanup::record)
+            if (closed && drained) {
+                for (track in RangeTransportTrackShadow.tracks) cleanup.attempt {
+                    assertEquals("One terminal release per physical track", 1, track.events.count { it == "release" })
                 }
-                cleanup.attempt { snapshot?.close() }
-                cleanup.attempt { store?.close() }
+                cleanup.attempt(run.closePin)
+                cleanup.attempt(run.closeStore)
                 cleanup.attempt { JournalHostIoShadow.finishFixture()?.let { throw it } }
                 ServiceStateOsShadow.fixtureRoot = null
-                additionalControllers.clear()
                 if (cleanup.failure == null) cleanup.attempt { check(root.toFile().deleteRecursively()) }
             } else cleanup.record(AssertionError("Retained live-owner fixture at $root"))
         }

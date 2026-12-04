@@ -60,6 +60,9 @@ MOVE_LIB = 'libreverb_file_move.so'
 SURFACE_LIB = 'libsmallthingz_ui_jni.so'
 
 FINE_SEEK = APP + 'NativeFineSeekRust;'
+HOST_PROBES = {APP + 'NativeFineSeekProbe;', APP + 'NativeFineSeekPhaseProbe;'}
+HOST_PROBE_EXPORT = re.compile(r'Java_app_smallthingz_reverb_NativeFineSeek(?:'
+                               r'(?:Phase)?Probe_\w+|Rust_(?:geometry|sampleHorizontal)(?:__\w*)?)$')
 DURATION_WHEEL = APP + 'NativeHomeDurationWheel;'
 ANCHORED_MENU = APP + 'NativeAnchoredMenu;'
 TYPOGRAPHY = APP + 'nativeui/ReverbAndroidTypography;'
@@ -138,9 +141,11 @@ MENU_CAPTURE = '8f4e53430518af198679f7b6e061afd18c6e499e'
 MENU_TREE = 'a09fd2dc541c2f906ac2d19ded2ccda21b643b28'
 RENAME_CAPTURE = '71e6a13dea830669fcf503113d2cc0f22d6457bd'
 RENAME_TREE = '484b45e3195823ae460236a32dea2494055b00ba'
+INCIDENT_CAPTURE = '8068462577a35919339cecffe9192934a160dbba'
+INCIDENT_TREE = '268226e54e4b481fc2e7c84e9067b59ae9af8b25'
 CAPTURE_IDENTITIES = {alias: (sha, tree)
                       for sha, tree in ((LINKED_SHIM_CAPTURE, LINKED_SHIM_TREE), (MENU_CAPTURE, MENU_TREE),
-                                        (RENAME_CAPTURE, RENAME_TREE))
+                                        (RENAME_CAPTURE, RENAME_TREE), (INCIDENT_CAPTURE, INCIDENT_TREE))
                       for alias in (sha, sha[:8])}
 LINKED_CONTRACTS = ('current', *CAPTURE_IDENTITIES)
 SURFACE_C_API = {'stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink'}
@@ -152,6 +157,8 @@ def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
     exported = EXPORTED.copy()
+    if contract in (INCIDENT_CAPTURE, INCIDENT_CAPTURE[:8]):
+        return exported, MANAGED
     del exported[FINE_SEEK]
     exported[RANGE] = exported[RANGE].copy()
     del exported[RANGE]['progress']
@@ -295,7 +302,7 @@ def check_sources(receipts, variant='release', contract='current'):
         receipt = receipts / f'executed-{task}.json'
         if not receipt.exists():
             receipt = receipts / f'configured-{task}.json'
-        if suffix == 'Kotlin' and contract == 'current':
+        if suffix == 'Kotlin' and contract in ('current', INCIDENT_CAPTURE, INCIDENT_CAPTURE[:8]):
             inputs = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
             for window in (path for path in inputs if path.name == 'NativeReverbWindow.kt'):
                 style = window.with_name('NativeCaptureControlStyle.kt')
@@ -386,6 +393,11 @@ def check_dex(blocks, contract='current'):
     for descriptor, body in blocks:
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
+        if contract == 'current':
+            require(descriptor not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            if descriptor == FINE_SEEK:
+                probe = re.search(r"name\s*: '(geometry|sampleHorizontal)'", body)
+                require(not probe, f'host-only probe in Android DEX: {probe[1] if probe else ""}')
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
         window_calls.update(call.findall(body))
         if FINE_SEEK in exported:
@@ -411,8 +423,11 @@ def check_dex(blocks, contract='current'):
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
 
-    for name, sig in exported.get(FINE_SEEK, {}).items():
-        require((name, sig) in fine_seek_calls, f'missing instance invocation of {FINE_SEEK}.{name}{sig}')
+    if FINE_SEEK in exported:
+        # Only the three production operations require call sites in the shipped app.
+        for name in ('create', 'step', 'close'):
+            sig = exported[FINE_SEEK][name]
+            require((name, sig) in fine_seek_calls, f'missing instance invocation of {FINE_SEEK}.{name}{sig}')
 
     # ART resolves a short exported JNI name before the overload-qualified name.
     # A second native declaration with that name could call the same C function
@@ -489,7 +504,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
             require(literal.encode() + b'\0' in data, f'{abi}: missing JNI lookup data {literal}')
 
 
-def check_surface_linkage(abi, reports):
+def check_surface_linkage(abi, reports, contract='current'):
     """Inspect the dynamic linker namespace across every packaged library for one ABI."""
     functions = SURFACE_C_API
     jni = {SURFACE_JNI_PREFIX + name for name in EXPORTED[SURFACE]}
@@ -512,6 +527,8 @@ def check_surface_linkage(abi, reports):
             # Count version aliases as potential competing definitions. The new
             # anonymous export script supplies the three unversioned functions.
             base = symbol.partition('@')[0]
+            if contract == 'current':
+                require(not HOST_PROBE_EXPORT.fullmatch(base), f'{origin}: host-only JNI symbol {symbol}')
             if not (base.startswith('stui_') or base.startswith(SURFACE_JNI_PREFIX)):
                 continue
             if section == 'UND':
@@ -559,11 +576,21 @@ def check_reference(path, reference_libs, abi):
             f'{abi}/{path.name} differs from the trusted native build')
 
 
-def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
+def check_apk_variant(xml, variant):
+    require(variant in ('debug', 'release'), 'ordinary APK gate requires explicit --variant debug or release')
+    application = ET.fromstring(xml).find('application')
+    debuggable = application.get(ANDROID + 'debuggable', 'false') == 'true'
+    require(debuggable == (variant == 'debug'), f'APK debuggable flag does not match {variant}')
+
+
+def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current', *, variant=None):
     with ZipFile(apk) as archive, tempfile.TemporaryDirectory() as scratch:
         names = archive.namelist()
         require(all(count == 1 for count in Counter(names).values()), 'duplicate APK entries')
-        check_manifest(run(analyzer, 'manifest', 'print', apk))
+        xml = run(analyzer, 'manifest', 'print', apk)
+        check_manifest(xml)
+        if contract == 'current':
+            check_apk_variant(xml, variant)
         libraries = {name for name in names if re.fullmatch(r'lib/[^/]+/[^/]+\.so', name)}
         require({name.split('/')[1] for name in libraries} == set(ABIS), 'unexpected or missing APK ABIs')
         required = [RENDERER_LIB, MOVE_LIB]
@@ -603,7 +630,7 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
                         check_elf_header(stream.read(20), abi, library)
         if paired:
             for abi, report in reports.items():
-                check_surface_linkage(abi, report)
+                check_surface_linkage(abi, report, contract)
         dexes = [n for n in names if re.fullmatch(r'classes(?:[2-9]|[1-9]\d+)?\.dex', n)]
         require('classes.dex' in dexes, 'missing primary DEX')
 
@@ -634,7 +661,7 @@ def main():
     parser.add_argument('apk', nargs='?', type=Path)
     parser.add_argument('--source-only', action='store_true')
     parser.add_argument('--receipts', type=Path, help='qualification runner compiler and dependency receipt directory')
-    parser.add_argument('--variant', choices=('debug', 'release'), default='release')
+    parser.add_argument('--variant', choices=('debug', 'release'))
     parser.add_argument('--jni-contract', choices=(*LINKED_CONTRACTS, STATIC_SHIM_CAPTURE, CAPTURE), default='current',
                         help='exact DEX and ELF lookup contract of the candidate (default: current sources)')
     parser.add_argument('--reference-libs', type=Path, metavar='DIR',
@@ -646,10 +673,12 @@ def main():
         parser.error('provide an APK or --source-only')
     if args.source_only and args.receipts is None:
         parser.error('--source-only needs --receipts from the qualification runner')
+    if args.jni_contract == 'current' and args.variant is None:
+        parser.error('ordinary gate requires explicit --variant debug or release')
     if args.receipts is not None:
-        check_sources(args.receipts, args.variant, args.jni_contract)
+        check_sources(args.receipts, args.variant or 'release', args.jni_contract)
     if args.apk:
-        check_apk(args.apk, args.apkanalyzer, args.dexdump, args.reference_libs, args.jni_contract)
+        check_apk(args.apk, args.apkanalyzer, args.dexdump, args.reference_libs, args.jni_contract, variant=args.variant)
     print('Native boundary check passed.')
 
 

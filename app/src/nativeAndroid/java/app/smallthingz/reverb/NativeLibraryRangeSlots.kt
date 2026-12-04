@@ -11,7 +11,15 @@ internal object NativeLibraryRangeSlots {
     private val previewPlane = Any()
     fun markPreview(host: FrameLayout) { host.tag = previewPlane }
     private val ranges = mutableMapOf<String, WeakReference<NativeLibraryRangeView>>()
+    fun published(id: String): NativeLibraryRangeView? = ranges[id]?.get()?.takeIf { it.tag == id }
     fun publish(id: String, view: NativeLibraryRangeView) { ranges[id] = WeakReference(view) }
+    fun bindTimeReadout(id: String, contentHost: FrameLayout) {
+        val view = ranges[id]?.get() ?: return
+        val rangePlane = view.parent as? FrameLayout ?: return
+        if (view.tag != id || !view.isAttachedToWindow || !contentHost.isAttachedToWindow ||
+            rangePlane.parent !== contentHost.parent) return
+        view.timeReadout?.bind(contentHost.findViewWithTag(id + ".position"), contentHost.findViewWithTag(id + ".duration"))
+    }
     fun retire(id: String) {
         val view = ranges.remove(id)?.get() ?: return
         (view.parent as? ViewGroup)?.removeView(view)

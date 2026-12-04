@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+fine-seek-host-probes = []
+
 [dependencies]
 skia-rs-core = { path = "../../../../../native-ui/crates/skia-rs-core" }
 jni = "=0.22.4"

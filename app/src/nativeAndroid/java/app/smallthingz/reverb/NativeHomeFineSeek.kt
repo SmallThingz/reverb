@@ -29,10 +29,16 @@ internal class NativeHomeFineSeek(
                     }
                 }
             },
+            captureAdmission = { captureAdmission(key) },
         )).also { model = it }
     }
 
     private fun admits(key: Any): Boolean = model?.interactionKey === key && model?.enabled == true && ready()
+
+    private fun captureAdmission(key: Any): () -> Boolean {
+        val admittedAtDown = admits(key)
+        return { admittedAtDown && admits(key) }
+    }
 
     fun revoke() {
         model = null

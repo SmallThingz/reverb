@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -64,15 +65,6 @@ class NativeLibraryPlaybackStateTest {
             assertEquals(before + 1, scans)
         }
 
-        // Info disables sibling menu input. Enter the same accepted List<Row> deletion boundary
-        // that the native menu uses, keeping the unrelated Info presentation mounted throughout.
-        fun deleteWhileShowingInfo(target: RecordingEntity) {
-            val live = ReflectionHelpers.getField<Map<String, Any>>(screen, "byId").getValue(target.id)
-            screen.javaClass.getDeclaredMethod("delete", List::class.java).apply { isAccessible = true }
-                .invoke(screen, listOf(live))
-            idle()
-        }
-
         fun detachedNotificationStart(target: RecordingEntity): PlaybackStateLibraryFixture.Opened {
             val detail = assertControls(target)
             assertFalse(detail.view.isAttachedToWindow)
@@ -80,6 +72,15 @@ class NativeLibraryPlaybackStateTest {
             noStart()
             return detail
         }
+    }
+
+    // Use the screen's accepted deletion boundary when Info already owns the page or an opening
+    // intent is waiting for metadata. Dispatching a menu gesture would cancel that intent first.
+    private fun Fixture.deleteAcceptedRow(target: RecordingEntity) {
+        val live = ReflectionHelpers.getField<Map<String, Any>>(screen, "byId").getValue(target.id)
+        screen.javaClass.getDeclaredMethod("delete", List::class.java).apply { isAccessible = true }
+            .invoke(screen, listOf(live))
+        idle()
     }
 
     @Test fun verifiedNotificationExpandsNewRowOnceAndRejectsReusedIdentity() =
@@ -168,7 +169,7 @@ class NativeLibraryPlaybackStateTest {
             }, prompt = { error("Writable row unexpectedly requested consent") }).use { f ->
                 try {
                     f.menu(a, "info")
-                    f.deleteWhileShowingInfo(target)
+                    f.deleteAcceptedRow(target)
                     f.awaitOwner("Writable deletion classification") { classified.isCompleted }
                     val plan = runBlocking { classified.await() }
                     assertEquals(listOf(target), plan.undo)
@@ -223,7 +224,7 @@ class NativeLibraryPlaybackStateTest {
             }).use { f ->
                 try {
                     f.menu(a, "info")
-                    f.deleteWhileShowingInfo(target)
+                    f.deleteAcceptedRow(target)
                     f.awaitOwner("Foreign MediaStore classification") { classified.isCompleted }
                     val plan = runBlocking { classified.await() }
                     assertTrue(plan.undo.isEmpty())
@@ -233,16 +234,22 @@ class NativeLibraryPlaybackStateTest {
                     // Check both consent outcomes even if classification incorrectly blocks A.
                     unrelatedStarts += f.launches.toList()
                     unrelatedCompletions += f.consumed.toList()
-                    if (f.launches.isNotEmpty()) {
+                    val unrelatedStarted = f.launches.isNotEmpty()
+                    if (unrelatedStarted) {
                         f.detachedNotificationStart(a)
                         RecordingPlayback.stop(a)
-                        f.control("info")
                     }
-                    f.assertInfo(a)
                     f.request("prompt", target)
                     f.finishScan(rows)
+                    if (unrelatedStarted) f.assertControls(a) else f.assertInfo(a)
+                    assertEquals(unrelatedCompletions.last(), f.consumed)
+                    f.noStart()
                     assertTrue(gate.complete(Unit))
                     f.idle()
+                    // Classification disables row actions. Re-enter Info as soon as the consent
+                    // receipt owns the hold, while the matching request is still pending.
+                    if (unrelatedStarted) f.control("info")
+                    f.assertInfo(a)
                     assertTrue(RecordingDeletionConsent.holdsPlayback(target))
                     assertFalse(RecordingDeletionConsent.holdsPlayback(a))
                     assertFalse(requireNotNull(receipt).isCompleted)
@@ -255,10 +262,14 @@ class NativeLibraryPlaybackStateTest {
 
                     f.holdScan()
                     val scans = f.scans
+                    val waiter = requireNotNull(ReflectionHelpers.getField<Job?>(f.screen, "promptWaiter"))
                     RecordingDeletionConsent.finish(app, requireNotNull(launch).token, granted = !survives)
                     runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
-                    f.idle()
-                    assertTrue(f.scans > scans)
+                    // The process completion can start a scan before the screen releases its hold.
+                    // Wait for the screen's receipt callback before supplying the fresh result.
+                    f.awaitOwner("Library did not release its prompt and start a fresh scan") {
+                        waiter.isCompleted && f.scans > scans
+                    }
                     assertEquals(unrelatedCompletions.last(), f.consumed)
                     f.noStart()
                     val survivor = media.catalogRow()
@@ -779,7 +790,7 @@ class NativeLibraryPlaybackStateTest {
         val stopped = mutableListOf<RecordingEntity>()
         Fixture(both, stop = { stopped += it }).use { f ->
             f.beginPlayingReopen()
-            f.menu(a, "delete")
+            f.deleteAcceptedRow(a)
             try {
                 // Classification may restart the in-flight metadata read; both scans await the same gate.
                 f.finishCheap()
@@ -937,8 +948,13 @@ class NativeLibraryPlaybackStateTest {
                 f.readKnown = RecordingRepository::listKnownMetadata
                 f.holdScan()
                 val deadline = requireNotNull(ReflectionHelpers.getField<Job?>(f.screen, "deadline"))
+                val expiresAt = requireNotNull(ReflectionHelpers.getField<Long?>(f.screen, "deadlineUptime"))
+                val remaining = expiresAt - SystemClock.uptimeMillis()
+                assertTrue("Expected a scheduled foreground Undo deadline", expiresAt < Long.MAX_VALUE && remaining > 0L)
                 val barriers = JournalHostIoShadow.directorySyncAttempts
-                f.main.idleFor(Duration.ofMillis(4501))
+                f.main.idleFor(Duration.ofMillis(remaining - 1))
+                assertNull(receipt)
+                f.main.idleFor(Duration.ofMillis(1))
                 val result = runBlocking { withTimeout(5000L) { requireNotNull(receipt).await() } }
                 assertEquals(listOf(true), result.outcomes)
                 assertFalse(result.cleanupFailed)

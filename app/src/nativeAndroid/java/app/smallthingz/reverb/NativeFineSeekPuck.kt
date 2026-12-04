@@ -36,7 +36,7 @@ internal object NativeFineSeekRust {
 
 /** A single local-coordinate field. ViewGroup dispatch converts through window insets,
  * scrolling and ancestor matrices before this View sees a MotionEvent. */
-internal class NativeFineSeekPuck(
+internal open class NativeFineSeekPuck(
     context: Context,
     private val clock: NativeFineSeekClock = DisplayFineSeekClock(),
 ) : View(context), AutoCloseable {
@@ -47,11 +47,17 @@ internal class NativeFineSeekPuck(
     private var gesture: NativeFineSeekGesture? = null
     private var pointer = MotionEvent.INVALID_POINTER_ID
     private var compactTap = false
+    private var pointerBinding: NativeFineSeekModel? = null
+    private var admission: (() -> Boolean)? = null
+    private var suppressCancellation = false
     private var scheduled = false
     private var dispatching = false
     private var dark = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val state = FloatArray(64)
+    // First 64 words are the JNI result. The tail carries the full Android contact frame.
+    private val contacts = FloatArray(65 + 32 * 5)
+    private var streamActive = false
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val field = Path()
     private val glyph = Path()
@@ -78,13 +84,14 @@ internal class NativeFineSeekPuck(
             handle = NativeFineSeekRust.create()
         }
         val old = this.model
+        this.model = model
         if (old == null || old.interactionKey != model.interactionKey || old.compact != model.compact ||
             old.enabled != model.enabled || old.durationSeconds != model.durationSeconds) {
             cancelInput()
             if (closed) return
             generation++
+            pointerBinding = null
         }
-        this.model = model
         this.dark = dark
         isEnabled = model.enabled
         isClickable = model.enabled
@@ -96,16 +103,42 @@ internal class NativeFineSeekPuck(
     private fun admitted() = !closed && model?.enabled == true && isAttachedToWindow &&
         isShown && windowVisibility == VISIBLE && hasWindowFocus()
 
-    private fun update(op: Int, x: Float = 0f, y: Float = 0f, time: Long = 0L) {
+    private fun update(op: Int, x: Float = 0f, y: Float = 0f, time: Long = 0L, input: MotionEvent? = null) {
         val bound = model ?: return
         if (closed || handle == 0L) return
+        if (op in 2..4 && admission?.invoke() == false) {
+            // A newer wheel/marker generation owns the transport. Only retire local input.
+            suppressCancellation = true
+            try { cancelInput() } finally { suppressCancellation = false }
+            return
+        }
         // A commit can synchronously publish, replace, or retire this same View.
         val nested = dispatching
-        val output = if (nested) FloatArray(64) else state
+        val output = when {
+            nested -> FloatArray(if (input == null) state.size else contacts.size)
+            input != null -> contacts
+            else -> state
+        }
+        if (input != null) {
+            output[64] = input.pointerCount.toFloat()
+            val action = input.actionMasked
+            for (i in 0 until input.pointerCount) {
+                val offset = 65 + i * 5
+                val changed = i == input.actionIndex
+                val down = changed && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+                val up = changed && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                output[offset] = input.getPointerId(i).toFloat()
+                output[offset + 1] = input.getX(i)
+                output[offset + 2] = input.getY(i)
+                output[offset + 3] = if (down) 1f else if (up) 2f else 3f
+                output[offset + 4] = input.getToolType(i).toFloat()
+            }
+        }
         NativeFineSeekRust.step(handle, op, width, height, verticalGestureHeightPx ?: -1,
             resources.displayMetrics.density, slop, bound.durationSeconds, bound.compact, bound.enabled,
             generation, x, y, time, output)
-        if (nested) output.copyInto(state, endIndex = 44)
+        if (output !== state) output.copyInto(state, endIndex = 44)
+        if (input != null && output[63] != 0f) compactTap = false
         val key = generation
         dispatching = true
         try {
@@ -117,7 +150,10 @@ internal class NativeFineSeekPuck(
                 when (output[offset].toInt()) {
                     1 -> {
                         compactTap = false
-                        val next = if (admitted()) bound.begin(a) else null
+                        val callbacks = pointerBinding ?: bound
+                        callbacks.interactionStart()
+                        if (closed || generation != key) break
+                        val next = if (admitted() && admission?.invoke() != false) callbacks.begin(a) else null
                         if (closed || generation != key) {
                             next?.cancel()
                             break
@@ -133,8 +169,15 @@ internal class NativeFineSeekPuck(
                         gesture = null
                         if (completed?.finish() == false) completed.cancel()
                     }
-                    5 -> retireGesture()
-                    6 -> performClick()
+                    5 -> {
+                        try { retireGesture() } finally {
+                            if (!suppressCancellation) model?.cancelInput?.invoke()
+                        }
+                    }
+                    6 -> if (admitted() && admission?.invoke() != false) {
+                        super.performClick()
+                        (pointerBinding ?: bound).toggle()
+                    }
                 }
             }
         } finally {
@@ -154,11 +197,14 @@ internal class NativeFineSeekPuck(
     }
 
     private fun cancelInput() {
+        streamActive = false
         pointer = MotionEvent.INVALID_POINTER_ID
         compactTap = false
         parent?.requestDisallowInterceptTouchEvent(false)
-        update(5)
-        retireGesture()
+        try { update(5) } finally {
+            admission = null
+            retireGesture()
+        }
     }
 
     private fun overPuck(x: Float, y: Float) = x >= state[0] && y >= state[1] && x < state[2] && y < state[3]
@@ -170,27 +216,41 @@ internal class NativeFineSeekPuck(
             MotionEvent.ACTION_DOWN -> {
                 if (event.isFromSource(InputDevice.SOURCE_MOUSE) && event.buttonState != MotionEvent.BUTTON_PRIMARY) return false
                 cancelInput()
+                val bound = model ?: return false
+                if (pointerBinding == null) pointerBinding = bound
+                if (!bound.compact) {
+                    admission = bound.captureAdmission()
+                    if (admission?.invoke() != true) {
+                        admission = null
+                        bound.cancelInput()
+                        return true
+                    }
+                }
+                streamActive = true
                 pointer = event.getPointerId(0)
-                compactTap = model?.compact == true && overPuck(event.x, event.y)
-                update(1, event.x, event.y)
+                compactTap = bound.compact && overPuck(event.x, event.y)
+                update(1, event.x, event.y, input = event)
             }
-            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                if (!streamActive) return true
                 val index = event.findPointerIndex(pointer)
-                if (index < 0) return true
-                val x = event.getX(index)
-                val y = event.getY(index)
-                if (!overPuck(x, y)) compactTap = false
-                if (event.actionMasked == MotionEvent.ACTION_MOVE) update(2, x, y) else {
+                if (index >= 0 && !overPuck(event.getX(index), event.getY(index))) compactTap = false
+                val up = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_POINTER_UP
+                val ownerUp = up && event.getPointerId(event.actionIndex) == pointer
+                val bound = model
+                update(if (up) 3 else 2, event.x, event.y, input = event)
+                if (ownerUp) {
                     val tap = compactTap
                     compactTap = false
+                    admission = null
                     pointer = MotionEvent.INVALID_POINTER_ID
-                    update(3, x, y)
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    if (tap) performClick()
+                    if (tap && bound === model) performClick()
                 }
+                if (event.actionMasked == MotionEvent.ACTION_UP) streamActive = false
             }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE, MotionEvent.ACTION_POINTER_DOWN -> cancelInput()
-            MotionEvent.ACTION_POINTER_UP -> if (event.getPointerId(event.actionIndex) == pointer) cancelInput()
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancelInput()
         }
         return true
     }

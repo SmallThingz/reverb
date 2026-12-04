@@ -94,13 +94,17 @@ internal class NativeLibraryTrimButtons(private val dispatch: ((String, String) 
             return super.performAccessibilityAction(action, arguments)
         }
 
-        fun retire() {
+        fun revokeInput() {
             cancelActivation()
             boundListener = null
             setOnClickListener(null)
             isClickable = false
-            isEnabled = false
             isFocusable = false
+        }
+
+        fun retire() {
+            revokeInput()
+            isEnabled = false
             (parent as? FrameLayout)?.removeView(this)
         }
     }
@@ -169,6 +173,12 @@ internal class NativeLibraryTrimButtons(private val dispatch: ((String, String) 
             }
             at += 5
         }
+    }
+
+    fun cover() {
+        keys.clear()
+        cancel?.revokeInput()
+        save?.revokeInput()
     }
 
     fun clear() {

@@ -1,229 +1,248 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.components.NativeSpringFineSeekGeometry
-import smallthingz.ui.components.NativeSpringFineSeekStyle
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePointerConsumption
-import smallthingz.ui.input.phase.NativePointerPass
-import app.smallthingz.reverb.rangeFineTuneDeltaSeconds
-import app.smallthingz.reverb.rangeFineTuneSeekPull
+import android.app.Application
+import android.graphics.PointF
+import app.smallthingz.reverb.NativeFineSeekRateFixture
+import app.smallthingz.reverb.NativeFineSeekRateFixture.Contact
+import app.smallthingz.reverb.NativeFineSeekRateFixture.Geometry
+import app.smallthingz.reverb.PreviewFixtureCleanup
+import app.smallthingz.reverb.ReverbAndroidRuntime
+import app.smallthingz.reverb.releasedFineSeekDisplayDelta
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeSpringFineSeekStateTest {
-    private val geometry = NativeSpringFineSeekGeometry(300, 120, 1f)
+    private val owners = mutableListOf<NativeFineSeekRateFixture>()
+
+    private fun harness(slop: Float = 10f, initialEnabled: Boolean = true, durationSeconds: Float = 100f,
+        onInvalidate: () -> Unit = {}) = NativeFineSeekRateFixture(durationSeconds, slop, initialEnabled,
+            onInvalidate).also(owners::add)
+
+    @Before fun loadProductionRenderer() = ReverbAndroidRuntime.ensureLoaded()
+
+    @After fun dispose() {
+        val cleanup = PreviewFixtureCleanup()
+        owners.reversed().forEach { owner -> cleanup.attempt(owner::close) }
+        cleanup.throwIfFailed()
+    }
+
+    private val geometry = Geometry(300, 120, 1f)
 
     @Test fun childConsumedOrdinaryTapDoesNotPauseAudio() {
-        val h = Harness()
+        val h = harness()
         val down = event(150f, 60f, pressed = true, previouslyPressed = false, consumed = true)
         h.send(down)
-        assertFalse(h.state.dragging)
+        assertFalse(h.dragging)
         h.send(event(150f, 60f, pressed = false, previouslyPressed = true, consumed = true))
         assertTrue(h.events.isEmpty())
-        assertFalse(h.state.needsFrames)
+        assertFalse(h.needsFrames)
     }
 
     @Test fun outsideCircularPuckStartsFineAdjustOnTheDown() {
-        val h = Harness()
+        val h = harness()
         val down = event(260f, 60f, true, false)
         h.send(down)
-        assertTrue(h.state.dragging)
-        assertTrue(down.changes.single().consumed)
+        assertTrue(h.dragging)
+        assertTrue(down.single().consumed)
         assertEquals(listOf("old:start", "old:begin"), h.events)
-        assertEquals(110f / 116f, h.state.horizontalPull, 0f)
+        assertEquals(110f / 116f, h.horizontalPull, 0f)
     }
 
     @Test fun radialSlopEqualityDoesNotDragButNextMovementDoes() {
-        val h = Harness(slop = 10f)
+        val h = harness(slop = 10f)
         h.send(event(150f, 60f, true, false))
-        val exact = event(156f, 68f, true, true, previous = Offset(150f, 60f))
+        val exact = event(156f, 68f, true, true, previous = PointF(150f, 60f))
         h.send(exact)
-        assertFalse(h.state.dragging)
-        assertFalse(exact.changes.single().consumed)
-        val over = event(156f, 68.01f, true, true, previous = Offset(156f, 68f))
+        assertFalse(h.dragging)
+        assertFalse(exact.single().consumed)
+        val over = event(156f, 68.01f, true, true, previous = PointF(156f, 68f))
         h.send(over)
-        assertTrue(h.state.dragging)
-        assertTrue(over.changes.single().consumed)
+        assertTrue(h.dragging)
+        assertTrue(over.single().consumed)
     }
 
     @Test fun frameAccumulatorCommitsAtThirtyThreeMillisAndRetainsPendingShuttle() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.frame(1_000_000_000L) // first source frame only validates the session
+        h.frame(1_000_000_000L) // first source frame only validates the session
         assertTrue(h.commits.isEmpty())
         assertTrue(h.pending.isEmpty())
-        h.state.frame(1_020_000_000L)
+        h.frame(1_020_000_000L)
         assertTrue(h.commits.isEmpty())
         assertTrue(h.pending.single() > 0f)
         val first = h.pending.single()
-        h.state.frame(1_040_000_000L)
+        h.frame(1_040_000_000L)
         assertEquals(1, h.commits.size)
         assertEquals(first * 2f, h.commits.single(), 0f)
         assertEquals(0f, h.pending.last(), 0f)
     }
 
     @Test fun resizeDuringGestureUsesLiveCenterButRetainsDownTravel() {
-        val h = Harness()
+        val h = harness()
         h.send(event(150f, 60f, true, false))
-        val wider = NativeSpringFineSeekGeometry(400, 120, 1f)
-        h.state.pointer(event(210f, 60f, true, true), NativePointerPass.MAIN, wider)
-        assertTrue(h.state.dragging)
-        assertEquals(10f / geometry.inputHorizontalTravel, h.state.horizontalPull, 0f)
-        val narrower = NativeSpringFineSeekGeometry(200, 120, 1f)
-        h.state.pointer(event(110f, 60f, true, true), NativePointerPass.MAIN, narrower)
-        assertEquals(10f / geometry.inputHorizontalTravel, h.state.horizontalPull, 0f)
+        val wider = Geometry(400, 120, 1f)
+        h.send(event(210f, 60f, true, true), wider)
+        assertTrue(h.dragging)
+        assertEquals(10f / geometry.inputHorizontalTravel, h.horizontalPull, 0f)
+        val narrower = Geometry(200, 120, 1f)
+        h.send(event(110f, 60f, true, true), narrower)
+        assertEquals(10f / geometry.inputHorizontalTravel, h.horizontalPull, 0f)
     }
 
     @Test fun normalReleaseFlushesSubThresholdDeltaBeforeEndExactlyOnce() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.frame(1_000_000_000L)
-        h.state.frame(1_010_000_000L)
+        h.frame(1_000_000_000L)
+        h.frame(1_010_000_000L)
         val pending = h.pending.single()
         h.send(event(266f, 60f, false, true))
         assertEquals(listOf(pending), h.commits)
         assertEquals(listOf("old:start", "old:begin", "old:commit", "old:end"), h.events)
-        assertFalse(h.state.dragging)
-        h.state.cancel()
+        assertFalse(h.dragging)
+        h.cancel()
         assertFalse(h.events.any { it.endsWith(":cancel") })
     }
 
     @Test fun cancelDiscardsPendingDeltaAndOnlyCancelsItsOwnedDrag() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.frame(1_000_000_000L)
-        h.state.frame(1_010_000_000L)
-        h.state.cancel()
-        h.state.cancel()
+        h.frame(1_000_000_000L)
+        h.frame(1_010_000_000L)
+        h.cancel()
+        h.cancel()
         assertTrue(h.commits.isEmpty())
         assertEquals(1, h.events.count { it == "old:cancel" })
         assertFalse(h.events.any { it.endsWith(":end") })
     }
 
     @Test fun releaseClearsTheGestureAndBindingWhenItsCancelCallbackThrows() {
-        val h = Harness()
+        val h = harness()
         val failure = IllegalStateException("cancel failed")
         var cancelled = 0
-        h.state.bind(h.binding("retired").copy(onCancelFineAdjust = {
+        h.bind(h.binding("retired").copy(cancelInput = {
             cancelled++
             throw failure
-        }), 10f)
+        }))
         h.send(event(266f, 60f, true, false))
-        assertTrue(h.state.dragging)
+        assertTrue(h.dragging)
 
-        assertSame(failure, runCatching(h.state::release).exceptionOrNull())
+        assertSame(failure, runCatching(h::closePuck).exceptionOrNull())
         h.send(event(266f, 60f, true, false))
-        assertFalse(h.state.dragging)
-        assertFalse(h.state.needsFrames)
-        assertEquals(0f, h.state.horizontalPull, 0f)
-        h.state.release()
+        assertFalse(h.dragging)
+        assertFalse(h.needsFrames)
+        assertEquals(0f, h.horizontalPull, 0f)
+        h.closePuck()
         assertEquals(1, cancelled)
 
-        h.state.bind(h.binding("reopened"), 10f)
+        h.bind(h.binding("reopened"))
         h.send(event(266f, 60f, true, false))
-        assertTrue(h.state.dragging)
+        assertTrue(h.dragging)
         assertEquals("reopened:begin", h.events.last())
     }
 
     @Test fun pointerFailureRemainsPrimaryWhenCancelReentersReleaseAndThrows() {
-        val h = Harness()
+        val h = harness()
         val primary = IllegalStateException("begin failed")
         val cleanup = IllegalStateException("cancel failed")
         var cancelled = 0
-        h.state.bind(h.binding("throwing").copy(
-            onBeginFineAdjust = { throw primary },
-            onCancelFineAdjust = {
+        h.bind(h.binding("throwing").copy(
+            begin = { throw primary },
+            cancelInput = {
                 cancelled++
-                h.state.release()
+                h.closePuck()
                 throw cleanup
             },
-        ), 10f)
+        ))
         assertSame(primary, runCatching { h.send(event(266f, 60f, true, false)) }.exceptionOrNull())
         assertEquals(listOf(cleanup), primary.suppressed.toList())
-        assertFalse(h.state.dragging)
-        assertFalse(h.state.needsFrames)
-        h.state.cancel()
-        h.state.release()
+        assertFalse(h.dragging)
+        assertFalse(h.needsFrames)
+        h.cancel()
+        h.closePuck()
         h.send(event(266f, 60f, false, true))
         assertEquals(1, cancelled)
         assertFalse(h.events.any { it.endsWith(":end") || it.endsWith(":toggle") })
     }
 
     @Test fun returnInvalidationFailureDoesNotSkipAudioCancellationOrRetainRun() {
-        val h = Harness()
         val expected = IllegalStateException("return invalidation failed")
         var failInvalidation = false
         var cancelled = 0
-        val state = NativeSpringFineSeekState({ if (failInvalidation) throw expected }, {})
-        state.bind(h.binding("throwing").copy(onCancelFineAdjust = { cancelled++ }), 10f)
-        state.pointer(event(266f, 60f, true, false), NativePointerPass.MAIN, geometry)
+        val state = harness(onInvalidate = { if (failInvalidation) throw expected })
+        state.bind(state.binding("throwing").copy(cancelInput = { cancelled++ }))
+        state.send(event(266f, 60f, true, false))
         failInvalidation = true
         assertSame(expected, runCatching(state::cancel).exceptionOrNull())
         failInvalidation = false
         state.cancel()
-        state.release()
+        state.closePuck()
         assertEquals(1, cancelled)
         assertFalse(state.dragging)
         assertFalse(state.needsFrames)
     }
 
     @Test fun normalReleaseKeepsVisualFailurePrimaryWhenEndReentersReleaseAndThrows() {
-        val h = Harness()
         val visualFailure = IllegalStateException("return invalidation failed")
         val endFailure = IllegalStateException("host end failed")
         var failInvalidation = false
         var ended = 0
         var cancelled = 0
-        val state = NativeSpringFineSeekState({ if (failInvalidation) throw visualFailure }, {})
-        state.bind(h.binding("normal-up").copy(
-            onEndFineAdjust = {
+        val state = harness(onInvalidate = { if (failInvalidation) throw visualFailure })
+        state.bind(state.binding("normal-up",
+            onEnd = {
                 ended++
-                h.events += "normal-up:end"
+                state.events += "normal-up:end"
                 failInvalidation = false
                 state.cancel()
-                state.release()
+                state.closePuck()
                 throw endFailure
             },
-            onCancelFineAdjust = { cancelled++ },
-        ), 10f)
-        state.pointer(event(266f, 60f, true, false), NativePointerPass.MAIN, geometry)
+            onCancel = { cancelled++ },
+        ))
+        state.send(event(266f, 60f, true, false))
         state.frame(1_000_000_000L)
         state.frame(1_010_000_000L)
-        val pending = h.pending.single()
+        val pending = state.pending.single()
         assertTrue(pending > 0f)
         failInvalidation = true
 
         assertSame(visualFailure, runCatching {
-            state.pointer(event(266f, 60f, false, true), NativePointerPass.MAIN, geometry)
+            state.send(event(266f, 60f, false, true))
         }.exceptionOrNull())
         assertEquals(listOf(endFailure), visualFailure.suppressed.toList())
-        assertEquals(listOf(pending), h.commits)
-        assertEquals(listOf("normal-up:start", "normal-up:begin", "normal-up:commit", "normal-up:end"), h.events)
+        assertEquals(listOf(pending), state.commits)
+        assertEquals(listOf("normal-up:start", "normal-up:begin", "normal-up:commit", "normal-up:end"), state.events)
         assertFalse(state.dragging)
         assertFalse(state.needsFrames)
         assertEquals(0f, state.horizontalPull, 0f)
         state.cancel()
-        state.release()
-        state.pointer(event(266f, 60f, false, true), NativePointerPass.MAIN, geometry)
+        state.closePuck()
+        state.send(event(266f, 60f, false, true))
         assertEquals(1, ended)
         assertEquals(0, cancelled)
     }
 
     @Test fun elapsedFrameHitchIsCappedToFiftyMillis() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.frame(1_000_000_000L)
-        h.state.frame(2_000_000_000L)
-        val expected = rangeFineTuneDeltaSeconds(rangeFineTuneSeekPull(1f), 0f, 100f, .05f)
+        h.frame(1_000_000_000L)
+        h.frame(2_000_000_000L)
+        val expected = releasedFineSeekDisplayDelta(1f, 0f, 100f, .05f)
         assertEquals(expected, h.commits.single(), 0f)
         assertEquals(expected, h.shuttleRates.single(), 0f) // Exactly one wall second elapsed.
-        h.state.frame(2_020_000_000L)
+        h.frame(2_020_000_000L)
         assertEquals(h.beginRates.single(), h.shuttleRates.last(), 0f)
     }
 
@@ -236,17 +255,17 @@ class NativeSpringFineSeekStateTest {
             var high = 1f
             repeat(24) {
                 val candidate = (low + high) * .5f
-                val advance = rangeFineTuneDeltaSeconds(rangeFineTuneSeekPull(candidate), 0f, duration, frameSeconds)
+                val advance = releasedFineSeekDisplayDelta(candidate, 0f, duration, frameSeconds)
                 if (advance < frameSeconds) low = candidate else high = candidate
             }
             val travel = (low + high) * .5f * geometry.inputHorizontalTravel
             for (direction in listOf(-1f, 1f)) {
-                val h = Harness(durationSeconds = duration)
+                val h = harness(durationSeconds = duration)
                 h.send(event(centerX, 60f, true, false))
-                h.send(event(centerX + direction * travel, 60f, true, true, previous = Offset(centerX, 60f)))
-                assertTrue(h.state.dragging)
-                h.state.frame(1_000_000_000L)
-                h.state.frame(1_020_000_000L)
+                h.send(event(centerX + direction * travel, 60f, true, true, previous = PointF(centerX, 60f)))
+                assertTrue(h.dragging)
+                h.frame(1_000_000_000L)
+                h.frame(1_020_000_000L)
                 assertEquals(direction * frameSeconds, h.pending.single(), .000001f)
                 assertEquals(direction, h.shuttleRates.single(), .0001f)
                 assertEquals(h.beginRates.single(), h.shuttleRates.single(), 0f)
@@ -255,9 +274,9 @@ class NativeSpringFineSeekStateTest {
     }
 
     @Test fun consumedReleaseCancelsRatherThanFlushingOrEnding() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.frame(1_000_000_000L); h.state.frame(1_010_000_000L)
+        h.frame(1_000_000_000L); h.frame(1_010_000_000L)
         h.send(event(266f, 60f, false, true, consumed = true))
         assertTrue(h.commits.isEmpty())
         assertEquals(1, h.events.count { it == "old:cancel" })
@@ -265,74 +284,74 @@ class NativeSpringFineSeekStateTest {
     }
 
     @Test fun sameKeyRebindKeepsRunningPointerAndFrameCallbacksButCancelIsCurrent() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.bind(h.binding("new", key = "recording"), 10f)
-        assertTrue(h.state.dragging)
+        h.bind(h.binding("new", key = "recording"))
+        assertTrue(h.dragging)
         assertFalse(h.events.any { it.endsWith(":cancel") })
-        h.state.frame(1_000_000_000L); h.state.frame(1_040_000_000L)
+        h.frame(1_000_000_000L); h.frame(1_040_000_000L)
         assertTrue("old:commit" in h.events)
         assertFalse("new:commit" in h.events)
-        h.state.cancel()
+        h.cancel()
         assertTrue("new:cancel" in h.events)
     }
 
     @Test fun changedKeyRetiresTheOldSessionThroughTheCurrentSourceCancelCallback() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
-        h.state.bind(h.binding("new", key = "different-recording"), 10f)
+        h.bind(h.binding("new", key = "different-recording"))
         assertEquals(1, h.events.count { it == "new:cancel" })
         assertFalse("old:cancel" in h.events)
-        assertFalse(h.state.dragging)
+        assertFalse(h.dragging)
     }
 
     @Test fun unchangedDisabledBindingDoesNotReplayItsEnabledEffect() {
-        val h = Harness(initialEnabled = false)
+        val h = harness(initialEnabled = false)
         assertEquals(listOf("old:cancel"), h.events)
-        h.state.bind(h.binding("new", enabled = false), 10f)
+        h.bind(h.binding("new", enabled = false))
         assertEquals(listOf("old:cancel"), h.events)
     }
 
     @Test fun originalPointerReleaseDoesNotHandoverAndWaitsForAllPointersUp() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
         val firstUp = change(1, 266f, 60f, false, true)
         val secondHeld = change(2, 100f, 60f, true, true)
-        h.send(NativeDragPointerEvent(listOf(firstUp, secondHeld), Offset.Zero))
-        assertFalse(h.state.dragging)
-        h.send(NativeDragPointerEvent(listOf(
+        h.send(listOf(firstUp, secondHeld))
+        assertFalse(h.dragging)
+        h.send(listOf(
             change(2, 100f, 60f, true, true), change(3, 260f, 60f, true, false),
-        ), Offset.Zero))
-        assertFalse(h.state.dragging)
-        h.send(NativeDragPointerEvent(listOf(
+        ))
+        assertFalse(h.dragging)
+        h.send(listOf(
             change(2, 100f, 60f, false, true), change(3, 260f, 60f, true, true),
-        ), Offset.Zero))
-        assertFalse(h.state.dragging)
+        ))
+        assertFalse(h.dragging)
         assertEquals(1, h.events.count { it.endsWith(":begin") })
-        h.send(NativeDragPointerEvent(listOf(change(3, 260f, 60f, false, true)), Offset.Zero))
+        h.send(listOf(change(3, 260f, 60f, false, true)))
         h.send(event(266f, 60f, true, false))
         // No animation frame has returned the puck from x=266 yet: this DOWN is ON the puck.
         // Source waits for radial slop before beginning the next fine-adjust drag.
-        assertFalse(h.state.dragging)
-        h.send(event(200f, 60f, true, true, previous = Offset(266f, 60f)))
-        assertTrue(h.state.dragging)
+        assertFalse(h.dragging)
+        h.send(event(200f, 60f, true, true, previous = PointF(266f, 60f)))
+        assertTrue(h.dragging)
         assertEquals(2, h.events.count { it.endsWith(":begin") })
     }
 
     @Test fun returnWaitsForItsFirstFrameThenReachesExactlyZeroAtTwoHundredTenMillis() {
-        val h = Harness()
+        val h = harness()
         h.send(event(266f, 60f, true, false))
         h.send(event(266f, 60f, false, true))
-        val start = h.state.horizontalPull
+        val start = h.horizontalPull
         assertEquals(1f, start, 0f)
-        h.state.frame(3_000_000_000L)
-        assertEquals(start, h.state.horizontalPull, 0f)
-        h.state.frame(3_105_000_000L)
-        assertTrue(h.state.horizontalPull > 0f && h.state.horizontalPull < start)
-        h.state.frame(3_210_000_000L)
-        assertEquals(0f, h.state.horizontalPull, 0f)
-        assertEquals(0f, h.state.rawVerticalPull, 0f)
-        assertFalse(h.state.needsFrames)
+        h.frame(3_000_000_000L)
+        assertEquals(start, h.horizontalPull, 0f)
+        h.frame(3_105_000_000L)
+        assertTrue(h.horizontalPull > 0f && h.horizontalPull < start)
+        h.frame(3_210_000_000L)
+        assertEquals(0f, h.horizontalPull, 0f)
+        assertEquals(0f, h.rawVerticalPull, 0f)
+        assertFalse(h.needsFrames)
     }
 
     @Test fun returnCurveMatchesReleasedFloatBitsAcrossCompleteAndInterruptedReturns() {
@@ -345,7 +364,7 @@ class NativeSpringFineSeekStateTest {
         }
         fun checkSample(elapsed: Long) {
             val expected = released(elapsed)
-            val actual = NativeSpringFineSeekStyle.Default.returnRemaining(elapsed)
+            val actual = geometry.horizontal(elapsed = elapsed)[3]
             assertEquals("remaining at $elapsed", expected.toRawBits(), actual.toRawBits())
             // A new return may begin at either sign or an interrupted fractional displacement.
             for (start in floatArrayOf(-1f, -.375f, -0.0f, 0f, .0001f, .625f, 1f)) {
@@ -361,12 +380,12 @@ class NativeSpringFineSeekStateTest {
     }
 
     @Test fun fractionalDensityKeepsOddCenteredPositionAndPhysicalPullDirection() {
-        val g = NativeSpringFineSeekGeometry(421, 316, 421f / 160f)
+        val g = Geometry(421, 316, 421f / 160f)
         assertEquals(168, g.hitWidth)
         assertEquals(127, g.puckLeft(0f))
         assertEquals(248, g.puckLeft(1f))
         assertEquals(6, g.puckLeft(-1f))
-        val tiny = NativeSpringFineSeekGeometry(60, 60, 2.5f)
+        val tiny = Geometry(60, 60, 2.5f)
         assertEquals(1f, tiny.inputHorizontalTravel, 0f)
         assertEquals(2.5f, tiny.drawHorizontalTravel, 0f)
     }
@@ -374,7 +393,7 @@ class NativeSpringFineSeekStateTest {
     @Test fun puckTracksPhysicalFieldCenterAcrossPullsAndDensities() {
         for (density in listOf(1f, 1.25f, 2.625f)) {
             for (width in listOf(300, 421)) {
-                val g = NativeSpringFineSeekGeometry(width, 316, density)
+                val g = Geometry(width, 316, density)
                 for (pull in listOf(-1f, -.4f, 0f, .4f, 1f)) {
                     val fieldCenter = width * .5f + pull * g.drawHorizontalTravel
                     val puckCenter = g.puckLeft(pull) + g.hitWidth * .5f
@@ -387,33 +406,11 @@ class NativeSpringFineSeekStateTest {
         }
     }
 
-    private inner class Harness(slop: Float = 10f, initialEnabled: Boolean = true, private val durationSeconds: Float = 100f) {
-        val events = mutableListOf<String>()
-        val commits = mutableListOf<Float>()
-        val pending = mutableListOf<Float>()
-        val beginRates = mutableListOf<Float>()
-        val shuttleRates = mutableListOf<Float>()
-        val state = NativeSpringFineSeekState({}, {})
-        init { state.bind(binding("old", enabled = initialEnabled), slop) }
-        fun binding(label: String, key: Any? = "recording", enabled: Boolean = true) =
-            SpringFineSeekBinding(enabled, false, durationSeconds, key,
-                onTogglePlayback = { events += "$label:toggle" },
-                onInteractionStart = { events += "$label:start" },
-                onBeginFineAdjust = { rate -> events += "$label:begin"; beginRates += rate },
-                onFineAdjust = { delta, hint ->
-                    assertEquals(.04f, hint, 0f); events += "$label:commit"; commits += delta
-                },
-                onUpdateFineAdjustShuttle = { rate, value -> shuttleRates += rate; pending += value },
-                onEndFineAdjust = { events += "$label:end" },
-                onCancelFineAdjust = { events += "$label:cancel" })
-        fun send(event: NativeDragPointerEvent) = state.pointer(event, NativePointerPass.MAIN, geometry)
-    }
-
     private fun event(x: Float, y: Float, pressed: Boolean, previouslyPressed: Boolean,
-                      consumed: Boolean = false, previous: Offset = Offset(x, y)) =
-        NativeDragPointerEvent(listOf(change(1, x, y, pressed, previouslyPressed, consumed, previous)), Offset.Zero)
-    private fun change(id: Long, x: Float, y: Float, pressed: Boolean, previouslyPressed: Boolean,
-                       consumed: Boolean = false, previous: Offset = Offset(x, y)) =
-        NativeDragPointerChange(id, 0L, Offset(x, y), previous, pressed, previouslyPressed,
-            PointerType.Touch, Offset(x, y), consumption = NativePointerConsumption(consumed))
+        consumed: Boolean = false, previous: PointF = PointF(x, y)) =
+        listOf(change(1, x, y, pressed, previouslyPressed, consumed, previous))
+
+    private fun change(id: Int, x: Float, y: Float, pressed: Boolean, previouslyPressed: Boolean,
+        consumed: Boolean = false, previous: PointF = PointF(x, y)) =
+        Contact(id, x, y, pressed, previouslyPressed, consumed, previous)
 }

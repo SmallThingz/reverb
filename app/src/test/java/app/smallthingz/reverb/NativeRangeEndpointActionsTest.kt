@@ -1,258 +1,223 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
 import android.app.Application
-import android.content.Context
 import android.graphics.Rect
 import android.os.Bundle
-import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
 import android.widget.FrameLayout
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
 import java.time.Duration
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
-import smallthingz.ui.text.view.NativeSourceAccessibilityNode
-import smallthingz.ui.text.view.PlainTextAccessibilityWindowScope
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers.getField
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class, shadows = [ServiceStateOsShadow::class])
+@Config(sdk = [35], application = Application::class, qualifiers = "w400dp-h800dp-mdpi",
+    shadows = [HomeClearServiceShadow::class, ServiceStateOsShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
 @LooperMode(LooperMode.Mode.PAUSED)
-class NativeRangeEndpointActionsTest {
+class NativeRangeEndpointActionsTest : HomeRecorderFixture() {
     @get:Rule val temporary = TemporaryFolder()
+
+    private val root = FrameLayout(activity)
+    private lateinit var window: NativeReverbWindow
+    private lateinit var snapshot: ReverbService.TimelineSnapshot
+    private lateinit var wave: NativeLibraryRangeView
+    private val draft: Any get() = getField(screen, "draft")
+    private val content: NativeHomeRangeContent get() = getField(draft, "content")
+    private val endpoint: View get() = checkNotNull(nativeHomeTimelineControls(wave)).endpoint(true)
+    private val earlierId = androidx.core.R.id.accessibility_custom_action_0
+    private val laterId = androidx.core.R.id.accessibility_custom_action_1
 
     @Test fun visibleCustomActionsWorkWhileWindowInputFocusIsReturning() = withEndpoint {
         assertFalse(root.hasWindowFocus())
-        val info = checkNotNull(endpoint.createAccessibilityNodeInfo())
+        val info = endpoint.createAccessibilityNodeInfo()
         assertTrue(info.isVisibleToUser)
         assertTrue(earlierId > 0 && laterId > 0 && earlierId != laterId)
-        assertEquals(1, info.actionList.count { it.id == earlierId })
-        assertEquals(1, info.actionList.count { it.id == laterId })
-
+        assertEquals(activity.getString(R.string.range_endpoint_earlier), info.actionList.single { it.id == earlierId }.label)
+        assertEquals(activity.getString(R.string.range_endpoint_later), info.actionList.single { it.id == laterId }.label)
         assertCustomAction(earlierId)
-        assertEquals(1f, state.startSeconds, 0f)
-        assertEquals(2f, state.endSeconds, 0f)
-        assertEquals(RangeEditTarget.END, state.lastTarget)
+        assertRange(1.0, 2.0, editingEnd = true)
         assertCustomAction(laterId)
-        assertEquals(3f, state.endSeconds, 0f)
-        assertEquals(2.0, state.selectionDurationExactSeconds, 0.0)
-        assertSame(snapshot, state.snapshot)
-        assertFalse(state.isPlaying || state.isScrubbing || state.selectionDurationEditing)
-        assertNull(state.playbackAnchor)
+        assertRange(1.0, 3.0, editingEnd = true)
+        assertEquals(2.0, checkNotNull(item("range.duration").durationWheel).seconds, 0.0)
+        assertFalse(checkNotNull(item(content.id + ".fine-seek").fineSeek).playing)
+        val input = getField<NativeHomeRangeInput>(content, "input")
+        assertFalse(getField<Boolean>(input, "dragging"))
+        assertEquals(-1, getField<Int>(input, "pointer"))
+        assertNull(getField<TimelineAudioPreviewController?>(content, "shuttle"))
+        assertNull(getField<NativeHomeDurationEdit?>(draft, "durationEdit"))
     }
 
     @Test fun missingHiddenClippedOrDisabledEndpointCannotUseAStaleAction() = withEndpoint {
-        val visible = node
-        for (unavailable in listOf(NativeSourceAccessibilityNode.absent(), visible.copy(hidden = true),
-            visible.copy(visibleToUser = false))) {
-            node = unavailable
-            assertRejected()
-        }
-        node = visible
+        val target = endpoint
+        val layer = target.parent as View
+        val previousImportance = layer.importantForAccessibility
+        target.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        assertVisible(target)
+        assertRejected(target)
+        target.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        layer.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        assertVisible(target)
+        assertRejected(target)
+        layer.importantForAccessibility = previousImportance
+        target.visibility = View.GONE
+        assertRejected(target)
+        target.visibility = View.INVISIBLE
+        assertRejected(target)
+        target.visibility = View.VISIBLE
+        target.translationY = (root.height * 2).toFloat()
+        assertFalse(target.getGlobalVisibleRect(Rect()))
+        assertRejected(target)
+        target.translationY = 0f
         root.visibility = View.INVISIBLE
-        assertRejected()
+        assertRejected(target)
         root.visibility = View.VISIBLE
-        endpoint.isEnabled = false
-        assertRejected()
+        target.isEnabled = false
+        assertRejected(target)
     }
 
     @Test fun lifecycleAndCurrentGestureRetainAdmission() = withEndpoint {
-        lifecycle.currentState = Lifecycle.State.STARTED
+        controller.pause()
+        assertEquals(Lifecycle.State.STARTED, activity.lifecycle.currentState)
         assertRejected()
-        lifecycle.currentState = Lifecycle.State.RESUMED
-        interactive = false
+        controller.resume()
+        content.setCovered(true)
         assertRejected()
-        interactive = true
-
-        state.beginSelectionDurationEdit()
-        val wheel = state.selectionDurationInteraction
+        content.setCovered(false)
+        controller.windowFocusChanged(true)
+        val edit = checkNotNull(checkNotNull(item("range.duration").durationWheel).begin())
         assertRejected()
-        assertSame(wheel, state.selectionDurationInteraction)
-        state.endSelectionDurationEdit()
+        assertSame(edit, getField<NativeHomeDurationEdit>(draft, "durationEdit"))
+        edit.finish(null)
+        controller.windowFocusChanged(false)
         assertCustomAction(earlierId)
-        assertEquals(2f, state.endSeconds, 0f)
+        assertRange(1.0, 2.0, editingEnd = true)
     }
 
     @Test fun detachedEndpointAndRetiredDelegateCannotEditTheLiveRange() = withEndpoint {
-        val retired = checkNotNull(endpoint.accessibilityDelegate)
-        root.removeView(endpoint)
-        assertFalse(endpoint.isAttachedToWindow)
-        assertRejected()
-        actions.close()
-        remountEndpoint()
-        actions = bind()
-        assertTrue(endpoint.isAttachedToWindow)
-        assertFalse(retired.performAccessibilityAction(endpoint, earlierId, null))
-        assertUnedited()
+        val old = endpoint
+        val retired = checkNotNull(old.accessibilityDelegate)
+        window.present("home", NativePage("Home", emptyList()))
+        assertFalse(old.isAttachedToWindow)
+        assertRejected(old)
+        present()
+        val live = endpoint
+        assertSame(old, live)
+        assertTrue(live.isAttachedToWindow)
+        assertFalse(retired.performAccessibilityAction(live, earlierId, null))
+        assertRange(1.0, 3.0, editingEnd = false)
         assertCustomAction(earlierId)
-        assertEquals(2f, state.endSeconds, 0f)
+        assertRange(1.0, 2.0, editingEnd = true)
     }
 
     @Test fun focusSelectionPhysicalKeysAndStandardProgressKeepTheirWindowFocusGuard() = withEndpoint {
         endpoint.isFocusableInTouchMode = true
         assertTrue(endpoint.requestFocus())
-        assertUnedited()
-        endpoint.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
-        endpoint.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
-        assertUnedited()
+        assertRange(1.0, 3.0, editingEnd = false)
+        pressLeft()
+        assertRange(1.0, 3.0, editingEnd = false)
         val progress = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 2f) }
-        assertFalse(endpoint.performAccessibilityAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, progress))
-        assertUnedited()
-
-        root.inputFocused = true
-        endpoint.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
-        endpoint.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals(2f, state.endSeconds, 0f)
+        assertFalse(endpoint.performAccessibilityAction(android.R.id.accessibilityActionSetProgress, progress))
+        assertRange(1.0, 3.0, editingEnd = false)
+        controller.windowFocusChanged(true)
+        pressLeft()
+        assertRange(1.0, 2.0, editingEnd = true)
     }
 
-    private fun withEndpoint(check: Fixture.() -> Unit) {
+    private fun withEndpoint(check: () -> Unit) {
         val directory = temporary.newFolder()
-        val previousRoot = ServiceStateOsShadow.fixtureRoot
-        val windowVisibilityOption = "robolectric.areWindowsMarkedVisible"
-        val previousWindowVisibility = System.getProperty(windowVisibilityOption)
+        val previous = ServiceStateOsShadow.fixtureRoot
         ServiceStateOsShadow.fixtureRoot = directory.toPath().toAbsolutePath().normalize()
         try {
-            // Robolectric's WindowManager otherwise omits ADD_FLAG_APP_VISIBLE at registration.
-            // The native ViewRoot consumes this flag before its first visibility traversal.
-            System.setProperty(windowVisibilityOption, "true")
             PersistentAudioChunkStore(directory, overwriteOldest = false, directorySync = {}).use { store ->
-                val rate = 8_000
-                val samples = ByteArray(rate * 4 * 2)
-                store.configure(RetentionMode.SIZE, 1_048_576L, rate, 1, PcmSampleFormat.PCM_16)
-                assertEquals(samples.size, store.append(samples, 0, samples.size))
+                val bytes = ByteArray(8000 * 4 * 2)
+                store.configure(RetentionMode.SIZE, 1_048_576L, 8000, 1, PcmSampleFormat.PCM_16)
+                assertEquals(bytes.size, store.append(bytes, 0, bytes.size))
                 store.sealActiveChunk()
-                ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 4.0))).use { snapshot ->
-                    assertEquals(4.0, snapshot.durationSeconds, 0.0)
-                    val controller = Robolectric.buildActivity(Activity::class.java).setup()
-                    try {
-                        Fixture(controller.get(), snapshot).use(check)
-                    } finally {
-                        controller.pause().stop().destroy()
+                val service = recorder()
+                connect(service)
+                val callbacks = Shadow.extract<HomeClearServiceShadow>(service)
+                callbacks.reads.last().state(1, false, ReverbService.BufferSlot.ONE_SHOT, 4f, bytes.size.toLong(),
+                    0f, 0L, true, false, true, RetentionMode.TIME, false)
+                screen.action("home.range.one", "")
+                snapshot = ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 4.0)))
+                assertEquals(4.0, snapshot.durationSeconds, 0.0)
+                callbacks.snapshotReply(snapshot)
+                activity.setContentView(root)
+                window = NativeReverbWindow(activity, root, blob) { id, value -> screen.action(id, value); true }
+                try {
+                    screen.action("range.end", "3")
+                    screen.action("range.start", "1")
+                    window.setStarted(true)
+                    present()
+                    wave = checkNotNull(window.mountedHomeRange()).second
+                    assertVisible(requireNotNull(root.findViewWithTag("range.submit")))
+                    assertVisible(endpoint)
+                    assertSame(root.windowToken, endpoint.windowToken)
+                    controller.windowFocusChanged(false)
+                    check()
+                } finally {
+                    try { window.close() } finally {
+                        screen.close()
+                        // Synchronize with the background release before retiring the fixture directory.
+                        snapshot.close()
                     }
                 }
             }
-        } finally {
-            ServiceStateOsShadow.fixtureRoot = previousRoot
-            if (previousWindowVisibility == null) System.clearProperty(windowVisibilityOption)
-            else System.setProperty(windowVisibilityOption, previousWindowVisibility)
-        }
+        } finally { ServiceStateOsShadow.fixtureRoot = previous }
     }
 
-    // Only input focus is simulated. The actual endpoint View and delegate are attached to one window.
-    private class WindowRoot(context: Context) : FrameLayout(context) {
-        var inputFocused = false
-        override fun hasWindowFocus(): Boolean = inputFocused
+    private fun present() {
+        window.present("home", screen.page())
+        main.idleFor(Duration.ofMillis(50))
     }
 
-    private class Fixture(activity: Activity, val snapshot: ReverbService.TimelineSnapshot) : AutoCloseable, LifecycleOwner {
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
-        val root = WindowRoot(activity)
-        val endpoint = NativeRangeEndpointView(activity)
-        private val platformControl = Button(activity)
-        private val textWindow = PlainTextAccessibilityWindowScope(root)
-        val state = RangeExportEditorState(4f).apply {
-            attachSnapshot(this@Fixture.snapshot)
-            setTarget(RangeEditTarget.START, 1f)
-            setTarget(RangeEditTarget.END, 3f)
-            selectTarget(RangeEditTarget.START)
-        }
-        var interactive = true
-        var node = NativeSourceAccessibilityNode(true, false, true, Rect(0, 0, 56, 56))
-        private var sourceReads = 0
-        private val initialNativeVisibility: String
-        lateinit var actions: NativeRangeEndpointActions
-        val earlierId = smallthingz.ui.R.id.accessibility_custom_action_0
-        val laterId = smallthingz.ui.R.id.accessibility_custom_action_1
+    private fun item(id: String) = screen.page().items.single { it.id == id }
 
-        init {
-            root.addView(endpoint, FrameLayout.LayoutParams(56, 56))
-            root.addView(platformControl, FrameLayout.LayoutParams(56, 56).apply { leftMargin = 72 })
-            activity.setContentView(root)
-            initialNativeVisibility = nativeVisibility(endpoint)
-            traverseWindow()
-            assertNativeVisibility(platformControl)
-            assertNativeVisibility(endpoint)
-            assertTrue(root.isAttachedToWindow && root.isShown)
-            assertNotNull(root.windowToken)
-            assertSame(root.windowToken, endpoint.windowToken)
-            actions = bind()
-        }
+    private fun assertRange(start: Double, end: Double, editingEnd: Boolean) {
+        assertEquals(start, item("range.start").value.toDouble(), 0.0)
+        assertEquals(end, item("range.end").value.toDouble(), 0.0)
+        assertEquals(editingEnd, getField<Boolean>(draft, "editingEnd"))
+        assertSame(snapshot, getField<ReverbService.TimelineSnapshot>(draft, "snapshot"))
+        assertNull(getField<PlaybackPositionAnchor?>(content, "anchor"))
+    }
 
-        fun bind() = NativeRangeEndpointActions(endpoint, root, state, RangeEditTarget.END,
-            lifecycle, { interactive }, textWindow, { sourceReads++; node })
+    private fun assertVisible(target: View) {
+        assertTrue(target.isAttachedToWindow && target.isShown && target.isEnabled)
+        assertEquals(View.VISIBLE, target.windowVisibility)
+        assertNotNull(target.windowToken)
+        assertTrue(target.getGlobalVisibleRect(Rect()))
+    }
 
-        fun remountEndpoint() {
-            root.addView(endpoint, FrameLayout.LayoutParams(56, 56))
-            traverseWindow()
-        }
+    private fun assertCustomAction(action: Int) {
+        assertVisible(endpoint)
+        assertSame(root.windowToken, endpoint.windowToken)
+        assertFalse(root.hasWindowFocus())
+        assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+        assertTrue(content.menuInputReady)
+        assertTrue(endpoint.createAccessibilityNodeInfo().isVisibleToUser)
+        assertTrue(endpoint.performAccessibilityAction(action, null))
+    }
 
-        private fun traverseWindow() {
-            // Let WindowManager deliver attachment and layout through two scheduled display frames.
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(34))
-        }
+    private fun assertRejected(target: View = endpoint) {
+        assertFalse(target.performAccessibilityAction(earlierId, null))
+        assertRange(1.0, 3.0, editingEnd = false)
+    }
 
-        private fun nativeVisibility(view: View): String {
-            val bounds = Rect()
-            val visible = view.getGlobalVisibleRect(bounds)
-            return "${view.javaClass.simpleName} attached=${view.isAttachedToWindow} shown=${view.isShown} " +
-                "enabled=${view.isEnabled} windowVisibility=${view.windowVisibility} " +
-                "globalVisible=$visible bounds=$bounds"
-        }
-
-        private fun assertNativeVisibility(view: View) {
-            val bounds = Rect()
-            val details = "${nativeVisibility(view)}; before traversal $initialNativeVisibility"
-            assertTrue(details, view.isAttachedToWindow && view.isShown && view.isEnabled)
-            assertEquals(details, View.VISIBLE, view.windowVisibility)
-            assertTrue(details, view.getGlobalVisibleRect(bounds) && !bounds.isEmpty)
-        }
-
-        fun assertCustomAction(action: Int) {
-            assertNativeVisibility(endpoint)
-            assertSame(root.windowToken, endpoint.windowToken)
-            assertFalse(root.hasWindowFocus())
-            assertEquals(Lifecycle.State.RESUMED, lifecycle.currentState)
-            assertTrue(interactive && state.durationActionAvailable && !state.selectionDurationInteraction.active)
-            assertTrue(node.present && !node.hidden && node.visibleToUser)
-            val readsBeforeDispatch = sourceReads
-            val handled = endpoint.performAccessibilityAction(action, null)
-            assertTrue("Custom action $action returned false after ${sourceReads - readsBeforeDispatch} " +
-                "source-node reads; before traversal $initialNativeVisibility", handled)
-        }
-
-        fun assertRejected() {
-            assertFalse(endpoint.performAccessibilityAction(earlierId, null))
-            assertUnedited()
-        }
-
-        fun assertUnedited() {
-            assertEquals(1f, state.startSeconds, 0f)
-            assertEquals(3f, state.endSeconds, 0f)
-            assertEquals(RangeEditTarget.START, state.lastTarget)
-            assertSame(snapshot, state.snapshot)
-            assertNull(state.playbackAnchor)
-        }
-
-        override fun close() {
-            try { actions.close() } finally { state.close() }
+    private fun pressLeft() {
+        val target = endpoint
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            target.dispatchKeyEvent(KeyEvent(1L, 1L, action, KeyEvent.KEYCODE_DPAD_LEFT, 0))
         }
     }
 }

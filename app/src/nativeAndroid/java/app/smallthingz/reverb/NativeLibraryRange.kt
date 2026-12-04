@@ -189,13 +189,18 @@ internal class NativeLibraryRange(
             if (!current()) { cancel(); return false }
             return position.advance(seconds, deltaSeconds, minimum, maximum) { requested ->
                 val millis = (requested * 1000.0).roundToInt()
+                val previousStart = start
+                val previousEnd = end
                 if (trim && fromStart) setBounds(millis, end)
                 else if (trim) setBounds(start, millis)
-                cursor = millis
-                touchedPosition = true
-                stoppedAnchor()
-                changed()
-                seconds
+                if (!touchedPosition || cursor != millis || start != previousStart || end != previousEnd) {
+                    cursor = millis
+                    touchedPosition = true
+                    stoppedAnchor()
+                    changed()
+                }
+                // advance retains the unrounded request even if the displayed millisecond stayed put.
+                if (current()) seconds else null
             }
         }
 
@@ -261,6 +266,7 @@ internal class NativeLibraryRange(
 
     init {
         bindWaveformInput()
+        view.timeReadout = NativeLibraryTimeReadout(id).also { it.update(cursor, duration, trimming) }
         view.tag = id
         NativeLibraryRangeSlots.publish(id, view)
     }
@@ -486,7 +492,11 @@ internal class NativeLibraryRange(
         cancelFineSeek()
         if (previewPlaying) { stopPreview(); changed(); return }
         val token = ++generation
-        val from = if (cursor in start until end) cursor else start
+        val from = when {
+            cursor in start until end -> cursor
+            !activeStart && cursor >= end -> maxOf(start, end - 3_000)
+            else -> start
+        }
         RecordingPlayback.pauseCurrent()
         previewPlaying = true
         val accepted = preview.playRecording(context, row, from, end, onProgress = { sample ->
@@ -535,6 +545,7 @@ internal class NativeLibraryRange(
 
     private fun paint() {
         if (!view.hostResumed) return
+        view.timeReadout?.update(cursor, duration, trimming)
         val anchor = if (trimming || fineSeek != null || ordinaryGesture != null) previewAnchor else service.takeIf { it.matches(row) }?.playbackAnchor
             ?: previewAnchor.takeIf { touchedPosition }
         view.bind(duration, start, end, anchor)

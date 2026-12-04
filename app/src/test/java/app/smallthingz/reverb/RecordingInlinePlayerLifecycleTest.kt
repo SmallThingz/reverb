@@ -1,75 +1,124 @@
 package app.smallthingz.reverb
 
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import android.media.MediaPlayer
+import android.view.MotionEvent
+import android.view.ViewGroup
+import org.junit.Assert.*
 import org.junit.Test
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowMediaPlayer
+import org.robolectric.util.ReflectionHelpers
 
-class RecordingInlinePlayerLifecycleTest {
-    @Test
-    fun hideOrPause_revokesBothWaveformAndPendingSeekResume() {
-        val state = InlinePlayerBookkeeping()
-        state.resumeAfterScrub = true
-        state.seeks.request(1_000, true)
-        state.revokeResume()
-        assertFalse(state.resumeAfterScrub)
-        assertFalse(state.seeks.resume)
-        // The in-flight seek still needs its callback drained; revocation must not
-        // falsely admit another simultaneous native seek.
-        assertTrue(state.seeks.pending)
-        state.seeks.completed()
-        assertFalse(state.seeks.resume)
+@Config(shadows = [PlaybackSessionOsShadow::class])
+class RecordingInlinePlayerLifecycleTest : InlineLibraryPlaybackFixture() {
+    @Test fun hideOrPause_revokesBothWaveformAndPendingSeekResume() {
+        for (pauseActivity in listOf(false, true)) withPlayer { row, range, media, queue ->
+            RecordingPlayback.seek(row, 1000, true)
+            idle()
+            assertTrue(queue.pending && queue.resume)
+            touch(range, MotionEvent.ACTION_DOWN, 250f)
+            assertTrue(range.gestureActive)
+            assertFalse(range.touchedPosition)
+            if (pauseActivity) controller.pause() else (range.view.parent as ViewGroup).removeView(range.view)
+            try {
+                assertFalse(range.view.hostResumed)
+                assertFalse(range.gestureActive)
+                touch(range, MotionEvent.ACTION_UP, 800f)
+                assertFalse(range.touchedPosition)
+                assertFalse(queue.resume)
+                assertTrue(queue.pending)
+                assertEquals(1000, media.pendingSeek)
+                media.invokeSeekCompleteListener()
+                idle()
+                assertEquals(1000, media.currentPositionRaw)
+                assertFalse(queue.pending || queue.resume || media.isReallyPlaying || live.wantsPlayback)
+            } finally { if (pauseActivity) controller.resume() }
+        }
     }
 
-    @Test
-    fun initialPlayback_waitsWhileHiddenOrEditing() {
-        assertFalse(inlinePlaybackShouldAutoStart(true, true, true, blocked = true))
-        assertTrue(inlinePlaybackShouldAutoStart(true, true, true, blocked = false))
-        assertFalse(inlinePlaybackShouldAutoStart(true, false, true, blocked = false))
+    @Test fun initialPlayback_waitsWhileHiddenOrEditing() {
+        library.action(rowId(a), "")
+        val hidden = checkNotNull(detail)
+        assertFalse(hidden.view.isAttachedToWindow)
+        noStart()
+        action("trim")
+        assertTrue(hidden.trimming)
+        mount(hidden)
+        noStart()
+        press()
+        assertFalse(hidden.trimming)
+        press()
+        assertNull(detail)
+        library.action(rowId(b), "")
+        val ready = checkNotNull(detail)
+        noStart()
+        mount(ready)
+        expectStart(b)
+        reattach(ready)
+        noStart()
     }
 
-    @Test
-    fun mediaPlayerCallback_requiresExactLivePlayerOwnership() {
-        assertTrue(
-            inlinePlaybackCallbackIsCurrent(
-                released = false,
-                disposed = false,
-                samePlayer = true,
-            ),
-        )
-        assertFalse(
-            inlinePlaybackCallbackIsCurrent(
-                released = true,
-                disposed = false,
-                samePlayer = true,
-            ),
-        )
-        assertFalse(
-            inlinePlaybackCallbackIsCurrent(
-                released = false,
-                disposed = true,
-                samePlayer = true,
-            ),
-        )
-        assertFalse(
-            inlinePlaybackCallbackIsCurrent(
-                released = false,
-                disposed = false,
-                samePlayer = false,
-            ),
-        )
+    // Deliver the very listener installed by the service even after release clears the platform slot.
+    private fun listener(player: MediaPlayer, shadow: ShadowMediaPlayer): MediaPlayer.OnSeekCompleteListener {
+        for (holder in listOf(shadow, player)) {
+            for (field in holder.javaClass.declaredFields.filter { it.type == MediaPlayer.OnSeekCompleteListener::class.java }) {
+                field.isAccessible = true
+                (field.get(holder) as? MediaPlayer.OnSeekCompleteListener)?.let { return it }
+            }
+        }
+        error("Service player has no seek completion listener")
     }
 
-    @Test
-    fun oldPlayerCallback_staysRejectedAfterNewRevisionClearsSharedReleasedFlag() {
-        // Disposing a revision sets its local disposed flag permanently. A newer revision may
-        // legitimately reset the shared playbackBookkeeping.released flag, but that must never
-        // make a queued callback from the old MediaPlayer current again.
-        assertFalse(
-            inlinePlaybackCallbackIsCurrent(
-                released = false,
-                disposed = true,
-                samePlayer = false,
-            ),
-        )
+    @Test fun mediaPlayerCallback_requiresExactLivePlayerOwnership() = withPlayer { row, _, media, queue ->
+        val service = ReflectionHelpers.getField<RecordingPlaybackService>(RecordingPlayback, "service")
+        val player = ReflectionHelpers.getField<MediaPlayer>(service, "player")
+        val completion = listener(player, media)
+        val other = MediaPlayer()
+        try {
+            RecordingPlayback.seek(row, 1000, false)
+            val held = live
+            completion.onSeekComplete(other)
+            assertSame(held, live)
+            assertTrue(queue.pending)
+            media.invokeSeekCompleteListener()
+            assertFalse(queue.pending)
+            assertEquals(1000, live.positionMillis)
+            RecordingPlayback.stop(row)
+            val released = live
+            completion.onSeekComplete(player)
+            assertSame(released, live)
+            service.onDestroy()
+            val disposed = live
+            completion.onSeekComplete(player)
+            assertSame(disposed, live)
+        } finally { other.release() }
     }
+
+    @Test fun oldPlayerCallback_staysRejectedAfterNewRevisionClearsSharedReleasedFlag() =
+        withPlayer { row, _, oldMedia, queue ->
+            val service = ReflectionHelpers.getField<RecordingPlaybackService>(RecordingPlayback, "service")
+            val old = ReflectionHelpers.getField<MediaPlayer>(service, "player")
+            val completion = listener(old, oldMedia)
+            val generation = live.generation
+            RecordingPlayback.stop(row)
+            assertTrue(RecordingPlayback.play(activity, row))
+            service.onStartCommand(checkNotNull(nextIntent()), 0, 2)
+            val replacement = prepareServicePlayer(service)
+            val current = ReflectionHelpers.getField<MediaPlayer>(service, "player")
+            assertNotSame(old, current)
+            assertNotEquals(generation, live.generation)
+            RecordingPlayback.seek(row, 1250, false)
+            val held = live
+            // The old generation must be rejected even if Android supplies the new player.
+            for (candidate in listOf(old, current)) {
+                completion.onSeekComplete(candidate)
+                assertSame(held, live)
+                assertTrue(queue.pending)
+                assertEquals(1250, replacement.pendingSeek)
+            }
+            replacement.invokeSeekCompleteListener()
+            assertFalse(queue.pending)
+            assertEquals(1250, live.positionMillis)
+            noStart()
+        }
 }

@@ -289,10 +289,9 @@ internal open class PlaybackStateLibraryFixture(
                 for (row in launches + details.map { it.row }) RecordingPlayback.stop(row)
                 RecordingPlayback.publish(publisher, priorPlayback)
                 RecordingPlayback.detach(publisher)
-                val owned = AppFeedbackCenter.events.value.map { it.id }.toSet() - priorFeedback.map { it.id }.toSet()
-                repeat(owned.size) {
-                    AppFeedbackCenter.events.value.firstOrNull()?.takeIf { it.id in owned }?.let { AppFeedbackCenter.acknowledge(it.id) }
-                }
+                val previousIds = priorFeedback.mapTo(hashSetOf()) { it.id }
+                AppFeedbackCenter.events.value.filterNot { it.id in previousIds }
+                    .forEach(AppFeedbackCenter::acknowledgeDisplayed)
                 assertEquals(priorFeedback, AppFeedbackCenter.events.value)
             } finally {
                 owner.pause().stop().destroy()
@@ -344,7 +343,7 @@ internal class PlaybackConsentMedia(private val app: Application, template: Reco
         override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
             if (method != "create_write_request") return super.call(method, arg, extras)
             val clip = requireNotNull(extras?.getParcelable("clip_data", ClipData::class.java))
-            requests += (0 until clip.itemCount).map { clip.getItemAt(it).uri }
+            requests += (0 until clip.itemCount).map { requireNotNull(clip.getItemAt(it).uri) }
             val sender = PendingIntent.getActivity(app, 42, Intent("reverb.test.PLAYBACK_CONSENT"),
                 PendingIntent.FLAG_IMMUTABLE)
             return Bundle().apply { putParcelable("result", sender) }

@@ -10,4 +10,7 @@ internal data class NativeFineSeekModel(
     val compact: Boolean,
     val begin: (initialRate: Float) -> NativeFineSeekGesture?,
     val toggle: () -> Unit,
+    val captureAdmission: () -> (() -> Boolean) = { { true } },
+    val interactionStart: () -> Unit = {},
+    val cancelInput: () -> Unit = {},
 )

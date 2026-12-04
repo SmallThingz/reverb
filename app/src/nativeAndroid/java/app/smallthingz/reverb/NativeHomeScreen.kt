@@ -756,9 +756,11 @@ internal class NativeHomeScreen(
         }
     }
 
-    private fun canPlayRange(d: ExportDraft) = draft === d && started && !closed && !coveredByLibrary && host.isCurrentRoute &&
+    private fun canEditRange(d: ExportDraft) = draft === d && started && !closed && !coveredByLibrary && host.isCurrentRoute &&
         !d.closingInteractively && permissionMissing() == null && notice == null && d.warning == null &&
-        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.window.decorView.hasWindowFocus()
+        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !activity.isFinishing && !activity.isDestroyed
+
+    private fun canPlayRange(d: ExportDraft) = canEditRange(d) && activity.window.decorView.hasWindowFocus()
 
     internal fun beginRangeBack(id: String): NativeHomeRangeSource? {
         val d = draft ?: return null
@@ -800,7 +802,7 @@ internal class NativeHomeScreen(
 
     private fun openRangeContent(d: ExportDraft) {
         val content = NativeHomeRangeContent(activity, d.snapshot) { start, end ->
-            if (canPlayRange(d) && start >= 0 && start < end && end <= d.snapshot.durationSeconds &&
+            if (canEditRange(d) && d.durationEdit == null && start >= 0 && start < end && end <= d.snapshot.durationSeconds &&
                 (d.start.toDoubleOrNull() != start || d.end.toDoubleOrNull() != end)) {
                 d.start = start.toString()
                 d.end = end.toString()
@@ -810,8 +812,10 @@ internal class NativeHomeScreen(
         }
         d.content = content
         content.admitsInput = { canPlayRange(d) && d.durationEdit == null }
+        content.admitsMenu = { d.content === content && canEditRange(d) && d.durationEdit == null &&
+            clearDraft == null && !busy() && lastPage?.sheet == null }
         content.onTargetSelected = { editingEnd ->
-            if (canPlayRange(d) && d.durationEdit == null && d.editingEnd != editingEnd) {
+            if (canEditRange(d) && d.durationEdit == null && d.editingEnd != editingEnd) {
                 d.fine?.revoke()
                 d.editingEnd = editingEnd
                 publish()

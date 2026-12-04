@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
@@ -192,35 +193,42 @@ abstract class InlineLibraryPlaybackFixture {
         assertFalse(RecordingPlayback.hasPendingStart())
     }
 
+    internal fun withPlayer(exercise: (RecordingEntity, NativeLibraryRange, ShadowMediaPlayer, InlinePlaybackSeekQueue) -> Unit) =
+        withPlayer(2000, exercise)
+
     /** Keep the service's registered MediaPlayer listeners and seek queue; delay only Android's callbacks. */
-    internal fun withPlayer(exercise: (RecordingEntity, NativeLibraryRange, ShadowMediaPlayer, InlinePlaybackSeekQueue) -> Unit) {
+    internal fun withPlayer(durationMillis: Int,
+        exercise: (RecordingEntity, NativeLibraryRange, ShadowMediaPlayer, InlinePlaybackSeekQueue) -> Unit) {
+        require(durationMillis > 0)
+        val dataBytes = durationMillis * 8L * PcmSampleFormat.PCM_16.bytesPerSample // 8 mono frames per millisecond
+        val header = buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, dataBytes)
         val file = File.createTempFile("inline-authority-", ".wav", app.cacheDir)
         val controller = Robolectric.buildService(RecordingPlaybackService::class.java)
         val service = controller.get()
         val job = checkNotNull(ReflectionHelpers.getField<CoroutineScope>(service, "scope").coroutineContext[Job])
         var recording: RecordingEntity? = null
         try {
-            val samples = ByteArray(32_000) // 2 s of 8 kHz mono PCM16
-            file.outputStream().use { out ->
-                out.write(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, samples.size.toLong()))
-                out.write(samples)
+            RandomAccessFile(file, "rw").use { out ->
+                out.write(header)
+                out.setLength(header.size + dataBytes)
             }
             PlaybackSessionOsShadow.targetPath = file.absolutePath
             val row = a.copy(id = file.absolutePath, directoryId = checkNotNull(file.parent),
-                sizeBytes = file.length(), fileIdentity = resolveFileIdentity(file))
+                durationMillis = durationMillis.toLong(), sizeBytes = file.length(), fileIdentity = resolveFileIdentity(file))
             recording = row
             assertTrue(row.fileIdentity.isNotBlank())
             catalogRows = listOf(row, b)
             library.stop()
             library.start()
             idle()
-            ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(2000, 120_000) }
+            ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(durationMillis, 120_000) }
             shadowOf(app.getSystemService(AudioManager::class.java))
                 .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             controller.create()
             val range = open(row)
             controller.withIntent(checkNotNull(nextIntent())).startCommand(0, 1)
             val media = prepareServicePlayer(service)
+            assertEquals(durationMillis, live.durationMillis)
             val ownership = ReflectionHelpers.getField<RecordingPlaybackOwnership>(service, "ownership")
             exercise(row, range, media, ownership.seeks)
         } finally {

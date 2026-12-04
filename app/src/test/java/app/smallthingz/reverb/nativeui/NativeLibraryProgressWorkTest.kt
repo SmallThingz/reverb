@@ -6,6 +6,7 @@ import android.widget.TextView
 import app.smallthingz.reverb.*
 import java.io.DataInputStream
 import java.io.IOException
+import java.util.IdentityHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
@@ -105,30 +106,55 @@ class NativeLibraryProgressWorkTest {
         val host = NativeLibraryWindowHost()
         var reads = 0
         var replacements = 0
-        private var source: List<NativeLibrarySlot>? = null
-        private lateinit var counted: List<NativeLibrarySlot>
+        private var submitted: List<NativeLibrarySlot>? = null
+        private val observations = IdentityHashMap<List<NativeLibrarySlot>, List<NativeLibrarySlot>>()
+
+        // The wire encoder recognizes a retained finished segment by reference. Preserve
+        // that boundary and observe the actual source list only when the encoder reads it.
+        private fun observe(slots: List<NativeLibrarySlot>): List<NativeLibrarySlot> = observations.getOrPut(slots) {
+            if (slots is NativeLibrarySegments<NativeLibrarySlot>) {
+                NativeLibrarySegments(observe(slots.prefix), observe(slots.finished))
+            } else object : AbstractList<NativeLibrarySlot>() {
+                override val size get() = slots.size
+                override fun get(index: Int) = slots[index].also { reads++ }
+            }
+        }
+
+        private fun DataInputStream.checkKinds(slots: List<NativeLibrarySlot>) {
+            assertEquals(slots.size, readInt())
+            for (slot in slots) {
+                val kind = when (slot.kind) {
+                    "heading" -> 1
+                    "text", "edit" -> 2
+                    "library-range" -> 3
+                    else -> 0
+                }
+                assertEquals(slot.id, kind, readUnsignedByte())
+            }
+        }
 
         fun send(page: NativePage): Int {
             val window = checkNotNull(page.libraryWindow)
             val slots = window.slots
-            if (source !== slots) {
-                source = slots
-                counted = object : AbstractList<NativeLibrarySlot>() {
-                    override val size get() = slots.size
-                    override fun get(index: Int) = slots[index].also {
-                        reads++
-                    }
-                }
-            }
-            host.publish(window.copy(slots = counted))
+            host.publish(window.copy(slots = observe(slots)))
             val bytes = host.packet(byteArrayOf(), page.items)
             val mode = DataInputStream(bytes.inputStream()).use { input ->
                 val mode = input.readUnsignedByte()
-                if (mode == 2) {
-                    replacements++
-                    assertEquals(slots.size, input.readInt())
-                    input.readFully(ByteArray(slots.size))
-                } else assertEquals(1, mode)
+                when (mode) {
+                    1 -> assertSame(submitted, slots)
+                    2 -> {
+                        replacements++
+                        input.checkKinds(slots)
+                    }
+                    3 -> {
+                        val previous = submitted as NativeLibrarySegments<NativeLibrarySlot>
+                        val next = slots as NativeLibrarySegments<NativeLibrarySlot>
+                        assertSame(previous.finished, next.finished)
+                        assertEquals(previous.prefix.size, input.readInt())
+                        input.checkKinds(next.prefix)
+                    }
+                    else -> fail("Unexpected catalog packet mode $mode")
+                }
                 for (item in page.items) {
                     assertEquals(item.id, window.itemRows[item.id]?.plus(1) ?: 0, input.readInt())
                 }
@@ -136,6 +162,7 @@ class NativeLibraryProgressWorkTest {
                 mode
             }
             host.presented()
+            submitted = slots
             return mode
         }
     }
@@ -146,10 +173,14 @@ class NativeLibraryProgressWorkTest {
         val initial = page()
         val packets = Packets()
         assertEquals(2, packets.send(initial))
+        val initialJob = initial.item(jobId)
+        val saving = host.activity.getString(R.string.save_job_materializing)
+        assertEquals(SavePhase.SAVING, initialJob.saveJobPhase)
+        assertEquals(saving, initialJob.saveJobStatus)
         val posted = invalidations
         publish(job.copy(progress = .1f))
         val progress = page()
-        assertEquals(percent(.1f), progress.item(jobId).value)
+        assertEquals(initialJob.copy(value = percent(.1f)), progress.item(jobId))
         assertEquals(initial.items.filterNot { it.id == jobId }, progress.items.filterNot { it.id == jobId })
         assertEquals(1, packets.send(progress))
         assertEquals(posted + 1, invalidations)
@@ -198,19 +229,51 @@ class NativeLibraryProgressWorkTest {
         val expanded = simultaneous { tap(id) }
         assertEquals(details.single().id, expanded.items.single { it.kind == "library-range" }.id)
         val owner = details.single()
-        assertEquals("edit", simultaneous { tap(page().field("trim").id) }.field("end").kind)
-        assertTrue(screen.back())
-        tap(page().field("collapse").id)
-        assertTrue(owner.closed)
+        val mounts = FrameLayout(host.activity)
+        host.activity.setContentView(mounts)
+        mounts.addView(owner.view)
+        try {
+            assertTrue(owner.view.isAttachedToWindow && owner.view.isShown)
+            assertEquals("edit", simultaneous { tap(page().field("trim").id) }.field("end").kind)
+            assertTrue(owner.trimming)
+            assertTrue(screen.back())
+            assertFalse(owner.trimming)
+            assertFalse(owner.closed)
+            assertSame(owner, details.single())
+            assertSame(mounts, owner.view.parent)
+            assertEquals(owner.id, page().items.single { it.kind == "library-range" }.id)
+            tap(page().field("collapse").id)
+            assertTrue(owner.closed)
+        } finally { mounts.removeView(owner.view) }
+        assertFalse(owner.view.isAttachedToWindow)
         val undo = simultaneous { menu(target, "delete") }.field("undo")
         assertTrue(undo.value.contains(target.displayName))
         tap(undo.id)
 
         publish(job.copy(displayName = "New title", progress = .5f))
         assertEquals("New title", page().item(jobId).label)
+        // Equal visible captions can describe different phases. The renderer uses both
+        // semantic fields, and a duration change must reach the underlying pending entry.
+        val reporting = job.copy(displayName = "New title", progress = .5f, error = "Waiting for storage")
+        publish(reporting)
+        val statusChanged = page().item(jobId)
+        assertEquals(SavePhase.SAVING, statusChanged.saveJobPhase)
+        assertEquals(reporting.error, statusChanged.saveJobStatus)
+        assertEquals(host.activity.getString(R.string.save_job_progress, "Waiting for storage", 50), statusChanged.value)
+        val recovering = reporting.copy(phase = SavePhase.RECOVERING)
+        publish(recovering)
+        val phaseChanged = page().item(jobId)
+        assertEquals(statusChanged.copy(saveJobPhase = SavePhase.RECOVERING), phaseChanged)
+        val longer = recovering.copy(durationMillis = 3456)
+        publish(longer)
+        assertEquals(phaseChanged, page().item(jobId))
+        assertEquals(longer, sections().filterIsInstance<LibraryListItem.Pending>().single { it.save.id == job.id }.save)
         publish(job.copy(phase = SavePhase.FAILED, error = "Encoder failed"))
         var shown = show(0, 20)
-        assertEquals("Encoder failed", shown.item(jobId).value)
+        val failed = shown.item(jobId)
+        assertEquals(SavePhase.FAILED, failed.saveJobPhase)
+        assertEquals("Encoder failed", failed.saveJobStatus)
+        assertEquals("Encoder failed", failed.value)
         assertTrue(shown.item(retry).enabled)
         val gate = CompletableDeferred<List<RecordingEntity>>()
         scanGate = gate
@@ -246,24 +309,25 @@ class NativeLibraryProgressWorkTest {
         for (count in listOf(0, 100, 1000)) for (visible in listOf(true, false)) fixture(count) {
             val selected = catalog.firstOrNull()?.let { row(it).id }
             if (selected != null) tap(selected, "select")
-            val initial = page()
-            val packets = Packets()
-            assertEquals(2, packets.send(initial))
-            val slotCount = count + (if (count > 0) 1 else 0) + 1
-            assertEquals(slotCount, packets.reads)
-            assertEquals(slotCount, initial.window.slots.size)
-            val entries = sections()
-            assertEquals(count, entries.count { it is LibraryListItem.Recording })
-            // Count lookups from the actual screen publication as well as descriptor reads
-            // from the packet. A bounded packet can still recompute every finished caption.
-            @Suppress("UNCHECKED_CAST")
-            val index = RecordingLookups(screen.stored("byId") as Map<String, Any>)
-            screen.field("byId").set(screen, index)
+            // Sample progress after the Activity visibility transition has settled.
             val scansBefore = scans
-            val hydrated = initial.items.filterNot { it.id == jobId }
-            // Keep the Library owner subscribed across Activity visibility loss.
             if (!visible) owner.pause().stop()
             try {
+                idle()
+                val initial = page()
+                val packets = Packets()
+                assertEquals(2, packets.send(initial))
+                val slotCount = count + (if (count > 0) 1 else 0) + 1
+                assertEquals(slotCount, packets.reads)
+                assertEquals(slotCount, initial.window.slots.size)
+                val entries = sections()
+                assertEquals(count, entries.count { it is LibraryListItem.Recording })
+                // Count lookups from the actual screen publication as well as descriptor reads
+                // from the packet. A bounded packet can still recompute every finished caption.
+                @Suppress("UNCHECKED_CAST")
+                val index = RecordingLookups(screen.stored("byId") as Map<String, Any>)
+                screen.field("byId").set(screen, index)
+                val hydrated = initial.items.filterNot { it.id == jobId }
                 repeat(30) { n ->
                     val sample = (n + 1) / 31f
                     val before = invalidations
@@ -278,14 +342,14 @@ class NativeLibraryProgressWorkTest {
                     assertEquals(initial.window, next.window)
                     assertEquals(1, packets.send(next))
                 }
+                if (index.reads != 0) repeatedWork += "$count recordings, visible=$visible: ${index.reads} finished-row lookups"
+                assertEquals(1, packets.replacements)
+                assertEquals(slotCount, packets.reads)
             } finally { if (!visible) owner.restart().start().resume() }
-            if (index.reads != 0) repeatedWork += "$count recordings, visible=$visible: ${index.reads} finished-row lookups"
             val latest = page()
             assertEquals(percent(30 / 31f), latest.item(jobId).value)
             assertEquals(listOfNotNull(selected), latest.summaries().filter { it.kind == "library-recording-selected" }.map { it.id })
             assertEquals(scansBefore, scans)
-            assertEquals(1, packets.replacements)
-            assertEquals(slotCount, packets.reads)
         }
         assertTrue(repeatedWork.joinToString("\n"), repeatedWork.isEmpty())
     }
@@ -417,21 +481,9 @@ class NativeLibraryProgressWorkTest {
         assertEquals(1001, slots.size)
         assertEquals("heading", slots.first().kind)
         val index = screen.stored("byId")
-        // Preserve the production list type here: a segmented catalog may expose its retained
-        // suffix directly to the encoder. Measure the actual bytes sent ahead of the row map.
-        val encoder = NativeLibraryWindowHost()
-        fun catalogBytes(shown: NativePage): Int {
-            encoder.publish(shown.window)
-            val bytes = encoder.packet(byteArrayOf(), shown.items)
-            encoder.presented()
-            val metadataSize = bytes.size - Int.SIZE_BYTES * shown.items.size
-            assertTrue(metadataSize > 0)
-            DataInputStream(bytes.inputStream(metadataSize, bytes.size - metadataSize)).use { rows ->
-                for (item in shown.items) assertEquals(item.id, shown.window.itemRows[item.id]?.plus(1) ?: 0, rows.readInt())
-            }
-            return metadataSize
-        }
-        assertEquals(1 + Int.SIZE_BYTES + slots.size, catalogBytes(initial))
+        val packets = Packets()
+        assertEquals(2, packets.send(initial))
+        assertEquals(slots.size, packets.reads)
         val scansBefore = scans
         val gaps = mutableListOf<String>()
         fun verify(stage: String, vararg prefix: String) {
@@ -447,8 +499,11 @@ class NativeLibraryProgressWorkTest {
             val recreated = slots.indices.count { slots[it] !== newSlots[it] }
             if (rebuilt != 0 || recreated != 0) gaps += "$stage rebuilt $rebuilt finished entries and $recreated descriptors"
             if (screen.stored("byId") !== index) gaps += "$stage replaced the recording lookup table"
-            val bytes = catalogBytes(shown)
-            if (bytes >= slots.size) gaps += "$stage sent $bytes catalog bytes for a prefix of ${actual.size} and an unchanged suffix of ${slots.size}"
+            val priorReads = packets.reads
+            val mode = packets.send(shown)
+            if (mode != 3) gaps += "$stage sent packet mode $mode for a prefix replacement"
+            val read = packets.reads - priorReads
+            if (read != actual.size) gaps += "$stage read $read descriptors for a prefix of ${actual.size}"
         }
         publish(job)
         verify("insert", jobId)
@@ -541,25 +596,28 @@ class NativeLibraryProgressWorkTest {
         packets.send(page())
         val readsWithOnlyNeighbor = owner.waveformReads.toList()
         mounts.addView(owner.view)
-        idle()
-        assertTrue(owner.view.isAttachedToWindow)
-        val verified = page()
-        assertEquals(listOf(target), owner.waveformReads)
-        assertEquals(LibraryDetailMode.PLAYBACK, verified.detailTarget?.mode)
-        assertTrue(verified.editorsReady)
-        assertEquals(waiting.summaries(), verified.summaries())
-        assertSame(waiting.window.slots, verified.window.slots)
-        assertEquals(1, packets.send(verified))
-        for (first in listOf(1, 70, 1)) {
-            val current = show(first, first + 3)
-            assertSame(owner, details.single())
-            assertEquals(1, current.window.itemRows[owner.id])
+        try {
+            idle()
+            assertTrue(owner.view.isAttachedToWindow)
+            val verified = page()
             assertEquals(listOf(target), owner.waveformReads)
-            assertEquals(1, packets.send(current))
-        }
-        assertEquals(waiting.window.slots.size, packets.reads)
-        tap(page().field("collapse").id)
-        assertTrue(owner.closed)
+            assertEquals(LibraryDetailMode.PLAYBACK, verified.detailTarget?.mode)
+            assertTrue(verified.editorsReady)
+            assertEquals(waiting.summaries(), verified.summaries())
+            assertSame(waiting.window.slots, verified.window.slots)
+            assertEquals(1, packets.send(verified))
+            for (first in listOf(1, 70, 1)) {
+                val current = show(first, first + 3)
+                assertSame(owner, details.single())
+                assertEquals(1, current.window.itemRows[owner.id])
+                assertEquals(listOf(target), owner.waveformReads)
+                assertEquals(1, packets.send(current))
+            }
+            assertEquals(waiting.window.slots.size, packets.reads)
+            tap(page().field("collapse").id)
+            assertTrue(owner.closed)
+        } finally { mounts.removeView(owner.view) }
+        assertFalse(owner.view.isAttachedToWindow)
         assertFalse(page().items.any { it.id == owner.id })
         assertTrue(starts.isEmpty())
         assertEquals("Catalog proof admitted a read while the expanded owner was detached", emptyList<RecordingEntity>(), detachedReads)

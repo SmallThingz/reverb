@@ -1,71 +1,70 @@
 package app.smallthingz.reverb.nativeui
 
+import android.app.Activity
 import android.app.Application
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.view.View
-import android.view.ViewGroup
-import app.smallthingz.reverb.NativeRangeExportPresentation
-import app.smallthingz.reverb.RangeEditTarget
-import app.smallthingz.reverb.RangeExportEditorState
+import android.widget.FrameLayout
+import app.smallthingz.reverb.NativeHomeRangeContent
+import app.smallthingz.reverb.NativeHomeTimelineAppearance
+import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.reverb.NativeLibraryRangeView
+import app.smallthingz.reverb.nativeHomeTimelineControls
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RuntimeEnvironment
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import smallthingz.ui.components.NativeUiAppearance
-import smallthingz.ui.components.waveform.ProgressiveWaveformData
-import smallthingz.ui.components.waveform.ProgressiveWaveformFrame
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.unit.Density
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class NativeRangeTimelineAppearanceTest {
     @Test fun appearanceMovesWaveformHitTargetsAndBubblesWhileTimeUsesFloatGeometry() {
-        val context = RuntimeEnvironment.getApplication()
-        val resolver = createFontFamilyResolver(context)
-        val defaults = NativeUiAppearance.Default
-        val surfaces = defaults.groupSurfaces
-        val alternate = defaults.copy(groupSurfaces = surfaces.copy(
-            rangeTimeline = surfaces.rangeTimeline.copy(sideInsetDp = 13f, waveformTopDp = 33f,
-                waveformHeightDp = 120f, endpointWidthDp = 37f),
-            rangeTimeBubble = surfaces.rangeTimeBubble.copy(widthDp = 96f, heightDp = 32f, topDp = 5f),
-        ))
-        val editor = RangeExportEditorState(120f)
-        editor.setTarget(RangeEditTarget.START, 30f)
-        val empty = FloatArray(0)
-        val presentation = NativeRangeExportPresentation(null, null, false, true, 0f, false, false, 120.0, 1f,
-            ProgressiveWaveformData(empty, 0, empty, 0, detailAvailable = false),
-            ProgressiveWaveformFrame(1f, 0f, 0f, 0f, .25f, 1f, false))
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
         try {
-            fun timeline(appearance: NativeUiAppearance): ReverbRangeTimelineView {
-                val environment = ReverbViewEnvironment.withTestAppearance(Density(1.3f), resolver, ReverbPalette.fallback(false),
-                    appearance = appearance)
-                return ReverbRangeTimelineView(context, environment) {}.also {
-                    it.bind(editor, presentation)
-                    it.measure(exact(300), exact(250))
-                    it.layout(0, 0, 300, 250)
-                }
+            val activity = controller.get()
+            val context = activity.createConfigurationContext(Configuration(activity.resources.configuration).apply {
+                densityDpi = 208
+            })
+            val host = FrameLayout(context)
+            activity.setContentView(host)
+            val density = context.resources.displayMetrics.density
+            assertEquals(1.3f, density, 0f)
+            val timeline = Rect(0, 0, 300, 250)
+            NativeHomeRangeContent(context, 120.0, { pass, _ -> FloatArray(pass.bucketCount) }, { _, _ -> }).use { owner ->
+                owner.bind(30.0, 120.0)
+                val defaults = NativeHomeTimelineAppearance()
+                val slot = defaults.waveformBounds(timeline, density)
+                NativeLibraryRangeSlots.mount(host, owner.id, slot.left, slot.top, slot.width(), slot.height())
+                val wave = checkNotNull(host.findViewWithTag<NativeLibraryRangeView>(owner.id))
+                val controls = checkNotNull(nativeHomeTimelineControls(wave))
+                controls.mount(host, timeline) { target -> target.isAttachedToWindow && target.isShown }
+                host.measure(exact(300), exact(250))
+                host.layout(0, 0, 300, 250)
+                assertEquals(Rect(16, 55, 284, 245), wave.bounds())
+                assertEquals(Rect(54, 55, 111, 245), controls.endpoint(false).bounds())
+                assertEquals(Rect(191, 4, 300, 40), controls.bubble(true).bounds())
+                assertEquals(268.8f, controls.timelineWidthPixels(), .001f)
+                assertEquals(82.8f, controls.markerCenterPixels(false), .001f)
+                assertEquals(30.0, controls.secondsForWaveformX(67.2f), .001)
+
+                controls.appearance = defaults.copy(sideInsetDp = 13f, waveformTopDp = 33f,
+                    waveformHeightDp = 120f, endpointWidthDp = 37f, bubbleWidthDp = 96f,
+                    bubbleHeightDp = 32f, bubbleTopDp = 5f)
+                host.measure(exact(300), exact(250))
+                host.layout(0, 0, 300, 250)
+                assertEquals(Rect(17, 43, 283, 199), wave.bounds())
+                assertEquals(Rect(59, 43, 107, 199), controls.endpoint(false).bounds())
+                assertEquals(Rect(175, 7, 300, 49), controls.bubble(true).bounds())
+                assertEquals(266.2f, controls.timelineWidthPixels(), .001f)
+                assertEquals(83.45f, controls.markerCenterPixels(false), .001f)
+                assertEquals(30.0, controls.secondsForWaveformX(66.55f), .001)
             }
-            val original = timeline(defaults)
-            val changed = timeline(alternate)
-            assertEquals(Rect(16, 55, 284, 245), original.waveformInput.bounds())
-            assertEquals(Rect(17, 43, 283, 199), changed.waveformInput.bounds())
-            assertEquals(Rect(54, 55, 111, 245), (original.endpointStart.parent as View).bounds())
-            assertEquals(Rect(59, 43, 107, 199), (changed.endpointStart.parent as View).bounds())
-            assertEquals(Rect(191, 4, 300, 40), endBubble(original).bounds())
-            assertEquals(Rect(175, 7, 300, 49), endBubble(changed).bounds())
-            assertEquals(268.8f, original.timelineWidthPixels(), .001f)
-            assertEquals(266.2f, changed.timelineWidthPixels(), .001f)
-            assertEquals(82.8f, original.markerCenterPixels(RangeEditTarget.START), .001f)
-            assertEquals(83.45f, changed.markerCenterPixels(RangeEditTarget.START), .001f)
-            assertEquals(30f, original.secondsForWaveformX(67.2f), .001f)
-            assertEquals(30f, changed.secondsForWaveformX(66.55f), .001f)
-        } finally { editor.close() }
+        } finally { controller.pause().stop().destroy() }
     }
 
-    private fun endBubble(timeline: ReverbRangeTimelineView): View = (timeline.getChildAt(1) as ViewGroup).getChildAt(3)
     private fun View.bounds() = Rect(left, top, right, bottom)
     private fun exact(px: Int) = View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY)
 }

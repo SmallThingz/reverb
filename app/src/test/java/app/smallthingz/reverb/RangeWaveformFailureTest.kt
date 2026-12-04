@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.Closeable
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -21,15 +22,24 @@ import org.junit.rules.TemporaryFolder
 class RangeWaveformFailureTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private fun reader(closeFailure: IOException? = null, closed: () -> Unit): FileInputStream {
-        val input = temp.newFile().apply { writeBytes(ByteArray(32) { it.toByte() }) }
-        return object : FileInputStream(input) {
-            override fun close() {
-                super.close()
-                closed()
-                closeFailure?.let { throw it }
-            }
+    private class ProbeReader(
+        private val stream: FileInputStream,
+        private val closeFailure: IOException?,
+        private val closed: () -> Unit,
+    ) : Closeable {
+        val descriptor = stream.fd
+        fun read() = stream.read()
+
+        override fun close() {
+            closed()
+            stream.close()
+            closeFailure?.let { throw it }
         }
+    }
+
+    private fun reader(closeFailure: IOException? = null, closed: () -> Unit): ProbeReader {
+        val input = temp.newFile().apply { writeBytes(ByteArray(32) { it.toByte() }) }
+        return ProbeReader(FileInputStream(input), closeFailure, closed)
     }
 
     @Test
@@ -61,8 +71,8 @@ class RangeWaveformFailureTest {
         assertEquals(1, finishes)
         assertEquals(1, passes)
         assertEquals(1, closes)
-        assertFalse(input.fd.valid())
-        assertPropagatedIOException(expected, reports.single())
+        assertFalse(input.descriptor.valid())
+        assertPropagated(expected, reports.single())
         kotlinx.coroutines.yield()
         assertEquals(0, publications)
     }
@@ -93,8 +103,8 @@ class RangeWaveformFailureTest {
         assertEquals(1, passes)
         assertEquals(1, closes)
         assertEquals(1, finishes)
-        assertFalse(input.fd.valid())
-        assertPropagatedIOException(expected, reports.single())
+        assertFalse(input.descriptor.valid())
+        assertPropagated(expected, reports.single())
     }
 
     @Test
@@ -130,7 +140,7 @@ class RangeWaveformFailureTest {
             }
             assertTrue(job.isCancelled)
             assertEquals(1, closes)
-            assertFalse(input.fd.valid())
+            assertFalse(input.descriptor.valid())
             assertEquals(1, finishes)
             assertEquals(0, reports)
             assertEquals(0, publications)
@@ -150,14 +160,14 @@ class RangeWaveformFailureTest {
             } catch (error: Throwable) {
                 error
             }
-            assertSame(expected, observed)
+            assertPropagated(expected, observed)
             assertEquals(0, reports)
             assertEquals(1, closes)
-            assertFalse(input.fd.valid())
+            assertFalse(input.descriptor.valid())
         }
     }
 
-    private fun assertPropagatedIOException(expected: IOException, actual: Exception?) {
+    private fun assertPropagated(expected: Throwable, actual: Throwable?) {
         assertEquals(expected.javaClass, actual?.javaClass)
         assertEquals(expected.message, actual?.message)
         // Coroutine stack-trace recovery may copy an exception across a suspension

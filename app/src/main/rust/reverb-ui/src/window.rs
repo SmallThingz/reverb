@@ -81,8 +81,13 @@ impl Page {
         let catalog = if input.0.is_empty() { None } else {
             if route != "library" { return Err(WindowError::Invalid("Unexpected catalog")); }
             let kinds = match input.take(1)?[0] {
-                1 => None,
-                2 => { let n = input.length()?; Some(input.take(n)?.to_vec()) }
+                1 => crate::catalog::Kinds::Retain,
+                2 => { let n = input.length()?; crate::catalog::Kinds::Full(input.take(n)?.to_vec()) }
+                3 => {
+                    let previous = input.length()?;
+                    let n = input.length()?;
+                    crate::catalog::Kinds::ReplacePrefix { previous, kinds: input.take(n)?.to_vec() }
+                }
                 _ => return Err(WindowError::Invalid("Invalid catalog packet")),
             };
             let rows = (0..count).map(|_| input.length().map(|row| row.checked_sub(1))).collect::<Result<Vec<_>>>()?;
@@ -523,9 +528,11 @@ mod home_range_geometry_tests {
             ("range.buffer", "text"), ("draft.cancel", "button"), ("range.submit", "button")];
         let loading = [("range.heading", "heading"), ("range.preparing", "text"),
             ("range.buffer", "text"), ("draft.cancel", "button"), ("range.submit", "button")];
-        for (body, expected_wheel, puck_top, puck_height) in [
-            (200, false, 200, 0), (300, false, 234, 66), (389, false, 252, 120),
-            (390, true, 390, 0), (465, true, 422, 43), (800, true, 545, 132),
+        for (body, expected_wheel, timeline_top, timeline_height, puck_top, puck_height) in [
+            (102, false, 0, 102, 102, 0), (200, false, 0, 200, 200, 0),
+            (300, false, 0, 232, 234, 66), (389, false, 18, 232, 252, 120),
+            (390, true, 164, 226, 390, 0), (465, true, 164, 250, 422, 43),
+            (800, true, 287, 250, 545, 132),
         ] {
             let layout = |items: &[(&str, &str)]| {
                 let page = Page { route: "home".into(), title: "Export".into(),
@@ -540,7 +547,9 @@ mod home_range_geometry_tests {
             let pending = layout(&loading);
             let mounted = layout(&ready);
             assert_eq!(pending.len(), 1);
-            assert_eq!(pending[&1], mounted[&2]);
+            assert_eq!(mounted[&2], native_ui::IRect::new(0, timeline_top, 411, timeline_top + timeline_height));
+            let wave_top = timeline_top + 42;
+            assert_eq!(pending[&1], native_ui::IRect::new(12, wave_top, 399, wave_top + timeline_height.min(146)));
             assert_eq!(mounted.contains_key(&1), expected_wheel);
             assert_eq!(mounted[&5], native_ui::IRect::new(0, puck_top, 411, puck_top + puck_height));
             assert!(mounted.keys().all(|&i| (1..=6).contains(&i)));
@@ -611,7 +620,7 @@ mod catalog_tests {
         for slot in first..first + 20 { add(format!("row.{slot}"), "library-recording", Some(slot)); }
         let mut scene = Scene { width: 420, height: 640, density: 1., dark: false,
             rtl, font_scale: scale, title_bounds: None, placements: Vec::new() };
-        catalog.bind(Update { kinds, rows }).unwrap();
+        catalog.bind(Update { kinds: kinds.map_or(crate::catalog::Kinds::Retain, crate::catalog::Kinds::Full), rows }).unwrap();
         catalog.layout(&page, &mut scene, None, |_, _| unreachable!("fixture has no measured fields")).unwrap();
         scene
     }

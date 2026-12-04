@@ -1,504 +1,475 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.runtime.MonotonicFrameClock
-import smallthingz.ui.MotionDurationScale
-import smallthingz.ui.animation.core.AnimationVector1D
-import smallthingz.ui.animation.core.Spring
-import smallthingz.ui.animation.core.TargetBasedAnimation
-import smallthingz.ui.animation.core.VectorConverter
-import smallthingz.ui.animation.core.spring
-import smallthingz.ui.unit.Density
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import android.animation.ValueAnimator
+import android.app.Activity
+import android.app.Application
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import java.time.Duration
+import java.util.concurrent.CancellationException
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeOnboardingPagerTest {
-    @Test
-    fun requestedFractionRoundsPhysicalOffsetBeforeNegationAtHalfPixels() = runBlocking {
-        withPager { pager, _, _ ->
-            for ((fraction, expectedOffset) in listOf(0.5f to 4L, -0.5f to 1L)) {
+    @Test fun requestedFractionRoundsPhysicalOffsetBeforeNegationAtHalfPixels() = withViewport {
+        for ((width, fractions) in listOf(3 to listOf(.5f, -.5f), 1000 to listOf(-.5f, -.25f, .25f, .5f))) {
+            for (fraction in fractions) {
+                val offset = when {
+                    width == 3 -> if (fraction > 0f) 4 else 1
+                    else -> 1000 + (fraction * 1000).toInt()
+                }
+                val page = if (width == 3 && fraction < 0 || width == 1000 && fraction == -.5f) 0 else 1
+                val expectedFraction = (offset - page * width).toFloat() / width
+                mount(1, fraction)
+                layout(width)
+                assertPose(offset, page, expectedFraction)
                 pager.requestScrollToPage(1, fraction)
-                pager.updateLayout(3)
-                assertEquals(expectedOffset, pager.layoutAbsoluteOffsetPx)
-                assertEquals(if (fraction > 0f) 1 else 0, pager.currentPage)
-                assertEquals(1f / 3f, pager.currentPageOffsetFraction, 0f)
-
-                pager.scrollToPage(1, fraction)
-                assertEquals(expectedOffset, pager.layoutAbsoluteOffsetPx)
-                assertEquals(1f / 3f, pager.currentPageOffsetFraction, 0f)
-            }
-
-            pager.updateLayout(1000)
-            for (fraction in listOf(-0.5f, -0.25f, 0.25f, 0.5f)) {
-                pager.scrollToPage(1, fraction)
-                assertEquals(1000L + (fraction * 1000).toLong(), pager.layoutAbsoluteOffsetPx)
-                assertEquals(if (fraction == -0.5f) 0 else 1, pager.currentPage)
-                assertEquals(if (fraction == -0.5f) 0.5f else fraction,
-                    pager.currentPageOffsetFraction, 0f)
+                layout(width)
+                assertPose(offset, page, expectedFraction)
             }
         }
     }
 
-    @Test
-    fun zeroWidthMeasureSelectsFinalPageFromEveryPageAndFractionThenRetainsItOnResize() = runBlocking {
-        withPager { pager, _, _ ->
-            for (page in 0..2) {
-                for (fraction in listOf(-0.5f, -0.25f, 0f, 0.25f, 0.5f)) {
-                    pager.updateLayout(1000)
-                    pager.scrollToPage(page, fraction)
-                    pager.updateLayout(0)
-                    assertEquals(2, pager.currentPage)
-                    assertEquals(2, pager.firstVisiblePage)
-                    assertEquals(2, pager.settledPage)
-                    assertEquals(0f, pager.currentPageOffsetFraction, 0f)
-                    assertEquals(0L, pager.layoutAbsoluteOffsetPx)
-                    assertTrue(pager.canScrollBackward)
-                    assertFalse(pager.canScrollForward)
-
-                    pager.updateLayout(777)
-                    assertEquals(2, pager.currentPage)
-                    assertEquals(2, pager.firstVisiblePage)
-                    assertEquals(0f, pager.currentPageOffsetFraction, 0f)
-                    assertEquals(1554L, pager.layoutAbsoluteOffsetPx)
-                }
-            }
-        }
-    }
-
-    @Test
-    fun initialZeroWidthIsUnmeasuredUntilLayoutAndPendingRequestsDoNotChangeVisibleState() = runBlocking {
-        withPager(layout = false) { pager, _, _ ->
-            assertEquals(0, pager.currentPage)
-            assertEquals(0, pager.firstVisiblePage)
-            assertFalse(pager.canScrollBackward)
-            assertFalse(pager.canScrollForward)
-            pager.requestScrollToPage(1, 0.25f)
-            assertEquals(1, pager.currentPage)
-            assertEquals(0, pager.firstVisiblePage)
-            assertFalse(pager.canScrollBackward)
-
-            pager.updateLayout(0)
-            assertEquals(2, pager.currentPage)
-            assertEquals(2, pager.firstVisiblePage)
-            assertTrue(pager.canScrollBackward)
-            assertFalse(pager.needsRemeasure)
-
-            pager.requestScrollToPage(0, 0.5f)
-            assertEquals(0, pager.currentPage)
-            assertEquals(2, pager.firstVisiblePage)
-            assertTrue(pager.canScrollBackward)
-            pager.updateLayout(0)
-            assertEquals(2, pager.currentPage)
-            assertEquals(0f, pager.currentPageOffsetFraction, 0f)
-            pager.scrollToPage(1, -0.25f)
-            assertEquals(2, pager.currentPage)
-            assertEquals(2, pager.firstVisiblePage)
-        }
-    }
-
-    @Test
-    fun scrollWaitsForFirstLayoutAndClampsRequestedPage() = runBlocking {
-        withPager(layout = false) { pager, scope, _ ->
-            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.scrollToPage(20) }
-            assertFalse(job.isCompleted)
-            assertFalse(pager.isScrollInProgress)
-            pager.updateLayout(1000)
-            withTimeout(1000) { job.join() }
-            assertEquals(2, pager.currentPage)
-            assertEquals(2000L, pager.layoutAbsoluteOffsetPx)
+    @Test fun zeroWidthMeasureSelectsFinalPageFromEveryPageAndFractionThenRetainsItOnResize() = withViewport {
+        for (page in 0..2) for (fraction in listOf(-.5f, -.25f, 0f, .25f, .5f)) {
+            mount(page, fraction)
+            layout(1000)
+            layout(0)
+            assertPose(0, 2, 0f)
+            assertEquals(listOf(2), placedPages())
             assertEquals(2, pager.settledPage)
+            assertTrue(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+            assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+            layout(777)
+            assertPose(1554, 2, 0f)
+            assertEquals(listOf(2), placedPages())
         }
     }
 
-    @Test
-    fun currentTargetAndSettledPagesKeepDifferentMeaningsDuringDrag() = runBlocking {
-        withPager { pager, scope, _ ->
-            val release = CompletableDeferred<Unit>()
-            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                pager.drag {
-                    scrollBy(56f)
-                    assertEquals(0, pager.currentPage)
-                    assertEquals(1, pager.targetPage)
-                    scrollBy(500f)
-                    release.await()
-                }
-            }
-            assertEquals(1, pager.currentPage)
-            assertEquals(-0.444f, pager.currentPageOffsetFraction, 0.000001f)
-            assertEquals(1, pager.targetPage)
-            assertEquals(0, pager.settledPage)
-            assertTrue(pager.isScrollInProgress)
-            release.complete(Unit)
-            withTimeout(1000) { job.join() }
-            assertEquals(1, pager.settledPage)
-            assertFalse(pager.isScrollInProgress)
+    @Test fun initialZeroWidthIsUnmeasuredUntilLayoutAndPendingRequestsDoNotChangeVisibleState() = withViewport {
+        mount()
+        assertFalse(pager.isLaidOut)
+        assertPose(0, 0, 0f)
+        assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+        pager.requestScrollToPage(1, .25f)
+        assertEquals(1, pager.currentPage)
+        assertEquals(0f, absolutePixels, 0f)
+        assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        layout(0)
+        assertPose(0, 2, 0f)
+        assertTrue(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        pager.requestScrollToPage(0, .5f)
+        assertEquals(0, pager.currentPage)
+        assertEquals(listOf(2), placedPages())
+        assertTrue(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        layout(0)
+        assertPose(0, 2, 0f)
+        pager.requestScrollToPage(1, -.25f)
+        layout(0)
+        assertPose(0, 2, 0f)
+    }
+
+    @Test fun scrollWaitsForFirstLayoutAndClampsRequestedPage() = withViewport {
+        mount()
+        navigate(20)
+        assertFalse(pager.isLaidOut)
+        assertFalse(last.moving)
+        assertEquals(0f, absolutePixels, 0f)
+        layout(1000)
+        settle(2)
+        assertPose(2000, 2, 0f)
+    }
+
+    @Test fun currentTargetAndSettledPagesKeepDifferentMeaningsDuringDrag() = withViewport {
+        mount()
+        layout(1000)
+        down()
+        move(56f)
+        assertEquals(0, pager.currentPage)
+        assertEquals(1, pager.targetPage)
+        move(556f)
+        assertPose(556, 1, -.444f)
+        assertEquals(1, pager.targetPage)
+        assertEquals(0, pager.settledPage)
+        assertTrue(last.moving)
+        release()
+        settle(1)
+        assertFalse(last.moving)
+    }
+
+    @Test fun fractionalDeltasAccumulateAndBoundariesReturnOnlyConsumedDistance() = withViewport {
+        mount()
+        layout(1000)
+        repeat(4) { assertEquals(.25f, pager.consumeLogicalDelta(.25f), 0f) }
+        assertEquals(1f, absolutePixels, 0f)
+        assertEquals(-1f, pager.consumeLogicalDelta(-50f), 0f)
+        assertEquals(0f, absolutePixels, 0f)
+        assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        assertEquals(0f, pager.consumeLogicalDelta(-50f), 0f)
+        assertEquals(2000f, pager.consumeLogicalDelta(2500f), 0f)
+        assertEquals(2000f, absolutePixels, 0f)
+        assertFalse(canScroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+    }
+
+    @Test fun rtlChangesPhysicalMotionAndPlacementWithoutReversingLogicalPages() = withViewport {
+        for (rtl in listOf(false, true)) {
+            mount(rtl = rtl)
+            layout(1000)
+            val sign = if (rtl) -1 else 1
+            assertEquals(1000f * sign, pager.getChildAt(1).translationX, 0f)
+            down()
+            move(50f)
+            assertEquals(50f, absolutePixels, 0f)
+            pager.requestScrollToPage(1, .25f)
+            layout(1000)
+            assertPose(1250, 1, .25f)
+            assertEquals(-250f * sign, pager.getChildAt(1).translationX, 0f)
         }
     }
 
-    @Test
-    fun fractionalDeltasAccumulateAndBoundariesReturnOnlyConsumedDistance() = runBlocking {
-        withPager { pager, _, _ ->
-            repeat(4) { assertEquals(0.25f, pager.dispatchRawDelta(0.25f), 0f) }
-            assertEquals(1L, pager.layoutAbsoluteOffsetPx)
-            assertTrue(pager.lastScrolledForward)
-            assertEquals(-1f, pager.dispatchRawDelta(-50f), 0f)
-            assertEquals(0L, pager.layoutAbsoluteOffsetPx)
-            assertTrue(pager.lastScrolledBackward)
-            assertEquals(0f, pager.dispatchRawDelta(-50f), 0f)
-            assertFalse(pager.canScrollBackward)
-            assertEquals(2000f, pager.dispatchRawDelta(2500f), 0f)
-            assertFalse(pager.canScrollForward)
-        }
+    @Test fun aUserDragInterruptsButtonAnimationButDefaultNavigationCannotInterruptHeldDrag() = withViewport {
+        mount()
+        layout(1000)
+        navigate(2)
+        assertTrue(last.moving)
+        assertEquals(2, pager.targetPage)
+        down()
+        move(100f)
+        navigate(1)
+        frames(25)
+        assertPose(100, 0, .1f)
+        assertTrue(last.moving)
+        release(cancel = true)
+        settle(0)
+        frames(25)
+        assertPose(0, 0, 0f)
+        assertFalse(last.moving)
     }
 
-    @Test
-    fun rtlChangesPhysicalMotionAndPlacementWithoutReversingLogicalPages() = runBlocking {
-        withPager { pager, _, _ ->
-            assertEquals(50f, pager.physicalToLogicalDelta(-50f), 0f)
-            assertEquals(1000f, pager.pageTranslationX(1), 0f)
-            pager.rtl = true
-            assertEquals(50f, pager.physicalToLogicalDelta(50f), 0f)
-            assertEquals(-1000f, pager.pageTranslationX(1), 0f)
-            pager.scrollToPage(1, 0.25f)
-            assertEquals(1, pager.currentPage)
-            assertEquals(250f, pager.pageTranslationX(1), 0f)
-        }
+    @Test fun equalPriorityReplacementCancelsOldTargetAndSettlesOnlyAtNewDestination() = withViewport {
+        mount()
+        layout(1000)
+        navigate(2)
+        frames(4)
+        assertTrue(absolutePixels > 0f)
+        navigate(1)
+        assertEquals(1, pager.targetPage)
+        settle(1)
+        assertPose(1000, 1, 0f)
+        assertFalse(reports.any { !it.moving && it.page == 2 })
     }
 
-    @Test
-    fun aUserDragInterruptsButtonAnimationButDefaultNavigationCannotInterruptHeldDrag() = runBlocking {
-        withPager { pager, scope, _ ->
-            val animation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                pager.animateScrollToPage(2)
-            }
-            assertEquals(2, pager.targetPage)
-            val dragStarted = CompletableDeferred<Unit>()
-            val drag = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                pager.drag {
-                    scrollBy(100f)
-                    dragStarted.complete(Unit)
-                    awaitCancellation()
-                }
-            }
-            withTimeout(1000) { dragStarted.await() }
-            assertTrue(animation.isCancelled)
-            assertTrue(pager.isScrollInProgress)
-            val rejected = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.scrollToPage(1) }
-            withTimeout(1000) { rejected.join() }
-            assertTrue(rejected.isCancelled)
-            assertTrue(drag.isActive)
-            drag.cancel()
-            withTimeout(1000) { drag.join() }
-            assertFalse(pager.isScrollInProgress)
-        }
+    @Test fun requestScrollChangesStateBeforeLayoutAndCancelsTheOldMutation() = withViewport {
+        mount()
+        layout(1000)
+        navigate(2)
+        assertTrue(last.moving)
+        navigate(null)
+        pager.requestScrollToPage(1)
+        assertEquals(1, pager.currentPage)
+        assertEquals(0f, absolutePixels, 0f)
+        assertTrue(pager.isLayoutRequested)
+        layout(1000)
+        frames(30)
+        assertPose(1000, 1, 0f)
+        assertFalse(last.moving)
     }
 
-    @Test
-    fun equalPriorityReplacementCancelsOldTargetAndSettlesOnlyAtNewDestination() = runBlocking {
-        withPager { pager, scope, frames ->
-            val first = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.animateScrollToPage(2) }
-            frames.send(0L)
-            yield()
-            frames.send(100_000_000L)
-            yield()
-            assertTrue(pager.layoutAbsoluteOffsetPx > 0L)
-            val replacement = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                pager.animateScrollToPage(1)
-            }
-            withTimeout(1000) {
-                while (pager.targetPage != 1) yield()
-            }
-            assertTrue(first.isCancelled)
-            assertEquals(1, pager.targetPage)
-            finishAnimation(replacement, frames, 200_000_000L)
-            assertEquals(1, pager.currentPage)
-            assertEquals(1, pager.settledPage)
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            assertEquals(0f, pager.currentPageOffsetFraction, 0f)
-        }
+    @Test fun sameCurrentPageEarlyReturnDoesNotCancelAnAlreadyAcceptedAnimation() = withViewport {
+        mount()
+        layout(1000)
+        navigate(2)
+        navigate(0)
+        assertTrue(last.moving)
+        assertEquals(2, pager.targetPage)
+        settle(2)
+        assertPose(2000, 2, 0f)
     }
 
-    @Test
-    fun requestScrollChangesStateBeforeLayoutAndCancelsTheOldMutation() = runBlocking {
-        withPager { pager, scope, _ ->
-            val old = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.animateScrollToPage(2) }
-            pager.requestScrollToPage(1)
-            assertEquals(1, pager.currentPage)
-            assertEquals(0L, pager.layoutAbsoluteOffsetPx)
-            assertTrue(pager.needsRemeasure)
-            withTimeout(1000) { old.join() }
-            assertTrue(old.isCancelled)
-            pager.updateLayout(1000)
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            assertFalse(pager.needsRemeasure)
-        }
+    @Test fun zeroScaleCompletesButtonAndFlingOnTheirFirstFrames() = withViewport {
+        mount()
+        layout(1000)
+        scale(0f)
+        navigate(1)
+        frames(1)
+        assertPose(1000, 1, 0f)
+        assertFalse(last.moving)
+        navigate(null)
+        pager.requestScrollToPage(0)
+        layout(1000)
+        down()
+        move(560f)
+        release(cancel = true)
+        assertEquals(560f, absolutePixels, .0001f)
+        frames(1)
+        assertPose(1000, 1, 0f)
+        assertFalse(last.moving)
+        val snap = NativeOnboardingPagerMotion(440f, 0f, false)
+        assertEquals(0f, snap.frame(100_000_000L, 0f) { assertEquals(440f, it, 0f); it }!!, 0f)
     }
 
-    @Test
-    fun sameCurrentPageEarlyReturnDoesNotCancelAnAlreadyAcceptedAnimation() = runBlocking {
-        withPager { pager, scope, _ ->
-            val old = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.animateScrollToPage(2) }
-            pager.animateScrollToPage(0)
-            assertTrue(old.isActive)
-            assertEquals(2, pager.targetPage)
-            old.cancel()
-            withTimeout(1000) { old.join() }
-        }
+    @Test fun flingReadsZeroScaleWhenItsFirstPendingFrameArrives() = withViewport {
+        mount()
+        layout(1000)
+        down()
+        move(560f)
+        release(cancel = true)
+        assertEquals(560f, absolutePixels, .0001f)
+        assertTrue(last.moving)
+        scale(0f)
+        frames(1)
+        assertPose(1000, 1, 0f)
+        assertFalse(last.moving)
+        val motion = NativeOnboardingPagerMotion(440f, -500f, false)
+        val deltas = mutableListOf<Float>()
+        assertEquals(0f, motion.frame(1_000_000_000L, 0f) { deltas.add(it); it }!!, 0f)
+        assertEquals(listOf(440f), deltas)
     }
 
-    @Test
-    fun zeroScaleCompletesButtonAndFlingOnTheirFirstFrames() = runBlocking {
-        withPager { pager, scope, frames ->
-            val scale = TestMotionScale(0f)
-            val button = scope.launch(scale, start = CoroutineStart.UNDISPATCHED) {
-                pager.animateScrollToPage(1)
-            }
-            frames.send(0L)
-            withTimeout(1000) { button.join() }
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            pager.scrollToPage(0)
-            pager.dispatchRawDelta(560f)
-            pager.beginPointerGesture()
-            pager.endPointerGesture(-560f)
-            var unconsumed = Float.NaN
-            val fling = scope.launch(scale, start = CoroutineStart.UNDISPATCHED) {
-                unconsumed = pager.fling(0f)
-            }
-            assertEquals(560L, pager.layoutAbsoluteOffsetPx)
-            frames.send(100_000_000L)
-            withTimeout(1000) { fling.join() }
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            assertEquals(0f, unconsumed, 0f)
-        }
+    @Test fun nonzeroVelocityFlingKeepsSpringSamplesAcrossPositiveScalesThenConsumesOnlyRemainder() {
+        val motion = NativeOnboardingPagerMotion(440f, -500f, false)
+        val deltas = mutableListOf<Float>()
+        val consume: (Float) -> Float = { deltas.add(it); it }
+        val start = 1_000_000_000L
+        assertTrue(deltas.isEmpty())
+        assertNull(motion.frame(start, 2f, consume))
+        assertEquals(listOf(0f), deltas)
+        // Released Float spring at 16 ms and 80 ms, x(0)=0, target 440, v(0)=500.
+        val first = 24.061832f
+        val second = 217.10625f
+        assertNull(motion.frame(start + 32_000_000L, 2f, consume))
+        assertEquals(first, deltas.last(), .0001f)
+        assertNull(motion.frame(start + 64_000_000L, .5f, consume))
+        assertEquals(second - first, deltas.last(), .0001f)
+        assertEquals(440f - second, motion.remainingDistancePx, .0001f)
+        assertEquals(0f, motion.frame(start + 96_000_000L, 0f, consume)!!, 0f)
+        assertEquals(440f - second, deltas.last(), .0001f)
+        assertEquals(4, deltas.size)
+        assertEquals(0f, motion.remainingDistancePx, 0f)
     }
 
-    @Test
-    fun flingReadsZeroScaleWhenItsFirstPendingFrameArrives() = runBlocking {
-        withPager { pager, scope, frames ->
-            pager.dispatchRawDelta(560f)
-            val scale = TestMotionScale(1f)
-            val deltas = mutableListOf<Float>()
-            val fling = scope.launch(scale, start = CoroutineStart.UNDISPATCHED) {
-                pager.fling(-500f) { delta ->
-                    deltas += delta
-                    scrollBy(delta)
-                }
-            }
-            assertTrue(deltas.isEmpty())
-            scale.scaleFactor = 0f
-            frames.send(1_000_000_000L)
-            withTimeout(1000) { fling.join() }
-            assertEquals(listOf(440f), deltas)
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-        }
-    }
-
-    @Test
-    fun nonzeroVelocityFlingKeepsSpringSamplesAcrossPositiveScalesThenConsumesOnlyRemainder() = runBlocking {
-        withPager { pager, scope, frames ->
-            pager.dispatchRawDelta(560f)
-            val scale = TestMotionScale(2f)
-            val reference = TargetBasedAnimation(
-                spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 1f),
-                Float.VectorConverter, 0f, 440f, AnimationVector1D(500f),
-            )
-            val deltas = mutableListOf<Float>()
-            var unconsumed = Float.NaN
-            val fling = scope.launch(scale, start = CoroutineStart.UNDISPATCHED) {
-                unconsumed = pager.fling(-500f) { delta ->
-                    deltas += delta
-                    scrollBy(delta)
-                }
-            }
-            assertTrue(deltas.isEmpty())
+    @Test fun earlyFlingStopReturnsTheClampedSampledPhysicalVelocity() {
+        for (rtl in listOf(false, true)) for (throws in listOf(false, true)) {
+            val physicalSign = if (rtl) 1f else -1f
+            val motion = NativeOnboardingPagerMotion(440f, physicalSign * 2500f, rtl)
             val start = 1_000_000_000L
-            frames.send(start)
-            yield()
-            assertEquals(listOf(0f), deltas)
-
-            frames.send(start + 32_000_000L)
-            yield()
-            val first = reference.getValueFromNanos(16_000_000L)
-            assertEquals(first, deltas.last(), .0001f)
-
-            scale.scaleFactor = .5f
-            frames.send(start + 64_000_000L)
-            yield()
-            val second = reference.getValueFromNanos(80_000_000L)
-            assertEquals(second - first, deltas.last(), .0001f)
-            assertTrue(fling.isActive)
-
-            scale.scaleFactor = 0f
-            frames.send(start + 96_000_000L)
-            withTimeout(1000) { fling.join() }
-            assertEquals(4, deltas.size)
-            assertEquals(440f - second, deltas.last(), .0001f)
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            assertEquals(0f, unconsumed, 0f)
-        }
-    }
-
-    @Test
-    fun earlyFlingStopReturnsTheClampedSampledPhysicalVelocity() = runBlocking {
-        for (throwFromDelivery in listOf(false, true)) {
-            withPager { pager, scope, frames ->
-                pager.dispatchRawDelta(560f)
-                val reference = TargetBasedAnimation(
-                    spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 1f),
-                    Float.VectorConverter, 0f, 440f, AnimationVector1D(2500f),
-                )
-                var unconsumed = Float.NaN
-                val fling = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    unconsumed = pager.fling(-2500f) { delta ->
-                        if (delta != 0f && throwFromDelivery) throw CancellationException()
-                        0f
-                    }
-                }
-                frames.send(1_000_000_000L)
-                yield()
-                assertTrue(fling.isActive)
-                val elapsed = 100_000_000L
-                frames.send(1_000_000_000L + elapsed)
-                withTimeout(1000) { fling.join() }
-                assertFalse(fling.isCancelled)
-                val sampledVelocity = reference.getVelocityVectorFromNanos(elapsed).value
-                assertEquals(-sampledVelocity.coerceAtMost(2500f), unconsumed, .0001f)
-                assertEquals(560L, pager.layoutAbsoluteOffsetPx)
+            assertNull(motion.frame(start, 1f) { assertEquals(0f, it, 0f); 0f })
+            val remainingVelocity = motion.frame(start + 100_000_000L, 1f) {
+                assertEquals(295.19125f, it, .0001f)
+                if (throws) throw CancellationException()
+                0f
             }
+            assertEquals(physicalSign * 2043.5627f, remainingVelocity!!, .0001f)
+            assertEquals(440f, motion.remainingDistancePx, 0f)
         }
+        // On an earlier frame the spring can exceed the incoming speed. Clamp the residual.
+        val rising = NativeOnboardingPagerMotion(440f, -500f, false)
+        assertNull(rising.frame(0L, 1f) { it })
+        assertEquals(-500f, rising.frame(16_000_000L, 1f) { 0f }!!, 0f)
     }
 
-    @Test
-    fun detachedZeroScaleSnapReturnsIncomingPhysicalVelocity() = runBlocking {
-        withPager { pager, scope, frames ->
-            pager.dispatchRawDelta(560f)
-            var unconsumed = Float.NaN
-            val fling = scope.launch(TestMotionScale(0f), start = CoroutineStart.UNDISPATCHED) {
-                unconsumed = pager.fling(-500f) { delta ->
-                    assertEquals(440f, delta, 0f)
-                    throw CancellationException()
-                }
+    @Test fun detachedZeroScaleSnapReturnsIncomingPhysicalVelocity() {
+        val motion = NativeOnboardingPagerMotion(440f, -500f, false)
+        val residual = motion.frame(1_000_000_000L, 0f) {
+            assertEquals(440f, it, 0f)
+            throw CancellationException()
+        }
+        assertEquals(-500f, residual!!, 0f)
+        assertEquals(440f, motion.remainingDistancePx, 0f)
+    }
+
+    @Test fun clippedImmediateSnapReturnsPreviousSampleEvenWithinHalfPixel() {
+        val motion = NativeOnboardingPagerMotion(880f, -2500f, false)
+        val start = 1_000_000_000L
+        var placed = 1120f
+        val consume: (Float) -> Float = { placed += it; it }
+        assertNull(motion.frame(start, 1f, consume))
+        assertNull(motion.frame(start + 150_000_000L, 1f, consume))
+        val residual = motion.frame(start + 166_000_000L, 0f) { consume(it - .4f) }
+        assertEquals(-2379.8218f, residual!!, .0001f)
+        assertEquals(.4f, motion.remainingDistancePx, .0001f)
+        assertEquals(2000, kotlin.math.round(placed).toInt())
+    }
+
+    @Test fun unchangedFlingTargetSkipsDuplicatePlacementButKeepsGeometryAndTerminalNotifications() = withViewport {
+        mount()
+        layout(1000)
+        down()
+        move(560f)
+        assertEquals(0, pager.settledPage)
+        val held = last
+        reports.clear()
+        release(cancel = true)
+        val admission = reports.toList()
+        assertEquals(1, pager.targetPage)
+        assertTrue(held.moving)
+        val enteringFling = Report(1, -.44f, 1, true)
+        assertEquals(listOf(enteringFling, enteringFling), admission)
+        assertEquals(560f, absolutePixels, .0001f)
+        // The first nonzero-scale fling frame starts at zero play time.
+        frames(1)
+        assertEquals(560f, absolutePixels, .0001f)
+        assertEquals(admission, reports)
+        frames(5)
+        assertTrue(absolutePixels > 560f && absolutePixels < 1000f)
+        assertTrue(last.moving)
+        assertEquals(1, last.target)
+        assertEquals(absolutePixels, (last.page + last.offset) * 1000, .0001f)
+        settle(1)
+        assertPose(1000, 1, 0f)
+        assertEquals(1, last.target)
+        assertFalse(last.moving)
+        assertEquals(1, reports.count { !it.moving })
+        assertTrue(reports.drop(admission.size - 1).zipWithNext().none { (previous, next) -> previous == next })
+    }
+
+    private data class Report(val page: Int, val offset: Float, val target: Int, val moving: Boolean)
+
+    private class Scene(val activity: Activity) {
+        private val root = FrameLayout(activity).also { activity.setContentView(it) }
+        lateinit var pager: NativeOnboardingPagerViewport
+        private lateinit var model: NativeOnboardingPagerModel
+        val reports = mutableListOf<Report>()
+        val last get() = reports.last()
+        private var rtl = false
+        private var downTime = 0L
+        private var eventTime = 0L
+        private var fingerX = 0f
+        private val slop = ViewConfiguration.get(activity).scaledTouchSlop
+        val absolutePixels: Float get() = pager.getChildAt(0).translationX * if (rtl) 1f else -1f
+
+        fun mount(page: Int = 0, fraction: Float = 0f, rtl: Boolean = false) {
+            if (::pager.isInitialized) pager.retire()
+            root.removeAllViews()
+            reports.clear()
+            this.rtl = rtl
+            pager = NativeOnboardingPagerViewport(activity)
+            pager.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            val pages = List(3) { NativePage(it.toString(), emptyList()) }
+            repeat(pages.size) { pager.addView(FrameLayout(activity), FrameLayout.LayoutParams(-1, -1)) }
+            root.addView(pager, FrameLayout.LayoutParams(0, 100))
+            model = NativeOnboardingPagerModel(pages, emptyList(), page, fraction, page, null, false,
+                false, List(3) { 0 }, true, onPosition = { current, offset, moving, _ ->
+                    reports.add(Report(current, offset, pager.targetPage, moving))
+                }, onVertical = { _, _ -> })
+            pager.bind(model)
+        }
+
+        fun layout(width: Int) {
+            pager.layoutParams = FrameLayout.LayoutParams(width, 100)
+            pager.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))
+            pager.layout(0, 0, width, 100)
+        }
+
+        fun assertPose(px: Int, page: Int, fraction: Float) {
+            assertEquals(px.toFloat(), absolutePixels, .0001f)
+            assertEquals(page, pager.currentPage)
+            assertEquals(fraction, pager.currentPageOffsetFraction, .000001f)
+        }
+
+        fun canScroll(action: Int): Boolean {
+            val node = pager.createAccessibilityNodeInfo()
+            return try { node.actionList.any { it.id == action } } finally { node.recycle() }
+        }
+
+        fun placedPages() = (0 until pager.childCount).filter {
+            pager.getChildAt(it).importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+
+        fun navigate(target: Int?) {
+            model = model.copy(targetPage = target)
+            pager.bind(model)
+        }
+
+        fun down() {
+            downTime = SystemClock.uptimeMillis()
+            eventTime = downTime
+            fingerX = pager.width * .5f
+            touch(MotionEvent.ACTION_DOWN)
+        }
+
+        fun move(logical: Float) {
+            val beyondSlop = if (logical >= 0) logical + slop else logical - slop
+            fingerX = pager.width * .5f + if (rtl) beyondSlop else -beyondSlop
+            touch(MotionEvent.ACTION_MOVE)
+        }
+
+        fun release(cancel: Boolean = false) {
+            touch(if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)
+        }
+
+        private fun touch(action: Int) {
+            val event = MotionEvent.obtain(downTime, eventTime, action, fingerX, 40f, 0)
+            try { pager.dispatchTouchEvent(event) } finally { event.recycle() }
+            eventTime += 16
+        }
+
+        fun scale(value: Float) {
+            ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+                .invoke(null, value)
+        }
+
+        fun frames(count: Int) {
+            repeat(count) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+        }
+
+        fun settle(page: Int) {
+            repeat(120) {
+                if (!last.moving && pager.settledPage == page) return
+                frames(1)
             }
-            frames.send(1_000_000_000L)
-            withTimeout(1000) { fling.join() }
-            assertFalse(fling.isCancelled)
-            assertEquals(-500f, unconsumed, 0f)
-            assertEquals(560L, pager.layoutAbsoluteOffsetPx)
+            fail("Pager did not settle at page $page (last report $last)")
+        }
+
+        fun retire() {
+            if (::pager.isInitialized) pager.retire()
         }
     }
 
-    @Test
-    fun clippedImmediateSnapReturnsPreviousSampleEvenWithinHalfPixel() = runBlocking {
-        withPager { pager, scope, frames ->
-            pager.updateLayout(2000)
-            pager.dispatchRawDelta(1120f)
-            val scale = TestMotionScale(1f)
-            val reference = TargetBasedAnimation(
-                spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 1f),
-                Float.VectorConverter, 0f, 880f, AnimationVector1D(2500f),
-            )
-            var unconsumed = Float.NaN
-            val fling = scope.launch(scale, start = CoroutineStart.UNDISPATCHED) {
-                unconsumed = pager.fling(-2500f) { delta ->
-                    scrollBy(if (scale.scaleFactor == 0f) delta - .4f else delta)
-                }
-            }
-            val start = 1_000_000_000L
-            val elapsed = 150_000_000L
-            frames.send(start)
-            yield()
-            frames.send(start + elapsed)
-            yield()
-            assertTrue(fling.isActive)
-            val sampledVelocity = reference.getVelocityVectorFromNanos(elapsed).value
-            assertTrue(sampledVelocity in 0f..<2500f)
-
-            scale.scaleFactor = 0f
-            frames.send(start + elapsed + 16_000_000L)
-            withTimeout(1000) { fling.join() }
-            assertFalse(fling.isCancelled)
-            assertEquals(-sampledVelocity, unconsumed, .0001f)
-            assertEquals(2000L, pager.layoutAbsoluteOffsetPx)
-        }
-    }
-
-    @Test
-    fun unchangedFlingTargetSkipsDuplicatePlacementButKeepsGeometryAndTerminalNotifications() = runBlocking {
-        val observations = mutableListOf<Triple<Long, Int, Boolean>>()
-        withPager(onChanged = { observations.add(Triple(it.layoutAbsoluteOffsetPx, it.targetPage, it.isScrollInProgress)) }) {
-                pager, scope, frames ->
-            pager.dispatchRawDelta(560f)
-            pager.beginPointerGesture()
-            pager.endPointerGesture(-560f)
-            observations.clear()
-            val fling = scope.launch(start = CoroutineStart.UNDISPATCHED) { pager.fling(0f) }
-            // Scroll admission and the first private -1 -> target assignment both still notify.
-            assertEquals(listOf(Triple(560L, 1, true), Triple(560L, 1, true)), observations)
-            frames.send(0L)
-            yield()
-            assertEquals(2, observations.size)
-            frames.send(100_000_000L)
-            yield()
-            assertTrue(pager.layoutAbsoluteOffsetPx in 561L..999L)
-            assertEquals(3, observations.size)
-            assertEquals(Triple(pager.layoutAbsoluteOffsetPx, 1, true), observations.last())
-
-            finishAnimation(fling, frames, 200_000_000L)
-            if (pager.needsRemeasure) pager.updateLayout(1000)
-            assertEquals(1000L, pager.layoutAbsoluteOffsetPx)
-            assertEquals(1, pager.currentPage)
-            assertEquals(1, pager.settledPage)
-            assertEquals(0f, pager.currentPageOffsetFraction, 0f)
-            assertEquals(Triple(1000L, 1, false), observations.last())
-        }
-    }
-
-    private class TestMotionScale(override var scaleFactor: Float) : MotionDurationScale
-
-    private suspend fun finishAnimation(job: Job, frames: Channel<Long>, startNanos: Long) {
-        var frame = 0
-        while (!job.isCompleted && frame < 240) {
-            frames.send(startNanos + frame * 16_666_667L)
-            frame++
-            yield()
-        }
-        withTimeout(1000) { job.join() }
-        assertFalse("Animation must finish without cancellation", job.isCancelled)
-    }
-
-    private suspend fun CoroutineScope.withPager(
-        layout: Boolean = true,
-        onChanged: (NativeOnboardingPager) -> Unit = {},
-        block: suspend (NativeOnboardingPager, CoroutineScope, Channel<Long>) -> Unit,
-    ) {
-        val frames = Channel<Long>(Channel.UNLIMITED)
-        val clock = object : MonotonicFrameClock {
-            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = onFrame(frames.receive())
-        }
-        val owner = SupervisorJob(coroutineContext[Job])
-        val scope = CoroutineScope(coroutineContext + owner + clock)
-        lateinit var pager: NativeOnboardingPager
-        pager = NativeOnboardingPager(scope, Density(1f), onChanged = { onChanged(pager) })
-        if (layout) pager.updateLayout(1000)
-        try {
-            withTimeout(5000) { block(pager, scope, frames) }
+    private fun withViewport(block: Scene.() -> Unit) {
+        val delay = ShadowChoreographer.getFrameDelay()
+        val paused = ShadowChoreographer.isPaused()
+        val previousScale = ValueAnimator.getDurationScale()
+        val property = "robolectric.areWindowsMarkedVisible"
+        val previousVisibility = System.setProperty(property, "true")
+        val controller = try {
+            Robolectric.buildActivity(Activity::class.java).setup()
         } finally {
-            scope.cancel()
-            frames.close()
+            if (previousVisibility == null) System.clearProperty(property)
+            else System.setProperty(property, previousVisibility)
+        }
+        val scene = Scene(controller.get())
+        try {
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
+            scene.scale(1f)
+            scene.block()
+        } finally {
+            try {
+                scene.retire()
+                controller.pause().stop().destroy()
+            } finally {
+                scene.scale(previousScale)
+                ShadowChoreographer.setPaused(paused)
+                ShadowChoreographer.setFrameDelay(delay)
+            }
         }
     }
 }

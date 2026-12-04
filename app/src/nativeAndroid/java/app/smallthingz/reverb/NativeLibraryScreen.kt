@@ -18,9 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -65,7 +63,14 @@ internal class NativeLibraryScreen(
     private var byId = emptyMap<String, Row>()
     private var sections = emptyList<LibraryListItem>()
     private var sectionJobs = emptyList<PendingSave>()
-    private var pendingPercent = emptyMap<String, Int>()
+    private var finishedSections = emptyList<LibraryListItem>()
+    private var finishedSlots = emptyList<NativeLibrarySlot>()
+    private var visibleIdentities = emptyMap<String, String>()
+    private var pendingOutputs = emptyMap<String, Set<String>>()
+    private val pendingPercent = mutableMapOf<String, Int>()
+    private var publishedPage: NativePage? = null
+    private var progressOnly = false
+    private var pendingItemIndices = emptyList<Int>()
     private val catalogWindow = NativeLibraryWindowState()
     private val requestWindow: (Long, Int, Int) -> Unit = { revision, first, end ->
         if (active && !closed && host.isCurrentRoute && catalogWindow.request(revision, first, end)) {
@@ -169,7 +174,16 @@ internal class NativeLibraryScreen(
     }
 
     private fun string(id: Int) = activity.getString(id)
-    private fun changed() { if (active && !closed) host.invalidate() }
+    private fun changed() {
+        publishedPage = null
+        progressOnly = false
+        if (active && !closed) host.invalidate()
+    }
+
+    private fun publishProgress() {
+        progressOnly = publishedPage != null && selected == null && menuKey == null && failureSheet == null
+        if (active && !closed) host.invalidate()
+    }
     private fun message(text: String) { notice = text; changed() }
     private fun error(id: Int, cause: Throwable) = showError(actionableErrorMessage(app, string(id), cause))
 
@@ -262,11 +276,13 @@ internal class NativeLibraryScreen(
         }
     }
 
-    private fun install(records: List<RecordingEntity>, authoritative: Boolean) {
+    private fun install(records: List<RecordingEntity>, authoritative: Boolean, afterDeletion: Boolean = false) {
         val previous = rows.associateBy { it.recording.id }
         rows = records.map { recording ->
             val old = previous[recording.id]?.takeIf { same(it.recording, recording) }
-            Row(old?.key ?: "$instance.${++serial}", recording, authoritative)
+            val retainProof = afterDeletion && old?.verified == true &&
+                old.recording.fileIdentity == recording.fileIdentity && recording.missingSinceMillis == null
+            Row(old?.key ?: "$instance.${++serial}", recording, authoritative || retainProof)
         }
         byId = rows.associateBy { it.recording.id }
         rebuildSections()
@@ -290,6 +306,8 @@ internal class NativeLibraryScreen(
                 }
             }
         }
+        // A durable metadata projection after deletion cannot prove a notification or auto-open.
+        if (afterDeletion) return
         val saved = restore
         val target = saved?.getString("id")?.let(byId::get)?.takeIf { matchesSaved(it.recording, checkNotNull(saved)) }
         val hasDetailDraft = saved != null && (saved.getString("mode").orEmpty().isNotEmpty() ||
@@ -342,45 +360,72 @@ internal class NativeLibraryScreen(
         else -> libraryListItemKey(section)
     }
 
+    private fun samePendingRow(a: PendingSave, b: PendingSave) = a === b ||
+        (a.id == b.id && a.phase == b.phase && a.startedAtMillis == b.startedAtMillis &&
+            a.durationMillis == b.durationMillis && a.displayName == b.displayName && a.error == b.error &&
+            a.codecSummary == b.codecSummary && a.publishedRecordingId == b.publishedRecordingId &&
+            a.publishedRecordingIdentity == b.publishedRecordingIdentity && a.terminallyRetired == b.terminallyRetired &&
+            a.startupDiscovered == b.startupDiscovered)
+
     private fun updatePendingPercent(jobs: List<PendingSave>): Boolean {
-        val next = buildMap<String, Int> {
-            for (job in jobs) {
-                if (job.phase == SavePhase.FAILED) continue
-                val sample = job.progress?.takeIf { it.isFinite() && it >= 0f }
-                val prior = pendingPercent[job.id]
-                if (sample != null) put(job.id, maxOf(prior ?: 0, (sample.coerceAtMost(.99f) * 100).toInt()))
-                else if (prior != null) put(job.id, prior)
+        var updated = false
+        for (job in jobs) {
+            if (job.phase == SavePhase.FAILED) {
+                if (pendingPercent.remove(job.id) != null) updated = true
+                continue
+            }
+            val sample = job.progress?.takeIf { it.isFinite() && it >= 0f } ?: continue
+            val percent = (sample.coerceAtMost(.99f) * 100).toInt()
+            if (percent > (pendingPercent[job.id] ?: -1)) {
+                pendingPercent[job.id] = percent
+                updated = true
             }
         }
-        if (next == pendingPercent) return false
-        pendingPercent = next
-        return true
+        return updated
+    }
+
+    private fun slot(entry: LibraryListItem): NativeLibrarySlot {
+        val kind = when (entry) {
+            is LibraryListItem.Header -> "heading"
+            is LibraryListItem.Recording -> "library-recording"
+            LibraryListItem.RetryFailedSaves -> "button"
+            else -> "text"
+        }
+        return NativeLibrarySlot(sectionId(entry), kind)
     }
 
     private fun rebuildSections(jobs: List<PendingSave> = DurableSaveJobs.state.value) {
-        sectionJobs = jobs
-        updatePendingPercent(jobs)
-        val outputs = pendingSaveOutputIdentities(jobs)
+        pendingOutputs = pendingSaveOutputIdentities(jobs)
         val visible = rows.filter { row -> unknownDeletion != null || undo.none { it.key == row.key } }.map(Row::recording)
-        val recordings = visible.filterNot { recordingOwnedByPendingSave(it, outputs) }
-        sections = buildPendingSaveSection(jobs, visible.associate { it.id to it.fileIdentity }, DurableSaveJobs.readiness.value, catalogFailure) +
-            buildLibraryListItems(activity, recordings)
+        visibleIdentities = visible.associate { it.id to it.fileIdentity }
+        val recordings = visible.filterNot { recordingOwnedByPendingSave(it, pendingOutputs) }
+        finishedSections = buildLibraryListItems(activity, recordings)
+        finishedSlots = finishedSections.map(::slot)
         if (marked.isNotEmpty() || menuKey != null) {
             val selectableKeys = recordings.mapTo(hashSetOf()) { byId.getValue(it.id).key }
             marked.retainAll(selectableKeys)
             if (marked.isEmpty()) selectionBack = null
             if (menuKey !in selectableKeys) menuKey = null
         }
-        catalogWindow.replace(sections.map { entry ->
-            val kind = when (entry) {
-                is LibraryListItem.Header -> "heading"
-                is LibraryListItem.Recording -> "library-recording"
-                is LibraryListItem.RetryFailedSaves -> "button"
-                else -> "text"
-            }
-            NativeLibrarySlot(sectionId(entry), kind)
-        })
+        publishPendingSection(jobs)
         selected?.let { if (catalogWindow.indexOf(it.key + ".open") == null) collapse() }
+    }
+
+    private fun publishPendingSection(jobs: List<PendingSave>) {
+        sectionJobs = jobs
+        if (pendingPercent.isNotEmpty()) pendingPercent.keys.retainAll(jobs.mapTo(hashSetOf()) { it.id })
+        updatePendingPercent(jobs)
+        val readiness = DurableSaveJobs.readiness.value
+        val recovery = when {
+            readiness.recoveryFailure != null -> string(R.string.save_jobs_recovery_failed)
+            !readiness.loaded -> string(R.string.save_jobs_recovering)
+            else -> null
+        }
+        val prefix = listOfNotNull(recovery?.let { LibraryListItem.SaveRecoveryStatus(it) }) +
+            buildPendingSaveSection(jobs, visibleIdentities, readiness, catalogFailure)
+        sections = NativeLibrarySegments(prefix, finishedSections)
+        catalogWindow.replace(prefix.map(::slot), finishedSlots)
+        finishedSlots = catalogWindow.finishedSlots
     }
 
     fun openSavedRecording(request: RecordingPlaybackRequest, consumed: () -> Unit) {
@@ -405,27 +450,39 @@ internal class NativeLibraryScreen(
 
     private fun retryPlayback() {
         val request = playbackRoute.request ?: return
-        if (!callerCanNavigate() || busy || mode == "rename" || playbackHolds.any(request::matches)) return
+        if (!callerCanNavigate() || blocksNotification(request)) return
         val wanted = request.token to playbackRoute.proofGeneration
         if (verifiedPlayback == wanted) deliverRequest()
         else if (!loading || scanningPlayback != wanted) refresh()
     }
 
+    private fun blocksNotification(request: RecordingPlaybackRequest) =
+        (operationBusy && !classifyingDeletion) || trimSave.active != null || mode == "rename" ||
+            playbackHolds.any(request::matches)
+
     private fun deliverRequest() {
         val pending = playbackRoute.request ?: return
-        if (busy || mode == "rename" || playbackHolds.any(pending::matches)) return
+        if (blocksNotification(pending)) return
         val request = RecordingDeletionConsent.takePlaybackIfReady(playbackRoute, callerCanNavigate()) ?: return
-        val target = rows.firstOrNull { row ->
-            request.matches(row.recording) && !held(row.recording) && undo.none { it.key == row.key }
+        val done = consumed
+        consumed = null
+        val generation = playbackRoute.proofGeneration
+        try {
+            val target = rows.firstOrNull { row ->
+                request.matches(row.recording) && !held(row.recording) && undo.none { it.key == row.key }
+            }
+            if (target == null) AppFeedbackCenter.post(string(R.string.recording_unavailable), FeedbackTone.ERROR) else {
+                clearSelection()
+                menuKey = null
+                if (selected?.key != target.key || range == null || mode.isNotEmpty() || range?.trimming == true) expand(target)
+                if (generation != playbackRoute.proofGeneration || selected?.key != target.key) return
+                viewport.reveal(target.key + ".open", catalogWindow.ids, target.recording.id)
+                if (generation == playbackRoute.proofGeneration && selected?.key == target.key &&
+                    callerCanNavigate() && !held(target.recording)) playSaved(app, target.recording)
+            }
+        } finally {
+            done?.invoke()
         }
-        if (target == null) AppFeedbackCenter.post(string(R.string.recording_unavailable), FeedbackTone.ERROR) else {
-            clearSelection()
-            menuKey = null
-            if (selected?.key != target.key || range == null || mode.isNotEmpty() || range?.trimming == true) expand(target)
-            viewport.reveal(target.key + ".open", catalogWindow.ids, target.recording.id)
-            playSaved(app, target.recording)
-        }
-        finishRequest()
     }
 
     private fun openManually(row: Row) {
@@ -556,32 +613,57 @@ internal class NativeLibraryScreen(
         clockObserver = clock
         val collector = scope.launch(start = CoroutineStart.LAZY) {
             launch {
-                var previous = Pair(false, false)
-                var playingRow: RecordingEntity? = null
+                var previous = playbackState.value
                 playbackState.collect { state ->
                     openingPlayback?.let { if (!stillPlaying(it, state)) cancelOpening() }
+                    val selectedRecording = selected?.recording
+                    fun showsPause(sample: RecordingPlaybackState) = selectedRecording != null &&
+                        (sample.playing || sample.wantsPlayback) && sample.matches(selectedRecording)
+                    val wasPlaying = previous.recording?.takeIf { previous.playing && it.fileIdentity.isNotBlank() }
+                    val isPlaying = state.recording?.takeIf { state.playing && it.fileIdentity.isNotBlank() }
+                    val sourceChanged = if (wasPlaying == null || isPlaying == null) wasPlaying !== isPlaying
+                        else !state.matches(wasPlaying)
+                    val controlsChanged = showsPause(previous) != showsPause(state)
+                    previous = state
                     range?.playback(state)
-                    val now = (state.playing || state.wantsPlayback) to (selected?.let { state.matches(it.recording) } == true)
-                    val playing = state.recording?.takeIf { state.playing && it.fileIdentity.isNotBlank() }
-                    val sourceChanged = if (playing == null || playingRow == null) playing !== playingRow
-                        else !state.matches(checkNotNull(playingRow))
-                    playingRow = playing
-                    if (previous != now || sourceChanged) { previous = now; changed() }
+                    if (controlsChanged || sourceChanged) changed()
                 }
             }
             launch { RecordingDeletionConsent.completions.drop(1).collect { refresh() } }
             launch {
+                var initial = true
                 DurableSaveJobs.state.collect { jobs ->
+                    val mayRefresh = !initial
+                    initial = false
                     // A percentage changes the pending row caption, not the catalog's slots.
-                    val sameRows = jobs.size == sectionJobs.size && jobs.indices.all { i ->
-                        val job = jobs[i]
-                        sectionJobs[i] === job || sectionJobs[i].copy(progress = job.progress) == job
+                    val previous = sectionJobs
+                    val sameRows = jobs.size == previous.size && jobs.indices.all { i ->
+                        samePendingRow(previous[i], jobs[i])
                     }
-                    if (!sameRows) { rebuildSections(jobs); changed() }
-                    else if (updatePendingPercent(jobs)) changed()
+                    if (sameRows) {
+                        sectionJobs = jobs
+                        if (updatePendingPercent(jobs)) publishProgress()
+                    } else {
+                        // Pending identity/order alone has no bearing on the finished catalog.
+                        // Only a published output can change membership or require a new scan.
+                        val outputs = pendingSaveOutputIdentities(jobs)
+                        val publicationsChanged = outputs != pendingOutputs
+                        val completed = jobs.any { job ->
+                            job.terminallyRetired && job.phase != SavePhase.FAILED &&
+                                !job.publishedRecordingId.isNullOrBlank() && !job.publishedRecordingIdentity.isNullOrBlank() &&
+                                !job.matchesPublishedRecording(visibleIdentities) && previous.none { old ->
+                                    old.id == job.id && old.terminallyRetired && old.phase != SavePhase.FAILED &&
+                                        old.publishedRecordingId == job.publishedRecordingId &&
+                                        old.publishedRecordingIdentity == job.publishedRecordingIdentity
+                                }
+                        }
+                        if (publicationsChanged) rebuildSections(jobs) else publishPendingSection(jobs)
+                        changed()
+                        if (mayRefresh && (publicationsChanged || completed) && active && !closed) refresh()
+                    }
                 }
             }
-            launch { DurableSaveJobs.readiness.drop(1).collect { rebuildSections(); changed() } }
+            launch { DurableSaveJobs.readiness.drop(1).collect { publishPendingSection(DurableSaveJobs.state.value); changed() } }
             launch { recordingMutations.activeIds.drop(1).collect { ids ->
                 if (selected?.recording?.id in ids) {
                     revokeAutomaticWaveform()
@@ -590,10 +672,7 @@ internal class NativeLibraryScreen(
                 } else loadVerifiedWaveform()
                 changed()
             } }
-            launch {
-                DurableSaveJobs.state.map { jobs -> jobs.map { Triple(it.id, it.publishedRecordingId, it.terminallyRetired) } }
-                    .distinctUntilChanged().drop(1).collect { refresh() }
-            }
+
         }
         watch = collector
         collector.start()
@@ -626,7 +705,9 @@ internal class NativeLibraryScreen(
             retire { priorScan?.cancel() }
             retire { priorWatch?.cancel() }
             loading = false
-            pendingPercent = emptyMap()
+            pendingPercent.clear()
+            publishedPage = null
+            progressOnly = false
             retire(attachPlayback::retire)
             if (selected != null) {
                 retire { restore = saveState() }
@@ -857,12 +938,13 @@ internal class NativeLibraryScreen(
         commit(targets.first(), R.string.recording_delete_failed) {
             val originalDeadline = deadlineUptime
             var restartAt: Long? = null
-            classifyingDeletion = true
-            retiredDuringCheck = false
-            deadline?.cancel()
-            deadline = null
             playbackHolds = recordings
             playbackRoute.request?.takeIf { recordings.any(it::matches) }?.let { playbackRoute.invalidateProof() }
+            retiredDuringCheck = false
+            classifyingDeletion = true
+            val oldDeadline = deadline
+            deadline = null
+            oldDeadline?.cancel()
             try {
                 recordings.forEach(stopPlayback)
                 if (recordings.any { row -> restore?.let { matchesSaved(row, it) } == true }) restore = null
@@ -934,6 +1016,7 @@ internal class NativeLibraryScreen(
 
     private fun scheduleUndo(revision: Long, originalDeadline: Long? = null) {
         deadline?.cancel()
+        val generation = activation
         deadline = scope.launch {
             runLibraryUndoDeadline(deletion, revision, NativeActivityAccessibilityManager(activity), waitForDuration = { timeout ->
                 val now = android.os.SystemClock.uptimeMillis()
@@ -942,9 +1025,9 @@ internal class NativeLibraryScreen(
                 kotlinx.coroutines.delay(wait)
             }) {
                 undoRevision = null
-                submitAndSettle(undo)
+                submitAndSettle(undo, reconcileForeground = true)
             }
-            if (active) refresh()
+            if (active && activation == generation) refresh()
         }
     }
 
@@ -960,7 +1043,8 @@ internal class NativeLibraryScreen(
         }
     }
 
-    private suspend fun submitAndSettle(targets: List<Row>): Boolean = withContext(NonCancellable) {
+    private suspend fun submitAndSettle(targets: List<Row>, reconcileForeground: Boolean = false): Boolean = withContext(NonCancellable) {
+        val generation = activation
         val result = try { submitDeletion(app, targets.map(Row::recording)).await() }
         catch (_: Exception) { null } // The process owner reports physical failures.
         val complete = result != null && result.outcomes.size == targets.size
@@ -970,7 +1054,38 @@ internal class NativeLibraryScreen(
         } else unknownDeletion = targets
         rebuildSections()
         changed()
+        if (reconcileForeground && complete && result != null && !result.cleanupFailed && result.outcomes.all { it } &&
+            active && !closed && activation == generation) {
+            reconcileDeleteSurvivors(targets, generation)
+        }
         complete
+    }
+
+    private suspend fun reconcileDeleteSurvivors(deleted: List<Row>, generation: Long) {
+        val survivors = byId
+        val currentScan = scan
+        val metadata = try { knownRecordings(app) }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { return } // The scheduled authoritative refresh can recover.
+        if (!active || closed || activation != generation || scan !== currentScan || byId !== survivors) return
+        val removed = deleted.associateBy { it.recording.id }
+        val records = buildList {
+            for (row in metadata) {
+                if (removed[row.id]?.let { same(it.recording, row) } == true) continue
+                val previous = survivors[row.id]?.takeIf { it.verified }?.recording
+                if (previous != null && row.missingSinceMillis == null &&
+                    previous.waveformRevision.isNotBlank() && previous.waveformRevision == recordingWaveformRevision(row) &&
+                    isValidRecordingWaveformCache(previous, previous.waveformData, previous.waveformRevision)) {
+                    add(row.copy(waveformData = previous.waveformData, waveformRevision = previous.waveformRevision))
+                } else {
+                    // The cheap read supplies metadata only, even if an adapter attached cached bytes.
+                    add(if (row.waveformData.isEmpty() && row.waveformRevision.isEmpty()) row
+                        else row.copy(waveformData = "", waveformRevision = ""))
+                }
+            }
+        }
+        install(records, authoritative = false, afterDeletion = true)
+        changed()
     }
 
     private fun settleDeletions(targets: List<Row>, result: RecordingDeletionBatchResult) {
@@ -980,6 +1095,23 @@ internal class NativeLibraryScreen(
     }
 
     override fun page(): NativePage {
+        val prior = publishedPage
+        if (progressOnly && prior != null) {
+            // Reuse controls only for the publication caused by this progress event. A caller
+            // asking again can observe transport, foreground and process state independently.
+            progressOnly = false
+            var revised: MutableList<NativeItem>? = null
+            for (index in pendingItemIndices) {
+                val item = prior.items[index]
+                val percent = pendingPercent[item.id.removePrefix("save-job:")] ?: continue
+                val value = activity.getString(R.string.save_job_progress, item.saveJobStatus, percent)
+                if (value != item.value) {
+                    val items = revised ?: prior.items.toMutableList().also { revised = it }
+                    items[index] = item.copy(value = value)
+                }
+            }
+            return revised?.let { prior.copy(items = it).also { page -> publishedPage = page } } ?: prior
+        }
         val items = mutableListOf<NativeItem>()
         if (previewsRouteBack) items += normalToolbar()
         var sheet: NativeConfirmationSheet? = null
@@ -1189,6 +1321,10 @@ internal class NativeLibraryScreen(
                     if (trimming) add(row.key + ".trim-heading", string(R.string.trim_recording), kind = "heading")
                     val rangeEnabled = available()
                     add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = rangeEnabled)
+                    text(editor.id + ".position", string(R.string.native_library_seek_time),
+                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.cursor, trimming), trimming))
+                    text(editor.id + ".duration", string(R.string.recording_details_duration),
+                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.duration, trimming), trimming))
                     editor.view.isEnabled = rangeEnabled
                     editor.view.visibility = View.VISIBLE
                     val state = playbackState.value
@@ -1263,7 +1399,9 @@ internal class NativeLibraryScreen(
                         button("apply", R.string.done) { applyTimes(editor) }
                         button("rename", R.string.rename_recording) { beginRename(row) }
                         button("share", R.string.share_recording) { share(listOf(row), ::current) }
-                        button("info", R.string.recording_info) { closeRange(); info(row) }
+                        button("info", R.string.recording_info, { available() || (classifyingDeletion && !held(recording)) }) {
+                            closeRange(); info(row)
+                        }
                         button("delete", R.string.delete_recording, { available() && canDelete() }) { delete(listOf(row)) }
                         button("collapse", R.string.close, { !busy }) { collapse() }
                     }
@@ -1303,7 +1441,10 @@ internal class NativeLibraryScreen(
                 "info" -> LibraryDetailMode.INFO
                 else -> LibraryDetailMode.PLAYBACK
             }) }, libraryWindow = NativeLibraryWindow(catalogWindow.revision, catalogWindow.slots, catalogWindow.first,
-                catalogWindow.endExclusive, itemRows, requestWindow, cancelOpening))
+                catalogWindow.endExclusive, itemRows, requestWindow, cancelOpening)).also { page ->
+            publishedPage = page
+            pendingItemIndices = items.indices.filter { items[it].saveJobPhase != null }
+        }
     }
 
     override fun action(id: String, value: String) {
@@ -1367,7 +1508,7 @@ internal class NativeLibraryScreen(
         if (detailBackTarget !== target || currentDetailBack() !== target) return
         detailBackTarget = null
         cancelOpening()
-        if (target.detail.trimming) {
+        if (target.detail.trimming && target.detail.view.isAttachedToWindow) {
             timeDrafts.clear()
             target.detail.leaveTrim()
             changed()
@@ -1386,8 +1527,9 @@ internal class NativeLibraryScreen(
         if (failureSheet != null) { dismissFailure(); return true }
         if (menuKey != null) { menuKey = null; changed(); return true }
         if (busy) return true
+        if (range != null && mode.isEmpty() && selected?.recording?.let(::held) == true) return true
         if (mode.isNotEmpty()) { collapse(); retryPlayback(); return true }
-        if (range?.trimming == true) { timeDrafts.clear(); range?.leaveTrim(); return true }
+        range?.let { if (it.trimming && it.view.isAttachedToWindow) { timeDrafts.clear(); it.leaveTrim(); return true } }
         if (marked.isNotEmpty()) { clearSelection(); changed(); deliverRequest(); return true }
         if (selected != null) { collapse(); return true }
         return false

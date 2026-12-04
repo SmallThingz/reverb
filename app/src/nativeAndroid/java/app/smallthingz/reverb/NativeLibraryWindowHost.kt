@@ -12,7 +12,13 @@ internal class NativeLibraryWindowHost {
     private var submitted: NativeLibraryWindow? = null
     private var measuredSlots: List<NativeLibrarySlot>? = null
     private var measuredIds = emptyList<String>()
-    private var indexById = emptyMap<String, Int>()
+    private class SlotIndex(val slots: List<NativeLibrarySlot>) {
+        val ids = slots.map { it.id }
+        val relative = ids.withIndex().associate { it.value to it.index }
+    }
+    private var measuredPrefix: SlotIndex? = null
+    private var measuredFinished: SlotIndex? = null
+    private var confirmedFinishedIds: List<String>? = null
     private var starts = IntArray(0)
     private class Anchor(val before: Int, val after: Int)
     private var pendingAnchor: Anchor? = null
@@ -28,7 +34,9 @@ internal class NativeLibraryWindowHost {
             reset()
             measuredSlots = null
             measuredIds = emptyList()
-            indexById = emptyMap()
+            measuredPrefix = null
+            measuredFinished = null
+            confirmedFinishedIds = null
             starts = IntArray(0)
             return prior != null
         }
@@ -47,24 +55,42 @@ internal class NativeLibraryWindowHost {
 
     fun packet(base: ByteArray, items: List<NativeItem>): ByteArray {
         val window = model ?: return base
-        val replace = submitted?.slots !== window.slots || submitted?.revision != window.revision
+        val prior = submitted
+        val oldSegments = prior?.slots as? NativeLibrarySegments<NativeLibrarySlot>
+        val segments = window.slots as? NativeLibrarySegments<NativeLibrarySlot>
         val output = ByteArrayOutputStream()
         output.write(base)
         DataOutputStream(output).use { stream ->
-            stream.writeByte(if (replace) 2 else 1)
-            if (replace) {
-                stream.writeInt(window.slots.size)
-                for (slot in window.slots) stream.writeByte(when (slot.kind) {
-                    "heading" -> 1
-                    "edit", "text" -> 2
-                    "library-range" -> 3
-                    else -> 0
-                })
+            when {
+                prior != null && prior.slots === window.slots && prior.revision == window.revision ->
+                    stream.writeByte(1)
+                oldSegments != null && segments != null && oldSegments.finished === segments.finished -> {
+                    stream.writeByte(3)
+                    stream.writeInt(oldSegments.prefix.size)
+                    stream.writeKinds(segments.prefix)
+                }
+                else -> {
+                    stream.writeByte(2)
+                    stream.writeKinds(window.slots)
+                }
             }
             for (item in items) stream.writeInt(window.itemRows[item.id]?.plus(1) ?: 0)
         }
         return output.toByteArray()
     }
+
+    private fun DataOutputStream.writeKinds(slots: List<NativeLibrarySlot>) {
+        writeInt(slots.size)
+        for (slot in slots) writeByte(when (slot.kind) {
+            "heading" -> 1
+            "edit", "text" -> 2
+            "library-range" -> 3
+            else -> 0
+        })
+    }
+
+    // After a failed presentation the native catalog may have consumed the delta already.
+    fun invalidateSubmission() { submitted = null }
 
     fun presented() { submitted = model }
 
@@ -72,16 +98,43 @@ internal class NativeLibraryWindowHost {
     fun measuredIndex(rowId: String): Int? {
         val slots = model?.slots ?: return null
         if (measuredSlots !== slots) return null
-        return indexById[rowId] ?: -1
+        return indexOfMeasured(rowId) ?: -1
     }
 
     fun revealY(rowId: String): Int? = measuredIndex(rowId)?.takeIf { it >= 0 }?.let { starts[it] }
+
+    private fun indexOfMeasured(id: String?): Int? {
+        if (id == null) return null
+        val offset = measuredPrefix?.ids?.size ?: 0
+        return measuredFinished?.relative?.get(id)?.let { offset + it } ?: measuredPrefix?.relative?.get(id)
+    }
+
+    private fun indexSlots(slots: List<NativeLibrarySlot>) {
+        val segments = slots as? NativeLibrarySegments<NativeLibrarySlot>
+        val finished = segments?.finished ?: slots
+        if (measuredFinished?.slots !== finished) {
+            measuredFinished = SlotIndex(finished)
+            confirmedFinishedIds = null
+        }
+        val prefix = segments?.prefix
+        if (measuredPrefix?.slots !== prefix) measuredPrefix = prefix?.let(::SlotIndex)
+        val tail = checkNotNull(measuredFinished).ids
+        measuredIds = measuredPrefix?.let { NativeLibrarySegments(it.ids, tail) } ?: tail
+        measuredSlots = slots
+    }
 
     private fun matches(rows: List<String>): Boolean {
         val slots = model?.slots ?: return false
         // Arbitrary callers can pass stale, reordered or mutable ID lists. Compare their order
         // without visiting the finished catalog's slot descriptors on every position sample.
-        return measuredSlots === slots && measuredIds == rows
+        if (measuredSlots !== slots) return false
+        if (measuredPrefix == null || rows !is NativeLibrarySegments<String>) return measuredIds == rows
+        if (measuredPrefix?.ids != rows.prefix) return false
+        if (rows.finished !== confirmedFinishedIds) {
+            if (measuredFinished?.ids != rows.finished) return false
+            confirmedFinishedIds = rows.finished
+        }
+        return true
     }
 
     // The populated saver uses the first visible logical slot and its partial pixel offset.
@@ -135,14 +188,10 @@ internal class NativeLibraryWindowHost {
         val oldIndex = if (oldY > 0 && starts.size > 1 && oldY >= starts[0]) slotAt(oldY) else null
         val oldId = oldIndex?.let { measuredIds.getOrNull(it) }
         val offset = oldIndex?.let { oldY - starts[it] } ?: 0
-        if (measuredSlots !== window.slots) {
-            measuredSlots = window.slots
-            measuredIds = window.slots.map { it.id }
-            indexById = measuredIds.withIndex().associate { it.value to it.index }
-        }
+        if (measuredSlots !== window.slots) indexSlots(window.slots)
         starts = geometry.copyOfRange(from, geometry.size)
         if (oldIndex == null || starts.size <= 1) return null
-        val newIndex = indexById[oldId] ?: oldIndex.coerceAtMost(starts.size - 2)
+        val newIndex = indexOfMeasured(oldId) ?: oldIndex.coerceAtMost(starts.size - 2)
         return (starts[newIndex] + offset.coerceAtMost(starts[newIndex + 1] - starts[newIndex] - 1))
             .coerceAtLeast(0).takeIf { it != scrollY }
     }

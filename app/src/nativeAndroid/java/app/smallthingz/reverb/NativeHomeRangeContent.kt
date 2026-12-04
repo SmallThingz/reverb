@@ -12,6 +12,9 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import kotlin.math.roundToInt
 
+internal fun nativeHomeTimelineControls(view: NativeLibraryRangeView): NativeHomeTimelineControls? =
+    view.getTag(R.id.native_home_timeline_controls) as? NativeHomeTimelineControls
+
 /** UI-thread owner for a single draft. The caller retains ownership of its pinned snapshot. */
 internal class NativeHomeRangeContent(
     context: Context,
@@ -27,6 +30,7 @@ internal class NativeHomeRangeContent(
     init { require(durationSeconds.isFinite() && durationSeconds > 0) }
 
     val id = "home.range." + UUID.randomUUID()
+    var admitsMenu: () -> Boolean = { false }
     var admitsInput: () -> Boolean = { true }
     var onTargetSelected: ((editingEnd: Boolean) -> Unit)? = null
     var onGestureStart: (() -> Unit)? = null
@@ -46,8 +50,15 @@ internal class NativeHomeRangeContent(
         get() = !closed && !covered && !opening.blocking && view.tag == id && view.isEnabled &&
             view.isAttachedToWindow && view.isShown && view.hasWindowFocus() && admitsInput()
 
+    private val visibleBounds = android.graphics.Rect()
+    val menuInputReady: Boolean
+        get() = !closed && !covered && !opening.blocking && view.tag == id && view.isAttachedToWindow &&
+            view.isEnabled && view.isShown && view.windowVisibility == View.VISIBLE &&
+            view.getLocalVisibleRect(visibleBounds) && admitsMenu()
+
     private val input = NativeHomeRangeInput(view, durationSeconds,
         admitted = { fineInputReady },
+        menuAdmitted = { menuInputReady },
         begin = { opening.yieldToInput(); onGestureStart?.invoke() },
         preview = { position, rate ->
             source?.takeIf { !closed && !covered && admitsInput() }?.let { snapshot ->
@@ -59,7 +70,16 @@ internal class NativeHomeRangeContent(
         },
         endGesture = { shuttle?.close(); shuttle = null },
         paintRange = ::paintRange, commit = onSelection,
-        targetSelected = { onTargetSelected?.invoke(it) })
+        targetSelected = {
+            nativeHomeTimelineControls(view)?.update()
+            onTargetSelected?.invoke(it)
+        })
+
+    private val controls = NativeHomeTimelineControls(view, durationSeconds,
+        position = { end -> if (end) input.end else input.start },
+        selectedEnd = { input.editingEnd },
+        ready = { menu -> if (menu) menuInputReady else fineInputReady },
+        edit = input::editEndpoint)
 
     private val focus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
         if (focused) readIfMeasured() else {
@@ -85,6 +105,15 @@ internal class NativeHomeRangeContent(
     init {
         view.addOnAttachStateChangeListener(attach)
         view.addOnLayoutChangeListener(layout)
+        view.setTag(R.id.native_home_timeline_controls, controls)
+        for (end in listOf(false, true)) {
+            controls.endpoint(end).setOnTouchListener { target, event -> input.endpointTouch(target, end, event) }
+        }
+        input.waveformPosition = { x ->
+            if (view.parent != null && controls.endpoint(false).parent === view.parent)
+                controls.secondsForWaveformX(x)
+            else (x / view.width).coerceIn(0f, 1f).toDouble() * durationSeconds
+        }
         paintRange(0.0, durationSeconds)
         view.tag = id
         NativeLibraryRangeSlots.publish(id, view)
@@ -112,7 +141,10 @@ internal class NativeHomeRangeContent(
     }
 
     fun setEditingEnd(editingEnd: Boolean) {
-        if (!closed) input.setEditingEnd(editingEnd)
+        if (!closed && input.editingEnd != editingEnd) {
+            input.setEditingEnd(editingEnd)
+            controls.update()
+        }
     }
 
     fun bind(startSeconds: Double, endSeconds: Double) {
@@ -125,7 +157,10 @@ internal class NativeHomeRangeContent(
         paintRange(input.start, input.end)
     }
 
-    fun cancelInput() { input.cancel() }
+    fun cancelInput() {
+        nativeHomeTimelineControls(view)?.cancelKeys()
+        input.cancel()
+    }
 
     fun setCovered(covered: Boolean) {
         if (closed || this.covered == covered) return
@@ -141,6 +176,7 @@ internal class NativeHomeRangeContent(
     private fun paintRange(start: Double, end: Double) {
         if (!closed) view.bind(durationMs, (start / durationSeconds * durationMs).roundToInt(),
             (end / durationSeconds * durationMs).roundToInt(), anchor)
+        nativeHomeTimelineControls(view)?.update()
     }
 
     private fun readIfMeasured() {
@@ -167,6 +203,10 @@ internal class NativeHomeRangeContent(
         opening.cancel()
         scope.cancel()
         input.cancel()
+        view.setTag(R.id.native_home_timeline_controls, null)
+        input.waveformPosition = null
+        for (end in listOf(false, true)) controls.endpoint(end).setOnTouchListener(null)
+        controls.close()
         NativeLibraryRangeSlots.retire(id)
         view.removeOnAttachStateChangeListener(attach)
         view.removeOnLayoutChangeListener(layout)

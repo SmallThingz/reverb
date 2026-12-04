@@ -150,7 +150,7 @@ class NativeMainLibraryScrollbarGestureTest {
         f.touch.event(MotionEvent.ACTION_UP, press)
         f.settle()
         assertEquals(listOf(id), store.acknowledgements)
-        assertEquals(listOf(id), history.controller.state.history.rows.filter { it.acknowledged }.map { it.key })
+        assertEquals(listOf(id), history.controller.state.history.rows.filter { it.incident.acknowledged }.map { it.key })
 
         val thumb = f.begin()
         val center = Contact(19, v.width / 2f, 220f)
