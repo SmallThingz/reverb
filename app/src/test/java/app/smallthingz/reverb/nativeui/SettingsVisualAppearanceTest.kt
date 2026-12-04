@@ -1,6 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
 import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -10,18 +12,35 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlin.coroutines.CoroutineContext
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi",
     shadows = [SettingsPublicationEnvironmentShadow::class])
 class SettingsVisualAppearanceTest {
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+    private val recorderIntent get() = Intent(app, ReverbService::class.java)
+
+    @Before fun registerRecorderBinding() {
+        // Keep the binding valid across both Activity lifetimes in the historical-fit test.
+        val binder = Robolectric.buildService(ReverbService::class.java).get().BackgroundRecorderBinder()
+        shadowOf(app).setComponentNameAndServiceForBindServiceForIntent(
+            recorderIntent, ComponentName(app, ReverbService::class.java), binder)
+    }
+
+    @After fun clearRecorderBinding() {
+        shadowOf(app).setComponentNameAndServiceForBindServiceForIntent(recorderIntent, null, null)
+    }
+
     private fun withHydratedSettings(snapshot: SettingsSnapshot,
         verify: (ComponentActivity, NativeSettingsScreen, NativeSettingsOwner) -> Unit) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
