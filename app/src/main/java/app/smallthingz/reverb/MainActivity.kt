@@ -190,12 +190,11 @@ class MainActivity : ComponentActivity() {
                     else -> BackTarget.PANEL
                 }
                 if (target != BackTarget.PANEL) return
-                val route = routes.current.takeIf { started && presented != null && routes.snapshot().dropLast(1).lastOrNull() == "home" &&
+                val route = routes.current.takeIf { started && routes.snapshot().dropLast(1).lastOrNull() == "home" &&
                     owner().previewsRouteBack }
-                // Input ownership outlives a skipped visual preview, e.g. a covered
-                // Range whose saved pixels no longer match the window.
+                // Pin the logical owner even before the new Library page gets its first frame.
                 if (route != null) trackedPanel = owner()
-                motion.startBack(route, backEvent.swipeEdge, backEvent.progress)
+                motion.startBack(route?.takeIf { presented != null }, backEvent.swipeEdge, backEvent.progress)
             }
             override fun handleOnBackProgressed(backEvent: androidx.activity.BackEventCompat) {
                 if (gestureRevision != backContextRevision) return
@@ -339,7 +338,11 @@ class MainActivity : ComponentActivity() {
         admitsNativeHomePull(routes.current, presented)
 
     private fun panelPreview(route: String): android.graphics.Picture? {
-        if (route == "home") return renderer.motionPreview("home", owner("home").page())
+        if (route == "home") {
+            val covered = coveredHomeRange
+            val page = if (covered == null) owner("home").page() else covered.coveredRangePreviewPage() ?: return null
+            return renderer.motionPreview("home", page)
+        }
         // Construct only the screen's pre-start declaration. Navigation, hydration and
         // result registrations still belong to the committed screen.
         val passive = object : NativeScreenHost by screenHost("home") {
@@ -388,6 +391,7 @@ class MainActivity : ComponentActivity() {
         if (!change()) return
         retireBackGestures()
         if (animate) motion.changed(previous, routes.current)
+        if (previous == "home" && coveredHomeRange != null) motion.discardHomePicture()
         presented = null
         resultHost.retireRemoved()
         updateFeedbackVisibility()

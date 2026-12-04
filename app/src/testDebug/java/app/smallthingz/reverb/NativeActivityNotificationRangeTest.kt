@@ -83,7 +83,7 @@ class NativeActivityNotificationRangeTest {
         fail("Timed out waiting for " + description)
     }
 
-    private fun tapNotification(controller: ActivityController<MainActivity>) {
+    private fun tapNotification(controller: ActivityController<MainActivity>, beforeDelivery: () -> Unit = {}) {
         // A saved-recording tap must go through the actual notification PendingIntent.
         val recording = RecordingEntity("content://provider/document/range-notice", "Range notice.wav",
             "audio/wav", 1, 1000, 2048, "PCM", RecordingStorageType.DOCUMENT,
@@ -93,24 +93,35 @@ class NativeActivityNotificationRangeTest {
         assertEquals(MainActivity::class.java.name, launch.component?.className)
         assertEquals(recording.fileIdentity, RecordingPlaybackRequest.consume(Intent(launch))?.fileIdentity)
         assertEquals(Lifecycle.State.RESUMED, controller.get().lifecycle.currentState)
+        beforeDelivery()
         controller.newIntent(launch)
     }
 
     @Test fun warmNotificationAndLibraryBackPreserveTheEditedDraftAndOriginalPin() =
-        exercise(stopWhileCovered = false)
+        exercise(CoverCase.RETURN)
 
     @Test fun stoppingActivityWhileLibraryCoversHomeReleasesTheOriginalPinOnce() =
-        exercise(stopWhileCovered = true)
+        exercise(CoverCase.STOP)
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun libraryBackAfterNotificationAndWindowRefocusDrawsTheCoveredRange() =
-        exercise(stopWhileCovered = false, renderPreview = true)
+        exercise(CoverCase.REFOCUS)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pendingHomeLayoutDeclinesCoveredPreviewAndBackImmediatelyRestoresThePinnedRange() =
+        exercise(CoverCase.PENDING_LAYOUT)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun serviceDisconnectRevokesPreviouslyCapturedRangeBeforeLibraryBackWithoutFocusLoss() =
+        exercise(CoverCase.DISCONNECT)
+
+    private enum class CoverCase { RETURN, STOP, REFOCUS, PENDING_LAYOUT, DISCONNECT }
 
     private fun frame(picture: Picture) = Bitmap.createBitmap(picture.width, picture.height, Bitmap.Config.ARGB_8888).also {
         Canvas(it).drawPicture(picture)
     }
 
-    private fun exercise(stopWhileCovered: Boolean, renderPreview: Boolean = false) = withHomeCaptureStores(temporary.newFolder()) { service, store ->
+    private fun exercise(scenario: CoverCase) = withHomeCaptureStores(temporary.newFolder()) { service, store ->
         val pcm = ByteArray(8000 * 4 * 2)
         assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
         store.sealActiveChunk()
@@ -130,6 +141,7 @@ class NativeActivityNotificationRangeTest {
         val prefs = getRecorderPreferences(app)
         val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
         val application = shadowOf(app)
+        val previousConnections = application.boundServiceConnections.toSet()
         val granted = app.checkSelfPermission(RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val intent = Intent(app, ReverbService::class.java)
         application.setComponentNameAndServiceForBindServiceForIntent(intent, ComponentName(app, ReverbService::class.java),
@@ -144,6 +156,7 @@ class NativeActivityNotificationRangeTest {
             try {
                 // The two lease-only cases drive the Activity without requiring native painting.
                 val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+                val renderPreview = scenario != CoverCase.RETURN && scenario != CoverCase.STOP
                 if (!renderPreview) {
                     renderer.setStarted(false)
                     ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
@@ -160,7 +173,7 @@ class NativeActivityNotificationRangeTest {
                 fun edited() = item("range.start")?.value == "1.25" && item("range.end")?.value == "3.75"
                 await("edited range endpoints") { edited() }
                 val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
-                val home = requireNotNull(owners["home"])
+                val home = owners.getValue("home") as NativeHomeScreen
                 fun currentDraft(): Any? = ReflectionHelpers.getField(home, "draft")
                 val draft = requireNotNull(currentDraft())
                 val snapshot = ReflectionHelpers.getField<ReverbService.TimelineSnapshot>(draft, "snapshot")
@@ -179,14 +192,21 @@ class NativeActivityNotificationRangeTest {
                 }
                 assertPinned()
                 val motion = ReflectionHelpers.getField<NativeScreenMotion>(activity, "motion")
-                val live = if (renderPreview) {
+                if (renderPreview) {
                     await("settled physical range and footer") {
                         val waveView = motion.content.findViewWithTag<View>(slot)
                         val footer = motion.content.findViewWithTag<View>("range.footer")
                         waveView != null && waveView.isLaidOut && waveView.alpha == 1f && footer?.isLaidOut == true &&
                             !motion.content.isLayoutRequested && !motion.moving
                     }
-                    val page = requireNotNull(activity.nativeScreenPage())
+                }
+                val page = requireNotNull(activity.nativeScreenPage())
+                val homeConnection = if (scenario == CoverCase.DISCONNECT) {
+                    application.boundServiceConnections.single {
+                        it !in previousConnections && it.javaClass.name.substringBefore('$') == CaptureServiceUiOwner::class.java.name
+                    }
+                } else null
+                val live = if (scenario == CoverCase.REFOCUS) {
                     fun capture() = frame(requireNotNull(renderer.motionPreview("home", page)))
                     val submit = requireNotNull(motion.content.findViewWithTag<View>("range.submit"))
                     val withFooterAction = capture()
@@ -201,11 +221,18 @@ class NativeActivityNotificationRangeTest {
                     } finally { submit.alpha = alpha }
                     withFooterAction
                 } else null
-                tapNotification(controller)
+                tapNotification(controller) {
+                    if (scenario == CoverCase.PENDING_LAYOUT) {
+                        assertNotNull(renderer.motionPreview("home", page))
+                        assertTrue(motion.hasWindowFocus())
+                        motion.content.requestLayout()
+                        assertTrue(motion.content.isLayoutRequested)
+                    }
+                }
                 await("notification routed to Library") { activity.nativeScreenRoute() == "library" }
                 assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
                 assertPinned()
-                if (stopWhileCovered) {
+                if (scenario == CoverCase.STOP) {
                     controller.pause().stop()
                     stopped = true
                 } else {
@@ -233,12 +260,47 @@ class NativeActivityNotificationRangeTest {
                         assertNull(motion.content.findViewWithTag<View>(slot))
                         assertPinned()
                     }
+                    val negative = scenario == CoverCase.PENDING_LAYOUT || scenario == CoverCase.DISCONNECT
+                    if (negative) {
+                        assertTrue(motion.hasWindowFocus())
+                        assertTrue(owners.getValue("library").previewsRouteBack)
+                        assertNull(motion.content.findViewWithTag<View>(slot))
+                        assertEquals(slot, requireNotNull(home.coveredRangePreviewPage()).items.single { it.kind == "library-range" }.id)
+                        if (homeConnection != null) {
+                            assertNotNull("Typed preview exists before service loss", motion.preview("home"))
+                            homeConnection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
+                            await("original lease retired while Library stays in front") {
+                                released.releases.get() == 1 && livePins() == 0
+                            }
+                            assertNull(currentDraft())
+                            assertNull(home.coveredRangePreviewPage())
+                        } else {
+                            assertNull("The pending layout rejected the typed picture", renderer.motionPreview("home", page))
+                            assertPinned()
+                        }
+                        val dispatcher = activity.onBackPressedDispatcher
+                        dispatcher.dispatchOnBackStarted(BackEventCompat(1f, 10f, 0f, BackEventCompat.EDGE_LEFT))
+                        dispatcher.dispatchOnBackProgressed(BackEventCompat(24f, 10f, .4f, BackEventCompat.EDGE_LEFT))
+                        assertFalse("A raw Home picture cannot start this transition", motion.ownsPanelBack)
+                        assertNull(ReflectionHelpers.getField<Picture?>(motion, "destination"))
+                        assertEquals("library", activity.nativeScreenRoute())
+                        assertNull("Activity must decline the covered destination", motion.preview("home"))
+                    }
                     activity.onBackPressedDispatcher.onBackPressed()
-                    await("Back returned to the same Home range") { activity.nativeScreenRoute() == "home" && wave()?.id == slot }
+                    if (negative) {
+                        assertFalse("Committed Back presents live Home immediately", motion.moving)
+                        assertEquals("home", activity.nativeScreenRoute())
+                    }
+                    if (scenario == CoverCase.DISCONNECT) {
+                        assertNull(wave())
+                        assertNull(motion.content.findViewWithTag<View>(slot))
+                    } else {
+                        await("Back returned to the same Home range") { activity.nativeScreenRoute() == "home" && wave()?.id == slot }
+                        assertTrue(edited())
+                        assertPinned()
+                        assertTrue(activity.dispatchNativeAction("draft.cancel", ""))
+                    }
                     if (renderPreview) assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
-                    assertTrue(edited())
-                    assertPinned()
-                    assertTrue(activity.dispatchNativeAction("draft.cancel", ""))
                 }
                 await("original lease released") { released.releases.get() == 1 && livePins() == 0 }
                 awaitSubmittedReleases()

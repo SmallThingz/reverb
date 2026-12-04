@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Picture
 import androidx.activity.BackEventCompat
@@ -8,6 +9,7 @@ import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.robolectric.util.ReflectionHelpers
@@ -88,5 +90,63 @@ class NativeActivityPanelBackRevocationTest : InlineLibraryPlaybackFixture() {
         assertFalse(motion.moving)
         assertEquals("home", activity.nativeScreenRoute())
         assertFalse(activity.isFinishing)
+    }
+
+    @Test fun backStartedBeforeFirstLibraryFrameCannotCollapseTheNotificationDetail() {
+        val motion = startLibraryBack()
+        val dispatcher = activity.onBackPressedDispatcher
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 1f, BackEventCompat.EDGE_LEFT))
+        press()
+        assertEquals("home", activity.nativeScreenRoute())
+
+        val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+        val previous = library
+        val proof = CompletableDeferred<List<RecordingEntity>>()
+        val refresh: suspend (Context) -> List<RecordingEntity> = { proof.await() }
+        // Route acceptance precedes start() of the new Library. Install the fixture's catalog
+        // and range IO boundaries there, while this notification still owns the first scan.
+        val movementChanged = motion.movementChanged
+        motion.movementChanged = {
+            movementChanged()
+            if (routes.current == "library" && library === previous) {
+                library = ReflectionHelpers.callInstanceMethod(activity, "owner",
+                    ReflectionHelpers.ClassParameter.from(String::class.java, "library"))
+                for (field in listOf("knownRecordings", "openDetail")) {
+                    ReflectionHelpers.setField(library, field, ReflectionHelpers.getField<Any>(previous, field))
+                }
+                ReflectionHelpers.setField(library, "refreshRecordings", refresh)
+            }
+        }
+        try {
+            try { openFromNotification(b) } finally { motion.movementChanged = movementChanged }
+            assertEquals(listOf("home", "library"), routes.snapshot())
+            assertNull("The Activity has not presented Library's first frame",
+                ReflectionHelpers.getField<NativePage?>(activity, "presented"))
+            assertTrue(library !== previous && library.previewsRouteBack)
+            assertNull(detail)
+            gesture(.4f)
+            val ownerAtStart = ReflectionHelpers.getField<NativeScreen?>(activity, "trackedPanel")
+
+            proof.complete(listOf(a, b))
+            idle()
+            val replacement = checkNotNull(detail)
+            assertEquals(b, replacement.row)
+            expectStart(b)
+            assertFalse(library.previewsRouteBack)
+            deliverLateInvoke()
+            assertSame("The earlier panel Back reached the notification detail", replacement, detail)
+            assertSame("Library accepted the gesture before its first frame", library, ownerAtStart)
+            assertEquals(listOf("home", "library"), routes.snapshot())
+
+            frame()
+            ReflectionHelpers.getField<ValueAnimator?>(motion, "animator")?.end()
+            assertEquals("library", activity.nativeScreenRoute())
+            press()
+            assertNull("Fresh Back must dismiss the same detail", detail)
+            assertEquals(listOf("home", "library"), routes.snapshot())
+            noStart()
+        } finally {
+            proof.cancel()
+        }
     }
 }

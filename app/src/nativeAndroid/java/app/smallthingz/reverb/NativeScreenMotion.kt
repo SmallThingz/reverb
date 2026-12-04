@@ -212,6 +212,11 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         if (ownsPanelBack) reset()
     }
 
+    /** Covered Range previews must validate their draft and bounds on the return trip. */
+    fun discardHomePicture() {
+        home = null
+    }
+
     /** Called before the renderer switches pages, after the navigation owner accepts. */
     fun changed(from: String, to: String) {
         if ((from == "home" && to == "library") || (from == "library" && to == "home")) {

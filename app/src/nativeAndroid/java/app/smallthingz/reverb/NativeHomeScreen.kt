@@ -40,7 +40,8 @@ internal class NativeHomeScreen(
     private var commands = CaptureCommandUiOwner<ReverbService.UiCaptureCommandResult>()
     private var started = false
     private var closed = false
-    private var coveredByLibrary = false
+    private var coveredRangeEpoch: Long? = null
+    private val coveredByLibrary get() = coveredRangeEpoch != null
     private var selected: BufferSlot? = null
     private var lastGeneration = Long.MIN_VALUE
     private var pollInFlight: ReverbService.StateCallback? = null
@@ -386,6 +387,7 @@ internal class NativeHomeScreen(
     }
 
     private fun disconnect() {
+        if (coveredByLibrary) lastPage = null
         service?.let { recorder ->
             detachedClear = clearStatus?.let { DetachedClear(WeakReference(recorder), it) }
         }
@@ -414,7 +416,7 @@ internal class NativeHomeScreen(
         val content = d.content ?: return false
         if (!started || closed || coveredByLibrary || !host.isCurrentRoute || service == null || saving ||
             !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
-        coveredByLibrary = true
+        coveredRangeEpoch = exportEpoch
         d.closingInteractively = false
         main.removeCallbacks(poll)
         retiredThroughRead = nextRead
@@ -426,8 +428,17 @@ internal class NativeHomeScreen(
         return true
     }
 
+    internal fun coveredRangePreviewPage(): NativePage? {
+        // Both replacing the service and abandoning the draft retire its export epoch.
+        if (!started || closed || service == null || coveredRangeEpoch != exportEpoch) return null
+        val id = draft?.content?.id ?: return null
+        return buildPage().takeIf { page ->
+            page.sheet == null && page.items.any { it.kind == "library-range" && it.id == id }
+        }
+    }
+
     private fun revealCoveredRange() {
-        coveredByLibrary = false
+        coveredRangeEpoch = null
         draft?.content?.setCovered(false)
         bindIfPermitted()
         // The same connection may have finished a command or latched a service error while hidden.
@@ -439,7 +450,7 @@ internal class NativeHomeScreen(
     override fun stop() {
         if (!started) return
         started = false
-        coveredByLibrary = false
+        coveredRangeEpoch = null
         blob.onRenderedBufferChanged = null
         blob.onBufferSelectionCommitted = null
         activity.lifecycle.removeObserver(pollLifecycle)

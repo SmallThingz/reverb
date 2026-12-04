@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
+import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
+import android.content.ComponentName
 import android.view.View.MeasureSpec
 import android.widget.FrameLayout
 import app.smallthingz.reverb.ReverbService.BufferSlot
@@ -12,6 +14,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowAudioTrack
@@ -51,6 +54,40 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
             Thread.sleep(10)
         }
         fail("The retired timeline snapshot remained readable")
+    }
+
+    @Test fun coveredPreviewRequiresTheOriginalBoundDraftThroughDisconnectAndReconnect() {
+        start()
+        store().use { source ->
+            val pinned = source.snapshot(8.0)
+            val id = range(ONE_SHOT, pinned)
+            screen.action("range.end", "3.75")
+            val view = requireNotNull(NativeLibraryRangeSlots.published(id))
+            assertNull(screen.coveredRangePreviewPage())
+            assertTrue(screen.coverRangeForLibrary())
+            fun preview() = requireNotNull(screen.coveredRangePreviewPage())
+            val page = preview()
+            assertEquals(id, page.items.single { it.kind == "library-range" }.id)
+            assertEquals("3.75", page.items.single { it.id == "range.end" }.value)
+            val app = shadowOf(activity.application)
+            app.denyPermissions(RECORD_AUDIO)
+            try { assertNull(screen.coveredRangePreviewPage()) } finally { app.grantPermissions(RECORD_AUDIO) }
+            assertEquals(id, preview().items.single { it.kind == "library-range" }.id)
+            assertNull(view.parent)
+            assertEquals(listOf(ONE_SHOT), callbacks.snapshotSlots)
+
+            val connection = activity.connections.single()
+            val name = ComponentName(activity, ReverbService::class.java)
+            connection.onServiceDisconnected(name)
+            assertNull(screen.coveredRangePreviewPage())
+            assertNull(NativeLibraryRangeSlots.published(id))
+            connection.onServiceConnected(name, service.BackgroundRecorderBinder())
+            assertNull(screen.coveredRangePreviewPage())
+            assertClosed(pinned)
+            screen.start()
+            assertFalse(screen.page().items.any { it.kind == "library-range" })
+            assertEquals(listOf(ONE_SHOT), callbacks.snapshotSlots)
+        }
     }
 
     @Test fun frozenSelectionTransfersOriginalLeaseOnceAndRemembersOnlyTheExportedSlot() {
