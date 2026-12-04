@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.animation.ValueAnimator
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -21,12 +22,14 @@ import app.smallthingz.reverb.nativeui.CatalogApplicationShadow
 import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -50,7 +53,7 @@ class NativeMainFeedbackCompositorTest {
 
     private fun frames(count: Int = 1) = repeat(count) { main.idleFor(Duration.ofMillis(17)) }
 
-    private fun withMain(route: String, exercise: () -> Unit) {
+    private fun withMain(route: String, exercise: (ActivityController<MainActivity>) -> Unit) {
         val prefs = getRecorderPreferences(RuntimeEnvironment.getApplication())
         val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
         val scale = ValueAnimator.getDurationScale()
@@ -79,7 +82,7 @@ class NativeMainFeedbackCompositorTest {
             assertEquals(route, activity.nativeScreenRoute())
             assertTrue(motion.hasWindowFocus() && motion.width > 0 && motion.height > 0)
             assertTrue(AppFeedbackCenter.events.value.isEmpty())
-            exercise()
+            exercise(controller)
         } finally {
             try { controller.close() } finally {
                 AppFeedbackCenter.events.value.filter { it.message == message }.forEach(AppFeedbackCenter::acknowledgeDisplayed)
@@ -237,6 +240,31 @@ class NativeMainFeedbackCompositorTest {
         frames()
         checkPlacement(shown, 104)
         assertEquals("home", activity.nativeScreenRoute())
+    }
+
+    @Test fun librarySettingsHeaderOpensWithoutABufferTarget() = runBlocking {
+        // A hydrated Settings page consumes its buffer target when it reveals Retention.
+        // Capture the new owner's target while that read is still behind the real save barrier.
+        processSettingsCommitBarrier.runAcceptedSave {
+            withMain("library") { controller ->
+                shadowOf(activity.application).declareComponentUnbindable(ComponentName(activity, ReverbService::class.java))
+                val header = requireNotNull(motion.content.findViewWithTag<View>("nav:settings"))
+                assertTrue(header.isShown && header.isEnabled)
+                assertTrue(header.performClick())
+                repeat(30) { if (activity.nativeScreenRoute() != "settings") frames() }
+                assertEquals("settings", activity.nativeScreenRoute())
+                val page = requireNotNull(activity.nativeScreenPage())
+                assertFalse(page.editorsReady)
+                assertTrue(page.items.any { it.id == "loading" })
+
+                val saved = Bundle()
+                controller.pause().saveInstanceState(saved)
+                assertEquals(listOf("home", "settings"), saved.getStringArrayList(NATIVE_ROUTES))
+                val settings = requireNotNull(saved.getBundle(NATIVE_SCREEN_STATES)?.getBundle("settings"))
+                assertEquals("Library's Settings header must not target either buffer",
+                    -1, settings.getInt("buffer_target", Int.MIN_VALUE))
+            }
+        }
     }
 
     @Test fun shellLayerOrderRetainsEveryPresentLayerAcrossOverlayStates() = withMain("home") {
