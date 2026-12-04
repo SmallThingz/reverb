@@ -125,23 +125,82 @@ class NativeLibraryEdgeDismissTest {
     }
 
     @Test fun inclusiveEdgesReserveTheStreamEvenDuringFling() {
-        for (x in listOf(-15f, 0f, 65f, 435f, 500f, 515f)) for (fling in listOf(false, true)) Stream().use { s ->
-            s.x = x
-            if (fling) s.viewport.fling(1500)
-            s.down(); s.move(s.slop + 80)
-            assertEquals(listOf("home", "library"), s.host.routes.snapshot())
-            assertEquals(0, s.dismissals)
-            s.up(s.slop + 80)
-            assertEquals(1, s.dismissals)
-            assertTrue(s.host.motion.closingToHome)
-            assertEquals(listOf("home", "library"), s.host.routes.snapshot())
-            assertEquals(500, s.viewport.scrollY)
-            s.host.settle()
-            assertEquals(listOf("home"), s.host.routes.snapshot())
-            assertEquals(1, s.dismissals)
-            s.host.settle()
-            assertEquals(listOf("home"), s.host.routes.snapshot())
-            assertEquals(1, s.dismissals)
+        val main = shadowOf(Looper.getMainLooper())
+        val frame = Duration.ofMillis(16)
+        val oldDelay = ShadowChoreographer.getFrameDelay()
+        val oldPaused = ShadowChoreographer.isPaused()
+        val oldScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            setScale.invoke(null, 1f)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(frame)
+            for (x in listOf(-15f, 0f, 65f, 435f, 500f, 515f)) for (fling in listOf(false, true)) Stream().use { s ->
+                val host = s.host
+                val motion = host.motion
+                var acceptedCloses = 0
+                val movementChanged = motion.movementChanged
+                motion.movementChanged = {
+                    if (motion.closingToHome && motion.ownsPanelBack) acceptedCloses++
+                    movementChanged()
+                }
+                fun state(stage: String) = "$stage x=$x fling=$fling routes=${host.routes.snapshot()} " +
+                    "dismissals=${s.dismissals} accepted=$acceptedCloses focus=${motion.hasWindowFocus()} " +
+                    "size=${motion.width}x${motion.height} scale=${ValueAnimator.getDurationScale()} " +
+                    "ownsBack=${motion.ownsPanelBack} closing=${motion.closingToHome} pose=${host.pose} " +
+                    "animator=${host.animator} scrollY=${s.viewport.scrollY}"
+
+                // Finish the mounting traversal before a later size change can retire the close.
+                main.idleFor(frame.multipliedBy(2))
+                s.viewport.scrollTo(0, 500)
+                val ready = state("before DOWN")
+                assertTrue(ready, motion.isAttachedToWindow && motion.hasWindowFocus() && motion.width > 0 && motion.height > 0)
+                assertTrue(ready, host.activity.onBackPressedDispatcher.hasEnabledCallbacks())
+                assertTrue(ready, ValueAnimator.areAnimatorsEnabled())
+                assertFalse(ready, motion.moving)
+                assertEquals(ready, 500, s.viewport.width)
+                assertEquals(ready, 500, s.viewport.scrollY)
+                s.x = x
+                if (fling) s.viewport.fling(1500)
+                val dy = s.slop + 80
+                s.down(); s.move(dy)
+                val before = state("before UP")
+                assertEquals(before, listOf("home", "library"), host.routes.snapshot())
+                assertEquals(before, 0, s.dismissals)
+                assertEquals(before, 0, acceptedCloses)
+
+                // Stream.up also drains the looper for posted child clicks. Observe the dispatcher first.
+                s.input.event(MotionEvent.ACTION_UP, s.point(dy))
+                val released = state("on return from UP")
+                assertEquals(released, 1, s.dismissals)
+                assertEquals(released, 1, acceptedCloses)
+                assertEquals(released, listOf("home", "library"), host.routes.snapshot())
+                assertTrue(released, motion.closingToHome && motion.ownsPanelBack)
+                val closing = host.animator
+                assertNotNull(released, closing)
+                assertEquals(released, 500, s.viewport.scrollY)
+
+                main.idle()
+                val idle = state("after idle at the same clock time")
+                assertTrue(idle, motion.closingToHome && motion.ownsPanelBack)
+                assertSame(idle, closing, host.animator)
+                assertEquals(idle, listOf("home", "library"), host.routes.snapshot())
+                host.settle()
+                val settled = state("after settlement")
+                assertEquals(settled, listOf("home"), host.routes.snapshot())
+                assertEquals(settled, 1, s.dismissals)
+                assertFalse(settled, motion.moving)
+                assertNull(settled, host.animator)
+                host.settle()
+                val again = state("after second settlement")
+                assertEquals(again, listOf("home"), host.routes.snapshot())
+                assertEquals(again, 1, s.dismissals)
+            }
+        } finally {
+            ShadowChoreographer.setFrameDelay(oldDelay)
+            ShadowChoreographer.setPaused(oldPaused)
+            setScale.invoke(null, oldScale)
         }
     }
 
