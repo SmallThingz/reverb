@@ -57,7 +57,7 @@ internal class NativeSettingsClearanceDial(context: Context) : FrameLayout(conte
     init {
         check(handle != 0L)
         setWillNotDraw(false)
-        addView(label, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(label)
     }
 
     fun bind(item: NativeItem, dark: Boolean, onValue: ((Float) -> Unit)?) {
@@ -287,6 +287,8 @@ internal class NativeSettingsClearanceDial(context: Context) : FrameLayout(conte
 
     companion object {
         private fun valueLabel(context: Context) = TextView(context).apply {
+            // TextView consults these on setText after measurement, even for an off-tree label.
+            layoutParams = FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
             gravity = Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             isFocusable = false
