@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class ExportRangeMemory(
     val bufferSlot: ReverbService.BufferSlot,
@@ -312,6 +313,7 @@ internal class SaveResultReceiver(
     private val onCommitted: (RecordingEntity) -> Unit = {},
     private val onTerminal: (SaveResultReceiver) -> Unit = {},
     private val onCommittedFailure: (Throwable) -> Unit = {},
+    onUiTerminal: ((SaveResultReceiver) -> Unit)? = null,
 ) : ReverbService.AudioFileReceiver {
     constructor(
         context: Context,
@@ -339,7 +341,7 @@ internal class SaveResultReceiver(
             { appContext.getString(R.string.save_failed) }
         },
         onCommitted = onCommitted,
-        onTerminal = onTerminal,
+        onUiTerminal = onTerminal,
         onCommittedFailure = context.applicationContext.let { appContext ->
             { error -> reportUnexpectedRecordingOperationFailure(appContext, "Save range bookkeeping", error) }
         },
@@ -348,8 +350,12 @@ internal class SaveResultReceiver(
     private val terminalDelivered = AtomicBoolean(false)
     private val queuedDelivered = AtomicBoolean(false)
     private val uiRetired = AtomicBoolean(false)
+    private val uiTerminal = AtomicReference(onUiTerminal)
 
-    fun detachUi() = uiCallbacks.detach()
+    fun detachUi() {
+        uiTerminal.set(null)
+        uiCallbacks.detach()
+    }
 
     override fun saveQueued(jobId: String) {
         if (terminalDelivered.get() || !queuedDelivered.compareAndSet(false, true)) return
@@ -400,7 +406,10 @@ internal class SaveResultReceiver(
 
     private fun finish() {
         uiCallbacks.detach()
-        if (uiRetired.compareAndSet(false, true)) onTerminal(this)
+        if (uiRetired.compareAndSet(false, true)) {
+            val notifyUi = uiTerminal.getAndSet(null)
+            deliverTerminalResult(deliver = { notifyUi?.invoke(this) }, finish = { onTerminal(this) })
+        }
     }
 }
 

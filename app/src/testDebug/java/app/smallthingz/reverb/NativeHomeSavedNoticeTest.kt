@@ -13,8 +13,18 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+@Implements(NotifyFileReceiver::class, isInAndroidSdk = false)
+class HomeSaveFallbackProbe {
+    val delivered = mutableListOf<String>()
+    @Implementation fun fileReady(recording: RecordingEntity) { delivered += recording.id }
+}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class],
@@ -83,6 +93,44 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
         visibleReceiver().fileReady(RecordingEntity(id, id, "audio/wav", 0, 1000, 24, "PCM",
             RecordingStorageType.FILE, ""))
         assertTrue("First visible terminal card missing for $id, process feedback=$newEvents", saved)
+    }
+
+    @Test
+    @Config(shadows = [HomeClearServiceShadow::class, HomeSaveFallbackProbe::class],
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.NotifyFileReceiver"])
+    fun serviceHeldReceiverReleasesHomeOnQueueOrDetachAndCommitsOnce() {
+        val prefs = getRecorderPreferences(activity)
+        val selection = PrefKey.RANGE_EXPORT_ONE_SHOT_SELECTION_MILLIS
+        val offset = PrefKey.RANGE_EXPORT_ONE_SHOT_END_OFFSET_MILLIS
+        val oldSelection = prefs.snapshotDurablePreferenceValue(selection)
+        val oldOffset = prefs.snapshotDurablePreferenceValue(offset)
+        try {
+            for (queueFirst in listOf(true, false)) {
+                val receiver = submit() as SaveResultReceiver
+                val uiTerminal = ReflectionHelpers.getField<AtomicReference<*>>(receiver, "uiTerminal")
+                val fallback = ReflectionHelpers.getField<NotifyFileReceiver>(receiver, "fallback")
+                val probe = Shadow.extract<HomeSaveFallbackProbe>(fallback)
+                assertNotNull(uiTerminal.get())
+                assertSame(receiver, ReflectionHelpers.getField<SaveResultReceiver>(screen, "saveReceiver"))
+                if (queueFirst) receiver.saveQueued("queued")
+                else screen.stop()
+                assertNull(uiTerminal.get())
+                assertNull(ReflectionHelpers.getField<SaveResultReceiver?>(screen, "saveReceiver"))
+                if (queueFirst) screen.stop() else receiver.saveQueued("queued")
+                assertTrue(probe.delivered.isEmpty())
+                assertTrue(prefs.edit().putLong(selection, 10L).commit())
+                val recording = RecordingEntity("result", "result.wav", "audio/wav", 0, 675, 24, "PCM",
+                    RecordingStorageType.FILE, "")
+                receiver.fileReady(recording)
+                receiver.fileReady(recording.copy(id = "duplicate", durationMillis = 225L))
+                assertEquals(listOf(recording.id), probe.delivered)
+                assertEquals(675L, prefs.safeLong(selection, -1L))
+                if (queueFirst) bindRecorder()
+            }
+        } finally {
+            assertTrue(prefs.edit().restoreDurablePreferenceValue(selection, oldSelection)
+                .restoreDurablePreferenceValue(offset, oldOffset).commit())
+        }
     }
 
     @Test fun queueAdmissionDoesNotAnnounceCommittedRecording() {
