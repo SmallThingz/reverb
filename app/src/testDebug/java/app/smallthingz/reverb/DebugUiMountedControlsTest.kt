@@ -10,13 +10,17 @@ import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import androidx.activity.ComponentDialog
+import androidx.lifecycle.lifecycleScope
 import java.time.Duration
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -142,6 +146,90 @@ class DebugUiMountedControlsTest {
             assertEquals("home", activity.nativeScreenRoute())
         }
 
+    @Test fun partialSetupFailureUnregistersBeforeNextBoundsHost() {
+        checkPartialStartupFailure(afterAttachment = false) { _, controls, ready ->
+            val result = dispatchDebugUiCommand(controls, Intent(DebugUiCommandReceiver.SNAPSHOT))
+            assertEquals(DebugUiStatus.READY, result.status)
+            assertEquals(ready, result.snapshot)
+            assertEquals(DebugUiStatus.READY, result.snapshot.statusOf(DebugUiControl.SETTINGS))
+        }
+    }
+
+    @Test fun partialSetupFailureReleasesOwnersBeforeAnotherRealHostRuns() {
+        checkPartialStartupFailure(afterAttachment = true) { activity, controls, ready ->
+            val result = controls.command(DebugUiControl.SETTINGS, ready)
+            assertEquals(DebugUiStatus.DISPATCHED, result.status)
+            assertEquals("settings", result.snapshot.route)
+            controls.awaitReady("settings", DebugUiControl.BACK)
+            assertEquals("settings", activity.nativeScreenRoute())
+        }
+    }
+
+    private fun checkPartialStartupFailure(
+        afterAttachment: Boolean,
+        exerciseNext: (MainActivity, DebugUiControls, DebugUiSnapshot) -> Unit,
+    ) {
+        val registry = DebugUiActivities()
+        val retiredControls = DebugUiControls(registry)
+        val failure = IllegalStateException("Injected debug host setup failure")
+        lateinit var retired: MountedHome
+        lateinit var root: View
+        lateinit var work: Job
+        fun inject(host: MountedHome) {
+            retired = host
+            assertSame(host.activity, registry.current)
+            assertTrue(registry.resumed)
+            root = checkNotNull(host.activity.nativeNavigationObservation()?.second)
+            if (afterAttachment) {
+                assertTrue(root.isAttachedToWindow)
+                if (root.hasWindowFocus()) host.controller.windowFocusChanged(false)
+                assertFalse(root.hasWindowFocus())
+            }
+            work = checkNotNull(host.activity.lifecycleScope.coroutineContext[Job])
+            assertTrue(work.isActive)
+            throw failure
+        }
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            withMountedHome(registry,
+                afterResume = { if (!afterAttachment) inject(it) },
+                beforeFocus = { if (afterAttachment) inject(it) },
+            ) { _, _ -> error("Failed startup entered the test body") }
+        }
+        assertSame(failure, thrown)
+        assertTrue(thrown.suppressed.isEmpty())
+        val main = shadowOf(Looper.getMainLooper())
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!work.isCompleted && System.nanoTime() < deadline) main.idleFor(Duration.ofMillis(16))
+
+        fun assertRetired() {
+            assertTrue(retired.activity.isDestroyed)
+            assertTrue(work.isCancelled && work.isCompleted)
+            assertFalse(root.isAttachedToWindow)
+            assertNull(retired.activity.nativeNavigationObservation())
+            assertFalse(registry.resumed)
+            assertNull(registry.current)
+            val snapshot = dispatchDebugUiCommand(retiredControls, Intent(DebugUiCommandReceiver.SNAPSHOT))
+            assertEquals(DebugUiStatus.NO_ACTIVITY, snapshot.status)
+            assertNull(snapshot.snapshot.generation)
+        }
+        assertRetired()
+        retired.close()
+        val next = DebugUiActivities()
+        withMountedHome(next) { activity, controls ->
+            assertNotSame(retired.activity, activity)
+            assertSame(activity, next.current)
+            assertTrue(next.resumed)
+            assertRetired() // A leaked lifecycle registration would now hold the successor.
+            val ready = controls.awaitReady("home", DebugUiControl.SETTINGS)
+            exerciseNext(activity, controls, ready)
+            assertRetired()
+        }
+        assertRetired()
+        assertNull(next.current)
+        assertFalse(next.resumed)
+    }
+
     // Robolectric's separate dialog window can require the framework focus callback after show().
     private fun View.deliverWindowFocus(focused: Boolean) {
         if (hasWindowFocus() == focused) return
@@ -185,7 +273,31 @@ class DebugUiMountedControlsTest {
         return state
     }
 
-    private fun withMountedHome(test: (MainActivity, DebugUiControls) -> Unit) {
+    private class MountedHome(private val app: Application, private val registry: DebugUiActivities?) : AutoCloseable {
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+        val activity: MainActivity get() = controller.get()
+        private var closed = false
+
+        init {
+            if (registry != null) app.registerActivityLifecycleCallbacks(registry)
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            val failure = closePreservingPrimaryFailure(null) { controller.close() }
+            closePreservingPrimaryFailure(failure) {
+                if (registry != null) app.unregisterActivityLifecycleCallbacks(registry)
+            }?.let { throw it }
+        }
+    }
+
+    private fun withMountedHome(
+        registry: DebugUiActivities? = null,
+        afterResume: (MountedHome) -> Unit = {},
+        beforeFocus: (MountedHome) -> Unit = {},
+        test: (MainActivity, DebugUiControls) -> Unit,
+    ) {
         val app: Application = RuntimeEnvironment.getApplication()
         val controls = DebugUiRuntime.controls(app)
         val prefs = getRecorderPreferences(app)
@@ -198,8 +310,14 @@ class DebugUiMountedControlsTest {
         try {
             assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
             setScale.invoke(null, 1f)
-            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
-                controller.setup().visible().windowFocusChanged(true)
+            MountedHome(app, registry).use { host ->
+                val controller = host.controller
+                // The two fault points split Robolectric's ordinary SDK 35 setup sequence.
+                controller.create().start().postCreate(null).resume()
+                afterResume(host)
+                controller.visible().topActivityResumed(true)
+                beforeFocus(host)
+                controller.windowFocusChanged(true)
                 controls.awaitReady("home", DebugUiControl.SETTINGS)
                 test(controller.get(), controls)
             }
