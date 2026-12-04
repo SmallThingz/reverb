@@ -71,6 +71,7 @@ internal class NotificationRangeLeaseProbe {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [ServiceStateOsShadow::class, NotificationRangeStoreProbe::class, NotificationRangeLeaseProbe::class],
     instrumentedPackages = ["app.smallthingz.reverb.PersistentAudioChunkStore"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeActivityNotificationRangeTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -107,30 +108,30 @@ class NativeActivityNotificationRangeTest {
     @Test fun stoppingActivityWhileLibraryCoversHomeReleasesTheOriginalPinOnce() =
         exercise(CoverCase.STOP)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun libraryBackAfterNotificationAndWindowRefocusDrawsTheCoveredRange() =
         exercise(CoverCase.REFOCUS)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun pendingHomeLayoutDeclinesCoveredPreviewAndBackImmediatelyRestoresThePinnedRange() =
         exercise(CoverCase.PENDING_LAYOUT)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun serviceDisconnectRevokesPreviouslyCapturedRangeBeforeLibraryBackWithoutFocusLoss() =
         exercise(CoverCase.DISCONNECT)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun disconnectDuringLibraryBackDragKeepsLibraryThroughCancelAndFreshBack() =
         exercise(CoverCase.DRAG_CANCEL)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun disconnectDuringLibraryBackDragLetsTheCurrentInvocationReturnToLiveHome() =
         exercise(CoverCase.DRAG_INVOKE)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun disconnectDuringAcceptedLibraryBackFinishesOnceToLiveHome() = exerciseWithAnimations(CoverCase.SETTLING)
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
     fun disconnectDuringNotificationEntryDropsTheRangeSourceOnTheFirstLiveLibraryFrame() =
         exerciseWithAnimations(CoverCase.FORWARD_ENTRY)
 
