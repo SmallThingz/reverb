@@ -1,12 +1,15 @@
 package app.smallthingz.reverb
 
 import android.app.Application
+import android.graphics.Rect
 import android.view.KeyEvent
 import android.view.View
 import android.widget.ScrollView
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.GraphicsMode
@@ -14,11 +17,12 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class,
+@Config(sdk = [35], qualifiers = "en-w199dp-h421dp-mdpi", application = Application::class,
     shadows = [JournalHostIoShadow::class, SettingsPublicationEnvironmentShadow::class])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeOnboardingMembershipTest {
+    @get:Rule val frames: TestRule = OnboardingRecoveryFrameClock()
     private val markers = listOf("permission.MICROPHONE", "buffer.one", "compression")
     private val labels = listOf(R.string.onboarding_microphone_title,
         R.string.onboarding_one_shot_title, R.string.output_compression)
@@ -64,15 +68,39 @@ class NativeOnboardingMembershipTest {
         assertSame(context, leaf, activity.window.currentFocus)
     }
 
-    private suspend fun NativeOnboardingRenderedRecoveryTest.Fixture.focusSource(page: Int, leaf: View, case: String) {
+    private suspend fun NativeOnboardingRenderedRecoveryTest.Fixture.focusSource(
+        page: Int, case: String, resolve: (ScrollView, NativePage) -> View?,
+    ): View {
+        var source: View? = null
+        var observed = "none"
+        try {
+            await("$case measured enabled nested source") {
+                val model = publishedPager ?: return@await false
+                val body = pager().getChildAt(page) as ScrollView
+                val rows = model.pages[page]
+                val leaf = resolve(body, rows)
+                observed = "settled=${model.settledPage} target=${model.targetPage} moving=${model.moving} " +
+                    "visible=${model.visible} body=${body.width}x${body.height} y=${body.scrollY} " +
+                    "published=${rows.items.map { it.id to it.enabled }} leaf=$leaf attached=${leaf?.isAttachedToWindow} " +
+                    "windowFocus=${leaf?.hasWindowFocus()} shown=${leaf?.isShown} enabled=${leaf?.isEnabled} " +
+                    "focusable=${leaf?.isFocusable} laidOut=${leaf?.isLaidOut} requested=${leaf?.isLayoutRequested} " +
+                    "measured=${leaf?.measuredWidth}x${leaf?.measuredHeight} size=${leaf?.width}x${leaf?.height}"
+                source = leaf
+                model.visible && !model.moving && model.targetPage == null && model.settledPage == page &&
+                    leaf != null && leaf.isAttachedToWindow && leaf.hasWindowFocus() && leaf.isShown &&
+                    leaf.isEnabled && leaf.isFocusable && leaf.isLaidOut && !leaf.isLayoutRequested &&
+                    leaf.width > 0 && leaf.height > 0
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError("$case $observed", failure)
+        }
+        val leaf = requireNotNull(source)
         val body = pager().getChildAt(page)
         assertTrue("$case source must belong to page $page", generateSequence(leaf.parent) { it.parent }.any { it === body })
-        await("$case measured enabled nested source") {
-            leaf.isAttachedToWindow && leaf.hasWindowFocus() && leaf.isShown && leaf.isEnabled &&
-                leaf.isFocusable && leaf.isLaidOut && !leaf.isLayoutRequested && leaf.width > 0 && leaf.height > 0
-        }
+        leaf.requestRectangleOnScreen(Rect(0, 0, leaf.width, leaf.height), true)
         assertTrue("$case requestFocusFromTouch", leaf.requestFocusFromTouch())
         assertFocused(page, leaf, "$case before search")
+        return leaf
     }
 
     private fun NativeOnboardingRenderedRecoveryTest.Fixture.assertMembership(step: Int, placed: IntRange = step..step) {
@@ -104,11 +132,10 @@ class NativeOnboardingMembershipTest {
         val forward = to > from
         fun candidates(page: Int) = (pager.getChildAt(page) as ScrollView).getFocusables(View.FOCUS_FORWARD)
             .filter { it.isClickable && it.isEnabled }
-        val source = if (forward) candidates(from).last() else candidates(from).first()
-        val expected = if (forward) candidates(to).first() else candidates(to).last()
         val case = "from=$from to=$to direction=${if (forward) "NAVIGATE_NEXT" else "NAVIGATE_PREVIOUS"}"
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, pager.getChildAt(to).importantForAccessibility)
-        focusSource(from, source, case)
+        focusSource(from, case) { _, _ -> if (forward) candidates(from).lastOrNull() else candidates(from).firstOrNull() }
+        val expected = if (forward) candidates(to).first() else candidates(to).last()
         val key = if (forward) KeyEvent.KEYCODE_NAVIGATE_NEXT else KeyEvent.KEYCODE_NAVIGATE_PREVIOUS
         assertTrue(case, pager.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
         assertFocused(to, expected, "$case offscreen target after DOWN")
@@ -156,10 +183,15 @@ class NativeOnboardingMembershipTest {
         for (from in 0..2) for (to in 0..2) {
             move(last, from)
             assertMembership(from)
-            // The all-files app-op is absent in this fixture, while the microphone permission is granted.
-            val source = control(listOf(R.string.all_files_access_title, R.string.onboarding_one_shot_title,
-                R.string.silence_title)[from])
-            focusSource(from, source, "from=$from to=$to direction=FORWARD")
+            val id = listOf("permission.ALL_FILES", "buffer.one", "silence")[from]
+            val label = listOf(R.string.all_files_access_title, R.string.onboarding_one_shot_title, R.string.silence_title)[from]
+            val source = focusSource(from, "from=$from to=$to direction=FORWARD id=$id") { body, rows ->
+                val item = rows.items.singleOrNull { it.id == id && it.enabled } ?: return@focusSource null
+                assertEquals(activity.getString(label), item.label)
+                controls(label).singleOrNull { view ->
+                    generateSequence(view.parent) { it.parent }.any { it === body }
+                }
+            }
             for ((name, direction) in listOf("FORWARD" to View.FOCUS_FORWARD, "BACKWARD" to View.FOCUS_BACKWARD,
                 "UP" to View.FOCUS_UP, "DOWN" to View.FOCUS_DOWN)) {
                 val case = "from=$from to=$to direction=$name"
@@ -194,6 +226,7 @@ class NativeOnboardingMembershipTest {
     @Test fun actualViewportPlacementBoundariesRetainSearchAndFocusedPins() = mounted {
         for (step in 0..2) {
             if (step != 0) move(step - 1, step)
+            val originalWidth = pager().width
             for (size in listOf(0, 1, 17, 480, 1080)) {
                 val pager = pager()
                 val height = pager.height
@@ -233,8 +266,14 @@ class NativeOnboardingMembershipTest {
                     assertEquals(viewport.scrollY, offsetsByStep[step])
                 }
             }
-            width = 199
-            frame()
+            // The last isolated probe assigned the child a 1080px MeasureSpec. Return it to the
+            // real host layout before using a fixed-footer action in the next iteration.
+            val pager = pager()
+            pager.requestLayout()
+            await("step=$step parent restored pager width=$originalWidth after isolated placement") {
+                pager.isAttachedToWindow && pager.width == originalWidth && pager.measuredWidth == originalWidth &&
+                    originalWidth > 0 && !pager.isLayoutRequested
+            }
         }
     }
 }

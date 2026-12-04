@@ -46,10 +46,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -73,20 +74,7 @@ import org.robolectric.shadows.ShadowSystemClock
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeOnboardingRenderedRecoveryTest {
-    private var oldPaused = false
-    private lateinit var oldDelay: Duration
-
-    @Before fun pauseFrames() {
-        oldPaused = ShadowChoreographer.isPaused()
-        oldDelay = ShadowChoreographer.getFrameDelay()
-        ShadowChoreographer.setPaused(true)
-        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-    }
-
-    @After fun restoreFrames() {
-        ShadowChoreographer.setFrameDelay(oldDelay)
-        ShadowChoreographer.setPaused(oldPaused)
-    }
+    @get:Rule val frames: TestRule = OnboardingRecoveryFrameClock()
 
     @Test fun compactOwnerReadAndFinishRecoveryRendersHomeAndRetiresOnboarding() = runBlocking {
         // Inert construction: setup failures are covered by the same finally as test failures.
@@ -311,6 +299,7 @@ class NativeOnboardingRenderedRecoveryTest {
         private var route = "onboarding"
         private var closed = false
         private var presented: NativePage? = null
+        val publishedPager get() = presented?.onboardingPager
         private val render = Runnable {
             if (!closed) {
                 val page = mounted.page()
@@ -420,7 +409,9 @@ class NativeOnboardingRenderedRecoveryTest {
                 try { node.isVisibleToUser && view.getLocalVisibleRect(rect) } finally { node.recycle() }
             }
             val node = view.createAccessibilityNodeInfo()
+            val nodeBounds = Rect()
             try {
+                node.getBoundsInScreen(nodeBounds)
                 assertEquals((view as TextView).text.toString(), node.text.toString())
                 if (label == R.string.onboarding_continue || label == R.string.onboarding_back ||
                     label == R.string.onboarding_get_started) {
@@ -431,8 +422,16 @@ class NativeOnboardingRenderedRecoveryTest {
                 }
             } finally { node.recycle() }
             assertTrue(view.isEnabled)
-            assertEquals(view.width, rect.width())
-            assertEquals(view.height, rect.height())
+            val full = Rect(0, 0, view.width, view.height)
+            if (rect != full) {
+                val ancestors = generateSequence<View>(view) { it.parent as? View }.joinToString(" <- ") {
+                    val visible = Rect()
+                    it.getGlobalVisibleRect(visible)
+                    "${it.javaClass.simpleName}[${it.tag}] ${it.width}x${it.height} y=${it.y} scrollY=${it.scrollY} visible=$visible"
+                }
+                assertEquals("action=${activity.getString(label)} page=${publishedPager?.settledPage} " +
+                    "moving=${publishedPager?.moving} nodeBounds=$nodeBounds $ancestors", full, rect)
+            }
             assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         }
         suspend fun awaitPage(step: Int) = await("interactive step $step") {
@@ -483,14 +482,41 @@ class NativeOnboardingRenderedRecoveryTest {
         }
 
         suspend fun assertLoading(stage: String, read: IoGate): View {
+            var layouts = 0
+            var preDraws = 0
+            var lastLayout = "none"
+            var lastPreDraw = "none"
+            fun spinnerSize() = content.findViewWithTag<View>("onboarding.loading")?.let {
+                "${it.width}x${it.height} requested=${it.isLayoutRequested}"
+            } ?: "absent"
+            val observer = content.viewTreeObserver
+            val layout = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                layouts++
+                lastLayout = spinnerSize()
+            }
+            val draw = android.view.ViewTreeObserver.OnPreDrawListener {
+                preDraws++
+                lastPreDraw = spinnerSize()
+                true
+            }
+            observer.addOnGlobalLayoutListener(layout)
+            observer.addOnPreDrawListener(draw)
             fun evidence() = buildString {
                 append("$stage loading: route=$route readHeld=${read.held} activeIO=${storage.activeCalls.get()}")
                 append(" published=${presented?.items?.map { it.id to it.label }} editorsReady=${presented?.editorsReady}")
+                val nativeWidth = org.robolectric.util.ReflectionHelpers.getField<Int>(window, "lastWidth")
+                val nativeHeight = org.robolectric.util.ReflectionHelpers.getField<Int>(window, "lastHeight")
+                append(" lastNative=${nativeWidth}x${nativeHeight} globalLayouts=$layouts(last=$lastLayout)")
+                append(" preDraws=$preDraws(last=$lastPreDraw)")
                 for (view in descendants(content)) {
                     val bounds = Rect()
                     val visible = view.getGlobalVisibleRect(bounds)
                     append("\n${view.javaClass.simpleName} tag=${view.tag} attached=${view.isAttachedToWindow} shown=${view.isShown}")
-                    append(" measured=${view.measuredWidth}x${view.measuredHeight} visible=$visible bounds=$bounds")
+                    val params = view.layoutParams
+                    append(" params=${params?.width}x${params?.height}")
+                    if (params is ViewGroup.MarginLayoutParams) append(" margins=${params.leftMargin},${params.topMargin}")
+                    append(" measured=${view.measuredWidth}x${view.measuredHeight} layout=${view.left},${view.top},${view.right},${view.bottom}")
+                    append(" laidOut=${view.isLaidOut} requested=${view.isLayoutRequested} visible=$visible bounds=$bounds")
                     val node = view.createAccessibilityNodeInfo()
                     if (view is TextView) append(" raw='${view.text}'")
                     append(" node=${node.className} text='${node.text}' state='${node.stateDescription}'")
@@ -544,6 +570,11 @@ class NativeOnboardingRenderedRecoveryTest {
                 return indicator
             } catch (failure: Throwable) {
                 throw AssertionError(evidence(), failure)
+            } finally {
+                if (observer.isAlive) {
+                    observer.removeOnGlobalLayoutListener(layout)
+                    observer.removeOnPreDrawListener(draw)
+                }
             }
         }
         suspend fun awaitError(marker: String) {
@@ -639,6 +670,23 @@ class NativeOnboardingRenderedRecoveryTest {
             if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(descendants(view.getChildAt(i)))
         }
 
+    }
+}
+
+internal class OnboardingRecoveryFrameClock : ExternalResource() {
+    private var oldPaused = false
+    private lateinit var oldDelay: Duration
+
+    override fun before() {
+        oldPaused = ShadowChoreographer.isPaused()
+        oldDelay = ShadowChoreographer.getFrameDelay()
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+    }
+
+    override fun after() {
+        ShadowChoreographer.setFrameDelay(oldDelay)
+        ShadowChoreographer.setPaused(oldPaused)
     }
 }
 
