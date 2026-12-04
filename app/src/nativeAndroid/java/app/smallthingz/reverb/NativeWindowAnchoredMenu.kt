@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 
 /** Binds one menu publication to the physical row that requested it. */
 internal class NativeWindowAnchoredMenu(
@@ -15,8 +16,9 @@ internal class NativeWindowAnchoredMenu(
 ) {
     private data class Anchor(val route: String, val view: View, val id: String, val origin: PointF?)
     private class Publication(val route: String, val model: NativeAnchoredMenuModel, val anchor: Anchor?) {
-        var shown = false
+        var dark: Boolean? = null
         var finished = false
+        var dismissRequested = false
         var dismissPosted = false
     }
     private var menu: NativeAnchoredMenu? = null
@@ -24,6 +26,15 @@ internal class NativeWindowAnchoredMenu(
     private var current: Publication? = null
     private var permit: String? = null
     val active get() = current != null
+    private val lifecycleObserver = LifecycleEventObserver { _, event ->
+        val publication = current
+        if (event == Lifecycle.Event.ON_RESUME && publication?.dark != null) {
+            // MainActivity can keep an equal page across pause/resume without another present().
+            activity.window.decorView.post {
+                if (current === publication) publication.dark?.let(::bind)
+            }
+        }
+    }
 
     fun remember(route: String, view: View, id: String, origin: PointF?) {
         if (!active && live(route) && view.isAttachedToWindow && view.isEnabled && ownsRow(view, id))
@@ -37,11 +48,15 @@ internal class NativeWindowAnchoredMenu(
         if (previous == null && model == null) return false
         val anchor = (previous?.anchor ?: trigger)?.takeIf { it.route == route && it.id == model?.anchorId }
         close()
-        if (model != null) current = Publication(route, model, anchor)
+        if (model != null) {
+            current = Publication(route, model, anchor)
+            activity.lifecycle.addObserver(lifecycleObserver)
+        }
         return true
     }
 
     fun close() {
+        if (current != null) activity.lifecycle.removeObserver(lifecycleObserver)
         current = null
         trigger = null
         permit = null
@@ -59,27 +74,29 @@ internal class NativeWindowAnchoredMenu(
 
     fun bind(dark: Boolean) {
         val p = current ?: return
+        p.dark = dark
         if (!admitted(p)) return
-        if (!hasAnchor(p)) {
+        if (p.dismissRequested || !hasAnchor(p)) {
             menu?.close()
             dismissAfterLayout(p)
             return
         }
-        if (p.shown) {
+        if (menu?.panel != null) {
             menu?.bindPalette(dark)
             return
         }
         val a = checkNotNull(p.anchor)
         val popup = menu ?: NativeAnchoredMenu(activity).also { menu = it }
-        p.shown = popup.show(a.view, a.origin, p.model, dark, { admitted(p) }) { id ->
+        val shown = popup.show(a.view, a.origin, p.model, dark, { admitted(p) }) { id ->
             if (id == p.model.dismissId || (a.view.isEnabled && hasAnchor(p))) deliver(p, id)
             else dismissAfterLayout(p)
         }
-        if (!p.shown) dismissAfterLayout(p)
+        if (!shown) dismissAfterLayout(p)
     }
 
     private fun dismissAfterLayout(p: Publication) {
         val id = p.model.dismissId ?: return
+        p.dismissRequested = true
         if (p.dismissPosted || p.finished) return
         p.dismissPosted = true
         activity.window.decorView.post {

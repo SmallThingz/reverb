@@ -10,7 +10,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class NativeLibraryRange(
@@ -60,13 +59,7 @@ internal class NativeLibraryRange(
         val down = (duration * fraction).toInt()
         val threshold = (duration * (24f * context.resources.displayMetrics.density) / width)
             .roundToInt().coerceAtLeast(1)
-        val fromStart = abs(down - start)
-        val fromEnd = abs(down - end)
-        gestureStart = when {
-            fromStart <= threshold && fromStart <= fromEnd -> true
-            fromEnd <= threshold -> false
-            else -> activeStart
-        }
+        gestureStart = nativeTrimTargetsStart(down, start, end, threshold, activeStart)
     }
 
     private fun cancelGesture() {
@@ -90,7 +83,10 @@ internal class NativeLibraryRange(
         }
     }
 
-    init { NativeLibraryRangeSlots.publish(id, view) }
+    init {
+        view.tag = id
+        NativeLibraryRangeSlots.publish(id, view)
+    }
     private var load: Job? = null
     override fun loadWaveform(recording: RecordingEntity) {
         if (closed || load != null || !sameRecordingActionTarget(row, recording)) return
@@ -183,14 +179,9 @@ internal class NativeLibraryRange(
 
     // Keep the active handle at its requested time, pushing its partner when necessary.
     private fun setBounds(lower: Int, upper: Int) {
-        val gap = minOf(50, duration)
-        if (activeStart) {
-            start = lower.coerceIn(0, duration - gap)
-            end = upper.coerceIn(start + gap, duration)
-        } else {
-            end = upper.coerceIn(gap, duration)
-            start = lower.coerceIn(0, end - gap)
-        }
+        val bounds = nativeTrimBounds(lower, upper, duration, activeStart)
+        start = bounds.first
+        end = bounds.last
     }
 
     override fun seek(millis: Int) {

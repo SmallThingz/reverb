@@ -1,217 +1,212 @@
 package app.smallthingz.reverb
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import android.app.Application
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo as Node
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
-class RangeEndpointActionTest {
-    private class Editor {
-        var values = RangeEditValues(0f, 60f)
-        var duration = 60f
-        var selected = RangeEditTarget.START
-        var wheel = RangeDurationWheelInteraction()
-        var ready = true
-        var playing = true
-        var pauses = 0
-        val keys = RangeEndpointKeyOwner()
+/** Access the published Home draft and its actual mounted endpoint input. */
+abstract class HomeEndpointFixture : HomeDurationFixture() {
+    internal val marker: View get() = requireNotNull(activity.window.decorView.findViewWithTag(content().id))
+    internal fun values() = RangeEditValues(endpoint(false).toFloat(), endpoint(true).toFloat())
+    internal fun setValues(start: Float, end: Float) {
+        select(false, start.toDouble())
+        select(true, end.toDouble())
+    }
+    internal fun moveTo(value: Float) = marker.performAccessibilityAction(
+        android.R.id.accessibilityActionSetProgress,
+        Bundle().apply { putFloat(Node.ACTION_ARGUMENT_PROGRESS_VALUE, value) })
+    internal fun toggle() = marker.performAccessibilityAction(Node.ACTION_CLICK, null)
+    internal fun key(code: Int, repeat: Int = 0, up: Boolean = false): Boolean =
+        marker.dispatchKeyEvent(KeyEvent(1L, 1L + repeat, if (up) KeyEvent.ACTION_UP else KeyEvent.ACTION_DOWN, code, repeat))
+    internal fun wheel() = screen.page().items.single { it.id == "range.duration" }.durationWheel
+    internal val selectedEnd get() = marker.createAccessibilityNodeInfo().contentDescription ==
+        activity.getString(R.string.range_end_accessibility)
+}
 
-        fun gesture() = RangeInputGesture({ ready }, { wheel }, {})
-
-        fun edit(target: RangeEditTarget, request: Double?, gesture: RangeInputGesture = gesture()) =
-            runRangeEndpointAction(values, duration, target, request, gesture,
-                pause = { pauses++; playing = false },
-                apply = { selected = target; values = it.values },
-            )
-
-        fun key(target: RangeEditTarget, request: Double?, repeat: Int, keyCode: Int = 22): Boolean =
-            keys.keyDown(keyCode, repeat, ::gesture)?.let { edit(target, request, it) } ?: false
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+class RangeEndpointActionTest : HomeEndpointFixture() {
+    private val right = KeyEvent.KEYCODE_DPAD_RIGHT
+    private val left = KeyEvent.KEYCODE_DPAD_LEFT
+    private var pauses = 0
+    private fun observePauses() {
+        val owner = content()
+        val original = owner.onGestureStart
+        owner.onGestureStart = { pauses++; original?.invoke() }
     }
 
-    @Test
-    fun eitherMarkerCanSelectAndSetAnArbitraryIntervalWithoutDurationWheel() {
-        val editor = Editor()
-        assertTrue(editor.edit(RangeEditTarget.END, null))
-        assertEquals(RangeEditTarget.END, editor.selected)
-        assertEquals(RangeEditValues(0f, 60f), editor.values)
-        assertFalse(editor.playing)
-        assertTrue(editor.edit(RangeEditTarget.END, 20.0))
-        assertTrue(editor.edit(RangeEditTarget.START, 10.0))
-        assertEquals(RangeEditValues(10f, 20f), editor.values)
-        assertEquals(RangeEditTarget.START, editor.selected)
-        assertFalse(editor.wheel.active)
-        assertEquals(0L, editor.wheel.generation)
+    @Test fun eitherMarkerCanSelectAndSetAnArbitraryIntervalWithoutDurationWheel() {
+        openRange(60.0)
+        observePauses()
+        assertTrue(toggle())
+        assertTrue(selectedEnd)
+        assertEquals(RangeEditValues(0f, 60f), values())
+        assertEquals(1, pauses)
+        assertTrue(moveTo(20f))
+        assertTrue(toggle())
+        assertTrue(moveTo(10f))
+        assertEquals(RangeEditValues(10f, 20f), values())
+        assertFalse(selectedEnd)
+        requireNotNull(requireNotNull(wheel()).begin()).finish(null)
     }
 
-    @Test
-    fun endpointActionsKeepFractionalValuesAndPushCollapsedCornersLikeMarkers() {
-        val editor = Editor()
-        editor.values = RangeEditValues(0f, 0.05f)
-        assertTrue(editor.edit(RangeEditTarget.START, 1.0))
-        assertEquals(1f, editor.values.startSeconds, 0f)
-        assertEquals(1.05f, editor.values.endSeconds, 0f)
-
-        editor.values = RangeEditValues(59.95f, 60f)
-        assertTrue(editor.edit(RangeEditTarget.END, 59.0))
-        assertEquals(58.95f, editor.values.startSeconds, 0f)
-        assertEquals(59f, editor.values.endSeconds, 0f)
-
-        assertTrue(editor.edit(RangeEditTarget.START, 12.345))
-        assertEquals(12.345f, editor.values.startSeconds, 0f)
-        assertEquals(59f, editor.values.endSeconds, 0f)
+    @Test fun endpointActionsKeepFractionalValuesAndPushCollapsedCornersLikeMarkers() {
+        openRange(60.0)
+        setValues(0f, .05f)
+        select(false)
+        assertTrue(moveTo(1f))
+        assertEquals(RangeEditValues(1f, 1.05f), values())
+        setValues(59.95f, 60f)
+        assertTrue(moveTo(59f))
+        assertEquals(RangeEditValues(58.95f, 59f), values())
+        select(false)
+        assertTrue(moveTo(12.345f))
+        assertEquals(RangeEditValues(12.345f, 59f), values())
     }
 
-    @Test
-    fun advertisedHomeEndBoundsMatchPointerBoundsAndShortClipsRemainUsable() {
-        for (duration in listOf(0.025f, 60f, 172_800.5f)) {
-            for (target in RangeEditTarget.values()) {
-                val editor = Editor().apply { this.duration = duration; values = RangeEditValues(0f, duration) }
-                val limits = requireNotNull(rangeEndpointLimits(duration, target))
-                assertTrue(editor.edit(target, -Double.MAX_VALUE))
-                val atHome = if (target == RangeEditTarget.START) editor.values.startSeconds else editor.values.endSeconds
-                assertEquals(limits.start, atHome, 0f)
-                assertTrue(editor.edit(target, Double.MAX_VALUE))
-                val atEnd = if (target == RangeEditTarget.START) editor.values.startSeconds else editor.values.endSeconds
-                assertEquals(limits.endInclusive, atEnd, 0f)
-                assertTrue(editor.values.startSeconds >= 0f)
-                assertTrue(editor.values.endSeconds <= duration)
-                assertTrue(editor.values.endSeconds > editor.values.startSeconds)
+    @Test fun advertisedHomeEndBoundsMatchPointerBoundsAndShortClipsRemainUsable() {
+        for (duration in listOf(.025f, 60f, 172_800.5f)) {
+            openRange(duration.toDouble())
+            for (end in listOf(false, true)) {
+                setValues(0f, duration)
+                select(end)
+                val gap = minOf(.05f, duration)
+                val low = if (end) gap else 0f
+                val high = if (end) duration else duration - gap
+                val bounds = marker.createAccessibilityNodeInfo().rangeInfo
+                assertEquals(low, bounds.min, 0f)
+                assertEquals(high, bounds.max, 0f)
+                assertTrue(key(KeyEvent.KEYCODE_MOVE_HOME))
+                assertEquals(low, endpoint(end).toFloat(), 0f)
+                assertTrue(key(KeyEvent.KEYCODE_MOVE_END))
+                assertEquals(high, endpoint(end).toFloat(), 0f)
+                assertTrue(endpoint(false) >= 0 && endpoint(false) < endpoint(true) && endpoint(true) <= duration)
             }
+            assertTrue(screen.back())
         }
-        assertEquals(0f..0f, rangeEndpointLimits(0.025f, RangeEditTarget.START))
-        assertEquals(0.025f..0.025f, rangeEndpointLimits(0.025f, RangeEditTarget.END))
     }
 
-    @Test
-    fun multiDayEndpointsDoNotAcquireADayCapOrRelaxExactExportLimit() {
-        val editor = Editor().apply { duration = 400_000f; values = RangeEditValues(0f, duration) }
-        assertTrue(editor.edit(RangeEditTarget.END, 172_800.5))
-        assertTrue(editor.edit(RangeEditTarget.START, 100_001.25))
-        assertEquals(RangeEditValues(100_001.25f, 172_800.5f), editor.values)
-
-        val cap = exportDurationLimitExactSeconds(
-            ExportFormat.WAV, ExportCodec.PCM_16, 8_000, 1, PcmSampleFormat.PCM_16,
-        )
+    @Test fun multiDayEndpointsDoNotAcquireADayCapOrRelaxExactExportLimit() {
+        openRange(400_000.0)
+        select(true)
+        assertTrue(moveTo(172_800.5f))
+        select(false)
+        assertTrue(moveTo(100_001.25f))
+        assertEquals(RangeEditValues(100_001.25f, 172_800.5f), values())
+        val cap = exportDurationLimitExactSeconds(ExportFormat.WAV, ExportCodec.PCM_16, 8000, 1, PcmSampleFormat.PCM_16)
         val rounded = cap.toFloat()
-        val atOrBelow = if (rounded.toDouble() > cap) java.lang.Math.nextDown(rounded) else rounded
-        val above = java.lang.Math.nextUp(atOrBelow)
-        assertTrue(editor.edit(RangeEditTarget.START, 0.0))
-        assertTrue(editor.edit(RangeEditTarget.END, above.toDouble()))
-        assertEquals(above, editor.values.endSeconds, 0f)
-        assertFalse(rangeExportSelectionWithinLimit(
-            rangeSelectionDurationExactSeconds(editor.values.startSeconds, editor.values.endSeconds), cap,
-        ))
-        assertTrue(editor.edit(RangeEditTarget.END, atOrBelow.toDouble()))
-        assertTrue(rangeExportSelectionWithinLimit(
-            rangeSelectionDurationExactSeconds(editor.values.startSeconds, editor.values.endSeconds), cap,
-        ))
-    }
-
-    @Test
-    fun pendingWheelRejectsSelectionProgressAndKeysWithoutInvalidatingItsCommit() {
-        val editor = Editor()
-        editor.wheel = editor.wheel.begin(RangeEditTarget.START)
-        assertFalse(editor.edit(RangeEditTarget.END, null))
-        assertFalse(editor.edit(RangeEditTarget.END, 20.0))
-        assertFalse(editor.key(RangeEditTarget.END, 20.0, repeat = 0))
-        assertEquals(RangeEditValues(0f, 60f), editor.values)
-        assertEquals(RangeEditTarget.START, editor.selected)
-        assertEquals(RangeEditTarget.START, editor.wheel.commitTarget())
-        assertEquals(0, editor.pauses)
-        assertTrue(editor.playing)
-
-        editor.wheel = editor.wheel.end()
-        assertFalse(editor.key(RangeEditTarget.END, 20.0, repeat = 1))
-        assertTrue(editor.edit(RangeEditTarget.END, null))
-        assertTrue(editor.edit(RangeEditTarget.END, 20.0))
-        assertEquals(RangeEditValues(0f, 20f), editor.values)
-    }
-
-    @Test
-    fun repeatsWorkUntilACompleteWheelTransactionRetiresTheHeldKeyAndFreshKeysWork() {
-        for (wheelChangesValues in listOf(false, true)) {
-            val editor = Editor()
-            assertTrue(editor.key(RangeEditTarget.START, 1.0, repeat = 0))
-            assertTrue(editor.key(RangeEditTarget.START, 2.0, repeat = 1))
-            assertTrue(editor.key(RangeEditTarget.START, 3.0, repeat = 2))
-            assertEquals(3f, editor.values.startSeconds, 0f)
-            editor.wheel = editor.wheel.begin(RangeEditTarget.END)
-            if (wheelChangesValues) editor.values = RangeEditValues(3f, 40f)
-            editor.wheel = editor.wheel.end()
-            editor.playing = true
-            val wheelValues = editor.values
-            val pauses = editor.pauses
-
-            assertFalse(editor.key(RangeEditTarget.START, 4.0, repeat = 3))
-            assertFalse(editor.key(RangeEditTarget.START, 5.0, repeat = 4))
-            editor.keys.keyUp(22)
-            assertEquals(wheelValues, editor.values)
-            assertEquals(pauses, editor.pauses)
-            assertTrue(editor.playing)
-
-            assertTrue(editor.key(RangeEditTarget.END, wheelValues.endSeconds.toDouble() - 1.0, repeat = 0))
-            assertEquals(wheelValues.endSeconds - 1f, editor.values.endSeconds, 0f)
-            assertEquals(RangeEditTarget.END, editor.selected)
-            assertFalse(editor.playing)
+        val below = if (rounded.toDouble() > cap) Math.nextDown(rounded) else rounded
+        assertTrue(moveTo(0f))
+        select(true)
+        for (end in listOf(Math.nextUp(below), below)) {
+            assertTrue(moveTo(end))
+            assertEquals(RangeEditValues(0f, end), values())
+            assertEquals(end == below, rangeExportSelectionWithinLimit(endpoint(true) - endpoint(false), cap))
         }
     }
 
-    @Test
-    fun liveReadinessLossRetiresAKeyWithoutPausingAndFreshActionsRecover() {
-        val editor = Editor()
-        val stale = editor.gesture()
-        assertTrue(editor.key(RangeEditTarget.START, 1.0, repeat = 0))
-        editor.ready = false
-        editor.playing = true
-        val pauses = editor.pauses
-        assertFalse(editor.edit(RangeEditTarget.END, 20.0, stale))
-        assertFalse(editor.edit(RangeEditTarget.END, null))
-        assertFalse(editor.key(RangeEditTarget.START, 2.0, repeat = 1))
-        assertEquals(RangeEditValues(1f, 60f), editor.values)
-        assertTrue(editor.playing)
-        assertEquals(pauses, editor.pauses)
-
-        editor.ready = true
-        assertFalse(editor.key(RangeEditTarget.START, 2.0, repeat = 2))
-        assertFalse(editor.edit(RangeEditTarget.END, 20.0, stale))
-        assertTrue(editor.key(RangeEditTarget.START, 2.0, repeat = 0))
-        assertTrue(editor.edit(RangeEditTarget.END, 20.0))
-        assertEquals(RangeEditValues(2f, 20f), editor.values)
+    @Test fun pendingWheelRejectsSelectionProgressAndKeysWithoutInvalidatingItsCommit() {
+        openRange(60.0)
+        val edit = requireNotNull(requireNotNull(wheel()).begin())
+        observePauses()
+        assertFalse(toggle())
+        assertFalse(moveTo(20f))
+        assertFalse(key(right))
+        assertFalse(selectedEnd)
+        assertEquals(RangeEditValues(0f, 60f), values())
+        assertEquals(0, pauses)
+        edit.finish(50.0)
+        assertEquals(RangeEditValues(10f, 60f), values())
+        assertFalse(key(right, 1))
+        assertTrue(toggle())
+        assertTrue(moveTo(20f))
+        assertEquals(RangeEditValues(10f, 20f), values())
     }
 
-    @Test
-    fun focusLossAndKeyReleaseCannotCleanUpNewAudioOrTurnOrphanRepeatsIntoFreshInput() {
-        val editor = Editor()
-        val held = requireNotNull(editor.keys.keyDown(22, 0, editor::gesture))
-        assertTrue(editor.edit(RangeEditTarget.START, 1.0, held))
-        editor.wheel = editor.wheel.begin(RangeEditTarget.END).end()
-        editor.playing = true
-        editor.keys.clear()
-        editor.keys.keyUp(22)
-        assertNull(editor.keys.keyDown(22, 1, editor::gesture))
-        assertFalse(editor.edit(RangeEditTarget.START, 2.0, held))
-        assertTrue(editor.playing)
-        assertTrue(editor.key(RangeEditTarget.START, 2.0, repeat = 0))
-        editor.keys.keyUp(22)
-        assertNull(editor.keys.keyDown(22, 1, editor::gesture))
-        assertTrue(editor.key(RangeEditTarget.START, 3.0, repeat = 0))
-    }
-
-    @Test
-    fun malformedRequestsAndTimelinesNeverPauseOrEdit() {
-        for (request in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
-            val editor = Editor()
-            assertFalse(editor.edit(RangeEditTarget.END, request))
-            assertEquals(0, editor.pauses)
-            assertTrue(editor.playing)
+    @Test fun repeatsWorkUntilACompleteWheelTransactionRetiresTheHeldKeyAndFreshKeysWork() {
+        for (change in listOf(false, true)) {
+            openRange(60.0)
+            observePauses()
+            for (repeat in 0..2) assertTrue(key(right, repeat))
+            assertEquals(3f, values().startSeconds, 0f)
+            select(true)
+            requireNotNull(requireNotNull(wheel()).begin()).finish(if (change) 37.0 else null)
+            val before = values()
+            val count = pauses
+            assertFalse(key(right, 3))
+            assertFalse(key(right, 4))
+            key(right, up = true)
+            assertEquals(before, values())
+            assertEquals(count, pauses)
+            assertTrue(key(left))
+            assertEquals(before.endSeconds - 1f, values().endSeconds, 0f)
+            assertTrue(selectedEnd)
+            assertTrue(pauses > count)
+            assertTrue(screen.back())
         }
-        for (duration in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
-            val editor = Editor().apply { this.duration = duration }
-            assertNull(rangeEndpointLimits(duration, RangeEditTarget.END))
-            assertFalse(editor.edit(RangeEditTarget.END, null))
-            assertFalse(editor.edit(RangeEditTarget.END, 20.0))
-            assertEquals(0, editor.pauses)
+    }
+
+    @Test fun liveReadinessLossRetiresAKeyWithoutPausingAndFreshActionsRecover() {
+        openRange(60.0)
+        observePauses()
+        assertTrue(key(right))
+        val count = pauses
+        val owner = content()
+        val admission = owner.admitsInput
+        owner.admitsInput = { false }
+        assertFalse(moveTo(20f))
+        assertFalse(toggle())
+        assertFalse(key(right, 1))
+        assertEquals(RangeEditValues(1f, 60f), values())
+        assertEquals(count, pauses)
+        owner.admitsInput = admission
+        assertFalse(key(right, 2))
+        assertEquals(count, pauses)
+        assertTrue(key(right))
+        assertTrue(toggle())
+        assertTrue(moveTo(20f))
+        assertEquals(RangeEditValues(2f, 20f), values())
+    }
+
+    @Test fun focusLossAndKeyReleaseCannotCleanUpNewAudioOrTurnOrphanRepeatsIntoFreshInput() {
+        openRange(60.0)
+        observePauses()
+        assertTrue(key(right))
+        requireNotNull(requireNotNull(wheel()).begin()).finish(null)
+        controller.windowFocusChanged(false)
+        key(right, up = true)
+        controller.windowFocusChanged(true)
+        val count = pauses
+        assertFalse(key(right, 1))
+        assertEquals(count, pauses)
+        assertEquals(1f, values().startSeconds, 0f)
+        assertTrue(key(right))
+        key(right, up = true)
+        assertFalse(key(right, 1))
+        assertTrue(key(right))
+        assertEquals(3f, values().startSeconds, 0f)
+    }
+
+    @Test fun malformedRequestsAndTimelinesNeverPauseOrEdit() {
+        openRange(60.0)
+        observePauses()
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) assertFalse(moveTo(bad))
+        assertEquals(RangeEditValues(0f, 60f), values())
+        assertEquals(0, pauses)
+        assertTrue(screen.back())
+        for (duration in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            openRange(duration)
+            screen.action("range.end", "20")
+            assertFalse(screen.page().items.any { it.id == "range.end" || it.id == "range.submit" })
+            assertEquals(0, pauses)
         }
     }
 }

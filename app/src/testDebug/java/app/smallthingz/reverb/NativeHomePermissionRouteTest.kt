@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.util.ReflectionHelpers
 import org.robolectric.annotation.Config
 
 /** Permission grants can open Home before a recorder is available. */
@@ -58,6 +59,23 @@ class NativeHomePermissionRouteTest {
     private fun home() = NativeHomeScreen(host, NativeBlobBinding(host.activity))
     private var screen = home()
     private fun item(id: String) = screen.page().items.single { it.id == id }
+
+    private fun completeOnboarding() {
+        assertTrue(getRecorderPreferences(host.activity).edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+        assertFalse(isOnboardingPending(host.activity))
+    }
+
+    private fun denialSheet(message: Int): NativeConfirmationSheet {
+        val sheet = requireNotNull(screen.page().sheet) { "Denied permission must present its Home sheet" }
+        assertEquals(host.activity.getString(R.string.permission_required), sheet.title)
+        assertEquals(host.activity.getString(message), sheet.message)
+        assertEquals(listOf(R.string.close, R.string.allow).map(host.activity::getString),
+            sheet.actions.map { it.label })
+        assertEquals(listOf("permission.close", "permission.settings"), sheet.actions.map { it.id })
+        assertTrue(sheet.actions.all { it.enabled })
+        assertEquals(sheet.actions.first().id, sheet.dismissId)
+        return sheet
+    }
 
     private fun assertRecorderUnavailableAfterGrant() {
         shadowOf(Looper.getMainLooper()).idleFor(300, MILLISECONDS)
@@ -131,6 +149,7 @@ class NativeHomePermissionRouteTest {
     }
 
     @Test fun denialThenSettingsReturnRechecksActualGrantAfterOwnerRecreation() {
+        completeOnboarding()
         app.denyPermissions(RECORD_AUDIO)
         screen.start()
         screen.action("permission.allow", "")
@@ -139,6 +158,10 @@ class NativeHomePermissionRouteTest {
         assertEquals(listOf(RECORD_AUDIO), names)
         assertFalse(item("permission.allow").enabled)
         assertTrue(screen.permissionsResult(code, names.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        val close = denialSheet(R.string.permission_required_message).dismissId
+        screen.action(close, "")
+        assertNull(screen.page().sheet)
+        assertTrue(host.settings.isEmpty())
         assertEquals(host.activity.getString(R.string.open_settings), item("permission.allow").label)
         screen.action("permission.allow", "")
         val (review, intent) = host.settings.single()
@@ -155,6 +178,119 @@ class NativeHomePermissionRouteTest {
         assertTrue(screen.activityResult(host.settings.last().first, Activity.RESULT_CANCELED, null))
         assertTrue(item("home.select.one").checked)
         assertEquals(listOf("home"), host.routes.snapshot())
+        assertRecorderUnavailableAfterGrant()
+    }
+
+    @Test fun pendingPermissionSurvivesRecreationAndEmptyCallbackDoesNotInventDenial() {
+        completeOnboarding()
+        app.denyPermissions(RECORD_AUDIO)
+        screen.start()
+        screen.action("permission.allow", "")
+        val (code, names) = host.requests.single()
+        val saved = screen.saveState()
+        screen.close()
+        screen = home().apply { restoreState(saved); start() }
+        assertFalse(item("permission.allow").enabled)
+        screen.action("permission.allow", "")
+        assertEquals(1, host.requests.size)
+        assertFalse(screen.permissionsResult(code, arrayOf(WRITE_EXTERNAL_STORAGE), intArrayOf(PERMISSION_DENIED)))
+        assertNull(screen.page().sheet)
+        assertFalse(item("permission.allow").enabled)
+        assertTrue(screen.permissionsResult(code, emptyArray(), intArrayOf()))
+        assertNull(screen.page().sheet)
+        assertTrue(item("permission.allow").enabled)
+        screen.action("permission.allow", "")
+        assertEquals(2, host.requests.size)
+        assertTrue(screen.permissionsResult(code, names.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        val sheet = denialSheet(R.string.permission_required_message)
+        screen.action(sheet.dismissId, "")
+        assertNull(screen.page().sheet)
+        assertEquals(listOf("home"), host.routes.snapshot())
+        assertFalse(screen.permissionsResult(code, names.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        assertNull(screen.page().sheet)
+    }
+
+    @Test fun backClosesDenialAndRestoredDenialYieldsToAnActualGrant() {
+        completeOnboarding()
+        app.denyPermissions(RECORD_AUDIO)
+        screen.start()
+        screen.action("permission.allow", "")
+        val (code, names) = host.requests.single()
+        assertTrue(screen.permissionsResult(code, names.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        denialSheet(R.string.permission_required_message)
+        val beforeGrant = screen.saveState()
+        assertTrue(screen.back())
+        assertNull(screen.page().sheet)
+        assertEquals(listOf("home"), host.routes.snapshot())
+        assertTrue(host.settings.isEmpty())
+        screen.close()
+        app.grantPermissions(RECORD_AUDIO)
+        screen = home().apply { restoreState(beforeGrant); start() }
+        assertNull(screen.page().sheet)
+        assertTrue(item("home.select.one").checked)
+        assertRecorderUnavailableAfterGrant()
+    }
+
+    @Test fun deniedSheetBlocksActivityNavigationAndDirectDispatchWithoutWindowAuthority() {
+        completeOnboarding()
+        app.denyPermissions(RECORD_AUDIO)
+        screen.start()
+        screen.action("permission.allow", "")
+        val (code, names) = host.requests.single()
+        assertTrue(screen.permissionsResult(code, names.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        val sheet = denialSheet(R.string.permission_required_message)
+        val main = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            val activity = main.get()
+            val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
+            assertEquals(listOf("home"), routes.snapshot())
+            // Supply the real denied page at the renderer publication boundary on the host JVM.
+            val denied = screen.page()
+            ReflectionHelpers.setField(activity, "presented", denied)
+            for (id in listOf("nav:incidents", "nav:settings", "nav:library", "nav:back") +
+                sheet.actions.map { it.id }) {
+                assertFalse(id, activity.dispatchNativeAction(id, ""))
+                assertSame(denied, ReflectionHelpers.getField<NativePage>(activity, "presented"))
+                assertEquals(listOf("home"), routes.snapshot())
+            }
+        } finally {
+            main.pause().stop().destroy()
+        }
+    }
+
+    @Test @Config(sdk = [28]) fun storageDenialAfterMicrophoneGrantSurvivesRecreationAndAllowsOneReview() {
+        completeOnboarding()
+        app.denyPermissions(RECORD_AUDIO, WRITE_EXTERNAL_STORAGE)
+        screen.start()
+        screen.action("permission.allow", "")
+        val (micCode, mic) = host.requests.single()
+        assertEquals(listOf(RECORD_AUDIO), mic)
+        app.grantPermissions(RECORD_AUDIO)
+        assertTrue(screen.permissionsResult(micCode, mic.toTypedArray(), intArrayOf(PERMISSION_GRANTED)))
+        assertNull(screen.page().sheet)
+        screen.action("permission.allow", "")
+        val (code, storage) = host.requests.last()
+        assertEquals(listOf(WRITE_EXTERNAL_STORAGE), storage)
+        assertTrue(screen.permissionsResult(code, storage.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        assertFalse(screen.permissionsResult(code, storage.toTypedArray(), intArrayOf(PERMISSION_DENIED)))
+        denialSheet(R.string.storage_permission_required_message)
+        val saved = screen.saveState()
+        screen.close()
+        screen = home().apply { restoreState(saved); start() }
+        val sheet = denialSheet(R.string.storage_permission_required_message)
+        val allow = sheet.actions.last().id
+        screen.action(allow, "")
+        screen.action(allow, "")
+        val (review, intent) = host.settings.single()
+        assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, intent.action)
+        assertEquals("package:" + host.activity.packageName, intent.dataString)
+        assertNull(screen.page().sheet)
+        assertEquals(2, host.requests.size)
+        assertEquals(0, controller.get().recorderBindAttempts)
+        app.grantPermissions(WRITE_EXTERNAL_STORAGE)
+        assertTrue(screen.activityResult(review, Activity.RESULT_CANCELED, null))
+        assertFalse(screen.activityResult(review, Activity.RESULT_CANCELED, null))
+        assertNull(screen.page().sheet)
         assertRecorderUnavailableAfterGrant()
     }
 

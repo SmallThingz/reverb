@@ -154,8 +154,11 @@ internal class NativeHomeRangeBack(
     private val beginRangeBack: (String) -> NativeHomeRangeSource?,
     private val cancelRangeBack: (String) -> Unit,
     private val commitRangeBack: (String) -> Boolean,
+    private val closeRangeWithoutMotion: (String) -> Boolean,
 ) {
     private var active: Pair<String, View>? = null
+    private enum class Acquisition { STARTED, NO_SOURCE, UNAVAILABLE, REVOKED }
+    private var withoutSource: Pair<String, View>? = null
     private var invoked = false
     private var staleGesture = false
     private val motion = NativeHomeRangeBackMotion(host) { revoke() }
@@ -169,6 +172,10 @@ internal class NativeHomeRangeBack(
     }
 
     fun refresh() {
+        if (withoutSource != null && withoutSource != mounted()) {
+            withoutSource = null
+            staleGesture = true
+        }
         if (active != null && active != mounted()) {
             motion.clear()
             revoke()
@@ -179,19 +186,23 @@ internal class NativeHomeRangeBack(
         refresh()
         if (active != null) return true
         staleGesture = false
+        withoutSource = null
         val pair = mounted() ?: return false
-        acquire(pair, raw)
+        if (acquire(pair, raw) == Acquisition.NO_SOURCE && mounted() == pair) withoutSource = pair
         return true // Activity owns the terminal event even if visual setup failed.
     }
 
-    private fun acquire(pair: Pair<String, View>, raw: Float): Boolean {
+    private fun acquire(pair: Pair<String, View>, raw: Float): Acquisition {
         val (id, view) = pair
         var started = false
         try {
             val source = beginRangeBack(id)
-            started = source != null && mounted() == pair && motion.start(view, source, raw)
-            if (started) active = pair
-            return started
+            if (mounted() != pair) return Acquisition.REVOKED
+            if (source == null) return Acquisition.NO_SOURCE
+            started = motion.start(view, source, raw)
+            if (!started) return Acquisition.UNAVAILABLE
+            active = pair
+            return Acquisition.STARTED
         } finally {
             if (!started) cancelRangeBack(id)
         }
@@ -205,6 +216,7 @@ internal class NativeHomeRangeBack(
     fun cancel() {
         if (invoked) return
         val old = active
+        withoutSource = null
         active = null
         staleGesture = false
         motion.cancel()
@@ -218,9 +230,18 @@ internal class NativeHomeRangeBack(
             return true
         }
         if (active == null) {
-            if (tracked) return true
+            if (tracked) {
+                val expected = withoutSource
+                withoutSource = null
+                if (expected != null && mounted() == expected) closeRangeWithoutMotion(expected.first)
+                return true
+            }
             val candidate = mounted() ?: return false
-            if (!acquire(candidate, 0f)) return false
+            when (acquire(candidate, 0f)) {
+                Acquisition.REVOKED -> return true
+                Acquisition.NO_SOURCE, Acquisition.UNAVAILABLE -> return mounted() != candidate
+                Acquisition.STARTED -> Unit
+            }
         }
         val expected = active ?: return false
         invoked = true
@@ -234,6 +255,7 @@ internal class NativeHomeRangeBack(
     fun clear() {
         motion.clear()
         revoke()
+        withoutSource = null
         staleGesture = false
     }
 }

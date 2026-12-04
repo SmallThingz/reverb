@@ -28,8 +28,8 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         connect(service)
         reply(recording)
     }
-    private fun reply(recording: Boolean, oneSeconds: Float = 10f) =
-        callbacks.reads.last().state(1, recording, ONE_SHOT, oneSeconds, 10000L, 20f, 20000L,
+    private fun reply(recording: Boolean, oneSeconds: Float = 10f, active: BufferSlot = ONE_SHOT) =
+        callbacks.reads.last().state(1, recording, active, oneSeconds, 10000L, 20f, 20000L,
             true, false, true, RetentionMode.TIME, false)
     private fun item(id: String) = screen.page().items.single { it.id == id }
     private fun wave() = screen.page().items.single { it.kind == "library-range" }.id
@@ -95,8 +95,11 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         store().use { source ->
             tap("home.range.one")
             val old = callbacks.snapshotReply
-            tap("home.select.loop")
-            tap("home.select.one")
+            assertEquals(activity.getString(R.string.preparing_audio_selection), item("range.preparing").label)
+            poll()
+            reply(recording = true, active = LOOPING)
+            poll()
+            reply(recording = true, active = ONE_SHOT)
             val stale = source.snapshot(4.0)
             old(stale)
             assertClosed(stale)
@@ -201,7 +204,12 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
             val connection = activity.connections.single()
             store().use { source ->
                 val pinned = source.snapshot(4.0)
-                range(ONE_SHOT, pinned)
+                tap("home.range.one")
+                assertNotNull(item("range.preparing"))
+                assertNull(mailbox.currentRegistration())
+                assertSame(connection, activity.connections.single())
+                callbacks.snapshotReply(pinned)
+                wave()
                 assertNull(mailbox.currentRegistration())
                 assertSame(connection, activity.connections.single())
                 blob.unmount()
@@ -221,8 +229,8 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         start()
         val host = FrameLayout(activity)
         activity.setContentView(host)
-        fun placeBlob(left: Int) {
-            blob.mount(host, item("home.capture.one"), left, 0, left + 240, 240, false, screen::action)
+        fun placeBlob(left: Int, outgoing: NativeItem = item("home.capture.one")) {
+            blob.mount(host, outgoing, left, 0, left + 240, 240, false, screen::action)
             host.measure(MeasureSpec.makeMeasureSpec(480, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(640, MeasureSpec.EXACTLY))
             host.layout(0, 0, 480, 640)
         }
@@ -230,8 +238,10 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
             store().use { store ->
                 placeBlob(0)
                 val atTap = requireNotNull(blob.captureOpeningSource())
+                val outgoing = item("home.capture.one")
                 tap("home.range.one")
-                placeBlob(80)
+                assertEquals(atTap, screen.rangeOpeningSource)
+                placeBlob(80, outgoing)
                 assertEquals(atTap.cx + 80f, requireNotNull(blob.captureOpeningSource()).cx, .001f)
                 val pinned = store.snapshot(8.0)
                 callbacks.snapshotReply(pinned)
@@ -265,6 +275,32 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
                 assertClosed(second)
             }
         } finally { blob.unmount() }
+    }
+
+    @Test fun nonvisualInvocationClosesOnlyTheFocusedLiveDraftWithoutAConfirmation() {
+        start()
+        store().use { store ->
+            val first = store.snapshot(10.0)
+            val id = range(ONE_SHOT, first)
+            assertNull(screen.beginRangeBack(id))
+            controller.windowFocusChanged(false)
+            assertFalse(screen.closeRangeWithoutMotion(id))
+            controller.windowFocusChanged(true)
+            assertTrue(screen.closeRangeWithoutMotion(id))
+            assertClosed(first)
+            val config = currentExportConfig(activity, service)
+            val cap = exportDurationLimitExactSeconds(config.format, config.codec, config.sampleRate,
+                config.channelCount, config.sampleFormat)
+            val second = store.snapshot(cap + 100)
+            val replacement = range(ONE_SHOT, second)
+            assertFalse(screen.closeRangeWithoutMotion(id))
+            tap("range.submit")
+            assertNotNull(screen.page().sheet)
+            assertFalse(screen.closeRangeWithoutMotion(replacement))
+            assertEquals(1, second.channelCount)
+            tap("draft.cancel")
+            assertClosed(second)
+        }
     }
 
     @Test fun longOffsetEditsCannotSubmitACollapsedRangeAndShortSnapshotsKeepTheirExactEnd() {

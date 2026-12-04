@@ -3,16 +3,12 @@ package app.smallthingz.reverb
 import android.content.Context
 import android.view.View
 import android.view.ViewTreeObserver
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -32,6 +28,7 @@ internal class NativeHomeRangeContent(
 
     val id = "home.range." + UUID.randomUUID()
     var admitsInput: () -> Boolean = { true }
+    var onTargetSelected: ((editingEnd: Boolean) -> Unit)? = null
     var onGestureStart: (() -> Unit)? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var source: ReverbService.TimelineSnapshot? = null
@@ -39,17 +36,18 @@ internal class NativeHomeRangeContent(
     private var reading: Job? = null
     private var coarse: FloatArray? = null
     private var finished = false
+    private var covered = false
     private var closed = false
     private var anchor: PlaybackPositionAnchor? = null
     private val durationMs = (durationSeconds * 1000).roundToInt().coerceAtLeast(1)
     private val view: NativeLibraryRangeView = NativeLibraryRangeView(context, { _, _ -> }, ::cancelInput, {})
     private val opening = NativeHomeRangeOpening(view, ::readIfMeasured)
     private val input = NativeHomeRangeInput(view, durationSeconds,
-        admitted = { !closed && !opening.blocking && view.isAttachedToWindow && view.isShown &&
+        admitted = { !closed && !covered && !opening.blocking && view.isAttachedToWindow && view.isShown &&
             view.hasWindowFocus() && admitsInput() },
         begin = { opening.yieldToInput(); onGestureStart?.invoke() },
         preview = { position, rate ->
-            source?.takeIf { !closed && admitsInput() }?.let { snapshot ->
+            source?.takeIf { !closed && !covered && admitsInput() }?.let { snapshot ->
                 val player = shuttle
                 if (player == null) shuttle = TimelineAudioPreviewController().also {
                     it.startShuttle(snapshot, position, rate)
@@ -57,7 +55,8 @@ internal class NativeHomeRangeContent(
             }
         },
         endGesture = { shuttle?.close(); shuttle = null },
-        paintRange = ::paintRange, commit = onSelection)
+        paintRange = ::paintRange, commit = onSelection,
+        targetSelected = { onTargetSelected?.invoke(it) })
 
     private val focus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
         if (focused) readIfMeasured() else {
@@ -109,6 +108,10 @@ internal class NativeHomeRangeContent(
         return openingSource
     }
 
+    fun setEditingEnd(editingEnd: Boolean) {
+        if (!closed) input.setEditingEnd(editingEnd)
+    }
+
     fun bind(startSeconds: Double, endSeconds: Double) {
         if (!closed) input.bind(startSeconds, endSeconds)
     }
@@ -121,37 +124,37 @@ internal class NativeHomeRangeContent(
 
     fun cancelInput() { input.cancel() }
 
+    fun setCovered(covered: Boolean) {
+        if (closed || this.covered == covered) return
+        this.covered = covered
+        if (covered) {
+            opening.cancel()
+            cancelInput()
+            reading?.cancel()
+            reading = null
+        } else readIfMeasured()
+    }
+
     private fun paintRange(start: Double, end: Double) {
         if (!closed) view.bind(durationMs, (start / durationSeconds * durationMs).roundToInt(),
             (end / durationSeconds * durationMs).roundToInt(), anchor)
     }
 
     private fun readIfMeasured() {
-        if (closed || finished || reading != null || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
+        if (closed || covered || finished || reading != null || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
         if (!opening.readyToSample()) return
         reading = scope.launch {
-            try {
-                for (pass in RangeWaveformPass.entries) {
-                    if (pass == RangeWaveformPass.COARSE && coarse != null) continue
-                    val data = withContext(Dispatchers.IO) {
-                        val job = currentCoroutineContext()[Job]!!
-                        job.ensureActive()
-                        readPass(pass) { _, _ -> job.ensureActive(); true }
-                    }
-                    if (pass == RangeWaveformPass.COARSE) coarse = data
-                    view.samples(checkNotNull(coarse), data)
-                    opening.samplesAvailable(data)
-                }
-                finished = true
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (failure: Exception) {
-                finished = true
+            readHomeRangeWaveform(coarse, readPass, onSamples = { first, data ->
+                coarse = first
+                view.samples(first, data)
+                opening.samplesAvailable(data)
+            }, onFailure = { failure ->
                 opening.cancel()
                 val app = view.context.applicationContext
                 RecordingIncidentStore.recordUnexpectedErrorInBackground(app, "Home range waveform", failure)
                 AppFeedbackCenter.post(actionableErrorMessage(app, app.getString(R.string.waveform_load_failed), failure), FeedbackTone.ERROR)
-            }
+            })
+            finished = true
         }
     }
 
@@ -170,6 +173,7 @@ internal class NativeHomeRangeContent(
         source = null
         openingSource = null
         coarse = null
+        onTargetSelected = null
         onGestureStart = null
     }
 }

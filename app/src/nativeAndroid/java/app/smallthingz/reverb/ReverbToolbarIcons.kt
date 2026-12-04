@@ -89,7 +89,10 @@ internal object ReverbToolbarIcons {
                     }
                     arrayOf<Drawable>(edge, art)
                 } else arrayOf(art)
-                LayerDrawable(layers).apply {
+                val display = if (role == "save" || role == "range" || role == "discard")
+                    NativeHomeGlyphDrawable(layers, density, button.resources.displayMetrics.densityDpi)
+                else LayerDrawable(layers)
+                display.apply {
                     setLayerGravity(layers.lastIndex, Gravity.CENTER)
                     setLayerSize(layers.lastIndex, size, size)
                 }

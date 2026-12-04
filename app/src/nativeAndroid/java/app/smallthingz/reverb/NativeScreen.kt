@@ -12,6 +12,7 @@ internal data class NativePage(
     val libraryWindow: NativeLibraryWindow? = null,
     val detailTarget: LibraryDetailTarget? = null,
     val anchoredMenu: NativeAnchoredMenuModel? = null,
+    val libraryRenameFocus: NativeLibraryRenameFocus? = null,
 )
 
 internal data class NativeItem(
@@ -25,6 +26,7 @@ internal data class NativeItem(
     val curve: NativeSettingsCurveModel? = null,
     val dropdown: NativeSettingsDropdownModel? = null,
     val validationError: String? = null,
+    val durationWheel: NativeHomeDurationModel? = null,
 )
 
 internal interface NativeScreenHost {

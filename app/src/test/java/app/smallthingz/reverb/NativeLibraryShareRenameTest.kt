@@ -145,6 +145,7 @@ class NativeLibraryShareRenameTest {
         fun beginShare(): Job {
             assertTrue(callerCanNavigate())
             library.menu(recording, "share")
+            assertNull(library.page().libraryRenameFocus)
             val job = NativeLibraryScreen::class.java.getDeclaredField("shareJob")
                 .apply { isAccessible = true }.get(library.screen) as Job
             started = job

@@ -122,7 +122,8 @@ class SettingsVisualWindowTest {
             val path = host.label("Recording directory\nMusic/Reverb")
             val row = host.bounds(path)
             val start = if (rtl) host.width - row.right else row.left
-            assertEquals(host.dp(16), start + path.paddingStart - host.dp(16))
+            assertEquals("Directory row outer gutter", host.dp(16), start)
+            assertEquals("Directory text inner start inset", host.dp(16), path.paddingStart)
         }
     }
 

@@ -294,9 +294,15 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 durationError?.let { text("quick.duration.error", it) }
             }
             val choice = o.autoStartChoice
+            val description = when {
+                choice.unavailable -> R.string.auto_start_unavailable
+                choice.permissionPending -> R.string.auto_start_permission_pending
+                choice.enabled && o.restartAccessMissing -> R.string.auto_start_permission_missing
+                else -> R.string.auto_start_summary
+            }
             toggle("restart.auto", activity.getString(R.string.auto_start_title), choice.permissionPending || choice.enabled,
-                choice.loaded && !choice.saving && !choice.permissionPending,
-                if (choice.unavailable) activity.getString(R.string.auto_start_unavailable) else "") { o.autoStartChanged(session, it) }
+                choice.loaded && !choice.saving,
+                activity.getString(description)) { o.autoStartChanged(session, it) }
             text("tiles.title", activity.getString(R.string.tiles_ui_title), heading = true)
             tiles?.let { tilePage(this, o, it) }
             text("storage.title", activity.getString(R.string.storage_settings_title), heading = true)

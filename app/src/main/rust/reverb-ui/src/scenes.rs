@@ -24,7 +24,7 @@ pub(crate) fn layout_with_geometry(page: &Page, scene: &mut Scene, geometry: set
     let margin = scene.dp(16.).min(scene.width / 8);
     let right = scene.width - margin;
     let text_scale = scene.font_scale.max(1.);
-    if page.route == "home" && page.items.iter().any(|item| item.kind == "library-range") {
+    if page.route == "home" && page.items.iter().any(|item| item.kind == "library-range" || item.id == "range.preparing") {
         super::home_range::layout(page, scene);
         return None;
     }

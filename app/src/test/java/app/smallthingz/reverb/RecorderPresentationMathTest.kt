@@ -9,93 +9,55 @@ import org.junit.Test
 class RecorderPresentationMathTest {
     @Test
     fun libraryDismissEdge_isExactlyThirteenPercentOnEachSide() {
-        assertTrue(isLibraryDismissEdge(0f, 100f))
-        assertTrue(isLibraryDismissEdge(13f, 100f))
-        assertFalse(isLibraryDismissEdge(13.01f, 100f))
-        assertFalse(isLibraryDismissEdge(86.99f, 100f))
-        assertTrue(isLibraryDismissEdge(87f, 100f))
-        assertTrue(isLibraryDismissEdge(100f, 100f))
-        assertFalse(isLibraryDismissEdge(0f, 0f))
+        assertTrue(nativeLibraryDismissEdge(0f, 100))
+        assertTrue(nativeLibraryDismissEdge(13f, 100))
+        assertFalse(nativeLibraryDismissEdge(13.01f, 100))
+        assertFalse(nativeLibraryDismissEdge(86.99f, 100))
+        assertTrue(nativeLibraryDismissEdge(87f, 100))
+        assertTrue(nativeLibraryDismissEdge(100f, 100))
+        assertFalse(nativeLibraryDismissEdge(0f, 0))
     }
 
     @Test
     fun inlineTrimFineSeek_pushesOppositeBoundaryAtMinimumRange() {
-        fun adjusted(start: Int, end: Int, target: InlineFineSeekTarget, delta: Int) =
-            adjustInlineFineSeekTarget(
-                InlineFineSeekValues(cursorMillis = 4_000, startMillis = start, endMillis = end),
-                durationMillis = 10_000,
-                target = target,
-                deltaMillis = delta,
-            )
+        fun adjusted(start: Int, end: Int, startActive: Boolean, delta: Int) =
+            if (startActive) nativeTrimBounds(start + delta, end, 10_000, true)
+            else nativeTrimBounds(start, end + delta, 10_000, false)
 
-        assertEquals(
-            InlineFineSeekValues(4_000, 1_250, 8_000),
-            adjusted(1_000, 8_000, InlineFineSeekTarget.TRIM_START, 250),
-        )
-        assertEquals(
-            InlineFineSeekValues(4_000, 1_000, 7_750),
-            adjusted(1_000, 8_000, InlineFineSeekTarget.TRIM_END, -250),
-        )
-        assertEquals(
-            InlineFineSeekValues(4_000, 8_400, 8_450),
-            adjusted(7_900, 8_000, InlineFineSeekTarget.TRIM_START, 500),
-        )
-        assertEquals(
-            InlineFineSeekValues(4_000, 550, 600),
-            adjusted(1_000, 1_100, InlineFineSeekTarget.TRIM_END, -500),
-        )
-        assertEquals(
-            InlineFineSeekValues(4_000, 8_950, 9_000),
-            adjusted(9_950, 10_000, InlineFineSeekTarget.TRIM_END, -1_000),
-        )
-        assertEquals(
-            InlineFineSeekValues(4_000, 1_000, 1_050),
-            adjusted(0, 50, InlineFineSeekTarget.TRIM_START, 1_000),
-        )
+        assertEquals(1250..8000, adjusted(1000, 8000, true, 250))
+        assertEquals(1000..7750, adjusted(1000, 8000, false, -250))
+        assertEquals(8400..8450, adjusted(7900, 8000, true, 500))
+        assertEquals(550..600, adjusted(1000, 1100, false, -500))
+        assertEquals(8950..9000, adjusted(9950, 10000, false, -1000))
+        assertEquals(1000..1050, adjusted(0, 50, true, 1000))
     }
 
     @Test
     fun inlineTrimHasOnlyTwoEditableAuditionCursors_andBodyMovesActiveBoundary() {
-        val initial = InlineFineSeekValues(cursorMillis = 4_000, startMillis = 1_000, endMillis = 8_000)
-        assertEquals(
-            InlineFineSeekValues(cursorMillis = 4_000, startMillis = 1_250, endMillis = 8_000),
-            adjustInlineFineSeekTarget(initial, 10_000, InlineFineSeekTarget.TRIM_START, 250),
-        )
-        assertEquals(
-            InlineFineSeekValues(cursorMillis = 4_000, startMillis = 1_000, endMillis = 7_750),
-            adjustInlineFineSeekTarget(initial, 10_000, InlineFineSeekTarget.TRIM_END, -250),
-        )
-        assertEquals(
-            InlineFineSeekTarget.TRIM_START,
-            inlineTrimGestureTarget(1_020, 1_000, 8_000, 100, InlineFineSeekTarget.TRIM_END),
-        )
-        assertEquals(
-            InlineFineSeekTarget.TRIM_END,
-            inlineTrimGestureTarget(7_950, 1_000, 8_000, 100, InlineFineSeekTarget.TRIM_START),
-        )
-        assertEquals(
-            InlineFineSeekTarget.TRIM_START,
-            inlineTrimGestureTarget(4_000, 1_000, 8_000, 100, InlineFineSeekTarget.TRIM_START),
-        )
-        assertEquals(
-            InlineFineSeekTarget.TRIM_END,
-            inlineTrimGestureTarget(4_000, 1_000, 8_000, 100, InlineFineSeekTarget.TRIM_END),
-        )
+        assertEquals(1250..8000, nativeTrimBounds(1250, 8000, 10_000, true))
+        assertEquals(1000..7750, nativeTrimBounds(1000, 7750, 10_000, false))
+        assertTrue(nativeTrimTargetsStart(1020, 1000, 8000, 100, false))
+        assertFalse(nativeTrimTargetsStart(7950, 1000, 8000, 100, true))
+        assertTrue(nativeTrimTargetsStart(4000, 1000, 8000, 100, true))
+        assertFalse(nativeTrimTargetsStart(4000, 1000, 8000, 100, false))
     }
 
     @Test
     fun deferredInlinePlaybackStartsOnlyWhenPreparedAndResumed() {
-        assertTrue(
-            inlinePlaybackShouldAutoStart(
-                prepared = true,
-                initialAutoStartPending = true,
-                lifecycleResumed = true,
-            ),
-        )
-        assertFalse(inlinePlaybackShouldAutoStart(false, true, true))
-        assertFalse(inlinePlaybackShouldAutoStart(true, false, true))
-        assertFalse(inlinePlaybackShouldAutoStart(true, true, false))
-        assertFalse(inlinePlaybackShouldAutoStart(true, true, true, blocked = true))
+        val route = RecordingPlaybackRoute()
+        val request = RecordingPlaybackRequest("tap", "/clip.wav", RecordingStorageType.FILE, "rev")
+        assertEquals(null, route.takeIfReady(true))
+        route.submit(request)
+        assertEquals(null, route.takeIfReady(true))
+        route.verified(request.token, route.proofGeneration)
+        assertEquals(null, route.takeIfReady(false))
+        val revoked = route.proofGeneration
+        route.invalidateProof()
+        route.verified(request.token, revoked)
+        assertEquals(null, route.takeIfReady(true))
+        route.verified(request.token, route.proofGeneration)
+        assertEquals(request, route.takeIfReady(true))
+        assertEquals(null, route.takeIfReady(true))
     }
 
     @Test
@@ -114,55 +76,93 @@ class RecorderPresentationMathTest {
 
     @Test
     fun bufferSwipeProgress_tracksOnlyTheForwardDirection() {
-        val oneShot = ReverbService.BufferSlot.ONE_SHOT
-        val looping = ReverbService.BufferSlot.LOOPING
-
-        assertEquals(0.25f, bufferSwipeProgress(oneShot, -25f, 100f), 0.0001f)
-        assertEquals(0f, bufferSwipeProgress(oneShot, 25f, 100f), 0.0001f)
-        assertEquals(0.25f, bufferSwipeProgress(looping, 25f, 100f), 0.0001f)
-        assertEquals(0f, bufferSwipeProgress(looping, -25f, 100f), 0.0001f)
-        assertEquals(0f, bufferSwipeProgress(oneShot, -25f, 0f), 0.0001f)
-        assertFalse(shouldCommitBufferSwipe(0.159f))
-        assertTrue(shouldCommitBufferSwipe(0.16f))
+        for ((source, sign) in listOf(ReverbService.BufferSlot.ONE_SHOT to -1, ReverbService.BufferSlot.LOOPING to 1)) {
+            fun drag(delta: Float, width: Float = 100f): NativeHomeBufferMotion =
+                NativeHomeBufferMotion(source).apply {
+                    dragStarted()
+                    assertTrue(dragged(sign * delta, width))
+                }
+            assertEquals(.25f, drag(25f).progress, .0001f)
+            assertEquals(0f, drag(-25f).progress, 0f)
+            assertEquals(0f, drag(25f, 0f).progress, 0f)
+            val below = drag(159f, 1000f)
+            below.dragEnded()
+            assertEquals(null, below.frame(1, 0f))
+            assertEquals(source, below.renderedBuffer)
+            val threshold = drag(160f, 1000f)
+            threshold.dragEnded()
+            val target = if (sign < 0) ReverbService.BufferSlot.LOOPING else ReverbService.BufferSlot.ONE_SHOT
+            assertEquals(target, threshold.frame(1, 0f))
+            assertEquals(null, threshold.frame(2, 0f))
+        }
     }
 
     @Test
     fun bufferFlip_tracksProgressAndChangesFaceAtTheMidpoint() {
-        val oneShot = ReverbService.BufferSlot.ONE_SHOT
-        val looping = ReverbService.BufferSlot.LOOPING
-
-        assertEquals(oneShot, bufferTransitionDisplayedSlot(oneShot, looping, 0.49f))
-        assertEquals(looping, bufferTransitionDisplayedSlot(oneShot, looping, 0.5f))
-        assertEquals(-45f, bufferTransitionFlipDegrees(oneShot, looping, 0.25f), 0.0001f)
-        assertEquals(90f, bufferTransitionFlipDegrees(oneShot, looping, 0.5f), 0.0001f)
-        assertEquals(45f, bufferTransitionFlipDegrees(oneShot, looping, 0.75f), 0.0001f)
-        assertEquals(0f, bufferTransitionFlipDegrees(oneShot, looping, 1f), 0.0001f)
-        assertEquals(45f, bufferTransitionFlipDegrees(looping, oneShot, 0.25f), 0.0001f)
-        assertEquals(-90f, bufferTransitionFlipDegrees(looping, oneShot, 0.5f), 0.0001f)
-        assertEquals(-45f, bufferTransitionFlipDegrees(looping, oneShot, 0.75f), 0.0001f)
-
-        assertEquals(0.5f, bufferTransitionPivotFractionX(), 0.0001f)
-        assertTrue(bufferTransitionFlipDegrees(oneShot, looping, 0.25f) < 0f)
-        assertTrue(bufferTransitionFlipDegrees(looping, oneShot, 0.25f) > 0f)
-        assertEquals(1f, bufferTransitionDepthScale(0f), 0.0001f)
-        assertEquals(0.94f, bufferTransitionDepthScale(0.5f), 0.0001f)
-        assertEquals(1f, bufferTransitionDepthScale(1f), 0.0001f)
+        for ((source, sign) in listOf(ReverbService.BufferSlot.ONE_SHOT to -1, ReverbService.BufferSlot.LOOPING to 1)) {
+            val target = if (sign < 0) ReverbService.BufferSlot.LOOPING else ReverbService.BufferSlot.ONE_SHOT
+            val motion = NativeHomeBufferMotion(source)
+            motion.dragStarted()
+            assertEquals(.5f, motion.pivotFractionX, 0f)
+            assertEquals(1f, motion.depthScale, .0001f)
+            motion.dragged(sign * 25f, 100f)
+            assertEquals(sign * 45f, motion.degrees, .0001f)
+            motion.dragged(sign * 24f, 100f)
+            assertEquals(source, motion.renderedBuffer)
+            motion.dragged(sign * 1f, 100f)
+            assertEquals(target, motion.renderedBuffer)
+            assertEquals(sign * -90f, motion.degrees, .0001f)
+            assertEquals(.94f, motion.depthScale, .0001f)
+            motion.dragged(sign * 25f, 100f)
+            assertEquals(sign * -45f, motion.degrees, .0001f)
+            motion.dragged(sign * 25f, 100f)
+            assertEquals(0f, motion.degrees, .0001f)
+            assertEquals(1f, motion.depthScale, .0001f)
+            motion.dragCancelled()
+            assertEquals(null, motion.frame(0, 0f))
+            assertEquals(source, motion.renderedBuffer)
+            motion.requestSelection(target)
+            motion.frame(0, 1f)
+            motion.frame(130_000_000L, 1f)
+            val interrupted = motion.progress
+            assertTrue(interrupted > .5f && interrupted < 1f)
+            motion.bind(target, false)
+            motion.bind(source, false)
+            assertEquals(interrupted, motion.progress, 0f)
+            assertEquals(null, motion.frame(150_000_000L, 0f))
+            assertEquals(source, motion.renderedBuffer)
+            assertFalse(motion.running)
+            motion.dragStarted()
+            motion.dragged(sign * 60f, 100f)
+            motion.bind(source, true)
+            assertEquals(null, motion.frame(1, 0f))
+            assertEquals(source, motion.renderedBuffer)
+            motion.requestSelection(target)
+            assertFalse(motion.running)
+            motion.bind(source, false)
+            motion.requestSelection(target)
+            motion.reset(source)
+            assertEquals(null, motion.frame(2, 0f))
+            motion.bind(target, false)
+            assertEquals(null, motion.frame(3, 0f))
+            assertEquals(target, motion.renderedBuffer)
+        }
     }
 
     @Test
     fun predictiveBackOpenProgress_reversesAndClampsDestinationReveal() {
-        assertEquals(1f, predictiveBackOpenProgress(-1f), 0f)
-        assertEquals(1f, predictiveBackOpenProgress(0f), 0f)
-        assertEquals(0.75f, predictiveBackOpenProgress(0.25f), 0.0001f)
-        assertEquals(0f, predictiveBackOpenProgress(1f), 0f)
-        assertEquals(0f, predictiveBackOpenProgress(2f), 0f)
+        assertEquals(1f, backPanelPose(1f, -1f), 0f)
+        assertEquals(1f, backPanelPose(1f, 0f), 0f)
+        assertEquals(0.75f, backPanelPose(1f, 0.25f), 0.0001f)
+        assertEquals(0f, backPanelPose(1f, 1f), 0f)
+        assertEquals(0f, backPanelPose(1f, 2f), 0f)
     }
 
 
     @Test
     fun predictiveBackHorizontalDirection_followsGestureEdge() {
-        assertEquals(1f, predictiveBackHorizontalDirection(BackEventCompat.EDGE_LEFT), 0f)
-        assertEquals(-1f, predictiveBackHorizontalDirection(BackEventCompat.EDGE_RIGHT), 0f)
-        assertEquals(1f, predictiveBackHorizontalDirection(BackEventCompat.EDGE_NONE), 0f)
+        assertEquals(1f, horizontalPanelSign(BackEventCompat.EDGE_LEFT, false).toFloat(), 0f)
+        assertEquals(-1f, horizontalPanelSign(BackEventCompat.EDGE_RIGHT, false).toFloat(), 0f)
+        assertEquals(1f, horizontalPanelSign(BackEventCompat.EDGE_NONE, false).toFloat(), 0f)
     }
 }

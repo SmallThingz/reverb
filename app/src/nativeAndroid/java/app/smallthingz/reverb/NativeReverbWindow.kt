@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Looper
 import android.view.ContextThemeWrapper
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -17,6 +18,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 
@@ -69,6 +71,10 @@ internal class NativeReverbWindow(
     private var contentHost: FrameLayout? = null
     private var fieldsHost: FrameLayout? = null
     private var homeRange: NativeLibraryRangeView? = null
+    private var durationWheel: NativeHomeDurationWheel? = null
+    private var durationDraft: String? = null
+    private val bufferProjection = NativeHomeBufferProjection()
+    private val bufferPose = bufferProjection::pose
 
     internal fun mountedHomeRange(): Pair<String, NativeLibraryRangeView>? {
         checkMain()
@@ -129,9 +135,37 @@ internal class NativeReverbWindow(
     private var pendingPosition: ViewportRestore? = null
     private var measuredIncidentRows = emptyList<String>()
     private var libraryDetail: LibraryDetailTarget? = null
+    private var renameFocus: NativeLibraryRenameFocus? = null
+    private var spentRenameFocus: NativeLibraryRenameFocus? = null
+    private val resumeEditorFocus = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME && renameFocus != null) host.post { promoteRenameFocus() }
+    }
+    private val detailBackVisuals = NativeLibraryDetailBackVisuals(::detailBackMount)
     private var rowTops = emptyMap<String, Int>()
 
     private fun rowTop(id: String): Int? = rowTops[id]
+
+    internal fun libraryDetailBackFrame(target: NativeLibraryDetailBackTarget, active: Boolean, progress: Float, edge: Int) {
+        checkMain()
+        detailBackVisuals.frame(target, active, progress, edge)
+    }
+
+    private fun detailBackMount(target: NativeLibraryDetailBackTarget): NativeLibraryDetailBackVisuals.Mount? {
+        if (!started || closed || awaitingPage || route != "library" || showingAbout || sheet != null || anchoredMenu.active) return null
+        val detail = libraryDetail ?: return null
+        if (detail.key != target.rowKey || detail.mode != LibraryDetailMode.PLAYBACK) return null
+        val fields = fieldsHost ?: return null
+        val id = target.rowKey + ".range"
+        if (target.view.parent !== fields || target.view.tag != id || !target.view.isAttachedToWindow ||
+            fields.findViewWithTag<View>(id) !== target.view) return null
+        val model = catalog.model ?: return null
+        val slot = model.itemRows[id] ?: return null
+        if (model.slots.getOrNull(slot)?.id != target.rowKey + ".open") return null
+        val scene = contentHost?.getChildAt(0) as? ViewGroup ?: return null
+        val groups = scene.getChildAt(0) as? ViewGroup ?: return null
+        val controls = scene.getChildAt(1) as? ViewGroup ?: return null
+        return NativeLibraryDetailBackVisuals.Mount(fields, controls, groups, model, slot)
+    }
 
     internal fun viewportPosition(destination: String, rows: List<String>): IntArray? {
         if (destination == "incidents") {
@@ -211,17 +245,21 @@ internal class NativeReverbWindow(
             NativeAboutBackdrop.save(packet.takeIf { showingAbout }, scroll?.scrollY ?: scrollPosition)
         }
         host.addOnLayoutChangeListener(resized)
+        activity.lifecycle.addObserver(resumeEditorFocus)
+        blobBinding.onBufferPose = bufferPose
     }
 
     fun setStarted(started: Boolean) {
         checkMain()
         if (closed || this.started == started) return
+        this.started = started
+        awaitingPage = true
         if (!started) {
+            if (renameFocus != null) spentRenameFocus = renameFocus
+            renameFocus = null
             feedbackEvent = null
             release()
         }
-        this.started = started
-        awaitingPage = true
     }
 
     fun setDark(dark: Boolean) {
@@ -246,15 +284,32 @@ internal class NativeReverbWindow(
         val backdrop = restoredBackdrop
         restoredBackdrop = null
         if (route == "about" && packet == null && backdrop != null) {
-            present(backdrop.route, backdrop.page)
+            // The saved backdrop has display values only. The caller supplies verified editor keys on return.
+            present(backdrop.route, backdrop.page.copy(editorsReady = false))
             scrollPosition = backdrop.scroll
             scroll?.let { viewport ->
                 viewport.post { if (showingAbout && scroll === viewport) viewport.scrollTo(0, backdrop.scroll) }
             }
         }
+        // All drafts publish the same duration action ID. Their waveform ID owns the live wheel.
+        val nextDraft = if (route == "home" && page.sheet == null && page.anchoredMenu == null &&
+            page.items.any { it.kind == "home-duration" && it.durationWheel != null }) {
+            page.items.firstOrNull { it.kind == "library-range" }?.id
+        } else null
+        if (durationDraft != nextDraft) {
+            releaseDurationWheel()
+            durationDraft = nextDraft
+        }
         libraryDetail = page.detailTarget.takeIf { route == "library" && page.sheet == null }
+        val intent = page.libraryRenameFocus.takeIf { libraryDetail?.mode == LibraryDetailMode.RENAME &&
+            page.anchoredMenu == null && route == "library" }
+        renameFocus = intent?.takeUnless { it === spentRenameFocus }
+        if (intent == null) spentRenameFocus = null
+        if (renameFocus != null) host.post { promoteRenameFocus() }
+        if (libraryDetail?.mode != LibraryDetailMode.PLAYBACK || page.anchoredMenu != null) detailBackVisuals.clear()
         (scroll as? NativeCatalogScrollView)?.detailReveal?.update(libraryDetail)
         val aboutChanged = showingAbout != (route == "about")
+        if (aboutChanged && route == "about") pendingEditors = snapshotEditors()
         showingAbout = route == "about"
         val menu = page.anchoredMenu.takeIf { !showingAbout && page.sheet == null }
         val menuChanged = anchoredMenu.publish(route, menu)
@@ -311,9 +366,11 @@ internal class NativeReverbWindow(
         drawingPreview = true
         try {
             val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
+            val rename = NativeLibraryRenameField.prepare(fields, page.items, previewCatalog.model != null, dark, null)
             val geometry = nativePresent(temporary, previewCatalog.packet(encodePage(route, page), page.items), width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                 host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
+            rename?.place(page.items, geometry)
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             layers.layout(0, 0, width, height)
@@ -321,7 +378,7 @@ internal class NativeReverbWindow(
                 val canvas = beginRecording(width, height)
                 try {
                     layers.draw(canvas)
-                    if (route == "home") drawHomeRangePreview(canvas, page, geometry)
+                    if (route == "home") drawHomeControlsPreview(canvas, page, geometry)
                 } finally { endRecording() }
             }
         } finally {
@@ -372,8 +429,12 @@ internal class NativeReverbWindow(
 
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus) showRestoredKeyboard()
-                else if (scroll === this) {
+                if (hasWindowFocus && scroll === this && started && !awaitingPage && !updating) {
+                    restoreEditors()
+                    promoteRenameFocus()
+                    showRestoredKeyboard()
+                }
+                else if (!hasWindowFocus && scroll === this) {
                     feedbackEvent = null
                     feedback.reset()
                 }
@@ -441,10 +502,14 @@ internal class NativeReverbWindow(
             lastRtl == rtl && lastFontScale == fontScale) return
         updating = true
         try {
+            detailBackVisuals.beforeLayout()
+            bufferProjection.unbind()
             actionFocus.begin(host.findFocus())
             recordingRows.begin()
+            val rename = NativeLibraryRenameField.prepare(checkNotNull(fieldsHost), items, catalog.model != null, dark, ::dispatch)
             val geometry = nativePresent(handle, if (changed || lastWidth < 0) catalog.packet(data, items) else null,
                 width, height, density, dark, rtl, fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
+            rename?.place(items, geometry)
             recordingRows.end()
             actionFocus.end()
             bindFieldValidation()
@@ -457,6 +522,7 @@ internal class NativeReverbWindow(
             else pinnedToolbar.clear()
             bindConfirmation()
             restoreEditors()
+            if (renameFocus != null) viewport.post { if (scroll === viewport) promoteRenameFocus() }
             val contentHeight = geometry[0]
             val tops = mutableMapOf<String, Int>()
             var mounted = false
@@ -464,9 +530,17 @@ internal class NativeReverbWindow(
             var homeRangePlaced = false
             val dropdownIds = mutableSetOf<String>()
             var anchor: Int? = null
+            var swipeBounds: android.graphics.Rect? = null
             settingsIntrinsicBottom = null
             var offset = 1
             while (offset < geometry.size) {
+                if (geometry[offset] == -3) {
+                    check(route == "home" && offset + 4 < geometry.size)
+                    swipeBounds = android.graphics.Rect(geometry[offset + 1], geometry[offset + 2],
+                        geometry[offset + 3], geometry[offset + 4])
+                    offset += 5
+                    continue
+                }
                 if (geometry[offset] == -2) {
                     check(route == "settings" && offset + 2 == geometry.size)
                     settingsIntrinsicBottom = geometry[offset + 1]
@@ -482,6 +556,9 @@ internal class NativeReverbWindow(
                     bindHomeRange(item, geometry, offset)
                     homeRangePlaced = true
                 }
+                if (durationDraft != null && item.kind == "home-duration") {
+                    item.durationWheel?.let { model -> bindDurationWheel(item, model, geometry, offset) }
+                }
                 if (item.kind == "settings-dropdown" && route == "settings") {
                     val anchor = if (showingAbout || sheet != null) item.copy(enabled = false) else item
                     dropdownSlots.bind(checkNotNull(fieldsHost), anchor, geometry, offset)
@@ -493,8 +570,11 @@ internal class NativeReverbWindow(
                 }
                 if (item.kind == "blob") {
                     // Keep native readout children above the blob, and the page material below both.
+                    if (controls != null) bufferProjection.bind(controls, item.id,
+                        (geometry[offset+1] + geometry[offset+3]) * .5f,
+                        (geometry[offset+2] + geometry[offset+4]) * .5f)
                     blobBinding.mount(layers, item, geometry[offset+1], geometry[offset+2],
-                        geometry[offset+3], geometry[offset+4], dark, ::dispatch)
+                        geometry[offset+3], geometry[offset+4], dark, checkNotNull(swipeBounds), ::dispatch)
                     mounted = true
                 }
                 offset += 5
@@ -507,6 +587,7 @@ internal class NativeReverbWindow(
                 blobBinding.unmount()
             }
             if (layers.minimumHeight != contentHeight) layers.minimumHeight = contentHeight
+            detailBackVisuals.afterLayout()
             rowTops = tops
             val incidentRows = if (route == "incidents") tops.keys.filter { id ->
                 id.startsWith("day.") || id.startsWith("group.") || id.startsWith("row.")
@@ -572,12 +653,44 @@ internal class NativeReverbWindow(
         }
     }
 
-    private fun drawHomeRangePreview(canvas: android.graphics.Canvas, page: NativePage, geometry: IntArray) {
-        val view = homeRange ?: return
-        if (view.parent !== fieldsHost || view.width <= 0 || view.height <= 0) return
+    private fun bindDurationWheel(item: NativeItem, model: NativeHomeDurationModel, geometry: IntArray, offset: Int) {
+        val layer = checkNotNull(fieldsHost)
+        val wheel = durationWheel ?: NativeHomeDurationWheel(layer.context).also {
+            it.tag = item.id
+            durationWheel = it
+            layer.addView(it)
+        }
+        val left = geometry[offset + 1]
+        val top = geometry[offset + 2]
+        val width = geometry[offset + 3] - left
+        val height = geometry[offset + 4] - top
+        val bounds = wheel.layoutParams as FrameLayout.LayoutParams
+        if (bounds.leftMargin != left || bounds.topMargin != top || bounds.width != width || bounds.height != height) {
+            wheel.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.LEFT or Gravity.TOP).apply {
+                leftMargin = left
+                topMargin = top
+            }
+        }
+        wheel.bind(model, item.label, item.enabled, dark)
+    }
+
+    private fun releaseDurationWheel() {
+        val wheel = durationWheel ?: return
+        durationWheel = null
+        try { wheel.release() } finally { (wheel.parent as? ViewGroup)?.removeView(wheel) }
+    }
+
+    private fun drawHomeControlsPreview(canvas: android.graphics.Canvas, page: NativePage, geometry: IntArray) {
+        val draftId = page.items.firstOrNull { it.kind == "library-range" }?.id
         for (offset in 1 until geometry.size step 5) {
+            if (geometry[offset] < 0) continue
             val item = page.items[geometry[offset]]
-            if (item.kind != "library-range" || item.id != view.tag) continue
+            val view = when (item.kind) {
+                "library-range" -> homeRange
+                "home-duration" -> durationWheel?.takeIf { item.durationWheel != null && draftId == durationDraft }
+                else -> null
+            } ?: continue
+            if (view.tag != item.id || view.parent !== fieldsHost || view.width <= 0 || view.height <= 0) continue
             val left = geometry[offset + 1]
             val top = geometry[offset + 2]
             val save = canvas.save()
@@ -588,7 +701,6 @@ internal class NativeReverbWindow(
                 canvas.clipRect(0, 0, view.width, view.height)
                 view.draw(canvas)
             } finally { canvas.restoreToCount(save) }
-            return
         }
     }
 
@@ -695,6 +807,25 @@ internal class NativeReverbWindow(
         }
     }
 
+    private fun promoteRenameFocus() {
+        val request = renameFocus ?: return
+        if (!started || closed || awaitingPage || !editorsReady || showingAbout || anchoredMenu.active ||
+            sheet != null || route != "library" || libraryDetail?.mode != LibraryDetailMode.RENAME ||
+            request.fieldId != libraryDetail?.key + ".name-edit" ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        if (items.none { it.kind == "edit" && it.id == request.fieldId && it.enabled }) return
+        val editor = fieldsHost?.findViewWithTag<View>(request.fieldId) as? EditText ?: return
+        if (!editor.isEnabled || !editor.isAttachedToWindow || !editor.isShown || !editor.hasWindowFocus() ||
+            editor.windowVisibility != View.VISIBLE || !editor.isFocusable) return
+        if (!request.consume()) return
+        renameFocus = null
+        spentRenameFocus = request
+        if (editor.requestFocus()) {
+            restoreKeyboard = editor
+            showRestoredKeyboard()
+        }
+    }
+
     /** The screen owns raw text, including incomplete numbers. Only restore selection for
      * the same field and published draft. A revised model always takes precedence. */
     private fun editorKeys(): Map<String, String> = items.asSequence()
@@ -703,11 +834,10 @@ internal class NativeReverbWindow(
 
     private fun bindFieldValidation() {
         val layer = fieldsHost ?: return
-        val models = items.filter { it.kind == "edit" }.associateBy { it.id }
         val mounted = mutableSetOf<EditText>()
-        for (index in 0 until layer.childCount) {
-            val editor = layer.getChildAt(index) as? EditText ?: continue
-            val item = models[editor.tag as? String] ?: continue
+        for (item in items) {
+            if (item.kind != "edit") continue
+            val editor = layer.findViewWithTag<View>(item.id) as? EditText ?: continue
             mounted.add(editor)
             NativeFieldValidation.bind(editor, item.label, item.validationError)
         }
@@ -718,15 +848,20 @@ internal class NativeReverbWindow(
 
     private fun snapshotEditors(): Bundle? {
         val layer = fieldsHost ?: return pendingEditors
-        if (!editorsReady || confirmation != null) return pendingEditors
+        if (!editorsReady || confirmation != null || showingAbout) return pendingEditors
         val keys = editorKeys()
         val entries = Bundle()
-        for (index in 0 until layer.childCount) {
-            val editor = layer.getChildAt(index) as? EditText ?: continue
-            val id = editor.tag as? String ?: continue
-            val key = keys[id] ?: continue
-            val deferred = pendingEditors?.getBundle("fields")?.getBundle(key)
-            if (!editor.isEnabled && deferred?.getString("text") == editor.text.toString()) {
+        val pending = pendingEditors?.getBundle("fields")
+        for (item in items) {
+            val key = keys[item.id] ?: continue
+            val deferred = pending?.getBundle(key)?.takeIf { it.getString("text") == item.value }
+            val editor = layer.findViewWithTag<View>(item.id) as? EditText
+            if (editor == null) {
+                if (deferred != null) entries.putBundle(key, deferred)
+                continue
+            }
+            if (deferred != null && deferred.getString("text") == editor.text.toString() &&
+                (!editor.isEnabled || (deferred.getBoolean("focused") && !editor.isFocused && !editor.hasWindowFocus()))) {
                 entries.putBundle(key, deferred)
                 continue
             }
@@ -739,7 +874,7 @@ internal class NativeReverbWindow(
                     ViewCompat.getRootWindowInsets(editor)?.isVisible(WindowInsetsCompat.Type.ime()) == true))
             })
         }
-        if (entries.isEmpty) return pendingEditors
+        if (entries.isEmpty) return null
         return Bundle().apply {
             putString("route", route)
             putBundle("fields", entries)
@@ -767,9 +902,15 @@ internal class NativeReverbWindow(
             }
             val text = editor.text
             if (entry.getString("text") != text.toString()) continue
-            if (entry.getBoolean("focused") && editor.requestFocus() && entry.getBoolean("ime")) {
-                restoreKeyboard = editor
-                editor.post { if (restoreKeyboard === editor) showRestoredKeyboard() }
+            if (entry.getBoolean("focused")) {
+                if (!editor.requestFocus()) {
+                    waiting.putBundle(key, entry)
+                    continue
+                }
+                if (entry.getBoolean("ime")) {
+                    restoreKeyboard = editor
+                    editor.post { if (restoreKeyboard === editor) showRestoredKeyboard() }
+                }
             }
             val start = entry.getInt("start", -1)
             val end = entry.getInt("end", -1)
@@ -780,7 +921,7 @@ internal class NativeReverbWindow(
 
     @Keep
     private fun dispatch(id: String, value: String) {
-        if (started && !closed && !updating && !showingAbout && sheet == null && !anchoredMenu.active) {
+        if (started && !awaitingPage && !closed && !updating && !showingAbout && sheet == null && !anchoredMenu.active) {
             restoreKeyboard = null
             // Fresh input takes precedence over a deferred selection from before stop.
             pendingEditors = null
@@ -789,17 +930,21 @@ internal class NativeReverbWindow(
     }
 
     private fun release() {
+        pendingEditors = snapshotEditors()
+        bufferProjection.unbind()
+        detailBackVisuals.clear()
+        fieldsHost?.let(NativeLibraryRenameField::retire)
         anchoredMenu.close()
         settingsIntrinsicBottom = null
         (scroll as? NativeCatalogScrollView)?.detailReveal?.update(null)
         detachHomeRange()
+        releaseDurationWheel()
         calibrationSlots.clear()
         dropdownSlots.clear()
         catalog.reset()
         pinnedToolbar.clear()
         actionFocus.clear()
         recordingRows.clear()
-        pendingEditors = snapshotEditors()
         validatedEditors.forEach(NativeFieldValidation::release)
         validatedEditors.clear()
         restoreKeyboard = null
@@ -827,7 +972,11 @@ internal class NativeReverbWindow(
         if (closed) return
         release()
         closed = true
+        if (blobBinding.onBufferPose === bufferPose) blobBinding.onBufferPose = null
         activity.savedStateRegistry.unregisterSavedStateProvider(EDITOR_STATE)
+        activity.lifecycle.removeObserver(resumeEditorFocus)
+        renameFocus = null
+        spentRenameFocus = null
         pendingEditors = null
         activity.savedStateRegistry.unregisterSavedStateProvider(NativeAboutBackdrop.KEY)
         host.removeOnLayoutChangeListener(resized)

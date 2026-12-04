@@ -5,6 +5,9 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import kotlin.math.abs
 
+internal fun nativeLibraryDismissEdge(x: Float, width: Int): Boolean =
+    width > 0 && x.isFinite() && (x <= .13f * width || x >= width - .13f * width)
+
 /** Reserve vertical edge pulls on the top-level Library list. Keep toolbar contacts routable
  * while the body recognizer holds an edge pointer; a canceled lift belongs only to its ID. */
 internal open class NativeLibraryPanelViewport(
@@ -58,7 +61,7 @@ internal open class NativeLibraryPanelViewport(
             ownerId = -1
             toolbarId = -1
             reserved = admitsDismiss() && inBody(event.y) &&
-                (event.x <= .13f * width || event.x >= .87f * width) &&
+                nativeLibraryDismissEdge(event.x, width) &&
                 !(catalogThumb && event.x >= width - 18f * density)
             if (reserved) {
                 ownerId = event.getPointerId(0)

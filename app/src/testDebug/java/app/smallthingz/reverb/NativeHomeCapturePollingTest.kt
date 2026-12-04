@@ -20,6 +20,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class],
@@ -34,6 +35,56 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         state(generation, listening, active, oneSeconds, 12345L, 27f, 67890L, true, false, true, retention, exporting)
     }
     private fun ReverbService.reads() = Shadow.extract<HomeClearServiceShadow>(this).reads
+
+    @Test fun repeatedFullIdleSamplesReuseStateAndLocalizeOnlyWhenDeliveryInputsChange() {
+        val recorder = recorder()
+        connect(recorder)
+        val service = Shadow.extract<HomeClearServiceShadow>(recorder)
+        fun deliver(generation: Long, exporting: Boolean = false) =
+            service.reads.last().state(generation, false, ONE_SHOT, 13f, 12345L, 27f, 67890L,
+                true, true, true, RetentionMode.TIME, exporting)
+        fun stateOwner() = ReflectionHelpers.getField<Any>(screen, "lastSnapshot")
+        activity.countHomeStrings = true
+        deliver(1)
+        assertTrue("Initial page must actually resolve Home strings", activity.homeStrings > 0)
+        val initial = stateOwner()
+        repeat(30) {
+            poll()
+            activity.homeStrings = 0
+            deliver(1)
+            assertSame(initial, stateOwner())
+            assertEquals("Duplicate poll localized Home labels", 0, activity.homeStrings)
+        }
+        poll()
+        deliver(2)
+        assertNotSame(initial, stateOwner())
+        assertFalse(item("home.capture.one").enabled)
+        ReflectionHelpers.setField(recorder, "captureStoresAdmitted", true)
+        ReflectionHelpers.setField(recorder, "captureInitializationPending", false)
+        ReflectionHelpers.setField(recorder, "persistenceFailureBlocked", true)
+        assertTrue(recorder.canRetryCaptureConfiguration())
+        poll()
+        deliver(2)
+        assertTrue(item("home.capture.one").enabled)
+        screen.action("home.select.loop", "")
+        poll()
+        deliver(2, exporting = true)
+        assertTrue(item("home.select.loop").checked)
+        assertFalse(item("export.cancel").enabled)
+        service.cancellable = true
+        poll()
+        deliver(2, exporting = true)
+        assertTrue(item("export.cancel").enabled)
+        shadowOf(activity.application).denyPermissions(RECORD_AUDIO)
+        poll()
+        deliver(2, exporting = true)
+        assertNotNull(item("permission.allow"))
+        shadowOf(activity.application).grantPermissions(RECORD_AUDIO)
+        poll()
+        deliver(2, exporting = true)
+        assertTrue(item("home.select.loop").checked)
+        assertTrue(item("export.cancel").enabled)
+    }
 
     @Test fun fullStoppedOneShotAdmitsAuditionAndBufferSwipeWithoutCapture() {
         screen.restoreState(Bundle().apply { putByte("buffer", ONE_SHOT.storageCode) })
@@ -125,8 +176,12 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
             touch(MotionEvent.ACTION_DOWN, 0, 200f)
             touch(MotionEvent.ACTION_MOVE, 10, 80f)
             touch(MotionEvent.ACTION_UP, 20, 80f)
-            assertEquals(listOf("home.select.loop"), actions)
+            assertTrue(item("home.select.one").checked)
+            // Advance through the binding's choreographed settle and its direct Home commit.
+            main.idleFor(400, java.util.concurrent.TimeUnit.MILLISECONDS)
             assertTrue(item("home.select.loop").checked)
+            assertEquals("home.capture.loop", screen.page().items.single { it.kind == "blob" }.id)
+            assertTrue(actions.isEmpty())
             assertEquals(listOf(ONE_SHOT), recorder.snapshotSlots)
         } finally {
             blob.unmount()

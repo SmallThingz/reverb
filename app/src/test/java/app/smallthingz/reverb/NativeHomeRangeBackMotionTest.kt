@@ -106,7 +106,7 @@ class NativeHomeRangeBackMotionTest {
                 events += "begin $id"
                 target.alpha = 1f
                 source
-            }, { events += "cancel $it" }, { id -> events += "commit $id"; true })
+            }, { events += "cancel $it" }, { id -> events += "commit $id"; true }, { error("unexpected nonvisual close") })
             assertTrue(back.start(0f))
             back.progress(.5f)
             back.cancel()
@@ -128,7 +128,7 @@ class NativeHomeRangeBackMotionTest {
             var available: NativeHomeRangeSource? = null
             val events = mutableListOf<String>()
             val back = NativeHomeRangeBack(host, { "draft" to target },
-                { events += "begin $it"; available }, { events += "cancel $it" }, { error("unexpected commit") })
+                { events += "begin $it"; available }, { events += "cancel $it" }, { error("unexpected commit") }, { error("unexpected nonvisual close") })
             assertTrue(back.start(0f))
             available = source.copy(window = Binder())
             assertTrue(back.start(0f))

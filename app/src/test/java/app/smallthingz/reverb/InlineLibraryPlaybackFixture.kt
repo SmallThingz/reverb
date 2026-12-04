@@ -1,0 +1,323 @@
+package app.smallthingz.reverb
+
+import android.animation.ValueAnimator
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.os.Bundle
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.widget.FrameLayout
+import androidx.activity.BackEventCompat
+import java.io.File
+import java.nio.ByteBuffer
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowMediaPlayer
+import org.robolectric.util.ReflectionHelpers.ClassParameter
+
+/** The Activity registers its ordinary Back callback and constructs its actual Library screen.
+ * Supply catalog rows and control media delivery at their IO boundaries. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
+    InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class], instrumentedPackages = [
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+    "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.TimelineAudioPreviewController",
+    "app.smallthingz.reverb.RecordingTrimKt",
+])
+@LooperMode(LooperMode.Mode.PAUSED)
+abstract class InlineLibraryPlaybackFixture {
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+    private lateinit var controller: ActivityController<MainActivity>
+    internal val activity get() = controller.get()
+    internal lateinit var library: NativeLibraryScreen
+    internal val detail: NativeLibraryRange? get() = ReflectionHelpers.getField(library, "range")
+    internal val live get() = RecordingPlayback.state.value
+    private val priorTransport = RecordingPlayback.state.value
+    private val setAnimatorScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+    private var previousScale = 1f
+    private var restorePreference: () -> Unit = {}
+    private lateinit var mount: FrameLayout
+    internal val a = row("A")
+    internal val b = row("B")
+
+    private var catalogRows = listOf(a, b)
+
+    private fun row(name: String) = RecordingEntity("/fixture/$name.wav", "$name.wav", "audio/wav",
+        1, 2000, 32044, "PCM", RecordingStorageType.FILE, "/fixture", "inode-$name")
+
+    @Before fun openLibrary() {
+        val prefs = getRecorderPreferences(app)
+        val prior = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+        restorePreference = { assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, prior).commit()) }
+        assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+        previousScale = ValueAnimator.getDurationScale()
+        setAnimatorScale.invoke(null, 1f)
+        controller = Robolectric.buildActivity(MainActivity::class.java)
+        controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "library")) })
+        library = ReflectionHelpers.callInstanceMethod(activity, "owner", ClassParameter.from(String::class.java, "library"))
+        val catalog: suspend (Context) -> List<RecordingEntity> = { catalogRows }
+        ReflectionHelpers.setField(library, "knownRecordings", catalog)
+        ReflectionHelpers.setField(library, "refreshRecordings", catalog)
+        // Suppress the unrelated background waveform read. All range, seek and trim methods stay real.
+        val detailFactory: (Context, RecordingEntity, String, CoroutineScope, () -> Unit, (Throwable) -> Unit) -> NativeLibraryDetail =
+            { context, row, id, scope, changed, failed ->
+                val inactive = CoroutineScope(scope.coroutineContext + Job().also { it.cancel() })
+                NativeLibraryRange(context, row, id, inactive, changed, failed)
+            }
+        ReflectionHelpers.setField(library, "openDetail", detailFactory)
+        controller.start().resume()
+        ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer").setStarted(false)
+        ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
+        controller.visible().windowFocusChanged(true)
+        mount = FrameLayout(activity)
+        ReflectionHelpers.getField<FrameLayout>(activity, "root").addView(mount)
+        idle()
+        frame()
+        assertEquals("library", activity.nativeScreenRoute())
+    }
+
+    internal fun idle() { shadowOf(Looper.getMainLooper()).idle() }
+
+    internal fun frame() { ReflectionHelpers.getField<Runnable>(activity, "renderFrame").run() }
+
+    internal fun actionId(suffix: String) = library.page().items.single { it.id.endsWith(".$suffix") }.id
+
+    internal fun action(suffix: String, value: String = "") {
+        val item = library.page().items.single { it.id.endsWith(".$suffix") }
+        assertTrue(item.id, item.enabled)
+        library.action(item.id, value)
+        frame()
+    }
+
+    internal fun rowId(row: RecordingEntity) = library.page().items.single {
+        it.label == row.displayName && it.kind == "library-recording"
+    }.id
+
+    internal fun open(row: RecordingEntity): NativeLibraryRange {
+        val id = rowId(row)
+        library.action(id, "")
+        frame()
+        val range = checkNotNull(detail)
+        assertEquals(row, range.row)
+        mount(range)
+        return range
+    }
+
+    internal fun mount(range: NativeLibraryRange) {
+        NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 1000, 64)
+        assertSame(mount, range.view.parent)
+        range.view.layout(0, 0, 1000, 64)
+    }
+
+    internal fun reattach(range: NativeLibraryRange) {
+        mount.removeView(range.view)
+        assertNull(range.view.parent)
+        mount(range)
+        frame()
+        assertSame(range, detail)
+    }
+
+    internal fun touch(range: NativeLibraryRange, action: Int, x: Float) {
+        val now = SystemClock.uptimeMillis()
+        val e = MotionEvent.obtain(now, now, action, x, 20f, 0)
+        try { range.view.dispatchTouchEvent(e) } finally { e.recycle() }
+    }
+
+    internal fun publish(state: RecordingPlaybackState) {
+        // Feed the real process-wide transport. A detached, idle cursor has no service-owned MediaPlayer.
+        val publisher = RecordingPlaybackService()
+        RecordingPlayback.attach(publisher)
+        try { RecordingPlayback.publish(publisher, state) } finally { RecordingPlayback.detach(publisher) }
+        idle()
+    }
+
+    internal fun retained(row: RecordingEntity, position: Int, generation: Long = 7) =
+        RecordingPlaybackState(recording = row, positionMillis = position, durationMillis = 2000, generation = generation)
+
+    internal fun nextIntent(): Intent? {
+        val shadow = shadowOf(app)
+        while (true) {
+            val intent = shadow.nextStartedService ?: return null
+            if (intent.component?.className == RecordingPlaybackService::class.java.name) return intent
+        }
+    }
+
+    internal fun takeStart(intent: Intent) =
+        RecordingPlayback.takeStart(intent.getLongExtra(RecordingPlaybackService.EXTRA_REQUEST, -1L))
+
+    internal fun expectStart(row: RecordingEntity): RecordingPlayback.Start {
+        val start = checkNotNull(takeStart(checkNotNull(nextIntent()) { "Expected a playback launch for ${row.id}" }))
+        assertEquals(row, start.recording)
+        return start
+    }
+
+    internal fun noStart() {
+        assertNull("Unexpected playback service launch", nextIntent())
+        assertFalse(RecordingPlayback.hasPendingStart())
+    }
+
+    /** Keep the service's registered MediaPlayer listeners and seek queue; delay only Android's callbacks. */
+    internal fun withPlayer(exercise: (RecordingEntity, NativeLibraryRange, ShadowMediaPlayer, InlinePlaybackSeekQueue) -> Unit) {
+        val file = File.createTempFile("inline-authority-", ".wav", app.cacheDir)
+        val controller = Robolectric.buildService(RecordingPlaybackService::class.java)
+        val service = controller.get()
+        val job = checkNotNull(ReflectionHelpers.getField<CoroutineScope>(service, "scope").coroutineContext[Job])
+        var recording: RecordingEntity? = null
+        try {
+            val samples = ByteArray(32_000) // 2 s of 8 kHz mono PCM16
+            file.outputStream().use { out ->
+                out.write(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, samples.size.toLong()))
+                out.write(samples)
+            }
+            PlaybackSessionOsShadow.targetPath = file.absolutePath
+            val row = a.copy(id = file.absolutePath, directoryId = checkNotNull(file.parent),
+                sizeBytes = file.length(), fileIdentity = resolveFileIdentity(file))
+            recording = row
+            assertTrue(row.fileIdentity.isNotBlank())
+            catalogRows = listOf(row, b)
+            library.stop()
+            library.start()
+            idle()
+            ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(2000, 120_000) }
+            shadowOf(app.getSystemService(AudioManager::class.java))
+                .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            controller.create()
+            val range = open(row)
+            controller.withIntent(checkNotNull(nextIntent())).startCommand(0, 1)
+            val deadline = HostTestDeadline(8000)
+            fun player(): MediaPlayer? = ReflectionHelpers.getField(service, "player")
+            while (player() == null && deadline.hasTimeLeft()) { idle(); Thread.sleep(5) }
+            val media = Shadow.extract<ShadowMediaPlayer>(checkNotNull(player()) { "No registered service MediaPlayer" })
+            assertTrue(live.wantsPlayback)
+            assertFalse(live.prepared || live.playing || media.isReallyPlaying)
+            media.setSeekDelay(-1)
+            media.invokePreparedListener()
+            idle()
+            assertTrue(live.playing && media.isReallyPlaying)
+            val ownership = ReflectionHelpers.getField<RecordingPlaybackOwnership>(service, "ownership")
+            exercise(row, range, media, ownership.seeks)
+        } finally {
+            recording?.let(RecordingPlayback::stop)
+            controller.destroy()
+            val deadline = HostTestDeadline(8000)
+            while (!job.isCompleted && deadline.hasTimeLeft()) { idle(); Thread.sleep(5) }
+            check(job.isCompleted) { "Playback worker still owns its source" }
+            PlaybackSessionOsShadow.targetPath = ""
+            ShadowMediaPlayer.resetStaticState()
+            check(file.delete())
+        }
+    }
+
+    internal fun gesture(progress: Float) {
+        val dispatcher = activity.onBackPressedDispatcher
+        dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, progress, BackEventCompat.EDGE_LEFT))
+    }
+
+    internal fun press() { activity.onBackPressedDispatcher.onBackPressed() }
+
+    internal fun backAnimator(): ValueAnimator {
+        val back = checkNotNull(ReflectionHelpers.getField<NativeLibraryDetailBack<NativeLibraryDetailBackTarget>?>(
+            activity, "libraryDetailBack"))
+        return checkNotNull(ReflectionHelpers.getField<ValueAnimator?>(back, "animator")) {
+            "Activity did not establish the Library detail animator"
+        }
+    }
+
+    @After fun closeLibrary() {
+        try {
+            InlineTrimWriterShadow.complete()
+            if (::controller.isInitialized) controller.pause().stop().destroy()
+        } finally {
+            InlineRecordingPreviewShadow.reset()
+            try {
+                RecordingPlayback.stop(a)
+                RecordingPlayback.stop(b)
+                publish(priorTransport)
+            } finally {
+                setAnimatorScale.invoke(null, previousScale)
+                restorePreference()
+            }
+        }
+    }
+}
+
+/** A Choreographer frame may draw the physically reattached range while the page renderer is headless. */
+@Implements(className = "app.smallthingz.reverb.RangeLayers", isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+internal class InlineRangeLayersShadow {
+    @Implementation fun body(handle: Long, width: Int, height: Int, density: Float, ink: Int, accent: Int): ByteBuffer? = null
+    @Implementation fun releaseBody(handle: Long) {}
+}
+
+@Implements(TimelineAudioPreviewController::class, isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+internal class InlineRecordingPreviewShadow {
+    data class Preparation(val row: RecordingEntity, val ready: (Int) -> Unit, val failed: (Throwable) -> Unit)
+    data class Preview(val row: RecordingEntity, val from: Int, val until: Int, val progress: (PreviewPlaybackSample) -> Unit,
+        val finished: () -> Unit, val failed: (Throwable) -> Unit)
+
+    @Implementation fun prepareRecording(context: Context, recording: RecordingEntity, onPrepared: (Int) -> Unit,
+        onError: (Throwable) -> Unit, onSourceCloseFailure: (Throwable) -> Unit) {
+        preparations += Preparation(recording, onPrepared, onError)
+    }
+
+    @Implementation fun playRecording(context: Context, recording: RecordingEntity, fromMillis: Int, untilMillis: Int,
+        onProgress: (PreviewPlaybackSample) -> Unit, onStarted: () -> Unit, onFinished: () -> Unit,
+        onError: (Throwable) -> Unit): Boolean {
+        previews += Preview(recording, fromMillis, untilMillis, onProgress, onFinished, onError)
+        onStarted()
+        return true
+    }
+
+    companion object {
+        val preparations = mutableListOf<Preparation>()
+        val previews = mutableListOf<Preview>()
+        fun reset() { preparations.clear(); previews.clear() }
+    }
+}
+
+// Hold the actual accepted screen commit at its output writer, without writing a recording.
+@Implements(className = "app.smallthingz.reverb.RecordingTrimKt", isInAndroidSdk = false)
+internal class InlineTrimWriterShadow {
+    companion object {
+        var pending: Continuation<RecordingEntity>? = null
+        private var result: RecordingEntity? = null
+        @JvmStatic @Implementation fun saveTrimmedRecordingCopy(context: Context, row: RecordingEntity,
+            start: Int, end: Int, continuation: Continuation<RecordingEntity>): Any {
+            check(pending == null && end > start)
+            pending = continuation
+            result = row.copy(id = row.id + ".trim", displayName = "trim.wav")
+            return COROUTINE_SUSPENDED
+        }
+        fun complete() {
+            val continuation = pending ?: return
+            pending = null
+            continuation.resume(checkNotNull(result))
+            result = null
+        }
+    }
+}

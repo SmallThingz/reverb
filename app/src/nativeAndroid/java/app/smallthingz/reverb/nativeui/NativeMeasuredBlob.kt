@@ -32,6 +32,21 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
     private var downX = 0f
     private var downY = 0f
     private var dragging = false
+    private var lastDragX = 0f
+    var onBufferDragStart: (() -> Unit)? = null
+    var onBufferDragDelta: ((Float) -> Unit)? = null
+    var onBufferDragFinish: ((cancelled: Boolean) -> Unit)? = null
+    private val flipCamera = Camera()
+    private var flipDegrees = 0f
+    private var depthScale = 1f
+
+    fun setBufferPose(degrees: Float, scale: Float) {
+        if (degrees == flipDegrees && scale == depthScale) return
+        flipDegrees = degrees
+        depthScale = scale
+        invalidate()
+    }
+
     var onSeek: ((Float) -> Unit)? = null
 
     private var auditioning = false
@@ -164,6 +179,15 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         lastSize = size
         canvas.save()
         canvas.translate(paddingLeft + w * .5f, paddingTop + h * .5f)
+        if (flipDegrees != 0f || depthScale != 1f) {
+            val metrics = resources.displayMetrics
+            flipCamera.save()
+            flipCamera.setLocation(0f, 0f, -24f * metrics.density)
+            flipCamera.rotateY(-flipDegrees)
+            flipCamera.applyToCanvas(canvas)
+            flipCamera.restore()
+            canvas.scale(1f, depthScale)
+        }
         canvas.drawPath(path, paint)
         canvas.restore()
     }
@@ -175,12 +199,16 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
 
     override fun performClick(): Boolean = isEnabled && isClickable && super.performClick()
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    override fun onTouchEvent(event: MotionEvent): Boolean = handleGesture(event, blobContact = true)
+
+    fun onSwipeSurfaceTouch(event: MotionEvent): Boolean = handleGesture(event, blobContact = false)
+
+    private fun handleGesture(event: MotionEvent, blobContact: Boolean): Boolean {
         if (!isEnabled) {
             cancelGesture()
             return false
         }
-        if (onSeek == null && onSeekRelease == null && onAudition == null) return super.onTouchEvent(event)
+        if (onSeek == null && onSeekRelease == null && onBufferDragStart == null && onAudition == null) return super.onTouchEvent(event)
         if (event.flags and MotionEvent.FLAG_CANCELED != 0) {
             cancelGesture()
             return true
@@ -191,7 +219,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 if (mouse && event.buttonState != MotionEvent.BUTTON_PRIMARY) return false
                 pointer = event.getPointerId(0)
-                isPressed = isClickable
+                isPressed = blobContact && isClickable
                 downX = event.x
                 downY = event.y
                 dragging = false
@@ -208,22 +236,31 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
                     return true
                 }
                 if (!dragging && dx > slop && dx >= dy) {
-                    auditioning = onAudition != null && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
+                    auditioning = blobContact && onAudition != null && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
                     isPressed = false
                     dragging = true
+                    if (!auditioning) {
+                        lastDragX = downX + if (x > downX) slop else -slop
+                        onBufferDragStart?.invoke()
+                    }
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 if (dragging) {
                     if (auditioning) {
                         if (event.actionMasked == MotionEvent.ACTION_MOVE) onAudition?.invoke(fraction(x), event.eventTime)
-                    } else onSeek?.invoke(fraction(x))
+                    } else {
+                        val amount = x - lastDragX
+                        lastDragX = x
+                        if (amount != 0f) onBufferDragDelta?.invoke(amount)
+                        onSeek?.invoke(fraction(x))
+                    }
                 }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     val commit = dragging && !auditioning
                     val tap = !dragging && dx <= slop && dy <= slop
-                    cancelGesture()
+                    finishGesture(cancelled = false)
                     if (commit) onSeekRelease?.invoke(fraction(downX), fraction(x))
-                    else if (tap && isClickable) performClick()
+                    else if (blobContact && tap && isClickable) performClick()
                 }
             }
             MotionEvent.ACTION_BUTTON_PRESS -> if (event.actionButton != MotionEvent.BUTTON_PRIMARY) cancelGesture()
@@ -233,12 +270,16 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         return true
     }
 
-    fun cancelGesture() {
+    fun cancelGesture() = finishGesture(cancelled = true)
+
+    private fun finishGesture(cancelled: Boolean) {
         isPressed = false
         pointer = -1
+        val wasSwiping = dragging && !auditioning
         if (auditioning) onAuditionEnd?.invoke()
         auditioning = false
         if (dragging) parent?.requestDisallowInterceptTouchEvent(false)
         dragging = false
+        if (wasSwiping) onBufferDragFinish?.invoke(cancelled)
     }
 }

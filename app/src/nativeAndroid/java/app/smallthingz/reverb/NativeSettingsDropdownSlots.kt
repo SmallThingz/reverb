@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.TextView
 import org.smallthingz.ui.ChoiceRow
@@ -29,6 +30,15 @@ internal class NativeSettingsDropdownSlots(private val dispatch: (String, String
     private class Slot(val face: ChoiceRow, val style: ChoiceStyle, var item: NativeItem)
     private val slots = mutableMapOf<String, Slot>()
     private var popup: NativeSettingsDropdownWindow? = null
+    private val openOptions = object : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(host, info)
+            if (host.isEnabled && host.isClickable) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
+                    host.resources.getString(R.string.open_options)))
+            }
+        }
+    }
 
     fun bind(layer: FrameLayout, item: NativeItem, bounds: IntArray, offset: Int) {
         val model = item.dropdown ?: return
@@ -38,6 +48,7 @@ internal class NativeSettingsDropdownSlots(private val dispatch: (String, String
             Slot(face, style, item).also { created ->
                 face.tag = item.id
                 face.setOnClickListener { open(created) }
+                face.accessibilityDelegate = openOptions
                 face.surface(false, false, popup = false)
                 layer.addView(face)
             }

@@ -4,8 +4,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import android.app.Application
+import android.view.KeyEvent
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
-class RangePositiveDurationTest {
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+class RangePositiveDurationTest : HomeEndpointFixture() {
     private val longDuration = 1_123_200f
 
     private fun assertPositive(values: RangeEditValues, duration: Float) {
@@ -25,21 +33,20 @@ class RangePositiveDurationTest {
             longDuration,
             31_536_000f,
         )) {
-            for (target in RangeEditTarget.values()) {
-                val limits = requireNotNull(rangeEndpointLimits(duration, target))
-                var values = RangeEditValues(0f, duration)
-                val gesture = RangeInputGesture({ true }, { RangeDurationWheelInteraction() }, {})
-                assertTrue(runRangeEndpointAction(
-                    values, duration, target, limits.endInclusive.toDouble(), gesture, {},
-                    { values = it.values },
-                ))
-                assertPositive(values, duration)
-                val selected = if (target == RangeEditTarget.START) values.startSeconds else values.endSeconds
-                assertEquals(limits.endInclusive, selected, 0f)
+            openRange(duration.toDouble())
+            for (end in listOf(false, true)) {
+                setValues(0f, duration)
+                select(end)
+                val last = if (end) duration else minOf(duration - .05f, Math.nextDown(duration))
+                assertEquals(last, marker.createAccessibilityNodeInfo().rangeInfo.max, 0f)
+                assertTrue(key(KeyEvent.KEYCODE_MOVE_END))
+                assertPositive(values(), duration)
+                assertEquals(last, endpoint(end).toFloat(), 0f)
             }
-            assertPositive(adjustRangeEditTarget(
-                RangeEditValues(0f, duration), RangeEditTarget.START, duration, duration,
-            ).values, duration)
+            select(false)
+            assertTrue(moveTo(duration))
+            assertPositive(values(), duration)
+            assertTrue(screen.back())
         }
     }
 
@@ -47,98 +54,117 @@ class RangePositiveDurationTest {
     fun cornerPushingPreservesTheRequestedEndpointWhenItsNeighbourExists() {
         val point = longDuration
         val duration = point + 10f
-        val movedStart = adjustRangeEditTarget(
-            RangeEditValues(point - 1f, point), RangeEditTarget.START, point, duration,
-        ).values
-        assertEquals(RangeEditValues(point, java.lang.Math.nextUp(point)), movedStart)
-        val movedEnd = adjustRangeEditTarget(
-            RangeEditValues(point, point + 1f), RangeEditTarget.END, point, duration,
-        ).values
-        assertEquals(RangeEditValues(java.lang.Math.nextDown(point), point), movedEnd)
-        assertPositive(movedStart, duration)
-        assertPositive(movedEnd, duration)
+        openRange(duration.toDouble())
+        setValues(point - 1f, point)
+        select(false)
+        assertTrue(moveTo(point))
+        assertEquals(RangeEditValues(point, Math.nextUp(point)), values())
+        assertPositive(values(), duration)
+        setValues(point, point + 1f)
+        select(true)
+        assertTrue(moveTo(point))
+        assertEquals(RangeEditValues(Math.nextDown(point), point), values())
+        assertPositive(values(), duration)
     }
 
     @Test
     fun zeroAndNegativeDurationRequestsKeepTheOppositeBoundaryAtLongOffsets() {
-        val original = RangeEditValues(longDuration - 1f, longDuration)
-        for (requested in listOf(0f, -1f, Float.MIN_VALUE, 0.05f)) {
-            val startEdit = resizeRangeSelectionDuration(
-                original, RangeEditTarget.START, requested, longDuration,
-            ).values
-            assertEquals(RangeEditValues(java.lang.Math.nextDown(original.endSeconds), original.endSeconds), startEdit)
-            val endEdit = resizeRangeSelectionDuration(
-                original, RangeEditTarget.END, requested, longDuration,
-            ).values
-            assertEquals(RangeEditValues(original.startSeconds, java.lang.Math.nextUp(original.startSeconds)), endEdit)
-            assertPositive(startEdit, longDuration)
-            assertPositive(endEdit, longDuration)
+        openRange(longDuration.toDouble())
+        val start = longDuration - 1f
+        for (requested in listOf(0f, -1f, Float.MIN_VALUE, .05f)) {
+            for (end in listOf(false, true)) {
+                setValues(start, longDuration)
+                select(end)
+                resize(requested.toDouble())
+                val expected = if (end) RangeEditValues(start, Math.nextUp(start))
+                    else RangeEditValues(Math.nextDown(longDuration), longDuration)
+                assertEquals(expected, values())
+                assertPositive(values(), longDuration)
+            }
         }
     }
 
     @Test
     fun discreteDurationActionRetainsItsPinnedTargetAndPositiveExactCap() {
-        val original = RangeEditValues(longDuration - 1f, longDuration)
-        for (target in RangeEditTarget.values()) {
-            var owner = RangeDurationWheelInteraction()
-            var values = original
-            val maximum = rangeSelectionDurationWheelLimitSeconds(original, target, longDuration, 0.125)
-            assertTrue(runRangeDurationAction(
-                0.0, maximum, true,
-                { owner = owner.begin(target) },
-                { requested ->
-                    val active = requireNotNull(owner.commitTarget())
-                    val resized = resizeRangeSelectionDuration(values, active, requested, longDuration).values
-                    values = boundRangeDurationActionValues(resized, active, maximum)
-                },
-                { owner = owner.end() },
-            ))
-            assertFalse(owner.active)
-            assertPositive(values, longDuration)
-            assertTrue(rangeExportSelectionWithinLimit(
-                rangeSelectionDurationExactSeconds(values.startSeconds, values.endSeconds), maximum,
-            ))
-            if (target == RangeEditTarget.START) assertEquals(original.endSeconds, values.endSeconds, 0f)
-            else assertEquals(original.startSeconds, values.startSeconds, 0f)
+        openRange(longDuration.toDouble())
+        for (end in listOf(false, true)) {
+            val start = longDuration - 1f
+            setValues(start, longDuration)
+            select(end)
+            val bounds = NativeHomeDurationBounds(longDuration.toDouble(), start, longDuration, end, .125)
+            val expected = requireNotNull(bounds.resizedEndpoint(0.0))
+            val edit = requireNotNull(requireNotNull(wheel()).begin())
+            select(!end)
+            edit.finish(0.0)
+            assertEquals(expected, endpoint(end), 0.0)
+            assertPositive(values(), longDuration)
+            assertTrue(rangeExportSelectionWithinLimit(endpoint(true) - endpoint(false), bounds.maximum))
+            assertEquals(if (end) start else longDuration, endpoint(!end).toFloat(), 0f)
+            requireNotNull(requireNotNull(wheel()).begin()).finish(null)
         }
     }
 
     @Test
     fun anAlreadyCollapsedSelectionIsNormalizedByEitherEditPath() {
         val duration = longDuration + 10f
+        openRange(duration.toDouble())
         for (point in listOf(0f, longDuration, duration)) {
-            for (target in RangeEditTarget.values()) {
-                val collapsed = RangeEditValues(point, point)
-                assertPositive(adjustRangeEditTarget(collapsed, target, point, duration).values, duration)
-                assertPositive(resizeRangeSelectionDuration(collapsed, target, 0f, duration).values, duration)
+            for (end in listOf(false, true)) {
+                setValues(0f, duration)
+                setValues(point, point)
+                select(end)
+                assertFalse(screen.page().items.single { it.id == "range.submit" }.enabled)
+                assertTrue(wheel() == null)
+                resize(0.0)
+                assertEquals(RangeEditValues(point, point), values())
+                assertTrue(moveTo(point))
+                assertPositive(values(), duration)
+                assertEquals(endpoint(true) - endpoint(false), requireNotNull(wheel()).seconds, 0.0)
+
+                // At the two terminal corners a positive selection requires moving the opposite
+                // boundary. Check the pair published by Home before exercising its valid wheel.
+                if (!end && point == 0f) assertEquals(RangeEditValues(0f, .05f), values())
+                if (end && point == duration) assertEquals(RangeEditValues(Math.nextDown(duration), duration), values())
+                select(end)
+                val fixed = endpoint(!end)
+                resize(0.0)
+                assertEquals(fixed, endpoint(!end), 0.0)
+                assertPositive(values(), duration)
             }
         }
     }
 
     @Test
     fun longTimelineDoesNotIncreaseTheGapNearItsOrigin() {
-        assertEquals(RangeEditValues(1f, 1.05f), adjustRangeEditTarget(
-            RangeEditValues(0f, 0.05f), RangeEditTarget.START, 1f, longDuration,
-        ).values)
-        assertEquals(RangeEditValues(1f, 1.05f), resizeRangeSelectionDuration(
-            RangeEditValues(1f, 2f), RangeEditTarget.END, 0f, longDuration,
-        ).values)
-        assertEquals(RangeEditValues(0f, 0.05f), resizeRangeSelectionDuration(
-            RangeEditValues(0f, 0.05f), RangeEditTarget.START, -1f, longDuration,
-        ).values)
+        openRange(longDuration.toDouble())
+        setValues(0f, .05f)
+        select(false)
+        assertTrue(moveTo(1f))
+        assertEquals(RangeEditValues(1f, 1.05f), values())
+        setValues(1f, 2f)
+        resize(0.0)
+        assertEquals(RangeEditValues(1f, 1.05f), values())
+        setValues(0f, .05f)
+        select(false)
+        resize(-1.0)
+        assertEquals(RangeEditValues(0f, .05f), values())
     }
 
     @Test
     fun minusculePositiveSourcesRemainSelectableAndExportable() {
-        for (duration in listOf(Float.MIN_VALUE, java.lang.Math.nextUp(Float.MIN_VALUE), 1e-30f, 0.02f)) {
+        for (duration in listOf(Float.MIN_VALUE, Math.nextUp(Float.MIN_VALUE), 1e-30f, .02f)) {
+            openRange(duration.toDouble())
             val full = RangeEditValues(0f, duration)
-            for (target in RangeEditTarget.values()) {
-                assertEquals(full, adjustRangeEditTarget(full, target, duration, duration).values)
-                assertEquals(full, resizeRangeSelectionDuration(full, target, 0f, duration).values)
+            for (end in listOf(false, true)) {
+                select(end)
+                assertTrue(moveTo(duration))
+                assertEquals(full, values())
+                resize(0.0)
+                assertEquals(full, values())
+                assertTrue(screen.page().items.single { it.id == "range.submit" }.enabled)
             }
-            assertTrue(rangeExportSelectionWithinLimit(
-                rangeSelectionDurationExactSeconds(full.startSeconds, full.endSeconds), duration.toDouble(),
-            ))
+            assertTrue(rangeExportSelectionWithinLimit(endpoint(true) - endpoint(false), duration.toDouble()))
+            assertTrue(screen.back())
         }
     }
 

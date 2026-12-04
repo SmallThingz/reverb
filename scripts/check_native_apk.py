@@ -59,10 +59,12 @@ RENDERER_LIB = 'libreverb_ui.so'
 MOVE_LIB = 'libreverb_file_move.so'
 SURFACE_LIB = 'libsmallthingz_ui_jni.so'
 
+DURATION_WHEEL = APP + 'NativeHomeDurationWheel;'
 ANCHORED_MENU = APP + 'NativeAnchoredMenu;'
 TYPOGRAPHY = APP + 'nativeui/ReverbAndroidTypography;'
 
 EXPORTED = {
+    DURATION_WHEEL: {'readFaces': '(DDIII[I)V'},
     ANCHORED_MENU: {'mountAction': f'(Landroid/widget/LinearLayout;{STRING}Z{CLICK}){BUTTON}'},
     TYPOGRAPHY: {'convert': '(FFFZ)F'},
     WINDOW: WINDOW_METHODS,
@@ -92,7 +94,9 @@ EXPORTED = {
 
 # Rust resolves these managed constructors and members by name or passes an
 # instance to Android through a framework callback interface.
+RENAME_FIELD = APP + 'NativeLibraryRenameField;'
 MANAGED = {
+    RENAME_FIELD: {'measureParts': f'({FRAME}I)J'},
     WINDOW: {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}ZI)V',
              'bindActionKeys': f'({VIEW}{STRING})V'},
     ABOUT: {'onClick': f'({VIEW})V'},
@@ -110,13 +114,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
+FIND_CLASSES = {RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -124,7 +128,12 @@ CAPTURE = '55e14998'
 STATIC_SHIM_CAPTURE = '65db9dcc'
 LINKED_SHIM_CAPTURE = 'bde0eb48d8fdd340a6f640eb9993c48e554ea2b0'
 LINKED_SHIM_TREE = 'bbc1e808e7b118e9aa106950ec7220231c8e13a7'
-LINKED_CONTRACTS = ('current', LINKED_SHIM_CAPTURE, LINKED_SHIM_CAPTURE[:8])
+MENU_CAPTURE = '8f4e53430518af198679f7b6e061afd18c6e499e'
+MENU_TREE = 'a09fd2dc541c2f906ac2d19ded2ccda21b643b28'
+CAPTURE_IDENTITIES = {alias: (sha, tree)
+                      for sha, tree in ((LINKED_SHIM_CAPTURE, LINKED_SHIM_TREE), (MENU_CAPTURE, MENU_TREE))
+                      for alias in (sha, sha[:8])}
+LINKED_CONTRACTS = ('current', *CAPTURE_IDENTITIES)
 SURFACE_C_API = {'stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink'}
 SURFACE_JNI_PREFIX = 'Java_org_smallthingz_ui_NativeSurfaceMaterial_'
 BLOB = APP + 'nativeui/NativeMeasuredBlob;'
@@ -133,13 +142,18 @@ BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
+    managed = MANAGED.copy()
+    del managed[RENAME_FIELD]
     exported = EXPORTED.copy()
+    del exported[DURATION_WHEEL]
+    if contract in (MENU_CAPTURE, MENU_CAPTURE[:8]):
+        return exported, managed
     del exported[TYPOGRAPHY]
     del exported[ANCHORED_MENU]
     exported[WINDOW] = WINDOW_METHODS | {'nativePresent': '(J[BIIFZZF)[I'}
     if contract in LINKED_CONTRACTS:
-        return exported, MANAGED
-    captured_managed = MANAGED | {SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'}}
+        return exported, managed
+    captured_managed = managed | {SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'}}
     if contract == STATIC_SHIM_CAPTURE:
         return exported, captured_managed
     require(contract == CAPTURE, f'unknown JNI contract {contract}')
@@ -156,8 +170,9 @@ def contract_tables(contract):
 
 def lookup_literals(contract='current'):
     _, managed = contract_tables(contract)
-    literals = {owner[1:-1] for owner in FIND_CLASSES}
-    for owner in FIND_CLASSES | {WINDOW, LISTENER, WATCHER}:
+    find_classes = FIND_CLASSES & managed.keys()
+    literals = {owner[1:-1] for owner in find_classes}
+    for owner in find_classes | {WINDOW, LISTENER, WATCHER}:
         for name, signature in managed[owner].items():
             if name in ('cancel', 'onClick', 'afterTextChanged'):
                 continue  # Framework dispatch, not a Rust method lookup.
@@ -542,8 +557,9 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
                     require(status == 0, f'{name}: {errors.read().decode(errors="replace").strip()}')
         check_dex(dumps(), contract)
         if named_capture:
+            sha, tree = CAPTURE_IDENTITIES[contract]
             for abi, libraries in fingerprints.items():
-                print(json.dumps(dict(contract=LINKED_SHIM_CAPTURE, tree=LINKED_SHIM_TREE,
+                print(json.dumps(dict(contract=sha, tree=tree,
                                       abi=abi, matched_stripped_sha256=libraries), sort_keys=True))
 
 

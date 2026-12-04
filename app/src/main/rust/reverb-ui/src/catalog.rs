@@ -32,7 +32,8 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn layout(&mut self, page: &Page, scene: &mut Scene) -> Result<()> {
+    pub fn layout(&mut self, page: &Page, scene: &mut Scene,
+        mut measure_rename: impl FnMut(i32) -> Result<(i32, i32)>) -> Result<()> {
         let mut preamble = Page { route: page.route.clone(), title: page.title.clone(), items: Vec::new() };
         let mut indices = Vec::new();
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -61,9 +62,29 @@ impl Catalog {
         let mut corrections = BTreeMap::new();
         for (slot, children) in groups {
             let keys = children.iter().map(|&i| (page.items[i].id.as_str(), page.items[i].kind.as_str()));
-            let (rects, end) = library::layout(keys, anchor.left, anchor.right, 0, scene.density);
+            let (mut rects, end) = library::layout(keys, anchor.left, anchor.right, 0, scene.density);
             if rects.len() != children.len() { return Err(WindowError::Invalid("Incomplete Library row layout")); }
-            let extent = scaled(end);
+            // The rename outline and support are one measured Android field. Keep both
+            // rectangles for reveal, and carry their actual extent into subsequent slots.
+            let mut delta = 0;
+            let mut support = None;
+            for (&index, rect) in children.iter().zip(&mut rects) {
+                let item = &page.items[index];
+                let old_bottom = scaled(rect.bottom);
+                rect.top = scaled(rect.top) + delta;
+                rect.bottom = old_bottom + delta;
+                if item.rename_editor() {
+                    let (outline, message) = measure_rename(rect.right - rect.left)?;
+                    rect.bottom = rect.top + outline;
+                    support = Some((rect.bottom, message));
+                } else if item.rename_support() {
+                    let (top, height) = support.take().ok_or(WindowError::Invalid("Missing rename field"))?;
+                    rect.top = top;
+                    rect.bottom = top + height;
+                }
+                delta = rect.bottom - old_bottom;
+            }
+            let extent = scaled(end) + delta;
             if extent != nominal(self.kinds[slot]) { corrections.insert(slot, extent); }
             measured.push((slot, children, rects));
         }
@@ -85,7 +106,7 @@ impl Catalog {
             let top = self.starts[slot];
             for (index, rect) in children.into_iter().zip(rects) {
                 let (l, r) = if scene.rtl { (scene.width - rect.right, scene.width - rect.left) } else { (rect.left, rect.right) };
-                scene.placements.push((index, IRect::new(l, top + scaled(rect.top), r, top + scaled(rect.bottom))));
+                scene.placements.push((index, IRect::new(l, top + rect.top, r, top + rect.bottom)));
             }
         }
         Ok(())

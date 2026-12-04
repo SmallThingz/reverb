@@ -27,6 +27,14 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    pub(crate) fn rename_editor(&self) -> bool {
+        self.kind == "edit" && self.id.ends_with(".name-edit")
+    }
+
+    pub(crate) fn rename_support(&self) -> bool {
+        self.kind == "text" && self.id.ends_with(".name-error")
+    }
+
     fn recording(&self) -> bool {
         matches!(self.kind.as_str(), "library-recording" | "library-recording-selected")
     }
@@ -205,7 +213,12 @@ mod android {
             if width < 1 || height < 1 || !density.is_finite() || density <= 0. || !font_scale.is_finite() || font_scale <= 0. { return Err(WindowError::Invalid("Invalid window metrics")); }
             let mut scene = Scene { width, height, density, dark, rtl, font_scale, title_bounds: None, placements: Vec::new() };
             let intrinsic_bottom = if let Some(catalog) = &mut self.catalog {
-                catalog.layout(&self.page, &mut scene)?;
+                catalog.layout(&self.page, &mut scene, |width| {
+                    let parts = env.call_static_method(jni_str!("app/smallthingz/reverb/NativeLibraryRenameField"),
+                        jni_str!("measureParts"), jni_sig!("(Landroid/widget/FrameLayout;I)J"),
+                        &[JValue::Object(self.fields_host.as_obj()), width.into()])?.j()?;
+                    Ok(((parts >> 32) as i32, parts as i32))
+                })?;
                 None
             } else { crate::scenes::layout_with_geometry(&self.page, &mut scene, settings_geometry) };
             // Decorative frames precede controls in native-ui's declared child order.
@@ -269,17 +282,22 @@ mod android {
                     geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                 }
                 if item.recording() { rows.push((index, bounds)); continue; }
+                if self.catalog.is_some() && (item.rename_editor() || item.rename_support()) { continue; }
                 let content = match item.kind.as_str() {
                     "settings-curve" | "settings-calibration" | "settings-dropdown" => continue,
-                    "library-range" if self.page.route == "home" => {
-                        // The live Android window places the draft's view. Preview passes only
-                        // compute these bounds and must never reparent a live timeline.
+                    "library-range" | "home-duration" if self.page.route == "home" => {
+                        // Home owns these controls per draft. Preview uses their geometry
+                        // without mounting a second timeline or duration wheel.
                         geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                         continue;
                     }
                     "library-range" => { ranges.push((index, bounds)); continue; }
                     "edit" => { editors.push((index, bounds)); continue; }
                     "blob" => {
+                        if self.page.route == "home" {
+                            let swipe = crate::home::swipe_bounds(width, height, density);
+                            geometry.extend([-3, swipe.left, swipe.top, swipe.right, swipe.bottom]);
+                        }
                         geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                         continue;
                     }
@@ -313,6 +331,13 @@ mod android {
             for (slot, (kind, checked, enabled, readout, item)) in styles.into_iter().enumerate() {
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
                     let child = child_at(env, &controls, slot)?;
+                    if matches!(self.page.route.as_str(), "library" | "home") {
+                        let tag = match item {
+                            Some(item) => JObject::from(env.new_string(&item.id)?),
+                            None => JObject::null(),
+                        };
+                        env.call_method(&child, jni_str!("setTag"), jni_sig!("(Ljava/lang/Object;)V"), &[(&tag).into()])?;
+                    }
                     crate::appearance::style_control(env, &child, theme, kind, checked, enabled, density, dialog)?;
                     if matches!(kind, "title" | "heading" | "text") {
                         let inset = if self.page.route == "settings" && item.is_some_and(|i| i.id == "directory") {
@@ -440,6 +465,38 @@ mod android {
 }
 
 #[cfg(test)]
+mod home_range_geometry_tests {
+    use super::{Item, Page, Scene};
+
+    #[test]
+    fn preparing_preserves_waveform_and_footer_bounds_when_the_draft_arrives() {
+        let loading = [("range.heading", "heading"), ("range.preparing", "text"),
+            ("draft.cancel", "button"), ("range.submit", "button")];
+        let ready = [("range.heading", "heading"), ("range.duration", "home-duration"),
+            ("draft-opaque-id", "library-range"), ("range.start", "edit"), ("range.end", "edit"),
+            ("range.preview", "button"), ("draft.cancel", "button"), ("range.submit", "button")];
+        for (width, height, rtl, scale) in [(220, 300, false, 1.4), (520, 1100, true, 1.)] {
+            let layout = |items: &[(&str, &str)]| {
+                let page = Page { route: "home".into(), title: "Export".into(),
+                    items: items.iter().map(|&(id, kind)| Item {
+                        id: id.into(), kind: kind.into(), ..Item::default()
+                    }).collect() };
+                let mut scene = Scene { width, height, rtl, density: 1., font_scale: scale, dark: false,
+                    title_bounds: None, placements: Vec::new() };
+                crate::scenes::layout(&page, &mut scene);
+                scene.placements.into_iter().map(|(_, bounds)| bounds).collect::<Vec<_>>()
+            };
+            let pending = layout(&loading);
+            let mounted = layout(&ready);
+            assert_eq!(pending.len(), loading.len());
+            assert_eq!(mounted[1].bottom - mounted[1].top, 160);
+            assert_eq!(pending[1], mounted[2]);
+            assert_eq!(&pending[2..], &mounted[6..]);
+        }
+    }
+}
+
+#[cfg(test)]
 mod recording_tests {
     use super::Item;
 
@@ -502,7 +559,7 @@ mod catalog_tests {
         let mut scene = Scene { width: 420, height: 640, density: 1., dark: false,
             rtl, font_scale: scale, title_bounds: None, placements: Vec::new() };
         catalog.bind(Update { kinds, rows }).unwrap();
-        catalog.layout(&page, &mut scene).unwrap();
+        catalog.layout(&page, &mut scene, |_| unreachable!("fixture has no rename field")).unwrap();
         scene
     }
 

@@ -282,7 +282,28 @@ class NativeAnchoredMenu {
 }
 '''
             successor_source += menu_source
+            menu_capture = d8_fixture(root / 'menu-capture', successor_source, typography=True)
+            gate.check_dex(menu_capture.items(), gate.MENU_CAPTURE)
+            with self.assertRaisesRegex(ValueError, 'NativeHomeDurationWheel'):
+                gate.check_dex(menu_capture.items())
+            successor_source += '''
+class NativeLibraryRenameField {
+    static long measureParts(FrameLayout layer, int width) {return width;}
+}
+class NativeHomeDurationWheel {
+    private static native void readFaces(double position, double phase, int count, int width,
+                                         int height, int[] output);
+}
+'''
             good = d8_fixture(root / 'good', successor_source, typography=True)
+            rename = good[gate.RENAME_FIELD]
+            for wrong in (rename.replace('STATIC', ''), rename.replace('STATIC', 'STATIC NATIVE'),
+                          rename.replace('(Landroid/widget/FrameLayout;I)J', '(Landroid/widget/FrameLayout;I)I')):
+                with self.assertRaisesRegex(ValueError, 'measureParts'):
+                    gate.check_dex((good | {gate.RENAME_FIELD: wrong}).items())
+            instance = good[gate.DURATION_WHEEL].replace('STATIC ', '')
+            with self.assertRaisesRegex(ValueError, 'readFaces'):
+                gate.check_dex((good | {gate.DURATION_WHEEL: instance}).items())
             wrong_menu = d8_fixture(root / 'wrong-menu', successor_source.replace(
                 'mountAction(LinearLayout', 'mountAction(FrameLayout'), typography=True)
             static_menu = d8_fixture(root / 'static-menu', successor_source.replace(
@@ -445,6 +466,15 @@ class PackageBoundaryTest(unittest.TestCase):
         elf(literals - {'bindRecordingRow'})
         with patch.object(gate, 'run', return_value=table(symbols)), self.assertRaisesRegex(ValueError, 'bindRecordingRow'):
             gate.check_library(path, 'arm64-v8a', True)
+
+    def test_rename_measurement_is_a_successor_managed_lookup(self):
+        literals = {'app/smallthingz/reverb/NativeLibraryRenameField', 'measureParts',
+                    '(Landroid/widget/FrameLayout;I)J'}
+        self.assertTrue(literals <= gate.lookup_literals())
+        self.assertNotIn(gate.RENAME_FIELD, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        for profile in (gate.MENU_CAPTURE, gate.LINKED_SHIM_CAPTURE, gate.STATIC_SHIM_CAPTURE, gate.CAPTURE):
+            self.assertNotIn('measureParts', gate.lookup_literals(profile))
+            self.assertNotIn(gate.RENAME_FIELD, gate.contract_tables(profile)[1])
 
     def test_range_frame_export_cannot_be_substituted_between_contracts(self):
         path = self.root / gate.RENDERER_LIB

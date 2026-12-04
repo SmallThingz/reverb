@@ -1,32 +1,19 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
+import android.animation.ValueAnimator
 import android.app.Application
+import android.graphics.Canvas
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
-import androidx.activity.BackEventCompat
-import androidx.activity.OnBackPressedDispatcher
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.ReverbService.BufferSlot
-import app.smallthingz.reverb.nativeui.NativeLibraryPredictiveBack
-import app.smallthingz.reverb.nativeui.NativeMaterialButtonHost
-import app.smallthingz.reverb.nativeui.NativeWindowTextAccessibilityOwner
-import app.smallthingz.reverb.nativeui.ReverbHomeBodyOwner
-import app.smallthingz.reverb.nativeui.ReverbRangeExportContent
-import app.smallthingz.reverb.nativeui.ReverbViewEnvironment
+import app.smallthingz.reverb.ReverbService.BufferSlot.ONE_SHOT
+import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
 import java.lang.reflect.Modifier
 import java.time.Duration
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.suspendCancellableCoroutine
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -34,71 +21,18 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowSystemClock
-import smallthingz.ui.MotionDurationScale
-import smallthingz.ui.components.blob.AudioReactiveBlobView
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.geometry.Rect
-import smallthingz.ui.geometry.Size
-import smallthingz.ui.input.phase.NativeViewPointerHitLayout
-import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
-import smallthingz.ui.runtime.MonotonicFrameClock
-import smallthingz.ui.text.view.NativePlainTextViewGeometry
-import smallthingz.ui.text.view.NativeSourceAccessibilityNode
-import smallthingz.ui.text.view.NativeTextSemanticsClip
-import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
 
-/** Production capture View handoff and Back registration with a synthetic PCM lease. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class, shadows = [ServiceStateOsShadow::class])
+@Config(sdk = [35], qualifiers = "mdpi", application = Application::class, shadows = [ServiceStateOsShadow::class])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
-class NativeCaptureRangeHandoffTest {
+class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
     @get:Rule val temporary = TemporaryFolder()
-    private val frameInterval = Duration.ofMillis(16)
-
-    @Test fun rangeHandoffReleasesOnlyTheVisualizationLeaseAndHomeReacquiresItOnce() {
-        val previousFrameDelay = ShadowChoreographer.getFrameDelay()
-        val previousVsyncPaused = ShadowChoreographer.isPaused()
-        try {
-            // The focus helper drains due work. A reposted vsync must be due on a future tick.
-            ShadowChoreographer.setFrameDelay(frameInterval)
-            ShadowChoreographer.setPaused(true)
-            val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-            try {
-                val decor = activity.get().window.decorView
-                awaitWindowState("Activity decor must attach") { decor.isAttachedToWindow }
-                Fixture(activity.get()).use { fixture ->
-                    activity.windowFocusChanged(true)
-                    awaitWindowState("Activity decor must gain window focus") { decor.hasWindowFocus() }
-                    fixture.verifyVisualizationLease()
-                }
-            } finally {
-                activity.pause().stop().destroy()
-            }
-        } finally {
-            ShadowChoreographer.setFrameDelay(previousFrameDelay)
-            ShadowChoreographer.setPaused(previousVsyncPaused)
-        }
-    }
-
-    private fun awaitWindowState(description: String, reached: () -> Boolean) {
-        val looper = shadowOf(Looper.getMainLooper())
-        repeat(8) {
-            if (reached()) return
-            ShadowSystemClock.advanceBy(frameInterval)
-            var dispatched = 0
-            while (dispatched < 64 && !looper.isIdle) {
-                looper.runOneTask()
-                dispatched++
-            }
-            assertTrue("Main looper still has due work after 64 messages", looper.isIdle)
-        }
-        assertTrue("$description after eight frame steps", reached())
-    }
 
     @Test fun heldVisualizationResetsDoNotRetainRetiredCallbacksAndOnlyApplyToCurrentEpoch() {
         val recorder = Robolectric.buildService(ReverbService::class.java).get()
@@ -162,329 +96,289 @@ class NativeCaptureRangeHandoffTest {
         assertEquals(0f, read<Float>(analyzer, "smoothedActivity"), 0f)
     }
 
-    @Test fun snapshotArrivalAndPredictiveCloseKeepThePreDetachSource() {
-        val directory = temporary.newFolder()
-        val previousRoot = ServiceStateOsShadow.fixtureRoot
-        ServiceStateOsShadow.fixtureRoot = directory.toPath().toAbsolutePath().normalize()
-        try {
-            PersistentAudioChunkStore(directory, overwriteOldest = false, directorySync = {}).use { store ->
-                store.configure(RetentionMode.SIZE, 1_048_576L, 8_000, 1, PcmSampleFormat.PCM_16)
-                val pcm = ByteArray(8_000 * 4 * 2)
-                assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
-                store.sealActiveChunk()
-                ReverbService.TimelineSnapshot(checkNotNull(store.acquireRange(0.0, 4.0))).use { snapshot ->
-                    val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-                    try {
-                        Fixture(activity.get()).use { fixture -> fixture.verify(snapshot) }
-                    } finally {
-                        activity.pause().stop().destroy()
-                    }
-                }
-            }
-        } finally {
-            ServiceStateOsShadow.fixtureRoot = previousRoot
-        }
+    @Test fun rangeHandoffReleasesOnlyTheVisualizationLeaseAndHomeReacquiresItOnce() = withScene {
+        val connection = activity.connections.single()
+        val first = requireNotNull(mailbox.currentRegistration())
+        val source = liveSource()
+        val pending = frame(.9f)
+        assertTrue(mailbox.publish(first, pending))
+        assertEquals(1, foreground.size())
+
+        val before = audioPosts
+        prepare()
+        assertEquals(source, screen.rangeOpeningSource)
+        assertNull(mailbox.currentRegistration())
+        assertEquals(0, mailbox.size())
+        // One reset and one real acquisition. Neither has run on the paused audio looper.
+        assertEquals(before + 2, audioPosts)
+        mailbox.dispatchPending { _, _ -> fail("Retired Home received a pending frame") }
+        assertFalse(mailbox.publish(first, pending))
+        repeat(3) { screen.themeChanged() }
+        assertEquals(before + 2, audioPosts)
+        assertSame(connection, activity.connections.single())
+        assertEquals(1, foreground.size())
+        assertTrue(screen.back())
+        val returned = requireNotNull(mailbox.currentRegistration())
+        assertEquals(first.epoch + 1, returned.epoch)
+        assertEquals(before + 3, audioPosts)
+        repeat(3) { screen.themeChanged() }
+        assertSame(returned, mailbox.currentRegistration())
+        assertEquals(before + 3, audioPosts)
+
+        main.idle() // The now-stale, successful acquisition must not reopen the editor.
+        assertTrue(item("home.capture.one").checked)
+        assertNull(screen.rangeOpeningSource)
+        assertSame(returned, mailbox.currentRegistration())
+        assertEquals(1, mailbox.size())
+        assertSame(connection, activity.connections.single())
+        assertEquals(1, foreground.size())
+        assertEquals(ReverbService.STATE_LISTENING, read<Int>(service, "state"))
+        assertTrue(read<Boolean>(service, "durableListeningIntentEnabled"))
     }
 
-    private class Fixture(activity: Activity) : AutoCloseable, LifecycleOwner {
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
-        private val root = FrameLayout(activity)
-        private val clock = FrameClock()
-        private val scope = CoroutineScope(Dispatchers.Unconfined + Job() + clock + object : MotionDurationScale {
-            override val scaleFactor = 1f
+    @Test fun snapshotArrivalAndPredictiveCloseKeepThePreDetachSource() = withScene {
+        val expected = liveSource()
+        var atDetach: NativeHomeRangeSource? = null
+        measuredBlob().addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+            override fun onViewDetachedFromWindow(view: View) { atDetach = screen.rangeOpeningSource }
         })
-        private val back = OnBackPressedDispatcher { error("Range must own Back") }
-        private var environment = ReverbViewEnvironment(activity, false)
-        private val clips = NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped }
-        private val geometry = NativePlainTextViewGeometry(root, clips)
-        private val text = NativeWindowTextAccessibilityOwner(root, clips)
-        private val coordinates = NativeWindowPointerCoordinates { root }
-        // Construction is inert. The test delivers UI snapshots at the production bind boundary.
-        private val owner = NativeCaptureUiOwner(activity, this, root, scope,
-            accessibilityManager = null, isSaveFeedbackVisible = { true },
-            onRecordingSaved = {}, onOpenLibrary = {}, onOpenBufferSettings = {})
-        private val host = NativeMaterialButtonHost(environment, root, { false }, text.textWindow,
-            geometry, { view, _ -> NativeSourceAccessibilityNode.fromView(view) }, { AutoCloseable {} },
-            { view, nodes, children, clip -> object : NativeViewPointerHitLayout {
-                override val placed get() = view.isAttachedToWindow
-                override val size get() = Size(view.width.toFloat(), view.height.toFloat())
-                override val minimumTouchTarget = Size.Zero
-                override val nodes = nodes
-                override val childrenInHitOrder get() = children()
-                override fun screenToLocal(screen: Offset) = coordinates.coordinates(view).local(screen)
-                override fun withinLayerBounds(local: Offset) = clip(local)
-            } })
-        private val content = NativeCaptureContentView(activity, environment, owner, this, back, scope,
-            root, root, coordinates, text, geometry, NativeSourceAccessibilityNode::fromView, { host }, {})
-        private val home = owner.state.value.let { initial ->
-            initial.copy(body = initial.body.copy(activeBuffer = BufferSlot.ONE_SHOT,
-                listening = true, serviceConnected = true, serviceStateHydrated = true,
-                oneShotMetrics = BufferMetrics(4f, 64_000L)))
-        }
-        private var width = 720
-        private var height = 1280
+        prepare()
+        val frozen = requireNotNull(atDetach)
+        assertEquals(expected, frozen)
+        assertSame(frozen, screen.rangeOpeningSource)
+        assertNull(blob.captureOpeningSource())
+        main.idle()
 
-        init {
-            try {
-                root.addView(content, FrameLayout.LayoutParams(-1, -1))
-                activity.setContentView(root)
-                layout()
-                assertTrue("Real Home must be attached before handoff", content.isAttachedToWindow)
-                content.bind(home, environment)
-                layout()
-            } catch (failure: Throwable) {
-                try { close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-                throw failure
-            }
-        }
+        val (id, view) = requireNotNull(mounted())
+        val content = read<NativeHomeRangeContent>(read<Any>(screen, "draft"), "content")
+        val snapshot = read<ReverbService.TimelineSnapshot>(content, "source")
+        assertEquals(4.0, snapshot.durationSeconds, .0001)
+        assertSame(frozen, content.openingSource)
+        val opening = read<NativeHomeRangeOpening>(content, "opening")
+        val shape = requireNotNull(read<Drawable?>(opening, "body"))
+        assertSame(frozen, read<NativeHomeRangeSource>(shape, "source"))
+        assertEquals(0f, view.alpha, 0f)
+        advanceFrames(12)
+        assertTrue(read<Float>(shape, "progress") in 0.01f..0.95f)
 
-        fun verifyVisualizationLease() {
-            // Use the real Service registries, with no service startup, recorder, or audio work.
-            val recorder = Robolectric.buildService(ReverbService::class.java).get()
-            var audioPosts = 0
-            write(recorder, "audioHandler", object : Handler(Looper.getMainLooper()) {
+        screen.action("range.end", "3")
+        screen.action("range.start", "1")
+        activity.setTheme(R.style.Theme_Reverb_Dark)
+        screen.themeChanged()
+        assertSame(view, requireNotNull(mounted()).second)
+        assertSame(frozen, screen.rangeOpeningSource)
+        assertEquals(1f, requireNotNull(view.createAccessibilityNodeInfo().rangeInfo).current, 0f)
+
+        assertTrue(back.start(0f))
+        back.progress(.9f)
+        assertBackPose(view, frozen, .9f)
+        back.cancel()
+        advanceFrames(16)
+        assertEquals(1f, view.alpha, 0f)
+        assertFalse(screen.commitRangeBack(id))
+        assertEquals(id to view, mounted())
+        assertSame(content, read<NativeHomeRangeContent>(read<Any>(screen, "draft"), "content"))
+        assertSame(snapshot, read<ReverbService.TimelineSnapshot>(content, "source"))
+        assertEquals(1, snapshot.channelCount)
+        assertEquals("1", item("range.start").value)
+        assertEquals("3", item("range.end").value)
+        assertEquals(activity.getString(R.string.player_play), item("range.preview").label)
+        assertEquals(1f, requireNotNull(view.createAccessibilityNodeInfo().rangeInfo).current, 0f)
+        assertTrue(item("range.duration").enabled)
+        assertTrue(content.admitsInput())
+
+        assertTrue(back.start(0f))
+        back.progress(1f)
+        assertBackPose(view, frozen, 1f)
+        assertEquals("1", item("range.start").value)
+        assertEquals("3", item("range.end").value)
+        assertEquals(1, snapshot.channelCount)
+        assertTrue(back.pressed(tracked = true))
+        assertNull(mounted())
+        assertNull(view.parent)
+        assertFalse(screen.commitRangeBack(id))
+
+        blobSize = 168
+        mountPage()
+        val next = liveSource()
+        assertTrue(next.radius < frozen.radius)
+        prepare()
+        main.idle()
+        val (nextId, nextView) = requireNotNull(mounted())
+        assertNotEquals(id, nextId)
+        assertNotSame(view, nextView)
+        assertEquals(next, screen.rangeOpeningSource)
+        assertSame(screen.rangeOpeningSource, screen.beginRangeBack(nextId))
+        assertFalse(screen.commitRangeBack(id))
+        assertTrue(screen.commitRangeBack(nextId))
+    }
+
+    private inner class Scene(val service: ReverbService) {
+        val host = FrameLayout(activity)
+        val mailbox = read<IdentityFrameMailbox<ReverbService.VisualizationCallback, ReverbService.VisualizationFrame>>(
+            service, "visualizationCallbacks")
+        val foreground = read<UiForegroundOwnerTracker>(service, "appUiForegroundOwners")
+        val back = NativeHomeRangeBack(host, ::mounted, screen::beginRangeBack, screen::cancelRangeBack,
+            screen::commitRangeBack)
+        var audioPosts = 0
+        var blobSize = 240
+        private var wave: NativeLibraryRangeView? = null
+        private var inspectPost: (() -> Unit)? = null
+
+        fun start() {
+            write(service, "audioHandler", object : Handler(Looper.getMainLooper()) {
                 override fun sendMessageAtTime(msg: Message, uptimeMillis: Long): Boolean {
                     audioPosts++
-                    return true
+                    inspectPost?.invoke()
+                    return super.sendMessageAtTime(msg, uptimeMillis)
                 }
             })
-            write(recorder, "state", ReverbService.STATE_LISTENING)
-            write(recorder, "durableListeningIntentEnabled", true)
-            assertTrue(root.hasWindowFocus())
-            write(owner, "attached", true)
-            NativeCaptureUiOwner::class.java.getDeclaredMethod("replaceService", ReverbService::class.java)
-                .apply { isAccessible = true }.invoke(owner, recorder)
-
-            val mailbox = read<IdentityFrameMailbox<ReverbService.VisualizationCallback,
-                ReverbService.VisualizationFrame>>(recorder, "visualizationCallbacks")
-            val foreground = read<UiForegroundOwnerTracker>(recorder, "appUiForegroundOwners")
-            val homeRegistration = checkNotNull(mailbox.currentRegistration())
-            val initialPosts = audioPosts
-            val normal = read<ReverbHomeBodyOwner>(content, "normal")
-            val blob = normal.view.blobInputView
-            val renderer = (blob as ViewGroup).getChildAt(0) as AudioReactiveBlobView
-            write(renderer, "currentLife", .62f)
-            write(renderer, "currentActivity", .75f)
-            val bounds = checkNotNull(geometry.capture(blob, Offset.Zero,
-                Rect(0f, 0f, blob.width.toFloat(), blob.height.toFloat()))).visibleBoundsInRoot
-            val diameter = minOf(bounds.width, bounds.height) * 2f * renderer.currentBaseRadiusFraction()
-            val pending = ReverbService.VisualizationFrame(.9f, ReverbService.VisualizationFrame.EMPTY.bins,
-                bufferSlot = BufferSlot.ONE_SHOT)
-            assertTrue(mailbox.publish(homeRegistration, pending))
+            activity.setContentView(host)
+            onInvalidated = ::mountPage
+            connect(service)
+            main.idle()
+            assertTrue(item("home.capture.one").checked)
+            assertTrue(host.hasWindowFocus())
             assertEquals(1, mailbox.size())
-            assertEquals(1, foreground.size())
-
-            val preparing = home.copy(rangeSnapshotBuffer = BufferSlot.ONE_SHOT,
-                body = home.body.copy(preparingRange = true))
-            content.bind(preparing, environment)
-            val source = read<RangeMorphSourceGeometry>(content, "sourceGeometry")
-            assertEquals("Sample the renderer before lease retirement clears its live frame", diameter,
-                source.bodyDiameterPx, .001f)
-            assertNull(home.body.oneShotController.currentBaseRadiusFraction())
-            assertNull(mailbox.currentRegistration())
-            assertEquals(0, mailbox.size())
-            assertEquals(initialPosts + 1, audioPosts)
-            mailbox.dispatchPending { _, _ -> fail("A frame queued for the retired Home was delivered") }
-            assertFalse(mailbox.publish(homeRegistration, pending))
-            assertTrue("Range Back remains enabled", back.hasEnabledCallbacks())
-            assertTrue(read<Boolean>(read<NativeRangeExportOwner>(content, "rangeOwner"), "visualizerVisible"))
-            repeat(3) { content.bind(preparing, environment) }
-            assertNull(mailbox.currentRegistration())
-            assertEquals(initialPosts + 1, audioPosts)
-            assertEquals(1, foreground.size())
-
-            content.bind(home, environment)
-            val returnedRegistration = checkNotNull(mailbox.currentRegistration())
-            assertNotSame(homeRegistration, returnedRegistration)
-            assertEquals(1, mailbox.size())
-            assertEquals(initialPosts + 2, audioPosts)
-            repeat(3) { content.bind(home, environment) }
-            assertSame(returnedRegistration, mailbox.currentRegistration())
-            assertEquals(initialPosts + 2, audioPosts)
-            assertEquals(1, foreground.size())
-            assertEquals(ReverbService.STATE_LISTENING, read<Int>(recorder, "state"))
-            assertTrue(read<Boolean>(recorder, "durableListeningIntentEnabled"))
         }
 
-        fun verify(snapshot: ReverbService.TimelineSnapshot) {
-            val normal = read<ReverbHomeBodyOwner>(content, "normal")
-            val blob = normal.view.blobInputView
-            val bounds = checkNotNull(geometry.capture(blob, Offset.Zero,
-                Rect(0f, 0f, blob.width.toFloat(), blob.height.toFloat()))).visibleBoundsInRoot
-            val controller = home.body.oneShotController
-            // Hold a valid intermediate pose in the real renderer, independent of host animator settings.
-            val renderer = (blob as ViewGroup).getChildAt(0) as AudioReactiveBlobView
-            AudioReactiveBlobView::class.java.getDeclaredField("currentLife").apply {
-                isAccessible = true
-                setFloat(renderer, .62f)
+        fun advanceFrames(count: Int) {
+            repeat(count) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(16))
+                main.idle()
             }
-            AudioReactiveBlobView::class.java.getDeclaredField("currentActivity").apply {
-                isAccessible = true
-                setFloat(renderer, .25f)
+        }
+
+        fun item(id: String) = screen.page().items.single { it.id == id }
+        fun measuredBlob() = host.getChildAt(0) as NativeMeasuredBlob
+        fun mounted(): Pair<String, NativeLibraryRangeView>? =
+            wave?.takeIf { it.parent === host && it.isAttachedToWindow }?.let { (it.tag as String) to it }
+
+        // Use the same two slot entry points as NativeReverbWindow. Keep the scene measured
+        // while the real service posts its state, acquisition and visualization callbacks.
+        fun mountPage() {
+            val items = screen.page().items
+            val capture = items.singleOrNull { it.kind == "blob" }
+            if (capture == null) blob.unmount() else
+                blob.mount(host, capture, 12, 40, 12 + blobSize, 40 + blobSize, false, screen::action)
+            val range = items.singleOrNull { it.kind == "library-range" }
+            if (wave?.tag != range?.id) {
+                wave?.let { host.removeView(it) }
+                wave = null
             }
-            val radius = checkNotNull(controller.currentBaseRadiusFraction())
-            assertEquals(renderer.currentBaseRadiusFraction(), radius, 0f)
-            assertTrue("Fixture must distinguish renderer radius from detached active fallback",
-                kotlin.math.abs(radius - rangeBlobBaseRadiusFraction(true, true, 0f)) > .01f)
-            val expectedDiameter = minOf(bounds.width, bounds.height) * 2f * radius
-            var atDetach: RangeMorphSourceGeometry? = null
-            normal.view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(view: View) = Unit
-                override fun onViewDetachedFromWindow(view: View) {
-                    atDetach = read(content, "sourceGeometry")
-                }
-            })
-
-            val preparing = home.copy(rangeSnapshotBuffer = BufferSlot.ONE_SHOT,
-                body = home.body.copy(preparingRange = true))
-            content.bind(preparing, environment)
-            val frozen = checkNotNull(atDetach) { "Source must already be captured in Home's detach callback" }
-            assertEquals(expectedDiameter, frozen.bodyDiameterPx, .001f)
-            assertEquals(bounds.center.x, frozen.centerXInRootPx, .001f)
-            assertEquals(bounds.center.y, frozen.centerYInRootPx, .001f)
-            assertNull("Home close retires the actual blob attachment", controller.currentBaseRadiusFraction())
-            val rangeOwner = read<NativeRangeExportOwner>(content, "rangeOwner")
-            val rangeView = read<ReverbRangeExportContent>(content, "rangeView")
-            layout()
-            clock.at(0)
-            assertPose(rangeView, frozen, 0f)
-            clock.at(200)
-            assertTrue(frame(rangeView).waveformFrame.morphProgress in .01f..0.95f)
-
-            val arrived = preparing.copy(rangeSnapshot = snapshot,
-                body = preparing.body.copy(preparingRange = false))
-            content.bind(arrived, environment)
-            clock.at(216)
-            assertSame("Snapshot delivery retains the editor owner", rangeOwner, read(content, "rangeOwner"))
-            assertSame(rangeView, read(content, "rangeView"))
-            assertSame(snapshot, rangeOwner.state.snapshot)
-            assertPose(rangeView, frozen)
-
-            val editor = rangeOwner.state
-            editor.setTarget(RangeEditTarget.START, 1f)
-            editor.setTarget(RangeEditTarget.END, 3f)
-            editor.selectTarget(RangeEditTarget.START)
-            clock.at(232)
-            val selectedStart = editor.startSeconds
-            val selectedEnd = editor.endSeconds
-            val selectedTarget = editor.lastTarget
-            environment = environment.withPalette(ReverbViewEnvironment(root.context, true).palette)
-            content.bind(arrived, environment)
-            layout()
-            clock.at(248)
-            assertPose(rangeView, frozen)
-
-            back.dispatchOnBackStarted(event(0f))
-            back.dispatchOnBackProgressed(event(.9f))
-            clock.at(264)
-            assertEquals(.9f, frame(rangeView).backProgress, 0f)
-            assertPose(rangeView, frozen, 0f)
-            back.dispatchOnBackCancelled()
-            clock.at(280)
-            assertEquals(0f, frame(rangeView).backProgress, 0f)
-            assertTrue(frame(rangeView).waveformFrame.morphProgress > 0f)
-            assertPose(rangeView, frozen)
-            assertSame(rangeOwner, read(content, "rangeOwner"))
-            assertSame(editor, rangeView.state)
-            assertSame(snapshot, editor.snapshot)
-            assertEquals(selectedStart, editor.startSeconds, 0f)
-            assertEquals(selectedEnd, editor.endSeconds, 0f)
-            assertEquals(selectedTarget, editor.lastTarget)
-            assertFalse(editor.isPlaying || editor.isScrubbing || editor.selectionDurationEditing)
-
-            back.dispatchOnBackStarted(event(0f))
-            back.dispatchOnBackProgressed(event(1f))
-            clock.at(296)
-            assertEquals(1f, frame(rangeView).backProgress, 0f)
-            assertPose(rangeView, frozen, 0f)
-            assertSame(snapshot, editor.snapshot)
-            assertEquals(selectedStart, editor.startSeconds, 0f)
-            assertEquals(selectedEnd, editor.endSeconds, 0f)
-            back.onBackPressed()
-            assertTrue(read<NativeLibraryPredictiveBack>(content, "rangeBack").commitCompleted)
-
-            // Route retirement and a new Home layout must permit a fresh renderer handoff.
-            content.bind(home, environment)
-            width = 600
-            height = 1000
-            layout()
-            val reopenedHome = read<ReverbHomeBodyOwner>(content, "normal")
-            val reopenedBlob = reopenedHome.view.blobInputView
-            val nextDiameter = minOf(reopenedBlob.width, reopenedBlob.height) * 2f *
-                checkNotNull(controller.currentBaseRadiusFraction())
-            content.bind(arrived, environment)
-            val nextSource = read<RangeMorphSourceGeometry>(content, "sourceGeometry")
-            assertNotSame(frozen, nextSource)
-            assertEquals(nextDiameter, nextSource.bodyDiameterPx, .001f)
-            assertNotSame(rangeOwner, read(content, "rangeOwner"))
-            assertSame(snapshot, read<NativeRangeExportOwner>(content, "rangeOwner").state.snapshot)
-        }
-
-        private fun layout() {
-            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-            root.layout(0, 0, width, height)
-        }
-
-        private fun assertPose(view: ReverbRangeExportContent, source: RangeMorphSourceGeometry,
-            expectedMorph: Float? = null) {
-            val frame = frame(view)
-            assertSame("Published morph must keep the source sampled before detach", source, frame.sourceGeometry)
-            assertTrue(frame.transitionStarted)
-            val progress = frame.waveformFrame.morphProgress
-            expectedMorph?.let { assertEquals(it, progress, 0f) }
-            val target = checkNotNull(frame.waveformTargetBoundsInRoot)
-            val waveform = view.timeline.waveform
-            assertEquals(source.bodyDiameterPx + (target.width - source.bodyDiameterPx) * progress,
-                waveform.width * waveform.scaleX, .002f)
-            assertEquals(source.bodyDiameterPx + (target.height - source.bodyDiameterPx) * progress,
-                waveform.height * waveform.scaleY, .002f)
-            assertEquals((source.centerXInRootPx - target.center.x) * (1f - progress), waveform.translationX, .002f)
-            assertEquals((source.centerYInRootPx - target.center.y) * (1f - progress), waveform.translationY, .002f)
-        }
-
-        override fun close() {
-            try { content.close() }
-            finally {
-                try { owner.close() }
-                finally {
-                    scope.cancel()
-                    root.removeAllViews()
-                    lifecycle.currentState = Lifecycle.State.DESTROYED
-                }
+            if (range != null) {
+                NativeLibraryRangeSlots.mount(host, range.id, 32, 300, 320, 100)
+                wave = requireNotNull(host.findViewWithTag<NativeLibraryRangeView>(range.id))
             }
+            fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+            host.measure(exact(420), exact(640))
+            host.layout(0, 0, 420, 640)
+        }
+
+        fun frame(level: Float) = ReverbService.VisualizationFrame(level, FloatArray(8) { level },
+            bufferSlot = ONE_SHOT, captureCommandGeneration = 0)
+
+        fun liveSource(): NativeHomeRangeSource {
+            val registration = requireNotNull(mailbox.currentRegistration())
+            val control = measuredBlob()
+            val resting = control.measuredBaseRadius()
+            assertTrue(mailbox.publish(registration, frame(.75f)))
+            mailbox.dispatchPending { callback, value -> callback.frame(value) }
+            val radius = control.measuredBaseRadius()
+            assertTrue(radius > resting)
+            val origin = IntArray(2).also(control::getLocationInWindow)
+            val expected = NativeHomeRangeSource(origin[0] + control.width * .5f,
+                origin[1] + control.height * .5f, radius, control.windowToken)
+            assertEquals(expected, blob.captureOpeningSource())
+            return expected
+        }
+
+        fun prepare() {
+            // The acquisition is the last audio post made synchronously by this action.
+            // Inspect publication at admission, before the service can deliver the snapshot.
+            var preparingAtPost = false
+            inspectPost = {
+                preparingAtPost = screen.page().items.any { it.id == "range.preparing" } &&
+                    screen.rangeOpeningSource != null && mailbox.currentRegistration() == null
+            }
+            try { screen.action("home.range.one", "") } finally { inspectPost = null }
+            assertTrue("The preparing editor must own the handoff before acquisition", preparingAtPost)
+            assertEquals(activity.getString(R.string.export_range_title), screen.page().title)
+            assertEquals(activity.getString(R.string.preparing_audio_selection), item("range.preparing").label)
+            assertTrue(item("draft.cancel").enabled)
+            assertFalse(item("range.submit").enabled)
+            assertFalse(screen.page().items.any { it.kind == "blob" || it.kind == "library-range" })
+        }
+
+        fun assertBackPose(view: View, source: NativeHomeRangeSource, progress: Float) {
+            val motion = read<NativeHomeRangeBackMotion>(back, "motion")
+            val overlay = read<Drawable>(motion, "frame")
+            assertSame(source, read<NativeHomeRangeSource>(overlay, "source"))
+            assertEquals(progress, read<Float>(overlay, "progress"), .0001f)
+            overlay.draw(Canvas())
+            val rect = read<RectF>(overlay, "rect")
+            val origin = IntArray(2).also(host::getLocationInWindow)
+            val target = IntArray(2).also(view::getLocationInWindow)
+            fun mix(a: Float, b: Float) = a + (b - a) * progress
+            assertEquals(mix(target[0] + view.width * .5f, source.cx) - origin[0], rect.centerX(), .001f)
+            assertEquals(mix(target[1] + view.height * .5f, source.cy) - origin[1], rect.centerY(), .001f)
+            assertEquals(mix(view.width.toFloat(), 2 * source.radius), rect.width(), .001f)
+            assertEquals(mix(view.height.toFloat(), 2 * source.radius), rect.height(), .001f)
+            assertSame(host, view.parent)
+            assertEquals(0f, view.alpha, 0f)
         }
     }
 
-    private class FrameClock : MonotonicFrameClock {
-        private val pending = mutableListOf<(Long) -> Unit>()
-        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = suspendCancellableCoroutine { continuation ->
-            val callback: (Long) -> Unit = { time ->
-                if (continuation.isActive) continuation.resumeWith(runCatching { onFrame(time) })
+    private fun withScene(block: Scene.() -> Unit) {
+        val previousScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        val previousPaused = ShadowChoreographer.isPaused()
+        try {
+            setScale.invoke(null, 1f)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
+            withHomeCaptureStores(temporary.newFolder()) { service, one ->
+                val pcm = ByteArray(8000 * 4 * 2)
+                assertEquals(pcm.size, one.append(pcm, 0, pcm.size))
+                one.sealActiveChunk()
+                write(service, "state", ReverbService.STATE_LISTENING)
+                write(service, "durableListeningIntentEnabled", true)
+                val scene = Scene(service)
+                try {
+                    scene.start()
+                    scene.block()
+                } finally {
+                    onInvalidated = {}
+                    scene.back.clear()
+                    screen.stop()
+                    blob.unmount()
+                }
+                // Home releases both a cancelled reply and a committed draft on its IO worker.
+                // Keep the store and its filesystem fixture alive through that release.
+                fun activeLeases() = synchronized(one) { read<Int>(one, "activeRangeLeases") }
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (activeLeases() > 0 && System.nanoTime() < deadline) Thread.sleep(10)
+                assertEquals("A retired timeline still pins capture audio", 0, activeLeases())
+                assertFalse(one.hasRangeLeaseCloseFailure())
             }
-            pending.add(callback)
-            continuation.invokeOnCancellation { pending.remove(callback) }
-        }
-        fun at(millis: Long) {
-            val batch = pending.toList()
-            pending.clear()
-            batch.forEach { it(millis * 1_000_000L) }
+        } finally {
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPaused)
+            setScale.invoke(null, previousScale)
         }
     }
 
     companion object {
-        private fun event(progress: Float) = BackEventCompat(0f, 0f, progress, BackEventCompat.EDGE_LEFT)
         private fun write(owner: Any, name: String, value: Any) =
             owner.javaClass.getDeclaredField(name).run { isAccessible = true; set(owner, value) }
+
         @Suppress("UNCHECKED_CAST")
         private fun <T> read(owner: Any, name: String): T = owner.javaClass.getDeclaredField(name).run {
             isAccessible = true
             get(owner) as T
         }
-        private fun frame(view: ReverbRangeExportContent): NativeRangeExportPresentation =
-            smallthingz.ui.reverb.ReverbRangeExportContent::class.java.getDeclaredField("presentation").run {
-                isAccessible = true
-                get(view) as NativeRangeExportPresentation
-            }
     }
 }

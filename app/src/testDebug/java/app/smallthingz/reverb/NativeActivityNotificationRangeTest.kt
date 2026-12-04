@@ -1,0 +1,182 @@
+package app.smallthingz.reverb
+
+import android.Manifest.permission.RECORD_AUDIO
+import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
+import android.os.Looper
+import androidx.lifecycle.Lifecycle
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+// Count the calls as well as the live leases. A close/reacquire cycle could otherwise
+// return to the same count, and RangeLease.close() deliberately tolerates duplicate calls.
+@Implements(PersistentAudioChunkStore::class, isInAndroidSdk = false)
+internal class NotificationRangeStoreProbe {
+    @RealObject private lateinit var store: PersistentAudioChunkStore
+    val acquisitions = AtomicInteger()
+
+    @Implementation
+    fun acquireRange(start: Double, end: Double): PersistentAudioChunkStore.RangeLease? {
+        val lease: PersistentAudioChunkStore.RangeLease? = Shadow.directlyOn(store, PersistentAudioChunkStore::class.java,
+            "acquireRange", ClassParameter.from(Double::class.javaPrimitiveType!!, start),
+            ClassParameter.from(Double::class.javaPrimitiveType!!, end))
+        if (lease != null) acquisitions.incrementAndGet()
+        return lease
+    }
+}
+
+@Implements(PersistentAudioChunkStore.RangeLease::class, isInAndroidSdk = false)
+internal class NotificationRangeLeaseProbe {
+    @RealObject private lateinit var lease: PersistentAudioChunkStore.RangeLease
+    val releases = AtomicInteger()
+
+    @Implementation
+    fun close() {
+        Shadow.directlyOn<Void?, PersistentAudioChunkStore.RangeLease>(lease, PersistentAudioChunkStore.RangeLease::class.java, "close")
+        releases.incrementAndGet()
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ServiceStateOsShadow::class, NotificationRangeStoreProbe::class, NotificationRangeLeaseProbe::class],
+    instrumentedPackages = ["app.smallthingz.reverb.PersistentAudioChunkStore"])
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeActivityNotificationRangeTest {
+    @get:Rule val temporary = TemporaryFolder()
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+
+    private fun await(description: String, ready: () -> Boolean) {
+        val main = shadowOf(Looper.getMainLooper())
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        do {
+            main.idleFor(16, TimeUnit.MILLISECONDS)
+            if (ready()) return
+            Thread.sleep(5)
+        } while (System.nanoTime() < deadline)
+        fail("Timed out waiting for " + description)
+    }
+
+    private fun tapNotification(controller: ActivityController<MainActivity>) {
+        // A saved-recording tap must go through the actual notification PendingIntent.
+        val recording = RecordingEntity("content://provider/document/range-notice", "Range notice.wav",
+            "audio/wav", 1, 1000, 2048, "PCM", RecordingStorageType.DOCUMENT,
+            "content://provider/tree/root", "notice-revision", createdAtMillis = 1)
+        requireNotNull(buildCaptureNotification(app, recording).contentIntent).send()
+        val launch = requireNotNull(shadowOf(app).nextStartedActivity)
+        assertEquals(MainActivity::class.java.name, launch.component?.className)
+        assertEquals(recording.fileIdentity, RecordingPlaybackRequest.consume(Intent(launch))?.fileIdentity)
+        assertEquals(Lifecycle.State.RESUMED, controller.get().lifecycle.currentState)
+        controller.newIntent(launch)
+    }
+
+    @Test fun warmNotificationAndLibraryBackPreserveTheEditedDraftAndOriginalPin() =
+        exercise(stopWhileCovered = false)
+
+    @Test fun stoppingActivityWhileLibraryCoversHomeReleasesTheOriginalPinOnce() =
+        exercise(stopWhileCovered = true)
+
+    private fun exercise(stopWhileCovered: Boolean) = withHomeCaptureStores(temporary.newFolder()) { service, store ->
+        val pcm = ByteArray(8000 * 4 * 2)
+        assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
+        store.sealActiveChunk()
+        val storeProbe = Shadow.extract<NotificationRangeStoreProbe>(store)
+        fun livePins(): Int = synchronized(store) { ReflectionHelpers.getField(store, "activeRangeLeases") }
+        assertEquals(0, livePins())
+        val prefs = getRecorderPreferences(app)
+        val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+        val application = shadowOf(app)
+        val granted = app.checkSelfPermission(RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val intent = Intent(app, ReverbService::class.java)
+        application.setComponentNameAndServiceForBindServiceForIntent(intent, ComponentName(app, ReverbService::class.java),
+            service.onBind(intent))
+        try {
+            assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+            application.grantPermissions(RECORD_AUDIO)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            var stopped = false
+            lateinit var released: NotificationRangeLeaseProbe
+            try {
+                // This host lane drives Activity presentation/dispatch and service binding.
+                // Android window painting has its own installed-APK lane.
+                ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer").setStarted(false)
+                ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
+                controller.visible().windowFocusChanged(true)
+                fun item(id: String) = activity.nativeScreenPage()?.items?.singleOrNull { it.id == id }
+                fun wave() = activity.nativeScreenPage()?.items?.singleOrNull { it.kind == "library-range" }
+                await("bound Home recorder with four seconds of PCM") { item("home.range.one")?.enabled == true }
+                assertTrue(activity.dispatchNativeAction("home.range.one", ""))
+                await("acquired Home range") { wave() != null }
+                val slot = requireNotNull(wave()).id
+                assertTrue(activity.dispatchNativeAction("range.start", "1.25"))
+                assertTrue(activity.dispatchNativeAction("range.end", "3.75"))
+                fun edited() = item("range.start")?.value == "1.25" && item("range.end")?.value == "3.75"
+                await("edited range endpoints") { edited() }
+                val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+                val home = requireNotNull(owners["home"])
+                fun currentDraft(): Any? = ReflectionHelpers.getField(home, "draft")
+                val draft = requireNotNull(currentDraft())
+                val snapshot = ReflectionHelpers.getField<ReverbService.TimelineSnapshot>(draft, "snapshot")
+                val lease = ReflectionHelpers.getField<PersistentAudioChunkStore.RangeLease>(snapshot, "lease")
+                released = Shadow.extract(lease)
+                fun assertPinned() {
+                    assertSame(home, owners["home"])
+                    assertSame(draft, currentDraft())
+                    assertSame(snapshot, ReflectionHelpers.getField<ReverbService.TimelineSnapshot>(draft, "snapshot"))
+                    assertEquals(4.0, snapshot.durationSeconds, .0001)
+                    assertEquals(1, snapshot.channelCount)
+                    assertEquals(1, livePins())
+                    assertEquals(1, storeProbe.acquisitions.get())
+                    assertEquals(0, released.releases.get())
+                }
+                assertPinned()
+                tapNotification(controller)
+                await("notification routed to Library") { activity.nativeScreenRoute() == "library" }
+                assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+                assertPinned()
+                if (stopWhileCovered) {
+                    controller.pause().stop()
+                    stopped = true
+                } else {
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    await("Back returned to the same Home range") { activity.nativeScreenRoute() == "home" && wave()?.id == slot }
+                    assertTrue(edited())
+                    assertPinned()
+                    assertTrue(activity.dispatchNativeAction("draft.cancel", ""))
+                }
+                await("original lease released") { released.releases.get() == 1 && livePins() == 0 }
+                assertNull(currentDraft())
+                assertThrows(IllegalStateException::class.java) { snapshot.channelCount }
+            } finally {
+                if (!stopped) controller.pause().stop()
+                controller.destroy()
+            }
+            assertEquals(1, storeProbe.acquisitions.get())
+            assertEquals(1, released.releases.get())
+            assertEquals(0, livePins())
+        } finally {
+            application.setComponentNameAndServiceForBindServiceForIntent(intent, null, null)
+            if (!granted) application.denyPermissions(RECORD_AUDIO)
+            assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
+        }
+    }
+}

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import android.view.Choreographer
+import android.graphics.Rect
 import android.os.Build
 import android.view.Gravity
 import android.view.View
@@ -18,6 +20,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var recorder: ReverbService? = null
     private var slot: ReverbService.BufferSlot? = null
     private var generation = Long.MIN_VALUE
+    private var swipeSurface: View? = null
     private var mountedId = ""
     private var recording = false
     private var full = false
@@ -25,9 +28,69 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var auditionSlot: ReverbService.BufferSlot? = null
     private var lease: Closeable? = null
 
+    private var selectedBuffer = ReverbService.BufferSlot.ONE_SHOT
+    private val motion = NativeHomeBufferMotion(selectedBuffer)
+    val renderedBuffer get() = motion.renderedBuffer
+    var onRenderedBufferChanged: (() -> Unit)? = null
+    var onBufferPose: ((ReverbService.BufferSlot, Float, Float) -> Unit)? = null
+    private var presentedBuffer = selectedBuffer
+    private var swiping = false
+    private var framePending = false
+    var onBufferSelectionCommitted: ((ReverbService.BufferSlot) -> Unit)? = null
+    private val frames = Choreographer.getInstance()
+    private val frame = Choreographer.FrameCallback { time ->
+        framePending = false
+        val commit = motion.frame(time, android.provider.Settings.Global.getFloat(activity.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f))
+        renderBufferPose()
+        if (commit != null) onBufferSelectionCommitted?.invoke(commit)
+        scheduleMotion()
+    }
+
+    fun bindBufferSelection(selectedBuffer: ReverbService.BufferSlot, isSaving: Boolean) {
+        this.selectedBuffer = selectedBuffer
+        if (view?.mounted != true) motion.reset(selectedBuffer)
+        motion.bind(selectedBuffer, isSaving)
+        renderBufferPose()
+        scheduleMotion()
+    }
+
+    fun requestBufferSelection(next: ReverbService.BufferSlot): Boolean {
+        if (view?.mounted != true) return false
+        motion.requestSelection(next)
+        renderBufferPose()
+        scheduleMotion()
+        return true
+    }
+
+    private fun renderBufferPose() {
+        view?.setBufferPose(motion.degrees, motion.depthScale)
+        onBufferPose?.invoke(renderedBuffer, motion.degrees, motion.depthScale)
+        if (renderedBuffer != presentedBuffer) {
+            presentedBuffer = renderedBuffer
+            onRenderedBufferChanged?.invoke()
+        }
+    }
+
+    private fun scheduleMotion() {
+        val target = view ?: return
+        if (motion.running && !framePending && target.mounted && target.isShown && target.hasWindowFocus()) {
+            framePending = true
+            frames.postFrameCallback(frame)
+        }
+    }
+
+    private fun resetMotion() {
+        frames.removeFrameCallback(frame)
+        framePending = false
+        swiping = false
+        motion.reset(selectedBuffer)
+        renderBufferPose()
+    }
+
     init {
         activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) view?.cancelGesture()
+            if (event == Lifecycle.Event.ON_PAUSE) { view?.cancelGesture(); resetMotion() }
         })
     }
 
@@ -56,13 +119,13 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     fun source(service: ReverbService?, active: ReverbService.BufferSlot?, generation: Long, filled: Boolean,
                bufferEnabled: Boolean, auditionSlot: ReverbService.BufferSlot?) {
         if (service !== recorder || active != slot || generation != this.generation) {
-            view?.cancelGesture()
+            if (!swiping) view?.cancelGesture()
             retire()
             recorder = service
             slot = active
             this.generation = generation
         }
-        if (this.auditionSlot != auditionSlot) view?.cancelGesture()
+        if (!swiping && this.auditionSlot != auditionSlot) view?.cancelGesture()
         this.auditionSlot = auditionSlot
         this.bufferEnabled = bufferEnabled
         full = filled
@@ -97,15 +160,46 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     }
 
     fun mount(layer: FrameLayout, item: NativeItem, left: Int, top: Int, right: Int, bottom: Int,
-              dark: Boolean, dispatch: (String, String) -> Unit) {
+              dark: Boolean, dispatch: (String, String) -> Unit) =
+        mount(layer, item, left, top, right, bottom, dark, Rect(left, top, right, bottom), dispatch)
+
+    fun mount(layer: FrameLayout, item: NativeItem, left: Int, top: Int, right: Int, bottom: Int,
+              dark: Boolean, swipeBounds: Rect, dispatch: (String, String) -> Unit) {
         val target = view ?: NativeMeasuredBlob(activity).also {
             view = it
             it.isFocusable = true
             it.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            it.onPresentationChanged = ::sync
+            it.onPresentationChanged = {
+                sync()
+                if (it.mounted && it.hasWindowFocus() && it.isShown) scheduleMotion()
+                else if (framePending || motion.running) resetMotion()
+            }
             layer.addView(it, 0)
         }
-        if (mountedId != item.id || target.isClickable != item.enabled) target.cancelGesture()
+        val expanded = swipeBounds.left != left || swipeBounds.top != top ||
+            swipeBounds.right != right || swipeBounds.bottom != bottom
+        if (expanded) {
+            val surface = swipeSurface ?: View(activity).also { surface ->
+                swipeSurface = surface
+                surface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                surface.setOnTouchListener { _, event -> target.onSwipeSurfaceTouch(event) }
+                layer.addView(surface, layer.indexOfChild(target))
+            }
+            val bounds = surface.layoutParams as FrameLayout.LayoutParams
+            if (bounds.width != swipeBounds.width() || bounds.height != swipeBounds.height() ||
+                bounds.leftMargin != swipeBounds.left || bounds.topMargin != swipeBounds.top) {
+                bounds.gravity = Gravity.LEFT or Gravity.TOP
+                bounds.width = swipeBounds.width()
+                bounds.height = swipeBounds.height()
+                bounds.leftMargin = swipeBounds.left
+                bounds.topMargin = swipeBounds.top
+                surface.layoutParams = bounds
+            }
+        } else {
+            swipeSurface?.let(layer::removeView)
+            swipeSurface = null
+        }
+        if (!swiping && (mountedId != item.id || target.isClickable != item.enabled)) target.cancelGesture()
         mountedId = item.id
         recording = item.checked
         val width = right - left
@@ -127,10 +221,23 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
                 recorder?.let { audition.seek(it, displayed, position, time) }
         }
         target.onAuditionEnd = audition::cancel
-        target.onSeekRelease = { start, end ->
-            val forward = (end < start) != (target.layoutDirection == View.LAYOUT_DIRECTION_RTL)
-            dispatch(if (forward) "home.select.loop" else "home.select.one", "")
+        target.onBufferDragStart = {
+            swiping = true
+            motion.dragStarted()
+            renderBufferPose()
         }
+        target.onBufferDragDelta = { amount ->
+            motion.dragged(amount, (swipeSurface ?: target).width.toFloat())
+            renderBufferPose()
+        }
+        target.onBufferDragFinish = { cancelled ->
+            swiping = false
+            if (cancelled) motion.dragCancelled() else motion.dragEnded()
+            renderBufferPose()
+            scheduleMotion()
+        }
+        target.setBufferPose(motion.degrees, motion.depthScale)
+        scheduleMotion()
         val colors = blobColors(dark, full)
         target.setMaterial(colors[0], colors[1], colors[2], !recording, bufferEnabled || full)
         sync()
@@ -139,10 +246,13 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     fun unmount() {
         val old = view ?: return
         old.cancelGesture()
+        resetMotion()
         old.onPresentationChanged = null
         retire()
         view = null
         mountedId = ""
+        swipeSurface?.let { (it.parent as? FrameLayout)?.removeView(it) }
+        swipeSurface = null
         (old.parent as? FrameLayout)?.removeView(old)
     }
 

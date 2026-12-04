@@ -1,7 +1,10 @@
 package app.smallthingz.reverb
 
 import android.app.Application
+import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.lifecycle.Lifecycle
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -24,12 +27,12 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
         activity.getString(R.string.recording_saved)
 
     @Before fun start() {
-        activity.setContentView(FrameLayout(activity))
+        activity.setContentView(FrameLayout(activity), ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        controller.windowFocusChanged(true)
         onInvalidated = { activity.window.decorView.invalidate() }
         bindRecorder()
         frame()
-        assertTrue(activity.window.decorView.hasWindowFocus())
-        assertTrue(activity.window.decorView.width > 0)
     }
 
     private fun bindRecorder() {
@@ -58,10 +61,28 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
         return recorderCallbacks.exportReceiver
     }
 
+    private fun visibleReceiver(): ReverbService.AudioFileReceiver {
+        val receiver = submit()
+        val decor = activity.window.decorView
+        val page = screen.page()
+        val status = page.items.singleOrNull { it.id == "home.status" }
+        assertEquals("Pinned submission must still own the Saving row", activity.getString(R.string.saving), status?.label)
+        assertTrue(page.items.any { it.kind == "blob" })
+        assertNull(page.sheet)
+        assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+        assertFalse(activity.isFinishing || activity.isDestroyed)
+        assertTrue("Decor detached before terminal delivery", decor.isAttachedToWindow)
+        assertTrue("Decor hidden before terminal delivery", decor.isShown)
+        assertEquals(View.VISIBLE, decor.windowVisibility)
+        assertTrue("Decor lost focus before terminal delivery", decor.hasWindowFocus())
+        assertTrue("Terminal decor measured ${decor.width} × ${decor.height}", decor.width > 0 && decor.height > 0)
+        return receiver
+    }
+
     private fun ready(id: String) {
-        submit().fileReady(RecordingEntity(id, id, "audio/wav", 0, 1000, 24, "PCM",
+        visibleReceiver().fileReady(RecordingEntity(id, id, "audio/wav", 0, 1000, 24, "PCM",
             RecordingStorageType.FILE, ""))
-        assertTrue(saved)
+        assertTrue("First visible terminal card missing for $id, process feedback=$newEvents", saved)
     }
 
     @Test fun queueAdmissionDoesNotAnnounceCommittedRecording() {
@@ -78,10 +99,10 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
     }
 
     @Test fun failedExportKeepsHomeBeneathTheDismissibleErrorSheet() {
-        submit().fileFailed("Recorder could not finish", null)
+        visibleReceiver().fileFailed("Recorder could not finish", null)
         val page = screen.page()
         assertTrue(page.items.any { it.id == "nav:incidents" })
-        val sheet = requireNotNull(page.sheet)
+        val sheet = requireNotNull(page.sheet) { "Missing terminal error sheet, process feedback=$newEvents" }
         assertEquals("Recorder could not finish", sheet.message)
         assertEquals(sheet.dismissId, sheet.actions.single().id)
         screen.action("nav:incidents", "")

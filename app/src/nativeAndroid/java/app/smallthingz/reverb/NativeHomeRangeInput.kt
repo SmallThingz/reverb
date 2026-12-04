@@ -29,11 +29,13 @@ internal class NativeHomeRangeInput(
     private val endGesture: () -> Unit,
     private val paintRange: (Double, Double) -> Unit,
     private val commit: (Double, Double) -> Unit,
+    private val targetSelected: (Boolean) -> Unit = {},
 ) : AutoCloseable {
     var start = 0.0
         private set
     var end = duration
         private set
+    private var relativeRemainder = 0.0
     private var startActive = true
     private val gap = homeRangeMinimumSeconds(duration)
     private val density = view.resources.displayMetrics.density
@@ -84,7 +86,15 @@ internal class NativeHomeRangeInput(
         view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         view.overlay.add(marks)
         view.addOnLayoutChangeListener(resize)
-        view.setOnClickListener { if (admitted()) select(!startActive) }
+        view.setOnClickListener {
+            if (admitted()) {
+                begin()
+                if (admitted()) {
+                    select(!startActive)
+                    commit(start, end)
+                }
+            }
+        }
         view.setOnTouchListener { _, event -> touch(event) }
         view.setOnKeyListener { _, code, event -> key(code, event) }
         view.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -104,8 +114,8 @@ internal class NativeHomeRangeInput(
             override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
                 if (!view.isEnabled || !admitted()) return false
                 return when (action) {
-                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> adjust(active + 1.0)
-                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> adjust(active - 1.0)
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> adjust(1.0, relative = true)
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> adjust(-1.0, relative = true)
                     android.R.id.accessibilityActionSetProgress -> {
                         val name = AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE
                         if (args == null || !args.containsKey(name)) false else adjust(args.getFloat(name).toDouble())
@@ -125,6 +135,12 @@ internal class NativeHomeRangeInput(
     }
 
     private fun select(first: Boolean) {
+        setEditingEnd(!first)
+        targetSelected(!first)
+    }
+
+    fun setEditingEnd(editingEnd: Boolean) {
+        val first = !editingEnd
         if (first == startActive) return
         cancel()
         startActive = first
@@ -139,33 +155,52 @@ internal class NativeHomeRangeInput(
         marks.invalidateSelf()
     }
 
+    private fun endpointLimits(): ClosedFloatingPointRange<Double> {
+        val last = duration.toFloat()
+        return if (startActive) {
+            0.0..minOf(last - gap, Math.nextDown(last)).coerceAtLeast(0f).toDouble()
+        } else minOf(gap.toDouble(), duration)..duration
+    }
+
+    private fun seconds(coordinate: Float): Double =
+        if (coordinate == duration.toFloat()) duration else coordinate.toDouble()
+
+    private fun endpoints(requested: Double): Pair<Double, Double> {
+        val coordinate = requested.coerceIn(endpointLimits()).toFloat()
+        return if (startActive) {
+            val minimumEnd = maxOf(coordinate + gap, Math.nextUp(coordinate))
+            seconds(coordinate) to maxOf(end, seconds(minimumEnd.coerceAtMost(duration.toFloat())))
+        } else {
+            val maximumStart = minOf(coordinate - gap, Math.nextDown(coordinate))
+            minOf(start, seconds(maximumStart.coerceAtLeast(0f))) to seconds(coordinate)
+        }
+    }
+
     private fun move(value: Double): Boolean {
         if (!value.isFinite()) return false
-        val first = start.toFloat()
-        val last = end.toFloat()
-        val coordinate = if (startActive) {
-            val upper = minOf(last - gap, Math.nextDown(last)).coerceAtLeast(0f)
-            value.toFloat().coerceIn(0f, upper)
-        } else {
-            val lower = maxOf(first + gap, Math.nextUp(first)).coerceAtMost(duration.toFloat())
-            value.toFloat().coerceIn(lower, duration.toFloat())
-        }
-        val bounded = if (coordinate == duration.toFloat()) duration else coordinate.toDouble()
-        val lower = if (startActive) bounded else start
-        val upper = if (startActive) end else bounded
-        if (bounded == active || !homeRangeEndpointsValid(duration, lower, upper)) return false
+        val (lower, upper) = endpoints(value)
+        if (lower == start && upper == end || !homeRangeEndpointsValid(duration, lower, upper)) return false
         update(lower, upper)
+        targetSelected(!startActive)
         return true
     }
 
-    private fun adjust(value: Double): Boolean {
+    private fun adjust(value: Double, relative: Boolean = false): Boolean {
         if (!value.isFinite() || !admitted()) return false
-        cancel()
+        if (pointer >= 0) cancel()
         begin()
-        if (admitted() && move(value)) {
-            commit(start, end)
+        if (!admitted()) return false
+        val requested = (if (relative) active + relativeRemainder + value else value).coerceIn(endpointLimits())
+        val (lower, upper) = endpoints(requested)
+        if (!homeRangeEndpointsValid(duration, lower, upper)) return false
+        val changed = lower != start || upper != end
+        if (changed) update(lower, upper)
+        if (changed || !relative) {
+            commit(lower, upper)
+            targetSelected(!startActive)
             view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
         }
+        relativeRemainder = if (relative && admitted() && start == lower && end == upper) requested - active else 0.0
         return true
     }
 
@@ -178,8 +213,8 @@ internal class NativeHomeRangeInput(
             else -> return false
         }
         if (event.action == KeyEvent.ACTION_DOWN) when (code) {
-            KeyEvent.KEYCODE_DPAD_LEFT -> adjust(active - 1.0)
-            KeyEvent.KEYCODE_DPAD_RIGHT -> adjust(active + 1.0)
+            KeyEvent.KEYCODE_DPAD_LEFT -> adjust(-1.0, relative = true)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> adjust(1.0, relative = true)
             KeyEvent.KEYCODE_MOVE_HOME -> adjust(0.0)
             KeyEvent.KEYCODE_MOVE_END -> adjust(duration)
             KeyEvent.KEYCODE_SPACE -> if (event.repeatCount == 0) view.performClick()
@@ -204,6 +239,7 @@ internal class NativeHomeRangeInput(
                 val endDistance = abs(x - end / duration * view.width)
                 if (min(startDistance, endDistance) <= 24 * density && startDistance != endDistance)
                     select(startDistance < endDistance)
+                if (!admitted()) return true
                 pointer = event.getPointerId(0)
                 downX = x
                 downY = event.y
@@ -230,9 +266,8 @@ internal class NativeHomeRangeInput(
                 }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     move(position(x))
-                    val changed = start != originalStart || end != originalEnd
                     finish()
-                    if (changed) commit(start, end)
+                    if (admitted()) commit(start, end)
                     view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
                 } else if (dragging && move(position(x))) {
                     val elapsed = (event.eventTime - lastTime).coerceAtLeast(1L)
@@ -255,6 +290,7 @@ internal class NativeHomeRangeInput(
     }
 
     fun cancel() {
+        relativeRemainder = 0.0
         if (pointer < 0) return
         if (start != originalStart || end != originalEnd) update(originalStart, originalEnd)
         finish()

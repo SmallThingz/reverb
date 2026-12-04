@@ -13,6 +13,44 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryAnchoredMenuAdmissionTest {
+    @Test fun menuRenameWaitsForCallerFocusAndConsumesTheSameRequestOnlyOnce() = LibraryScreenFixture().use { f ->
+        f.start()
+        val row = f.row(f.a).id
+        f.tap(row, "long-press")
+        f.owner.windowFocusChanged(false)
+        f.tap("$row.rename")
+        val page = f.page()
+        val request = checkNotNull(page.libraryRenameFocus)
+        assertEquals(page.items.single { it.id.endsWith(".name-edit") }.id, request.fieldId)
+        assertFalse(request.consume())
+        assertSame(request, f.page().libraryRenameFocus)
+        f.owner.windowFocusChanged(true)
+        f.idle()
+        assertTrue(request.consume())
+        assertFalse(request.consume())
+        assertNull(f.page().libraryRenameFocus)
+
+        assertTrue(f.screen.back())
+        f.menu(f.a, "rename")
+        val reopened = checkNotNull(f.page().libraryRenameFocus)
+        assertNotSame(request, reopened)
+        assertFalse(request.consume())
+        f.screen.stop()
+        f.start()
+        assertFalse(reopened.consume())
+        assertNull(f.page().libraryRenameFocus)
+        assertTrue(f.page().items.any { it.id.endsWith(".name-edit") })
+    }
+
+    @Test fun expandedPlayerRenameDoesNotRequestTheKeyboard() = LibraryScreenFixture().use { f ->
+        f.transport.value = RecordingPlaybackState(recording = f.a, playing = true, generation = 1)
+        f.start()
+        f.tap(f.page().items.single { it.id.endsWith(".rename") }.id)
+        val page = f.page()
+        assertTrue(page.items.any { it.id.endsWith(".name-edit") })
+        assertNull(page.libraryRenameFocus)
+    }
+
     @Test fun heldRecordingRejectsPreviouslyEnabledActionAndKeepsOutsideDismissal() = LibraryScreenFixture().use { f ->
         f.start()
         val anchor = f.row(f.a).id
@@ -34,6 +72,7 @@ class NativeLibraryAnchoredMenuAdmissionTest {
             val held = f.page()
             assertFalse(held.items.any { it.id == "library.selection.count" })
             assertNull(f.screen.saveState().getString("id"))
+            assertNull(held.libraryRenameFocus)
             assertEquals(anchor, held.anchoredMenu?.anchorId)
             assertTrue(checkNotNull(held.anchoredMenu).actions.none { it.enabled })
             f.screen.action(checkNotNull(menu.dismissId), "")

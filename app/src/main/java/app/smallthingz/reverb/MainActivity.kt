@@ -39,9 +39,13 @@ class MainActivity : ComponentActivity() {
     private val incidentHistory by lazy(LazyThreadSafetyMode.NONE) { NativeIncidentHistory(this) }
     private lateinit var renderer: NativeReverbWindow
     private var homeRangeBack: NativeHomeRangeBack? = null
+    private var libraryDetailBack: NativeLibraryDetailBack<NativeLibraryDetailBackTarget>? = null
+    private enum class BackTarget { HOME_RANGE, LIBRARY_DETAIL, PANEL }
+    private var backContextRevision = 0L
     private lateinit var routes: NativeRouteStack
     private lateinit var theme: ThemePresentationOwner
     private val owners = mutableMapOf<String, NativeScreen>()
+    private var coveredHomeRange: NativeHomeScreen? = null
     private val feedbackVisible = MutableStateFlow(false)
     private val displayNightObserver get() = (application as ReverbApplication).displayNightObserver
     private var pendingState = Bundle()
@@ -59,6 +63,7 @@ class MainActivity : ComponentActivity() {
                 renderer.present(routes.current, page)
                 presented = page
                 homeRangeBack?.refresh()
+                libraryDetailBack?.refresh()
                 motion.presented()
             }
             updateFeedbackVisibility()
@@ -132,34 +137,55 @@ class MainActivity : ComponentActivity() {
         publishTheme()
         resultHost.restoreRegistrations()
         val backCallback = object : OnBackPressedCallback(true) {
-            private var trackingRange = false
+            private var target = BackTarget.PANEL
+            private var gestureRevision: Long? = null
 
             override fun handleOnBackStarted(backEvent: androidx.activity.BackEventCompat) {
-                trackingRange = !motion.moving && homeRangeBack?.start(backEvent.progress) == true
-                if (trackingRange) return
+                gestureRevision = backContextRevision
+                target = when {
+                    !motion.moving && routes.current == "home" && homeRangeBack?.start(backEvent.progress) == true ->
+                        BackTarget.HOME_RANGE
+                    !motion.moving && routes.current == "library" && libraryDetailBack?.start(backEvent) == true ->
+                        BackTarget.LIBRARY_DETAIL
+                    else -> BackTarget.PANEL
+                }
+                if (target != BackTarget.PANEL) return
                 val route = routes.current.takeIf { started && presented != null && routes.snapshot().dropLast(1).lastOrNull() == "home" &&
                     owner().previewsRouteBack }
-                motion.startBack(route, backEvent.swipeEdge)
+                motion.startBack(route, backEvent.swipeEdge, backEvent.progress)
             }
             override fun handleOnBackProgressed(backEvent: androidx.activity.BackEventCompat) {
-                if (trackingRange) {
-                    homeRangeBack?.progress(backEvent.progress)
-                    return
+                if (gestureRevision != backContextRevision) return
+                when (target) {
+                    BackTarget.HOME_RANGE -> homeRangeBack?.progress(backEvent.progress)
+                    BackTarget.LIBRARY_DETAIL -> libraryDetailBack?.progress(backEvent)
+                    BackTarget.PANEL -> if (owner().previewsRouteBack) motion.progressBack(backEvent.progress) else motion.cancelBack()
                 }
-                if (owner().previewsRouteBack) motion.progressBack(backEvent.progress) else motion.cancelBack()
             }
             override fun handleOnBackCancelled() {
-                if (trackingRange) homeRangeBack?.cancel() else motion.cancelBack()
-                trackingRange = false
+                val current = gestureRevision == backContextRevision
+                gestureRevision = null
+                if (current) when (target) {
+                    BackTarget.HOME_RANGE -> homeRangeBack?.cancel()
+                    BackTarget.LIBRARY_DETAIL -> libraryDetailBack?.cancel()
+                    BackTarget.PANEL -> motion.cancelBack()
+                }
+                target = BackTarget.PANEL
             }
             override fun handleOnBackPressed() {
-                if (trackingRange) {
-                    trackingRange = false
-                    homeRangeBack?.pressed(tracked = true)
+                val claimed = target
+                target = BackTarget.PANEL
+                val revision = gestureRevision
+                gestureRevision = null
+                // A notification or focus change can replace the caller before Android delivers Back.
+                if (revision != null && revision != backContextRevision) return
+                if (claimed != BackTarget.PANEL) {
+                    if (claimed == BackTarget.HOME_RANGE) homeRangeBack?.pressed(tracked = true)
+                    else libraryDetailBack?.pressed(tracked = true)
                     return
                 }
                 if (motion.closingToHome) return
-                if (!motion.moving && homeRangeBack?.pressed() == true) return
+                if (!motion.moving && (homeRangeBack?.pressed() == true || libraryDetailBack?.pressed() == true)) return
                 if (owner().back()) {
                     motion.cancelBack()
                     requestRender()
@@ -267,12 +293,16 @@ class MainActivity : ComponentActivity() {
         val host = screenHost(name)
         val screen = when (name) {
             "settings" -> NativeSettingsScreen(host)
-            "library" -> NativeLibraryScreen(host)
+            "library" -> NativeLibraryScreen(host).also { library ->
+                libraryDetailBack = NativeLibraryDetailBack(library::currentDetailBack, renderer::libraryDetailBackFrame,
+                    library::commitDetailBack, library::cancelDetailBack)
+            }
             "incidents" -> NativeIncidentsScreen(host, incidentHistory)
             "onboarding" -> NativeOnboardingScreen(host)
             "home" -> NativeHomeScreen(host, blobBinding, incidentHistory).also { home ->
                 homeRangeBack = NativeHomeRangeBack(root, renderer::mountedHomeRange,
-                    home::beginRangeBack, home::cancelRangeBack, home::commitRangeBack)
+                    home::beginRangeBack, home::cancelRangeBack, home::commitRangeBack,
+                    home::closeRangeWithoutMotion)
             }
             "about" -> NativeAboutScreen(host)
             else -> error("Unknown native screen $name")
@@ -285,14 +315,17 @@ class MainActivity : ComponentActivity() {
     private inline fun changeRoute(change: () -> Boolean) {
         val previous = routes.current
         if (!change()) return
+        retireBackGestures()
         motion.changed(previous, routes.current)
         presented = null
         resultHost.retireRemoved()
         updateFeedbackVisibility()
-        if (started) owners[previous]?.stop()
+        if (started) owners[previous]?.takeUnless { it === coveredHomeRange }?.stop()
         val retained = routes.snapshot()
+        if ("library" !in retained) libraryDetailBack = null
         owners.keys.filterNot { it in retained }.forEach { owners.remove(it)?.close() }
         pendingState.keySet().filterNot { it in retained }.forEach(pendingState::remove)
+        if (routes.current == "home") coveredHomeRange = null
         if (started) owner().start()
         requestRender()
         if (previous == "onboarding") deliverPlaybackRequest()
@@ -427,15 +460,27 @@ class MainActivity : ComponentActivity() {
         BootResumeActivity.mainVisibilityChanged(this)
     }
 
-    override fun onStop() {
+    private fun retireBackGestures() {
+        backContextRevision++
         homeRangeBack?.clear()
+        libraryDetailBack?.clear()
+    }
+
+    override fun onStop() {
+        retireBackGestures()
         motion.retire()
         started = false
         insetHost.setMaterialTheme(null)
         updateFeedbackVisibility()
         root.removeCallbacks(renderFrame)
         refreshPending = false
-        owners[routes.current]?.stop()
+        try {
+            owners[routes.current]?.stop()
+        } finally {
+            val covered = coveredHomeRange
+            coveredHomeRange = null
+            covered?.stop()
+        }
         renderer.setStarted(false)
         presented = null
         BootResumeActivity.mainStopped(this)
@@ -445,7 +490,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus && ::motion.isInitialized) {
-            homeRangeBack?.clear()
+            retireBackGestures()
             motion.retire()
         }
         updateFeedbackVisibility()
@@ -472,6 +517,10 @@ class MainActivity : ComponentActivity() {
         val request = playbackRequest ?: return
         if (closed || !started || routes.current == "onboarding" ||
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        if (routes.current == "home") {
+            val home = owners["home"] as? NativeHomeScreen
+            if (home?.coverRangeForLibrary() == true) coveredHomeRange = home
+        }
         changeRoute(routes::openSavedRecordingLibrary)
         (owner() as NativeLibraryScreen).openSavedRecording(request) {
             if (playbackRequest?.token == request.token) playbackRequest = null
@@ -502,6 +551,7 @@ class MainActivity : ComponentActivity() {
         }
         mainHandler.removeCallbacksAndMessages(null)
         release { homeRangeBack?.clear() }
+        release { libraryDetailBack?.clear() }
         if (::resultHost.isInitialized) release(resultHost::close)
         owners.values.forEach { release(it::close) }
         if (::renderer.isInitialized) release(renderer::close)

@@ -58,6 +58,7 @@ internal class NativeSettingsDropdownWindow(
     private var closing = false
     private var retired = false
     private val direction = anchor.layoutDirection
+    private val openingFontScale = anchor.resources.configuration.fontScale
     private val lifecycle = anchor.findViewTreeLifecycleOwner()?.lifecycle
     private val originalFocus = host.findFocus()
     private val hidden = mutableMapOf<View, Int>()
@@ -114,7 +115,8 @@ internal class NativeSettingsDropdownWindow(
 
     fun accepts(update: NativeItem): Boolean {
         val next = update.dropdown ?: return false
-        if (!update.enabled || update.label != item.label || next.keys != model.keys || next.labels != model.labels ||
+        if (anchor.resources.configuration.fontScale != openingFontScale ||
+            !update.enabled || update.label != item.label || next.keys != model.keys || next.labels != model.labels ||
             (next.selected != published && next.selected != ownerSelection)) return false
         ownerSelection = next.selected
         return true
@@ -139,6 +141,7 @@ internal class NativeSettingsDropdownWindow(
     private fun live(): Boolean {
         if (retired || !anchor.isAttachedToWindow || !anchor.isEnabled || !anchor.isShown || !anchor.hasWindowFocus() ||
             overlay.parent !== host || anchor.windowToken != host.windowToken || anchor.layoutDirection != direction ||
+            anchor.resources.configuration.fontScale != openingFontScale ||
             lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == false ||
             anchor.width != width || anchor.height != row || host.width != hostWidth || host.height != hostHeight) return false
         anchor.getLocationOnScreen(observed)

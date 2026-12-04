@@ -26,6 +26,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+/** The range instance distinguishes separate expansions of the same catalog row. */
+internal class NativeLibraryDetailBackTarget(val rowKey: String, internal val detail: NativeLibraryDetail) {
+    val view: View get() = detail.view
+}
+
+internal class NativeLibraryRenameFocus(val fieldId: String, val consume: () -> Boolean)
+
 internal class NativeLibraryScreen(
     private val host: NativeScreenHost,
     private val knownRecordings: suspend (Context) -> List<RecordingEntity> = RecordingRepository::listKnownMetadata,
@@ -70,7 +77,9 @@ internal class NativeLibraryScreen(
     private val marked = linkedSetOf<String>()
     private var selected: Row? = null
     private var editorOwner: String? = null
+    private var renameFocus: NativeLibraryRenameFocus? = null
     private var range: NativeLibraryDetail? = null
+    private var detailBackTarget: NativeLibraryDetailBackTarget? = null
     private var mode = ""
     private var renameValidation: String? = null
     private var draft = ""
@@ -115,12 +124,17 @@ internal class NativeLibraryScreen(
     private var scanningPlayback: Pair<String, Long>? = null
     private var focusObserver: android.view.ViewTreeObserver? = null
     private val windowFocus = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-        if (focused) { shareDelivery?.foregroundChanged(); retryPlayback() }
+        if (focused) { shareDelivery?.foregroundChanged(); retryPlayback() } else detailBackTarget = null
     }
     private var actions = emptyMap<String, (String) -> Unit>()
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
-            Lifecycle.Event.ON_PAUSE -> { playbackRoute.invalidateProof(); retireShare() }
+            Lifecycle.Event.ON_PAUSE -> {
+                detailBackTarget = null
+                renameFocus = null
+                playbackRoute.invalidateProof()
+                retireShare()
+            }
             Lifecycle.Event.ON_RESUME -> { resumePromptIfReady(); shareDelivery?.foregroundChanged(); retryPlayback() }
             else -> Unit
         }
@@ -132,7 +146,12 @@ internal class NativeLibraryScreen(
     private fun error(id: Int, cause: Throwable) {
         val description = actionableErrorMessage(app, string(id), cause)
         if (closed) AppFeedbackCenter.post(description, FeedbackTone.ERROR)
-        else { failureSheet = ++serial to description; changed() }
+        else {
+            detailBackTarget = null
+            renameFocus = null
+            failureSheet = ++serial to description
+            changed()
+        }
     }
     private fun foreground() = active && !closed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
     private fun elapsed(ms: Long) = DateUtils.formatElapsedTime(ms.coerceAtLeast(0) / 1000)
@@ -373,7 +392,15 @@ internal class NativeLibraryScreen(
         changed()
     }
 
+    private fun closeRange() {
+        detailBackTarget = null
+        val old = range
+        range = null
+        old?.close()
+    }
+
     private fun collapse() {
+        renameFocus = null
         renameValidation = null
         waveformAwaitingVerification = null
         infoJob?.cancel()
@@ -383,8 +410,7 @@ internal class NativeLibraryScreen(
         mode = ""
         draft = ""
         timeDrafts.clear()
-        range?.close()
-        range = null
+        closeRange()
         RecordingPlayback.observePosition(this, false)
         changed()
     }
@@ -427,7 +453,13 @@ internal class NativeLibraryScreen(
                 }
             }
             launch { DurableSaveJobs.readiness.drop(1).collect { rebuildSections(); changed() } }
-            launch { recordingMutations.activeIds.drop(1).collect { changed() } }
+            launch { recordingMutations.activeIds.drop(1).collect { ids ->
+                if (selected?.recording?.id in ids) {
+                    detailBackTarget = null
+                    renameFocus = null
+                }
+                changed()
+            } }
             launch {
                 DurableSaveJobs.state.map { jobs -> jobs.map { Triple(it.id, it.publishedRecordingId, it.terminallyRetired) } }
                     .distinctUntilChanged().drop(1).collect { refresh() }
@@ -528,6 +560,8 @@ internal class NativeLibraryScreen(
 
     private fun commit(row: Row, failureText: Int, operation: suspend () -> Unit) {
         if (busy || !foreground() || held(row.recording)) return
+        detailBackTarget = null
+        renameFocus = null
         busy = true
         changed()
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -539,15 +573,27 @@ internal class NativeLibraryScreen(
         }
     }
 
-    private fun beginRename(row: Row) {
+    private fun beginRename(row: Row, fromMenu: Boolean = false) {
         if (busy || held(row.recording) || byId[row.recording.id]?.key != row.key) return
         retireShare(reportFailure = false)
         if (selected?.key == row.key) {
-            range?.close()
-            range = null
+            closeRange()
             mode = "rename"
         } else expand(row, initialMode = "rename")
         draft = row.recording.displayName.substringBeforeLast('.', row.recording.displayName)
+        if (fromMenu) {
+            val session = checkNotNull(editorOwner)
+            lateinit var request: NativeLibraryRenameFocus
+            request = NativeLibraryRenameFocus(row.key + ".name-edit") {
+                val admitted = renameFocus === request && selected?.key == row.key && editorOwner == session &&
+                    mode == "rename" && !busy && menuKey == null && restore == null && catalogVerified &&
+                    byId[row.recording.id]?.key == row.key && !held(row.recording) && callerCanNavigate() &&
+                    !activity.isFinishing && !activity.isDestroyed
+                if (admitted) renameFocus = null
+                admitted
+            }
+            renameFocus = request
+        }
         changed()
     }
 
@@ -828,7 +874,7 @@ internal class NativeLibraryScreen(
                         val live = current() ?: return@add
                         when (nativeLibraryRowGesture(gesture, marked.isNotEmpty())) {
                             LibraryRowGesture.Toggle -> toggle()
-                            LibraryRowGesture.Menu -> { menuKey = live.key; changed() }
+                            LibraryRowGesture.Menu -> { detailBackTarget = null; menuKey = live.key; changed() }
                             LibraryRowGesture.Open -> {
                                 expand(live)
                                 if (!playbackState.value.let { it.matches(record) && (it.playing || it.wantsPlayback) }) {
@@ -852,7 +898,7 @@ internal class NativeLibraryScreen(
                                 changed()
                             }
                         }
-                        option("rename", R.string.rename_recording, run = ::beginRename)
+                        option("rename", R.string.rename_recording) { beginRename(it, fromMenu = true) }
                         option("info", R.string.recording_info) { expand(it, initialMode = "info"); info(it) }
                         option("share", R.string.share_recording) {
                             // Menu admission requires a mounted row. The accepted revision can finish off-screen.
@@ -977,7 +1023,7 @@ internal class NativeLibraryScreen(
                         button("apply", R.string.done) { applyTimes(editor) }
                         button("rename", R.string.rename_recording) { beginRename(row) }
                         button("share", R.string.share_recording) { share(listOf(row)) { selected?.key == row.key } }
-                        button("info", R.string.recording_info) { range?.close(); range = null; info(row) }
+                        button("info", R.string.recording_info) { closeRange(); info(row) }
                         button("delete", R.string.delete_recording, available && canDelete()) { delete(listOf(row)) }
                         button("collapse", R.string.close, !busy) { collapse() }
                     }
@@ -1011,6 +1057,7 @@ internal class NativeLibraryScreen(
             else -> handlers
         }
         return NativePage(string(R.string.files_tab), items, editorsReady = bindings.ready, sheet = modal, anchoredMenu = menu,
+            libraryRenameFocus = renameFocus,
             detailTarget = row?.takeUnless { waveformAwaitingVerification == it.key }?.let { LibraryDetailTarget(it.key, when (mode) {
                 "rename" -> LibraryDetailMode.RENAME
                 "info" -> LibraryDetailMode.INFO
@@ -1026,6 +1073,35 @@ internal class NativeLibraryScreen(
     override val previewsRouteBack: Boolean
         get() = failureSheet == null && !busy && menuKey == null && mode.isEmpty() &&
             range?.trimming != true && marked.isEmpty() && selected == null
+
+    fun currentDetailBack(): NativeLibraryDetailBackTarget? {
+        val row = selected
+        val detail = range
+        if (row == null || detail == null || busy || mode.isNotEmpty() || menuKey != null ||
+            marked.isNotEmpty() || !callerCanNavigate() || activity.isFinishing || activity.isDestroyed ||
+            byId[row.recording.id]?.key != row.key || held(row.recording)) {
+            detailBackTarget = null
+            return null
+        }
+        val current = detailBackTarget
+        if (current != null && current.detail === detail && current.rowKey == row.key) return current
+        return NativeLibraryDetailBackTarget(row.key, detail).also { detailBackTarget = it }
+    }
+
+    fun cancelDetailBack(target: NativeLibraryDetailBackTarget) {
+        if (detailBackTarget === target) detailBackTarget = null
+    }
+
+    fun commitDetailBack(target: NativeLibraryDetailBackTarget) {
+        if (detailBackTarget !== target || currentDetailBack() !== target) return
+        detailBackTarget = null
+        cancelOpening()
+        if (target.detail.trimming) {
+            timeDrafts.clear()
+            target.detail.leaveTrim()
+            changed()
+        } else collapse()
+    }
 
     private fun dismissFailure() {
         failureSheet = null
@@ -1065,6 +1141,7 @@ internal class NativeLibraryScreen(
     }
 
     override fun restoreState(state: Bundle) {
+        renameFocus = null
         catalogVerified = false
         viewport.restore(state)
         restore = Bundle(state)

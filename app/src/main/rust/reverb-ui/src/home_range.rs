@@ -11,6 +11,8 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
     let row = scene.dp(56. * scale);
     let paired = right - left >= scene.dp(248. * scale);
     let wave_height = scene.dp(if scene.height < scene.dp(390.) { 232. } else { 250. });
+    let wheel_height = scene.dp(160.);
+    let preparing = page.items.iter().any(|item| item.id == "range.preparing");
     let mut slots = Vec::new();
     let mut y = margin;
     let explicit_heading = page.items.iter().any(|item| item.id == "range.heading");
@@ -23,11 +25,21 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
     ] {
         let mut indices = Vec::new();
         if group.is_empty() {
-            indices.extend(page.items.iter().enumerate().filter(|(_, item)| item.kind == "library-range").map(|(i, _)| i));
+            indices.extend(page.items.iter().enumerate().filter(|(_, item)|
+                item.kind == "library-range" || item.id == "range.preparing").map(|(i, _)| i));
         } else {
             indices.extend(group.iter().filter_map(|id| page.items.iter().position(|item| item.id == *id)));
         }
         let height = if group.is_empty() { wave_height } else { row };
+        if preparing && indices.is_empty() {
+            // Preserve the future waveform and footer positions without mounting draft inputs.
+            y += match group {
+                ["range.duration"] => wheel_height + gap,
+                ["range.start", "range.end"] => (row + gap) * if paired { 1 } else { 2 },
+                ["range.preview"] => row + gap,
+                _ => 0,
+            };
+        }
         if paired && indices.len() == 2 && group.len() == 2 {
             let mid = left + (right - left - gap) / 2;
             let first = IRect::new(left, y, mid, y + height);
@@ -38,6 +50,7 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
             y += height + gap;
         } else {
             for index in indices {
+                let height = if page.items[index].kind == "home-duration" { wheel_height } else { height };
                 slots.push((index, IRect::new(left, y, right, y + height)));
                 y += height + gap;
             }

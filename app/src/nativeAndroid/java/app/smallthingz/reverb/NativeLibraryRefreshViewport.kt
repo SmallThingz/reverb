@@ -191,7 +191,7 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
             originY = e.y
             lastY = e.y
             candidate = admitted && !pull.settling && e.y + scrollY >= paddingTop + 58f * density &&
-                e.x > .13f * width && e.x < .87f * width
+                width > 0 && e.x.isFinite() && !nativeLibraryDismissEdge(e.x, width)
         }
         if (owned && (!admitted || e.pointerCount != 1 || action == MotionEvent.ACTION_CANCEL ||
                 e.flags and MotionEvent.FLAG_CANCELED != 0)) {

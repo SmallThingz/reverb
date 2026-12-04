@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
@@ -13,144 +14,146 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class RangeWaveformFailureTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private fun reader(closeFailure: IOException? = null, closed: () -> Unit): FileInputStream {
+        val input = temp.newFile().apply { writeBytes(ByteArray(32) { it.toByte() }) }
+        return object : FileInputStream(input) {
+            override fun close() {
+                super.close()
+                closed()
+                closeFailure?.let { throw it }
+            }
+        }
+    }
+
     @Test
     fun readFailureAfterPartialSampling_isReportedOnceAndFinishesLoading() = runBlocking {
         val expected = IOException("chunk read failed")
-        var failure: Exception? = null
-        var reports = 0
-        var loading = true
-        var readerCloseCalls = 0
-        var finishCalls = 0
+        val reports = mutableListOf<Exception>()
         var passes = 0
-        val publications = mutableListOf<Int>()
-        constructRangeWaveform(
-            build = {
-                buildProgressiveWaveform(
-                    readPass = { _, onBucket ->
-                        passes++
-                        try {
-                            repeat(32) { onBucket(it, 0.5f) }
-                            throw expected
-                        } finally {
-                            readerCloseCalls++
-                        }
-                    },
-                    onSnapshot = { _, update -> publications += update.builtCount },
-                )
-            },
-            onFailure = { reports++; failure = it },
-            onFinished = { finishCalls++; loading = false },
-        )
-        assertPropagatedIOException(expected, failure)
-        assertEquals(1, reports)
+        var closes = 0
+        var finishes = 0
+        var publications = 0
+        val input = reader { closes++ }
+        val job = launch {
+            readHomeRangeWaveform(null, { pass, bucket ->
+                assertEquals(RangeWaveformPass.COARSE, pass)
+                passes++
+                input.use {
+                    repeat(32) { index ->
+                        assertEquals(index, it.read())
+                        assertTrue(bucket(index, .5f))
+                    }
+                    throw expected
+                }
+            }, { _, _ -> publications++ }, { reports.add(it) })
+        }
+        job.invokeOnCompletion { finishes++ }
+        job.join()
+        assertFalse(job.isActive)
+        assertFalse(job.isCancelled)
+        assertEquals(1, finishes)
         assertEquals(1, passes)
-        assertEquals(1, readerCloseCalls)
-        assertEquals(1, finishCalls)
-        assertFalse(loading)
-        val terminalCount = publications.size
+        assertEquals(1, closes)
+        assertFalse(input.fd.valid())
+        assertPropagatedIOException(expected, reports.single())
         kotlinx.coroutines.yield()
-        assertEquals(terminalCount, publications.size)
+        assertEquals(0, publications)
     }
 
     @Test
     fun terminalReaderCloseFailure_remainsFailureRatherThanCompletedWaveform() = runBlocking {
         val expected = IOException("reader close failed")
-        var failure: Exception? = null
-        var finished = false
-        var reports = 0
+        val reports = mutableListOf<Exception>()
         var passes = 0
-        var closeCalls = 0
-        var finishCalls = 0
-        constructRangeWaveform(
-            build = {
-                buildProgressiveWaveform(
-                    readPass = { _, onBucket ->
-                        passes++
-                        try {
-                            onBucket(0, 0.4f)
-                        } finally {
-                            closeCalls++
-                            throw expected
-                        }
-                    },
-                    onSnapshot = { _, _ -> },
-                )
-            },
-            onFailure = { reports++; failure = it },
-            onFinished = { finishCalls++; finished = true },
-        )
-        assertPropagatedIOException(expected, failure)
-        assertEquals(1, reports)
+        var closes = 0
+        var finishes = 0
+        val input = reader(expected) { closes++ }
+        val job = launch {
+            readHomeRangeWaveform(null, { pass, bucket ->
+                assertEquals(RangeWaveformPass.COARSE, pass)
+                passes++
+                input.use {
+                    assertEquals(0, it.read())
+                    assertTrue(bucket(0, .4f))
+                    floatArrayOf(.4f)
+                }
+            }, { _, _ -> error("published data from a reader that failed to close") }, { reports.add(it) })
+        }
+        job.invokeOnCompletion { finishes++ }
+        job.join()
+        assertTrue(job.isCompleted)
+        assertFalse(job.isCancelled)
         assertEquals(1, passes)
-        assertEquals(1, closeCalls)
-        assertEquals(1, finishCalls)
-        assertTrue(finished)
+        assertEquals(1, closes)
+        assertEquals(1, finishes)
+        assertFalse(input.fd.valid())
+        assertPropagatedIOException(expected, reports.single())
     }
 
     @Test
     fun cancelledBlockingRead_cleansUpWithoutFailureOrLatePublication() = runBlocking {
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        var reported = false
-        var finished = false
-        var closed = false
-        var publications = 0
-        val job = launch {
-            constructRangeWaveform(
-                build = {
-                    buildProgressiveWaveform(
-                        readPass = { _, onBucket ->
-                            entered.countDown()
-                            try {
-                                check(release.await(5, TimeUnit.SECONDS))
-                                onBucket(0, 0.5f)
-                                throw IOException("read failed after owner cancellation")
-                            } finally {
-                                closed = true
-                            }
-                        },
-                        onSnapshot = { _, _ -> publications++ },
-                    )
-                },
-                onFailure = { reported = true },
-                onFinished = { finished = true },
-            )
+        // Cover a read that checks a bucket after cancellation and a blocking read
+        // that throws before the next cancellation checkpoint.
+        for (checkBucket in listOf(true, false)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            var closes = 0
+            var finishes = 0
+            var reports = 0
+            var publications = 0
+            val input = reader { closes++ }
+            val job = launch {
+                readHomeRangeWaveform(null, { _, bucket ->
+                    input.use {
+                        assertEquals(0, it.read())
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                        if (checkBucket) bucket(0, .5f)
+                        throw IOException("read failed after owner cancellation")
+                    }
+                }, { _, _ -> publications++ }, { reports++ })
+            }
+            job.invokeOnCompletion { finishes++ }
+            try {
+                assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+                job.cancel()
+            } finally {
+                release.countDown()
+                job.join()
+            }
+            assertTrue(job.isCancelled)
+            assertEquals(1, closes)
+            assertFalse(input.fd.valid())
+            assertEquals(1, finishes)
+            assertEquals(0, reports)
+            assertEquals(0, publications)
         }
-        try {
-            assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
-            job.cancel()
-        } finally {
-            release.countDown()
-            job.join()
-        }
-        assertTrue(job.isCancelled)
-        assertTrue(closed)
-        assertTrue(finished)
-        assertFalse(reported)
-        assertEquals(0, publications)
     }
 
     @Test
-    fun explicitCancellationAndFatalErrorsAreNeverConvertedToVisualizationFailure() = runBlocking {
+    fun explicitCancellationAndFatalErrorsAreNeverConvertedToVisualizationFailure() = runBlocking(Dispatchers.IO) {
         for (expected in listOf(CancellationException("cancelled"), AssertionError("fatal"))) {
-            var observed: Throwable? = null
-            var reported = false
-            var finished = false
-            try {
-                constructRangeWaveform(
-                    build = { throw expected },
-                    onFailure = { reported = true },
-                    onFinished = { finished = true },
-                )
+            var closes = 0
+            var reports = 0
+            val input = reader { closes++ }
+            val observed = try {
+                readHomeRangeWaveform(null, { _, _ -> input.use { throw expected } },
+                    { _, _ -> error("unexpected publication") }, { reports++ })
+                null
             } catch (error: Throwable) {
-                observed = error
+                error
             }
             assertSame(expected, observed)
-            assertFalse(reported)
-            assertTrue(finished)
+            assertEquals(0, reports)
+            assertEquals(1, closes)
+            assertFalse(input.fd.valid())
         }
     }
 

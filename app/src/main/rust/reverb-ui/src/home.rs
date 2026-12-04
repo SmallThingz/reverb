@@ -1,6 +1,9 @@
 //! Geometry of the stationary Home surface. Inputs and outputs are physical pixels.
 use native_ui::IRect;
 
+#[path = "home_duration.rs"]
+mod duration;
+
 pub fn minimum_height(density: f32) -> i32 {
     (58.0 * density).round() as i32
 }
@@ -47,6 +50,15 @@ pub fn permission_layout(id: &str, width: i32, height: i32, density: f32, rtl: b
     })
 }
 
+/// The full reachable swipe area above the stationary selector and action cluster.
+pub(crate) fn swipe_bounds(width: i32, height: i32, density: f32) -> IRect {
+    let top = minimum_height(density).min(height.max(0));
+    let gutter = (18. * density).round() as i32;
+    let available = (width - 2 * gutter).max(0);
+    let remaining = (height - top - (112. * density).round() as i32 - gutter).max(0);
+    IRect::from_xywh(gutter.min(width / 2), top, available, remaining)
+}
+
 /// Capture controls are stationary while the selected buffer changes.
 pub fn layout(id: &str, width: i32, height: i32, density: f32, rtl: bool) -> Option<IRect> {
     if width <= 0 || !density.is_finite() || density <= 0.0 {
@@ -54,18 +66,17 @@ pub fn layout(id: &str, width: i32, height: i32, density: f32, rtl: bool) -> Opt
     }
     if let Some(bounds) = toolbar(id, width, density, rtl) { return Some(bounds); }
     let px = |dp: f32| (dp * density).round() as i32;
-    let top = minimum_height(density).min(height.max(0));
-    let gutter = px(18.);
-    let available = (width - 2 * gutter).max(0);
-    let body = (height - top).max(0);
-    let cluster_height = px(112.).min(body);
-    let bottom_spacer = px(18.).min(body - cluster_height);
-    let blob_height = body - cluster_height - bottom_spacer;
-    let cluster_top = top + blob_height;
+    let swipe = swipe_bounds(width, height, density);
+    let top = swipe.top;
+    let gutter = swipe.left;
+    let available = swipe.width();
+    let cluster_height = px(112.).min((height - swipe.top).max(0));
+    let blob_height = swipe.height();
+    let cluster_top = swipe.bottom;
     let blob = px((available as f32 / density * 0.90).min(blob_height as f32 / density * 0.94).min(372.));
     let half = |spare: i32| (spare + 1) / 2;
-    let blob_left = gutter + half(available - blob);
-    let blob_top = top + half(blob_height - blob);
+    let blob_left = swipe.left + half(available - blob);
+    let blob_top = swipe.top + half(blob_height - blob);
     let cy = blob_top + blob / 2;
     let centered = |w, h, y| IRect::from_xywh(half(width - w), y, w, h);
     let physical = |r: IRect| if rtl {

@@ -311,7 +311,13 @@ internal class NativeSettingsOwner(
 
     fun navigateBack(renderedActivation: Any) {
         if (!acceptsInput(renderedActivation)) {
-            if (canNavigateWhileHydrating(renderedActivation)) leaveSettings()
+            if (ownsHydrationBack && state.activation === renderedActivation && !state.persisting &&
+                !notificationDurationInteraction.pending && quickTileEditorState.editorOpen) {
+                if (quickTileEditorState.closeEditor()) {
+                    resetBackConfirmation()
+                    notifyChanged()
+                }
+            } else if (canNavigateWhileHydrating(renderedActivation)) leaveSettings()
             return
         }
         when {
@@ -601,7 +607,7 @@ internal class NativeSettingsOwner(
 
     fun autoStartChanged(owner: Any, enabled: Boolean) {
         if (!featureInputReady(owner) || !autoStartChoice.loaded) return
-        if (enabled && autoStartChoice.saving) return
+        if (enabled && (autoStartChoice.saving || autoStartPermissionPending)) return
         cancelAutoStartPermissionRequest()
         if (!enabled || BootResumeActivity.overlayAvailable(context)) {
             editSnapshot(snapshot.copy(autoStartAfterRestart = enabled))

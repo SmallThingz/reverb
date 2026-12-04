@@ -94,6 +94,29 @@ class NativeSettingsAutoStartDraftTest {
         }
     }
 
+    @Test fun pendingOverlayEnableCanBeTurnedOffAndLateGrantCannotEnableBoot() = runBlocking {
+        Fixture(this, overlayGranted = false).use { f ->
+            f.open()
+            f.requestPermission()
+            val requests = f.context.overlayLaunches
+            f.owner.autoStartChanged(f.owner.state.activation, true)
+            assertEquals(requests, f.context.overlayLaunches)
+            val pending = f.item("restart.auto")
+            assertTrue(pending.checked)
+            assertTrue(pending.enabled)
+            assertEquals(f.context.getString(R.string.auto_start_permission_pending), pending.value)
+            f.choose(false)
+            assertFalse(f.owner.autoStartChoice.permissionPending)
+            assertFalse(f.item("restart.auto").checked)
+            f.returnFromPermission(granted = true)
+            f.assertDraft(enabled = false, dirty = false)
+            assertFalse(f.item("restart.auto").checked)
+            assertEquals(requests, f.context.overlayLaunches)
+            assertNull(f.rawAutoStart)
+            assertNull(AutoStartAfterRestart.admission(f.context))
+        }
+    }
+
     @Test fun undoOfAnotherDirtyFieldAlsoRetiresPendingOverlayEnable() = runBlocking {
         Fixture(this, overlayGranted = false).use { f ->
             f.open()

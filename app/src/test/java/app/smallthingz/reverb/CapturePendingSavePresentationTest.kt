@@ -25,6 +25,14 @@ import java.util.concurrent.TimeUnit.MILLISECONDS
 
 class HomeClearBindingActivity : ComponentActivity() {
     val connections = mutableSetOf<ServiceConnection>()
+    var countHomeStrings = false
+    var homeStrings = 0
+    override fun getResources(): android.content.res.Resources {
+        if (countHomeStrings && Thread.currentThread().stackTrace.any {
+                it.className == NativeHomeScreen::class.java.name && it.methodName == "text"
+            }) homeStrings++
+        return super.getResources()
+    }
     override fun bindService(service: Intent, connection: ServiceConnection, flags: Int): Boolean {
         if (service.component?.className != ReverbService::class.java.name)
             return super.bindService(service, connection, flags)
@@ -43,6 +51,8 @@ class HomeClearServiceShadow {
     val snapshotSlots = mutableListOf<ReverbService.BufferSlot>()
     lateinit var snapshotReply: (ReverbService.TimelineSnapshot?) -> Unit
     var onDump: (ReverbService.TimelineSnapshot, Float, Float) -> Unit = { _, _, _ -> }
+    var cancellable = false
+    @Implementation fun currentExportCancellable(): Boolean = cancellable
     @Implementation fun getState(callback: ReverbService.StateCallback) { reads.add(callback) }
     @Implementation fun setAppUiForeground(owner: Any, foreground: Boolean) {}
     @Implementation fun acquireTimelineSnapshot(slot: ReverbService.BufferSlot, callback: (ReverbService.TimelineSnapshot?) -> Unit) {

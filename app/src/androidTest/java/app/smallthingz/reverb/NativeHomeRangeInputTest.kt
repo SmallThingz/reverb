@@ -16,6 +16,35 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeHomeRangeInputTest {
+    @Test fun relativeEndpointStepsRetainOnlyAdmittedSubFloatMotion() = runOnDeviceMain {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val view = View(context)
+        val first = 16_777_216.0 // Float spacing is two seconds here.
+        val end = first + 16
+        val changes = mutableListOf<Double>()
+        var admitted = true
+        val input = NativeHomeRangeInput(view, end, { admitted }, {}, { _, _ -> }, {},
+            { _, _ -> }, { start, _ -> changes += start })
+        try {
+            input.bind(first, end)
+            fun step() = view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)
+            assertTrue(step())
+            assertTrue(changes.isEmpty())
+            admitted = false
+            assertFalse(step())
+            admitted = true
+            assertTrue(step())
+            assertEquals(listOf(first + 2), changes)
+            input.bind(first, end)
+            assertTrue(step())
+            input.cancel()
+            assertTrue(step())
+            assertEquals(listOf(first + 2), changes)
+            assertTrue(step())
+            assertEquals(listOf(first + 2, first + 2), changes)
+        } finally { input.close() }
+    }
+
     @Test fun endpointInputSharesThePublishedRasterAndCancelledDragsDoNotCommit() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
@@ -40,7 +69,15 @@ class NativeHomeRangeInputTest {
                     val event = MotionEvent.obtain(0L, 16L, action, width * fraction, 48f, 0)
                     try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
                 }
+                val targets = mutableListOf<Boolean>()
+                owner.onTargetSelected = {
+                    targets += it
+                    owner.setEditingEnd(it)
+                }
+                owner.setEditingEnd(true)
+                assertTrue(targets.isEmpty())
                 touch(MotionEvent.ACTION_DOWN, .2f)
+                assertEquals(listOf(false), targets)
                 touch(MotionEvent.ACTION_MOVE, .5f)
                 owner.cancelInput()
                 touch(MotionEvent.ACTION_UP, .6f)
@@ -49,6 +86,7 @@ class NativeHomeRangeInputTest {
                 touch(MotionEvent.ACTION_DOWN, .8f)
                 touch(MotionEvent.ACTION_MOVE, .6f)
                 touch(MotionEvent.ACTION_UP, .5f)
+                assertEquals(true, targets.last())
                 assertEquals(20.0 to 50.0, changes.single())
                 assertEquals(context.getString(R.string.range_end_accessibility),
                     view.createAccessibilityNodeInfo().contentDescription)
@@ -61,7 +99,8 @@ class NativeHomeRangeInputTest {
                 for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
                     assertTrue(view.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_DPAD_RIGHT)))
                 assertEquals(31.0 to 50.0, changes.last())
-                assertEquals(4, admissions)
+                assertEquals(false, targets.last())
+                assertEquals(5, admissions)
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, view.importantForAccessibility)
             } finally { owner.close() }
             assertEquals(0, parent.childCount)

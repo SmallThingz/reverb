@@ -38,6 +38,31 @@ class NativeHomeHorizontalDragTest {
         assertEquals(listOf(.25f to .5f), release)
     }
 
+    @Test fun stationarySwipeAreaDeliversPhysicalPostSlopDeltasWithoutAuditionOrClick() {
+        val deltas = mutableListOf<Float>()
+        val finishes = mutableListOf<Boolean>()
+        var starts = 0
+        blob.layoutDirection = android.view.View.LAYOUT_DIRECTION_RTL
+        blob.onBufferDragStart = { starts++ }
+        blob.onBufferDragDelta = { deltas += it }
+        blob.onBufferDragFinish = { finishes += it }
+        blob.onAudition = { _, _ -> error("Outside-blob swipe entered audition") }
+        blob.setOnClickListener { error("Outside-blob tap invoked capture") }
+        val surfaceInput = NativeMotionEvents(blob::onSwipeSurfaceTouch)
+        fun send(action: Int, x: Float) = surfaceInput.one(action, x, 20f)
+        send(MotionEvent.ACTION_DOWN, 200f)
+        send(MotionEvent.ACTION_UP, 200f)
+        send(MotionEvent.ACTION_DOWN, 200f)
+        send(MotionEvent.ACTION_MOVE, 197f - slop)
+        send(MotionEvent.ACTION_UP, 193f - slop)
+        send(MotionEvent.ACTION_DOWN, 10f)
+        send(MotionEvent.ACTION_MOVE, 12f + slop)
+        send(MotionEvent.ACTION_CANCEL, 12f + slop)
+        assertEquals(2, starts)
+        assertEquals(listOf(-3f, -4f, 2f), deltas)
+        assertEquals(listOf(false, true), finishes)
+    }
+
     @Test fun secondaryMouseIsRejectedWhilePrimaryCanCommit() {
         val contact = Contact(7, 100f, 20f)
         fun mouse(action: Int, x: Float, button: Int) =
