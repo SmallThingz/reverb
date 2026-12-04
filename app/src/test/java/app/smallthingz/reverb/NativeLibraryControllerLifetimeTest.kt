@@ -422,11 +422,33 @@ class NativeLibraryControllerLifetimeTest {
                     assertTrue(current.isActive)
                     assertEquals(listOf(current), reads)
                     if (interruption == "replace row") assertNull(f.awaitingWaveform)
+                    val before = checkNotNull(f.screen.page().libraryWindow)
+                    val sections = ReflectionHelpers.getField<List<LibraryListItem>>(f.screen, "sections")
+                    val original = sections.withIndex().single { (_, section) ->
+                        section is LibraryListItem.Recording && section.recording.id == foreign.id
+                    }
+                    val foreignSlot = before.slots[original.index]
+                    assertEquals("library-recording", foreignSlot.kind)
+
                     val updated = foreign.copy(displayName = "Nested scan result.wav")
                     assertTrue(reply.complete(listOf(file, sibling, writable, updated)))
                     f.idle()
                     assertTrue(current.isCompleted && !current.isCancelled)
-                    assertEquals(updated.displayName, f.row(updated).label)
+                    val after = checkNotNull(f.screen.page().libraryWindow)
+                    val slot = after.slots.withIndex().single { it.value.id == foreignSlot.id }
+                    assertEquals("Nested reply placed the renamed recording last", after.slots.lastIndex, slot.index)
+                    assertEquals(foreignSlot, slot.value)
+                    after.request(after.revision, slot.index, slot.index + 1)
+                    f.idle()
+                    val page = f.screen.page()
+                    val visible = checkNotNull(page.libraryWindow)
+                    assertEquals(after.revision, visible.revision)
+                    assertEquals(slot.index, visible.first)
+                    assertEquals(slot.index + 1, visible.endExclusive)
+                    assertEquals(slot.index, visible.itemRows[foreignSlot.id])
+                    val renamed = page.items.single { it.id == foreignSlot.id && it.kind == foreignSlot.kind }
+                    assertEquals(updated.displayName, renamed.label)
+                    assertSame(current, f.scan)
                     assertEquals(listOf(current), reads)
                     if (automaticWaveform) {
                         val live = checkNotNull(f.range)
