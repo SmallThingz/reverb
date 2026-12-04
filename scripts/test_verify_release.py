@@ -165,7 +165,7 @@ def tiny_elf(abi, segments=((1, 0, 0, 0x4000), (1, 0x100, 0x4100, 0x4000)), *, t
 def native_fixtures():
     return {f'lib/{abi}/{name}': (tiny_elf(abi), zipfile.ZIP_STORED)
             for abi in ABI_ELF for name in ('libreverb_file_move.so', 'libsmallthingz_native_ui.so',
-                                            'libsmallthingz_inspection_jni.so')}
+                                            'libsmallthingz_inspection_jni.so', 'libreverb_range_playhead_jni.so')}
 
 
 def signing_entry(block_id, value=b'x'):
@@ -229,7 +229,8 @@ class NativeLibrariesTests(unittest.TestCase):
 
     def test_backend_and_android_adapter_required_for_each_abi(self):
         for abi in ABI_ELF:
-            for name in ('libsmallthingz_native_ui.so', 'libsmallthingz_inspection_jni.so'):
+            for name in ('libsmallthingz_native_ui.so', 'libsmallthingz_inspection_jni.so',
+                         'libreverb_range_playhead_jni.so'):
                 path = f'lib/{abi}/{name}'
                 with self.subTest(path=path):
                     libraries = native_fixtures()
