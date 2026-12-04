@@ -18,7 +18,8 @@ internal class SourceFocusWindowFixture {
     val field = NativeItem("name", "Name", "draft", "edit", editorRestoreKey = "entry")
     private val action = NativeItem("continue", "Continue")
     val editor: EditText get() = checkNotNull(host.findViewWithTag("name"))
-    val button: Button get() = buttons(host).single { it.text.toString() == action.label }
+    val button: Button get() = buttonWithCaption(action.label)
+    fun buttonWithCaption(caption: String): Button = buttons(host).single { it.text.toString() == caption }
 
     private fun buttons(view: View): Sequence<Button> = sequence {
         if (view is Button) yield(view)

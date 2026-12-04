@@ -1,22 +1,55 @@
 package app.smallthingz.reverb
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeActionFocusWindowTest {
+    @Test fun localizedMultilineCaptionsRemainOneVisibleActionInBothAndroidButtonPaths() = SourceFocusWindowFixture().exercise {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val french = context.createConfigurationContext(Configuration(context.resources.configuration).apply {
+            setLocale(Locale.FRENCH)
+        })
+        val permission = NativeItem("permission.ALL_FILES", french.getString(R.string.permission_required),
+            french.getString(R.string.permission_required_message), "button")
+        val recording = NativeItem("recording.open", "Échantillon", "01:24", "library-recording")
+        for ((route, item) in listOf("onboarding" to permission, "library" to recording)) {
+            present(route, item)
+            runOnDeviceMain {
+                val caption = item.label + "\n" + item.value
+                val action = buttonWithCaption(caption)
+                val layout = requireNotNull(action.layout)
+                val last = layout.lineCount - 1
+                assertTrue(last >= 1)
+                assertTrue(layout.getLineForOffset(item.label.length + 1) > 0)
+                assertEquals(caption.length, layout.getLineEnd(last))
+                assertEquals(0, layout.getEllipsisCount(last))
+                assertTrue(layout.getLineBottom(last) <= action.height - action.compoundPaddingTop - action.compoundPaddingBottom)
+                val info = action.createAccessibilityNodeInfo()
+                assertEquals(caption, info.text.toString())
+                assertTrue(info.isClickable && info.isEnabled)
+                assertTrue(action.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals(item.id, actions.last())
+            }
+        }
+        assertEquals(listOf(permission.id, recording.id), actions)
+    }
+
     private fun buttons(view: View): Sequence<Button> = sequence {
         if (view is Button) yield(view)
         if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(buttons(view.getChildAt(i)))
