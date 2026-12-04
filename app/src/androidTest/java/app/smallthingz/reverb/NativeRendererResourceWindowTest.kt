@@ -2,8 +2,10 @@ package app.smallthingz.reverb
 
 import android.os.SystemClock
 import android.view.View
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentDialog
 import androidx.lifecycle.Lifecycle
@@ -27,14 +29,14 @@ class NativeRendererResourceWindowTest {
     private fun read(owner: Any, name: String): Any? =
         owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
 
-    private fun install(activity: MainActivity): NativeReverbWindow {
+    private fun install(activity: MainActivity, onAction: (String) -> Unit = {}): NativeReverbWindow {
         val routes = read(activity, "routes") as NativeRouteStack
         @Suppress("UNCHECKED_CAST")
         val owners = read(activity, "owners") as MutableMap<String, NativeScreen>
         owners[routes.current]?.stop()
         owners.put("library", object : NativeScreen {
             override fun page() = publication
-            override fun action(id: String, value: String) = Unit
+            override fun action(id: String, value: String) = onAction(id)
         })?.close()
         MainActivity::class.java.getDeclaredField("routes").apply { isAccessible = true }
             .set(activity, NativeRouteStack(false, listOf("home", "library")))
@@ -55,6 +57,75 @@ class NativeRendererResourceWindowTest {
             SystemClock.sleep(16)
         } while (SystemClock.uptimeMillis() < until)
         fail(label)
+    }
+
+    @Test fun transientZeroSizePresentsLatestPageAndRetainsTheMountedEditor() {
+        fun withAction(id: String, label: String) = page.copy(
+            items = page.items + NativeItem(id, label),
+            libraryWindow = checkNotNull(page.libraryWindow).copy(itemRows = mapOf(field to 0, id to 0)),
+        )
+        val initial = withAction("initial", "Initial action")
+        val intermediate = withAction("intermediate", "Superseded action")
+        val latest = withAction("latest", "Latest action")
+        val actions = mutableListOf<String>()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var renderer: NativeReverbWindow
+            lateinit var root: FrameLayout
+            lateinit var viewport: ScrollView
+            lateinit var editor: EditText
+            scenario.onActivity {
+                publication = initial
+                renderer = install(it) { id -> actions.add(id) }
+                root = read(it, "root") as FrameLayout
+            }
+            await(scenario, "measured initial action and editor") {
+                (root.findViewWithTag<Button>("initial")?.width ?: 0) > 0 &&
+                    (root.findViewWithTag<EditText>(field)?.width ?: 0) > 0 && root.hasWindowFocus()
+            }
+            scenario.onActivity { activity ->
+                viewport = checkNotNull(renderer.libraryViewport)
+                editor = viewport.findViewWithTag(field)
+                assertTrue(editor.requestFocusFromTouch())
+                editor.setSelection(2, 8)
+                val width = root.width
+                val height = root.height
+                fun layoutWidth(px: Int) {
+                    root.measure(View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    root.layout(root.left, root.top, root.left + px, root.top + height)
+                }
+
+                // No Looper turn between size loss, either publication, and the same-size return.
+                layoutWidth(0)
+                assertEquals(0, root.width)
+                val renderFrame = read(activity, "renderFrame") as Runnable
+                for (next in listOf(intermediate, latest)) {
+                    publication = next
+                    renderFrame.run()
+                    assertSame(next, activity.nativeScreenPage())
+                }
+                assertSame(viewport, renderer.libraryViewport)
+                assertNotNull(viewport.findViewWithTag<Button>("initial"))
+                layoutWidth(width)
+                assertSame(viewport, renderer.libraryViewport)
+                assertNull(viewport.findViewWithTag<View>("initial"))
+                assertNull(viewport.findViewWithTag<View>("intermediate"))
+                assertEquals("Latest action", checkNotNull(viewport.findViewWithTag<Button>("latest")).text.toString())
+            }
+            await(scenario, "latest action laid out after the queued retirement") {
+                (root.findViewWithTag<Button>("latest")?.width ?: 0) > 0
+            }
+            scenario.onActivity {
+                assertSame(viewport, renderer.libraryViewport)
+                assertSame(editor, viewport.findViewWithTag<EditText>(field))
+                assertTrue(editor.isFocused)
+                assertEquals("partial draft", editor.text.toString())
+                assertEquals(2, editor.selectionStart)
+                assertEquals(8, editor.selectionEnd)
+                assertTrue(viewport.findViewWithTag<Button>("latest").performClick())
+                assertEquals(listOf("latest"), actions)
+            }
+        }
     }
 
     @Test fun zeroSizeRetiresSceneAndPositiveSizeRestoresEditorWithoutPagePublication() {

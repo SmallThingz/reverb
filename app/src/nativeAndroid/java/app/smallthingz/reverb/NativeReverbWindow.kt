@@ -420,13 +420,29 @@ internal class NativeReverbWindow(
     private var scrollPosition = 0
     private var updating = false
     private var drawingPreview = false
+    private var fullRenderPending = false
     private var lastWidth = -1
     private var lastHeight = -1
     private var lastRtl: Boolean? = null
     private var lastFontScale = -1f
     private var lastIncidentLocales: android.os.LocaleList? = null
     private var lastDensity = -1f
-    private val resized = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> render(false) }
+    private fun needsLoadingMount() = route == "onboarding" && onboardingLoading == null &&
+        items.singleOrNull()?.kind == "onboarding-progress"
+
+    private val mountLoadingAfterLayout = Runnable {
+        if (needsLoadingMount()) render(false)
+    }
+    private val resized = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        if (needsLoadingMount() && hasHostArea()) {
+            // The viewport's children have already been laid out. Mount the scene and spinner
+            // after this traversal so adding them requests their first measure and layout.
+            host.removeCallbacks(mountLoadingAfterLayout)
+            host.post(mountLoadingAfterLayout)
+        } else {
+            render(false)
+        }
+    }
     private fun hasHostArea() = host.width > host.paddingLeft + host.paddingRight &&
         host.height > host.paddingTop + host.paddingBottom
 
@@ -622,7 +638,7 @@ internal class NativeReverbWindow(
             if (libraryInfo != null) bindVisibleInfo()
             return
         }
-        if (sameScene && route == "library" && page.libraryWindow != null && bindSaveProgress(page.items)) {
+        if (sameScene && !fullRenderPending && route == "library" && page.libraryWindow != null && bindSaveProgress(page.items)) {
             packetNeedsEncoding = true
             progressPacketPending = true
             return
@@ -1031,6 +1047,9 @@ internal class NativeReverbWindow(
 
     private fun render(changed: Boolean, compressionFrame: Boolean) {
         if (!started || awaitingPage || closed) return
+        // A publication can arrive while either the host or its viewport has no usable area.
+        // Keep it pending even if the next layout restores exactly the last submitted size.
+        if (changed) fullRenderPending = true
         if (!hasHostArea()) {
             // Finish this layout pass before removing the viewport. A positive resize in
             // the same pass keeps its scene; a sustained loss releases its JNI references.
@@ -1064,6 +1083,7 @@ internal class NativeReverbWindow(
             }
             mounted.bind(model)
             bindConfirmation()
+            fullRenderPending = false
             return
         }
         if (packet == null) return
@@ -1112,7 +1132,8 @@ internal class NativeReverbWindow(
         val rtl = host.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val fontScale = host.resources.configuration.fontScale
         val incidentLocales = if (route == "incidents") host.resources.configuration.locales else null
-        if (!changed && !compressionFrame && lastWidth == width && lastHeight == height && lastDensity == density &&
+        val submitPage = fullRenderPending || lastWidth < 0
+        if (!submitPage && !compressionFrame && lastWidth == width && lastHeight == height && lastDensity == density &&
             lastRtl == rtl && lastFontScale == fontScale && lastIncidentLocales == incidentLocales) return
         updating = true
         try {
@@ -1149,9 +1170,9 @@ internal class NativeReverbWindow(
                 settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
             var geometry = try {
                 val payload = when {
-                    visual != null && (changed || lastWidth < 0 || submittedCompressionItem != slider) ->
+                    visual != null && (submitPage || submittedCompressionItem != slider) ->
                         if (visual === settings) currentPacket() else encodePage(route, visual)
-                    visual == null && (changed || progressPacketPending || lastWidth < 0) ->
+                    visual == null && (submitPage || progressPacketPending) ->
                         catalog.packet(checkNotNull(currentPacket()), items)
                     else -> null
                 }
@@ -1348,6 +1369,7 @@ internal class NativeReverbWindow(
             lastRtl = rtl
             lastFontScale = fontScale
             lastIncidentLocales = incidentLocales
+            fullRenderPending = false
         } finally {
             updating = false
         }
@@ -1714,6 +1736,7 @@ internal class NativeReverbWindow(
     }
 
     private fun release(lostSize: Boolean = false) {
+        host.removeCallbacks(mountLoadingAfterLayout)
         retireOnboardingLoading()
         host.removeCallbacks(retireEmptyHost)
         host.removeCallbacks(reconcileCapture)
