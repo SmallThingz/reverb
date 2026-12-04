@@ -90,10 +90,15 @@ class NativeLibraryInfoShareTest {
         f.tap(open, "long-press")
         val initial = checkNotNull(f.page().libraryWindow)
         initial.request(initial.revision, 80, 95)
-        val pinned = checkNotNull(f.page().libraryWindow)
-        val share = open + ".share"
-        assertTrue(pinned.itemRows.getValue(share) !in pinned.first until pinned.endExclusive)
+        val page = f.page()
+        val pinned = checkNotNull(page.libraryWindow)
+        val menu = checkNotNull(page.anchoredMenu)
+        assertEquals(open, menu.anchorId)
+        assertTrue(pinned.itemRows.getValue(open) !in pinned.first until pinned.endExclusive)
+        val share = menu.actions.single { it.id == "$open.share" && it.enabled }.id
+        assertFalse(page.items.any { it.id == share })
         f.tap(share)
+        assertNull(f.page().anchoredMenu)
         assertFalse(f.page().items.any { it.id == open || it.id == share })
         assertNull(shadowOf(f.host.activity).nextStartedActivity)
         return recording

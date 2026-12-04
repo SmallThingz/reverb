@@ -3,12 +3,17 @@ package app.smallthingz.reverb
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Outline
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.ContextThemeWrapper
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.BackEventCompat
@@ -61,6 +66,15 @@ internal class NativeAboutScreen(
         val surface = checkNotNull(sheet.findViewById<ScrollView>(R.id.about_scroll))
         checkNotNull(sheet.findViewById<TextView>(R.id.about_version)).text = version
         showError(sheet)
+        val shape = surface.background as GradientDrawable
+        val radius = requireNotNull(shape.cornerRadii)[4]
+        surface.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                // Extend the top corners above the viewport; only the bottom arc clips content.
+                outline.setRoundRect(0, -kotlin.math.ceil(radius).toInt(), view.width, view.height, radius)
+            }
+        }
+        applyPalette(sheet, surface)
         surface.doOnLayout { if (dialog === sheet) surface.scrollTo(0, scrollPosition) }
         val handle = checkNotNull(sheet.findViewById<View>(R.id.about_handle))
         handle.setOnClickListener { sheet.cancel() }
@@ -119,9 +133,31 @@ internal class NativeAboutScreen(
     }
 
     override fun themeChanged() {
-        if (dialog?.isShowing != true || mountedDark == host.effectiveDark) return
-        stop()
-        start()
+        val sheet = dialog ?: return
+        if (!sheet.isShowing || mountedDark == host.effectiveDark) return
+        mountedDark = host.effectiveDark
+        applyPalette(sheet, checkNotNull(sheet.findViewById(R.id.about_scroll)))
+    }
+
+    private fun applyPalette(sheet: ComponentDialog, surface: ScrollView) {
+        surface.background = ReverbMaterialBinding.windowEdge(surface, mountedDark, false)
+        val theme = if (mountedDark) R.style.NativeAboutDark else R.style.NativeAboutLight
+        val context = ContextThemeWrapper(activity, theme)
+        val colors = context.obtainStyledAttributes(intArrayOf(android.R.attr.textColorPrimary,
+            android.R.attr.textColorSecondary, android.R.attr.colorError))
+        try {
+            val primary = requireNotNull(colors.getColorStateList(0))
+            val secondary = requireNotNull(colors.getColorStateList(1))
+            sheet.findViewById<TextView>(R.id.about_name)?.setTextColor(primary)
+            sheet.findViewById<TextView>(R.id.about_version)?.setTextColor(secondary)
+            sheet.findViewById<TextView>(R.id.about_error)?.setTextColor(requireNotNull(colors.getColorStateList(2)))
+            val button = sheet.findViewById<ViewGroup>(R.id.about_repository)?.getChildAt(0) as? TextView
+            button?.setTextColor(primary)
+            button?.compoundDrawableTintList = primary
+            sheet.findViewById<ViewGroup>(R.id.about_handle)?.getChildAt(0)?.backgroundTintList = secondary
+        } finally {
+            colors.recycle()
+        }
     }
 
     override fun onClick(view: View) {

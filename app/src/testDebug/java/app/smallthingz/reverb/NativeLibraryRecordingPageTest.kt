@@ -55,6 +55,7 @@ class NativeLibraryRecordingPageTest {
     }
 
     private fun assertNoRecordingAction(items: List<NativeItem>) {
+        assertNull(screen.page().anchoredMenu)
         assertFalse(items.any { it.kind == "library-recording-selected" || it.id == "library.selection.count" ||
             it.id.endsWith(".name") || it.id.endsWith(".rename") })
     }
@@ -206,11 +207,16 @@ class NativeLibraryRecordingPageTest {
         val live = updated.single { it.label == old.label }
         assertNotEquals(old.id, live.id)
         screen.action(live.id, "long-press")
-        val menu = screen.page().items
-        assertEquals(host.activity.getString(R.string.rename_recording), menu.single { it.id == live.id + ".rename" }.label)
-        assertEquals(host.activity.getString(R.string.common_cancel), menu.single { it.id == live.id + ".cancel" }.label)
-        screen.action(live.id + ".cancel", "")
-        screen.page()
+        val opened = screen.page()
+        val menu = checkNotNull(opened.anchoredMenu)
+        val expected = listOf("select", "rename", "info", "share", "trim", "delete").map { live.id + "." + it }
+        assertEquals(6, menu.actions.size)
+        assertEquals(expected.toSet(), menu.actions.map { it.id }.toSet())
+        assertEquals(host.activity.getString(R.string.rename_recording), menu.actions.single { it.id == live.id + ".rename" }.label)
+        assertFalse(menu.actions.any { it.id == menu.dismissId })
+        assertFalse(opened.items.any { it.id in expected || it.id == menu.dismissId })
+        screen.action(menu.dismissId, "")
+        assertNull(screen.page().anchoredMenu)
         screen.action(live.id, "select")
         assertEquals("library-recording-selected", screen.page().items.single { it.id == live.id }.kind)
     }

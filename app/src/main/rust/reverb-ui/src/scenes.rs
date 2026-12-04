@@ -16,9 +16,18 @@ fn place(scene: &mut Scene, index: usize, rect: IRect) {
 }
 
 pub(crate) fn layout(page: &Page, scene: &mut Scene) {
+    layout_with_geometry(page, scene, settings::Geometry::default());
+}
+
+/// Returns the Settings intrinsic bottom, including the footer inset, before viewport clamping.
+pub(crate) fn layout_with_geometry(page: &Page, scene: &mut Scene, geometry: settings::Geometry) -> Option<i32> {
     let margin = scene.dp(16.).min(scene.width / 8);
     let right = scene.width - margin;
     let text_scale = scene.font_scale.max(1.);
+    if page.route == "home" && page.items.iter().any(|item| item.kind == "library-range") {
+        super::home_range::layout(page, scene);
+        return None;
+    }
     let stationary_home = page.route == "home" &&
         page.items.iter().any(|item| item.id.starts_with("home.capture."));
     let permission_home = page.route == "home" && page.items.iter().any(|item| item.id == "permission.allow");
@@ -38,7 +47,7 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
                 overflow = bottom;
             }
         }
-        return;
+        return None;
     }
 
     let mut top = scene.dp(8.);
@@ -70,13 +79,18 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
         top = bottom;
     }
     let keys = page.items.iter().filter(|i| toolbar_bounds(&i.id).is_none()).map(|i| (i.id.as_str(), i.kind.as_str()));
-    let rows = match page.route.as_str() {
-        "onboarding" => onboarding::layout(keys, margin, right, top, scene.density).0,
-        "library" => library::layout(keys, margin, right, top, scene.density).0,
-        "incidents" => incidents::layout(keys, margin, right, top, scene.density).0,
-        _ => settings::layout(keys, margin, right, top, scene.density).0,
+    let (rows, body_bottom) = match page.route.as_str() {
+        "onboarding" => onboarding::layout(keys, margin, right, top, scene.density),
+        "library" => library::layout(keys, margin, right, top, scene.density),
+        "incidents" => incidents::layout(keys, margin, right, top, scene.density),
+        "settings" => settings::layout_with_geometry(keys, margin, right, top, scene.density, geometry),
+        _ => settings::layout(keys, margin, right, top, scene.density),
     };
     let mut rows = rows.into_iter();
+    let scaled_y = |y: i32| top + ((y - top) as f32 * text_scale).round() as i32;
+    let mut editor_offset = 0;
+    let mut editor_bottom = None;
+
     for (index, item) in page.items.iter().enumerate() {
         if let Some(rect) = toolbar_bounds(&item.id) {
             place(scene, index, rect);
@@ -86,8 +100,17 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
         if scene.rtl { row = mirror(row, scene.width); }
         // Scale positions from the same origin so adjacent corners stay joined.
         // Touch targets retain their minimum height with smaller system fonts.
-        row.top = top + ((row.top - top) as f32 * text_scale).round() as i32;
-        row.bottom = top + ((row.bottom - top) as f32 * text_scale).round() as i32;
+        if page.route == "settings" && item.id.starts_with("tile.buffer.")
+            && (index == 0 || !page.items[index - 1].id.starts_with("tile.buffer.")) {
+            let inset = scene.dp(8.);
+            editor_offset = scaled_y(row.top - inset) + inset - scaled_y(row.top);
+        }
+        row.top = scaled_y(row.top) + editor_offset;
+        row.bottom = scaled_y(row.bottom) + editor_offset;
+        if page.route == "settings" && item.id == "tile.cancel" {
+            editor_bottom = Some(row.bottom + scene.dp(6.));
+        }
         place(scene, index, row);
     }
+    (page.route == "settings").then(|| editor_bottom.unwrap_or_else(|| scaled_y(body_bottom)))
 }

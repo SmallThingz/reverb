@@ -1,353 +1,435 @@
 package app.smallthingz.reverb.nativeui
 
+import android.app.Application
+import app.smallthingz.reverb.LibraryScreenFixture
+import app.smallthingz.reverb.NativeItem
+import app.smallthingz.reverb.NativeLibrarySlot
+import app.smallthingz.reverb.NativeLibraryWindow
+import app.smallthingz.reverb.NativeLibraryWindowHost
+import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.RecordingEntity
+import app.smallthingz.reverb.RecordingPlaybackState
 import app.smallthingz.reverb.RecordingStorageType
+import app.smallthingz.reverb.recordingMutations
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryListUpdatesTest {
-    private class Owner(val id: String)
-    private fun state(
-        selected: Set<String> = emptySet(),
-        selecting: Boolean = false,
-        blocked: Set<String> = emptySet(),
-        owner: Owner? = null,
-        trim: String? = null,
-        active: Boolean = true,
-    ) = NativeLibraryRowState(selected, selecting, blocked, owner?.id, owner, trim, active)
+    private fun fixture(test: LibraryScreenFixture.() -> Unit) =
+        LibraryScreenFixture(rowIo = Dispatchers.Main.immediate, describeLocation = { _, r -> r.id }).use {
+            it.catalog = listOf(it.a, it.b, it.recording("C"))
+            it.start()
+            it.test()
+        }
+
+    private val NativePage.window get() = checkNotNull(libraryWindow)
+    private fun NativePage.summaries() = items.filter { it.kind.startsWith("library-recording") }.associateBy { it.id }
+    private fun changedRows(old: NativePage, next: NativePage): Set<String> {
+        val before = old.summaries()
+        val after = next.summaries()
+        return (before.keys + after.keys).filterTo(mutableSetOf()) { before[it] != after[it] }
+    }
+    private fun sameCatalog(old: NativePage, next: NativePage) {
+        assertSame(old.window.slots, next.window.slots)
+        assertEquals(old.window.revision, next.window.revision)
+    }
+    private fun LibraryScreenFixture.play(record: RecordingEntity?) {
+        transport.value = if (record == null) RecordingPlaybackState() else RecordingPlaybackState(
+            recording = record, prepared = true, playing = true, wantsPlayback = true, durationMillis = 2000)
+        idle()
+    }
+    private fun LibraryScreenFixture.expand(record: RecordingEntity) {
+        play(record)
+        tap(row(record).id)
+    }
+    private fun LibraryScreenFixture.closeDetail() = tap(page().items.single { it.id.endsWith(".collapse") }.id)
+    private fun LibraryScreenFixture.refresh() = tap("library.refresh")
+    private fun NativePage.item(suffix: String) = items.single { it.id.endsWith(".$suffix") }
 
     @Test fun waveformProofBindsOnlyExpandedOwnerWithoutCatalogWork() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        val owner = Owner("A")
-        val waiting = state(owner = owner).copy(waveformReadAllowed = false)
-        updates.submit(catalog, waiting)
-        val change = checkNotNull(updates.submit(catalog, waiting.copy(waveformReadAllowed = true)))
-        assertFalse(change.catalogChanged)
-        assertFalse(change.allVisibleRows)
-        assertEquals(setOf("A"), change.recordingIds)
-        assertSame(owner, updates.current!!.expandedOwner)
-        assertNull(updates.submit(catalog, waiting.copy(waveformReadAllowed = true)))
+        LibraryScreenFixture().use { f ->
+            val gate = CompletableDeferred<List<RecordingEntity>>()
+            f.scanGate = gate
+            f.transport.value = RecordingPlaybackState(recording = f.a, playing = true, prepared = true)
+            f.start()
+            val owner = f.details.single()
+            val waiting = f.page()
+            assertTrue(owner.waveformReads.isEmpty())
+            gate.complete(f.catalog)
+            f.idle()
+            val verified = f.page()
+            assertSame(owner, f.details.single())
+            assertEquals(listOf(f.a), owner.waveformReads)
+            sameCatalog(waiting, verified)
+            assertEquals(waiting.summaries(), verified.summaries())
+            assertEquals(verified, f.page())
+            assertEquals(listOf(f.a), owner.waveformReads)
+        }
     }
 
-    @Test fun inlineInfoRetainsItsOwnerlessExpansionWithoutCatalogWork() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        updates.submit(catalog, state())
-        val info = state().copy(infoRecordingId = "A")
-        val opened = updates.submit(catalog, info)!!
-        assertFalse(opened.catalogChanged)
-        assertTrue(opened.allVisibleRows) // Other rows revoke pointer/accessibility admission.
-        assertNull(updates.current!!.expandedOwner) // Info must never instantiate playback.
-        assertNull(updates.submit(catalog, info.copy()))
-        val closed = updates.submit(catalog, state())!!
-        assertTrue(closed.allVisibleRows)
-        assertEquals(setOf("A"), closed.recordingIds)
+    @Test fun inlineInfoRetainsItsOwnerlessExpansionWithoutCatalogWork() = fixture {
+        val previous = page()
+        menu(a, "info")
+        val info = page()
+        sameCatalog(previous, info)
+        assertTrue(details.isEmpty())
+        assertTrue(info.summaries().values.all { !it.enabled })
+        assertEquals(a.id, info.item("location").value)
+        screen.action(row(b).id, "select")
+        assertEquals(info, page())
+        tap(info.item("cancel").id)
+        assertEquals(previous.summaries(), page().summaries())
+        assertTrue(details.isEmpty())
     }
 
-    @Test fun switchingInfoToRenameRestoresOldRowAndReplacesOnlyTheNewHeader() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        updates.submit(catalog, state().copy(infoRecordingId = "A"))
-        val renamed = state().copy(renameRecordingId = "B")
-        val change = updates.submit(catalog, renamed)!!
-        assertFalse(change.catalogChanged)
-        assertEquals(setOf("A", "B"), change.recordingIds)
-        assertNull(updates.current!!.infoRecordingId)
-        assertNull(updates.submit(catalog, renamed))
-        val busy = updates.submit(catalog, renamed.copy(blockedIds = setOf("B")))!!
-        assertEquals(setOf("B"), busy.recordingIds)
-        assertFalse(busy.allVisibleRows)
-        assertEquals("B", updates.current!!.renameRecordingId)
+    @Test fun switchingInfoToRenameRestoresOldRowAndReplacesOnlyTheNewHeader() = fixture {
+        val initial = page()
+        menu(a, "info")
+        tap(page().item("cancel").id)
+        menu(b, "rename")
+        val renamed = page()
+        sameCatalog(initial, renamed)
+        assertEquals(b.displayName, renamed.item("name").label)
+        assertFalse(renamed.items.any { it.id.endsWith(".location") })
+        assertEquals(row(a).id, initial.summaries().values.single { it.label == a.displayName }.id)
+        assertEquals(renamed, page())
+        val token = checkNotNull(recordingMutations.tryBegin(b.id))
+        try {
+            val busy = page()
+            assertFalse(busy.item("name-edit").enabled)
+            assertEquals(renamed.summaries(), busy.summaries())
+            assertEquals(renamed.item("name-edit").id, busy.item("name-edit").id)
+        } finally { recordingMutations.finish(token) }
     }
 
-    @Test fun noOpKeepsRevisionAndDoesNotInvalidateRows() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        val initial = updates.submit(catalog, state())!!
-        assertTrue(initial.catalogChanged)
-        assertTrue(initial.allVisibleRows)
-        val revision = updates.revision
-        assertNull(updates.submit(catalog, state()))
-        assertEquals(revision, updates.revision)
+    @Test fun noOpKeepsRevisionAndDoesNotInvalidateRows() = fixture {
+        val before = page()
+        val host = NativeLibraryWindowHost()
+        assertTrue(host.publish(before.window))
+        val after = page()
+        assertEquals(before, after)
+        assertFalse(host.publish(after.window))
+        sameCatalog(before, after)
     }
 
-    @Test fun selectionChangesOnlyTheChangedIdsInsideSelectionMode() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B", "C")
-        updates.submit(catalog, state(selected = setOf("A"), selecting = true))
-        val change = updates.submit(catalog, state(selected = setOf("B"), selecting = true))!!
-        assertFalse(change.catalogChanged)
-        assertFalse(change.allVisibleRows)
-        assertEquals(setOf("A", "B"), change.recordingIds)
-        assertTrue(change.affects("A"))
-        assertFalse(change.affects("C"))
+    @Test fun selectionChangesOnlyTheChangedIdsInsideSelectionMode() = fixture {
+        val aId = row(a).id
+        val bId = row(b).id
+        tap(aId, "select")
+        val before = page()
+        tap(bId)
+        tap(aId)
+        val after = page()
+        sameCatalog(before, after)
+        assertEquals(setOf(aId, bId), changedRows(before, after))
+        assertEquals(listOf(bId), after.items.filter { it.kind == "library-recording-selected" }.map { it.id })
     }
 
-    @Test fun enteringAndLeavingSelectionModeUpdateEveryVisibleRow() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        updates.submit(catalog, state())
-        val entered = updates.submit(catalog, state(selected = setOf("A"), selecting = true))!!
-        assertFalse(entered.catalogChanged)
-        assertTrue(entered.affects("B"))
-        val left = updates.submit(catalog, state())!!
-        assertTrue(left.allVisibleRows)
-        assertTrue(left.affects("B"))
+    @Test fun enteringAndLeavingSelectionModeUpdateEveryVisibleRow() = fixture {
+        val initial = page()
+        tap(row(a).id, "select")
+        for (record in listOf(b, catalog.last())) {
+            tap(row(record).id)
+            assertEquals("library-recording-selected", row(record).kind)
+        }
+        tap("library.selection.clear")
+        assertEquals(initial.summaries(), page().summaries())
+        expand(b)
+        assertEquals(listOf(b), details.single().waveformReads)
     }
 
-    @Test fun busyChangesOnlyOldAndNewBlockedRows() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B", "C")
-        updates.submit(catalog, state(blocked = setOf("A", "C")))
-        val change = updates.submit(catalog, state(blocked = setOf("B", "C")))!!
-        assertEquals(setOf("A", "B"), change.recordingIds)
-        assertFalse(change.catalogChanged)
-        assertFalse(change.allVisibleRows)
+    @Test fun busyChangesOnlyOldAndNewBlockedRows() = fixture {
+        val c = catalog.last()
+        val aId = row(a).id
+        val bId = row(b).id
+        val cToken = checkNotNull(recordingMutations.tryBegin(c.id))
+        try {
+            val aToken = checkNotNull(recordingMutations.tryBegin(a.id))
+            val before = try { page() } finally { recordingMutations.finish(aToken) }
+            val bToken = checkNotNull(recordingMutations.tryBegin(b.id))
+            try {
+                val after = page()
+                sameCatalog(before, after)
+                assertEquals(setOf(aId, bId), changedRows(before, after))
+                assertTrue(after.summaries().getValue(aId).enabled)
+                assertFalse(after.summaries().getValue(bId).enabled)
+                assertFalse(row(c).enabled)
+            } finally { recordingMutations.finish(bToken) }
+        } finally { recordingMutations.finish(cToken) }
     }
 
-    @Test fun switchingExpansionInvalidatesBothOldAndNewRows() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        updates.submit(catalog, state(owner = Owner("A")))
-        val change = updates.submit(catalog, state(owner = Owner("B")))!!
-        assertEquals(setOf("A", "B"), change.recordingIds)
-        assertFalse(change.allVisibleRows)
+    @Test fun switchingExpansionInvalidatesBothOldAndNewRows() = fixture {
+        val aId = row(a).id
+        val bId = row(b).id
+        expand(a)
+        val first = page()
+        expand(b)
+        val second = page()
+        sameCatalog(first, second)
+        assertEquals(setOf(aId, bId), changedRows(first, second))
+        assertTrue(details.first().closed)
+        assertEquals(listOf(b), details.last().waveformReads)
+        assertEquals(b.displayName, second.item("name").label)
     }
 
-    @Test fun sameRecordingNewOwnerAndCollapseStillRefreshTheLease() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A")
-        val previousOwner = Owner("A")
-        updates.submit(catalog, state(owner = previousOwner))
-        val nextOwner = Owner("A")
-        val renewed = updates.submit(catalog, state(owner = nextOwner))!!
-        assertEquals(setOf("A"), renewed.recordingIds)
-        assertSame(nextOwner, updates.current!!.expandedOwner)
-        assertNull(updates.submit(catalog, state(owner = nextOwner)))
-        val collapsed = updates.submit(catalog, state())!!
-        assertEquals(setOf("A"), collapsed.recordingIds)
-        assertNull(updates.current!!.expandedOwner)
-        assertNull(updates.current!!.expandedRecordingId)
+    @Test fun sameRecordingNewOwnerAndCollapseStillRefreshTheLease() = fixture {
+        expand(a)
+        val first = details.single()
+        first.loadingWaveform = false
+        val before = page()
+        val editorKey = checkNotNull(before.item("seek").editorRestoreKey)
+        closeDetail()
+        assertTrue(first.closed)
+        assertFalse(page().items.any { it.kind == "library-range" })
+        expand(a)
+        assertNotSame(first, details.last())
+        assertEquals(listOf(a), details.last().waveformReads)
+        details.last().loadingWaveform = false
+        val next = page()
+        sameCatalog(before, next)
+        assertNotEquals(editorKey, checkNotNull(next.item("seek").editorRestoreKey))
+        assertEquals(next, page())
+        assertEquals(2, details.size)
     }
 
-    @Test fun trimRequestMovesAndClearsOnTheCorrectRows() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        updates.submit(catalog, state(trim = "A"))
-        assertEquals(setOf("A", "B"), updates.submit(catalog, state(trim = "B"))!!.recordingIds)
-        assertEquals(setOf("B"), updates.submit(catalog, state())!!.recordingIds)
+    @Test fun trimRequestMovesAndClearsOnTheCorrectRows() = fixture {
+        menu(a, "trim")
+        val first = details.single()
+        val from = page()
+        assertEquals(a.displayName, from.item("name").label)
+        assertTrue(first.trimming)
+        assertTrue(screen.back())
+        closeDetail()
+        menu(b, "trim")
+        val second = page()
+        sameCatalog(from, second)
+        assertTrue(first.closed)
+        assertEquals(b.displayName, second.item("name").label)
+        assertTrue(details.last().trimming)
+        assertTrue(screen.back())
+        assertFalse(details.last().trimming)
+        assertFalse(page().items.any { it.id.endsWith(".end") })
     }
 
-    @Test fun screenActiveRefreshesVisibleRowsIncludingOutgoingLeases() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        updates.submit(catalog, state())
-        val hidden = updates.submit(catalog, state(active = false))!!
-        assertTrue(hidden.allVisibleRows)
-        assertFalse(hidden.catalogChanged)
-        assertFalse(updates.current!!.screenActive)
-        assertTrue(updates.submit(catalog, state())!!.allVisibleRows)
+    @Test fun screenActiveRefreshesVisibleRowsIncludingOutgoingLeases() = fixture {
+        expand(a)
+        val owner = details.single()
+        val prior = page()
+        screen.stop()
+        assertTrue(owner.closed)
+        screen.action(prior.item("play").id, "")
+        assertEquals(1, details.size)
+        play(null)
+        start()
+        assertTrue(page().summaries().values.all { it.enabled })
+        assertTrue(details.all { it.closed })
     }
 
-    @Test fun newCatalogWithSameIdsStillDiffsMetadataAndPreservesTransientState() {
-        data class Recording(val id: String, val title: String, val revision: String)
-        val updates = NativeLibraryListUpdates<Owner>()
-        val owner = Owner("A")
-        val first = listOf(Recording("A", "old", "r1"))
-        val changed = listOf(Recording("A", "renamed", "r2"))
-        updates.submit(first, state(owner = owner, selected = setOf("A"), selecting = true))
-        val change = updates.submit(changed, state(owner = owner, selected = setOf("A"), selecting = true))!!
-        assertTrue(change.catalogChanged)
-        assertFalse(change.allVisibleRows)
-        assertTrue(change.recordingIds.isEmpty())
-        assertSame(owner, updates.current!!.expandedOwner)
-        assertEquals(setOf("A"), updates.current!!.selectedIds)
+    @Test fun newCatalogWithSameIdsStillDiffsMetadataAndPreservesTransientState() = fixture {
+        val id = row(a).id
+        tap(id, "select")
+        val old = page()
+        val enriched = a.copy(displayName = "Enriched.wav")
+        catalog = listOf(enriched, b, catalog.last())
+        refresh()
+        val next = page()
+        assertEquals(setOf(id), changedRows(old, next))
+        assertEquals("library-recording-selected", row(enriched).kind)
+        assertEquals(a.displayName, old.summaries().getValue(id).label)
     }
 
-    @Test fun simultaneousCatalogAndTransientChangesRetainBothUpdateKinds() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        updates.submit(listOf("A", "B"), state(owner = Owner("A")))
-        val change = updates.submit(listOf("B", "C"),
-            state(owner = Owner("B"), blocked = setOf("B"), selected = setOf("C"), selecting = true))!!
-        assertTrue(change.catalogChanged)
-        assertTrue(change.allVisibleRows)
-        assertEquals(setOf("A", "B", "C"), change.recordingIds)
+    @Test fun delayedCatalogCompletionKeepsInterveningSelectionAndRevokesReplacedRow() = fixture {
+        val old = page()
+        val aId = row(a).id
+        val bId = row(b).id
+        val gate = CompletableDeferred<List<RecordingEntity>>()
+        scanGate = gate
+        refresh()
+        tap(bId, "select")
+        val selected = page()
+        val replacement = a.copy(fileIdentity = "new inode", displayName = "Replacement.wav")
+        gate.complete(listOf(b, replacement))
+        idle()
+        // The listener on the outgoing button can still run before the presentation frame.
+        screen.action(aId, "select")
+        val current = page()
+        assertEquals(listOf(bId), current.summaries().values.filter {
+            it.kind == "library-recording-selected"
+        }.map { it.id })
+        assertNotEquals(aId, row(replacement).id)
+        assertEquals(listOf(b.displayName, replacement.displayName), current.summaries().values.map { it.label })
+        old.window.request(old.window.revision, 1, 2)
+        assertEquals(current.window, page().window)
+        assertEquals(a.displayName, selected.summaries().getValue(aId).label)
+        tap(row(replacement).id)
+        assertEquals(setOf(bId, row(replacement).id), page().items.filter {
+            it.kind == "library-recording-selected"
+        }.mapTo(mutableSetOf()) { it.id })
     }
 
-    @Test fun callerSetMutationCannotRewriteThePreviousSnapshot() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        val selected = mutableSetOf("A")
-        val blocked = mutableSetOf("B")
-        updates.submit(catalog, state(selected = selected, blocked = blocked))
-        selected.clear()
-        blocked.clear()
-        assertEquals(setOf("A"), updates.current!!.selectedIds)
-        assertEquals(setOf("B"), updates.current!!.blockedIds)
-        val change = updates.submit(catalog, state(selected = selected, blocked = blocked))!!
-        assertEquals(setOf("A", "B"), change.recordingIds)
+    @Test fun simultaneousCatalogAndTransientChangesRetainBothUpdateKinds() = fixture {
+        val c = catalog.last()
+        val old = page()
+        tap(row(c).id, "select")
+        val block = checkNotNull(recordingMutations.tryBegin(b.id))
+        try {
+            catalog = listOf(b, c)
+            refresh()
+            val next = page()
+            assertNotEquals(old.window.revision, next.window.revision)
+            assertEquals(old.summaries().keys, changedRows(old, next))
+            assertFalse(row(b).enabled)
+            assertEquals("library-recording-selected", row(c).kind)
+        } finally { recordingMutations.finish(block) }
     }
 
-    @Test fun cachedHolderRevisionCannotMistakeAChangedOrClearedBranchForCurrent() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = listOf("A", "B")
-        updates.submit(catalog, state(owner = Owner("A")))
-        val cachedRevision = updates.revision
-        updates.submit(catalog, state(blocked = setOf("A"), active = false))
-        assertNotEquals(cachedRevision, updates.revision)
-        assertNull(updates.current!!.expandedOwner)
-        assertFalse(updates.current!!.screenActive)
-        assertTrue("A" in updates.current!!.blockedIds)
-        val beforeClear = updates.revision
-        updates.clear()
-        assertNull(updates.current)
-        assertNotEquals(beforeClear, updates.revision)
-        assertTrue(updates.submit(catalog, state())!!.catalogChanged)
+    @Test fun callerSetMutationCannotRewriteThePreviousSnapshot() = fixture {
+        tap(row(a).id, "select")
+        val token = checkNotNull(recordingMutations.tryBegin(b.id))
+        val frozen = try { page() } finally { recordingMutations.finish(token) }
+        tap("library.selection.clear")
+        assertEquals("library-recording-selected", frozen.summaries().getValue(row(a).id).kind)
+        assertFalse(frozen.summaries().getValue(row(b).id).enabled)
+        assertEquals(setOf(row(a).id, row(b).id), changedRows(frozen, page()))
+    }
+
+    @Test fun cachedHolderRevisionCannotMistakeAChangedOrClearedBranchForCurrent() = fixture {
+        val old = page().window
+        catalog = listOf(b)
+        refresh()
+        val current = page().window
+        assertNotEquals(old.revision, current.revision)
+        old.request(old.revision, 1, 2)
+        assertEquals(current, page().window)
+        screen.stop()
+        current.request(current.revision, 1, 2)
+        assertEquals(current.first, page().window.first)
+        start()
+        assertEquals(listOf(b.displayName), page().summaries().values.map { it.label })
     }
 
     @Test fun transientPublicationsNeverReadTheCatalogEvenAtLargeSize() {
-        class CountingCatalog : AbstractList<String>() {
-            var reads = 0
-            override val size: Int get() { reads++; return 100_000 }
-            override fun get(index: Int): String { reads++; return index.toString() }
+        var reads = 0
+        val slots = object : AbstractList<NativeLibrarySlot>() {
+            override val size get() = 100_000.also { reads++ }
+            override fun get(index: Int) = NativeLibrarySlot("row.$index", "library-recording").also { reads++ }
         }
-        val catalog = CountingCatalog()
-        val updates = NativeLibraryListUpdates<Owner>()
-        updates.submit(catalog, state())
-        repeat(100) { index ->
-            val change = updates.submit(catalog, state(
-                selected = setOf(index.toString()), selecting = true,
-                blocked = setOf((index + 1).toString()), owner = Owner(index.toString())))!!
-            assertFalse(change.catalogChanged)
+        val host = NativeLibraryWindowHost()
+        val initial = NativeLibraryWindow(1, slots, 0, 1, mapOf("row.0" to 0)) { _, _, _ -> }
+        host.publish(initial)
+        host.packet(byteArrayOf(), emptyList())
+        host.presented()
+        reads = 0
+        repeat(100) { i ->
+            val item = NativeItem("row.$i", "Selected $i", kind = "library-recording-selected")
+            host.publish(initial.copy(first = i, endExclusive = i + 1, itemRows = mapOf(item.id to i)))
+            assertArrayEquals(byteArrayOf(1, 0, 0, 0, (i + 1).toByte()), host.packet(byteArrayOf(), listOf(item)))
+            host.presented()
         }
-        assertEquals(0, catalog.reads)
+        assertEquals(0, reads)
     }
 
-    @Test fun playbackStartSwitchAndStopInvalidateOnlyOldAndNewRecordingIds() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        val a = playingRecording("A")
-        val b = playingRecording("B")
-        updates.submit(catalog, state())
-        val cachedBinding = updates.bindingRevision
-        for ((playing, affected) in listOf(a to setOf("A"), b to setOf("A", "B"), null to setOf("B"))) {
-            val before = updates.revision
-            val change = checkNotNull(updates.submit(catalog, state().copy(playingRecording = playing)))
-            assertFalse(change.catalogChanged)
-            assertFalse(change.allVisibleRows)
-            assertEquals(affected, change.recordingIds)
-            assertFalse(change.affects("unrelated"))
-            assertEquals(before + 1, updates.revision)
-            assertEquals("Playback must not rebind unrelated cached holders", cachedBinding, updates.bindingRevision)
-            assertEquals(playing, updates.current!!.playingRecording)
+    @Test fun playbackStartSwitchAndStopInvalidateOnlyOldAndNewRecordingIds() = fixture {
+        var old = page()
+        val aId = row(a).id
+        val bId = row(b).id
+        for ((next, affected) in listOf(a to setOf(aId), b to setOf(aId, bId), null to setOf(bId))) {
+            play(next)
+            val shown = page()
+            sameCatalog(old, shown)
+            assertEquals(affected, changedRows(old, shown))
+            old = shown
         }
     }
 
-    @Test fun sameIdPlaybackReplacementRefreshesThatRowAndCachedRevision() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        val a = playingRecording("A")
-        updates.submit(catalog, state().copy(playingRecording = a))
-        val cachedBinding = updates.bindingRevision
-        for (replacement in listOf(a.copy(fileIdentity = "replacement"),
-            a.copy(sizeBytes = a.sizeBytes + 1), a.copy(storageType = RecordingStorageType.DOCUMENT))) {
-            val cachedRevision = updates.revision
-            val change = checkNotNull(updates.submit(catalog, state().copy(playingRecording = replacement)))
-            assertEquals(setOf("A"), change.recordingIds)
-            assertFalse(change.catalogChanged)
-            assertFalse(change.allVisibleRows)
-            assertEquals(cachedRevision + 1, updates.revision)
-            assertEquals(cachedBinding, updates.bindingRevision)
-            assertEquals(replacement, updates.current!!.playingRecording)
-            assertNull(updates.submit(catalog, state().copy(playingRecording = replacement.copy())))
-            assertEquals(cachedRevision + 1, updates.revision)
-        }
-        val beforeClear = updates.revision
-        updates.clear()
-        assertNull(updates.current)
-        assertEquals(beforeClear + 1, updates.revision)
-        assertEquals(cachedBinding + 1, updates.bindingRevision)
-        assertTrue(updates.submit(catalog, state())!!.catalogChanged)
-        assertNull(updates.current!!.playingRecording)
-    }
-
-    @Test fun playbackOnlyUpdatePreservesEditorSelectionTrimAndOwnerIdentity() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        val owner = Owner("editor")
-        for (editor in listOf(
-            state(owner = owner, trim = "editor"),
-            state(selected = setOf("editor"), selecting = true),
-            state().copy(infoRecordingId = "editor"),
-            state().copy(renameRecordingId = "editor"),
-        )) {
-            updates.submit(catalog, editor)
-            val current = checkNotNull(updates.current)
-            val binding = updates.bindingRevision
-            val change = checkNotNull(updates.submit(catalog, editor.copy(playingRecording = playingRecording("A"))))
-            assertEquals(setOf("A"), change.recordingIds)
-            assertFalse(change.catalogChanged)
-            assertFalse(change.allVisibleRows)
-            assertSame(current.expandedOwner, updates.current!!.expandedOwner)
-            assertSame(current.selectedIds, updates.current!!.selectedIds)
-            assertEquals(current, updates.current!!.copy(playingRecording = null))
-            assertEquals(binding, updates.bindingRevision)
+    @Test fun sameIdPlaybackReplacementRefreshesThatRowAndCachedRevision() = fixture {
+        val aId = row(a).id
+        for (replacement in listOf(a.copy(fileIdentity = "replacement"), a.copy(sizeBytes = a.sizeBytes + 1),
+            a.copy(storageType = RecordingStorageType.DOCUMENT))) {
+            play(a)
+            val previous = page()
+            play(replacement)
+            val after = page()
+            sameCatalog(previous, after)
+            assertEquals(setOf(aId), changedRows(previous, after))
+            val posted = invalidations
+            play(replacement.copy())
+            assertEquals(posted, invalidations)
+            assertEquals(after, page())
         }
     }
 
-    @Test fun playbackPayloadNeverTraversesCatalogAndNoOpKeepsCachedRevision() {
-        val catalog = object : AbstractList<String>() {
-            override val size: Int get() = error("Playback payload must not read catalog size")
-            override fun get(index: Int): String = error("Playback payload must not read catalog rows")
-            override fun equals(other: Any?): Boolean = error("Catalog comparison must use reference identity")
+    @Test fun playbackOnlyUpdatePreservesEditorSelectionTrimAndOwnerIdentity() = fixture {
+        for (mode in listOf("trim", "select", "info", "rename")) {
+            play(null)
+            if (mode == "select") tap(row(a).id, "select") else menu(a, mode)
+            val before = page()
+            val owner = details.lastOrNull()
+            play(b)
+            val after = page()
+            sameCatalog(before, after)
+            val bId = row(b).id
+            assertEquals(setOf(bId), changedRows(before, after))
+            assertEquals(before.items.filterNot { it.id == bId }, after.items.filterNot { it.id == bId })
+            assertSame(owner, details.lastOrNull())
+            assertTrue(screen.back())
+            if (mode == "trim") closeDetail()
         }
-        val updates = NativeLibraryListUpdates<Owner>()
-        val a = playingRecording("A")
-        updates.submit(catalog, state().copy(playingRecording = a))
-        val cached = updates.revision
-        val cachedBinding = updates.bindingRevision
-        assertNull(updates.submit(catalog, state().copy(playingRecording = a.copy())))
-        assertEquals(cached, updates.revision)
-        assertEquals(cachedBinding, updates.bindingRevision)
-        val changed = checkNotNull(updates.submit(catalog, state().copy(playingRecording = playingRecording("B"))))
-        assertFalse(changed.catalogChanged)
-        assertEquals(setOf("A", "B"), changed.recordingIds)
-        assertEquals(cached + 1, updates.revision)
-        assertEquals(cachedBinding, updates.bindingRevision)
-        assertEquals("B", updates.current!!.playingRecording?.id)
     }
 
-    @Test fun bindingRevisionStillAdvancesForOwnerCatalogAndOtherPresentationChanges() {
-        val updates = NativeLibraryListUpdates<Owner>()
-        val catalog = Any()
-        val a = playingRecording("A")
-        val initial = state().copy(playingRecording = a)
-        updates.submit(catalog, initial)
-        var binding = updates.bindingRevision
-        for (next in listOf(
-            state(blocked = setOf("B")),
-            state(selected = setOf("B"), selecting = true),
-            state(owner = Owner("B")),
-            state(owner = Owner("B")), // A renewed owner for the same ID must rebind.
-            state(trim = "B"),
-            state(active = false),
-            state().copy(infoRecordingId = "B"),
-            state().copy(renameRecordingId = "B"),
-        )) {
-            val current = next.copy(playingRecording = a)
-            assertNotNull(updates.submit(catalog, current))
-            assertEquals(++binding, updates.bindingRevision)
-            assertNull(updates.submit(catalog, current.copy()))
-            assertEquals(binding, updates.bindingRevision)
+    @Test fun playbackPayloadNeverTraversesCatalogAndNoOpKeepsCachedRevision() = fixture {
+        val host = NativeLibraryWindowHost()
+        val slots = object : AbstractList<NativeLibrarySlot>() {
+            override val size: Int get() = error("Unexpected full catalog size")
+            override fun get(index: Int): NativeLibrarySlot = error("Unexpected catalog traversal")
+            override fun equals(other: Any?): Boolean = error("Unexpected catalog comparison")
         }
-        assertTrue(updates.submit(Any(), checkNotNull(updates.current))!!.catalogChanged)
-        assertEquals(++binding, updates.bindingRevision)
-        updates.clear()
-        assertEquals(++binding, updates.bindingRevision)
+        val old = page()
+        host.publish(old.window.copy(slots = slots))
+        host.presented()
+        play(a)
+        val playing = page()
+        assertFalse(host.publish(playing.window.copy(slots = slots)))
+        assertEquals(1.toByte(), host.packet(byteArrayOf(), playing.items).first())
+        val before = invalidations
+        play(a.copy())
+        transport.value = transport.value.copy(positionMillis = 500)
+        idle()
+        assertEquals(before, invalidations)
+        assertEquals(playing, page())
+        play(b)
+        assertEquals(setOf(row(a).id, row(b).id), changedRows(playing, page()))
     }
 
-    private fun playingRecording(id: String) = RecordingEntity(id, "$id.wav", "audio/wav", 1L,
-        2_000L, 192_044L, "PCM", RecordingStorageType.FILE, "/fixture", "identity-$id",
-        createdAtMillis = 1L, lastSeenAtMillis = 1L)
+    @Test fun bindingRevisionStillAdvancesForOwnerCatalogAndOtherPresentationChanges() = fixture {
+        val publications = mutableListOf(page())
+        fun publish() {
+            val updated = page()
+            assertNotEquals(publications.last(), updated)
+            assertEquals(updated, page())
+            publications += updated
+        }
+        tap(row(a).id, "select"); publish()
+        tap("library.selection.clear"); publish()
+        menu(a, "info"); publish()
+        tap(page().item("cancel").id); publish()
+        menu(b, "rename"); publish()
+        tap(page().item("cancel").id); publish()
+        menu(b, "trim"); publish()
+        assertTrue(screen.back()); publish()
+        closeDetail(); publish()
+        val old = publications.last().window
+        catalog = listOf(b)
+        refresh(); publish()
+        assertNotEquals(old.revision, publications.last().window.revision)
+    }
 }

@@ -737,7 +737,8 @@ class ProviderPublicationBoundaryTest {
         fun deleteSelected() {
             val row = screen.page().items.single { it.kind == "library-recording" && it.label == target.displayName }
             screen.action(row.id, "long-press")
-            val delete = screen.page().items.single { it.id == row.id + ".delete" && it.enabled }
+            val menu = checkNotNull(screen.page().anchoredMenu)
+            val delete = menu.actions.single { it.id == row.id + ".delete" && it.enabled }
             screen.action(delete.id, "")
             main.idle()
         }

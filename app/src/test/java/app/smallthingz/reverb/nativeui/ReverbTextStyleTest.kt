@@ -1,32 +1,40 @@
 package app.smallthingz.reverb.nativeui
 
+import android.app.Application
+import android.graphics.Paint
+import android.graphics.Typeface
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class ReverbTextStyleTest {
     @Test
     fun freshAppOverridesDoNotAcquireMaterialTrackingOrUntrimmedLeading() {
-        val title = ReverbTextRole.TITLE_MEDIUM.style
-        assertEquals(0f, title.letterSpacingSp, 0f)
-        assertEquals(ReverbFontFamily.DEFAULT, title.fontFamily)
-        assertEquals(ReverbLineHeightAlignment.PROPORTIONAL, title.lineHeightAlignment)
-        assertTrue(title.trimLineHeightEdges)
+        val title = ReverbAndroidTypography.Role.TITLE_MEDIUM
+        assertEquals(0f, title.tracking, 0f)
+        assertEquals(Typeface.DEFAULT, title.family)
+        assertFalse(title.centered)
+        assertTrue(title.trimEdges)
 
-        val inherited = ReverbTextRole.TITLE_SMALL.style
-        assertEquals(0.1f, inherited.letterSpacingSp, 0f)
-        assertEquals(ReverbFontFamily.SANS_SERIF, inherited.fontFamily)
-        assertEquals(ReverbLineHeightAlignment.CENTER, inherited.lineHeightAlignment)
-        assertFalse(inherited.trimLineHeightEdges)
-        assertEquals(600, ReverbTextRole.LABEL_LARGE.style.fontWeight)
+        val inherited = ReverbAndroidTypography.Role.TITLE_SMALL
+        assertEquals(0.1f, inherited.tracking, 0f)
+        assertEquals(Typeface.SANS_SERIF, inherited.family)
+        assertTrue(inherited.centered)
+        assertFalse(inherited.trimEdges)
+        assertEquals(600, ReverbAndroidTypography.Role.LABEL_LARGE.weight)
     }
 
     @Test
     fun nonlinearScalingPreservesLineHeightRatioAndConvertsTrackingIndependently() {
         val requestedSp = mutableListOf<Float>()
-        val scale = object : ReverbTextScale {
-            override val fontScale = 1.3f
+        val scale = object : ReverbAndroidTypography.Scale {
+            override fun fontScale() = 1.3f
             override fun spToPixels(sp: Float): Float {
                 requestedSp += sp
                 return when (sp) {
@@ -40,47 +48,58 @@ class ReverbTextStyleTest {
                 return 14f
             }
         }
-        val actual = ReverbTextRole.LABEL_LARGE.style.resolveMetrics(scale)
-        assertEquals(36f, actual.fontSizePx, 0f)
-        assertEquals(20f / 14f * 36f, actual.lineHeightPx, 0.00001f)
-        assertEquals(0.4f / 36f, actual.letterSpacingEm, 0.00001f)
+        val actual = ReverbAndroidTypography.Role.LABEL_LARGE.resolve(scale)
+        assertEquals(36f, actual.size, 0f)
+        assertEquals(20f / 14f * 36f, actual.height, 0.00001f)
+        assertEquals(0.4f / 36f, actual.tracking, 0.00001f)
         assertEquals(listOf(14f, 0.1f), requestedSp)
     }
 
     @Test
     fun nonScalingPathUsesTheExplicitLineHeightConversion() {
-        val scale = object : ReverbTextScale {
-            override val fontScale = 1.05f
+        val scale = object : ReverbAndroidTypography.Scale {
+            override fun fontScale() = 1.05f
             override fun spToPixels(sp: Float) = sp * 2.5f
             override fun pixelsToSp(px: Float): Float = error("Nonlinear path must not run")
         }
-        val actual = ReverbTextRole.BODY_MEDIUM.style.resolveMetrics(scale)
-        assertEquals(35f, actual.fontSizePx, 0f)
-        assertEquals(50f, actual.lineHeightPx, 0f)
-        assertEquals(0f, actual.letterSpacingEm, 0f)
+        val actual = ReverbAndroidTypography.Role.BODY_MEDIUM.resolve(scale)
+        assertEquals(35f, actual.size, 0f)
+        assertEquals(50f, actual.height, 0f)
+        assertEquals(0f, actual.tracking, 0f)
     }
 
     @Test
     fun proportionalLeadingKeepsOuterMetricsWhileChangingInteriorBaselines() {
         assertEquals(
-            ReverbLineHeightMetrics(firstAscent = -13, ascent = -18, descent = 6, lastDescent = 4),
-            reverbLineHeightMetrics(-13, 4, 24f, ReverbLineHeightAlignment.PROPORTIONAL, true),
+            listOf(-13, -18, 6, 4),
+            leading(24f, false, true),
         )
     }
 
     @Test
     fun centeredLeadingUsesCeilingForFractionalPhysicalHeight() {
         assertEquals(
-            ReverbLineHeightMetrics(firstAscent = -17, ascent = -17, descent = 8, lastDescent = 8),
-            reverbLineHeightMetrics(-13, 4, 24.01f, ReverbLineHeightAlignment.CENTER, false),
+            listOf(-17, -17, 8, 8),
+            leading(24.01f, true, false),
         )
     }
 
     @Test
     fun fixedTrimmedHeightRetainsFirstAndLastGlyphExtentsWhenRequestedHeightIsSmaller() {
         assertEquals(
-            ReverbLineHeightMetrics(firstAscent = -13, ascent = -9, descent = 1, lastDescent = 4),
-            reverbLineHeightMetrics(-13, 4, 10f, ReverbLineHeightAlignment.CENTER, true),
+            listOf(-13, -9, 1, 4),
+            leading(10f, true, true),
         )
+    }
+    private fun leading(height: Float, centered: Boolean, trim: Boolean): List<Int> {
+        val span = ReverbAndroidTypography.Leading(height, centered, trim)
+        val lines = (0..2).map { index ->
+            Paint.FontMetricsInt().apply {
+                ascent = -13
+                descent = 4
+                span.chooseHeight("abc", index, index + 1, 0, 0, this)
+            }
+        }
+        return listOf(lines.first().ascent, lines[1].ascent, lines[1].descent, lines.last().descent)
     }
 }

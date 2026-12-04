@@ -6,7 +6,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import smallthingz.ui.components.NativeThemeMode
 
 class NativeThemeMappingTest {
     @Test fun launchMirrorStartsAtApi32AndUsesOnlyAcceptedChoice() {
@@ -49,15 +48,18 @@ class NativeThemeMappingTest {
     }
 
     @Test fun presentationMappingPreservesDeployedNamesAndStorageCodes() {
-        val modes = listOf(Triple(AppThemeMode.SYSTEM, NativeThemeMode.SYSTEM, "system"),
-            Triple(AppThemeMode.LIGHT, NativeThemeMode.LIGHT, "light"),
-            Triple(AppThemeMode.DARK, NativeThemeMode.DARK, "dark"))
-        modes.forEachIndexed { code, (stored, presented, legacy) ->
-            assertEquals(code.toByte(), stored.storageCode)
-            assertEquals(stored, AppThemeMode.fromStorageCode(code))
-            assertEquals(stored, AppThemeMode.fromLegacyPrefValue(legacy))
-            assertEquals(presented, stored.toNativeThemeMode())
-            assertEquals(stored, presented.toAppThemeMode())
+        val modes = listOf(
+            Triple(AppThemeMode.SYSTEM, "system", R.string.native_theme_system),
+            Triple(AppThemeMode.LIGHT, "light", R.string.native_theme_light),
+            Triple(AppThemeMode.DARK, "dark", R.string.native_theme_dark),
+        )
+        modes.forEachIndexed { code, (mode, legacy, label) ->
+            assertEquals(code.toByte(), mode.storageCode)
+            assertEquals(mode, AppThemeMode.fromStorageCode(code))
+            assertEquals(mode, AppThemeMode.fromLegacyPrefValue(legacy))
+            assertEquals(label, settingsThemeLabel(mode))
+            assertEquals(mode == AppThemeMode.DARK, mode.nativeIsDark(false))
+            assertEquals(mode != AppThemeMode.LIGHT, mode.nativeIsDark(true))
         }
     }
 }

@@ -1,99 +1,208 @@
 package app.smallthingz.reverb
 
+import android.app.Application
+import android.content.Context
+import android.os.Bundle
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import kotlin.random.Random
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, shadows = [
+    RangeMathLoaderShadow::class, RangeMathRasterShadow::class, RangeMathMediaShadow::class,
+], instrumentedPackages = [
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+    "app.smallthingz.reverb.TimelineAudioPreviewController",
+])
 class RangeMathOptimizationTest {
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+
+    private fun withLibraryRange(duration: Int, check: (NativeLibraryRange) -> Unit) {
+        val row = RecordingEntity("clip", "clip.wav", "audio/wav", 1, duration.toLong(), 0, "PCM",
+            RecordingStorageType.FILE, "library")
+        val scope = MainScope()
+        try {
+            val range = NativeLibraryRange(context, row, row.id, scope, {}, { throw it })
+            try { check(range) } finally { range.close() }
+        } finally { scope.cancel() }
+    }
+
     @Test
-    fun collapsedTrimAtMaximumDuration_keepsPositiveGapForEitherBoundary() {
-        val duration = Int.MAX_VALUE
-        val collapsed = InlineFineSeekValues(duration, duration, duration)
-        val expected = InlineFineSeekValues(duration, duration - 50, duration)
-        assertEquals(expected, adjustInlineTrimTarget(collapsed, duration, InlineFineSeekTarget.TRIM_START, duration))
-        assertEquals(expected, adjustInlineTrimTarget(collapsed, duration, InlineFineSeekTarget.TRIM_END, duration))
+    fun collapsedTrimAtMaximumDuration_keepsPositiveGapForEitherBoundary() = withLibraryRange(Int.MAX_VALUE) { range ->
+        for (first in listOf(true, false)) {
+            range.restoreTrim(Int.MAX_VALUE, Int.MAX_VALUE)
+            assertTrue(range.prepared)
+            range.boundary(first, Int.MAX_VALUE)
+            assertEquals(Int.MAX_VALUE - 50, range.start)
+            assertEquals(Int.MAX_VALUE, range.end)
+            assertEquals(if (first) Int.MAX_VALUE - 50 else Int.MAX_VALUE, range.cursor)
+            range.leaveTrim()
+        }
     }
 
     @Test
     fun trimExtremeAndMalformedValues_matchWideArithmeticReference() {
-        val durations = intArrayOf(Int.MIN_VALUE, -1, 0, 1, 25, 49, 50, 51, 1_000, Int.MAX_VALUE - 50, Int.MAX_VALUE - 1, Int.MAX_VALUE)
+        val durations = intArrayOf(Int.MIN_VALUE, -1, 0, 1, 25, 49, 50, 51, 1_000,
+            Int.MAX_VALUE - 50, Int.MAX_VALUE - 1, Int.MAX_VALUE)
         val values = intArrayOf(Int.MIN_VALUE, -1, 0, 1, 49, 50, 51, Int.MAX_VALUE - 49, Int.MAX_VALUE)
-        for (duration in durations) for (start in values) for (end in values) for (request in values) {
-            val original = InlineFineSeekValues(Int.MAX_VALUE, start, end)
-            for (target in arrayOf(InlineFineSeekTarget.TRIM_START, InlineFineSeekTarget.TRIM_END)) {
-                val actual = adjustInlineTrimTarget(original, duration, target, request)
-                assertEquals(wideTrim(original, duration, target, request), actual)
-                assertTrue(actual.startMillis >= 0)
-                assertTrue(actual.endMillis <= duration.coerceAtLeast(1))
-                assertTrue(actual.endMillis.toLong() - actual.startMillis >= minOf(50, duration.coerceAtLeast(1)))
+        for (duration in durations) withLibraryRange(duration) { range ->
+            for (start in values) for (end in values) {
+                range.restoreTrim(start, end)
+                if (duration <= 0) {
+                    assertFalse(range.trimming)
+                    for (request in values) for (first in listOf(true, false)) {
+                        range.boundary(first, request)
+                        assertEquals(0, range.start)
+                        assertEquals(0, range.end)
+                        assertEquals(0, range.cursor)
+                    }
+                    continue
+                }
+                assertTrue(range.prepared)
+                val total = duration.toLong()
+                val gap = minOf(total, 50L)
+                // Restored nonpositive end is the sentinel for the decoded recording's end.
+                val initialStart = start.toLong().coerceIn(0, total - gap)
+                val savedEnd = if (end <= 0) total else end.toLong()
+                val initialEnd = minOf(total, maxOf(savedEnd, initialStart + gap))
+                assertEquals(initialStart, range.start.toLong())
+                assertEquals(initialEnd, range.end.toLong())
+                assertEquals(initialStart, range.cursor.toLong())
+                for (request in values) for (first in listOf(true, false)) {
+                    range.interval(initialStart.toInt(), initialEnd.toInt())
+                    range.seek(Int.MAX_VALUE)
+                    assertEquals(initialEnd, range.cursor.toLong())
+                    range.boundary(first, request)
+                    val moved = if (first) request.toLong().coerceIn(0, total - gap)
+                        else request.toLong().coerceIn(gap, total)
+                    val lower = if (first) moved else minOf(initialStart, moved - gap)
+                    val upper = if (first) maxOf(initialEnd, moved + gap) else moved
+                    val shape = "$duration/$start/$end/$request/$first"
+                    assertEquals(shape, lower, range.start.toLong())
+                    assertEquals(shape, upper, range.end.toLong())
+                    assertEquals(shape, moved, range.cursor.toLong())
+                    assertTrue(shape, range.start >= 0 && range.end <= duration &&
+                        range.end.toLong() - range.start >= gap)
+                }
+                range.leaveTrim()
             }
         }
     }
 
+    private fun progress(view: View, args: Bundle, value: Float): Boolean {
+        args.putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value)
+        return view.performAccessibilityAction(android.R.id.accessibilityActionSetProgress, args)
+    }
+
     @Test
-    fun endpointBounds_matchPointerOracleBitsAcrossFloatExponentAndSubnormalEdges() {
-        val bitPatterns = linkedSetOf(1, 2, 3, 0x007fffff, 0x00800000, 0x7f7fffff, 0.05f.toRawBits())
-        for (exponent in 1..254) for (delta in -2..2) {
-            val bits = (exponent shl 23) + delta
-            if (bits in 1 until 0x7f800000) bitPatterns += bits
-        }
+    fun endpointBounds_matchIndependentOracleBitsAcrossFloatExponentAndSubnormalEdges() {
+        val bits = linkedSetOf(1, 2, 3, 0x007fffff, 0x00800000, 0x7f7fffff, 0.05f.toRawBits())
+        for (exponent in 1..254) for (offset in -2..2) bits += (exponent shl 23) + offset
         val random = Random(26026)
-        repeat(10_000) { bitPatterns += random.nextInt(1, 0x7f800000) }
-        for (bits in bitPatterns) {
-            val duration = Float.fromBits(bits)
-            for (target in RangeEditTarget.entries) {
-                val expected = legacyEndpointLimits(duration, target)
-                val actual = requireNotNull(rangeEndpointLimits(duration, target))
-                assertEquals("lower ${bits.toString(16)} $target", expected.start.toRawBits(), actual.start.toRawBits())
-                assertEquals("upper ${bits.toString(16)} $target", expected.endInclusive.toRawBits(), actual.endInclusive.toRawBits())
-            }
+        repeat(10_000) { bits += random.nextInt(1, 0x7f800000) }
+        val view = View(context)
+        val args = Bundle()
+        for (raw in bits) {
+            val duration = Float.fromBits(raw)
+            // Round a wide subtraction once; the adjacent positive Float has the preceding encoding.
+            val gap = minOf(0.05f.toDouble(), duration.toDouble())
+            val latest = minOf((duration.toDouble() - gap).toFloat().toRawBits(), raw - 1)
+            val input = NativeHomeRangeInput(view, duration.toDouble(), { true }, {}, { _, _ -> },
+                {}, { _, _ -> }, { _, _ -> })
+            try {
+                assertTrue(progress(view, args, duration))
+                assertEquals("latest start $raw", latest, input.start.toFloat().toRawBits())
+                assertEquals(raw, input.end.toFloat().toRawBits())
+                assertTrue(progress(view, args, 0f))
+                assertEquals(0, input.start.toFloat().toRawBits())
+                assertTrue(view.performClick())
+                assertTrue(progress(view, args, 0f))
+                assertEquals("earliest end $raw", gap.toFloat().toRawBits(), input.end.toFloat().toRawBits())
+                assertEquals(0, input.start.toFloat().toRawBits())
+                assertTrue(progress(view, args, duration))
+                assertEquals(raw, input.end.toFloat().toRawBits())
+            } finally { input.close() }
+        }
+        // A terminal Float identifies the exact snapshot end, including exact durations immediately either side of 12.5.
+        for (exact in listOf(Math.nextDown(12.5), Math.nextUp(12.5))) {
+            val input = NativeHomeRangeInput(view, exact, { true }, {}, { _, _ -> }, {}, { _, _ -> }, { _, _ -> })
+            try {
+                assertTrue(view.performClick())
+                assertTrue(progress(view, args, 6f))
+                assertEquals(6.0, input.end, 0.0)
+                assertTrue(progress(view, args, exact.toFloat()))
+                assertEquals(exact, input.end, 0.0)
+            } finally { input.close() }
         }
         for (duration in floatArrayOf(-0f, 0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
-            for (target in RangeEditTarget.entries) assertNull(rangeEndpointLimits(duration, target))
+            assertThrows(IllegalArgumentException::class.java) {
+                NativeHomeRangeContent(context, duration.toDouble(), { _, _ -> error("read") }, { _, _ -> error("commit") })
+            }
         }
     }
 
     @Test
-    fun quantizerFailure_doesNotCommitRemainderAndSuccessfulCallRunsOnce() {
-        val position = FineSeekPosition<String>()
-        val failure = IllegalStateException("quantizer failure")
-        var calls = 0
-        assertSame(failure, assertThrows(IllegalStateException::class.java) {
-            position.advance("start", 10.0, 0.25, 0.0, 20.0) { calls++; throw failure }
-        })
-        assertEquals(1, calls)
-        assertEquals(10.25, position.advance("start", 10.0, 0.25, 0.0, 20.0) { calls++; it }, 0.0)
-        assertEquals(2, calls)
-        assertEquals(10.5, position.project("start", 10.25, 0.25, 0.0, 20.0), 0.0)
+    fun failedInputBeginLeavesBothEndpointsUntouchedAndSubsequentActionsCommitOnce() {
+        val view = View(context)
+        val args = Bundle()
+        val failure = IllegalStateException("input begin failed")
+        var begins = 0
+        var paints = 0
+        val commits = mutableListOf<Pair<Double, Double>>()
+        val input = NativeHomeRangeInput(view, 20.0, { true }, { if (++begins == 1) throw failure },
+            { _, _ -> }, {}, { _, _ -> paints++ }, { lower, upper -> commits += lower to upper })
+        try {
+            input.bind(10.0, 20.0)
+            assertSame(failure, assertThrows(IllegalStateException::class.java) { progress(view, args, 10.25f) })
+            assertEquals(1, begins)
+            assertEquals(1, paints)
+            assertTrue(commits.isEmpty())
+            assertEquals(10.0, input.start, 0.0)
+            assertEquals(20.0, input.end, 0.0)
+            for (invalid in floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+                assertFalse(progress(view, args, invalid))
+            }
+            assertTrue(progress(view, args, 10.25f))
+            assertTrue(progress(view, args, 10.5f))
+            assertEquals(3, begins)
+            assertEquals(3, paints)
+            assertEquals(listOf(10.25 to 20.0, 10.5 to 20.0), commits)
+        } finally { input.close() }
     }
+}
 
-    private fun wideTrim(values: InlineFineSeekValues, durationMillis: Int, target: InlineFineSeekTarget, request: Int): InlineFineSeekValues {
-        val duration = durationMillis.toLong().coerceAtLeast(1L)
-        val gap = minOf(50L, duration)
-        var start = values.startMillis.toLong().coerceIn(0L, duration)
-        var end = values.endMillis.toLong().coerceIn(start, duration)
-        if (end - start < gap) {
-            end = minOf(start + gap, duration)
-            start = maxOf(0L, end - gap)
-        }
-        if (target == InlineFineSeekTarget.TRIM_START) {
-            start = request.toLong().coerceIn(0L, duration - gap)
-            end = maxOf(end, start + gap)
-        } else {
-            end = request.toLong().coerceIn(gap, duration)
-            start = minOf(start, end - gap)
-        }
-        return InlineFineSeekValues(values.cursorMillis.coerceIn(0, duration.toInt()), start.toInt(), end.toInt())
+// The host has no Android ELF or decoded media. Leave all range state and input dispatch real.
+@Implements(ReverbAndroidRuntime::class, isInAndroidSdk = false)
+class RangeMathLoaderShadow {
+    companion object {
+        @JvmStatic @Implementation fun ensureLoaded() {}
     }
+}
 
-    // Preserve the old bounds derivation and full wheel algorithm as independent oracles.
-    private fun legacyEndpointLimits(duration: Float, target: RangeEditTarget): ClosedFloatingPointRange<Float> {
-        val fullRange = RangeEditValues(0f, duration)
-        fun bound(requested: Float): Float = editTargetValue(adjustRangeEditTarget(fullRange, target, requested, duration).values, target)
-        return bound(0f)..bound(duration)
+@Implements(NativeLibraryRaster::class, isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+class RangeMathRasterShadow {
+    @Implementation fun create(): Long = 1
+    @Implementation fun release(handle: Long) {}
+    @Implementation fun bind(handle: Long, duration: Int, start: Int, end: Int, transport: Long, epoch: Long,
+        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int) {}
+}
+
+@Implements(TimelineAudioPreviewController::class, isInAndroidSdk = false)
+@Suppress("UNUSED_PARAMETER")
+class RangeMathMediaShadow {
+    @Implementation fun prepareRecording(context: Context, recording: RecordingEntity, onPrepared: (Int) -> Unit,
+        onError: (Throwable) -> Unit, onSourceCloseFailure: (Throwable) -> Unit) {
+        onPrepared(Math.toIntExact(recording.durationMillis))
     }
 }

@@ -132,6 +132,16 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         return ComposeShader(original, silence, PorterDuff.Mode.SRC_OVER)
     }
 
+    /** Ask the same contour engine for the base radius without the directional band folds. */
+    fun measuredBaseRadius(): Float {
+        val size = minOf(width - paddingLeft - paddingRight, height - paddingTop - paddingBottom)
+        if (size <= 0) return 0f
+        val circle = FloatArray(points.size)
+        ReverbAndroidRuntime.ensureLoaded()
+        shape(size.toFloat(), compact, visuallyEnabled, activity, FloatArray(bins.size), circle)
+        return circle[0]
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width - paddingLeft - paddingRight
         val h = height - paddingTop - paddingBottom

@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
@@ -8,21 +8,12 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.SharedPreferences
+import android.os.Bundle
 import android.provider.Settings
-import android.view.Choreographer
-import android.view.View
-import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
-import androidx.activity.OnBackPressedDispatcher
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.nativeui.NativeSettingsScreenContent
-import app.smallthingz.reverb.nativeui.NativeSettingsScreenInput
-import app.smallthingz.reverb.nativeui.ReverbPalette
-import app.smallthingz.reverb.nativeui.ReverbViewEnvironment
-import app.smallthingz.reverb.nativeui.SettingsSectionKey
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -33,7 +24,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
@@ -46,19 +36,6 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSettings
-import smallthingz.ui.components.NativeMaterialSwitchView
-import smallthingz.ui.components.NativeToggleRow
-import smallthingz.ui.platform.AndroidUiFrameClock
-import smallthingz.ui.scroll.NativeVerticalNestedHost
-import smallthingz.ui.scroll.NativeVerticalScrollSource
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.text.view.NativeMergedRowAccessibilityHost
-import smallthingz.ui.text.view.NativePlainTextViewGeometry
-import smallthingz.ui.text.view.NativeTextSemanticsClip
-import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
-import smallthingz.ui.text.view.ParagraphView
-import smallthingz.ui.unit.Density
-import smallthingz.ui.util.closePreservingPrimaryFailure
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -76,16 +53,16 @@ class NativeSettingsAutoStartDraftTest {
             assertNull(f.rawAutoStart)
             assertNull(AutoStartAfterRestart.admission(f.context))
 
-            assertTrue(f.screen.topBar.navigation.visual.performClick())
+            assertTrue(f.press("undo"))
             f.assertDraft(enabled = false, dirty = false)
             assertEquals(0, f.navigations)
             assertNull(f.rawAutoStart)
 
             f.choose(true)
-            f.back.onBackPressed()
+            f.screen.back()
             assertEquals(0, f.navigations)
             f.assertDraft(enabled = true, dirty = true)
-            f.back.onBackPressed()
+            f.screen.back()
             assertEquals(1, f.navigations)
             f.assertDraft(enabled = false, dirty = false)
             assertNull(f.rawAutoStart)
@@ -123,8 +100,8 @@ class NativeSettingsAutoStartDraftTest {
             f.theme(AppThemeMode.DARK)
             f.requestPermission()
             assertTrue(f.owner.state.hasUnsavedChanges)
-            assertFalse(f.screen.topBar.done.visual.isEnabled)
-            assertTrue(f.screen.topBar.navigation.visual.performClick())
+            assertFalse(f.item("save").enabled)
+            assertTrue(f.press("undo"))
             f.assertDraft(enabled = false, dirty = false)
             assertFalse(f.owner.autoStartChoice.permissionPending)
             f.returnFromPermission(granted = true)
@@ -172,7 +149,7 @@ class NativeSettingsAutoStartDraftTest {
             f.holdSettingsCommit(succeeds = false).use { write ->
                 f.clickDone()
                 assertEquals(false, f.awaitAttemptedValue(write))
-                assertFalse(f.screen.topBar.done.visual.isEnabled)
+                assertFalse(f.item("save").enabled)
                 assertTrue(AutoStartAfterRestart.policy.currentAdmission(issued))
 
                 // The boot worker may wait for stable storage or return the committed token.
@@ -313,40 +290,136 @@ class NativeSettingsAutoStartDraftTest {
         Fixture(this).use { f ->
             f.open()
             f.theme(AppThemeMode.DARK)
-            val row = f.revealAutoStartRow()
-            val mark = (0 until row.childCount).map(row::getChildAt).filterIsInstance<NativeMaterialSwitchView>().single()
-            row.mergedRowAccessibility.bindGeometry(f.settingsGeometry()) { f.screen.inputAllowed }.use {
-                val action = AccessibilityNodeInfo.ACTION_CLICK
-                val before = requireNotNull(row.createAccessibilityNodeInfo())
-                assertTrue(before.isEnabled)
-                assertTrue(before.actionList.any { it.id == action })
-                assertTrue(mark.isEnabled)
-
-                f.holdSettingsCommit(succeeds = false).use { write ->
-                    val revision = f.owner.state.editRevision
-                    f.clickDone()
-                    f.awaitAttemptedValue(write)
-                    val busy = requireNotNull(row.createAccessibilityNodeInfo())
-                    assertFalse(row.isEnabled)
-                    assertFalse(mark.isEnabled)
-                    assertFalse(busy.isEnabled)
-                    assertFalse(busy.actionList.any { it.id == action })
-                    assertFalse(row.performClick())
-                    assertFalse(row.performAccessibilityAction(action, null))
-                    assertEquals(revision, f.owner.state.editRevision)
-                    assertFalse(f.owner.autoStartChoice.enabled)
-                }
-                f.awaitSave()
-                val after = requireNotNull(row.createAccessibilityNodeInfo())
-                assertTrue(after.isEnabled)
-                assertTrue(after.actionList.any { it.id == action })
-                assertTrue(mark.isEnabled)
-                val revision = f.owner.state.editRevision
-                assertTrue(row.performAccessibilityAction(action, null))
-                assertTrue(f.owner.autoStartChoice.enabled)
-                assertEquals(revision + 1, f.owner.state.editRevision)
-                assertNull(f.rawAutoStart)
+            assertTrue(f.item("restart.auto").enabled)
+            val revision = f.owner.state.editRevision
+            f.holdSettingsCommit(succeeds = false).use { write ->
+                f.clickDone()
+                f.awaitAttemptedValue(write)
+                assertFalse(f.item("restart.auto").enabled)
+                f.screen.action("restart.auto", "")
+                assertEquals(revision, f.owner.state.editRevision)
+                assertFalse(f.owner.autoStartChoice.enabled)
             }
+            f.awaitSave()
+            assertTrue(f.press("restart.auto"))
+            assertTrue(f.owner.autoStartChoice.enabled)
+            assertEquals(revision + 1, f.owner.state.editRevision)
+            assertNull(f.rawAutoStart)
+        }
+    }
+
+    @Test fun invalidRawDurationSurvivesRestartAndUndoClearsBothEditorMaps() = runBlocking {
+        Fixture(this).use { f ->
+            f.open()
+            if (!f.owner.snapshot.quickSaveEnabled) assertTrue(f.press("quick.save"))
+            val original = f.owner.snapshot.quickSaveSeconds
+            f.screen.page()
+            f.screen.action("quick.duration", "invalid")
+            val state = f.screen.saveState()
+            assertEquals("invalid", state.getBundle("rawEditors")?.getString("quick.duration"))
+            assertEquals(original.toString(), state.getBundle("editorModels")?.getString("quick.duration"))
+            f.recreate(state)
+            assertEquals("invalid", f.item("quick.duration").value)
+            assertNotNull(f.item("quick.duration").validationError)
+            assertFalse(f.item("save").enabled)
+            assertTrue(f.press("undo"))
+            val cleared = f.screen.saveState()
+            for (key in listOf("rawEditors", "editorModels")) {
+                assertFalse(requireNotNull(cleared.getBundle(key)).containsKey("quick.duration"))
+            }
+            assertEquals(original, f.owner.snapshot.quickSaveSeconds)
+        }
+    }
+
+    @Test fun donePersistsCanonicalSecondsAndFreshSettingsDropsEditorSpelling() = runBlocking {
+        Fixture(this).use { f ->
+            f.open()
+            if (!f.owner.snapshot.quickSaveEnabled) assertTrue(f.press("quick.save"))
+            val next = if (f.owner.snapshot.quickSaveSeconds == 31) 32 else 31
+            f.screen.page()
+            f.screen.action("quick.duration", "00$next")
+            val saved = f.screen.saveState()
+            assertEquals("00$next", saved.getBundle("rawEditors")?.getString("quick.duration"))
+            assertEquals(next.toString(), saved.getBundle("editorModels")?.getString("quick.duration"))
+            f.recreate(saved)
+            assertEquals("00$next", f.item("quick.duration").value)
+            f.holdSettingsCommit(succeeds = false).use { write ->
+                f.clickDone()
+                f.awaitAttemptedValue(write)
+                assertFalse(f.item("save").enabled)
+                assertFalse(f.item("quick.duration").enabled)
+            }
+            f.awaitSave()
+            assertEquals(0, f.navigations)
+            assertEquals("00$next", f.item("quick.duration").value)
+            assertTrue(f.item("save").enabled)
+            f.clickDoneAndAwaitSuccess("restored duration")
+            f.open()
+            assertEquals(next.toString(), f.item("quick.duration").value)
+            assertEquals(next, f.owner.snapshot.quickSaveSeconds)
+            assertFalse(f.owner.state.hasUnsavedChanges)
+        }
+    }
+
+    @Test fun recreationDropsStaleRawDurationWhenDurableBaselineHasChanged() = runBlocking {
+        Fixture(this).use { f ->
+            assertTrue(f.preferences.edit().putBoolean(PrefKey.QUICK_SAVE_ENABLED.name, true)
+                .putInt(PrefKey.QUICK_SAVE_SECONDS.name, 30).commit())
+            f.open()
+            f.screen.page()
+            f.screen.action("quick.duration", "bad")
+            val saved = f.screen.saveState()
+            assertEquals("30", saved.getBundle("editorModels")?.getString("quick.duration"))
+            assertTrue(f.preferences.edit().putInt(PrefKey.QUICK_SAVE_SECONDS.name, 45).commit())
+            f.recreate(saved)
+            assertEquals("45", f.item("quick.duration").value)
+            assertNull(f.item("quick.duration").validationError)
+            assertFalse(f.owner.state.hasUnsavedChanges)
+            assertFalse(f.item("save").enabled)
+            val resaved = f.screen.saveState()
+            for (key in listOf("rawEditors", "editorModels")) {
+                assertFalse(requireNotNull(resaved.getBundle(key)).containsKey("quick.duration"))
+            }
+        }
+    }
+
+    @Test fun invalidEditBeforeRedrawRetainsTheLastAcceptedDurationOnRestart() = runBlocking {
+        Fixture(this).use { f ->
+            f.open()
+            if (!f.owner.snapshot.quickSaveEnabled) assertTrue(f.press("quick.save"))
+            val next = if (f.owner.snapshot.quickSaveSeconds == 31) 32 else 31
+            f.screen.page()
+            f.screen.action("quick.duration", next.toString())
+            f.screen.action("quick.duration", "")
+            assertEquals(next, f.owner.snapshot.quickSaveSeconds)
+            val state = f.screen.saveState()
+            assertEquals("", state.getBundle("rawEditors")?.getString("quick.duration"))
+            assertEquals(next.toString(), state.getBundle("editorModels")?.getString("quick.duration"))
+            f.recreate(state)
+            assertEquals("", f.item("quick.duration").value)
+            assertNotNull(f.item("quick.duration").validationError)
+            assertFalse(f.item("save").enabled)
+        }
+    }
+
+    @Test fun invalidEditRevokesPreviouslyEnabledDoneBeforeRedraw() = runBlocking {
+        Fixture(this).use { f ->
+            f.open()
+            val baseline = f.owner.snapshot.themeMode
+            val changed = if (baseline == AppThemeMode.DARK) AppThemeMode.LIGHT else AppThemeMode.DARK
+            f.theme(changed)
+            if (!f.owner.snapshot.quickSaveEnabled) assertTrue(f.press("quick.save"))
+            assertTrue(f.item("save").enabled)
+            f.screen.action("quick.duration", "")
+            // Dispatch to the same published form, just as MainActivity can before the next frame.
+            f.screen.action("save", "")
+            f.awaitSave()
+            assertEquals(0, f.navigations)
+            assertEquals(baseline, getConfiguredThemeMode(f.context))
+            assertEquals(changed, f.owner.snapshot.themeMode)
+            assertEquals("", f.item("quick.duration").value)
+            assertNotNull(f.item("quick.duration").validationError)
+            assertFalse(f.item("save").enabled)
         }
     }
 
@@ -355,7 +428,7 @@ class NativeSettingsAutoStartDraftTest {
         overlayGranted: Boolean = true,
     ) : LifecycleOwner, AutoCloseable {
         private val previousFeedback = AppFeedbackCenter.events.value.toList()
-        private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         private val root = Files.createTempDirectory("settings-auto-start-draft-").toFile()
         val context = FixtureContext(activity.get(), root)
@@ -365,19 +438,15 @@ class NativeSettingsAutoStartDraftTest {
         private val window = object : FrameLayout(context) {
             override fun hasWindowFocus() = windowFocused
         }.also { activity.get().setContentView(it) }
-        private val frames = AndroidUiFrameClock(Choreographer.getInstance())
-        private val animations = CoroutineScope(Dispatchers.Main.immediate + frames)
-        private val environment = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context), ReverbPalette.fallback(false))
         private var panelActive = true
         private val settingsJobs = mutableListOf<Job>()
         private val databaseSingleton = RecordingDatabase::class.java.getDeclaredField("instance").apply {
             isAccessible = true
         }
-        lateinit var back: OnBackPressedDispatcher
+        lateinit var screen: NativeSettingsScreen
             private set
-        lateinit var screen: NativeSettingsScreenContent
+        lateinit var owner: NativeSettingsOwner
             private set
-        val owner get() = screen.owner
         var navigations = 0
             private set
 
@@ -389,57 +458,42 @@ class NativeSettingsAutoStartDraftTest {
             assertTrue(window.isAttachedToWindow)
         }
 
-        suspend fun open(savedDraft: List<Any> = emptyList()) {
-            if (::screen.isInitialized) {
-                screen.close()
-                window.removeView(screen)
-            }
+        suspend fun open(savedDraft: List<Any> = emptyList(), savedPage: Bundle? = null) {
+            if (::screen.isInitialized) screen.close()
             panelActive = true
-            back = OnBackPressedDispatcher()
-            val owner = NativeSettingsOwner(context, window, lifecycle, scope, true, savedDraft = savedDraft,
+            owner = NativeSettingsOwner(context, window, lifecycle, scope, true, savedDraft = savedDraft,
                 isPanelActive = { panelActive }, onThemePreview = {}, releaseInputFocus = {},
                 launchDirectory = { error("Unexpected directory launch") }, onBack = { navigations++ })
             settingsJobs += checkNotNull(owner.scope.coroutineContext[Job])
-            screen = NativeSettingsScreenContent(
-                context, owner, NativeSettingsScreenInput(active = true), environment, this, back, window,
-                frames, animations, NoNestedScroll, parentInterested = { false }, changedNodes = {},
-            )
-            window.addView(screen)
-            screen.start()
+            screen = settingsTestScreen(activity.get(), owner, savedPage)
+            owner.start {}
             await { owner.state.interactionReady }
+        }
+
+        @Suppress("DEPRECATION", "UNCHECKED_CAST")
+        suspend fun recreate(saved: Bundle) {
+            open(requireNotNull(saved.getSerializable("draft") as? List<Any>), saved)
         }
 
         fun setActive(active: Boolean) {
             panelActive = active
-            screen.bind(NativeSettingsScreenInput(active))
+            if (!active) screen.stop()
+            owner.setActive(active)
+            if (active) screen.start()
         }
 
-        fun revealAutoStartRow(): NativeToggleRow {
-            val restricted = owner.batteryOptimizationRestricted || owner.resumeNotificationBlocked || owner.restartAccessMissing
-            val recording = SettingsSectionKey.visible(restricted).indexOf(SettingsSectionKey.RECORDING)
-            val list = checkNotNull(screen.listViewport)
-            list.scrollToPosition(recording)
-            val decor = activity.get().window.decorView
-            val exact = View.MeasureSpec.EXACTLY
-            decor.measure(View.MeasureSpec.makeMeasureSpec(420, exact), View.MeasureSpec.makeMeasureSpec(1600, exact))
-            decor.layout(0, 0, 420, 1600)
-            val section = checkNotNull(list.findViewHolderForItemId(SettingsSectionKey.RECORDING.ordinal.toLong())).itemView
-            fun descendants(view: View): Sequence<View> = sequence {
-                yield(view)
-                if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(descendants(view.getChildAt(i)))
-            }
-            val title = descendants(section).filterIsInstance<ParagraphView>().single {
-                it.getText() == context.getString(R.string.auto_start_title)
-            }
-            return (title.parent as NativeToggleRow).also { row ->
-                assertTrue(row.isAttachedToWindow && row.isShown && row.width > 0 && row.height > 0)
-            }
+        fun item(id: String) = screen.page().items.single { it.id == id }
+
+        fun press(id: String): Boolean {
+            if (!item(id).enabled) return false
+            screen.action(id, "")
+            return true
         }
 
-        fun settingsGeometry() = NativePlainTextViewGeometry(window,
-            NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped })
-
-        fun choose(enabled: Boolean) = owner.autoStartChanged(owner.state.activation, enabled)
+        fun choose(enabled: Boolean) {
+            assertNotEquals(enabled, item("restart.auto").checked)
+            assertTrue(press("restart.auto"))
+        }
 
         fun requestPermission() {
             val previous = context.overlayLaunches
@@ -462,15 +516,13 @@ class NativeSettingsAutoStartDraftTest {
         fun assertDraft(enabled: Boolean, dirty: Boolean) {
             assertEquals(enabled, owner.autoStartChoice.enabled)
             assertEquals(dirty, owner.state.hasUnsavedChanges)
-            val navigation = screen.topBar.navigation.visual as NativeMergedRowAccessibilityHost
-            val label = navigation.mergedRowAccessibility.sourceOrderedChildren().single().contentDescription
-            assertEquals(context.getString(if (dirty) R.string.undo else R.string.onboarding_back), label)
-            assertEquals(dirty, screen.topBar.done.visual.isEnabled)
+            val navigation = item(if (dirty) "undo" else "nav:back")
+            assertEquals(context.getString(if (dirty) R.string.undo else R.string.back), navigation.label)
+            assertEquals(dirty, item("save").enabled)
         }
 
         fun clickDone() {
-            assertTrue(screen.topBar.done.visual.isEnabled)
-            assertTrue(screen.topBar.done.visual.performClick())
+            assertTrue(press("save"))
         }
 
         suspend fun clickDoneAndAwaitSuccess(label: String) {
@@ -506,7 +558,6 @@ class NativeSettingsAutoStartDraftTest {
             }
             cleanup { preferences.nextSettingsCommit.getAndSet(null)?.close() }
             cleanup { if (::screen.isInitialized) screen.close() }
-            cleanup { animations.cancel() }
             cleanup {
                 settingsJobs.forEach { it.cancel() }
                 // A cancelled owner can still be completing a non-cancellable catalog scan.
@@ -619,13 +670,6 @@ class NativeSettingsAutoStartDraftTest {
                 }
             }
         }
-    }
-
-    private object NoNestedScroll : NativeVerticalNestedHost {
-        override fun preScroll(availableY: Float, source: NativeVerticalScrollSource) = 0f
-        override fun postScroll(consumedY: Float, availableY: Float, source: NativeVerticalScrollSource) = 0f
-        override suspend fun preFling(availableY: Float) = 0f
-        override suspend fun postFling(consumedY: Float, availableY: Float) = 0f
     }
 
     private companion object {

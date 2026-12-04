@@ -106,4 +106,8 @@
     <string name="restart_invitation_read_failed">No se pudo comprobar el recordatorio del permiso para el inicio automático</string>
     <string name="restart_invitation_save_failed">No se pudo guardar tu elección sobre el recordatorio del permiso para el inicio automático</string>
     <string name="recording_playback_channel">Reproducción de grabaciones</string>
+    <string name="incidents_filter_date">Fecha</string>
+    <string name="incidents_filter_all_dates">Todas las fechas</string>
+    <string name="incidents_filter_empty">No hay incidentes en esta fecha.</string>
+    <string name="incident_menu_details">Detalles</string>
 </resources>

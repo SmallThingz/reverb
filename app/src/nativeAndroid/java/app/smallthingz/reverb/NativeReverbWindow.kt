@@ -27,14 +27,21 @@ internal object ReverbAndroidRuntime {
     fun ensureLoaded() = library
 }
 
+internal data class NativeSettingsGeometry(val clearanceWidthDp: Int = 104, val tileGutterDp: Int = 16) {
+    init { require(clearanceWidthDp >= 0 && tileGutterDp >= 0) }
+}
+
 /** One main-thread owner per Activity host. Call close before replacing the host. */
 @Keep
 internal class NativeReverbWindow(
     private val activity: ComponentActivity,
     private val host: FrameLayout,
     private val blobBinding: NativeBlobBinding,
+    private val settingsGeometry: NativeSettingsGeometry = NativeSettingsGeometry(),
     private val onAction: (String, String) -> Boolean,
 ) : AutoCloseable {
+    internal var settingsIntrinsicBottom: Int? = null
+        private set
     private var handle = 0L
     private var closed = false
     private var started = false
@@ -61,12 +68,27 @@ internal class NativeReverbWindow(
         get() = scroll?.takeIf { started && !closed && !showingAbout && route == "incidents" }
     private var contentHost: FrameLayout? = null
     private var fieldsHost: FrameLayout? = null
+    private var homeRange: NativeLibraryRangeView? = null
+
+    internal fun mountedHomeRange(): Pair<String, NativeLibraryRangeView>? {
+        checkMain()
+        val view = homeRange ?: return null
+        val id = view.tag as? String ?: return null
+        if (!started || closed || awaitingPage || updating || showingAbout || sheet != null || route != "home" ||
+            view.parent !== fieldsHost || !view.isEnabled || !view.isAttachedToWindow || !view.isShown ||
+            !view.hasWindowFocus() || view.windowVisibility != View.VISIBLE || view.width <= 0 || view.height <= 0 ||
+            items.none { it.kind == "library-range" && it.id == id && it.enabled }) return null
+        return id to view
+    }
+
     private val calibrationSlots = NativeSettingsCalibrationSlots(::dispatch)
     private val dropdownSlots = NativeSettingsDropdownSlots(::dispatch)
     private val pinnedToolbar = NativeSettingsPinnedToolbar()
     private val actionFocus = NativeWindowActionFocus()
     private val validatedEditors = mutableSetOf<EditText>()
-    private val recordingRows = NativeLibraryRecordingRows()
+    private val recordingRows = NativeLibraryRecordingRows(::rememberMenuAnchor)
+    private val anchoredMenu = NativeWindowAnchoredMenu(activity, ::menuRouteLive, ::ownsMenuRow, onAction)
+    private var mountedContextDark = dark
     private var incidentFrame: ViewGroup? = null
     private var pendingEditors = activity.savedStateRegistry.consumeRestoredStateForKey(EDITOR_STATE)
     private var surface: FrameLayout? = null
@@ -74,10 +96,21 @@ internal class NativeReverbWindow(
     private var feedbackEvent: FeedbackEvent? = null
 
     private var feedbackRouteAllowed = false
+    private var feedbackSuppressed = false
 
     val canShowFeedback: Boolean
-        get() = started && !closed && feedbackRouteAllowed && host.isShown &&
+        get() = started && !closed && !feedbackSuppressed && feedbackRouteAllowed && host.isShown &&
             host.windowVisibility == View.VISIBLE && host.hasWindowFocus() && host.width > 0 && host.height > 0
+
+    fun setFeedbackSuppressed(suppressed: Boolean) {
+        checkMain()
+        if (closed || suppressed == feedbackSuppressed) return
+        feedbackSuppressed = suppressed
+        if (suppressed) {
+            feedbackEvent = null
+            feedback.reset()
+        }
+    }
 
     fun showFeedback(event: FeedbackEvent?) {
         checkMain()
@@ -87,13 +120,15 @@ internal class NativeReverbWindow(
     }
 
     private fun renderFeedback() {
-        feedback.bind(feedbackEvent.takeIf { canShowFeedback }, route, dark)
+        if (canShowFeedback) feedback.bind(feedbackEvent, route, dark)
+        else feedback.reset()
     }
 
     private data class ViewportRestore(val route: String, val rows: List<String>, val index: Int, val offset: Int,
         val ownsRoute: () -> Boolean)
     private var pendingPosition: ViewportRestore? = null
     private var measuredIncidentRows = emptyList<String>()
+    private var libraryDetail: LibraryDetailTarget? = null
     private var rowTops = emptyMap<String, Int>()
 
     private fun rowTop(id: String): Int? = rowTops[id]
@@ -161,6 +196,7 @@ internal class NativeReverbWindow(
 
     private var scrollPosition = 0
     private var updating = false
+    private var drawingPreview = false
     private var lastWidth = -1
     private var lastHeight = -1
     private var lastRtl: Boolean? = null
@@ -191,7 +227,8 @@ internal class NativeReverbWindow(
     fun setDark(dark: Boolean) {
         checkMain()
         if (closed || this.dark == dark) return
-        release()
+        // Keep the original row, popup panel and keyboard focus through a palette change.
+        if (!anchoredMenu.active) release()
         this.dark = dark
         renderFeedback()
         render(true)
@@ -200,6 +237,10 @@ internal class NativeReverbWindow(
     fun present(route: String, page: NativePage) {
         checkMain()
         check(!closed)
+        homeRange?.let { view ->
+            if (route != "home" || page.sheet != null ||
+                page.items.none { it.kind == "library-range" && it.id == view.tag }) detachHomeRange()
+        }
         val firstPresentation = awaitingPage
         if (started) awaitingPage = false
         val backdrop = restoredBackdrop
@@ -211,21 +252,27 @@ internal class NativeReverbWindow(
                 viewport.post { if (showingAbout && scroll === viewport) viewport.scrollTo(0, backdrop.scroll) }
             }
         }
+        libraryDetail = page.detailTarget.takeIf { route == "library" && page.sheet == null }
+        (scroll as? NativeCatalogScrollView)?.detailReveal?.update(libraryDetail)
         val aboutChanged = showingAbout != (route == "about")
         showingAbout = route == "about"
+        val menu = page.anchoredMenu.takeIf { !showingAbout && page.sheet == null }
+        val menuChanged = anchoredMenu.publish(route, menu)
+        if (menu == null && !showingAbout && handle != 0L && mountedContextDark != dark) release()
         if (route != "settings" && !showingAbout) dropdownSlots.clear()
-        feedbackRouteAllowed = page.sheet == null && route != "onboarding" && route != "about" &&
+        feedbackRouteAllowed = page.sheet == null && menu == null && route != "onboarding" && route != "about" &&
             !(route == "library" && page.items.any { it.id.endsWith(".undo") })
         if (!feedbackRouteAllowed) showFeedback(null)
         // The About owner mounts a separate modal window over the last activity scene.
         if (showingAbout) {
+            (scroll as? NativeLibraryRefreshViewport)?.bindRefresh(false, null)
             dismissConfirmation()
             sheet = null
             if (firstPresentation || (aboutChanged && this.route == "settings")) render(true)
             return
         }
         val catalogChanged = catalog.publish(page.libraryWindow)
-        if (!aboutChanged && !catalogChanged && handle != 0L && !firstPresentation && packet != null && this.route == route && title == page.title && items == page.items && editorsReady == page.editorsReady && sheet == page.sheet) return
+        if (!menuChanged && !aboutChanged && !catalogChanged && handle != 0L && !firstPresentation && packet != null && this.route == route && title == page.title && items == page.items && editorsReady == page.editorsReady && sheet == page.sheet) return
         if (pendingEditors?.getString("route") != route) pendingEditors = null
         if (this.route != route) {
             dismissConfirmation()
@@ -261,20 +308,27 @@ internal class NativeReverbWindow(
         val temporary = nativeOpen(content, layers, fields, activity.classLoader)
         val wasUpdating = updating
         updating = true
+        drawingPreview = true
         try {
             val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
-            nativePresent(temporary, previewCatalog.packet(encodePage(route, page), page.items), width, height,
+            val geometry = nativePresent(temporary, previewCatalog.packet(encodePage(route, page), page.items), width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
-                host.resources.configuration.fontScale)
+                host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             layers.layout(0, 0, width, height)
             return android.graphics.Picture().apply {
                 val canvas = beginRecording(width, height)
-                try { layers.draw(canvas) } finally { endRecording() }
+                try {
+                    layers.draw(canvas)
+                    if (route == "home") drawHomeRangePreview(canvas, page, geometry)
+                } finally { endRecording() }
             }
         } finally {
-            try { nativeClose(temporary) } finally { updating = wasUpdating }
+            try { nativeClose(temporary) } finally {
+                drawingPreview = false
+                updating = wasUpdating
+            }
         }
     }
 
@@ -303,9 +357,10 @@ internal class NativeReverbWindow(
 
     private fun attach() {
         ReverbAndroidRuntime.ensureLoaded()
+        mountedContextDark = dark
         val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
         val context = ContextThemeWrapper(activity, theme)
-        val viewport = object : NativeLibraryPanelViewport(context,
+        val viewport = object : NativeLibraryRefreshViewport(context,
             admitsDismiss = { started && !closed && !awaitingPage && !showingAbout && sheet == null && route == "library" &&
                 items.any { it.id == "nav:back" && it.enabled } },
             dismiss = { dispatch("nav:back", "") },
@@ -318,6 +373,10 @@ internal class NativeReverbWindow(
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
                 if (hasWindowFocus) showRestoredKeyboard()
+                else if (scroll === this) {
+                    feedbackEvent = null
+                    feedback.reset()
+                }
             }
 
             override fun onConfigurationChanged(newConfig: Configuration) {
@@ -333,7 +392,9 @@ internal class NativeReverbWindow(
             isFillViewport = true
             onUserScroll = {
                 if (started && !closed && !updating && !awaitingPage && !showingAbout &&
-                    sheet == null && route == "library" && scroll === this) catalog.model?.onUserScroll?.invoke()
+                    sheet == null && route == "library" && scroll === this) {
+                    catalog.model?.onUserScroll?.invoke()
+                }
             }
         }
         val layers = FrameLayout(context)
@@ -365,8 +426,11 @@ internal class NativeReverbWindow(
         val viewport = checkNotNull(scroll)
         (viewport as? NativeCatalogScrollView)?.apply {
             darkThumb = dark
-            catalogThumb = route == "library"
+            catalogThumb = route == "library" || route == "incidents"
         }
+        val refresh = items.firstOrNull { it.id == "library.refresh" && route == "library" && !showingAbout && sheet == null }
+        (viewport as? NativeLibraryRefreshViewport)?.bindRefresh(refresh?.enabled == false,
+            refresh?.let { { dispatch(it.id, "") } })
         val width = viewport.width - viewport.paddingLeft - viewport.paddingRight
         val height = viewport.height - viewport.paddingTop - viewport.paddingBottom
         if (width <= 0 || height <= 0) return
@@ -380,7 +444,7 @@ internal class NativeReverbWindow(
             actionFocus.begin(host.findFocus())
             recordingRows.begin()
             val geometry = nativePresent(handle, if (changed || lastWidth < 0) catalog.packet(data, items) else null,
-                width, height, density, dark, rtl, fontScale)
+                width, height, density, dark, rtl, fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
             recordingRows.end()
             actionFocus.end()
             bindFieldValidation()
@@ -388,6 +452,7 @@ internal class NativeReverbWindow(
             val scene = contentHost?.getChildAt(0) as? ViewGroup
             val controls = scene?.getChildAt(1) as? ViewGroup
             bindIncidentGestures(controls)
+            anchoredMenu.bind(dark)
             if (route == "settings" && controls != null) pinnedToolbar.bind(controls, viewport, items, dark)
             else pinnedToolbar.clear()
             bindConfirmation()
@@ -396,16 +461,27 @@ internal class NativeReverbWindow(
             val tops = mutableMapOf<String, Int>()
             var mounted = false
             var calibrationMounted = false
+            var homeRangePlaced = false
             val dropdownIds = mutableSetOf<String>()
             var anchor: Int? = null
+            settingsIntrinsicBottom = null
             var offset = 1
             while (offset < geometry.size) {
+                if (geometry[offset] == -2) {
+                    check(route == "settings" && offset + 2 == geometry.size)
+                    settingsIntrinsicBottom = geometry[offset + 1]
+                    break
+                }
                 if (geometry[offset] == -1) {
                     anchor = catalog.measured(geometry, offset + 1, viewport.scrollY)
                     break
                 }
                 val item = items[geometry[offset]]
                 tops[item.id] = geometry[offset + 2]
+                if (route == "home" && item.kind == "library-range" && sheet == null && !showingAbout) {
+                    bindHomeRange(item, geometry, offset)
+                    homeRangePlaced = true
+                }
                 if (item.kind == "settings-dropdown" && route == "settings") {
                     val anchor = if (showingAbout || sheet != null) item.copy(enabled = false) else item
                     dropdownSlots.bind(checkNotNull(fieldsHost), anchor, geometry, offset)
@@ -423,6 +499,7 @@ internal class NativeReverbWindow(
                 }
                 offset += 5
             }
+            if (!homeRangePlaced) detachHomeRange()
             if (!calibrationMounted) calibrationSlots.clear()
             dropdownSlots.retain(dropdownIds)
             catalog.presented()
@@ -448,6 +525,16 @@ internal class NativeReverbWindow(
                         viewport.scrollTo(0, target)
                 }
             }
+            val detail = libraryDetail
+            if (detail != null && viewport is NativeCatalogScrollView) {
+                val editor = if (detail.mode == LibraryDetailMode.RENAME)
+                    fieldsHost?.findViewWithTag<EditText>(detail.key + ".name-edit") else null
+                val explicitPlacement = pendingPosition != null
+                viewport.detailReveal.update(detail)
+                viewport.detailReveal.bind(viewport, items, geometry, editor) {
+                    !explicitPlacement && scroll === viewport && started && !closed && pendingPosition == null && !showingAbout && sheet == null
+                }
+            }
             scheduleViewportRestore()
             requestLibraryWindow(viewport)
             lastWidth = width
@@ -460,9 +547,54 @@ internal class NativeReverbWindow(
         }
     }
 
+    private fun bindHomeRange(item: NativeItem, geometry: IntArray, offset: Int) {
+        val parent = checkNotNull(fieldsHost)
+        if (homeRange?.tag != item.id) detachHomeRange()
+        val left = geometry[offset + 1]
+        val top = geometry[offset + 2]
+        val width = geometry[offset + 3] - left
+        val height = geometry[offset + 4] - top
+        val current = homeRange
+        val bounds = current?.layoutParams as? FrameLayout.LayoutParams
+        if (current != null && current.parent === parent) current.isEnabled = item.enabled
+        if (current?.parent === parent && bounds != null && bounds.leftMargin == left &&
+            bounds.topMargin == top && bounds.width == width && bounds.height == height) return
+        NativeLibraryRangeSlots.mount(parent, item.id, left, top, width, height)
+        homeRange = parent.findViewWithTag<NativeLibraryRangeView>(item.id)?.also { it.isEnabled = item.enabled }
+    }
+
+    private fun detachHomeRange() {
+        val view = homeRange ?: return
+        homeRange = null
+        if (view.parent === fieldsHost) {
+            view.isEnabled = false
+            fieldsHost?.removeView(view)
+        }
+    }
+
+    private fun drawHomeRangePreview(canvas: android.graphics.Canvas, page: NativePage, geometry: IntArray) {
+        val view = homeRange ?: return
+        if (view.parent !== fieldsHost || view.width <= 0 || view.height <= 0) return
+        for (offset in 1 until geometry.size step 5) {
+            val item = page.items[geometry[offset]]
+            if (item.kind != "library-range" || item.id != view.tag) continue
+            val left = geometry[offset + 1]
+            val top = geometry[offset + 2]
+            val save = canvas.save()
+            try {
+                canvas.translate(left.toFloat(), top.toFloat())
+                canvas.scale((geometry[offset + 3] - left).toFloat() / view.width,
+                    (geometry[offset + 4] - top).toFloat() / view.height)
+                canvas.clipRect(0, 0, view.width, view.height)
+                view.draw(canvas)
+            } finally { canvas.restoreToCount(save) }
+            return
+        }
+    }
+
     @androidx.annotation.Keep
     private fun bindActionKeys(view: View, id: String) {
-        if (updating && view is android.widget.Button) actionFocus.bind(view, route, id)
+        if (updating && !drawingPreview && view is android.widget.Button) actionFocus.bind(view, route, id)
     }
 
     @androidx.annotation.Keep
@@ -480,11 +612,28 @@ internal class NativeReverbWindow(
         }
         if (incidentsViewport == null || controls == null) return
         val published = items
-        NativeIncidentGestures.bind(controls, published) { id, value ->
+        NativeIncidentGestures.bind(controls, published, onMenuAnchor = ::rememberMenuAnchor) { id, value ->
             if (incidentsViewport != null && incidentFrame === controls && items === published) dispatch(id, value)
         }
         incidentFrame = controls
     }
+
+    private fun menuRouteLive(destination: String): Boolean =
+        route == destination && started && !awaitingPage && !closed && !showingAbout && sheet == null
+
+    private fun rememberMenuAnchor(view: View, id: String, origin: android.graphics.PointF?) {
+        if (!updating) anchoredMenu.remember(route, view, id, origin)
+    }
+
+    private fun ownsMenuRow(view: View, id: String): Boolean {
+        if (route == "library") return view.parent === fieldsHost && recordingRows.owns(view, id)
+        val frame = incidentFrame ?: return false
+        if (route != "incidents" || view.parent !== frame) return false
+        val index = items.indexOfFirst { it.id == id }
+        return index >= 0 && frame.getChildAt(frame.childCount - items.size + index) === view
+    }
+
+    internal fun consumeAnchoredMenuAction(id: String): Boolean = anchoredMenu.consume(id)
 
     private fun dismissConfirmation() {
         val previous = confirmation
@@ -631,7 +780,7 @@ internal class NativeReverbWindow(
 
     @Keep
     private fun dispatch(id: String, value: String) {
-        if (started && !closed && !updating && !showingAbout && sheet == null) {
+        if (started && !closed && !updating && !showingAbout && sheet == null && !anchoredMenu.active) {
             restoreKeyboard = null
             // Fresh input takes precedence over a deferred selection from before stop.
             pendingEditors = null
@@ -640,6 +789,10 @@ internal class NativeReverbWindow(
     }
 
     private fun release() {
+        anchoredMenu.close()
+        settingsIntrinsicBottom = null
+        (scroll as? NativeCatalogScrollView)?.detailReveal?.update(null)
+        detachHomeRange()
         calibrationSlots.clear()
         dropdownSlots.clear()
         catalog.reset()
@@ -654,7 +807,7 @@ internal class NativeReverbWindow(
         incidentFrame?.let(NativeIncidentGestures::clear)
         incidentFrame = null
         blobBinding.unmount()
-        feedback.bind(null, route, dark)
+        feedback.reset()
         if (handle != 0L) nativeClose(handle)
         handle = 0
         scroll?.let { viewport ->
@@ -683,7 +836,7 @@ internal class NativeReverbWindow(
     }
 
     private external fun nativeOpen(host: FrameLayout, backdrop: FrameLayout, fields: FrameLayout, loader: ClassLoader): Long
-    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float): IntArray
+    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float, clearanceWidthDp: Int, tileGutterDp: Int): IntArray
     private external fun nativeClose(handle: Long)
 
     private companion object {

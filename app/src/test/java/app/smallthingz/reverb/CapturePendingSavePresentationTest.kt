@@ -42,6 +42,7 @@ class HomeClearServiceShadow {
     lateinit var exportReceiver: ReverbService.AudioFileReceiver
     val snapshotSlots = mutableListOf<ReverbService.BufferSlot>()
     lateinit var snapshotReply: (ReverbService.TimelineSnapshot?) -> Unit
+    var onDump: (ReverbService.TimelineSnapshot, Float, Float) -> Unit = { _, _, _ -> }
     @Implementation fun getState(callback: ReverbService.StateCallback) { reads.add(callback) }
     @Implementation fun setAppUiForeground(owner: Any, foreground: Boolean) {}
     @Implementation fun acquireTimelineSnapshot(slot: ReverbService.BufferSlot, callback: (ReverbService.TimelineSnapshot?) -> Unit) {
@@ -51,7 +52,7 @@ class HomeClearServiceShadow {
     @Implementation fun dumpRecordingRange(snapshot: ReverbService.TimelineSnapshot, start: Float, end: Float,
                                           receiver: ReverbService.AudioFileReceiver, name: String) {
         exportReceiver = receiver
-        snapshot.close()
+        try { onDump(snapshot, start, end) } finally { snapshot.close() }
     }
 }
 

@@ -84,3 +84,42 @@ The tests send the original five owner/nonowner lift and cancellation sequences 
 | `canceledNonOwnerBodyPointerLeavesEdgeOwnerAbleToDismiss` | `canceledNonOwnerBodyPointerLeavesEdgeOwnerAbleToDismiss` |
 | `canceledEdgeOwnerCannotTransferDismissToRemainingBodyPointer` | `canceledEdgeOwnerCannotTransferDismissToRemainingBodyPointer` |
 | Additional native case | `centerScrollAndPhysicalThumbRemainOwnedByCatalog` |
+
+### IncidentsPanelMotionTest
+
+Baseline source blob at bde0eb48 is `9da5da4540ce30a685d45697660dc4cddf628607`. Each row follows the same navigation checkpoints through the native compositor.
+
+| Baseline method | Native method |
+|---|---|
+| `overlayLifetime_retainsThePartialPanelUntilTheClosedBoundary` | `overlayLifetime_retainsPartialFramesUntilClosed` |
+| `closedEndpoint_hasNoVisibleRemainderBeforeRemoval` | `closedEndpoint_hasNoVisibleRemainder` |
+| `openEndpoint_coversTheViewportWithoutOffset` | `openEndpoint_coversEveryPixel` |
+| `revealAndReverse_traverseTheFullViewportContinuously` | `revealAndReverse_traverseFullWidth` |
+| `cancelledReverse_returnsFromCurrentPositionToFullyOpen` | `cancelledReverse_returnsToOpen` |
+| `committedReverse_staysOffscreenWhenNavigationDropsThePanel` | `committedReverse_staysOffscreen` |
+| `backDuringOpening_startsAtTheActualPoseAndStopsForwardMotion` | `backDuringOpening_stopsForwardClock` |
+| `cancelledBackDuringOpening_resumesFromCapturedPoseWithoutJump` | `cancelledBackDuringOpening_resumesWithoutJump` |
+| `newBackDuringCancelledReturn_ownsTheCurrentPose` | `newBackDuringCancelledReturn_ownsVisibleFrame` |
+| `disabledBack_resumesClosingFromTheVisiblePose` | `revokedPreview_continuesAcceptedClose` |
+
+### PredictiveBackMotionTest
+
+Baseline source blob at bde0eb48 is `02140d633d0722023d9e2dfa6a90a2d3ee721107`. Each row follows the same navigation checkpoints through the native compositor.
+
+The first eight baseline methods also specify an independently drawn toolbar glyph. Its exact fractions are retained in the pinned source. The native renderer moves that toolbar with the page. Accepted Back publishes Home immediately and guards input until the remaining visual travel completes.
+
+| Baseline method | Native method |
+|---|---|
+| `libraryToolbar_backBeforeTheFirstOpeningFrameKeepsTheHomeEndpointThroughCancellation` | `backBeforeFirstLibraryFrame_cancelsFromHome` |
+| `libraryToolbar_partialOpeningHandsItsBackGlyphToPredictiveMotionWithoutASwap` | `partialOpening_predictiveReversalThenCancel` |
+| `libraryToolbar_partialOpeningAcceptedCloseReopenAndPreviewShareTheHeldGlyph` | `partialAcceptedClose_reopenAndPreviewKeepPose` |
+| `libraryToolbar_previewCleanupDoesNotResetAnIntermediateGlyph` | `previewCleanup_keepsIntermediateFrame` |
+| `libraryToolbar_acceptedOrdinaryCloseMorphsToHomeAndRetiresItsLatch` | `ordinaryClose_retiresAtHome` |
+| `libraryToolbar_interruptedCloseReopensAlongTheSameMorph` | `interruptedClose_reopensFromHeldFrame` |
+| `libraryToolbar_initialAndCancelledOpeningNeverStartACloseMorph` | `cancelledOpening_remainsAtHomeBeforeAcceptedOpen` |
+| `libraryToolbar_predictiveReversalAndCancellationKeepTheirExistingProgress` | `predictiveReversal_cancelsAtOpenAndCommitsAtHome` |
+| `committedRelease_continuesToTerminalBeforeLogicalBack` | `committedRelease_guardsRouteUntilTerminal` |
+| `commitContinuationDuration_scalesWithRemainingDistanceAndClamps` | `continuationDuration_scalesAndClamps` |
+| `retainedPanel_newForwardMotionClearsCompletedDismissal` | `forwardMotion_clearsCompletedDismissal` |
+| `retainedPanel_predictiveCommitNeverFallsBackToOpenSettledState` | `committedDismissal_neverFallsBackToOpen` |
+| `retainedPanel_commitMarkerDoesNotSuppressAVisibleReopen` | `completedDismissal_admitsVisibleReopen` |

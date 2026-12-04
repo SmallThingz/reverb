@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
@@ -8,18 +8,12 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.Environment
-import android.view.Choreographer
-import android.view.View
-import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import app.smallthingz.reverb.nativeui.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -29,20 +23,14 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowEnvironment
-import smallthingz.ui.components.NativeDurationWheelView
-import smallthingz.ui.platform.AndroidUiFrameClock
-import smallthingz.ui.text.font.createFontFamilyResolver
-import smallthingz.ui.unit.Density
 import kotlin.coroutines.CoroutineContext
 
-/** Actual retained owner -> Recording section -> native wheel -> owner publication wiring. */
+/** The current Settings page publishes notification duration as an editable text field. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [SettingsPublicationEnvironmentShadow::class])
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeSettingsPublicationOwnerTest {
     @Before fun providePlatformStoragePermissionBoundary() {
         SettingsPublicationEnvironmentShadow.queries = 0
@@ -50,74 +38,72 @@ class NativeSettingsPublicationOwnerTest {
         assertEquals(1, SettingsPublicationEnvironmentShadow.queries)
     }
 
-    @Test fun discreteActionsAcknowledgeBeforeTheActualOwnerRebindsTheirWheel() = Fixture().use { f ->
-        val wheel = f.wheel()
+    @Test fun successiveEditsPublishOnceAndKeepTheRawSpellingForTheAcknowledgedModel() = Fixture().use { f ->
         repeat(6) { step ->
+            val seconds = 31 + step
             f.published.clear()
-            assertTrue(f.setProgress(wheel, 31 + step))
-            assertEquals(31 + step, f.owner.snapshot.quickSaveSeconds)
-            assertEquals(listOf(31 + step), f.published)
-            assertSame(wheel, f.wheel())
+            f.edit("00$seconds")
+            assertEquals(seconds, f.owner.snapshot.quickSaveSeconds)
+            assertEquals(listOf(seconds), f.published)
+            val field = f.field()
+            assertEquals("00$seconds", field.value)
+            assertNull(field.validationError)
         }
-        f.published.clear()
-        wheel.onInteractionStart?.invoke()
-        wheel.onDurationChanged?.invoke(45)
-        assertTrue(f.owner.notificationDurationInteraction.pending)
-        wheel.onInteractionEnd?.invoke()
-        assertFalse(f.owner.notificationDurationInteraction.pending)
-        assertEquals(45, f.owner.snapshot.quickSaveSeconds)
+        val interaction = f.owner.notificationDurationInteraction
+        val token = interaction.begin()
+        assertTrue(interaction.pending)
+        assertFalse(f.screen.page().items.single { it.id == "save" }.enabled)
+        interaction.end(token)
+        assertFalse(interaction.pending)
+        f.edit("45")
         assertEquals(45, f.published.last())
-        assertTrue(f.setProgress(wheel, 46))
+        f.edit("46")
+        assertEquals(46, f.owner.snapshot.quickSaveSeconds)
     }
 
-    @Test fun notificationWheelExposesAdjustmentWithoutADeadClick() = Fixture().use { f ->
-        val wheel = f.wheel()
-        val node = checkNotNull(wheel.createAccessibilityNodeInfo())
-        try {
-            assertEquals("android.widget.SeekBar", node.className.toString())
-            assertNotNull(node.rangeInfo)
-            assertTrue(node.isFocusable)
-            assertFalse(node.isClickable)
-            assertFalse(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
-            assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id })
-        } finally {
-            node.recycle()
-        }
-        assertFalse(wheel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+    @Test fun durationEditorOwnsTextInputAndInvalidTextNeverPublishesOrEnablesDone() = Fixture().use { f ->
+        val field = f.field()
+        assertEquals("edit", field.kind)
+        assertTrue(field.enabled)
+        assertEquals("30", field.value)
+        f.edit("")
         assertEquals(30, f.owner.snapshot.quickSaveSeconds)
         assertTrue(f.published.isEmpty())
-
-        assertTrue(f.setProgress(wheel, 31))
+        assertEquals("", f.field().value)
+        assertNotNull(f.field().validationError)
+        assertFalse(f.screen.page().items.single { it.id == "save" }.enabled)
+        f.edit("31")
         assertEquals(31, f.owner.snapshot.quickSaveSeconds)
         assertEquals(listOf(31), f.published)
+        assertNull(f.field().validationError)
     }
 
-    @Test fun hideReopenRevokesHeldGestureAndRetiresServiceAndSectionOwners() = Fixture().use { f ->
-        val wheel = f.wheel()
+    @Test fun hideReopenRevokesInputAndRetiresServiceAndPageOwners() = Fixture().use { f ->
         repeat(5) {
-            wheel.onInteractionStart?.invoke()
-            wheel.onDurationChanged?.invoke(90)
-            f.panelActive = false
-            f.owner.setActive(false)
+            f.edit("invalid")
+            val old = f.screen
+            val token = f.owner.notificationDurationInteraction.begin()
+            f.hide()
             assertEquals(0, f.context.connections.size)
-            assertFalse(f.setProgress(wheel, 80))
-            f.panelActive = true
-            f.owner.setActive(true)
-            f.hydrate()
-            assertEquals(1, f.context.connections.size)
-            // A terminal from the old interaction must not acquire the new activation's authority.
-            wheel.onInteractionEnd?.invoke()
-            assertFalse(f.owner.notificationDurationInteraction.pending)
+            old.action("quick.duration", "80")
             assertEquals(30, f.owner.snapshot.quickSaveSeconds)
-            assertTrue(f.setProgress(wheel, 31))
+            f.reopen()
+            assertEquals(1, f.context.connections.size)
+            val replacement = f.owner.notificationDurationInteraction.begin()
+            f.owner.notificationDurationInteraction.end(token)
+            assertTrue(f.owner.notificationDurationInteraction.pending)
+            f.owner.notificationDurationInteraction.end(replacement)
+            assertFalse(f.owner.notificationDurationInteraction.pending)
+            old.action("quick.duration", "90")
+            assertEquals(30, f.owner.snapshot.quickSaveSeconds)
+            assertEquals("30", f.field().value)
+            f.edit("31")
+            assertEquals(31, f.owner.snapshot.quickSaveSeconds)
         }
         f.retire()
         val value = f.owner.snapshot.quickSaveSeconds
         val publications = f.published.size
-        assertFalse(f.setProgress(wheel, 99))
-        wheel.onInteractionStart?.invoke()
-        wheel.onDurationChanged?.invoke(99)
-        wheel.onInteractionEnd?.invoke()
+        f.screen.action("quick.duration", "99")
         f.owner.childInteractionChanged()
         assertEquals(value, f.owner.snapshot.quickSaveSeconds)
         assertEquals(publications, f.published.size)
@@ -129,9 +115,9 @@ class NativeSettingsPublicationOwnerTest {
     @Test fun rendererFailureAfterCommitDoesNotLeaveOwnerPublicationGateHeld() = Fixture().use { f ->
         val expected = IllegalStateException("fixture renderer failure")
         f.renderFailure = expected
-        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.setProgress(f.wheel(), 31) })
+        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.edit("31") })
         assertEquals(31, f.owner.snapshot.quickSaveSeconds)
-        assertTrue(f.setProgress(f.wheel(), 32))
+        f.edit("32")
         assertEquals(32, f.published.last())
         assertEquals(0, NativeSettingsOwner::class.java.getDeclaredField("draftReconciliationDepth")
             .apply { isAccessible = true }.getInt(f.owner))
@@ -158,7 +144,7 @@ class NativeSettingsPublicationOwnerTest {
     }
 
     private class Fixture : LifecycleOwner, AutoCloseable {
-        private val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         val context = CountingContext(activity.get())
         val root = WindowRoot(context).also { activity.get().setContentView(it) }
@@ -167,8 +153,6 @@ class NativeSettingsPublicationOwnerTest {
         private val scope = CoroutineScope(object : CoroutineDispatcher() {
             override fun dispatch(context: CoroutineContext, block: Runnable) = Unit
         })
-        private val animationScope = CoroutineScope(Dispatchers.Main.immediate + AndroidUiFrameClock(Choreographer.getInstance()))
-        private val environment = ReverbViewEnvironment(Density(1f), createFontFamilyResolver(context), ReverbPalette.fallback(false))
         var panelActive = true
         val published = mutableListOf<Int>()
         var renderFailure: RuntimeException? = null
@@ -176,20 +160,17 @@ class NativeSettingsPublicationOwnerTest {
         val owner = NativeSettingsOwner(context, root, lifecycle, scope, true,
             isPanelActive = { panelActive }, onThemePreview = {}, releaseInputFocus = {},
             launchDirectory = { error("Unexpected directory launch") }, onBack = {})
-        private lateinit var section: NativeSettingsSection
+        var screen = settingsTestScreen(activity.get(), owner)
+            private set
         init {
             hydrate()
-            val sections = NativeSettingsSections(context, owner, { environment }, lifecycle, { root },
-                animationScope, { false }, { null }, { _, _ -> }, {})
-            section = sections.create(SettingsSectionKey.RECORDING)
-            root.addView(section.view)
             owner.start {
-                section.bind()
+                if (panelActive) screen.page()
                 published.add(owner.snapshot.quickSaveSeconds)
                 renderFailure?.let { renderFailure = null; throw it }
             }
             assertTrue(root.isAttachedToWindow)
-            assertTrue(SettingsPublicationEnvironmentShadow.queries > 1) // Actual owner queried the platform boundary.
+            assertTrue(SettingsPublicationEnvironmentShadow.queries > 1)
             assertNotNull(owner.notificationEditRevision())
             published.clear()
         }
@@ -201,28 +182,54 @@ class NativeSettingsPublicationOwnerTest {
             assertEquals(SettingsDraftHydrationResult.APPLIED, owner.draft.hydrate(
                 readDurable = { SettingsDraftBaseline(values, null) }, restoreFields = { it }))
         }
-        fun wheel(): NativeDurationWheelView = descendants(section.view).filterIsInstance<NativeDurationWheelView>().single()
-        fun setProgress(wheel: NativeDurationWheelView, seconds: Int) = wheel.performAccessibilityAction(
-            AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id,
-            Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, seconds.toFloat()) })
+        fun field() = screen.page().items.single { it.id == "quick.duration" }
+        fun edit(raw: String) {
+            assertTrue(field().enabled)
+            screen.action("quick.duration", raw)
+        }
+        fun hide() {
+            screen.stop()
+            panelActive = false
+            owner.setActive(false)
+        }
+        fun reopen() {
+            panelActive = true
+            owner.setActive(true)
+            hydrate()
+            screen = settingsTestScreen(activity.get(), owner)
+        }
         fun retire() {
             if (retired) return
             retired = true
-            owner.close()
-            section.close()
+            screen.close()
         }
         override fun close() {
             try { retire() } finally {
                 scope.cancel()
-                animationScope.cancel()
                 activity.pause().stop().destroy()
             }
         }
-        private fun descendants(view: View): Sequence<View> = sequence {
-            yield(view)
-            if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(descendants(view.getChildAt(index)))
-        }
     }
+}
+
+/** Supply a real owner with fixture-specific storage, focus and lifecycle to the production form. */
+internal fun settingsTestScreen(
+    hostActivity: ComponentActivity,
+    owner: NativeSettingsOwner,
+    saved: Bundle? = null,
+): NativeSettingsScreen {
+    val screen = NativeSettingsScreen(object : NativeScreenHost {
+        override val activity = hostActivity
+        override fun invalidate() {}
+        override fun previewTheme(mode: AppThemeMode?) {}
+        override fun navigate(route: String) = error("Unexpected navigation to $route")
+        override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+        override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission request")
+    })
+    saved?.let(screen::restoreState)
+    NativeSettingsScreen::class.java.getDeclaredField("owner").apply { isAccessible = true }.set(screen, owner)
+    screen.start()
+    return screen
 }
 
 /** Only the unrelated all-files app-op is fixed. Keep normal Robolectric Environment behavior. */

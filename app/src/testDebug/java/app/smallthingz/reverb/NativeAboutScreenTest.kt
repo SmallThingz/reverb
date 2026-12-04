@@ -1,6 +1,9 @@
 package app.smallthingz.reverb
 
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.view.ContextThemeWrapper
 import android.os.Bundle
 import android.os.Looper
 import android.view.View
@@ -15,8 +18,13 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [AboutPageMaterialShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding"])
 class NativeAboutScreenTest {
     private var mode = AppThemeMode.SYSTEM
     private var systemDark = false
@@ -84,15 +92,34 @@ class NativeAboutScreenTest {
             return view
         }
         screen.start()
-        compactViewport().scrollTo(0, 32)
+        val viewport = compactViewport()
+        viewport.scrollTo(0, 32)
+        val position = IntArray(2).also(viewport::getLocationOnScreen)
+        val name = requireNotNull(sheet.findViewById<TextView>(R.id.about_name))
+        val originalInk = name.currentTextColor
         val original = sheet
         screen.themeChanged()
         assertSame(original, sheet)
         systemDark = true
         screen.themeChanged()
-        assertNotSame(original, sheet)
-        assertEquals(R.style.NativeAboutDark, selectedTheme)
-        assertEquals(32, compactViewport().scrollY)
+        assertSame(original, sheet)
+        assertSame(viewport, sheet.findViewById<ScrollView>(R.id.about_scroll))
+        assertEquals(32, viewport.scrollY)
+        assertArrayEquals(position, IntArray(2).also(viewport::getLocationOnScreen))
+        val colors = ContextThemeWrapper(host.activity, R.style.NativeAboutDark)
+            .obtainStyledAttributes(intArrayOf(android.R.attr.textColorPrimary))
+        try {
+            val expected = requireNotNull(colors.getColorStateList(0))
+            assertEquals(expected.getColorForState(name.drawableState, expected.defaultColor), name.currentTextColor)
+            assertNotEquals(originalInk, name.currentTextColor)
+        } finally { colors.recycle() }
+        systemDark = false
+        screen.themeChanged()
+        assertSame(original, sheet)
+        assertSame(viewport, sheet.findViewById<ScrollView>(R.id.about_scroll))
+        assertEquals(originalInk, name.currentTextColor)
+        assertEquals(32, viewport.scrollY)
+        assertArrayEquals(position, IntArray(2).also(viewport::getLocationOnScreen))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(0, pops)
         sheet.onBackPressedDispatcher.onBackPressed()
@@ -170,5 +197,15 @@ class NativeAboutScreenTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(1, dismissals)
         assertFalse(screen.back())
+    }
+}
+
+/** Device coverage exercises the real JNI drawable. Keep dialog layout, theme resources and Back real here. */
+@Implements(ReverbMaterialBinding::class, isInAndroidSdk = false)
+class AboutPageMaterialShadow {
+    companion object {
+        @Suppress("UNUSED_PARAMETER")
+        @JvmStatic @Implementation fun windowEdge(host: View, dark: Boolean, status: Boolean): Drawable =
+            ColorDrawable(android.graphics.Color.TRANSPARENT)
     }
 }

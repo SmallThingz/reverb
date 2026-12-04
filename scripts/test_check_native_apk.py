@@ -48,7 +48,8 @@ def managed(owner):
 def other_classes():
     blocks = []
     for owner in (gate.EXPORTED.keys() | gate.MANAGED.keys()) - {gate.WINDOW, *gate.BRIDGES}:
-        natives = ''.join(method(name, sig, 'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
+        natives = ''.join(method(name, sig, 'PRIVATE FINAL NATIVE' if owner == gate.ANCHORED_MENU else
+                                 'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.EXPORTED.get(owner, {}).items())
         interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
         parent = gate.DIALOG if owner == gate.CONFIRM_DIALOG else 'Ljava/lang/Object;'
@@ -198,7 +199,7 @@ class ReverbMaterialBinding extends android.graphics.drawable.LayerDrawable {
 class NoReplaceMoveNative {native int renameNoReplace(byte[] parent,byte[] src,byte[] dest);}
 """
 
-def d8_fixture(directory, app_source, *, legacy_blob=False):
+def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False):
     directory.mkdir()
     sources = {
         'App.java': app_source,
@@ -241,6 +242,9 @@ def d8_fixture(directory, app_source, *, legacy_blob=False):
                 public void afterTextChanged(Editable e) {afterTextChangedWithToken(token,e);}
             }""",
     }
+    if typography:
+        sources['ReverbAndroidTypography.java'] = """package app.smallthingz.reverb.nativeui;
+            class ReverbAndroidTypography {private static native float convert(float v,float d,float scale,boolean inverse);}"""
     if legacy_blob:
         sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace(
             '"smallthingz_ui_jni"', '"smallthingz_inspection_jni"')
@@ -266,8 +270,34 @@ class CompiledDexBoundaryTest(unittest.TestCase):
             successor_source = APP_FIXTURE.replace(
                 'float d,boolean dark,int a,int b,int c,int e)',
                 'float d,boolean checked,boolean enabled,int a,int b,int c,int e,Bitmap tile,int alpha)')
-            good = d8_fixture(root / 'good', successor_source)
-            for candidate, contract in ((static, 'current'), (good, gate.STATIC_SHIM_CAPTURE)):
+            linked = d8_fixture(root / 'linked', successor_source)
+            gate.check_dex(linked.items(), gate.LINKED_SHIM_CAPTURE)
+            successor_source = successor_source.replace('boolean rtl, float scale);',
+                'boolean rtl, float scale, int clearanceWidthDp, int tileGutterDp);').replace(
+                '1f,false,true,1f);', '1f,false,true,1f,12,4);')
+            menu_source = '''
+class NativeAnchoredMenu {
+    private final native Button mountAction(LinearLayout host, String label, boolean enabled,
+        View.OnClickListener action);
+}
+'''
+            successor_source += menu_source
+            good = d8_fixture(root / 'good', successor_source, typography=True)
+            wrong_menu = d8_fixture(root / 'wrong-menu', successor_source.replace(
+                'mountAction(LinearLayout', 'mountAction(FrameLayout'), typography=True)
+            static_menu = d8_fixture(root / 'static-menu', successor_source.replace(
+                'private final native Button mountAction', 'private static final native Button mountAction'),
+                typography=True)
+            for fixture in (wrong_menu, static_menu):
+                with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
+                    gate.check_dex(fixture.items())
+            for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
+                with self.assertRaisesRegex(ValueError, 'nativePresent'):
+                    gate.check_dex(fixture.items(), profile)
+            with self.assertRaisesRegex(ValueError, 'ReverbAndroidTypography'):
+                gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TYPOGRAPHY))
+
+            for candidate, contract in ((static, gate.LINKED_SHIM_CAPTURE), (linked, gate.STATIC_SHIM_CAPTURE)):
                 with self.assertRaisesRegex(ValueError, 'ReverbSwitchMark.*bind'):
                     gate.check_dex(candidate.items(), contract)
             gate.check_dex(good.items())
@@ -333,7 +363,7 @@ class CompiledDexBoundaryTest(unittest.TestCase):
             # Each capture method must survive with its original descriptor.
             for owner in (blob, gate.WINDOW, gate.RANGE):
                 with self.subTest(captured_owner=owner), self.assertRaisesRegex(ValueError, 'shape|bindRecordingRow|advancing'):
-                    gate.check_dex((captured | {owner: good[owner]}).items(), gate.CAPTURE)
+                    gate.check_dex((captured | {owner: linked[owner]}).items(), gate.CAPTURE)
             for name, _, _ in changes:
                 owner = gate.APP + name + ';'
                 with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, name):
@@ -680,6 +710,20 @@ class DynamicMaterialLinkTest(unittest.TestCase):
             def check(ref=paired, contract='current'):
                 gate.check_apk(apk, 'true', 'unused', ref, contract)
             check()
+            import hashlib
+            import json
+            from contextlib import redirect_stdout
+            from io import StringIO
+            for profile in (gate.LINKED_SHIM_CAPTURE, gate.LINKED_SHIM_CAPTURE[:8]):
+                output = StringIO()
+                with redirect_stdout(output):
+                    check(contract=profile)
+                expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in refs.iterdir()}
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    abi=abi, contract=gate.LINKED_SHIM_CAPTURE, tree=gate.LINKED_SHIM_TREE,
+                    matched_stripped_sha256=expected))
+                with self.assertRaisesRegex(ValueError, 'requires --reference-libs'):
+                    check(None, profile)
             with self.assertRaisesRegex(ValueError, 'requires --reference-libs'):
                 check(None)
             (refs / self.helper).unlink()

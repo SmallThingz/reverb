@@ -104,4 +104,8 @@
     <string name="restart_invitation_read_failed">Tidak dapat memeriksa pengingat izin mulai otomatis</string>
     <string name="restart_invitation_save_failed">Tidak dapat menyimpan pilihan pengingat izin mulai otomatis Anda</string>
     <string name="recording_playback_channel">Pemutaran rekaman</string>
+    <string name="incidents_filter_date">Tanggal</string>
+    <string name="incidents_filter_all_dates">Semua tanggal</string>
+    <string name="incidents_filter_empty">Tidak ada insiden pada tanggal ini.</string>
+    <string name="incident_menu_details">Detail</string>
 </resources>

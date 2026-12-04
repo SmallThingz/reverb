@@ -106,4 +106,8 @@
     <string name="restart_invitation_read_failed">Impossible de vérifier le rappel d’autorisation de démarrage automatique</string>
     <string name="restart_invitation_save_failed">Impossible de sauvegarder votre choix concernant le rappel d’autorisation de démarrage automatique</string>
     <string name="recording_playback_channel">Lecture des enregistrements</string>
+    <string name="incidents_filter_date">Date</string>
+    <string name="incidents_filter_all_dates">Toutes les dates</string>
+    <string name="incidents_filter_empty">Aucun incident à cette date.</string>
+    <string name="incident_menu_details">Détails</string>
 </resources>

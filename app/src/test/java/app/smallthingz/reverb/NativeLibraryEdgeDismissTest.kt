@@ -1,232 +1,187 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.input.phase.NativeClickPhaseConsumption
-import smallthingz.ui.input.phase.NativeDragAxis
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativeDragPointerRouter
-import smallthingz.ui.input.phase.NativeDragSink
-import smallthingz.ui.input.phase.NativePhasePointerNode
-import smallthingz.ui.input.phase.NativePointerPass
-import smallthingz.ui.input.phase.NativePointerPhaseTree
-
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.unit.Velocity
+import android.app.Application
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.widget.FrameLayout
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryEdgeDismissTest {
-    /** The retained child path exists before ancestor INITIAL, just as in the window dispatcher. */
-    private class NestedHarness(initiallyFlinging: Boolean) {
-        var dismissed = 0
-        var stopped = 0
-        var starts = 0
-        var deltas = 0
-        var observerEvents = 0
+    private class Stream : AutoCloseable {
+        val host = NativeMotionHostFixture()
+        var admitted = true
+        var dismissals = 0
         var clicks = 0
-        private var clickActive = false
-        private val clickPhase = NativeClickPhaseConsumption()
-        var flinging = initiallyFlinging
-        private val sink = object : NativeDragSink {
-            override fun start(position: Offset) { starts++; flinging = false }
-            override fun delta(physicalDelta: Offset) { if (physicalDelta.y != 0f) deltas++ }
-            override fun stop(physicalVelocity: Velocity) = Unit
-            override fun cancel() = Unit
+        var cancels = 0
+        val viewport = NativeLibraryPanelViewport(host.activity, { admitted }, {
+            dismissals++
+            host.hardwareBack()
+        })
+        val input = NativeMotionEvents(viewport::dispatchTouchEvent)
+        val slop = ViewConfiguration.get(host.activity).scaledTouchSlop
+        var x = 25f
+        fun point(dy: Int) = Contact(7, x, 320f + dy)
+        fun down() = input.event(MotionEvent.ACTION_DOWN, point(0))
+        fun move(dy: Int) = input.event(MotionEvent.ACTION_MOVE, point(dy))
+        fun up(dy: Int) {
+            input.event(MotionEvent.ACTION_UP, point(dy))
+            shadowOf(Looper.getMainLooper()).idle()
         }
-        private fun newRouter() = NativeDragPointerRouter(
-            NativeDragAxis.VERTICAL, { 10f }, { 8000f }, { flinging }, sink,
-        )
-        private var router = newRouter()
-        val edge = NativeLibraryEdgeDismiss({ 1000f }, { 10f }, { 64f }, onEdgeDown = {
-            stopped++
-            flinging = false
-            router.reset()
-            router = newRouter() // Production stop replaces the attached router during ancestor INITIAL.
-        }) { dismissed++ }
-        private val ancestor = object : NativePhasePointerNode {
-            override val attached = true
-            override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) = edge.dispatch(event, pass)
-            override fun cancel() = edge.restart()
-        }
-        private val observer = object : NativePhasePointerNode {
-            override val attached = true
-            override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) {
-                if (pass == NativePointerPass.INITIAL) observerEvents++
-            }
-            override fun cancel() = Unit
-        }
-        private val child = object : NativePhasePointerNode {
-            override val attached = true
-            override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) =
-                edge.dispatchScroll(event, pass) { current, phase -> router.dispatch(current, phase) }
-            override fun cancel() = router.reset()
-        }
-        private val click = object : NativePhasePointerNode {
-            override val attached = true
-            override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) {
-                if (pass == NativePointerPass.MAIN) clickPhase.main(event) { consumed, consume ->
-                    val change = event.changes.first()
-                    if (change.changedToDown && !consumed) { clickActive = true; consume(false) }
-                    else if (change.changedToUp && clickActive && !consumed) {
-                        clicks++; clickActive = false; consume(false)
-                    }
-                    true
+        fun canceled(dy: Int) = input.event(MotionEvent.ACTION_CANCEL, point(dy))
+
+        init {
+            host.open("library")
+            host.settle()
+            val body = View(host.activity).apply {
+                minimumHeight = 3000
+                setOnClickListener { clicks++ }
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) cancels++
+                    false
                 }
-                if (pass == NativePointerPass.FINAL) clickPhase.final(event) { if (it) clickActive = false }
             }
-            override fun cancel() { clickActive = false; clickPhase.cancel() }
+            viewport.addView(body)
+            host.motion.content.addView(viewport, FrameLayout.LayoutParams(500, 1000))
+            val exact = View.MeasureSpec.EXACTLY
+            viewport.measure(View.MeasureSpec.makeMeasureSpec(500, exact), View.MeasureSpec.makeMeasureSpec(1000, exact))
+            viewport.layout(0, 0, 500, 1000)
+            viewport.scrollTo(0, 500)
         }
-        val tree = NativePointerPhaseTree()
-        var includeClick = false
-        fun frame(vararg changes: NativeDragPointerChange) {
-            changes.filter { it.changedToDown }.forEach {
-                tree.add(it.id, if (includeClick) listOf(ancestor, observer, child, click)
-                    else listOf(ancestor, observer, child))
+        override fun close() = host.close()
+    }
+
+    @Test fun reservedEdgeTapReachesChildButBothDragDirectionsCancelIt() {
+        for (step in listOf(-2, -1, 0, 1, 2)) Stream().use { s ->
+            val dy = when (step) {
+                -2 -> -s.slop - 64
+                2 -> s.slop + 64
+                0 -> s.slop / 2
+                else -> step * s.slop
             }
-            tree.dispatch { _, ids -> NativeDragPointerEvent(changes.filter { it.id in ids }, Offset.Zero) }
-            tree.release(changes.filter { it.changedToUp }.mapTo(mutableSetOf()) { it.id })
+            s.down(); s.move(dy); s.up(dy)
+            assertEquals(if (step == 0) 1 else 0, s.clicks)
+            assertEquals(if (step == 0) 0 else 1, s.cancels)
+            assertEquals(if (step == 2) 1 else 0, s.dismissals)
+            assertEquals(500, s.viewport.scrollY)
         }
     }
 
-    @Test fun reservedEdgeTapsClickButUpwardAndDownwardDragsCancelDescendantClicks() {
-        for (distance in listOf(-100f, -10f, 10f, 100f, 5f)) {
-            val h = NestedHarness(true).also { it.includeClick = true }
-            h.frame(change(0f, down=true))
-            h.frame(change(distance, 0f))
-            h.frame(change(distance, up=true))
-            assertEquals("distance=$distance", if (distance == 5f) 1 else 0, h.clicks)
-            assertEquals(if (distance == 100f) 1 else 0, h.dismissed)
-            assertEquals(0, h.starts)
+    @Test fun inclusiveEdgesReserveTheStreamEvenDuringFling() {
+        for (x in listOf(-15f, 0f, 65f, 435f, 500f, 515f)) for (fling in listOf(false, true)) Stream().use { s ->
+            s.x = x
+            if (fling) s.viewport.fling(1500)
+            s.down(); s.move(s.slop + 80)
+            assertEquals("library", s.host.routes.current)
+            s.up(s.slop + 80)
+            assertEquals(1, s.dismissals)
+            assertEquals("home", s.host.routes.current)
+            assertEquals(500, s.viewport.scrollY)
         }
     }
 
-    @Test fun reservedEdgesBeatIdleAndFlingingChildOnTheActualThreePassTree() {
-        for (flinging in listOf(false, true)) for (x in listOf(-30f, 0f, 130f, 870f, 1000f, 1030f)) {
-            val h = NestedHarness(flinging)
-            val down = change(0f, x=x, down=true)
-            h.frame(down)
-            assertFalse("edge DOWN reached immediate child at $x", down.consumed)
-            assertFalse(h.flinging)
-            h.frame(change(100f, 0f, x=x))
-            h.frame(change(100f, x=x, up=true))
-            assertEquals(1, h.dismissed)
-            assertEquals(1, h.stopped)
-            assertEquals(0, h.starts)
-            assertEquals(0, h.deltas)
-            assertEquals(3, h.observerEvents)
-            assertFalse(h.edge.reservesScroll)
+    @Test fun centerCanInterruptAFlingAndContinueScrolling() {
+        for (x in listOf(66f, 250f, 434f)) for (fling in listOf(false, true)) Stream().use { s ->
+            s.x = x
+            if (fling) s.viewport.fling(1500)
+            s.down(); s.move(-70); s.move(-150); s.up(-150)
+            assertTrue(s.viewport.scrollY > 500)
+            assertEquals(0, s.dismissals)
+            assertEquals(0, s.clicks)
         }
     }
 
-    @Test fun centerStillInterruptsFlingAndScrollsWithoutEdgeStopOrDismissal() {
-        for (flinging in listOf(false, true)) for (x in listOf(131f, 500f, 869f)) {
-            val h = NestedHarness(flinging)
-            val down = change(0f, x=x, down=true)
-            h.frame(down)
-            assertEquals(flinging, down.consumed)
-            h.frame(change(100f, 0f, x=x))
-            h.frame(change(100f, x=x, up=true))
-            assertEquals(1, h.starts)
-            assertEquals(1, h.deltas)
-            assertEquals(0, h.stopped)
-            assertEquals(0, h.dismissed)
+    @Test fun replacementInCenterInheritsDistanceWithoutHandingTheDragToScroll() = Stream().use { s ->
+        s.down(); s.move(s.slop + 40)
+        s.x = 250f
+        val first = s.point(s.slop + 40)
+        val next = Contact(12, 250f, 440f)
+        s.input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, next)
+        s.input.event(MotionEvent.ACTION_POINTER_UP, first, next)
+        val last = next.copy(y = next.y + 25f)
+        s.input.event(MotionEvent.ACTION_MOVE, last)
+        s.input.event(MotionEvent.ACTION_UP, last)
+        assertEquals(1, s.dismissals)
+        assertEquals(0, s.clicks)
+        assertEquals(500, s.viewport.scrollY)
+    }
+
+    @Test fun cancelledDragAndShortReleaseDoNotLeakIntoNextCenterStream() = Stream().use { s ->
+        s.down(); s.move(100); s.canceled(100)
+        s.down(); s.move(s.slop + 63); s.up(s.slop + 63)
+        assertEquals(0, s.dismissals)
+        assertEquals(0, s.clicks)
+        s.x = 250f
+        s.down(); s.move(-70); s.move(-130); s.up(-130)
+        assertTrue(s.viewport.scrollY > 500)
+    }
+
+    @Test fun postSlopThresholdCommitsOnlyOnNormalRelease() {
+        for (extra in listOf(63, 64)) Stream().use { s ->
+            s.down(); s.move(s.slop); s.move(2 * s.slop + extra)
+            assertEquals(0, s.dismissals)
+            s.up(2 * s.slop + extra)
+            assertEquals(if (extra == 64) 1 else 0, s.dismissals)
         }
     }
 
-    @Test fun edgeReservationSurvivesReversalCenterCrossingAndReplacementUntilAllUp() {
-        val h = NestedHarness(true)
-        h.frame(change(0f, down=true))
-        h.frame(change(-30f, 0f, x=500f))
-        h.frame(change(-30f, x=500f, up=true), change(200f, x=500f, id=2, down=true))
-        assertTrue(h.edge.reservesScroll)
-        h.frame(change(300f, 200f, x=500f, id=2))
-        h.frame(change(300f, x=500f, id=2, up=true))
-        assertEquals(1, h.stopped)
-        assertEquals(1, h.dismissed)
-        assertEquals(0, h.starts)
-        assertFalse(h.edge.reservesScroll)
+    @Test fun lossOfBackAdmissionAtReleaseKeepsLibraryAndCancelsChild() = Stream().use { s ->
+        s.down()
+        s.admitted = false
+        s.move(150); s.up(150)
+        assertEquals(1, s.cancels)
+        assertEquals(0, s.clicks)
+        assertEquals("library", s.host.routes.current)
     }
 
-    @Test fun cancellationAndShortReleaseClearReservationWithoutDismissOrLateChildPickup() {
-        val h = NestedHarness(true)
-        h.frame(change(0f, down=true)); h.frame(change(60f, 0f))
-        h.tree.cancel()
-        assertFalse(h.edge.reservesScroll)
-        assertEquals(0, h.dismissed)
-        h.frame(change(0f, down=true)); h.frame(change(70f, 0f)); h.frame(change(70f, up=true))
-        assertEquals(0, h.dismissed)
-        assertEquals(0, h.starts)
-        h.frame(change(0f, x=500f, down=true)); h.frame(change(100f, 0f, x=500f))
-        assertEquals(1, h.starts)
-        assertEquals(2, h.stopped)
+    @Test fun focusLossBeforeSlopCannotDismissAfterFocusReturns() = Stream().use { s ->
+        s.down(); s.move(1)
+        s.viewport.onWindowFocusChanged(false)
+        s.viewport.onWindowFocusChanged(true)
+        s.move(160); s.up(160)
+        assertEquals(0, s.dismissals)
+        assertEquals(0, s.clicks)
+        s.down(); s.move(160); s.up(160)
+        assertEquals(1, s.dismissals)
     }
 
-    private class Harness {
-        var dismissed = 0
-        val detector = NativeLibraryEdgeDismiss({ 1000f }, { 10f }, { 64f }) { dismissed++ }
-        fun frame(vararg changes: NativeDragPointerChange) {
-            val event = NativeDragPointerEvent(changes.toList(), Offset.Zero)
-            NativePointerPass.entries.forEach { detector.dispatch(event, it) }
+    @Test fun reversingAnAcceptedPullSubtractsDistance() = Stream().use { s ->
+        // Reversing an initially rejected upward crossing must clear slop again.
+        // The final downward distance before debiting slop is exactly 64 px.
+        s.down(); s.move(-30); s.move(60); s.move(34); s.up(34)
+        assertEquals(0, s.dismissals)
+        assertEquals(0, s.clicks)
+        assertEquals(500, s.viewport.scrollY)
+    }
+
+    @Test fun canceledTerminalOfReplacementCannotCommit() = Stream().use { s ->
+        s.down(); s.move(100)
+        val first = s.point(100)
+        val next = Contact(13, 240f, 520f)
+        s.input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, next)
+        s.input.event(MotionEvent.ACTION_POINTER_UP, first, next)
+        s.input.event(MotionEvent.ACTION_UP, next, flags = MotionEvent.FLAG_CANCELED)
+        assertEquals(0, s.dismissals)
+        assertEquals(0, s.clicks)
+    }
+
+    @Test fun secondaryMouseDragIsReservedAndCancelDoesNotCommit() = Stream().use { s ->
+        for ((action, dy) in listOf(MotionEvent.ACTION_DOWN to 0, MotionEvent.ACTION_MOVE to 160,
+            MotionEvent.ACTION_CANCEL to 160)) {
+            assertTrue(s.input.event(action, s.point(dy), mouse = true, buttons = MotionEvent.BUTTON_SECONDARY))
         }
-    }
-    private fun change(y: Float, old: Float = y, x: Float = 20f, id: Long = 1,
-                       down: Boolean = false, up: Boolean = false, consumed: Boolean = false) =
-        NativeDragPointerChange(id, 0L, Offset(x,y), Offset(x,old), !up, !down,
-            PointerType.Touch, Offset(x,y)).also { if (consumed) it.consume() }
-
-    @Test fun edgeDismissCountsPostSlopOnlyAndCommitsOnlyOnNormalRelease() {
-        val h = Harness()
-        h.frame(change(0f,down=true,consumed=true))
-        h.frame(change(10f,0f)) // Exact threshold is declined because overSlop is zero.
-        h.frame(change(85f,10f)) // New threshold:65px accepted.
-        assertEquals(0,h.dismissed)
-        h.frame(change(85f,up=true))
-        assertEquals(1,h.dismissed)
-    }
-    @Test fun centerAndInsufficientDragNeverDismiss() {
-        val h = Harness()
-        h.frame(change(0f,x=500f,down=true))
-        h.frame(change(100f,0f,x=500f));h.frame(change(100f,x=500f,up=true))
-        h.frame(change(0f,down=true));h.frame(change(70f,0f));h.frame(change(70f,up=true))
-        assertEquals(0,h.dismissed)
-    }
-    @Test fun consumedFinalBeforeSlopRetiresUntilAllPointersUp() {
-        val h = Harness()
-        h.frame(change(0f,down=true))
-        val event = NativeDragPointerEvent(listOf(change(5f,0f)),Offset.Zero)
-        h.detector.dispatch(event,NativePointerPass.MAIN)
-        event.changes.single().consume()
-        h.detector.dispatch(event,NativePointerPass.FINAL)
-        h.frame(change(100f,5f));h.frame(change(100f,up=true))
-        assertEquals(0,h.dismissed)
-    }
-    @Test fun upwardRejectedCrossingResetsSlopAndReversalSubtractsAcceptedDistance() {
-        val h = Harness()
-        h.frame(change(0f,down=true));h.frame(change(-30f,0f))
-        val accepted=change(60f,-30f);h.frame(accepted)
-        assertTrue(accepted.consumed) //80px post-slop
-        h.frame(change(35f,60f));h.frame(change(35f,up=true)) //55px remains
-        assertEquals(0,h.dismissed)
-    }
-    @Test fun replacementPointerRetainsDistanceButConsumedTerminalDoesNotCommit() {
-        val h = Harness()
-        h.frame(change(0f,down=true));h.frame(change(50f,0f))
-        h.frame(change(50f,up=true,consumed=true),change(500f,id=2))
-        h.frame(change(530f,500f,id=2));h.frame(change(530f,id=2,up=true,consumed=true))
-        assertEquals(0,h.dismissed)
-    }
-    @Test fun sourceAndroidSecondaryMouseDownIsAdmittedAndCancellationNeverCommits() {
-        val h = Harness()
-        val down=NativeDragPointerChange(1,0L,Offset(20f,0f),Offset(20f,0f),true,false,PointerType.Mouse,Offset(20f,0f))
-        val event=NativeDragPointerEvent(listOf(down),Offset.Zero,primaryMouseButtonPressed=false)
-        assertFalse(event.isDown())
-        NativePointerPass.entries.forEach { h.detector.dispatch(event,it) }
-        val move=NativeDragPointerChange(1,1L,Offset(20f,65f),Offset(20f,0f),true,true,PointerType.Mouse,Offset(20f,65f))
-        h.frame(move)
-        assertTrue(move.consumed)
-        h.detector.restart()
-        h.frame(change(65f,up=true))
-        assertEquals(0,h.dismissed)
+        assertEquals(0, s.dismissals)
+        assertEquals(500, s.viewport.scrollY)
+        assertEquals("library", s.host.routes.current)
     }
 }

@@ -1,782 +1,364 @@
 package app.smallthingz.reverb.nativeui
 
+import android.animation.ValueAnimator
+import android.app.Application
+import android.os.Bundle
+import android.os.Looper
+import android.view.View
 import androidx.activity.BackEventCompat
-import androidx.activity.OnBackPressedCallback
-import androidx.activity.OnBackPressedDispatcher
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.suspendCancellableCoroutine
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import app.smallthingz.reverb.*
+import java.time.Duration
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.junit.runners.Parameterized
-import smallthingz.ui.runtime.MonotonicFrameClock
-import smallthingz.ui.MotionDurationScale
-import kotlin.coroutines.CoroutineContext
+import org.robolectric.Robolectric
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
 
-@RunWith(Parameterized::class)
-class NativeLibraryPredictiveBackTest(private val queued: Boolean) {
-    @Test fun cancelledGestureClearsActiveWithoutRequestingRollbackFrames() = scenario { f ->
-        f.start(.6f, BackEventCompat.EDGE_RIGHT)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(.6f, f.last.progress, 0f)
-        assertEquals(1f, f.last.direction, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.frameRequests)
-        assertFalse(f.back.commitCompleted)
-        val publications = f.states.size
-        f.at(0)
-        f.at(80)
-        f.at(160)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.commits)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeLibraryPredictiveBackTest {
+    private fun library(block: NativeMotionHostFixture.() -> Unit) = NativeMotionHostFixture().use {
+        it.open("library")
+        it.settle()
+        it.block()
     }
 
-    @Test fun duplicateCancelAndLateProgressDoNotRepublishOrRequestRollback() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        val cancelled = f.last
-        val publications = f.states.size
-        f.callback.handleOnBackCancelled()
-        f.callback.handleOnBackProgressed(event(.9f))
-        f.drain()
-        assertEquals(cancelled, f.last)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(.6f, f.last.progress, 0f)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+    private fun NativeMotionHostFixture.gesture(progress: Float, edge: Int = BackEventCompat.EDGE_LEFT) {
+        motion.startBack("library", edge)
+        motion.progressBack(progress)
     }
 
-    @Test fun replacementGestureOwnsStateAfterPriorCancellation() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        f.start(.3f, BackEventCompat.EDGE_RIGHT)
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.at(160)
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+    private fun NativeMotionHostFixture.assertLibraryIdle() {
+        assertEquals(listOf("home", "library"), routes.snapshot())
+        assertEquals(1f, pose, 0f)
+        assertFalse(motion.moving)
+        assertNull(animator)
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, motion.content.importantForAccessibility)
     }
 
-    @Test fun ordinaryBackAfterCancellationCommitsOnce() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(100)
-        f.at(320)
-        assertEquals(1, f.commits)
-        assertTrue(f.back.commitCompleted)
-        assertFalse(f.last.active)
-        f.at(500)
-        assertEquals(1, f.commits)
+    @Test fun deniedPreviewCannotAcquireContentOrAcceptLateProgress() = library {
+        motion.startBack(null, BackEventCompat.EDGE_LEFT)
+        motion.progressBack(.9f)
+        motion.cancelBack()
+        assertLibraryIdle()
     }
 
-    @Test fun disableAfterCancellationResetsWithoutCommitting() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.back.bind(false) { f.commits++ }
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.frameRequests)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun disposalAfterCancellationPublishesNoLaterFramesOrCommit() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.back.close()
-        val publications = f.states.size
-        f.drain()
-        f.at(160)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun cancellationAtEitherEndpointNeverCommits() {
-        for (progress in listOf(0f, 1f)) scenario { f ->
-            f.start(progress)
-            f.callback.handleOnBackCancelled()
-            f.drain()
-            assertFalse(f.last.active)
-            assertEquals(progress, f.last.progress, 0f)
-            assertEquals(0, f.frameRequests)
-            f.at(0)
-            f.at(160)
-            assertEquals(0, f.commits)
-            assertFalse(f.back.commitCompleted)
-            assertFalse(f.last.active)
-            assertEquals(progress, f.last.progress, 0f)
+    @Test fun cancelAtEitherEndpointOrBeforeFirstFrameKeepsLibrary() {
+        for (progress in listOf(0f, .6f, 1f)) library {
+            gesture(progress)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, motion.content.importantForAccessibility)
+            assertEquals(1f - progress, pose, .0001f)
+            motion.cancelBack()
+            settle()
+            assertLibraryIdle()
+            motion.cancelBack()
+            motion.progressBack(.8f)
+            assertLibraryIdle()
         }
     }
 
-    @Test fun rapidReplacementBeforeCancellationCleanupKeepsItsOwnerAndChannel() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.callback.handleOnBackStarted(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.callback.handleOnBackProgressed(event(.3f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackProgressed(event(.4f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertEquals(.4f, f.last.progress, 0f)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+    @Test fun smoothCancellationOwnsOneAnimatorDespiteLateCancelAndProgress() = library {
+        gesture(.6f, BackEventCompat.EDGE_RIGHT)
+        motion.cancelBack()
+        val original = checkNotNull(animator)
+        assertEquals(.4f, pose, .0001f)
+        frame(.5f)
+        val held = pose
+        assertTrue(held > .4f && held < 1f)
+        motion.cancelBack()
+        motion.progressBack(.95f)
+        assertSame(original, animator)
+        assertEquals(held, pose, 0f)
+        settle()
+        assertLibraryIdle()
     }
 
-    @Test fun cancellationBeforeFirstBodyEntryStillPublishesTerminalCleanup() = scenario { f ->
-        f.callback.handleOnBackStarted(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.callback.handleOnBackProgressed(event(.8f, BackEventCompat.EDGE_RIGHT))
-        val sampled = f.last.progress
-        val publications = f.states.size
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(sampled, f.last.progress, 0f)
-        assertEquals(1f, f.last.direction, 0f)
-        assertEquals(publications + 1, f.states.size)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+    @Test fun restartSamplesTheReleasedPoseAndMapsBothSidesOfRawAnchor() = library {
+        gesture(.6f)
+        motion.cancelBack()
+        frame(.5f)
+        val held = pose
+        val obsolete = checkNotNull(animator)
+        motion.startBack("library", BackEventCompat.EDGE_RIGHT, .4f)
+        assertFalse(obsolete.isRunning)
+        assertNull(animator)
+        for ((raw, expected) in listOf(.4f to held, .7f to held * .5f, .2f to (1f - (1f - held) * .5f),
+            0f to 1f, 1f to 0f)) {
+            motion.progressBack(raw)
+            assertEquals(expected, pose, .0001f)
+        }
+        hardwareBack()
+        settle()
+        assertEquals(listOf("home"), routes.snapshot())
+        assertFalse(motion.moving)
+        assertNull(animator)
     }
 
-    @Test fun replacementCancelledBeforeBodyEntryCannotLeaveTheOldPoseActive() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackStarted(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.callback.handleOnBackProgressed(event(.3f, BackEventCompat.EDGE_RIGHT))
-        val sampled = f.last.progress
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(sampled, f.last.progress, 0f)
-        assertEquals(1f, f.last.direction, 0f)
-        assertFalse(f.back.commitCompleted)
-        val publications = f.states.size
-        f.at(0)
-        f.at(160)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+    @Test fun repeatedCancelAndRestartAtRawEndpointsLeaveOnlyTheNewestOwner() = library {
+        gesture(.8f)
+        for (raw in listOf(0f, .4f, 1f)) {
+            motion.cancelBack()
+            frame(.25f)
+            val held = pose
+            val obsolete = checkNotNull(animator)
+            motion.startBack("library", BackEventCompat.EDGE_RIGHT, raw)
+            motion.progressBack(raw)
+            assertEquals(held, pose, 0f)
+            assertFalse(obsolete.isRunning)
+            assertNull(animator)
+            motion.progressBack(.5f)
+            assertTrue(pose.isFinite())
+            assertTrue(motion.moving)
+            assertEquals("library", routes.current)
+        }
+        motion.cancelBack()
+        settle()
+        assertLibraryIdle()
     }
 
-    @Test fun cancellationBeforeBodyEntryCanPublishAReentrantReplacement() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackStarted(event(0f))
-        f.onFrame = { state ->
-            if (!state.active) {
-                f.onFrame = null
-                f.start(.4f, BackEventCompat.EDGE_RIGHT)
+    @Test fun ordinaryBackDuringRollbackCommitsOnceFromReleasedPose() = library {
+        gesture(.6f)
+        motion.cancelBack()
+        frame(.4f)
+        val held = pose
+        hardwareBack()
+        val close = checkNotNull(animator)
+        assertTrue(motion.closingToHome)
+        assertEquals(held, pose, .0001f)
+        assertEquals(listOf("home"), routes.snapshot())
+        motion.progressBack(.9f)
+        motion.cancelBack()
+        hardwareBack()
+        assertSame(close, animator)
+        assertEquals(held, pose, .0001f)
+        settle()
+        assertFalse(motion.moving)
+        assertNull(animator)
+    }
+
+    @Test fun replacementBeforeCleanupCannotBeClearedByTheOldAnimator() = library {
+        gesture(.6f)
+        motion.cancelBack()
+        val obsolete = checkNotNull(animator)
+        gesture(.3f, BackEventCompat.EDGE_RIGHT)
+        assertEquals(.4f * .7f, pose, .0001f)
+        assertFalse(obsolete.isRunning)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+        assertTrue(motion.moving)
+        motion.progressBack(.4f)
+        assertEquals(.4f * .6f, pose, .0001f)
+        motion.cancelBack()
+        settle()
+        assertLibraryIdle()
+    }
+
+    @Test fun releaseOfAReplacedOpeningDoesNotCommitItsRetiredOwner() = library {
+        hardwareBack()
+        frame(.4f)
+        val closing = checkNotNull(animator)
+        val held = pose
+        open("library")
+        assertFalse(closing.isRunning)
+        assertEquals(held, pose, .0001f)
+        settle()
+        assertLibraryIdle()
+        assertEquals(2, navigationCount)
+    }
+
+    @Test fun lifecycleRetirementDuringTrackingOrRollbackRevokesFramesAndLateCallbacks() {
+        for (cancelFirst in listOf(false, true)) library {
+            gesture(.6f)
+            if (cancelFirst) motion.cancelBack()
+            val old = animator
+            motion.retire()
+            assertNull(animator)
+            assertFalse(motion.moving)
+            assertFalse(old?.isRunning == true)
+            val released = pose
+            motion.progressBack(.95f)
+            motion.cancelBack()
+            assertEquals(released, pose, 0f)
+            assertEquals(listOf("home", "library"), routes.snapshot())
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, motion.content.importantForAccessibility)
+            gesture(.25f)
+            assertTrue(motion.moving)
+            assertEquals(.75f, pose, .0001f)
+        }
+    }
+
+    @Test fun terminalPublicationCanReentrantlyStartANewGesture() = library {
+        gesture(.6f)
+        motion.cancelBack()
+        motion.movementChanged = {
+            if (!motion.moving) {
+                motion.movementChanged = {}
+                gesture(.3f, BackEventCompat.EDGE_RIGHT)
             }
         }
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(.4f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackProgressed(event(.5f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertEquals(.5f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
+        settle()
+        assertTrue(motion.moving)
+        assertNull(animator)
+        assertEquals(.7f, pose, .0001f)
+        motion.progressBack(.5f)
+        assertEquals(.5f, pose, .0001f)
+        assertEquals("library", routes.current)
     }
 
-    @Test fun cancellationCleanupCanSynchronouslyStartAReplacement() = scenario { f ->
-        f.start(.6f)
-        f.onFrame = { state ->
-            if (!state.active) {
-                f.onFrame = null
-                f.start(.3f, BackEventCompat.EDGE_RIGHT)
-            }
-        }
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackProgressed(event(.4f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertEquals(.4f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun cancellationCleanupCanSynchronouslyDisableItsCallback() = scenario { f ->
-        f.start(.6f)
-        f.onFrame = { state ->
-            if (!state.active) {
-                f.onFrame = null
-                f.back.bind(false) { error("Disabled callback must not commit") }
-            }
-        }
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.callback.isEnabled)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        val publications = f.states.size
-        f.callback.handleOnBackStarted(event(0f))
-        f.callback.handleOnBackProgressed(event(.8f))
-        f.drain()
-        f.at(160)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun cancellationCleanupCanSynchronouslyCloseItsOwner() = scenario { f ->
-        f.start(.6f)
-        f.onFrame = { state ->
-            if (!state.active) {
-                f.onFrame = null
-                f.back.close()
-            }
-        }
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        val publications = f.states.size
-        f.callback.handleOnBackProgressed(event(.8f))
-        f.at(160)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.frameRequests)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun cancellationWhileCommitWaitsForAFrameCannotPublishTerminalOrBack() = scenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        assertEquals(1, f.pendingFrames)
-        val requests = f.frameRequests
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(.6f, f.last.progress, 0f)
-        assertFalse(f.back.commitCompleted)
-        assertEquals(0, f.pendingFrames)
-        val publications = f.states.size
-        f.at(0)
-        f.at(220)
-        assertEquals(publications, f.states.size)
-        assertEquals(requests, f.frameRequests)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun initialFrameCanSynchronouslyReplaceItsGesture() = scenario { f ->
-        f.onFrame = { state ->
-            if (state.active) {
-                f.onFrame = null
-                f.start(.3f, BackEventCompat.EDGE_RIGHT)
-            }
-        }
-        f.callback.handleOnBackStarted(event(0f))
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun freshOrdinaryBackDoesNotCloseOrDemoteItsReentrantReplacement() = scenario { f ->
-        f.onFrame = { state ->
-            if (state.active) {
-                f.onFrame = null
-                f.start(.3f, BackEventCompat.EDGE_RIGHT)
-            }
-        }
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.at(220)
-        assertEquals("The original Back must not commit its replacement", 0, f.commits)
-        assertTrue(f.last.active)
-        assertEquals(.3f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        // Its own release must retain predictive status and continue from .3, taking 154ms.
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(240)
-        f.at(393)
-        assertEquals(0, f.commits)
-        f.at(394)
-        assertEquals(1, f.commits)
-        assertTrue(f.back.commitCompleted)
-        assertFalse(f.last.active)
-    }
-
-    @Test fun initialFrameCanSynchronouslyCloseItsOwner() = scenario { f ->
-        f.onFrame = { state -> if (state.active) f.back.close() }
-        f.callback.handleOnBackStarted(event(0f))
-        f.drain()
-        val publications = f.states.size
-        f.at(0)
-        f.at(220)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun commitCanSynchronouslyStartAReplacementWithoutOldFinallyClearingIt() = scenario { f ->
-        f.back.bind(true) {
-            f.commits++
-            f.start(.25f, BackEventCompat.EDGE_RIGHT)
-        }
-        f.start(.7f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.at(66)
-        assertEquals(1, f.commits)
-        assertTrue(f.last.active)
-        assertEquals(.25f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        assertFalse(f.back.commitCompleted)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(100)
-        f.at(260)
-        assertFalse(f.last.active)
-        assertEquals(1, f.commits)
-    }
-
-    @Test fun commitCanSynchronouslyDisableItsCallbackAndRetainCompletion() = scenario { f ->
-        f.back.bind(true) {
-            f.commits++
-            f.back.bind(false) { error("Disabled callback must not commit again") }
-        }
-        f.start(.7f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.at(66)
-        assertEquals(1, f.commits)
-        assertTrue(f.back.commitCompleted)
-        assertFalse(f.last.active)
-        assertEquals(1f, f.last.progress, 0f)
-    }
-
-    @Test fun smoothCancellationKeepsReleasedPoseAndSettlesTheSameProgress() = smoothScenario { f ->
-        f.start(.6f, BackEventCompat.EDGE_RIGHT)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(.6f, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.at(0)
-        f.at(80)
-        assertTrue(f.last.active)
-        assertTrue(f.last.progress > 0f && f.last.progress < .6f)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun smoothDuplicateCancelAndLateProgressKeepTheOriginalSettle() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(80)
-        val sampled = f.last
-        val requests = f.frameRequests
-        f.callback.handleOnBackCancelled()
-        f.callback.handleOnBackProgressed(event(.95f))
-        f.drain()
-        assertEquals(sampled, f.last)
-        assertEquals(requests, f.frameRequests)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun smoothCancellationCannotRetireANewerGesture() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.callback.handleOnBackStarted(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.callback.handleOnBackProgressed(event(.3f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        f.at(160)
-        assertTrue(f.last.active)
-        assertEquals(.72f, f.last.progress, .0001f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(200)
-        f.at(420)
-        assertEquals(1, f.commits)
-        assertTrue(f.back.commitCompleted)
-    }
-
-    @Test fun ordinaryBackReversesSmoothCancellationFromItsActualPose() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(80)
-        val sampled = f.last.progress
-        f.callback.handleOnBackPressed()
-        f.drain()
-        assertEquals(sampled, f.last.progress, 0f)
-        f.at(100)
-        f.at(320)
-        assertEquals(1, f.commits)
-        assertEquals(1f, f.last.progress, 0f)
-    }
-
-    @Test fun smoothCancellationRevokesACommitAlreadyWaitingForFrames() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(40)
-        f.at(240)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.commits)
-        assertFalse(f.back.commitCompleted)
-    }
-
-    @Test fun smoothCancellationStopsOnDisableAndDisposal() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.back.bind(false) { f.commits++ }
-        f.drain()
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        f.back.bind(true) { f.commits++ }
-        f.drain()
-        f.start(.8f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.back.close()
-        val publications = f.states.size
-        f.drain()
-        f.at(300)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun zeroScaleSmoothCancellationReachesItsFinalPose() = smoothScenario(scale = 0f) { f ->
-        f.start(.6f)
-        assertEquals(.6f, f.last.progress, 0f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun restartedPredictiveGestureHoldsMidCancelPoseThenMapsAndReverses() = smoothScenario { f ->
-        f.start(.8f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(80)
-        val held = f.last.progress
-        assertTrue(held > 0f && held < .8f)
-        f.callback.handleOnBackStarted(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertTrue(f.last.active)
-        assertEquals(held, f.last.progress, 0f)
-        assertEquals(-1f, f.last.direction, 0f)
-        f.callback.handleOnBackProgressed(event(0f, BackEventCompat.EDGE_RIGHT))
-        f.drain()
-        assertEquals(held, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(.5f))
-        f.drain()
-        assertEquals(held + (1f - held) * .5f, f.last.progress, .0001f)
-        f.callback.handleOnBackProgressed(event(.2f))
-        f.drain()
-        assertEquals(held + (1f - held) * .2f, f.last.progress, .0001f)
-        f.at(240)
-        assertEquals(held + (1f - held) * .2f, f.last.progress, .0001f)
-        f.callback.handleOnBackProgressed(event(1f))
-        f.drain()
-        assertEquals(1f, f.last.progress, 0f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        assertEquals(1, f.commits)
-        assertTrue(f.back.commitCompleted)
-        assertEquals(0, f.pendingFrames)
-    }
-
-    @Test fun restartedGestureUsesItsNonzeroRawStartAsAnchorInBothDirections() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.callback.handleOnBackStarted(event(.4f))
-        f.drain()
-        assertEquals(.6f, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(.4f))
-        f.drain()
-        assertEquals(.6f, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(.7f))
-        f.drain()
-        assertEquals(.8f, f.last.progress, .0001f)
-        f.callback.handleOnBackProgressed(event(.2f))
-        f.drain()
-        assertEquals(.3f, f.last.progress, .0001f)
-        f.callback.handleOnBackProgressed(event(0f))
-        f.drain()
-        assertEquals(0f, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(1f))
-        f.drain()
-        assertEquals(1f, f.last.progress, 0f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(160)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun repeatedCancellationRestartOwnsOnlyItsNewestPoseAndCleanup() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.callback.handleOnBackStarted(event(0f))
-        f.callback.handleOnBackProgressed(event(.5f))
-        f.drain()
-        assertEquals(.8f, f.last.progress, .0001f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(80)
-        val held = f.last.progress
-        f.callback.handleOnBackStarted(event(0f))
-        f.drain()
-        assertEquals(held, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(.5f))
-        f.drain()
-        assertEquals(held + (1f - held) * .5f, f.last.progress, .0001f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(100)
-        f.at(260)
-        assertFalse(f.last.active)
-        assertEquals(0f, f.last.progress, 0f)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun restartedGestureAtRawEndpointRemainsFiniteAndCommitFinishes() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.callback.handleOnBackStarted(event(1f))
-        f.callback.handleOnBackProgressed(event(1f))
-        f.drain()
-        assertEquals(.6f, f.last.progress, 0f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.at(220)
-        assertEquals(1f, f.last.progress, 0f)
-        assertEquals(1, f.commits)
-    }
-
-    @Test fun zeroScaleRestartPreservesDirectGestureAndCommitsOnce() = smoothScenario(scale = 0f) { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        val held = f.last.progress
-        f.callback.handleOnBackStarted(event(0f))
-        f.drain()
-        assertEquals(held, f.last.progress, 0f)
-        f.callback.handleOnBackProgressed(event(.5f))
-        f.drain()
-        assertEquals(held + (1f - held) * .5f, f.last.progress, .0001f)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        assertEquals(1f, f.last.progress, 0f)
-        assertEquals(1, f.commits)
-        assertEquals(0, f.pendingFrames)
-    }
-
-    @Test fun disabledSmoothChildRetiresOpenStreamBeforeLateTerminal() = smoothScenario { f ->
-        f.start(.6f)
-        f.back.bind(false) { f.commits++ }
-        f.drain()
-        assertFalse(f.last.active)
-        assertFalse(f.back.ownsProgress)
-        assertEquals(0f, f.last.progress, 0f)
-        val publications = f.states.size
-        f.callback.handleOnBackProgressed(event(.9f))
-        f.drain()
-        assertEquals(publications, f.states.size)
-        f.callback.handleOnBackPressed()
-        f.drain()
-        f.at(0)
-        f.at(300)
-        assertEquals(0, f.commits)
-        assertEquals(0, f.pendingFrames)
-        assertFalse(f.back.commitCompleted)
-        f.back.bind(true) { f.commits++ }
-        f.drain()
-        f.start(.4f)
-        assertEquals(.4f, f.last.progress, 0f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(400)
-        f.at(560)
-        assertFalse(f.last.active)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(0, f.commits)
-    }
-
-    @Test fun smoothReturnTerminalDoesNotKeepRequestingIdleFrames() = smoothScenario { f ->
-        f.start(.6f)
-        f.callback.handleOnBackCancelled()
-        f.drain()
-        f.at(0)
-        f.at(160)
-        val publications = f.states.size
-        val requests = f.frameRequests
-        f.at(320)
-        f.at(640)
-        assertFalse(f.back.ownsProgress)
-        assertEquals(0, f.pendingFrames)
-        assertEquals(requests, f.frameRequests)
-        assertEquals(publications, f.states.size)
-        assertEquals(0, f.commits)
-    }
-
-    private fun smoothScenario(scale: Float = 1f, block: (Fixture) -> Unit) {
-        Fixture(queued, smoothCancellation = true, durationScale = scale).use(block)
-    }
-
-    private fun scenario(block: (Fixture) -> Unit) {
-        Fixture(queued).use(block)
-    }
-
-    private data class Frame(val active: Boolean, val progress: Float, val direction: Float)
-
-    private class Fixture(queued: Boolean, smoothCancellation: Boolean = false, durationScale: Float = 1f) : AutoCloseable {
-        val dispatcher = TestDispatcher(queued)
-        private val scope = CoroutineScope(dispatcher + Job() + object : MotionDurationScale {
-            override val scaleFactor = durationScale
-        })
-        private val clock = TestFrameClock()
-        val states = mutableListOf<Frame>()
-        var commits = 0
-        var onFrame: ((Frame) -> Unit)? = null
-        val back = NativeLibraryPredictiveBack(OnBackPressedDispatcher(), InactiveOwner, scope, clock) {
-                active, progress, direction ->
-            val state = Frame(active, progress, direction)
-            states.add(state)
-            onFrame?.invoke(state)
-        }.apply { animateCancellation = smoothCancellation }
-        // Exercise the actual production callback/controller without an Android lifecycle or Looper.
-        // Dispatcher registration and physical gesture routing require separate device qualification.
-        val callback = NativeLibraryPredictiveBack::class.java.getDeclaredField("callback").run {
-            isAccessible = true
-            get(back) as OnBackPressedCallback
-        }
-        val last: Frame get() = states.last()
-        val pendingFrames: Int get() = clock.pendingCount
-        val frameRequests: Int get() = clock.requestCount
-        init { back.bind(true) { commits++ }; drain() }
-        fun start(progress: Float, edge: Int = BackEventCompat.EDGE_LEFT) {
-            callback.handleOnBackStarted(event(0f, edge))
-            callback.handleOnBackProgressed(event(progress, edge))
-            drain()
-        }
-        fun drain() = dispatcher.drain()
-        fun at(milliseconds: Long) { clock.frame(1_000_000_000L + milliseconds * 1_000_000L); drain() }
-        override fun close() { back.close(); scope.cancel(); drain() }
-    }
-
-    private class TestDispatcher(private val queued: Boolean) : CoroutineDispatcher() {
-        private val tasks = ArrayDeque<Runnable>()
-        override fun isDispatchNeeded(context: CoroutineContext): Boolean = queued
-        override fun dispatch(context: CoroutineContext, block: Runnable) { tasks.addLast(block) }
-        fun drain() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
-    }
-
-    private class TestFrameClock : MonotonicFrameClock {
-        private val pending = mutableListOf<(Long) -> Unit>()
-        val pendingCount: Int get() = pending.size
-        var requestCount = 0
-            private set
-        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R =
-            suspendCancellableCoroutine { continuation ->
-                requestCount++
-                val request: (Long) -> Unit = { time ->
-                    if (continuation.isActive) continuation.resumeWith(runCatching { onFrame(time) })
+    @Test fun initialPublicationCanReplaceOrRetireTheGestureSynchronously() {
+        for (retire in listOf(false, true)) library {
+            motion.movementChanged = {
+                if (motion.moving) {
+                    motion.movementChanged = {}
+                    if (retire) motion.retire() else gesture(.3f, BackEventCompat.EDGE_RIGHT)
                 }
-                pending.add(request)
-                continuation.invokeOnCancellation { pending.remove(request) }
             }
-        fun frame(time: Long) {
-            val batch = pending.toList()
-            pending.clear()
-            batch.forEach { it(time) }
+            startBack()
+            assertEquals(!retire, motion.moving)
+            assertNull(animator)
+            if (!retire) assertEquals(.7f, pose, .0001f)
+            assertEquals("library", routes.current)
         }
     }
 
-    private object InactiveOwner : LifecycleOwner {
-        override val lifecycle: Lifecycle = object : Lifecycle() {
-            override val currentState: State get() = State.DESTROYED
-            override fun addObserver(observer: LifecycleObserver) = Unit
-            override fun removeObserver(observer: LifecycleObserver) = Unit
+    @Test fun terminalPublicationMayRetireItsWindowWithoutLeavingFramesOrCommitting() = library {
+        for (progress in listOf(0f, .6f)) {
+            gesture(progress)
+            var retirements = 0
+            motion.movementChanged = {
+                if (!motion.moving) {
+                    motion.movementChanged = {}
+                    retirements++
+                    motion.retire()
+                }
+            }
+            motion.cancelBack()
+            settle()
+            assertEquals(1, retirements)
+            motion.progressBack(.9f)
+            motion.cancelBack()
+            assertLibraryIdle()
         }
     }
 
-    companion object {
-        @JvmStatic
-        @Parameterized.Parameters(name = "queued={0}")
-        fun dispatchers(): List<Array<Any>> = listOf(arrayOf(false), arrayOf(true))
+    @Test fun cancelledReplacementBeforeAnyProgressRestoresLibraryAndCanCommitFreshBack() = library {
+        gesture(.6f)
+        motion.cancelBack()
+        startBack()
+        val held = pose
+        assertEquals(.4f, held, .0001f)
+        motion.cancelBack()
+        assertEquals(held, pose, 0f)
+        settle()
+        assertLibraryIdle()
+        hardwareBack()
+        val closing = checkNotNull(animator)
+        assertEquals(listOf("home"), routes.snapshot())
+        hardwareBack()
+        assertSame(closing, animator)
+        settle()
+        assertFalse(motion.moving)
+    }
 
-        private fun event(progress: Float, edge: Int = BackEventCompat.EDGE_LEFT) =
-            BackEventCompat(0f, 0f, progress, edge)
+    @Test fun acceptedCloseIgnoresCancellationAndCanRetireInsideItsTerminalPublication() = library {
+        gesture(.7f)
+        hardwareBack()
+        val closing = checkNotNull(animator)
+        motion.cancelBack()
+        assertSame(closing, animator)
+        assertEquals(listOf("home"), routes.snapshot())
+        var released = 0
+        motion.movementChanged = {
+            if (!motion.moving) {
+                motion.movementChanged = {}
+                released++
+                motion.retire()
+            }
+        }
+        settle()
+        assertEquals(1, released)
+        assertFalse(motion.moving)
+        assertNull(animator)
+        assertEquals(listOf("home"), routes.snapshot())
+    }
+
+    // Exercise MainActivity's registered AndroidX callback and its lifecycle-bound dispatch.
+    // Disable only JNI rendering, leaving route admission, screen ownership and motion live.
+    @Config(application = ReverbApplication::class)
+    @Test fun activityAdmitsOnlyLibraryOverHomeAndRetiresOpenStreamsOnStop() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val prefs = getRecorderPreferences(app)
+        val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+        try {
+            assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+            for (parent in listOf("home", "settings")) {
+                val history = if (parent == "home") arrayListOf("home", "library")
+                    else arrayListOf("home", parent, "library")
+                val controller = Robolectric.buildActivity(MainActivity::class.java)
+                controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, history) }).start().resume()
+                val activity = controller.get()
+                try {
+                    fun field(name: String): Any = MainActivity::class.java.getDeclaredField(name).run {
+                        isAccessible = true
+                        get(activity)
+                    }
+                    (field("renderer") as NativeReverbWindow).setStarted(false)
+                    (field("insetHost") as NativeWindowInsetsFrame).setMaterialTheme(null)
+                    controller.visible().windowFocusChanged(true)
+                    (field("renderFrame") as Runnable).run()
+                    val routes = field("routes") as NativeRouteStack
+                    val motion = field("motion") as NativeScreenMotion
+                    val back = activity.onBackPressedDispatcher
+                    assertEquals(history, routes.snapshot())
+                    fun progress(value: Float) = BackEventCompat(0f, 0f, value, BackEventCompat.EDGE_RIGHT)
+                    back.dispatchOnBackStarted(progress(0f))
+                    back.dispatchOnBackProgressed(progress(.6f))
+                    assertEquals(parent == "home", motion.moving)
+                    controller.pause().stop()
+                    assertFalse(motion.moving)
+                    back.dispatchOnBackCancelled()
+                    assertEquals(history, routes.snapshot())
+                    controller.restart().start().resume()
+                    (field("renderer") as NativeReverbWindow).setStarted(false)
+                    controller.windowFocusChanged(true)
+                    (field("renderFrame") as Runnable).run()
+                    back.dispatchOnBackStarted(progress(0f))
+                    assertEquals(parent == "home", motion.moving)
+                    back.onBackPressed()
+                    assertEquals(parent, routes.current)
+                    assertEquals(history.dropLast(1), routes.snapshot())
+                } finally {
+                    controller.pause().stop().destroy()
+                }
+            }
+        } finally {
+            assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
+        }
+    }
+
+    @Test fun zeroScalePreservesInteractivePoseAndSnapsOnlyOnRelease() = library {
+        val setter = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+        setter.isAccessible = true
+        val previous = ValueAnimator.getDurationScale()
+        try {
+            setter.invoke(null, 0f)
+            gesture(.6f)
+            assertEquals(.4f, pose, .0001f)
+            motion.cancelBack()
+            assertLibraryIdle()
+            gesture(.3f, BackEventCompat.EDGE_RIGHT)
+            assertEquals(.7f, pose, .0001f)
+            hardwareBack()
+            assertEquals("home", routes.current)
+            assertEquals(0f, pose, 0f)
+            assertNull(animator)
+            assertFalse(motion.moving)
+        } finally { setter.invoke(null, previous) }
     }
 }

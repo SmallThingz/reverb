@@ -19,6 +19,11 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
     private var visibleUntil = 0L
     private var pointer = MotionEvent.INVALID_POINTER_ID
     private var grab = 0f
+    val detailReveal = NativeLibraryReveal()
+    private fun userScrolled() {
+        detailReveal.cancel()
+        onUserScroll?.invoke()
+    }
     var onUserScroll: (() -> Unit)? = null
     private var touchScrollReported = false
     private var handlingScrollKey = false
@@ -109,7 +114,7 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
     private fun reportTouchScroll() {
         if (catalogThumb && !touchScrollReported) {
             touchScrollReported = true
-            onUserScroll?.invoke()
+            userScrolled()
         }
     }
 
@@ -130,7 +135,7 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
         val handled = super.onGenericMotionEvent(event)
         if (catalogThumb && handled && event.actionMasked == MotionEvent.ACTION_SCROLL &&
             (event.getAxisValue(MotionEvent.AXIS_VSCROLL) != 0f || event.getAxisValue(MotionEvent.AXIS_SCROLL) != 0f)) {
-            onUserScroll?.invoke()
+            userScrolled()
         }
         return handled
     }
@@ -141,11 +146,11 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
     }
 
     override fun pageScroll(direction: Int): Boolean = super.pageScroll(direction).also {
-        if (it && handlingScrollKey) onUserScroll?.invoke()
+        if (it && handlingScrollKey) userScrolled()
     }
 
     override fun fullScroll(direction: Int): Boolean = super.fullScroll(direction).also {
-        if (it && handlingScrollKey) onUserScroll?.invoke()
+        if (it && handlingScrollKey) userScrolled()
     }
 
     override fun arrowScroll(direction: Int): Boolean {
@@ -155,12 +160,12 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
         if (handlingScrollKey && handled) {
             val focus = findFocus()
             // Directional keys can move focus between two fully visible rows without scrolling.
-            if (oldY != scrollY || before === focus) onUserScroll?.invoke()
+            if (oldY != scrollY || before === focus) userScrolled()
             else if (focus != null && focus !== this) {
                 val bounds = Rect()
                 focus.getDrawingRect(bounds)
                 offsetDescendantRectToMyCoords(focus, bounds)
-                if (computeScrollDeltaToGetChildRectOnScreen(bounds) != 0) onUserScroll?.invoke()
+                if (computeScrollDeltaToGetChildRectOnScreen(bounds) != 0) userScrolled()
             }
         }
         return handled
@@ -171,7 +176,7 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
         if (catalogThumb && handled && (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
             action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
             action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id ||
-            action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id)) onUserScroll?.invoke()
+            action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id)) userScrolled()
         return handled
     }
 }

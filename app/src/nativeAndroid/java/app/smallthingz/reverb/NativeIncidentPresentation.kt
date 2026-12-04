@@ -15,6 +15,9 @@ import kotlin.math.roundToLong
 private fun incidentDateFormatter(locale: Locale = Locale.getDefault()): DateTimeFormatter =
     DateTimeFormatter.ofPattern("EEE, d MMM yyyy", locale)
 
+internal fun incidentDayFormatter(locale: Locale): DateTimeFormatter =
+    DateTimeFormatter.ofPattern("EEEE, d MMM yy", locale)
+
 private fun incidentClockFormatter(locale: Locale = Locale.getDefault()): DateTimeFormatter =
     DateTimeFormatter.ofPattern("h:mm:ss a", locale)
 
@@ -207,7 +210,7 @@ internal class IncidentHistoryPresentation(
     // Keep day boundaries in the incident's local time zone. Within each day, a
     // message's newest occurrence positions its card and the rows stay newest first.
     val days: List<IncidentDay> = if (rows.isEmpty()) emptyList() else {
-        val dayFormatter = DateTimeFormatter.ofPattern("EEEE, d MMM yy", locale)
+        val dayFormatter = incidentDayFormatter(locale)
         rows.groupBy { it.epochDay }.map { (epochDay, dayRows) ->
             val groups = dayRows.groupBy { row ->
                 IncidentMessage(row.description, row.incident.kind.takeIf { row.description == null },

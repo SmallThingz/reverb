@@ -104,4 +104,8 @@
     <string name="restart_invitation_read_failed">无法检查自动启动权限提醒</string>
     <string name="restart_invitation_save_failed">无法保存您对自动启动权限提醒的选择</string>
     <string name="recording_playback_channel">录音播放</string>
+    <string name="incidents_filter_date">日期</string>
+    <string name="incidents_filter_all_dates">所有日期</string>
+    <string name="incidents_filter_empty">此日期没有事件。</string>
+    <string name="incident_menu_details">详情</string>
 </resources>

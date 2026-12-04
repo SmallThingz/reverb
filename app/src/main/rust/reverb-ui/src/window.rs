@@ -201,18 +201,26 @@ mod android {
             Ok(())
         }
 
-        pub fn present(&mut self, env: &mut Env<'_>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32) -> Result<Vec<i32>> {
+        pub fn present(&mut self, env: &mut Env<'_>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32, settings_geometry: crate::settings::Geometry) -> Result<Vec<i32>> {
             if width < 1 || height < 1 || !density.is_finite() || density <= 0. || !font_scale.is_finite() || font_scale <= 0. { return Err(WindowError::Invalid("Invalid window metrics")); }
             let mut scene = Scene { width, height, density, dark, rtl, font_scale, title_bounds: None, placements: Vec::new() };
-            if let Some(catalog) = &mut self.catalog { catalog.layout(&self.page, &mut scene)?; }
-            else { crate::scenes::layout(&self.page, &mut scene); }
+            let intrinsic_bottom = if let Some(catalog) = &mut self.catalog {
+                catalog.layout(&self.page, &mut scene)?;
+                None
+            } else { crate::scenes::layout_with_geometry(&self.page, &mut scene, settings_geometry) };
             // Decorative frames precede controls in native-ui's declared child order.
             // A heading opens a new group of rows. Home's stationary controls float on its page.
             let mut groups: Vec<IRect> = Vec::new();
             if !self.page.items.iter().any(|item| item.kind == "blob") {
                 for &(index, bounds) in &scene.placements {
                     let item = &self.page.items[index];
-                    if groups.is_empty() || item.kind == "heading" || (self.catalog.is_some() &&
+                    let starts_tile_editor = self.page.route == "settings" && item.id.starts_with("tile.buffer.")
+                        && (index == 0 || !self.page.items[index - 1].id.starts_with("tile.buffer."));
+                    if starts_tile_editor {
+                        let mut editor = bounds;
+                        editor.top -= scene.dp(8.);
+                        groups.push(editor);
+                    } else if groups.is_empty() || item.kind == "heading" || (self.catalog.is_some() &&
                         groups.last().is_some_and(|g| bounds.top.saturating_sub(g.bottom) > scene.dp(16. * font_scale.max(1.)))) {
                         groups.push(bounds);
                     } else if let Some(group) = groups.last_mut() {
@@ -221,6 +229,12 @@ mod android {
                         group.right = group.right.max(bounds.right);
                         group.bottom = group.bottom.max(bounds.bottom);
                     }
+                }
+            }
+            // Include the real selector and footer insets in the child editor's painted surface.
+            if self.page.route == "settings" && self.page.items.last().is_some_and(|i| i.id == "tile.cancel") {
+                if let (Some(group), Some(bottom)) = (groups.last_mut(), intrinsic_bottom) {
+                    group.bottom = group.bottom.max(bottom);
                 }
             }
             let decorations: Vec<_> = groups.into_iter().map(|bounds| Node {
@@ -257,6 +271,12 @@ mod android {
                 if item.recording() { rows.push((index, bounds)); continue; }
                 let content = match item.kind.as_str() {
                     "settings-curve" | "settings-calibration" | "settings-dropdown" => continue,
+                    "library-range" if self.page.route == "home" => {
+                        // The live Android window places the draft's view. Preview passes only
+                        // compute these bounds and must never reparent a live timeline.
+                        geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
+                        continue;
+                    }
                     "library-range" => { ranges.push((index, bounds)); continue; }
                     "edit" => { editors.push((index, bounds)); continue; }
                     "blob" => {
@@ -294,6 +314,13 @@ mod android {
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
                     let child = child_at(env, &controls, slot)?;
                     crate::appearance::style_control(env, &child, theme, kind, checked, enabled, density, dialog)?;
+                    if matches!(kind, "title" | "heading" | "text") {
+                        let inset = if self.page.route == "settings" && item.is_some_and(|i| i.id == "directory") {
+                            scene.dp(16.)
+                        } else { 0 };
+                        env.call_method(&child, jni_str!("setPaddingRelative"), jni_sig!("(IIII)V"),
+                            &[inset.into(), 0.into(), inset.into(), 0.into()])?;
+                    }
                     if let Some(item) = item {
                         crate::toolbar_icons::apply(env, &child, &self.page.route, &item.id, item.checked, theme.edge)?;
                         if !matches!(kind, "text" | "heading") {
@@ -372,6 +399,11 @@ mod android {
                     })?;
                     self.fields.insert(token, field);
                 }
+                if self.page.route == "settings" {
+                    env.call_static_method(jni_str!("app/smallthingz/reverb/nativeui/ReverbSettingsAppearance"),
+                        jni_str!("bindEditor"), jni_sig!("(Landroid/widget/EditText;I)V"),
+                        &[JValue::Object(self.fields[&token].view()), (theme.accent as i32).into()])?;
+                }
                 crate::appearance::style_control(env, self.fields[&token].view(), theme, "edit", false, item.enabled, density, dialog)?;
             }
             let retired: Vec<_> = self.fields.keys().filter(|id| !live.contains(id)).copied().collect();
@@ -385,6 +417,10 @@ mod android {
                     geometry.extend_from_slice(&catalog.starts);
                     catalog.report = false;
                 }
+            }
+            if let Some(bottom) = intrinsic_bottom {
+                geometry.extend([-2, bottom]);
+                content_height = content_height.max(bottom);
             }
             geometry[0] = content_height;
             Ok(geometry)

@@ -1,23 +1,22 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.scroll.NativeVerticalNestedHost
-import smallthingz.ui.scroll.NativeVerticalScrollSource
-
-import smallthingz.ui.runtime.MonotonicFrameClock
-import kotlinx.coroutines.suspendCancellableCoroutine
-import smallthingz.ui.unit.Density
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import android.app.Activity
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import app.smallthingz.reverb.NativeLibraryRefreshPull
+import app.smallthingz.reverb.NativeLibraryRefreshViewport
+import app.smallthingz.reverb.NativePullRefreshDrag
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "mdpi")
 class NativeLibraryPullRefreshTest {
     @Test fun exactThresholdDoesNotRefresh_andFirstGreaterFloatDoes() {
         val drag = NativePullRefreshDrag(80)
@@ -62,89 +61,90 @@ class NativeLibraryPullRefreshTest {
     }
 
     @Test fun nestedOrder_parentPreBeforeLocal_andLocalPostBeforeParent() {
-        val clock = BroadcastFrameClock()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + clock)
+        val owner = NativeLibraryRefreshPull(80) {}
+        owner.bind(false) {}
         val calls = mutableListOf<String>()
-        val ancestor = object : NativeVerticalNestedHost {
-            override fun preScroll(y: Float, source: NativeVerticalScrollSource): Float {
-                calls += "pre:$y"; return if (y < 0f) -10f else 0f
-            }
-            override fun postScroll(consumed: Float, available: Float, source: NativeVerticalScrollSource): Float {
-                calls += "post:$consumed:$available"; return 0f
-            }
-            override suspend fun preFling(y: Float) = 0f
-            override suspend fun postFling(consumed: Float, available: Float) = 0f
-        }
-        val owner = NativeLibraryPullRefreshOwner(scope, Density(1f), false, ancestor, {})
-        try {
-            owner.attach()
-            assertEquals(30f, owner.nested.postScroll(7f, 30f, NativeVerticalScrollSource.USER_INPUT), 0f)
-            assertEquals("post:37.0:0.0", calls.last())
-            assertEquals(-40f, owner.nested.preScroll(-50f, NativeVerticalScrollSource.USER_INPUT), 0f)
-            assertEquals("pre:-50.0", calls.last())
-            assertEquals(0f, owner.nested.postScroll(0f, 90f, NativeVerticalScrollSource.SIDE_EFFECT), 0f)
-            assertEquals("post:0.0:90.0", calls.last())
-        } finally { owner.close(); scope.cancel() }
+        assertEquals(30f, owner.post(7f, 30f, true) { used, left ->
+            calls += "post:$used:$left"; 0f
+        }, 0f)
+        assertEquals("post:37.0:0.0", calls.last())
+        assertEquals(-40f, owner.pre(-50f, true) { calls += "pre:$it"; -10f }, 0f)
+        assertEquals("pre:-50.0", calls.last())
+        assertEquals(0f, owner.post(0f, 90f, false) { used, left ->
+            calls += "post:$used:$left"; 0f
+        }, 0f)
+        assertEquals("post:0.0:90.0", calls.last())
     }
 
-    @Test fun releaseInvokesLatestCallback_thenWaitsForHiddenSpringBeforeVelocityReturn() = runBlocking {
-        val clock = BroadcastFrameClock()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + clock)
+    @Test fun releaseInvokesLatestCallback_thenWaitsForHiddenSpringBeforeVelocityReturn() {
+        val owner = NativeLibraryRefreshPull(80) {}
         var oldCalls = 0
         var currentCalls = 0
-        val owner = NativeLibraryPullRefreshOwner(scope, Density(1f), false, noAncestor, { oldCalls++ })
-        try {
-            owner.attach()
-            owner.bind(false) { currentCalls++ }
-            owner.nested.postScroll(0f, 200f, NativeVerticalScrollSource.USER_INPUT)
-            assertTrue(owner.distanceFraction > 1f)
-            val release = scope.async(start = CoroutineStart.UNDISPATCHED) { owner.nested.preFling(500f) }
-            assertEquals(0, oldCalls)
-            assertEquals(1, currentCalls)
-            assertFalse(release.isCompleted)
-            assertEquals(0f, owner.nested.postScroll(0f, 30f, NativeVerticalScrollSource.USER_INPUT), 0f)
-            repeat(240) { clock.sendFrame(it * 16_666_667L) }
-            assertTrue("Default spring must settle before returned consumed velocity", release.isCompleted)
-            assertEquals(500f, release.await(), 0f)
-            assertEquals(0f, owner.distanceFraction, 0f)
-        } finally { owner.close(); scope.cancel() }
+        owner.bind(false) { oldCalls++ }
+        owner.bind(false) { currentCalls++ }
+        owner.post(0f, 200f, true) { _, _ -> 0f }
+        assertTrue(owner.fraction > 1f)
+        var returned: Float? = null
+        owner.release(500f) { returned = it }
+        assertEquals(0, oldCalls)
+        assertEquals(1, currentCalls)
+        assertNull(returned)
+        assertEquals(0f, owner.post(0f, 30f, true) { _, _ -> 0f }, 0f)
+        val start = SystemClock.uptimeMillis()
+        repeat(240) { owner.frame(start + it * 16L) }
+        assertEquals(500f, requireNotNull(returned), 0f)
+        assertEquals(0f, owner.fraction, 0f)
     }
 
-    @Test fun alreadyRefreshingNeverRequestsAgainOrConsumesFling() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + BroadcastFrameClock())
+    @Test fun alreadyRefreshingNeverRequestsAgainOrConsumesFling() {
+        val owner = NativeLibraryRefreshPull(80) {}
         var calls = 0
-        val owner = NativeLibraryPullRefreshOwner(scope, Density(1f), true, noAncestor, { calls++ })
+        owner.bind(true) { calls++ }
+        assertEquals(1f, owner.fraction, 0f)
+        assertEquals(0f, owner.post(0f, 200f, true) { _, _ -> 0f }, 0f)
+        var returned: Float? = null
+        owner.release(500f) { returned = it }
+        assertEquals(0f, requireNotNull(returned), 0f)
+        assertEquals(0, calls)
+        owner.bind(false, null)
+        assertEquals(0f, owner.post(0f, 200f, true) { _, _ -> 0f }, 0f)
+    }
+
+    @Test fun mountedLibraryViewportRefreshesFromBodyAndCancelsRevokedOrInterruptedPull() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
         try {
-            owner.attach()
-            assertEquals(1f, owner.distanceFraction, 0f)
-            assertEquals(0f, owner.nested.postScroll(0f, 200f, NativeVerticalScrollSource.USER_INPUT), 0f)
-            assertEquals(0f, owner.nested.preFling(500f), 0f)
-            assertEquals(0, calls)
-            owner.detach()
-            assertEquals(0f, owner.nested.postScroll(0f, 200f, NativeVerticalScrollSource.USER_INPUT), 0f)
-        } finally { owner.close(); scope.cancel() }
-    }
-
-    private val noAncestor = object : NativeVerticalNestedHost {
-        override fun preScroll(availableY: Float, source: NativeVerticalScrollSource) = 0f
-        override fun postScroll(consumedY: Float, availableY: Float, source: NativeVerticalScrollSource) = 0f
-        override suspend fun preFling(availableY: Float) = 0f
-        override suspend fun postFling(consumedY: Float, availableY: Float) = 0f
-    }
-}
-
-/** Test clock: broadcasts one timestamp to the current waiters only. */
-private class BroadcastFrameClock : MonotonicFrameClock {
-    private val callbacks = ArrayDeque<(Long) -> Unit>()
-    override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = suspendCancellableCoroutine { continuation ->
-        callbacks.addLast { time ->
-            if (continuation.isActive) {
-                continuation.resumeWith(runCatching { onFrame(time) })
+            val context = controller.get()
+            val viewport = NativeLibraryRefreshViewport(context, { true }, { fail("Unexpected edge dismissal") })
+            viewport.addView(View(context).apply { minimumHeight = 1600 }, FrameLayout.LayoutParams(400, 1600))
+            context.setContentView(viewport)
+            val spec = View.MeasureSpec.EXACTLY
+            viewport.measure(View.MeasureSpec.makeMeasureSpec(400, spec), View.MeasureSpec.makeMeasureSpec(700, spec))
+            viewport.layout(0, 0, 400, 700)
+            var requests = 0
+            fun bind() = viewport.bindRefresh(false) { requests++ }
+            fun send(action: Int, y: Float) {
+                val time = SystemClock.uptimeMillis()
+                val event = MotionEvent.obtain(time, time, action, 200f, y, 0)
+                try { viewport.dispatchTouchEvent(event) } finally { event.recycle() }
             }
+            fun pull() { send(MotionEvent.ACTION_DOWN, 100f); send(MotionEvent.ACTION_MOVE, 350f) }
+            bind()
+            pull()
+            send(MotionEvent.ACTION_CANCEL, 350f)
+            pull()
+            viewport.bindRefresh(false, null)
+            send(MotionEvent.ACTION_UP, 350f)
+            bind()
+            viewport.scrollTo(0, 500)
+            pull()
+            send(MotionEvent.ACTION_UP, 350f)
+            assertEquals(0, requests)
+            viewport.scrollTo(0, 0)
+            pull()
+            send(MotionEvent.ACTION_UP, 350f)
+            assertEquals(1, requests)
+        } finally {
+            controller.pause().stop().destroy()
         }
-    }
-    fun sendFrame(timeNanos: Long) {
-        val waiting = callbacks.size
-        repeat(waiting) { callbacks.removeFirst()(timeNanos) }
     }
 }

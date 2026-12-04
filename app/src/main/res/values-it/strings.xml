@@ -106,4 +106,8 @@
     <string name="restart_invitation_read_failed">Impossibile controllare il promemoria dell’autorizzazione per l’avvio automatico</string>
     <string name="restart_invitation_save_failed">Impossibile salvare la scelta relativa al promemoria dell’autorizzazione per l’avvio automatico</string>
     <string name="recording_playback_channel">Riproduzione delle registrazioni</string>
+    <string name="incidents_filter_date">Data</string>
+    <string name="incidents_filter_all_dates">Tutte le date</string>
+    <string name="incidents_filter_empty">Nessun incidente in questa data.</string>
+    <string name="incident_menu_details">Dettagli</string>
 </resources>

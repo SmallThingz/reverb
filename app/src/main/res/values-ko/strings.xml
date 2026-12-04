@@ -104,4 +104,8 @@
     <string name="restart_invitation_read_failed">자동 시작 권한 알림을 확인할 수 없습니다</string>
     <string name="restart_invitation_save_failed">자동 시작 권한 알림에 대한 선택을 저장할 수 없습니다</string>
     <string name="recording_playback_channel">녹음 재생</string>
+    <string name="incidents_filter_date">날짜</string>
+    <string name="incidents_filter_all_dates">모든 날짜</string>
+    <string name="incidents_filter_empty">이 날짜에는 기록된 문제가 없습니다.</string>
+    <string name="incident_menu_details">세부정보</string>
 </resources>

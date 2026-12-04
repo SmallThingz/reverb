@@ -104,4 +104,8 @@
     <string name="restart_invitation_read_failed">自動開始の権限リマインダーを確認できませんでした</string>
     <string name="restart_invitation_save_failed">自動開始の権限リマインダーの選択を保存できませんでした</string>
     <string name="recording_playback_channel">録音の再生</string>
+    <string name="incidents_filter_date">日付</string>
+    <string name="incidents_filter_all_dates">すべての日付</string>
+    <string name="incidents_filter_empty">この日のインシデントはありません。</string>
+    <string name="incident_menu_details">詳細</string>
 </resources>

@@ -2,11 +2,14 @@
 #[cfg(target_os = "android")]
 mod about;
 #[cfg(target_os = "android")]
+mod anchored_menu;
+#[cfg(target_os = "android")]
 mod confirm;
 mod appearance;
 mod catalog;
 mod boot_status;
 mod home;
+mod home_range;
 mod incidents;
 mod library;
 mod onboarding;
@@ -52,7 +55,7 @@ mod android {
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_smallthingz_reverb_NativeReverbWindow_nativePresent<'a>(
         mut incoming: EnvUnowned<'a>, _: JObject<'a>, handle: jlong, page: JByteArray<'a>,
-        width: jint, height: jint, density: jfloat, dark: jboolean, rtl: jboolean, font_scale: jfloat,
+        width: jint, height: jint, density: jfloat, dark: jboolean, rtl: jboolean, font_scale: jfloat, clearance_width_dp: jint, tile_gutter_dp: jint,
     ) -> jintArray {
         incoming.with_env(|env| -> Result<jintArray> {
             let owner = lookup(handle)?;
@@ -62,7 +65,8 @@ mod android {
                 let (page, catalog) = window::Page::decode(&bytes)?;
                 window.bind(page, catalog)?;
             }
-            let geometry = window.present(env, width, height, density, dark, rtl, font_scale)?;
+            let geometry = window.present(env, width, height, density, dark, rtl, font_scale,
+                crate::settings::Geometry { clearance_width_dp, tile_gutter_dp })?;
             let output = env.new_int_array(geometry.len())?;
             output.set_region(env, 0, &geometry)?;
             Ok(output.into_raw())

@@ -31,6 +31,18 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         })
     }
 
+    fun captureOpeningSource(): NativeHomeRangeSource? {
+        val blob = view ?: return null
+        if (!blob.isAttachedToWindow || !blob.isShown) return null
+        val radius = blob.measuredBaseRadius()
+        if (radius <= 0f) return null
+        val location = IntArray(2)
+        blob.getLocationInWindow(location)
+        val cx = location[0] + (blob.width + blob.paddingLeft - blob.paddingRight) * .5f
+        val cy = location[1] + (blob.height + blob.paddingTop - blob.paddingBottom) * .5f
+        return NativeHomeRangeSource(cx, cy, radius, blob.windowToken)
+    }
+
     fun hit(rawX: Float, rawY: Float): Boolean {
         val bounds = android.graphics.Rect()
         val blob = view ?: return false

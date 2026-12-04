@@ -1,29 +1,69 @@
 package app.smallthingz.reverb.nativeui
 
+import android.app.Application
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@LooperMode(LooperMode.Mode.PAUSED)
 class LibraryRenameRevealTest {
-    @Test fun recordedLandscapeViewportDoesNotTradeTheOutlineForVisibleActions() {
-        // QA79cbc4: viewport253..499; header253..569; editor337..401; actions454..559.
-        // The outline starts at 42, before the EditText at 84. Revealing from 70 clips it.
-        assertNull(libraryRenameRevealTop(316, 42, 246))
+    @Test fun recordedLandscapeViewportDoesNotTradeTheOutlineForVisibleActions() = LibraryRevealFixture().use { f ->
+        f.library.menu(f.library.b, "rename")
+        f.present(316, 246, rename = true)
+        // QA79cbc4: at the header top the outline is already visible. Showing the
+        // trailing actions would scroll 70px, clipping 28px from the outline.
+        f.view.scrollTo(0, f.origin)
+        f.present(316, 246, width = 399, rename = true)
+        assertEquals(f.origin, f.view.scrollY)
+        f.view.scrollTo(0, f.origin + 140)
+        f.present(316, 246, width = 401, rename = true)
+        assertEquals(f.origin + 42, f.view.scrollY)
     }
 
-    @Test fun fieldAndActionsShareTheViewportWhenOnlyLeadingPaddingMustScroll() {
-        val top = checkNotNull(libraryRenameRevealTop(316, 42, 280))
-        assertEquals(36, top)
-        assertTrue(top <= 42)
-        assertEquals(280, 316 - top)
+    @Test fun fieldAndActionsShareTheViewportWhenOnlyLeadingPaddingMustScroll() = LibraryRevealFixture().use { f ->
+        f.library.menu(f.library.b, "rename")
+        f.present(316, 280, rename = true)
+        assertEquals(f.origin + 36, f.view.scrollY)
+        assertTrue(f.view.scrollY <= f.origin + 42)
+        assertEquals(f.origin + 316, f.view.scrollY + f.view.height)
     }
 
-    @Test fun fittingHeaderKeepsItsWholeOutlineAndPadding() {
-        assertEquals(0, libraryRenameRevealTop(316, 42, 600))
+    @Test fun outlineTallerThanTheViewportRevealsEditorContentWithoutPanningTheWindow() = LibraryRevealFixture().use { f ->
+        f.library.menu(f.library.b, "rename")
+        f.present(316, 80, rename = true)
+        f.view.scrollTo(0, f.origin + 140)
+        f.present(316, 80, width = 401, rename = true)
+        // The 106px outline does not fit; the 64px editing region starts at 84.
+        assertEquals(f.origin + 84, f.view.scrollY)
     }
 
-    @Test fun oversizedHeaderRevealsTheFieldUnlessValidationNeedsBottomActions() {
-        assertNull(libraryRenameRevealTop(410, 42, 246))
-        assertEquals(164, libraryRenameRevealTop(410, 42, 246, validation = true))
-        assertNull(libraryRenameRevealTop(410, 42, 0, validation = true))
+    @Test fun fittingHeaderKeepsItsWholeOutlineAndPadding() = LibraryRevealFixture().use { f ->
+        f.library.menu(f.library.b, "rename")
+        f.present(316, 600, rename = true)
+        f.view.scrollTo(0, f.origin + 140)
+        f.present(316, 600, width = 401, rename = true)
+        assertEquals(f.origin, f.view.scrollY)
+    }
+
+    @Test fun oversizedHeaderRevealsTheFieldUnlessValidationNeedsBottomActions() = LibraryRevealFixture().use { f ->
+        f.library.menu(f.library.b, "rename")
+        f.present(410, 246, rename = true)
+        f.view.scrollTo(0, f.origin + 140)
+        f.present(410, 246, width = 401, rename = true)
+        assertEquals(f.origin + 42, f.view.scrollY)
+        val field = f.library.page().items.single { it.id.endsWith(".name-edit") }
+        f.library.tap(field.id, "")
+        f.library.tap(f.library.page().items.single { it.id.endsWith(".save") }.id)
+        assertNotNull(f.library.page().items.single { it.id == field.id }.validationError)
+        val previous = f.placements
+        f.present(410, 0, rename = true)
+        assertEquals(previous, f.placements)
+        f.present(410, 246, rename = true)
+        assertEquals(f.origin + 164, f.view.scrollY)
     }
 }

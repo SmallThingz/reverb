@@ -7,9 +7,7 @@ pub const TOOLBAR_HEIGHT: f32 = 58.0;
 pub const CONTROL_MIN_HEIGHT: f32 = 48.0;
 pub const GROUP_RADIUS: f32 = 20.0;
 pub const DIALOG_RADIUS: f32 = 28.0;
-pub const TITLE_SP: f32 = 22.0;
 pub const BODY_SP: f32 = 16.0;
-pub const LABEL_SP: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material { Page, Group, Dialog, Status }
@@ -251,21 +249,36 @@ pub extern "system" fn Java_app_smallthingz_reverb_ReverbSwitchMark_sampleColor(
     color.displayed()[0].0 as i32
 }
 
+/// Use the same nonlinear font curves on every supported Android version.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_nativeui_ReverbAndroidTypography_convert(
+    _: jni::EnvUnowned<'_>, _: jni::objects::JClass<'_>, value: f32, density: f32,
+    font_scale: f32, inverse: bool,
+) -> f32 {
+    use native_ui::units::{Density, FontScaleFactory, Sp};
+    thread_local! {
+        static SCALES: std::cell::RefCell<FontScaleFactory> = Default::default();
+    }
+    SCALES.with_borrow_mut(|factory| {
+        let scale = factory.for_scale(font_scale);
+        let density = Density::new(density);
+        if inverse { scale.px_to_sp(value, density).value() }
+        else { scale.sp_to_px(Sp::new(value), density) }
+    })
+}
+
 pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &str,
     checked: bool, enabled: bool, density: f32, dialog: bool) -> Result<()> {
     env.with_local_frame(12, |env| {
         env.call_method(view, jni_str!("setAccessibilityHeading"), jni_sig!("(Z)V"),
             &[matches!(kind, "heading" | "title").into()])?;
         if !env.is_instance_of(view, jni_str!("android/widget/TextView"))? { return Ok(()); }
-        let size = match kind {
-            "title" => TITLE_SP,
-            "button" | "choice" | "library-recording" => LABEL_SP,
-            _ => BODY_SP,
-        };
         let ink = if !enabled { theme.muted } else if dialog { theme.dialog_ink } else { theme.ink };
         env.call_method(view, jni_str!("setTextColor"), jni_sig!("(I)V"), &[(ink as i32).into()])?;
-        // TextView.setTextSize(float) uses the current configuration's sp conversion.
-        env.call_method(view, jni_str!("setTextSize"), jni_sig!("(F)V"), &[size.into()])?;
+        let text_kind = env.new_string(kind)?;
+        env.call_static_method(jni_str!("app/smallthingz/reverb/nativeui/ReverbAndroidTypography"),
+            jni_str!("bind"), jni_sig!("(Landroid/widget/TextView;Ljava/lang/String;)V"),
+            &[JValue::Object(view), JValue::Object(text_kind.as_ref())])?;
         if kind == "button" {
             // The group's drawable owns the fill. Keep focus and press feedback on each row.
             let tint = env.call_static_method(jni_str!("android/content/res/ColorStateList"), jni_str!("valueOf"),

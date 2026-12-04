@@ -1,6 +1,5 @@
 package app.smallthingz.reverb
 
-import android.app.Activity
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -10,33 +9,18 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.MediaStore
-import android.view.View
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.MutableStateFlow
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowContentResolver
-import org.robolectric.shadows.ShadowLooper
-import smallthingz.ui.runtime.MonotonicFrameClock
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.CoroutineContext
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -44,37 +28,33 @@ import kotlin.coroutines.CoroutineContext
 class NativeLibraryShareRenameTest {
     @Test fun acceptedRenameRetainsEditorAfterOldShareJobTerminates() = Fixture().use { f ->
         val share = f.beginShare()
-        f.controller.rename(f.otherRecording)
-        f.publish()
-        assertEquals(f.otherRecording, f.latest.renameRecording)
+        f.library.menu(f.other, "rename")
+        val editor = f.assertRenameEditor("rename")
 
         f.finishShare(share)
         assertTrue(share.isCancelled)
-        assertEquals(f.otherRecording, f.latest.renameRecording)
-        assertTrue(f.controller.navigationAllowed())
+        assertEquals(editor, f.assertRenameEditor("rename"))
+        assertTrue(f.callerCanNavigate())
         assertNull(f.takeStartedActivity())
         assertTrue(f.newFeedback.isEmpty())
     }
 
-    @Test fun rejectedRenameKeepsPendingShareEligibleForChooser() = Fixture().use { f ->
-        f.controller.activate(f.otherRecording)
+    @Test fun rejectedRenameKeepsPendingShareEligibleForChooser() = Fixture(expandOther = true).use { f ->
+        val expanded = f.library.details.single()
         val share = f.beginShare()
-        f.controller.localBusy(f.otherRecording.id, true)
-        f.publish()
-        val expanded = checkNotNull(f.latest.list.expandedOwner)
-        assertEquals(f.otherRecording.id, expanded.recordingId)
-
-        f.controller.rename(f.otherRecording)
-        f.publish()
-        assertNull(f.latest.renameRecording)
-        assertTrue(expanded === f.latest.list.expandedOwner)
-
-        f.finishShare(share)
-        assertFalse(share.isCancelled)
-        assertNull(f.latest.renameRecording)
-        assertTrue(expanded === f.latest.list.expandedOwner)
-        f.assertChooser()
-        assertTrue(f.newFeedback.isEmpty())
+        val rename = f.library.page().items.single { it.id.endsWith(".rename") && it.enabled }
+        val hold = checkNotNull(recordingMutations.tryBegin(f.other.id))
+        try {
+            // The row became busy after its enabled Rename action was rendered.
+            f.library.screen.action(rename.id, "")
+            f.library.idle()
+            f.assertExpandedPlayer(expanded)
+            f.finishShare(share)
+            assertFalse(share.isCancelled)
+            f.assertExpandedPlayer(expanded)
+            f.assertChooser()
+            assertTrue(f.newFeedback.isEmpty())
+        } finally { recordingMutations.finish(hold) }
     }
 
     @Test fun ordinaryShareDeliversChooser() = Fixture().use { f ->
@@ -89,68 +69,48 @@ class NativeLibraryShareRenameTest {
         val share = f.beginShare()
         f.finishShare(share)
         assertFalse(share.isCancelled)
-        assertNull(f.takeStartedActivity())
-        val feedback = f.newFeedback.single()
-        assertEquals(FeedbackTone.ERROR, feedback.tone)
-        assertTrue(feedback.message.startsWith(f.activity.getString(R.string.share_recording_failed)))
+        f.assertShareFailure()
     }
 
     @Test fun acceptedRenameDiscardsShareFailureParkedWithoutFocus() = Fixture(available = false).use { f ->
         val share = f.beginShare()
-        f.windowFocused = false
-        assertFalse(f.controller.navigationAllowed())
+        f.focus(false)
+        assertFalse(f.callerCanNavigate())
         f.finishShare(share)
         assertFalse(share.isCancelled)
         assertNull(f.takeStartedActivity())
         assertTrue(f.newFeedback.isEmpty())
 
-        f.controller.rename(f.otherRecording)
-        f.publish()
-        assertEquals(f.otherRecording, f.latest.renameRecording)
-        f.renameEditor().use { editor ->
-            f.windowFocused = true
-            editor.editName("My recording draft")
-            f.dispatchWindowFocus()
-            f.publish()
-            assertEquals(f.otherRecording, f.latest.renameRecording)
-            assertEquals("My recording draft", editor.state.name)
-            assertNull(f.takeStartedActivity())
-            assertTrue(f.newFeedback.isEmpty())
-        }
+        f.library.menu(f.other, "rename")
+        val editor = f.assertRenameEditor("rename")
+        f.focus(true)
+        val field = f.library.page().items.single { it.editorRestoreKey == editor }
+        f.library.tap(field.id, "My recording draft")
+        assertEquals(editor, f.assertRenameEditor("My recording draft"))
+        assertTrue(f.callerCanNavigate())
+        assertNull(f.takeStartedActivity())
+        assertTrue(f.newFeedback.isEmpty())
     }
 
     @Test fun pausingStillReportsShareFailureParkedWithoutFocus() = Fixture(available = false).use { f ->
         val share = f.beginShare()
-        f.windowFocused = false
+        f.focus(false)
         f.finishShare(share)
         assertTrue(f.newFeedback.isEmpty())
 
-        f.lifecycle.currentState = Lifecycle.State.STARTED
-        f.publish()
-        assertNull(f.takeStartedActivity())
-        val feedback = f.newFeedback.single()
-        assertEquals(FeedbackTone.ERROR, feedback.tone)
-        assertTrue(feedback.message.startsWith(f.activity.getString(R.string.share_recording_failed)))
+        f.library.owner.pause()
+        try {
+            f.library.idle()
+            f.assertShareFailure()
+        } finally { f.library.owner.resume() }
+        f.focus(true)
+        f.assertShareFailure()
     }
 
-    private class Fixture(available: Boolean = true) : LifecycleOwner, AutoCloseable {
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
-        private val activityOwner = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        val activity: Activity = activityOwner.get()
-        var windowFocused = true
-        private val host = object : View(activity) {
-            override fun hasWindowFocus() = windowFocused
-        }
-        private val tasks = LinkedBlockingQueue<Runnable>()
-        private val dispatcher = object : CoroutineDispatcher() {
-            override fun dispatch(context: CoroutineContext, block: Runnable) {
-                tasks.add(block)
-            }
-        }
-        private val parent = Job()
-        private val scope = CoroutineScope(parent + dispatcher)
+    private class Fixture(available: Boolean = true, expandOther: Boolean = false) : AutoCloseable {
+        val library = LibraryScreenFixture()
+        private val activity = library.host.activity
         private val provider = DelayedShareProvider(available)
-        private val firstFrame = CountDownLatch(1)
         private val priorFeedbackIds = AppFeedbackCenter.events.value.map { it.id }.toSet()
         val newFeedback get() = AppFeedbackCenter.events.value.filterNot { it.id in priorFeedbackIds }
         private val recording = RecordingEntity(
@@ -158,124 +118,99 @@ class NativeLibraryShareRenameTest {
             RecordingStorageType.MEDIASTORE, MEDIA_STORE_DIRECTORY_ID,
             providerRecordingIdentity(RecordingStorageType.MEDIASTORE, provider.uri.toString(), SIZE, GENERATION),
         )
-        val otherRecording = recording.copy(
-            id = "content://media/external/audio/media/731953",
-            displayName = "rename.wav",
-            fileIdentity = providerRecordingIdentity(
-                RecordingStorageType.MEDIASTORE, "content://media/external/audio/media/731953", SIZE, GENERATION,
-            ),
+        val other = recording.copy(
+            id = "content://media/external/audio/media/731953", displayName = "rename.wav",
+            fileIdentity = providerRecordingIdentity(RecordingStorageType.MEDIASTORE,
+                "content://media/external/audio/media/731953", SIZE, GENERATION),
         )
-        lateinit var latest: NativeLibraryPresentation
-            private set
-        val controller: NativeLibraryController
+        private var started: Job? = null
 
         init {
-            activity.setContentView(host)
             provider.attachInfo(activity, ProviderInfo().apply { authority = "media" })
             ShadowContentResolver.registerProviderInternal("media", provider)
-            controller = NativeLibraryController(
-                activity, host, this, scope,
-                object : MonotonicFrameClock {
-                    override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
-                        firstFrame.countDown()
-                        awaitCancellation()
-                    }
-                },
-                null, NativeLibraryInput(true, listOf(recording, otherRecording), NativeLibraryCallbacks()),
-                playbackState = MutableStateFlow(RecordingPlaybackState()),
-                publish = { latest = it },
-            )
+            library.catalog = listOf(recording, other)
+            if (expandOther) library.transport.value = RecordingPlaybackState(recording = other, playing = true, generation = 1)
+            library.start()
+        }
+
+        fun callerCanNavigate() = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            activity.window.decorView.let { it.isAttachedToWindow && it.isShown && it.hasWindowFocus() }
+
+        fun focus(focused: Boolean) {
+            library.owner.windowFocusChanged(focused)
+            library.idle()
+            assertEquals(focused, activity.window.decorView.hasWindowFocus())
         }
 
         fun beginShare(): Job {
-            // Let the real catalog read settle, then hold its first frame to keep scans out of this test.
-            runUntil("Library's first frame") { firstFrame.count == 0L }
-            assertTrue(controller.navigationAllowed())
-            controller.share(recording)
-            // Capture the exact job before Rename can clear the slot. A null slot alone proves no delivery.
-            val share = (NativeLibraryController::class.java.getDeclaredField("shareJob")
-                .apply { isAccessible = true }.get(controller) as Array<*>).single() as Job
-            publish()
+            assertTrue(callerCanNavigate())
+            library.menu(recording, "share")
+            val job = NativeLibraryScreen::class.java.getDeclaredField("shareJob")
+                .apply { isAccessible = true }.get(library.screen) as Job
+            started = job
             assertTrue("Share must reach the provider", provider.entered.await(5, TimeUnit.SECONDS))
-            assertFalse(share.isCompleted)
+            assertFalse(job.isCompleted)
             assertNull(takeStartedActivity())
-            return share
+            return job
         }
 
-        fun finishShare(share: Job) {
+        fun finishShare(job: Job) {
             provider.release.countDown()
-            runUntil("old Share job completion") { share.isCompleted }
-            assertTrue("The provider query must return and its cursor must close", provider.cursor?.isClosed == true)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!job.isCompleted && System.nanoTime() < deadline) {
+                library.idle()
+                if (!job.isCompleted) Thread.sleep(1)
+            }
+            assertTrue("Provider work must finish", job.isCompleted)
+            assertTrue("The provider cursor must close", provider.cursor?.isClosed == true)
+        }
+
+        fun assertExpandedPlayer(expected: LibraryScreenFixture.Detail) {
+            assertSame(expected, library.details.single())
+            assertFalse(expected.closed)
+            assertEquals(other.id, library.screen.saveState().getString("id"))
+            assertTrue(library.page().items.any { it.id == expected.id && it.kind == "library-range" })
+            assertFalse(library.page().items.any { it.id.endsWith(".name-edit") })
+        }
+
+        fun assertRenameEditor(value: String): String {
+            assertEquals(other.id, library.screen.saveState().getString("id"))
+            val page = library.page()
+            assertNull(page.sheet)
+            val field = page.items.single { it.id.endsWith(".name-edit") }
+            assertEquals(value, field.value)
+            return checkNotNull(field.editorRestoreKey)
+        }
+
+        fun assertShareFailure() {
+            assertNull(takeStartedActivity())
+            assertNull(library.page().sheet)
+            val feedback = newFeedback.single()
+            assertEquals(FeedbackTone.ERROR, feedback.tone)
+            assertTrue(feedback.message.startsWith(activity.getString(R.string.share_recording_failed)))
         }
 
         fun takeStartedActivity(): Intent? = shadowOf(activity).nextStartedActivity
 
-        fun renameEditor() = NativeRecordingRenameOwner(
-            activity, checkNotNull(latest.renameRecording), true, this, scope,
-            NativeRecordingRenameCallbacks(
-                controller::dismissRename,
-                { renamed -> controller.renamed(otherRecording, renamed) },
-                controller::renameUncertain,
-            ),
-            acceptsInput = controller::navigationAllowed,
-            publish = {},
-        )
-
-        fun dispatchWindowFocus() {
-            host.viewTreeObserver.javaClass
-                .getDeclaredMethod("dispatchOnWindowFocusChange", java.lang.Boolean.TYPE)
-                .apply { isAccessible = true }
-                .invoke(host.viewTreeObserver, windowFocused)
-            assertTrue(controller.navigationAllowed())
-        }
-
         fun assertChooser() {
-            val chooser = checkNotNull(takeStartedActivity()) { "Expected the Share chooser" }
+            val chooser = checkNotNull(takeStartedActivity())
             assertEquals(Intent.ACTION_CHOOSER, chooser.action)
             val send = checkNotNull(chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))
             assertEquals(Intent.ACTION_SEND, send.action)
             assertEquals(recording.mimeType, send.type)
             val stream = checkNotNull(send.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java))
             assertEquals(recording.id, decodeVerifiedProviderPathSegments(stream.pathSegments)?.sourceId)
+            assertTrue(send.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            assertEquals(stream, send.clipData?.getItemAt(0)?.uri)
             assertNull(takeStartedActivity())
-        }
-
-        fun publish() {
-            repeat(20) {
-                while (true) (tasks.poll() ?: break).run()
-                ShadowLooper.idleMainLooper()
-                if (tasks.isEmpty()) return
-            }
-            error("Library controller did not settle within twenty dispatch turns")
-        }
-
-        private fun runUntil(boundary: String, reached: () -> Boolean) {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (true) {
-                publish()
-                if (reached()) return
-                check(System.nanoTime() < deadline) { "Timed out waiting for $boundary" }
-                tasks.poll(10, TimeUnit.MILLISECONDS)?.run()
-            }
         }
 
         override fun close() {
             provider.release.countDown()
             try {
-                controller.close()
-            } finally {
-                parent.cancel()
-                try {
-                    runUntil("controller teardown") { parent.isCompleted }
-                } finally {
-                    try {
-                        RecordingDatabase.resetAfterCorruption()
-                    } finally {
-                        newFeedback.forEach { AppFeedbackCenter.acknowledge(it.id) }
-                        activityOwner.pause().stop().destroy()
-                    }
-                }
-            }
+                library.close()
+                started?.takeUnless { it.isCompleted }?.let(::finishShare)
+            } finally { newFeedback.forEach(AppFeedbackCenter::acknowledgeDisplayed) }
         }
     }
 

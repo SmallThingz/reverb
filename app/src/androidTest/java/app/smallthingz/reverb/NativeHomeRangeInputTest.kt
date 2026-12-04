@@ -1,0 +1,70 @@
+package app.smallthingz.reverb
+
+import android.content.Intent
+import androidx.activity.ComponentActivity
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class NativeHomeRangeInputTest {
+    @Test fun endpointInputSharesThePublishedRasterAndCancelledDragsDoNotCommit() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        instrumentation.waitForIdleSync()
+        try { runOnDeviceMain {
+            val parent = FrameLayout(context)
+            context.setContentView(parent)
+            val changes = mutableListOf<Pair<Double, Double>>()
+            val owner = NativeHomeRangeContent(context, 100.0,
+                { pass, _ -> FloatArray(pass.bucketCount) { .3f } },
+                { start, end -> changes += start to end })
+            var admissions = 0
+            owner.onGestureStart = { admissions++ }
+            try {
+                owner.bind(20.0, 80.0)
+                val width = (320 * context.resources.displayMetrics.density).toInt()
+                NativeLibraryRangeSlots.mount(parent, owner.id, 0, 0, width, 96)
+                val view = requireNotNull(parent.findViewWithTag<NativeLibraryRangeView>(owner.id))
+                view.layout(0, 0, width, 96)
+                fun touch(action: Int, fraction: Float) {
+                    val event = MotionEvent.obtain(0L, 16L, action, width * fraction, 48f, 0)
+                    try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
+                }
+                touch(MotionEvent.ACTION_DOWN, .2f)
+                touch(MotionEvent.ACTION_MOVE, .5f)
+                owner.cancelInput()
+                touch(MotionEvent.ACTION_UP, .6f)
+                assertTrue(changes.isEmpty())
+
+                touch(MotionEvent.ACTION_DOWN, .8f)
+                touch(MotionEvent.ACTION_MOVE, .6f)
+                touch(MotionEvent.ACTION_UP, .5f)
+                assertEquals(20.0 to 50.0, changes.single())
+                assertEquals(context.getString(R.string.range_end_accessibility),
+                    view.createAccessibilityNodeInfo().contentDescription)
+                assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals(context.getString(R.string.range_start_accessibility),
+                    view.createAccessibilityNodeInfo().contentDescription)
+                val progress = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 30f) }
+                assertTrue(view.performAccessibilityAction(android.R.id.accessibilityActionSetProgress, progress))
+                assertEquals(30.0 to 50.0, changes.last())
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    assertTrue(view.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_DPAD_RIGHT)))
+                assertEquals(31.0 to 50.0, changes.last())
+                assertEquals(4, admissions)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, view.importantForAccessibility)
+            } finally { owner.close() }
+            assertEquals(0, parent.childCount)
+        } } finally { runOnDeviceMain { context.finish() } }
+    }
+}

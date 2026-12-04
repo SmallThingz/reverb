@@ -68,7 +68,9 @@ internal class NativeHomeScreen(
     private var notice: String? = null
     private var exportPending = false
     private var exportEpoch = 0L
+    private var preparingRange: BufferSlot? = null
     private var draft: ExportDraft? = null
+    internal val rangeOpeningSource: NativeHomeRangeSource? get() = draft?.openingSource
     private var lastPage: NativePage? = null
     private val readouts = NativeHomeReadouts()
 
@@ -78,8 +80,18 @@ internal class NativeHomeScreen(
         val retention: RetentionMode?, val exporting: Boolean) {
         fun buffer(slot: BufferSlot) = if (slot == BufferSlot.ONE_SHOT) one else loop
     }
-    private data class ExportDraft(val slot: BufferSlot, val snapshot: ReverbService.TimelineSnapshot,
-        val config: ExportUiConfig, var start: String, var end: String, val full: Boolean, var warning: ExportRange? = null)
+    private class ExportDraft(val slot: BufferSlot, val snapshot: ReverbService.TimelineSnapshot,
+        val config: ExportUiConfig, var start: String, var end: String, val full: Boolean,
+        val openingSource: NativeHomeRangeSource?, var warning: ExportRange? = null) {
+        var content: NativeHomeRangeContent? = null
+        var preview: NativeHomeRangePreview? = null
+        var playbackWatch: Job? = null
+        var editingEnd = false
+        var closingInteractively = false
+    }
+    private val rangeFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        if (!focused) suspendRangeInput()
+    }
 
     private val slot get() = selected ?: BufferSlot.ONE_SHOT
     private fun key(slot: BufferSlot) = if (slot == BufferSlot.ONE_SHOT) "one" else "loop"
@@ -208,7 +220,10 @@ internal class NativeHomeScreen(
 
     private val pollLifecycle = object : DefaultLifecycleObserver {
         override fun onResume(owner: LifecycleOwner) = poll.run()
-        override fun onPause(owner: LifecycleOwner) = main.removeCallbacks(poll)
+        override fun onPause(owner: LifecycleOwner) {
+            main.removeCallbacks(poll)
+            suspendRangeInput()
+        }
     }
 
     private fun read(recorder: ReverbService, periodic: Boolean = false) {
@@ -261,7 +276,10 @@ internal class NativeHomeScreen(
             text(R.string.clear_buffer_failed) else null
         val changed = active != clearStatus || error != null && error != notice
         clearStatus = active
-        if (error != null) notice = error
+        if (error != null) {
+            notice = error
+            suspendRangeInput()
+        }
         if (terminal?.phase == BufferClearPhase.CANCELLED)
             AppFeedbackCenter.post(text(R.string.clear_buffer_cancelled), FeedbackTone.INFO)
         if (changed) publish()
@@ -311,8 +329,9 @@ internal class NativeHomeScreen(
 
     private fun publish() {
         if (!started || closed) return
+        if (preparingRange != null && preparingRange != slot) abandonDraft()
         val next = buildPage()
-        val active = state?.takeIf { it.listening && it.active == slot }?.active
+        val active = state?.takeIf { draft?.content == null && it.listening && it.active == slot }?.active
         val displayed = state?.buffer(slot)
         blob.source(service, active, lastGeneration, displayed?.full == true, displayed?.enabled == true,
             slot.takeIf { hasAudio(state, displayed) })
@@ -350,11 +369,18 @@ internal class NativeHomeScreen(
             NativeItem("permission.allow", text(if (needsSettings(missing)) R.string.open_settings else R.string.allow),
                 enabled = pendingPermission == null && !reviewingPermission), nav), sheet = sheet)
         draft?.takeUnless { it.full }?.let { d ->
+            val content = checkNotNull(d.content)
+            val valid = validRange(d)
             return NativePage(text(R.string.export_range_title), listOf(
-                NativeItem("range.start", text(R.string.range_start_accessibility), d.start, "edit"),
-                NativeItem("range.end", text(R.string.range_end_accessibility), d.end, "edit"),
+                NativeItem("range.heading", text(R.string.export_range_title), kind = "heading"),
+                NativeItem("range.duration", text(R.string.range_export_duration),
+                    if (valid) formatShortTimer((d.end.toDouble() - d.start.toDouble()).toFloat()) else "—", "text"),
+                NativeItem(content.id, text(R.string.export_range_title), kind = "library-range"),
+                NativeItem("range.start", text(R.string.range_start_accessibility), d.start, "edit", editorRestoreKey = content.id + ".start"),
+                NativeItem("range.end", text(R.string.range_end_accessibility), d.end, "edit", editorRestoreKey = content.id + ".end"),
+                NativeItem("range.preview", text(if (d.preview?.playing == true) R.string.player_pause else R.string.player_play), enabled = valid),
                 NativeItem("draft.cancel", text(R.string.common_cancel)), NativeItem("range.submit", text(R.string.export),
-                    enabled = validRange(d))), sheet = sheet)
+                    enabled = valid)), sheet = sheet)
         }
         val s = state
         val displayed = slot
@@ -411,7 +437,7 @@ internal class NativeHomeScreen(
                 enabled = service != null && !busy() && !(state?.listening == true && state?.active == target))
             return NativeConfirmationSheet(text(if (target == BufferSlot.ONE_SHOT) R.string.clear_one_shot_title
                 else R.string.clear_loop_title), text(R.string.clear_buffer_confirmation), listOf(cancel, confirm),
-                cancel.id, destructiveId = confirm.id)
+                cancel.id, destructiveId = confirm.id, animateDismiss = true)
         }
         val warning = draft?.warning?.warningDurationSeconds ?: return null
         return NativeConfirmationSheet(text(R.string.export_limit_dialog_title),
@@ -420,6 +446,7 @@ internal class NativeHomeScreen(
     }
 
     override fun action(id: String, value: String) {
+        if (draft?.closingInteractively == true) return
         val page = lastPage ?: return
         val actions = page.sheet?.actions ?: page.items
         if (!started || closed || actions.none { it.id == id && it.enabled && it.kind != "text" && it.kind != "heading" }) return
@@ -446,8 +473,19 @@ internal class NativeHomeScreen(
             "export.cancel" -> recorder?.cancelCurrentExport()
             "error.close" -> notice = null
             "draft.cancel" -> { clearDraft = null; abandonDraft() }
-            "range.start" -> draft?.start = value
-            "range.end" -> draft?.end = value
+            "range.start", "range.end" -> draft?.let { d ->
+                d.content?.cancelInput()
+                d.preview?.resetCursor()
+                d.editingEnd = id == "range.end"
+                if (d.editingEnd) d.end = value else d.start = value
+                if (validRange(d)) d.content?.bind(d.start.toDouble(), d.end.toDouble())
+            }
+            "range.preview" -> draft?.let { d ->
+                if (canPlayRange(d) && validRange(d)) {
+                    d.content?.cancelInput()
+                    d.preview?.toggle(d.start.toDouble(), d.end.toDouble(), d.editingEnd)
+                }
+            }
             "range.submit" -> draft?.let { submitRange(it) }
             "export.confirm" -> draft?.let { d -> d.warning?.let { sendExport(d, it) } }
         }
@@ -479,16 +517,19 @@ internal class NativeHomeScreen(
     }
 
     private fun prepareExport(recorder: ReverbService, target: BufferSlot, full: Boolean) {
+        val openingSource = if (full) null else blob.captureOpeningSource()
         val epoch = ++exportEpoch
         exportPending = true
+        preparingRange = target.takeUnless { full }
         recorder.acquireTimelineSnapshot(target) { snapshot ->
-            if (exportEpoch != epoch || !started || service !== recorder || slot != target) {
+            if (exportEpoch != epoch || !started || service !== recorder || (!full && slot != target)) {
                 closeCaptureSnapshotsBestEffort(snapshot)
                 if (exportEpoch == epoch) { exportPending = false; publish() }
                 return@acquireTimelineSnapshot
             }
             exportPending = false
-            if (snapshot == null || snapshot.durationSeconds <= 0) {
+            preparingRange = null
+            if (snapshot == null || !snapshot.durationSeconds.isFinite() || snapshot.durationSeconds <= 0) {
                 closeCaptureSnapshotsBestEffort(snapshot)
                 AppFeedbackCenter.post(text(R.string.nothing_to_export), FeedbackTone.INFO)
             } else {
@@ -497,7 +538,13 @@ internal class NativeHomeScreen(
                     if (full) null else getRememberedRangeExport(activity, target))
                 val end = if (initial.endSeconds == duration.toFloat()) duration.toString() else initial.endSeconds.toString()
                 val next = ExportDraft(target, snapshot, currentExportConfig(activity, recorder),
-                    initial.startSeconds.toString(), end, full)
+                    initial.startSeconds.toString(), end, full, openingSource)
+                try { if (!full) openRangeContent(next) } catch (error: Exception) {
+                    try { retireRangeContent(next) } finally { closeCaptureSnapshotsBestEffort(snapshot) }
+                    notice = actionableErrorMessage(activity, text(R.string.save_failed), error)
+                    publish()
+                    return@acquireTimelineSnapshot
+                }
                 draft = next
                 if (full) submitRange(next)
             }
@@ -505,21 +552,109 @@ internal class NativeHomeScreen(
         }
     }
 
+    private fun canPlayRange(d: ExportDraft) = draft === d && started && !closed && host.isCurrentRoute &&
+        !d.closingInteractively && permissionMissing() == null && notice == null && d.warning == null &&
+        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.window.decorView.hasWindowFocus()
+
+    internal fun beginRangeBack(id: String): NativeHomeRangeSource? {
+        val d = draft ?: return null
+        val content = d.content ?: return null
+        if (content.id != id || d.openingSource == null) return null
+        if (d.closingInteractively) return d.openingSource
+        if (!canPlayRange(d)) return null
+        d.closingInteractively = true
+        d.preview?.pause()
+        return content.takeOverOpening()
+    }
+
+    internal fun cancelRangeBack(id: String) {
+        draft?.takeIf { it.content?.id == id }?.closingInteractively = false
+    }
+
+    internal fun commitRangeBack(id: String): Boolean {
+        val d = draft ?: return false
+        if (d.content?.id != id || !d.closingInteractively) return false
+        abandonDraft()
+        publish()
+        return true
+    }
+
+    private fun openRangeContent(d: ExportDraft) {
+        val content = NativeHomeRangeContent(activity, d.snapshot) { start, end ->
+            if (canPlayRange(d) && start >= 0 && start < end && end <= d.snapshot.durationSeconds) {
+                d.editingEnd = end != d.end.toDoubleOrNull()
+                d.start = start.toString()
+                d.end = end.toString()
+                d.preview?.resetCursor()
+                publish()
+            }
+        }
+        d.content = content
+        content.admitsInput = { canPlayRange(d) }
+        content.openFrom(d.openingSource)
+        content.bind(d.start.toDouble(), d.end.toDouble())
+        val app = activity.applicationContext
+        val preview = NativeHomeRangePreview(d.snapshot, content::bindPlayback,
+            changed = { if (draft === d) publish() },
+            failed = { error ->
+                if (draft === d) {
+                    notice = actionableErrorMessage(activity, text(R.string.audio_preview_failed), error)
+                    content.cancelInput()
+                    publish()
+                }
+            }, releaseFailed = { error ->
+                RecordingIncidentStore.recordUnexpectedErrorInBackground(app, "Range preview resource cleanup", error)
+                AppFeedbackCenter.post(actionableErrorMessage(app, app.getString(R.string.audio_preview_release_failed), error),
+                    FeedbackTone.ERROR)
+            })
+        d.preview = preview
+        content.onGestureStart = {
+            preview.pause()
+            if (canPlayRange(d)) RecordingPlayback.pauseCurrent()
+        }
+        activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(rangeFocus)
+        d.playbackWatch = activity.lifecycleScope.launch {
+            RecordingPlayback.state.collect { playback ->
+                if (draft === d && playback.wantsPlayback) suspendRangeInput()
+            }
+        }
+    }
+
+    private fun suspendRangeInput() {
+        draft?.content?.cancelInput()
+        draft?.preview?.pause()
+    }
+
+    private fun retireRangeContent(d: ExportDraft) {
+        val content = d.content ?: return
+        d.content = null
+        d.playbackWatch?.cancel()
+        activity.window.decorView.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(rangeFocus)
+        try { d.preview?.close() } finally { content.close() }
+    }
+
     private fun validRange(d: ExportDraft): Boolean {
         val start = d.start.toDoubleOrNull() ?: return false
         val end = d.end.toDoubleOrNull() ?: return false
-        return start >= 0 && start < end && end <= d.snapshot.durationSeconds
+        return homeRangeEndpointsValid(d.snapshot.durationSeconds, start, end)
     }
     private fun submitRange(d: ExportDraft) {
         if (!validRange(d)) return
         val available = d.snapshot.durationSeconds
         val range = buildCustomExportRange(available, d.start.toFloat(), d.end.toFloat(), d.config)
             .copy(rememberOnSave = ExportRangeMemory(d.slot, available))
+        suspendRangeInput()
         if (range.warningDurationSeconds != null) d.warning = range else sendExport(d, range)
     }
     private fun sendExport(d: ExportDraft, range: ExportRange) {
         if (draft !== d) return
         draft = null
+        try { retireRangeContent(d) } catch (error: Exception) {
+            closeCaptureSnapshotsBestEffort(d.snapshot)
+            notice = actionableErrorMessage(activity, text(R.string.save_failed), error)
+            publish()
+            return
+        }
         submitPinnedExport(service, range, d.snapshot)
     }
 
@@ -595,9 +730,10 @@ internal class NativeHomeScreen(
     private fun abandonDraft() {
         ++exportEpoch
         exportPending = false
+        preparingRange = null
         val old = draft
         draft = null
-        closeCaptureSnapshotsBestEffort(old?.snapshot)
+        try { old?.let(::retireRangeContent) } finally { closeCaptureSnapshotsBestEffort(old?.snapshot) }
     }
     private companion object {
         const val REQUEST_PERMISSION = 1

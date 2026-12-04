@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import android.annotation.SuppressLint
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.PointF
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
@@ -14,13 +15,15 @@ import android.widget.Button
 import java.util.IdentityHashMap
 
 /** Keep pointer ownership on a stock Android button while its exact recording stays mounted. */
-internal class NativeLibraryRecordingRows {
+internal class NativeLibraryRecordingRows(private val onMenuAnchor: (View, String, PointF?) -> Unit = { _, _, _ -> }) {
     private val mounted = IdentityHashMap<Button, Binding>()
     private val seen = mutableSetOf<Button>()
 
     fun begin() {
         seen.clear()
     }
+
+    fun owns(view: View, id: String): Boolean = view is Button && mounted[view]?.id == id
 
     fun bind(button: Button, id: String, selected: Boolean, selectionLabel: String, rippleColor: Int, dispatch: (String, String) -> Unit) {
         seen.add(button)
@@ -50,7 +53,7 @@ internal class NativeLibraryRecordingRows {
         seen.clear()
     }
 
-    private class Binding(private val button: Button, val id: String, private var rippleColor: Int) {
+    private inner class Binding(private val button: Button, val id: String, private var rippleColor: Int) {
         private val ripple = RippleDrawable(ColorStateList.valueOf(rippleColor), null, ColorDrawable(Color.WHITE))
         init {
             button.backgroundTintList = null
@@ -68,6 +71,7 @@ internal class NativeLibraryRecordingRows {
         private var label = ""
         private var dispatch: ((String, String) -> Unit)? = null
         private var leadingPress = false
+        private var touchOrigin: PointF? = null
         private val action get() = if (selection == true) AccessibilityNodeInfo.ACTION_CLEAR_SELECTION else AccessibilityNodeInfo.ACTION_SELECT
 
         fun update(selected: Boolean, selectionLabel: String, color: Int, callback: (String, String) -> Unit) {
@@ -96,16 +100,22 @@ internal class NativeLibraryRecordingRows {
             button.setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        touchOrigin = PointF(event.x, event.y)
                         val x = if (button.layoutDirection == View.LAYOUT_DIRECTION_RTL) button.width - event.x else event.x
                         leadingPress = x < 48 * button.resources.displayMetrics.density
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> leadingPress = false
+                    MotionEvent.ACTION_MOVE -> touchOrigin?.set(event.x, event.y)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                        leadingPress = false
+                        touchOrigin = null
+                    }
                 }
                 false
             }
             button.setOnLongClickListener {
                 val callback = dispatch ?: return@setOnLongClickListener false
                 if (!button.isEnabled) return@setOnLongClickListener false
+                if (!leadingPress) onMenuAnchor(button, id, touchOrigin)
                 callback(id, if (leadingPress) "select" else "long-press")
                 true
             }
@@ -125,6 +135,7 @@ internal class NativeLibraryRecordingRows {
 
         private fun unlisten() {
             leadingPress = false
+            touchOrigin = null
             button.cancelLongPress()
             button.setOnTouchListener(null)
             button.setOnLongClickListener(null)

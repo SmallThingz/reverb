@@ -76,7 +76,8 @@ class NativeLibraryCumulativeUndoTest {
         fun advance(ms: Long) = main.idleFor(Duration.ofMillis(ms))
         fun row(record: RecordingEntity) = items().single { it.kind == "library-recording" && it.label == record.displayName }
         fun tap(id: String, value: String = "") {
-            assertTrue(items().any { it.id == id && it.enabled })
+            val page = screen.page()
+            assertTrue((page.anchoredMenu?.actions ?: page.items).any { it.id == id && it.enabled })
             screen.action(id, value)
             main.idle()
         }
@@ -105,7 +106,8 @@ class NativeLibraryCumulativeUndoTest {
         val stale = f.menu(a)
         val replacement = a.copy(fileIdentity = "other-inode")
         f.catalog = listOf(replacement, b, c)
-        f.tap("library.refresh")
+        f.screen.restoreState(android.os.Bundle())
+        f.main.idle()
         f.screen.action(stale, "")
         assertTrue(f.stopped.isEmpty())
         f.delete(replacement)

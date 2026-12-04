@@ -1,0 +1,9 @@
+<resources>
+    <style name="RetentionValueProbe">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:textSize">42sp</item>
+    </style>
+    <style name="RetentionValueProbe.Monospace">
+        <item name="android:fontFamily">monospace</item>
+    </style>
+</resources>

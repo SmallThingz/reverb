@@ -6,13 +6,54 @@ pub fn layout<'a>(
     items: impl IntoIterator<Item = (&'a str, &'a str)>,
     left: i32, right: i32, top: i32, density: f32,
 ) -> (Vec<IRect>, i32) {
+    layout_with_geometry(items, left, right, top, density, Geometry::default())
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct Geometry {
+    pub clearance_width_dp: i32,
+    pub tile_gutter_dp: i32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self { Self { clearance_width_dp: 104, tile_gutter_dp: 16 } }
+}
+
+pub(crate) fn layout_with_geometry<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a str)>,
+    outer_left: i32, outer_right: i32, top: i32, density: f32, geometry: Geometry,
+) -> (Vec<IRect>, i32) {
     let px = |dp: i32| (dp as f32 * density).round() as i32;
-    let width = right - left;
     let entries: Vec<_> = items.into_iter().collect();
     let mut items = entries.iter().copied().peekable();
     let mut bounds = Vec::new();
     let mut y = top;
     while let Some((id, kind)) = items.next() {
+        let viewport = outer_right + outer_left;
+        let left = if id.starts_with("tile.") || id == "tiles.title" {
+            px(geometry.tile_gutter_dp).clamp(0, viewport / 2)
+        } else { outer_left };
+        let right = viewport - left;
+        let width = right - left;
+        if id.starts_with("tile.buffer.") && items.peek().is_some_and(|(key, _)| key.starts_with("tile.buffer.")) {
+            let middle = left + width / 2;
+            y += px(8);
+            let bottom = y + px(56);
+            bounds.push(IRect::new(left, y, middle, bottom));
+            bounds.push(IRect::new(middle, y, right, bottom));
+            items.next();
+            y = bottom + px(4);
+            continue;
+        }
+        if id == "tile.save" && items.peek().is_some_and(|(key, _)| *key == "tile.cancel") {
+            let middle = left + width / 2;
+            let bottom = y + px(56);
+            bounds.push(IRect::new(middle, y, right, bottom));
+            bounds.push(IRect::new(left, y, middle, bottom));
+            items.next();
+            y = bottom + px(6);
+            continue;
+        }
         if matches!(id, "nav:back" | "undo") && items.peek().is_some_and(|(id, _)| *id == "save") {
             let slot = px(56).min(width / 3);
             // scenes.rs reserves the toolbar immediately before the body.
@@ -83,7 +124,7 @@ pub fn layout<'a>(
         }
         if kind == "settings-calibration" && items.peek().is_some_and(|(id, _)| *id == "clearance")
         {
-            let fit_width = px(104).min(width / 3);
+            let fit_width = px(geometry.clearance_width_dp).clamp(0, width / 3);
             let bottom = y + px(72);
             bounds.push(IRect::new(left, y, right - fit_width, bottom));
             bounds.push(IRect::new(right - fit_width, y, right, bottom));
@@ -111,6 +152,34 @@ pub fn layout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_recipe_places_clearance_tile_selectors_footer_and_section_gutters() {
+        let calibration = [("curve.graph", "settings-curve"),
+            ("calibration.press", "settings-calibration"), ("clearance", "edit")];
+        let tiles = [("tile.buffer.ONE_SHOT", "toggle"), ("tile.buffer.LOOPING", "toggle"),
+            ("tile.seconds", "edit"), ("tile.message", "text"), ("tile.save", "button"), ("tile.cancel", "button")];
+        let groups = [("restart.warning", "text"), ("tiles.title", "heading"), ("tile.create", "button"),
+            ("storage.title", "heading"), ("directory", "text")];
+        for (recipe, width, gutter) in [(Geometry::default(), 104, 16),
+            (Geometry { clearance_width_dp: 78, tile_gutter_dp: 24 }, 78, 24)] {
+            let (rows, _) = layout_with_geometry(calibration, 16, 464, 0, 1., recipe);
+            assert_eq!(rows[0].top, 0);
+            assert_eq!(rows[2].right - rows[2].left, width);
+            let (rows, bottom) = layout_with_geometry(tiles, 16, 344, 0, 1., recipe);
+            assert_eq!((rows[0].left, rows[0].top, rows[1].top, rows[1].right), (gutter, 8, 8, 360 - gutter));
+            assert_eq!(rows[0].right, rows[1].left);
+            assert!(rows[1].bottom < rows[2].top && rows[2].bottom < rows[3].top);
+            assert!(rows[3].bottom < rows[4].top);
+            assert_eq!(rows[4].top, rows[5].top);
+            assert_eq!(rows[5].right, rows[4].left);
+            assert_eq!(rows[4].bottom.max(rows[5].bottom) + 6, bottom);
+            let (rows, _) = layout_with_geometry(groups, 16, 344, 0, 1., recipe);
+            for (row, inset) in rows.iter().zip([16, gutter, gutter, 16, 16]) {
+                assert_eq!((row.left, row.right), (inset, 360 - inset));
+            }
+        }
+    }
 
     #[test]
     fn graph_precedes_calibration_and_fit_controls() {

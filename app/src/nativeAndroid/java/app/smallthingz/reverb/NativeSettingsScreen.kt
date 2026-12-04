@@ -117,7 +117,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         }
         result.button("save", activity.getString(R.string.done),
             enabled = ready && dirty && !hasInvalid && o?.settingsCommitBlocked == false) {
-            o?.done(o.state.activation)
+            if (o != null && !invalidEditors(o)) o.done(o.state.activation)
         }
         if (o?.backHint != null || invalidBackHint) {
             result.text("back.hint", activity.getString(R.string.settings_back_discard_hint))
@@ -285,7 +285,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 } else null
                 edit("quick.duration", "Duration in seconds (1–$max)", durationText, editable, durationError) {
                     val seconds = it.toIntOrNull()
-                    remember("quick.duration", it, if (seconds != null && seconds in 1..max) seconds.toString() else value.quickSaveSeconds.toString())
+                    remember("quick.duration", it, if (seconds != null && seconds in 1..max) seconds.toString() else o.snapshot.quickSaveSeconds.toString())
                     if (seconds != null && seconds in 1..max && o.notificationEditRevision() != null) {
                         o.notificationSecondsChanged(seconds)
                         o.childInteractionChanged()

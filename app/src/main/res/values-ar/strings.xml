@@ -109,4 +109,8 @@
     <string name="restart_invitation_read_failed">تعذر التحقق من تذكير إذن الظهور فوق التطبيقات الأخرى</string>
     <string name="restart_invitation_save_failed">تعذر حفظ اختيارك لتذكير إذن الظهور فوق التطبيقات الأخرى</string>
     <string name="recording_playback_channel">تشغيل التسجيلات</string>
+    <string name="incidents_filter_date">التاريخ</string>
+    <string name="incidents_filter_all_dates">كل التواريخ</string>
+    <string name="incidents_filter_empty">لا توجد حوادث في هذا التاريخ.</string>
+    <string name="incident_menu_details">التفاصيل</string>
 </resources>

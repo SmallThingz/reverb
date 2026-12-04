@@ -159,7 +159,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     }
 
     fun cancelBack() {
-        if (moving && !entering && !committed) settle(1f)
+        if (moving && !entering && !committed && animator == null) settle(1f)
     }
 
     /** Called before the renderer switches pages, after the navigation owner accepts. */

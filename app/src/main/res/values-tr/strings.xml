@@ -105,4 +105,8 @@
     <string name="restart_invitation_read_failed">Otomatik başlatma izni hatırlatıcısı kontrol edilemedi</string>
     <string name="restart_invitation_save_failed">Otomatik başlatma izni hatırlatıcısı seçiminiz kaydedilemedi</string>
     <string name="recording_playback_channel">Kayıt oynatma</string>
+    <string name="incidents_filter_date">Tarih</string>
+    <string name="incidents_filter_all_dates">Tüm tarihler</string>
+    <string name="incidents_filter_empty">Bu tarihte olay yok.</string>
+    <string name="incident_menu_details">Ayrıntılar</string>
 </resources>

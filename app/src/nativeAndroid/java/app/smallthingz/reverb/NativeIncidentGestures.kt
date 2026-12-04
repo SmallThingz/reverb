@@ -1,69 +1,82 @@
 package app.smallthingz.reverb
 
 import android.annotation.SuppressLint
+import android.graphics.PointF
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import java.util.WeakHashMap
 
-/** Adds the context menu to genuine backend widgets. Their normal click, focus and scroll remain native. */
+/** Adds long-press actions to the backend widgets. Click, focus and scrolling stay with the widget. */
 internal object NativeIncidentGestures {
-    private val installed = WeakHashMap<View, Unit>()
+    // Keep the touch origin on equal rebind. A reused holder must wait for the old stream to end.
+    private class Contact(val id: String, var blocked: Boolean) {
+        var origin: PointF? = null
+    }
+    private val contacts = WeakHashMap<View, Contact>()
 
-    /** root is the mounted scene frame. Its optional title precedes the incident page items. */
+    /** The optional scene title precedes the controls for the published page. */
     @SuppressLint("ClickableViewAccessibility")
-    fun bind(root: ViewGroup, items: List<NativeItem>, onAction: (String, String) -> Unit) {
+    fun bind(
+        root: ViewGroup,
+        items: List<NativeItem>,
+        onMenuAnchor: (View, String, PointF?) -> Unit = { _, _, _ -> },
+        onAction: (String, String) -> Unit,
+    ) {
         val first = root.childCount - items.size
         check(first in 0..1) { "Incident controls no longer match the mounted page" }
         for ((index, item) in items.withIndex()) {
             val view = root.getChildAt(first + index)
-            uninstall(view)
-            if (!item.enabled) continue
             val topic = item.id.startsWith("group.")
-            if (!topic && !item.id.startsWith("row.")) continue
-            installed[view] = Unit
-            if (topic) {
-                view.setOnLongClickListener {
-                    if (view.isAttachedToWindow && view.parent === root) onAction(item.id, "context.select")
-                    true
-                }
+            if (!item.enabled || (!topic && !item.id.startsWith("row."))) {
+                uninstall(view)
                 continue
             }
-            var held = false
-            var x = 0f
-            var y = 0f
+            val previous = contacts[view]
+            val contact = if (previous != null && previous.id == item.id) previous else {
+                uninstall(view)
+                Contact(item.id, previous?.origin != null || previous?.blocked == true).also { contacts[view] = it }
+            }
             view.setOnTouchListener { _, event ->
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { held = true; x = event.x; y = event.y }
-                    MotionEvent.ACTION_MOVE -> if (held) { x = event.x; y = event.y }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> held = false
+                    MotionEvent.ACTION_DOWN -> {
+                        contact.blocked = false
+                        contact.origin = PointF(event.x, event.y)
+                    }
+                    MotionEvent.ACTION_MOVE -> contact.origin?.set(event.x, event.y)
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        contact.origin = null
+                        contact.blocked = true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        contact.origin = null
+                        contact.blocked = false
+                    }
                 }
                 false
             }
-            view.setOnCreateContextMenuListener { menu, _, _ ->
-                fun entry(label: String, command: String) {
-                    menu.add(label).setOnMenuItemClickListener { onAction(item.id, command); true }
-                }
-                entry(view.context.getString(R.string.incident_copy), "context.copy")
-                entry("Details", "context.details")
-                entry(view.context.getString(R.string.delete_recording), "context.delete")
-            }
             view.setOnLongClickListener {
-                if (!view.isAttachedToWindow || view.parent !== root) false
-                else if (held) view.showContextMenu(x, y) else view.showContextMenu()
+                if (!view.isAttachedToWindow || view.parent !== root || contacts[view] !== contact || contact.blocked) {
+                    return@setOnLongClickListener false
+                }
+                if (topic) onAction(item.id, "context.select")
+                else {
+                    onMenuAnchor(view, item.id, contact.origin?.let { PointF(it.x, it.y) })
+                    onAction(item.id, "context.open")
+                }
+                true
             }
         }
     }
 
-    /** Clear any reused scene children before publishing a different route. */
     fun clear(root: ViewGroup) {
         for (i in 0 until root.childCount) uninstall(root.getChildAt(i))
     }
 
     private fun uninstall(view: View) {
-        if (installed.remove(view) == null) return
+        if (contacts.remove(view) == null) return
+        view.cancelLongPress()
         view.setOnTouchListener(null)
-        view.setOnCreateContextMenuListener(null)
         view.setOnLongClickListener(null)
         view.isLongClickable = false
     }

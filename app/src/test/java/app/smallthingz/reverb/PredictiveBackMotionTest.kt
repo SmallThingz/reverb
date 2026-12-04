@@ -1,184 +1,199 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.animation.predictiveBackCommitDurationMillis
-
-import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import android.graphics.Color
+import android.view.MotionEvent
+import android.app.Application
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class PredictiveBackMotionTest {
-    @Test fun libraryToolbar_backBeforeTheFirstOpeningFrameKeepsTheHomeEndpointThroughCancellation() {
-        val motion = LibraryTopBarCloseMotion()
-        motion.progress(0f, true, false)
-        assertEquals(1f, motion.progress(0f, true, true), 0f)
-        assertEquals(.75f, motion.progress(.25f, true, true), .0001f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
+    private fun panel(width: Int = 1080, run: NativePanelFrames.() -> Unit) {
+        NativePanelFrames("library", width).use { it.run() }
     }
 
-    @Test fun libraryToolbar_partialOpeningHandsItsBackGlyphToPredictiveMotionWithoutASwap() {
-        val motion = LibraryTopBarCloseMotion()
-        assertEquals(0f, motion.progress(.3f, true, false), 0f)
-        assertEquals(0f, motion.progress(.3f, true, true), 0f)
-        assertEquals(.5f, motion.progress(.15f, true, true), .0001f)
-        assertEquals(0f, motion.progress(.3f, true, true), 0f)
-        assertEquals(0f, motion.progress(.8f, true, true), 0f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
+    @Test fun backBeforeFirstLibraryFrame_cancelsFromHome() = panel {
+        open()
+        begin()
+        checkPose(0f)
+        cancel()
+        seek(.25f)
+        settle()
+        checkPose(1f)
     }
 
-    @Test fun libraryToolbar_partialOpeningAcceptedCloseReopenAndPreviewShareTheHeldGlyph() {
-        val motion = LibraryTopBarCloseMotion()
-        assertEquals(0f, motion.progress(.4f, true, false), 0f)
-        motion.onNavigation(wasOpen = true, isOpen = false)
-        assertEquals(0f, motion.progress(.4f, false, false), 0f)
-        assertEquals(.5f, motion.progress(.2f, false, false), .0001f)
-        motion.onNavigation(wasOpen = false, isOpen = true)
-        assertEquals(.5f, motion.progress(.2f, true, false), .0001f)
-        assertEquals(.25f, motion.progress(.3f, true, false), .0001f)
-        assertEquals(.25f, motion.progress(.3f, true, true), .0001f)
-        assertEquals(.625f, motion.progress(.15f, true, true), .0001f)
-        assertEquals(1f, motion.progress(0f, true, true), 0f)
+    @Test fun partialOpening_predictiveReversalThenCancel() = panel {
+        open()
+        seek(.3f)
+        begin()
+        checkPose(.3f)
+        progress(.5f)
+        checkPose(.15f)
+        progress(0f)
+        checkPose(.3f)
+        cancel()
+        seek(.8f)
+        settle()
+        checkPose(1f)
     }
 
-    @Test fun libraryToolbar_previewCleanupDoesNotResetAnIntermediateGlyph() {
-        val motion = LibraryTopBarCloseMotion()
-        motion.progress(.4f, true, false)
-        motion.progress(.4f, true, true)
-        assertEquals(.5f, motion.progress(.2f, true, true), .0001f)
-        assertEquals(.5f, motion.progress(.2f, true, false), .0001f)
-        assertEquals(.25f, motion.progress(.3f, true, false), .0001f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
+    @Test fun partialAcceptedClose_reopenAndPreviewKeepPose() = panel {
+        open()
+        seek(.4f)
+        back()
+        checkPose(.4f)
+        seek(.2f)
+        open()
+        checkPose(.2f)
+        seek(.3f)
+        begin()
+        checkPose(.3f)
+        progress(.5f)
+        checkPose(.15f)
+        progress(1f)
+        checkPose(0f)
     }
 
-    @Test fun libraryToolbar_acceptedOrdinaryCloseMorphsToHomeAndRetiresItsLatch() {
-        val motion = LibraryTopBarCloseMotion()
-        motion.onNavigation(wasOpen = true, isOpen = false)
-        assertEquals(0f, motion.progress(1f, false, false), 0f)
-        assertEquals(.25f, motion.progress(.75f, false, false), 0f)
-        assertEquals(.75f, motion.progress(.25f, false, false), 0f)
-        assertEquals(1f, motion.progress(0f, false, false), 0f)
-        motion.onNavigation(wasOpen = false, isOpen = true)
-        assertEquals(0f, motion.progress(.25f, true, false), 0f)
+    @Test fun previewCleanup_keepsIntermediateFrame() = panel {
+        open()
+        seek(.4f)
+        begin()
+        progress(.5f)
+        checkPose(.2f)
+        cancel()
+        checkPose(.2f)
+        seek(.3f)
+        settle()
+        checkPose(1f)
     }
 
-    @Test fun libraryToolbar_interruptedCloseReopensAlongTheSameMorph() {
-        val motion = LibraryTopBarCloseMotion()
-        motion.onNavigation(wasOpen = true, isOpen = false)
-        assertEquals(.6f, motion.progress(.4f, false, false), .0001f)
-        motion.onNavigation(wasOpen = false, isOpen = true)
-        assertEquals(.6f, motion.progress(.4f, true, false), .0001f)
-        assertEquals(.2f, motion.progress(.8f, true, false), .0001f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
-        assertEquals(0f, motion.progress(.7f, true, false), 0f)
+    @Test fun ordinaryClose_retiresAtHome() = panel {
+        open()
+        settle()
+        back()
+        checkPose(1f)
+        seek(.75f)
+        seek(.25f)
+        settle()
+        checkPose(0f)
+        open()
+        seek(.25f)
     }
 
-    @Test fun libraryToolbar_initialAndCancelledOpeningNeverStartACloseMorph() {
-        val motion = LibraryTopBarCloseMotion()
-        assertEquals(0f, motion.progress(.2f, false, false), 0f)
-        assertEquals(0f, motion.progress(.6f, false, false), 0f)
-        assertEquals(0f, motion.progress(.3f, false, false), 0f)
-        assertEquals(0f, motion.progress(0f, false, false), 0f)
-        motion.onNavigation(wasOpen = false, isOpen = true)
-        assertEquals(0f, motion.progress(.4f, true, false), 0f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
+    @Test fun interruptedClose_reopensFromHeldFrame() = panel {
+        open()
+        settle()
+        back()
+        seek(.4f)
+        open()
+        checkPose(.4f)
+        seek(.8f)
+        settle()
+        checkPose(1f)
+        begin()
+        progress(.3f)
+        checkPose(.7f)
     }
 
-    @Test fun libraryToolbar_predictiveReversalAndCancellationKeepTheirExistingProgress() {
-        val motion = LibraryTopBarCloseMotion()
-        assertEquals(.7f, motion.progress(.3f, true, true), .0001f)
-        assertEquals(.2f, motion.progress(.8f, true, true), .0001f)
-        assertEquals(0f, motion.progress(1f, true, true), 0f)
-        assertEquals(0f, motion.progress(1f, true, false), 0f)
-        motion.onNavigation(wasOpen = true, isOpen = false)
-        assertEquals(1f, motion.progress(0f, false, true), 0f)
+    @Test fun cancelledOpening_remainsAtHomeBeforeAcceptedOpen() = panel {
+        val slop = android.view.ViewConfiguration.get(host.activity).scaledTouchSlop
+        val height = host.motion.height
+        host.motion.preview = { android.graphics.Picture().apply {
+            beginRecording(host.motion.width, height).drawColor(Color.RED)
+            endRecording()
+        } }
+        host.touch.one(MotionEvent.ACTION_DOWN, 20f, 900f)
+        for (p in listOf(.2f, .6f, .3f)) {
+            host.touch.one(MotionEvent.ACTION_MOVE, 20f, 900f - slop - p * height)
+            checkPose(p)
+        }
+        host.touch.one(MotionEvent.ACTION_CANCEL, 20f, 500f)
+        settle()
+        checkPose(0f)
+        open()
+        seek(.4f)
+        settle()
+        checkPose(1f)
     }
 
-    @Test
-    fun committedRelease_continuesToTerminalBeforeLogicalBack() = runBlocking {
-        val events = mutableListOf<String>()
-        var observedDuration = -1
-
-        continuePredictiveBackCommit(
-            currentProgress = 0.4f,
-            animateToEnd = { durationMillis ->
-                observedDuration = durationMillis
-                events += "animate"
-            },
-            onBack = { events += "back" },
-        )
-
-        assertEquals(listOf("animate", "back"), events)
-        assertEquals(132, observedDuration)
+    @Test fun predictiveReversal_cancelsAtOpenAndCommitsAtHome() = panel {
+        open()
+        settle()
+        begin()
+        for (p in listOf(.3f, .8f, 1f)) { progress(1f - p); checkPose(p) }
+        cancel()
+        checkPose(1f)
+        back()
+        settle()
+        checkPose(0f)
     }
 
-    @Test
-    fun commitContinuationDuration_scalesWithRemainingDistanceAndClamps() {
-        assertEquals(220, predictiveBackCommitDurationMillis(-1f))
-        assertEquals(220, predictiveBackCommitDurationMillis(0f))
-        assertEquals(110, predictiveBackCommitDurationMillis(0.5f))
-        assertEquals(22, predictiveBackCommitDurationMillis(0.9f))
-        assertEquals(0, predictiveBackCommitDurationMillis(1f))
-        assertEquals(0, predictiveBackCommitDurationMillis(2f))
+    @Test fun committedRelease_guardsRouteUntilTerminal() = panel {
+        open()
+        settle()
+        begin()
+        progress(.4f)
+        back()
+        checkPose(.6f)
+        assertEquals(132L, host.animator!!.duration)
+        assertEquals("home", host.routes.current)
+        assertTrue(host.motion.closingToHome)
+        settle()
+        assertFalse(host.motion.closingToHome)
+        checkPose(0f)
     }
 
-    @Test
-    fun retainedPanel_newForwardMotionClearsCompletedDismissal() {
-        val state = PredictiveBackMotionState().apply { commitCompleted = true }
-
-        state.beginForwardMotion()
-
-        assertFalse(state.commitCompleted)
+    @Test fun continuationDuration_scalesAndClamps() = panel {
+        for ((raw, duration) in listOf(-1f to 220L, 0f to 220L, .5f to 110L, .9f to 22L, 1f to 0L, 2f to 0L)) {
+            open()
+            settle()
+            begin()
+            progress(raw)
+            back()
+            assertEquals(duration, host.animator?.duration ?: 0L)
+            settle()
+            checkPose(0f)
+        }
     }
 
-    @Test
-    fun retainedPanel_predictiveCommitNeverFallsBackToOpenSettledState() {
-        assertEquals(
-            0f,
-            predictiveBackPanelOpenProgress(
-                settledProgress = 1f,
-                gestureActive = false,
-                gestureProgress = 1f,
-                commitCompleted = true,
-                surfaceVisible = false,
-            ),
-            0f,
-        )
-        assertEquals(
-            0.65f,
-            predictiveBackPanelOpenProgress(
-                settledProgress = 0.65f,
-                gestureActive = false,
-                gestureProgress = 1f,
-                commitCompleted = false,
-                surfaceVisible = false,
-            ),
-            0f,
-        )
-        assertEquals(
-            0.7f,
-            predictiveBackPanelOpenProgress(
-                settledProgress = 1f,
-                gestureActive = true,
-                gestureProgress = 0.3f,
-                commitCompleted = false,
-                surfaceVisible = true,
-            ),
-            0.0001f,
-        )
+    @Test fun forwardMotion_clearsCompletedDismissal() = panel {
+        open()
+        settle()
+        back()
+        settle()
+        open()
+        assertFalse(host.motion.closingToHome)
+        settle()
+        checkPose(1f)
     }
 
-    @Test
-    fun retainedPanel_commitMarkerDoesNotSuppressAVisibleReopen() {
-        val progress = predictiveBackPanelOpenProgress(
-            settledProgress = 0.4f,
-            gestureActive = false,
-            gestureProgress = 1f,
-            commitCompleted = true,
-            surfaceVisible = true,
-        )
+    @Test fun committedDismissal_neverFallsBackToOpen() = panel {
+        open()
+        settle()
+        begin()
+        progress(.3f)
+        checkPose(.7f)
+        back()
+        seek(.65f)
+        settle()
+        checkPose(0f)
+    }
 
-        assertEquals(0.4f, progress, 0f)
-        assertTrue(progress > 0f)
+    @Test fun completedDismissal_admitsVisibleReopen() = panel {
+        open()
+        settle()
+        begin()
+        progress(1f)
+        back()
+        open()
+        seek(.4f)
     }
 }

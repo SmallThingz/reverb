@@ -1,7 +1,15 @@
 package app.smallthingz.reverb
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.graphics.Outline
+import android.graphics.Rect
+import android.view.TouchDelegate
+import android.view.ViewOutlineProvider
 import android.content.Context
 import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
@@ -15,6 +23,7 @@ internal data class NativeConfirmationSheet(
     val actions: List<NativeItem>,
     val dismissId: String,
     val destructiveId: String? = null,
+    val animateDismiss: Boolean = false,
 ) {
     fun admits(id: String): Boolean = actions.any { it.id == id && it.enabled }
 }
@@ -22,6 +31,12 @@ internal data class NativeConfirmationSheet(
 /** Android routes an outside touch to cancel(). Ask the owner while this window still has focus. */
 @Keep
 internal class NativeConfirmationDialog(context: Context, theme: Int) : ComponentDialog(context, theme) {
+    var onFocusLost: (() -> Unit)? = null
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) onFocusLost?.invoke()
+    }
+    var requestAction: ((String) -> Unit)? = null
     var requestCancel: (() -> Unit)? = null
     override fun cancel() { requestCancel?.invoke() }
 }
@@ -34,6 +49,7 @@ internal class NativeConfirmationWindow(
 ) : AutoCloseable {
     private var dialog: NativeConfirmationDialog? = null
     private var current: NativeConfirmationSheet? = null
+    private var exit: ValueAnimator? = null
     private var mountedDark = false
     private var mountedWidth = 0
 
@@ -49,22 +65,13 @@ internal class NativeConfirmationWindow(
             if (dark) R.style.NativeConfirmationDark else R.style.NativeConfirmationLight,
             R.layout.native_confirmation_sheet, width, R.id.confirm_title, sheet.title,
             R.id.confirm_message, sheet.message)
-        dialog = window
-        current = sheet
-        mountedDark = dark
-        mountedWidth = width
-        var dispatching = false
-        fun select(id: String) {
-            val decor = window.window?.decorView ?: return
-            if (dispatching || dialog !== window || current !== sheet || !sheet.admits(id) ||
-                !window.isShowing || !decor.isAttachedToWindow || !decor.isShown ||
-                decor.windowVisibility != View.VISIBLE || !decor.hasWindowFocus() ||
-                !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-            dispatching = true
-            try {
-                if (dispatch(id) && dialog === window) close()
-            } finally {
-                dispatching = false
+        val surface = requireNotNull(window.findViewById<View>(R.id.confirm_surface))
+        surface.background = ReverbMaterialBinding.windowEdge(surface, dark, false)
+        val radius = 28f * density
+        surface.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                // Extend the rounded rectangle below the window to keep its bottom edge square.
+                outline.setRoundRect(0, 0, view.width, view.height + kotlin.math.ceil(radius).toInt(), radius)
             }
         }
         sheet.actions.forEachIndexed { index, item ->
@@ -76,14 +83,102 @@ internal class NativeConfirmationWindow(
             }
             addAction(window, R.id.confirm_actions, item.label, item.enabled,
                 destructive, icon,
-                index == sheet.actions.lastIndex, dark, density, View.OnClickListener { select(item.id) })
+                index == sheet.actions.lastIndex, dark, density, View.OnClickListener { window.requestAction?.invoke(item.id) })
         }
         layoutActions(window, R.id.confirm_actions, (width - 2 * (24 * density).roundToInt()).coerceAtLeast(1),
             density, activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL)
+        mountedDark = dark
+        mountedWidth = width
+        showMounted(sheet, window)
+    }
+
+    /** Native mounting supplies one platform button for each action in model order. */
+    internal fun showMounted(sheet: NativeConfirmationSheet, window: NativeConfirmationDialog) {
+        dialog = window
+        current = sheet
+        val footer = requireNotNull(window.findViewById<ViewGroup>(R.id.confirm_actions))
+        check(footer.childCount == sheet.actions.size)
+        val decor = requireNotNull(window.window).decorView
+        fun live(id: String) = dialog === window && current === sheet && sheet.admits(id) &&
+            window.isShowing && decor.isAttachedToWindow && decor.isShown &&
+            decor.windowVisibility == View.VISIBLE && decor.hasWindowFocus() &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        var dispatching = false
+        fun deliver(id: String) {
+            if (dispatching || !live(id)) return
+            dispatching = true
+            try {
+                if (dispatch(id) && dialog === window) close()
+            } finally {
+                dispatching = false
+            }
+        }
+
+        lateinit var enableActions: () -> Unit
+        fun select(id: String) {
+            if (dispatching || exit != null || !live(id)) return
+            if (!sheet.animateDismiss || id != sheet.dismissId) {
+                deliver(id)
+                return
+            }
+            retireActions(window)
+            val animation = ValueAnimator.ofFloat(0f, 1f)
+            exit = animation
+            animation.duration = 180
+            animation.addUpdateListener {
+                decor.translationY = decor.height * (it.animatedValue as Float)
+            }
+            animation.addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (exit !== animation) return
+                    try {
+                        deliver(id)
+                    } finally {
+                        if (dialog === window) {
+                            exit = null
+                            decor.translationY = 0f
+                            enableActions()
+                        }
+                    }
+                }
+            })
+            animation.start()
+        }
+        window.requestAction = ::select
+        enableActions = {
+            sheet.actions.forEachIndexed { index, item ->
+                footer.getChildAt(index).apply {
+                    isEnabled = item.enabled
+                    if (item.enabled) setOnClickListener { select(item.id) }
+                    else setOnClickListener(null)
+                    isClickable = item.enabled
+                }
+            }
+        }
+        enableActions()
+        window.onFocusLost = {
+            exit?.let { animation ->
+                exit = null
+                animation.removeAllListeners()
+                animation.cancel()
+                decor.translationY = 0f
+                enableActions()
+            }
+        }
         val dismissible = sheet.admits(sheet.dismissId)
         window.setCancelable(dismissible)
         window.findViewById<View>(R.id.confirm_handle)?.apply {
             isEnabled = dismissible
+            val container = parent as ViewGroup
+            addOnLayoutChangeListener { handle, _, _, _, _, _, _, _, _ ->
+                val hit = Rect()
+                handle.getHitRect(hit)
+                val minimum = (48 * resources.displayMetrics.density).roundToInt()
+                val extra = (minimum - hit.height()).coerceAtLeast(0)
+                hit.top -= extra / 2
+                hit.bottom += extra - extra / 2
+                container.touchDelegate = TouchDelegate(hit, handle)
+            }
             setOnClickListener { if (dismissible) window.cancel() }
         }
         window.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
@@ -93,10 +188,28 @@ internal class NativeConfirmationWindow(
         window.show()
     }
 
+    private fun retireActions(window: NativeConfirmationDialog) {
+        val footer = window.findViewById<ViewGroup>(R.id.confirm_actions) ?: return
+        for (i in 0 until footer.childCount) footer.getChildAt(i).apply {
+            setOnClickListener(null)
+            isEnabled = false
+            isClickable = false
+        }
+    }
+
     override fun close() {
         val previous = dialog
         dialog = null
         current = null
+        exit?.apply {
+            removeAllListeners()
+            removeAllUpdateListeners()
+            cancel()
+        }
+        exit = null
+        previous?.let(::retireActions)
+        previous?.onFocusLost = null
+        previous?.requestAction = null
         previous?.requestCancel = null
         previous?.dismiss()
     }

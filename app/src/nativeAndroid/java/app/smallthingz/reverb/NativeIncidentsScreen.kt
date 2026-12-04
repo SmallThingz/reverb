@@ -31,6 +31,8 @@ internal class NativeIncidentsScreen(
     private var choosingDay = false
     private var openedRow: String? = null
     private var deleting: List<RecordingIncident>? = null
+    private var menuTarget: IncidentPresentation? = null
+    private var publishedMenu: NativeAnchoredMenuModel? = null
 
     override fun start() {
         active = true
@@ -42,6 +44,7 @@ internal class NativeIncidentsScreen(
                     if (state.canMutate) {
                         selection.reconcile(state.history.rows, dayFilter)
                         if (state.history.rows.none { it.key == openedRow }) openedRow = null
+                        menuTarget?.let { if (resolveMenuRow(it) == null) closeMenu() }
                     }
                     if (active) { updateTimer(); host.invalidate() }
                 }
@@ -101,13 +104,16 @@ internal class NativeIncidentsScreen(
             val filteredDay = dayFilter
             if (days.size > 1 || filteredDay != null || choosingDay) {
                 val selectedDate = days.find { it.epochDay == filteredDay }?.label
-                button("filter.day", "Date", selectedDate ?: if (filteredDay == null) "All dates" else
-                    java.time.LocalDate.ofEpochDay(filteredDay).toString()) {
+                val allDates = context.getString(R.string.incidents_filter_all_dates)
+                val filterLabel = selectedDate ?: filteredDay?.let {
+                    incidentDayFormatter(context.resources.configuration.locales[0]).format(java.time.LocalDate.ofEpochDay(it))
+                } ?: allDates
+                button("filter.day", context.getString(R.string.incidents_filter_date), filterLabel) {
                     if (!choosingDay) viewport.stop(host)
                     choosingDay = !choosingDay
                 }
                 if (choosingDay) {
-                    button("filter.all", "All dates") { filterByDay(null) }
+                    button("filter.all", allDates) { filterByDay(null) }
                     for (day in days) button("filter.day.${day.epochDay}", day.label) {
                         filterByDay(day.epochDay)
                     }
@@ -165,16 +171,15 @@ internal class NativeIncidentsScreen(
                         interactive(NativeItem("row.$key", label, row.processLabel, "toggle",
                             checked = if (selecting) key in selection else row.incident.acknowledged)) { command ->
                             when (command) {
-                                "context.copy" -> copy(row)
-                                "context.delete" -> controller.delete(row.incident)
-                                "context.details" -> openedRow = key
-                                else -> if (controller.state.canMutate) {
+                                "context.open" -> menuTarget = resolveMenuRow(row)
+                                "", "true", "false" -> if (controller.state.canMutate) {
                                     if (selecting) {
                                         selection.toggle(row)
                                         selection.reconcile(controller.state.history.rows, dayFilter)
                                     }
                                     else controller.toggleAcknowledged(row.incident)
                                 } else openedRow = key
+                                else -> Unit
                             }
                         }
                         if (openedRow != key) continue
@@ -190,7 +195,7 @@ internal class NativeIncidentsScreen(
                 }
             }
             if (filteredDay != null && days.none { it.epochDay == filteredDay } && ready)
-                text("filter.empty", "No incidents on this date.")
+                text("filter.empty", context.getString(R.string.incidents_filter_empty))
         }
         deleting?.let { targets ->
             result.incidentDeleteConfirmation(context, targets.size, true, state.canMutate, onCancel = { deleting = null }) {
@@ -207,7 +212,29 @@ internal class NativeIncidentsScreen(
             val rows = page.items.map { it.id }.filter { it.startsWith("day.") || it.startsWith("group.") || it.startsWith("row.") }
             viewport.bind(rows, host)
         }
-        return page
+        val menuRow = menuTarget?.let(::resolveMenuRow)
+        if (menuRow == null) closeMenu()
+        publishedMenu = menuRow?.let {
+            NativeAnchoredMenuModel("row.${it.key}", listOf(
+                NativeItem("context.copy", context.getString(R.string.incident_copy)),
+                NativeItem("context.details", context.getString(R.string.incident_menu_details)),
+                NativeItem("context.delete", context.getString(R.string.delete_recording), enabled = state.canMutate),
+            ), dismissId = "context.dismiss")
+        }
+        return page.copy(anchoredMenu = publishedMenu)
+    }
+
+    private fun resolveMenuRow(target: IncidentPresentation): IncidentPresentation? {
+        if (!active || !host.isCurrentRoute || choosingDay || deleting != null) return null
+        return controller.state.history.rows.singleOrNull {
+            it.key == target.key && it.epochDay == target.epochDay && (dayFilter == null || it.epochDay == dayFilter) &&
+                recordingIncidentReferenceMatches(it.incident, target.incident)
+        }
+    }
+
+    private fun closeMenu() {
+        menuTarget = null
+        publishedMenu = null
     }
 
     private fun details(row: IncidentPresentation, elapsed: Long): String = buildList {
@@ -225,14 +252,34 @@ internal class NativeIncidentsScreen(
     }
 
     override fun action(id: String, value: String) {
-        if (active) { form?.action(id, value); host.invalidate() }
+        if (!active || !host.isCurrentRoute) return
+        val target = menuTarget
+        if (target == null) {
+            form?.action(id, value)
+        } else {
+            val menu = publishedMenu ?: return
+            if (id == menu.dismissId) {
+                closeMenu()
+            } else {
+                if (menu.actions.none { it.id == id && it.enabled }) return
+                val current = resolveMenuRow(target)
+                closeMenu()
+                if (current != null) when (id) {
+                    "context.copy" -> copy(current)
+                    "context.details" -> openedRow = current.key
+                    "context.delete" -> if (controller.state.canMutate) controller.delete(current.incident)
+                }
+            }
+        }
+        host.invalidate()
     }
 
     override val previewsRouteBack: Boolean
-        get() = deleting == null && !selecting && openedRow == null && !choosingDay && dayFilter == null
+        get() = menuTarget == null && deleting == null && !selecting && openedRow == null && !choosingDay && dayFilter == null
 
     override fun back(): Boolean {
         when {
+            menuTarget != null -> closeMenu()
             deleting != null -> deleting = null
             selecting -> { selecting = false; selection.clear() }
             openedRow != null -> openedRow = null
@@ -247,6 +294,7 @@ internal class NativeIncidentsScreen(
     override fun stop() {
         if (!active) return
         viewport.stop(host)
+        closeMenu()
         active = false
         form = null
         updateTimer()

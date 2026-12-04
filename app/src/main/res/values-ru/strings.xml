@@ -107,4 +107,8 @@
     <string name="restart_invitation_read_failed">Не удалось проверить напоминание о разрешении для автозапуска</string>
     <string name="restart_invitation_save_failed">Не удалось сохранить ваш выбор для напоминания о разрешении для автозапуска</string>
     <string name="recording_playback_channel">Воспроизведение записей</string>
+    <string name="incidents_filter_date">Дата</string>
+    <string name="incidents_filter_all_dates">Все даты</string>
+    <string name="incidents_filter_empty">В этот день инцидентов не было.</string>
+    <string name="incident_menu_details">Подробности</string>
 </resources>

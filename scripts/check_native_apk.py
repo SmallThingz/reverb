@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Reverb's production sources and the contents of a final universal Android APK."""
 import argparse
+import hashlib
 from collections import Counter
 from io import BytesIO
 import json
@@ -30,7 +31,7 @@ ABIS = {'armeabi-v7a': (1, 40), 'arm64-v8a': (2, 183), 'x86': (1, 3),
         'x86_64': (2, 62), 'riscv64': (2, 243)}
 WINDOW_METHODS = {
     'nativeOpen': '(' + 'Landroid/widget/FrameLayout;' * 3 + 'Ljava/lang/ClassLoader;)J',
-    'nativePresent': '(J[BIIFZZF)[I',
+    'nativePresent': '(J[BIIFZZFII)[I',
     'nativeClose': '(J)V',
 }
 
@@ -58,7 +59,12 @@ RENDERER_LIB = 'libreverb_ui.so'
 MOVE_LIB = 'libreverb_file_move.so'
 SURFACE_LIB = 'libsmallthingz_ui_jni.so'
 
+ANCHORED_MENU = APP + 'NativeAnchoredMenu;'
+TYPOGRAPHY = APP + 'nativeui/ReverbAndroidTypography;'
+
 EXPORTED = {
+    ANCHORED_MENU: {'mountAction': f'(Landroid/widget/LinearLayout;{STRING}Z{CLICK}){BUTTON}'},
+    TYPOGRAPHY: {'convert': '(FFFZ)F'},
     WINDOW: WINDOW_METHODS,
     DROPDOWN: {'mountedRows': '(IFII)J'},
     SURFACE: {'colorNative': '(ZI)I', 'grainNative': '(I[I)I', 'pageInk': '(III)J'},
@@ -104,7 +110,7 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
@@ -116,6 +122,9 @@ FIND_CLASSES = {DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRa
 
 CAPTURE = '55e14998'
 STATIC_SHIM_CAPTURE = '65db9dcc'
+LINKED_SHIM_CAPTURE = 'bde0eb48d8fdd340a6f640eb9993c48e554ea2b0'
+LINKED_SHIM_TREE = 'bbc1e808e7b118e9aa106950ec7220231c8e13a7'
+LINKED_CONTRACTS = ('current', LINKED_SHIM_CAPTURE, LINKED_SHIM_CAPTURE[:8])
 SURFACE_C_API = {'stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink'}
 SURFACE_JNI_PREFIX = 'Java_org_smallthingz_ui_NativeSurfaceMaterial_'
 BLOB = APP + 'nativeui/NativeMeasuredBlob;'
@@ -124,12 +133,17 @@ BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
+    exported = EXPORTED.copy()
+    del exported[TYPOGRAPHY]
+    del exported[ANCHORED_MENU]
+    exported[WINDOW] = WINDOW_METHODS | {'nativePresent': '(J[BIIFZZF)[I'}
+    if contract in LINKED_CONTRACTS:
+        return exported, MANAGED
     captured_managed = MANAGED | {SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'}}
     if contract == STATIC_SHIM_CAPTURE:
-        return EXPORTED, captured_managed
+        return exported, captured_managed
     require(contract == CAPTURE, f'unknown JNI contract {contract}')
     # Keep the capture's class set as well as its original method shapes.
-    exported = EXPORTED.copy()
     del exported[DROPDOWN]
     del exported[SURFACE]
     exported[BLOB] = {'shape': '(FZF[F[F)V'}
@@ -301,7 +315,7 @@ def check_dex(blocks, contract='current'):
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
         window_calls.update(call.findall(body))
     require(any(name == '<init>' for name, _ in window_calls), 'missing invocation of native window constructor')
-    for name, signature in WINDOW_METHODS.items():
+    for name, signature in exported[WINDOW].items():
         require((name, signature) in window_calls, f'missing invocation of {WINDOW}.{name}')
     require(APP + 'MainActivity;' in classes, 'missing MainActivity DEX definition')
     registered = {owner: {name: sig} for owner, (_, name, sig) in BRIDGES.items()}
@@ -312,6 +326,9 @@ def check_dex(blocks, contract='current'):
                 match = re.search(r"name\s*: '" + re.escape(name) + r"'\s+type\s*: '" + re.escape(sig)
                                   + r"'\s+access\s*: 0x[0-9a-fA-F]+ \(([^)]*)\)", classes[owner])
                 flags = match[1].split() if match else ()
+                if owner == ANCHORED_MENU:
+                    require('PRIVATE' in flags and 'FINAL' in flags,
+                            f'{owner} missing private final instance native {name}{sig}')
                 static = (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
@@ -474,7 +491,9 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
         for abi in ABIS:
             for library in required:
                 require(f'lib/{abi}/{library}' in libraries, f'missing lib/{abi}/{library}')
-        paired = contract == 'current'
+        paired = contract in LINKED_CONTRACTS
+        named_capture = paired and contract != 'current'
+        fingerprints = {}
         if paired:
             require(reference_libs is not None, 'paired successor requires --reference-libs for every packaged library')
             require(all(not name.endswith('.so') or name in libraries for name in names),
@@ -486,9 +505,12 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
             selected = sorted(name[len(prefix):] for name in libraries if name.startswith(prefix)) if paired else required
             for library in selected:
                 path = Path(scratch) / library
-                path.write_bytes(archive.read(prefix + library))
+                data = archive.read(prefix + library)
+                path.write_bytes(data)
                 if reference_libs is not None:
                     check_reference(path, reference_libs, abi)
+                if named_capture:
+                    fingerprints.setdefault(abi, {})[library] = hashlib.sha256(data).hexdigest()
                 report = None
                 if paired:
                     report = run('readelf', '--wide', '--dynamic', '--dyn-syms', path)
@@ -519,6 +541,10 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
                     errors.seek(0)
                     require(status == 0, f'{name}: {errors.read().decode(errors="replace").strip()}')
         check_dex(dumps(), contract)
+        if named_capture:
+            for abi, libraries in fingerprints.items():
+                print(json.dumps(dict(contract=LINKED_SHIM_CAPTURE, tree=LINKED_SHIM_TREE,
+                                      abi=abi, matched_stripped_sha256=libraries), sort_keys=True))
 
 
 def main():
@@ -527,7 +553,7 @@ def main():
     parser.add_argument('--source-only', action='store_true')
     parser.add_argument('--receipts', type=Path, help='qualification runner compiler and dependency receipt directory')
     parser.add_argument('--variant', choices=('debug', 'release'), default='release')
-    parser.add_argument('--jni-contract', choices=('current', STATIC_SHIM_CAPTURE, CAPTURE), default='current',
+    parser.add_argument('--jni-contract', choices=(*LINKED_CONTRACTS, STATIC_SHIM_CAPTURE, CAPTURE), default='current',
                         help='exact DEX and ELF lookup contract of the candidate (default: current sources)')
     parser.add_argument('--reference-libs', type=Path, metavar='DIR',
                         help='trusted stripped DIR/<abi>/*.so; required for the paired successor')

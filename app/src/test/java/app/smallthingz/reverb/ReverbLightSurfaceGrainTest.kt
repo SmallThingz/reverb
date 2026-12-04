@@ -2,92 +2,61 @@ package app.smallthingz.reverb
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.ShapeDrawable
 import android.view.View
-import android.view.ViewGroup
-import android.app.Activity
-import org.robolectric.Robolectric
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.annotation.LooperMode
-import smallthingz.ui.components.*
-import smallthingz.ui.graphics.NoiseDrawable
-import smallthingz.ui.graphics.NoiseTexture
-import smallthingz.ui.reverb.*
 
-/** Production Reverb recipes, including initial Light creation and retained theme round trips. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@LooperMode(LooperMode.Mode.PAUSED)
 class ReverbLightSurfaceGrainTest {
-    @Test fun aboutAndSheetUseSharedModalRecipesWithLightGrain() {
-        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        val context = activity.get()
-        val light = ReverbDesign.theme(context, false)
-        val dark = ReverbDesign.theme(context, true)
-        val details = ReverbAboutDetails("Reverb", "1.0", "GitHub", "Repository", "Unavailable")
-        val anchor = View(context).also { context.setContentView(it) }
-        val dialog = ReverbAboutDialog(anchor, light, details, openRepository = { false }, onDismiss = {})
-        val about = ReverbAboutDialog::class.java.getDeclaredField("content").let {
-            it.isAccessible = true; it.get(dialog) as View
-        }
+    @Test fun backdropLayersPreserveExactPaintCoverageAndPixelsThroughThemeRoundTrip() {
+        val tile = Bitmap.createBitmap(intArrayOf(0x11000000, 0x11ffffff, 0x05000000, 0x05ffffff),
+            2, 2, Bitmap.Config.ARGB_8888)
+        val actual = Bitmap.createBitmap(32, 16, Bitmap.Config.ARGB_8888)
+        val oracle = Bitmap.createBitmap(actual.width, actual.height, Bitmap.Config.ARGB_8888)
+        val panel = View(RuntimeEnvironment.getApplication())
+        var light: IntArray? = null
         try {
-            awaitTexture()
-            val panel = descendants(about).filterIsInstance<NativeFloatingPanelSurface>().single()
-            val clip = panel.clipHost
-            val shader = NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND)
-            var firstLight: IntArray? = null
-            for ((index, theme) in listOf(light, dark, light).withIndex()) {
-                if (index > 0) dialog.bind(theme, details, {})
-                assertSame(panel, descendants(about).filterIsInstance<NativeFloatingPanelSurface>().single())
-                assertSame(clip, panel.clipHost)
-                val sheet = reverbActionSheetStyle(theme)
-                assertEquals(NativeUiAppearance.Default.modals.actionSheetStyle(
-                    theme.density, theme.fontResolver, theme.palette), sheet)
-                assertNotNull("Light and Dark sheets retain their grain seed", sheet.recipe.grainSeed)
-                // Both modals use backdrop grain: subdued in Light and full in AMOLED.
-                val expectedBackdropGrain = if (index == 1) 1f else .22f
-                assertEquals(expectedBackdropGrain, sheet.recipe.grainIntensity, 0f)
-                assertEquals(2f, sheet.recipe.handleHeightDp, 0f)
-                assertEquals(16f, sheet.recipe.handleVerticalPaddingDp, 0f)
-                assertEquals(theme.palette.background, sheet.palette.surfaceContainerLow)
-                assertEquals(ReverbDesign.modalSurface(theme.palette), sheet.palette.surfaceContainerLow)
-                val floating = NativeFloatingPanelRecipe()
-                val fill = floating.surfaceColor(theme.palette)
-                val expected = NoiseDrawable(fill, floating.grainSeed).apply {
-                    setNoiseIntensity(expectedBackdropGrain)
-                }.paintedTextSurface
-                assertEquals("Panel samples the grain for foreground contrast", expected, panel.paintedTextSurface)
-                about.measure(exact(360), View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.AT_MOST))
-                about.layout(0, 0, about.measuredWidth, about.measuredHeight)
-                val bitmap = Bitmap.createBitmap(panel.width, panel.height, Bitmap.Config.ARGB_8888)
-                val patch = try {
-                    panel.draw(Canvas(bitmap))
-                    // Blank top strip excludes content, handle and rounded outer corners.
-                    IntArray((panel.width - 64) * 6) { offset -> bitmap.getPixel(32 + offset % (panel.width - 64), 2 + offset / (panel.width - 64)) }
-                } finally { bitmap.recycle() }
-                assertTrue("Actual panel grain is visible in theme step $index", patch.toSet().size > 1)
-                if (index == 0) firstLight = patch
-                if (index == 2) assertArrayEquals(firstLight!!, patch)
-                assertSame(shader, NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND))
+            for (dark in listOf(false, true, false)) {
+                val fill = if (dark) Color.BLACK else 0xfff6f6f6.toInt()
+                val alpha = if (dark) 255 else 56
+                val grain = ReverbMaterialBinding.grainLayer(tile, alpha, 0, 0) as ShapeDrawable
+                assertEquals(255, grain.alpha)
+                assertEquals(alpha, grain.paint.alpha)
+                assertTrue(grain.paint.isDither && grain.paint.isFilterBitmap)
+                panel.background = ReverbMaterialBinding(arrayOf<Drawable>(ColorDrawable(fill), grain), fill, 0, alpha, 1f)
+                panel.layout(0, 0, actual.width, actual.height)
+                panel.draw(Canvas(actual))
+                oracle.eraseColor(fill)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
+                paint.shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+                paint.alpha = alpha
+                Canvas(oracle).drawRect(0f, 0f, actual.width.toFloat(), actual.height.toFloat(), paint)
+                assertTrue(oracle.sameAs(actual))
+                val pixels = IntArray(actual.width * actual.height)
+                actual.getPixels(pixels, 0, actual.width, 0, 0, actual.width, actual.height)
+                assertTrue(pixels.toSet().size > 1)
+                if (light == null) light = pixels else if (!dark) assertArrayEquals(light, pixels)
             }
-        } finally { try { dialog.dismiss() } finally { activity.pause().stop().destroy() } }
-    }
-
-    private fun awaitTexture() {
-        NoiseTexture.prepare()
-        val deadline = HostTestDeadline(5_000)
-        while (NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND) == null && deadline.hasTimeLeft()) Thread.sleep(5)
-        assertNotNull(NoiseTexture.shader(NoiseDrawable.SEED_BACKGROUND))
-    }
-    private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
-    private fun descendants(view: View): List<View> = buildList {
-        add(view)
-        if (view is ViewGroup) for (index in 0 until view.childCount) addAll(descendants(view.getChildAt(index)))
+        } finally {
+            ReverbMaterialBinding.release(panel)
+            oracle.recycle()
+            actual.recycle()
+            tile.recycle()
+        }
     }
 }

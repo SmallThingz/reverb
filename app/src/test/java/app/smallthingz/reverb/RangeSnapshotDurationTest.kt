@@ -4,11 +4,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import android.app.Application
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
-class RangeSnapshotDurationTest {
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
+class RangeSnapshotDurationTest : HomeDurationFixture() {
     private val sampleRate = 48_000.0
     private val maximumFrames = 536_870_905L // WAV float stereo whole-frame payload limit.
     private val maximumSeconds = maximumFrames / sampleRate
+
+    private fun openStereoFloat(seconds: Double) = openRange(seconds, 48_000, ChannelMode.STEREO, PcmSampleFormat.PCM_FLOAT)
 
     @Test
     fun fullSnapshotAtPayloadLimit_usesExactSnapshotEnd() {
@@ -17,6 +26,15 @@ class RangeSnapshotDurationTest {
         val selected = rangeSelectionDurationExactSeconds(0f, renderedEnd, maximumSeconds)
         assertEquals(maximumSeconds, selected, 0.0)
         assertTrue(rangeExportSelectionWithinLimit(selected, maximumSeconds))
+        openStereoFloat(maximumSeconds)
+        var transfers = 0
+        callbacks.onDump = { pinned, start, end ->
+            transfers++
+            assertEquals(0f, start, 0f)
+            assertEquals(maximumSeconds, rangeSnapshotEndSeconds(pinned.durationSeconds, start, end), 0.0)
+        }
+        screen.action("range.submit", "")
+        assertEquals(1, transfers)
     }
 
     @Test
@@ -25,6 +43,10 @@ class RangeSnapshotDurationTest {
         val selected = rangeSelectionDurationExactSeconds(0f, available.toFloat(), available)
         assertEquals(available, selected, 0.0)
         assertFalse(rangeExportSelectionWithinLimit(selected, maximumSeconds))
+        openStereoFloat(available)
+        callbacks.onDump = { _, _, _ -> throw AssertionError("over-limit range transferred without confirmation") }
+        screen.action("range.submit", "")
+        assertTrue(screen.page().sheet?.actions?.any { it.id == "export.confirm" } == true)
     }
 
     @Test
@@ -72,20 +94,24 @@ class RangeSnapshotDurationTest {
     @Test
     fun wheelReachableMaximum_usesExactSnapshotEndInBothDirections() {
         val available = 536_879_999L / sampleRate
-        val values = RangeEditValues(0f, available.toFloat())
-        assertEquals(11_185f, values.endSeconds, 0f)
-        for (target in RangeEditTarget.entries) {
-            assertEquals(available, rangeSelectionDurationWheelLimitSeconds(
-                values, target, available.toFloat(), 50_000.0, available,
-            ), 0.0)
+        assertEquals(11_185f, available.toFloat(), 0f)
+        openRange(available)
+        for (editEnd in listOf(false, true)) {
+            select(editEnd, available / 2)
+            resize(50_000.0)
+            assertEquals(0.0, endpoint(false), 0.0)
+            assertEquals(available, endpoint(true), 0.0)
         }
     }
 
     @Test
     fun fullDurationAction_doesNotTrimRoundedEndpointWithinExactCap() {
-        val values = RangeEditValues(0f, maximumSeconds.toFloat())
-        for (target in RangeEditTarget.entries) {
-            assertEquals(values, boundRangeDurationActionValues(values, target, maximumSeconds, maximumSeconds))
+        openStereoFloat(maximumSeconds)
+        for (editEnd in listOf(false, true)) {
+            select(editEnd, maximumSeconds / 2)
+            resize(maximumSeconds)
+            assertEquals(0.0, endpoint(false), 0.0)
+            assertEquals(maximumSeconds, endpoint(true), 0.0)
         }
     }
 

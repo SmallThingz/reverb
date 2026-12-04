@@ -18,7 +18,7 @@ internal open class NativeLibraryPanelViewport(
     private var ownerId = -1
     private var toolbarId = -1
     private var ownerDownSent = false
-    private var crossed = false
+    private var draggingDown = false
     private var originY = 0f
     private var lastY = 0f
     private var distance = 0f
@@ -65,7 +65,7 @@ internal open class NativeLibraryPanelViewport(
                 originY = event.y
                 lastY = originY
                 distance = 0f
-                crossed = false
+                draggingDown = false
                 ownerDownSent = true
                 super.dispatchTouchEvent(event) // Stop any fling; an edge tap can still click a child.
                 return true
@@ -91,11 +91,19 @@ internal open class NativeLibraryPanelViewport(
                 val owner = event.findPointerIndex(ownerId)
                 if (owner >= 0) {
                     val y = event.getY(owner)
-                    if (!crossed && abs(y - originY) > slop) {
-                        crossed = true
+                    val travel = y - originY
+                    if (draggingDown) {
+                        distance = (distance + y - lastY).coerceAtLeast(0f)
+                    } else if (abs(travel) >= slop) {
                         cancelOwnerDown(event)
-                        distance = (y - originY - slop).coerceAtLeast(0f)
-                    } else if (crossed) distance = (distance + y - lastY).coerceAtLeast(0f)
+                        if (travel > slop) {
+                            draggingDown = true
+                            distance = travel - slop
+                        } else {
+                            // The click is canceled. A new downward crossing still owes slop.
+                            originY = y
+                        }
+                    }
                     lastY = y
                 }
                 forward(event, event.findPointerIndex(toolbarId), MotionEvent.ACTION_MOVE, toolbarDown)
@@ -119,7 +127,7 @@ internal open class NativeLibraryPanelViewport(
                         ownerId = event.getPointerId(next)
                         originY += event.getY(next) - lastY
                         lastY = event.getY(next)
-                    } else if (!canceled && crossed && distance >= 64f * density) {
+                    } else if (!canceled && draggingDown && distance >= 64f * density) {
                         forward(event, event.findPointerIndex(toolbarId), MotionEvent.ACTION_CANCEL, toolbarDown)
                         toolbarId = -1
                         dismiss()

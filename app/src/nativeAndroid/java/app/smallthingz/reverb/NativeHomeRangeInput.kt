@@ -1,0 +1,272 @@
+package app.smallthingz.reverb
+
+import android.annotation.SuppressLint
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
+import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlin.math.abs
+import kotlin.math.min
+
+/** Endpoint editing on the actual Rust-backed view. Touch previews are local until pointer-up. */
+@SuppressLint("ClickableViewAccessibility")
+internal class NativeHomeRangeInput(
+    private val view: View,
+    private val duration: Double,
+    private val admitted: () -> Boolean,
+    private val begin: () -> Unit,
+    private val preview: (Double, Float) -> Unit,
+    private val endGesture: () -> Unit,
+    private val paintRange: (Double, Double) -> Unit,
+    private val commit: (Double, Double) -> Unit,
+) : AutoCloseable {
+    var start = 0.0
+        private set
+    var end = duration
+        private set
+    private var startActive = true
+    private val gap = homeRangeMinimumSeconds(duration)
+    private val density = view.resources.displayMetrics.density
+    private val slop = ViewConfiguration.get(view.context).scaledTouchSlop
+    private var pointer = -1
+    private var dragging = false
+    private var downX = 0f
+    private var downY = 0f
+    private var originalStart = start
+    private var originalEnd = end
+    private var lastTime = 0L
+    private var lastPosition = 0.0
+    private val active get() = if (startActive) start else end
+    private val label get() = if (startActive) R.string.range_start_accessibility else R.string.range_end_accessibility
+    private val otherLabel get() = if (startActive) R.string.range_end_accessibility else R.string.range_start_accessibility
+    private val marks = object : Drawable() {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun draw(canvas: Canvas) {
+            val w = bounds.width().toFloat()
+            val h = bounds.height().toFloat()
+            if (w < 2 || h < 2) return
+            fun marker(seconds: Double, selected: Boolean) {
+                val r = min((if (selected) 5 else 3) * density, min(w, h) / 4)
+                val x = (seconds / duration * w).toFloat().coerceIn(r, w - r)
+                val y = if (selected) r else h - r
+                pen.color = Color.BLACK
+                pen.strokeWidth = 3 * density
+                canvas.drawLine(x, r, x, h - r, pen)
+                canvas.drawCircle(x, y, r, pen)
+                pen.color = Color.WHITE
+                pen.strokeWidth = density
+                canvas.drawLine(x, r, x, h - r, pen)
+                canvas.drawCircle(x, y, (r - density).coerceAtLeast(0f), pen)
+            }
+            marker(if (startActive) end else start, false)
+            marker(active, true)
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Drawable opacity") override fun getOpacity() = PixelFormat.TRANSLUCENT
+    }
+    private val resize = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        marks.setBounds(0, 0, view.width, view.height)
+    }
+
+    init {
+        view.isFocusable = true
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        view.overlay.add(marks)
+        view.addOnLayoutChangeListener(resize)
+        view.setOnClickListener { if (admitted()) select(!startActive) }
+        view.setOnTouchListener { _, event -> touch(event) }
+        view.setOnKeyListener { _, code, event -> key(code, event) }
+        view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = android.widget.SeekBar::class.java.name
+                info.contentDescription = view.context.getString(label)
+                info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
+                    0f, duration.toFloat(), active.toFloat())
+                info.isScrollable = true
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
+                    view.context.getString(otherLabel)))
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+            }
+            override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                if (!view.isEnabled || !admitted()) return false
+                return when (action) {
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> adjust(active + 1.0)
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> adjust(active - 1.0)
+                    android.R.id.accessibilityActionSetProgress -> {
+                        val name = AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE
+                        if (args == null || !args.containsKey(name)) false else adjust(args.getFloat(name).toDouble())
+                    }
+                    else -> super.performAccessibilityAction(host, action, args)
+                }
+            }
+        }
+    }
+
+    fun bind(lower: Double, upper: Double) {
+        if (!homeRangeEndpointsValid(duration, lower, upper)) return
+        if (pointer >= 0 && lower == originalStart && upper == originalEnd) return
+        if (lower == start && upper == end) return
+        cancel()
+        update(lower, upper)
+    }
+
+    private fun select(first: Boolean) {
+        if (first == startActive) return
+        cancel()
+        startActive = first
+        marks.invalidateSelf()
+        view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
+    }
+
+    private fun update(lower: Double, upper: Double) {
+        start = lower
+        end = upper
+        paintRange(lower, upper)
+        marks.invalidateSelf()
+    }
+
+    private fun move(value: Double): Boolean {
+        if (!value.isFinite()) return false
+        val first = start.toFloat()
+        val last = end.toFloat()
+        val coordinate = if (startActive) {
+            val upper = minOf(last - gap, Math.nextDown(last)).coerceAtLeast(0f)
+            value.toFloat().coerceIn(0f, upper)
+        } else {
+            val lower = maxOf(first + gap, Math.nextUp(first)).coerceAtMost(duration.toFloat())
+            value.toFloat().coerceIn(lower, duration.toFloat())
+        }
+        val bounded = if (coordinate == duration.toFloat()) duration else coordinate.toDouble()
+        val lower = if (startActive) bounded else start
+        val upper = if (startActive) end else bounded
+        if (bounded == active || !homeRangeEndpointsValid(duration, lower, upper)) return false
+        update(lower, upper)
+        return true
+    }
+
+    private fun adjust(value: Double): Boolean {
+        if (!value.isFinite() || !admitted()) return false
+        cancel()
+        begin()
+        if (admitted() && move(value)) {
+            commit(start, end)
+            view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
+        }
+        return true
+    }
+
+    private fun key(code: Int, event: KeyEvent): Boolean {
+        if (!view.isEnabled || !admitted() || !event.hasNoModifiers()) return false
+        when (code) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END,
+            KeyEvent.KEYCODE_SPACE -> Unit
+            else -> return false
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) when (code) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> adjust(active - 1.0)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> adjust(active + 1.0)
+            KeyEvent.KEYCODE_MOVE_HOME -> adjust(0.0)
+            KeyEvent.KEYCODE_MOVE_END -> adjust(duration)
+            KeyEvent.KEYCODE_SPACE -> if (event.repeatCount == 0) view.performClick()
+        }
+        return true
+    }
+
+    private fun position(x: Float) = (x / view.width).coerceIn(0f, 1f).toDouble() * duration
+
+    private fun touch(event: MotionEvent): Boolean {
+        if (!view.isEnabled || !admitted() || view.width <= 0 || event.flags and MotionEvent.FLAG_CANCELED != 0) {
+            cancel()
+            return true
+        }
+        val mouse = event.isFromSource(InputDevice.SOURCE_MOUSE)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cancel()
+                if (mouse && event.buttonState != MotionEvent.BUTTON_PRIMARY) return true
+                val x = event.x
+                val startDistance = abs(x - start / duration * view.width)
+                val endDistance = abs(x - end / duration * view.width)
+                if (min(startDistance, endDistance) <= 24 * density && startDistance != endDistance)
+                    select(startDistance < endDistance)
+                pointer = event.getPointerId(0)
+                downX = x
+                downY = event.y
+                originalStart = start
+                originalEnd = end
+                lastPosition = active
+                lastTime = event.eventTime
+                begin()
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                val i = event.findPointerIndex(pointer)
+                if (i < 0) return true
+                val x = event.getX(i)
+                val dx = abs(x - downX)
+                val dy = abs(event.getY(i) - downY)
+                if (!dragging && dy > slop && dy > dx ||
+                    mouse && event.actionMasked == MotionEvent.ACTION_MOVE && event.buttonState != MotionEvent.BUTTON_PRIMARY) {
+                    cancel()
+                    return true
+                }
+                if (!dragging && dx > slop) {
+                    dragging = true
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    move(position(x))
+                    val changed = start != originalStart || end != originalEnd
+                    finish()
+                    if (changed) commit(start, end)
+                    view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED)
+                } else if (dragging && move(position(x))) {
+                    val elapsed = (event.eventTime - lastTime).coerceAtLeast(1L)
+                    preview(active, ((active - lastPosition) * 1000 / elapsed).toFloat())
+                    lastTime = event.eventTime
+                    lastPosition = active
+                }
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE, MotionEvent.ACTION_POINTER_DOWN -> cancel()
+            MotionEvent.ACTION_POINTER_UP -> if (event.getPointerId(event.actionIndex) == pointer) cancel()
+        }
+        return true
+    }
+
+    private fun finish() {
+        pointer = -1
+        if (dragging) view.parent?.requestDisallowInterceptTouchEvent(false)
+        dragging = false
+        endGesture()
+    }
+
+    fun cancel() {
+        if (pointer < 0) return
+        if (start != originalStart || end != originalEnd) update(originalStart, originalEnd)
+        finish()
+    }
+
+    override fun close() {
+        cancel()
+        view.setOnTouchListener(null)
+        view.setOnKeyListener(null)
+        view.setOnClickListener(null)
+        view.accessibilityDelegate = null
+        view.removeOnLayoutChangeListener(resize)
+        view.overlay.remove(marks)
+    }
+}

@@ -258,4 +258,8 @@
     <string name="settings_audio_read_missing">Audio access needed</string>
     <string name="settings_manage_access">Manage</string>
     <string name="audio_read_access_body">Without all files access, open Permissions and allow audio or storage access to let Reverb find recordings. Renaming or deleting files may still need your approval.</string>
+    <string name="incidents_filter_date">Date</string>
+    <string name="incidents_filter_all_dates">All dates</string>
+    <string name="incidents_filter_empty">No incidents on this date.</string>
+    <string name="incident_menu_details">Details</string>
 </resources>

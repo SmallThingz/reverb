@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private val blobBinding by lazy { NativeBlobBinding(this) }
     private val incidentHistory by lazy(LazyThreadSafetyMode.NONE) { NativeIncidentHistory(this) }
     private lateinit var renderer: NativeReverbWindow
+    private var homeRangeBack: NativeHomeRangeBack? = null
     private lateinit var routes: NativeRouteStack
     private lateinit var theme: ThemePresentationOwner
     private val owners = mutableMapOf<String, NativeScreen>()
@@ -57,6 +58,7 @@ class MainActivity : ComponentActivity() {
             if (page != presented) {
                 renderer.present(routes.current, page)
                 presented = page
+                homeRangeBack?.refresh()
                 motion.presented()
             }
             updateFeedbackVisibility()
@@ -130,17 +132,34 @@ class MainActivity : ComponentActivity() {
         publishTheme()
         resultHost.restoreRegistrations()
         val backCallback = object : OnBackPressedCallback(true) {
+            private var trackingRange = false
+
             override fun handleOnBackStarted(backEvent: androidx.activity.BackEventCompat) {
+                trackingRange = !motion.moving && homeRangeBack?.start(backEvent.progress) == true
+                if (trackingRange) return
                 val route = routes.current.takeIf { started && presented != null && routes.snapshot().dropLast(1).lastOrNull() == "home" &&
                     owner().previewsRouteBack }
                 motion.startBack(route, backEvent.swipeEdge)
             }
             override fun handleOnBackProgressed(backEvent: androidx.activity.BackEventCompat) {
+                if (trackingRange) {
+                    homeRangeBack?.progress(backEvent.progress)
+                    return
+                }
                 if (owner().previewsRouteBack) motion.progressBack(backEvent.progress) else motion.cancelBack()
             }
-            override fun handleOnBackCancelled() = motion.cancelBack()
+            override fun handleOnBackCancelled() {
+                if (trackingRange) homeRangeBack?.cancel() else motion.cancelBack()
+                trackingRange = false
+            }
             override fun handleOnBackPressed() {
+                if (trackingRange) {
+                    trackingRange = false
+                    homeRangeBack?.pressed(tracked = true)
+                    return
+                }
                 if (motion.closingToHome) return
+                if (!motion.moving && homeRangeBack?.pressed() == true) return
                 if (owner().back()) {
                     motion.cancelBack()
                     requestRender()
@@ -251,7 +270,10 @@ class MainActivity : ComponentActivity() {
             "library" -> NativeLibraryScreen(host)
             "incidents" -> NativeIncidentsScreen(host, incidentHistory)
             "onboarding" -> NativeOnboardingScreen(host)
-            "home" -> NativeHomeScreen(host, blobBinding, incidentHistory)
+            "home" -> NativeHomeScreen(host, blobBinding, incidentHistory).also { home ->
+                homeRangeBack = NativeHomeRangeBack(root, renderer::mountedHomeRange,
+                    home::beginRangeBack, home::cancelRangeBack, home::commitRangeBack)
+            }
             "about" -> NativeAboutScreen(host)
             else -> error("Unknown native screen $name")
         }
@@ -297,6 +319,14 @@ class MainActivity : ComponentActivity() {
             if (!sheet.admits(id) || !renderer.consumeConfirmationAction(id)) return false
             // The next frame may publish another sheet over the same route.
             // A second tap must not reuse the just-dispatched confirmation.
+            presented = null
+            owner().action(id, value)
+            requestRender()
+            return true
+        }
+        page.anchoredMenu?.let { menu ->
+            if (id != menu.dismissId && menu.actions.none { it.id == id && it.enabled }) return false
+            if (!renderer.consumeAnchoredMenuAction(id)) return false
             presented = null
             owner().action(id, value)
             requestRender()
@@ -349,8 +379,10 @@ class MainActivity : ComponentActivity() {
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
 
     private fun updateFeedbackVisibility() {
-        feedbackVisible.value = started && !closed && ::routes.isInitialized &&
-            presented != null && !motion.moving && renderer.canShowFeedback
+        if (!::renderer.isInitialized) return
+        val suppressed = !started || closed || presented == null || motion.moving
+        renderer.setFeedbackSuppressed(suppressed)
+        feedbackVisible.value = !suppressed && renderer.canShowFeedback
     }
 
     private fun publishTheme() {
@@ -396,6 +428,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        homeRangeBack?.clear()
         motion.retire()
         started = false
         insetHost.setMaterialTheme(null)
@@ -411,7 +444,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus && ::motion.isInitialized) motion.retire()
+        if (!hasFocus && ::motion.isInitialized) {
+            homeRangeBack?.clear()
+            motion.retire()
+        }
         updateFeedbackVisibility()
         BootResumeActivity.mainVisibilityChanged(this)
     }
@@ -465,6 +501,7 @@ class MainActivity : ComponentActivity() {
             release { RecordingDeletionConsent.finish(this, token, false) }
         }
         mainHandler.removeCallbacksAndMessages(null)
+        release { homeRangeBack?.clear() }
         if (::resultHost.isInitialized) release(resultHost::close)
         owners.values.forEach { release(it::close) }
         if (::renderer.isInitialized) release(renderer::close)

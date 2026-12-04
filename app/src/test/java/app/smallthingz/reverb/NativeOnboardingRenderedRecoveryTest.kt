@@ -13,22 +13,19 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
-import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
-import android.view.Choreographer
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.TextView
+import org.robolectric.shadows.ShadowDialog
+import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.ComponentActivity
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContract
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.app.ActivityOptionsCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
-import app.smallthingz.reverb.nativeui.*
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -38,7 +35,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -63,13 +59,8 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowSystemClock
-import smallthingz.ui.components.NativeCircularProgress
-import smallthingz.ui.components.NativeMaterialButtonView
-import smallthingz.ui.components.NativeModalWindowRuntime
-import smallthingz.ui.platform.AndroidUiDispatcher
-import smallthingz.ui.text.view.ParagraphView
 
-/** Real app owner/content/pager/footer/feedback. Only platform/storage boundaries are supplied.
+/** Current onboarding and Home owners mounted in the production native window.
  * One Robolectric sandbox owns the real process Finish coordinator through its terminal success;
  * this fixture never resets or replaces that coordinator or any production admission state.
  */
@@ -101,96 +92,75 @@ class NativeOnboardingRenderedRecoveryTest {
         try {
             f.initialize()
             val failedRead = f.storage.armRead(IOException("onboarding controlled read"))
-            f.owner.attach()
+            f.start()
             f.await("initial durable read entered") { failedRead.entered.count == 0L }
             f.assertLoading()
             val retriedRead = f.storage.armRead()
             failedRead.release()
             f.awaitError("onboarding controlled read")
-            f.await("real hydration backoff reached the second read") { retriedRead.entered.count == 0L }
+            f.await("hydration retries the durable read") { retriedRead.entered.count == 0L }
             f.assertLoading()
-            assertFalse(f.storage.preferences.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+            assertFalse(f.shown())
             retriedRead.release()
             f.awaitPage(0)
-            f.awaitFeedbackRetired("onboarding controlled read")
-            f.assertFooterInsideWindow()
-
-            f.clickNext()
+            f.click(R.string.onboarding_continue)
             f.awaitPage(1)
-            f.assertFooterInsideWindow()
-            val original = checkNotNull(f.owner.snapshot.page)
-            assertTrue(original.oneShotEnabled && original.loopingEnabled)
-            val row = descendants(f.onboarding()).filterIsInstance<OnboardingBufferRow>().single { candidate ->
-                descendants(candidate).filterIsInstance<ParagraphView>().any {
-                    it.getText() == f.activity.getString(R.string.onboarding_one_shot_title)
-                }
-            }
-            row.requestRectangleOnScreen(Rect(0, 0, row.width, row.height), true)
-            f.await("buffer row is exposed by the real viewport") {
-                row.createAccessibilityNodeInfo()?.isVisibleToUser == true
-            }
-            assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            f.await("real buffer callback updates only the draft") { f.owner.snapshot.page?.oneShotEnabled == false }
+            val row = f.control(R.string.onboarding_one_shot_title)
+            assertTrue(row.createAccessibilityNodeInfo().isChecked)
+            assertTrue(f.control(R.string.onboarding_looping_title).createAccessibilityNodeInfo().isChecked)
+            f.click(R.string.onboarding_one_shot_title)
+            f.await("only the draft changes") { !f.control(R.string.onboarding_one_shot_title).createAccessibilityNodeInfo().isChecked }
             assertTrue(withContext(Dispatchers.IO) { getConfiguredBufferAvailability(f.storage).oneShotEnabled })
-            f.clickNext()
+            f.click(R.string.onboarding_continue)
             f.awaitPage(2)
-            // Back is the live footer callback, not an injected pager position.
-            assertTrue(f.back().performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            f.click(R.string.onboarding_back)
             f.awaitPage(1)
-            assertFalse(checkNotNull(f.owner.snapshot.page).oneShotEnabled)
-            f.clickNext()
+            assertFalse(f.control(R.string.onboarding_one_shot_title).createAccessibilityNodeInfo().isChecked)
+            f.click(R.string.onboarding_continue)
             f.awaitPage(2)
 
-            val oldScreen = f.onboarding()
-            val oldFinish = f.next()
+            val oldFinish = f.control(R.string.onboarding_get_started)
             val failedCommit = f.storage.armFinish(IOException("onboarding controlled commit"))
-            f.clickNext()
-            f.await("actual preferences commit entered") { failedCommit.entered.count == 0L }
-            f.await("Finish renders its pending state") { f.owner.snapshot.finishing && !oldFinish.isEnabled }
+            f.click(R.string.onboarding_get_started)
+            f.await("real commit pending") {
+                failedCommit.entered.count == 0L && !f.control(R.string.onboarding_get_started).isEnabled
+            }
+            assertEquals(OnboardingFinishState.RUNNING, processOnboardingFinish.state.value)
+            assertFalse(f.control(R.string.onboarding_back).isEnabled)
             assertFalse(oldFinish.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            assertFalse(f.back().performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            assertFalse(f.storage.preferences.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+            assertFalse(f.control(R.string.onboarding_back).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertEquals(2, f.screen.saveState().getInt("step"))
+            assertEquals(1, f.storage.finishAttempts.get())
+            assertFalse(f.shown())
             failedCommit.release()
             f.awaitError("onboarding controlled commit")
             f.awaitPage(2)
-            assertFalse(f.owner.snapshot.finishing)
-            assertSame(oldScreen, f.onboarding())
-            assertSame(oldFinish, f.next())
-            assertFalse(checkNotNull(f.owner.snapshot.page).oneShotEnabled)
-            assertFalse(f.storage.preferences.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+            assertSame(oldFinish, f.control(R.string.onboarding_get_started))
+            assertEquals(OnboardingFinishState.IDLE, processOnboardingFinish.state.value)
+            assertFalse(f.shown())
             assertTrue(withContext(Dispatchers.IO) { getConfiguredBufferAvailability(f.storage).oneShotEnabled })
             assertEquals(0, f.storage.successfulFinishes.get())
-            f.awaitFeedbackRetired("onboarding controlled commit")
-            f.assertFooterInsideWindow()
-
             val successfulCommit = f.storage.armFinish()
-            f.clickNext()
-            f.await("retry owns a second real commit") { successfulCommit.entered.count == 0L }
+            f.click(R.string.onboarding_get_started)
+            f.await("retry entered real commit") { successfulCommit.entered.count == 0L }
             assertEquals(2, f.storage.finishAttempts.get())
             successfulCommit.release()
-            // The mounted Home blob uses RuntimeShader, unsupported by Canvas(Bitmap).
-            // Keep the actual Home/window/settlement oracle; this is not a Home pixel test.
-            f.await("successful Finish mounts and settles the actual Main view", softwareDraw = false) {
-                f.homeMounted()
-            }
+            f.await("Home mounted") { f.homeMounted() }
             assertEquals(OnboardingFinishState.SUCCEEDED, processOnboardingFinish.state.value)
-            assertTrue(f.storage.preferences.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+            assertTrue(f.shown())
             assertFalse(withContext(Dispatchers.IO) { getConfiguredBufferAvailability(f.storage).oneShotEnabled })
             assertEquals(1, f.storage.successfulFinishes.get())
             assertEquals(1, f.storage.serviceActions.count { it == ReverbService.ACTION_APPLY_SETTINGS })
-            assertFalse(oldScreen.isAttachedToWindow)
-            assertTrue(descendants(f.content).none { it is NativeOnboardingScreenView })
+            assertFalse(oldFinish.isAttachedToWindow)
             val before = f.storage.preferences.all.toMap()
-            // A retired view may return a platform handled bit; the decisive oracle is no effect.
             oldFinish.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
             row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
             repeat(4) { f.frame() }
             assertEquals(2, f.storage.finishAttempts.get())
             assertEquals(1, f.storage.successfulFinishes.get())
             assertEquals(before, f.storage.preferences.all)
-            assertFalse(f.owner.snapshot.showingOnboarding)
-            assertEquals(0, f.unexpectedLaunches)
-            assertTrue("Actual Home remains mounted after retired actions", f.homeMounted())
+            assertTrue(f.homeMounted())
+            assertNull(shadowOf(f.activity).nextStartedActivityForResult)
         } catch (failure: Throwable) {
             primary = failure
             throw failure
@@ -203,7 +173,7 @@ class NativeOnboardingRenderedRecoveryTest {
         }
     }
 
-    private class IoGate(private val failure: IOException?) {
+    internal class IoGate(private val failure: IOException?) {
         val entered = CountDownLatch(1)
         private val released = CountDownLatch(1)
         fun cross() {
@@ -215,7 +185,7 @@ class NativeOnboardingRenderedRecoveryTest {
         fun release() = released.countDown()
     }
 
-    private class Storage(base: Context, val root: File) : ContextWrapper(base) {
+    internal class Storage(base: Context, val root: File) : ContextWrapper(base) {
         private val read = AtomicReference<IoGate?>()
         private val finish = AtomicReference<IoGate?>()
         private val gates = mutableListOf<IoGate>()
@@ -278,22 +248,45 @@ class NativeOnboardingRenderedRecoveryTest {
         }
     }
 
-    private class Fixture {
+    internal class Fixture {
         private lateinit var controller: ActivityController<OnboardingRecoveryHostActivity>
         val activity get() = controller.get()
         lateinit var storage: Storage
-        lateinit var owner: NativeOnboardingScreenOwner
-        lateinit var content: NativeActivityContentView
-        private lateinit var runtime: NativeModalWindowRuntime
-        private var dispatcherAtSetup = "uninitialized"
+        lateinit var screen: NativeOnboardingScreen
+        lateinit var content: FrameLayout
+        private lateinit var window: NativeReverbWindow
+        private lateinit var mounted: NativeScreen
+        private lateinit var blob: NativeBlobBinding
+        private var route = "onboarding"
+        private var closed = false
+        private val render = Runnable { if (!closed) window.present(route, mounted.page()) }
         private lateinit var lifecycleJob: Job
         private var ownsRoot = false
         private var oldOverlay: Boolean? = null
         private var power: PowerManager? = null
         private var oldBatteryExemption = false
         private val granted = mutableListOf<String>()
-        var unexpectedLaunches = 0
-            private set
+        private val host = object : NativeScreenHost {
+            override val activity get() = this@Fixture.activity
+            override fun invalidate() {
+                content.removeCallbacks(render)
+                if (!closed) content.post(render)
+            }
+            override fun navigate(route: String) {
+                check(route == "home" && this@Fixture.route == "onboarding")
+                mounted.close()
+                this@Fixture.route = route
+                mounted = NativeHomeScreen(this, blob)
+                mounted.start()
+                invalidate()
+            }
+            override fun viewportPosition(rows: List<String>) = window.viewportPosition(route, rows)
+            override fun restoreViewport(rows: List<String>, index: Int, offset: Int) =
+                window.restoreViewport(route, rows, index, offset)
+            override fun previewTheme(mode: AppThemeMode?) {}
+            override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+            override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
+        }
 
         fun initialize() {
             check(ServiceStateOsShadow.fixtureRoot == null)
@@ -328,236 +321,123 @@ class NativeOnboardingRenderedRecoveryTest {
             controller.setup().visible()
             activity.storage = storage
             lifecycleJob = checkNotNull(activity.lifecycleScope.coroutineContext[Job])
-            // Observe cached scheduling state before this fixture submits any runtime work.
-            // Do not reset/re-arm it: the rendered test must exercise the production runtime.
-            dispatcherAtSetup = dispatcherDiagnostic()
-            runtime = NativeModalWindowRuntime(activity)
-            runtime.setStarted(true)
-            val environment = ReverbViewEnvironment(activity, false)
-            assertEquals(2f, environment.textDensity.fontScale, 0f)
-            val launcher = object : ActivityResultLauncher<String>() {
-                override fun launch(input: String, options: ActivityOptionsCompat?) {
-                    unexpectedLaunches++
-                    error("Unexpected permission prompt: $input")
+            assertEquals(2f, activity.resources.configuration.fontScale, 0f)
+            content = FrameLayout(activity)
+            blob = NativeBlobBinding(activity)
+            screen = NativeOnboardingScreen(host)
+            mounted = screen
+            window = NativeReverbWindow(activity, content, blob) { id, value ->
+                val sheet = mounted.page().sheet
+                if (sheet != null && (!sheet.admits(id) || !window.consumeConfirmationAction(id))) false
+                else {
+                    mounted.action(id, value)
+                    host.invalidate()
+                    true
                 }
-                override fun unregister() = Unit
-                override val contract: ActivityResultContract<String, *> = ActivityResultContracts.RequestPermission()
             }
-            owner = NativeOnboardingScreenOwner(activity, null,
-                NativeOnboardingPermissionLaunchers(launcher, launcher, launcher, launcher)) {
-                if (::content.isInitialized) content.bind(it, environment)
-            }
-            content = NativeActivityContentView(activity, environment, owner, runtime.scope,
-                NativeActivityAccessibilityManager(activity), null, null, {},
-                { NativeDirectoryPickerRegistration({ error("Unexpected picker") }, {}) },
-                { error("Unexpected settings navigation") })
-            // Same public edge-to-edge contract as MainActivity.configureWindow().
             WindowCompat.setDecorFitsSystemWindows(activity.window, false)
             activity.setContentView(content)
-            content.bind(owner.snapshot, environment)
-            controller.visible()
-            repeat(8) { platformFrame() }
-            assertTrue(content.isAttachedToWindow)
             controller.windowFocusChanged(true)
-            repeat(8) { platformFrame() }
-            assertTrue("Real window focus must arrive after actual attachment", content.hasWindowFocus())
-            layout()
+            window.setStarted(true)
         }
 
-        fun onboarding() = descendants(content).filterIsInstance<NativeOnboardingScreenView>().single()
-        private fun footer() = descendants(onboarding()).filterIsInstance<OnboardingFooterView>().single()
-        fun next() = footer().getChildAt(1) as NativeMaterialButtonView
-        fun back() = footer().getChildAt(0) as NativeMaterialButtonView
-        fun clickNext() {
-            assertTrue(checkNotNull(next().createAccessibilityNodeInfo()).isVisibleToUser)
-            assertTrue(next().performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        }
-        suspend fun awaitPage(page: Int) = await("settled exposed onboarding page $page") {
-            descendants(content).filterIsInstance<NativeOnboardingScreenView>().singleOrNull()?.let { screen ->
-                val saved = screen.saveViewportState()
-                saved.page == page && saved.offsetFraction == 0f && !owner.snapshot.finishing &&
-                    descendants(screen).filterIsInstance<OnboardingPageContentView>().count { it.acceptsPointerInput } == 1
-            } == true
-        }
-        fun homeMounted(): Boolean = !owner.snapshot.showingOnboarding &&
-            descendants(content).filterIsInstance<NativeMainScreenView>().singleOrNull()?.let {
-                it.isAttachedToWindow && it.hasWindowFocus() && it.alpha == 1f && it.width > 0 && it.height > 0
-            } == true
-
-        suspend fun await(message: String, softwareDraw: Boolean = true, ready: () -> Boolean) {
-            try {
-                withTimeout(10_000) {
-                    while (!ready()) frame()
-                }
-            } catch (timeout: TimeoutCancellationException) {
-                throw AssertionError("$message; attached=${content.isAttachedToWindow}, " +
-                    "focused=${content.hasWindowFocus()}, owner=${owner.snapshot}, " +
-                    "feedback=${AppFeedbackCenter.events.value.map { it.message }}; " +
-                    "${renderDiagnostic()}; ${ownershipDiagnostic()}", timeout)
+        fun start() { screen.start(); host.invalidate() }
+        fun shown() = storage.preferences.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false)
+        fun controls(label: Int): List<View> = descendants(content).filter { view ->
+            view.isClickable && (view as? TextView)?.text?.toString()?.substringBefore('\n') == activity.getString(label)
+        }.toList()
+        fun control(label: Int): View = controls(label).single()
+        suspend fun click(label: Int) {
+            val view = control(label)
+            val rect = Rect(0, 0, view.width, view.height)
+            view.requestRectangleOnScreen(rect, true)
+            await("visible action: " + activity.getString(label)) {
+                view.createAccessibilityNodeInfo().isVisibleToUser && view.getLocalVisibleRect(rect)
             }
-            assertTrue(message, ready())
-            if (softwareDraw) draw()
+            val node = view.createAccessibilityNodeInfo()
+            assertEquals((view as TextView).text.toString(), node.text.toString())
+            assertTrue(view.isEnabled)
+            assertEquals(view.width, rect.width())
+            assertEquals(view.height, rect.height())
+            assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         }
-        suspend fun frame() { platformFrame(); layout(); delay(1) }
-        private fun layout() {
-            val decor = activity.window.decorView
-            // Only constrain the window. Its normal parent/inset pass owns content placement;
-            // independently stretching content can put the footer outside the real window clip.
-            decor.measure(exact(199), exact(421)); decor.layout(0, 0, 199, 421)
+        suspend fun awaitPage(step: Int) = await("interactive step $step") {
+            val label = listOf(R.string.onboarding_microphone_title, R.string.onboarding_one_shot_title,
+                R.string.output_compression)[step]
+            route == "onboarding" && screen.saveState().getInt("step") == step &&
+                runCatching { control(label).isAttachedToWindow }.getOrDefault(false) &&
+                runCatching { control(if (step == 2) R.string.onboarding_get_started else R.string.onboarding_continue).isEnabled }
+                    .getOrDefault(false) && ShadowDialog.getLatestDialog()?.isShowing != true
         }
-        fun draw() {
-            check(owner.snapshot.showingOnboarding) { "Software draw is only for onboarding/loading/feedback" }
-            check(content.width > 0 && content.height > 0)
-            val image = Bitmap.createBitmap(content.width, content.height, Bitmap.Config.ARGB_8888)
-            try { content.draw(Canvas(image)) } finally { image.recycle() }
+        fun homeMounted() = route == "home" && descendants(content).filterIsInstance<NativeMeasuredBlob>().any {
+            it.isAttachedToWindow && it.hasWindowFocus() && it.isShown && it.width > 0 && it.height > 0
         }
-        fun assertLoading() {
-            assertNull(owner.snapshot.page)
-            assertTrue(descendants(content).none { it is NativeOnboardingScreenView })
-            val spinner = descendants(content).filterIsInstance<NativeCircularProgress>().single()
-            assertTrue(spinner.isAttachedToWindow && spinner.width > 0 && spinner.height > 0)
-            val node = checkNotNull(spinner.createAccessibilityNodeInfo())
-            assertEquals("android.widget.ProgressBar", node.className.toString())
-            assertTrue(node.isVisibleToUser)
-            assertEquals(activity.getString(smallthingz.ui.R.string.in_progress), node.stateDescription.toString())
-            assertNull(node.rangeInfo)
+        suspend fun assertLoading() {
+            await("mounted loading label") {
+                descendants(content).filterIsInstance<TextView>().any {
+                    it.text == activity.getString(R.string.recording_details_loading) && it.createAccessibilityNodeInfo().isVisibleToUser
+                }
+            }
+            assertFalse(screen.page().editorsReady)
+            assertFalse(screen.page().items.any { it.id == "next" || it.id == "finish" })
         }
         suspend fun awaitError(marker: String) {
-            await("rendered feedback contains $marker") {
-                descendants(content).filterIsInstance<ParagraphView>().any {
-                    it.getText().contains(marker) && it.createAccessibilityNodeInfo()?.isVisibleToUser == true && painted(it)
-                }
+            await("mounted error: $marker") {
+                ShadowDialog.getLatestDialog()?.findViewById<TextView>(R.id.confirm_message)?.let {
+                    it.isShown && it.text.contains(marker) && it.createAccessibilityNodeInfo().isVisibleToUser
+                } == true
             }
-            val paragraph = descendants(content).filterIsInstance<ParagraphView>().single { it.getText().contains(marker) }
-            assertEquals(paragraph.getText(), checkNotNull(paragraph.createAccessibilityNodeInfo()).text.toString())
-            val head = checkNotNull(AppFeedbackCenter.events.value.firstOrNull())
-            assertEquals(paragraph.getText(), head.message)
-            assertEquals(FeedbackTone.ERROR, head.tone)
-        }
-        suspend fun awaitFeedbackRetired(marker: String) {
-            // Delivery acknowledgement and the Handler-posted removal are distinct turns.
-            // A still-mounted feedback Text legitimately occludes footer source semantics.
-            // Do not acknowledge the queue or alter exposure from the fixture.
-            await("real delivery and rendered removal of $marker") {
-                AppFeedbackCenter.events.value.isEmpty() &&
-                    descendants(content).filterIsInstance<ParagraphView>().none { it.getText().contains(marker) }
+            val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+            val text = checkNotNull(dialog.findViewById<TextView>(R.id.confirm_message))
+            val event = AppFeedbackCenter.events.value.single { it.message.contains(marker) }
+            assertEquals(event.message, text.createAccessibilityNodeInfo().text.toString())
+            assertEquals(FeedbackTone.ERROR, event.tone)
+            val ok = descendants(checkNotNull(dialog.window).decorView).filterIsInstance<TextView>().single {
+                it.text == activity.getString(android.R.string.ok) && it.isClickable
+            }
+            assertTrue(ok.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            await("acknowledged dialog retired") {
+                !dialog.isShowing && AppFeedbackCenter.events.value.none { it.id == event.id }
             }
         }
-
-        fun assertFooterInsideWindow() {
-            for (button in listOf(back(), next())) {
-                val bounds = Rect(0, 0, button.width, button.height)
-                content.offsetDescendantRectToMyCoords(button, bounds)
-                assertTrue("Footer target must fit compact font2 content: $bounds; ${footerDiagnostic(button)}",
-                    bounds.left >= 0 && bounds.top >= 0 && bounds.right <= content.width &&
-                        bounds.bottom <= content.height && !bounds.isEmpty)
-                val buttonNode = checkNotNull(button.createAccessibilityNodeInfo()) { footerDiagnostic(button) }
-                assertTrue("Footer action node must be visible; ${footerDiagnostic(button)}", buttonNode.isVisibleToUser)
-                val exported = arrayListOf<View>()
-                button.addChildrenForAccessibility(exported)
-                assertTrue("Source-bound footer must export its label; ${footerDiagnostic(button)}",
-                    exported.any { it === button.label })
-                val labelNode = checkNotNull(button.label.createAccessibilityNodeInfo()) { footerDiagnostic(button) }
-                assertEquals(button.label.getText(), labelNode.text.toString())
-                assertTrue("Footer label must be visible after feedback retires; ${footerDiagnostic(button)}",
-                    labelNode.isVisibleToUser)
+        suspend fun await(message: String, ready: () -> Boolean) {
+            try { withTimeout(10_000) { while (!ready()) frame() } }
+            catch (timeout: TimeoutCancellationException) { throw AssertionError(message, timeout) }
+        }
+        var width = 199
+        suspend fun frame() {
+            platformFrame()
+            val decor = activity.window.decorView
+            decor.measure(exact(width), exact(421)); decor.layout(0, 0, width, 421)
+            if (route == "onboarding" && content.width > 0 && content.height > 0) {
+                val bitmap = Bitmap.createBitmap(content.width, content.height, Bitmap.Config.ARGB_8888)
+                try { content.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
             }
-        }
-
-        private fun footerDiagnostic(button: NativeMaterialButtonView): String {
-            fun describe(view: View): String {
-                val visible = Rect()
-                val hasVisibleRect = view.getGlobalVisibleRect(visible)
-                val screen = IntArray(2)
-                view.getLocationOnScreen(screen)
-                val node = view.createAccessibilityNodeInfo()
-                val semanticBounds = Rect()
-                node?.getBoundsInScreen(semanticBounds)
-                return "${view.javaClass.simpleName}{local=${Rect(view.left, view.top, view.right, view.bottom)}, " +
-                    "screen=${screen.toList()}, globalVisible=$hasVisibleRect:$visible, " +
-                    "node=${node != null}, nodeVisible=${node?.isVisibleToUser}, nodeBounds=$semanticBounds, " +
-                    "text=${node?.text}, description=${node?.contentDescription}}"
-            }
-            val exported = arrayListOf<View>()
-            button.addChildrenForAccessibility(exported)
-            return listOf(activity.window.decorView, content, button, button.label).joinToString("; ", transform = ::describe) +
-                "; exported=${exported.map { it.javaClass.simpleName }}; " +
-                "events=${AppFeedbackCenter.events.value.map { it.message }}"
-        }
-
-        private fun renderDiagnostic(): String {
-            val host = descendants(content).filterIsInstance<NativeAppFeedbackHostView>().singleOrNull()
-            val paragraphs = host?.let { descendants(it).filterIsInstance<ParagraphView>().map { text ->
-                "${text.getText()}{size=${text.width}x${text.height}, shown=${text.isShown}, " +
-                    "painted=${painted(text)}, nodeVisible=${text.createAccessibilityNodeInfo()?.isVisibleToUser}}"
-            }.toList() }
-            return "feedbackHost=" +
-                "${host?.let { "${it.width}x${it.height}, attached=${it.isAttachedToWindow}" }}, paragraphs=$paragraphs"
-        }
-
-        /** Observe registrations as well as flags; a queue/flag alone does not prove a reset. */
-        private fun dispatcherDiagnostic(): String = try {
-            fun read(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name)
-                .apply { isAccessible = true }.get(target)
-            val dispatcher = AndroidUiDispatcher.Main[ContinuationInterceptor] as AndroidUiDispatcher
-            synchronized(checkNotNull(read(dispatcher, "lock"))) {
-                val handler = read(dispatcher, "handler") as Handler
-                val callback = checkNotNull(read(dispatcher, "dispatchCallback"))
-                val queues = read(dispatcher.choreographer, "mCallbackQueues") as Array<*>
-                var frameRegistered = false
-                for (queue in queues) {
-                    var record = read(checkNotNull(queue), "mHead")
-                    while (record != null) {
-                        if (read(record, "action") === callback) frameRegistered = true
-                        record = read(record, "next")
-                    }
-                }
-                "sameChoreographer=${dispatcher.choreographer === Choreographer.getInstance()}, " +
-                    "sameLooper=${handler.looper === Looper.getMainLooper()}, " +
-                    "trampolineScheduled=${read(dispatcher, "scheduledTrampolineDispatch")}, " +
-                    "frameScheduled=${read(dispatcher, "scheduledFrameDispatch")}, " +
-                    "trampolined=${(read(dispatcher, "toRunTrampolined") as Collection<*>).size}, " +
-                    "frameWaiters=${(read(dispatcher, "toRunOnFrame") as Collection<*>).size}, " +
-                    "spareFrames=${(read(dispatcher, "spareToRunOnFrame") as Collection<*>).size}, " +
-                    "handlerRegistered=${handler.hasCallbacks(callback as Runnable)}, frameRegistered=$frameRegistered"
-            }
-        } catch (error: Exception) {
-            "dispatcher diagnostic unavailable: $error"
-        }
-
-        private fun ownershipDiagnostic(): String {
-            fun describe(job: Job) = "$job children=${job.children.toList()}"
-            return "lifecycle=${if (::lifecycleJob.isInitialized) describe(lifecycleJob) else "uninitialized"}, " +
-                "window=${if (::runtime.isInitialized) runtime.scope.coroutineContext[Job]?.let(::describe) else "uninitialized"}, " +
-                "finish=${processOnboardingFinish.state.value}, " +
-                "storageCalls=${if (::storage.isInitialized) storage.activeCalls.get() else 0}, " +
-                "ownsRoot=$ownsRoot, fixtureRoot=${ServiceStateOsShadow.fixtureRoot}, " +
-                "dispatcherAtSetup=[$dispatcherAtSetup], dispatcherNow=[${dispatcherDiagnostic()}]"
+            delay(1)
         }
 
         suspend fun close() {
+            closed = true
+            if (::content.isInitialized) content.removeCallbacks(render)
             val errors = mutableListOf<Throwable>()
             fun release(action: () -> Unit) { try { action() } catch (t: Throwable) { errors += t } }
             if (::storage.isInitialized) release(storage::releaseAll)
-            if (::owner.isInitialized) release(owner::close)
-            if (::content.isInitialized) release(content::close)
-            if (::runtime.isInitialized) release(runtime::close)
+            if (::mounted.isInitialized) release(mounted::close)
+            if (::window.isInitialized) release(window::close)
             if (::controller.isInitialized) release { controller.pause().stop().destroy() }
             try {
                 withTimeout(10_000) {
                     while ((::lifecycleJob.isInitialized && !lifecycleJob.isCompleted) ||
-                        (::runtime.isInitialized && runtime.scope.coroutineContext[Job]?.isCompleted != true) ||
                         processOnboardingFinish.state.value == OnboardingFinishState.RUNNING ||
                         (::storage.isInitialized && storage.activeCalls.get() != 0)) {
                         platformFrame(); delay(1)
                     }
                 }
             } catch (timeout: TimeoutCancellationException) {
-                errors += AssertionError("Fixture owners did not retire; ${ownershipDiagnostic()}", timeout)
+                errors += AssertionError("Fixture owners did not retire; finish=${processOnboardingFinish.state.value}", timeout)
             } catch (t: Throwable) { errors += t }
             release {
-                check(!::lifecycleJob.isInitialized || lifecycleJob.isCompleted) { ownershipDiagnostic() }
-                check(!::runtime.isInitialized || runtime.scope.coroutineContext[Job]?.isCompleted == true) { ownershipDiagnostic() }
+                check(!::lifecycleJob.isInitialized || lifecycleJob.isCompleted)
                 check(processOnboardingFinish.state.value != OnboardingFinishState.RUNNING)
                 check(!::storage.isInitialized || storage.activeCalls.get() == 0)
                 check(!ownsRoot || ServiceStateOsShadow.fixtureRoot == storage.root.toPath())
@@ -593,14 +473,7 @@ class NativeOnboardingRenderedRecoveryTest {
             yield(view)
             if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(descendants(view.getChildAt(i)))
         }
-        private fun painted(view: View): Boolean {
-            var current: View? = view
-            while (current != null) {
-                if (current.visibility != View.VISIBLE || current.alpha <= 0f) return false
-                current = current.parent as? View
-            }
-            return view.width > 0 && view.height > 0
-        }
+
     }
 }
 

@@ -105,4 +105,8 @@
     <string name="restart_invitation_read_failed">بررسی یادآوری مجوز نمایش روی برنامه‌های دیگر ممکن نشد</string>
     <string name="restart_invitation_save_failed">ذخیره انتخاب شما برای یادآوری مجوز نمایش روی برنامه‌های دیگر ممکن نشد</string>
     <string name="recording_playback_channel">پخش ضبط‌ها</string>
+    <string name="incidents_filter_date">تاریخ</string>
+    <string name="incidents_filter_all_dates">همهٔ تاریخ‌ها</string>
+    <string name="incidents_filter_empty">در این تاریخ هیچ رخدادی ثبت نشده است.</string>
+    <string name="incident_menu_details">جزئیات</string>
 </resources>

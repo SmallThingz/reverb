@@ -1,21 +1,22 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.reverb.NativeFeedbackVisibilityMotion
+import app.smallthingz.reverb.NativeFeedbackVisibilityMotion
 
-import smallthingz.ui.unit.IntOffset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeFeedbackVisibilityMotionTest {
+    private val NativeFeedbackVisibilityMotion.offset get() = offsetX to offsetY
+
     @Test fun firstEntryUsesIntegerHalfHeightAndSourceZeroAlpha() {
         val motion = NativeFeedbackVisibilityMotion()
         motion.target(true, 101)
-        assertEquals(IntOffset(0, 50), motion.offset)
+        assertEquals((0 to 50), motion.offset)
         assertEquals(0f, motion.alpha, 0f)
         motion.frame(9_000_000L, 1f)
-        assertEquals(IntOffset(0, 50), motion.offset)
+        assertEquals((0 to 50), motion.offset)
         assertEquals(0f, motion.alpha, 0f)
     }
 
@@ -26,7 +27,7 @@ class NativeFeedbackVisibilityMotionTest {
         assertFalse(motion.running)
         motion.target(true, 220)
         assertEquals(1f, motion.alpha, 0f)
-        assertEquals(IntOffset.Zero, motion.offset)
+        assertEquals((0 to 0), motion.offset)
         assertFalse(motion.running)
     }
 
@@ -54,7 +55,7 @@ class NativeFeedbackVisibilityMotionTest {
         assertTrue(alpha > 0f && alpha < 1f)
         motion.target(true, 150)
         assertEquals(alpha, motion.alpha, 0f)
-        assertEquals(IntOffset.Zero, motion.offset)
+        assertEquals((0 to 0), motion.offset)
         motion.frame(110_000_000L, 0f)
         assertEquals(1f, motion.alpha, 0f)
         assertTrue(motion.composed)
@@ -68,7 +69,7 @@ class NativeFeedbackVisibilityMotionTest {
         motion.frame(20_000_000L, 0f)
         assertFalse(motion.composed)
         motion.target(true, 201)
-        assertEquals(IntOffset(0, 100), motion.offset)
+        assertEquals((0 to 100), motion.offset)
         assertEquals(0f, motion.alpha, 0f)
     }
 
@@ -82,6 +83,6 @@ class NativeFeedbackVisibilityMotionTest {
         assertFalse(motion.running)
         assertEquals(0f, motion.alpha, 0f)
         motion.target(true, 61)
-        assertEquals(IntOffset(0, 30), motion.offset)
+        assertEquals((0 to 30), motion.offset)
     }
 }

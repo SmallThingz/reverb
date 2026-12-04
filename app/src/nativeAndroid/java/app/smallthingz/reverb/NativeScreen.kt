@@ -10,6 +10,8 @@ internal data class NativePage(
     val editorsReady: Boolean = true,
     val sheet: NativeConfirmationSheet? = null,
     val libraryWindow: NativeLibraryWindow? = null,
+    val detailTarget: LibraryDetailTarget? = null,
+    val anchoredMenu: NativeAnchoredMenuModel? = null,
 )
 
 internal data class NativeItem(

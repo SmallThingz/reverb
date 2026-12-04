@@ -1,0 +1,148 @@
+package app.smallthingz.reverb
+
+import android.app.Application
+import android.graphics.PointF
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.widget.FrameLayout
+import android.widget.TextView
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeIncidentAnchoredMenuTest {
+    @Test fun rowCommandCannotBypassTheMenuAndBackgroundCannotChangeItsTarget() =
+        NativeIncidentsOwnerFixture().use { f ->
+            f.open()
+            val row = f.screen.page().items.single { it.id.startsWith("row.") }
+            f.screen.action(row.id, "context.delete")
+            f.screen.action("context.delete", "")
+            assertTrue(f.store.deletions.isEmpty())
+
+            f.screen.action(row.id, "context.open")
+            f.screen.action("context.delete", "") // The menu has not been presented yet.
+            val page = f.screen.page()
+            val menu = requireNotNull(page.anchoredMenu)
+            assertEquals(row.id, menu.anchorId)
+            assertEquals(listOf("context.copy", "context.details", "context.delete"), menu.actions.map { it.id })
+            assertTrue(menu.actions.all { a -> page.items.none { it.id == a.id } })
+            f.screen.action("clear.all", "")
+            assertNull(f.screen.page().sheet)
+            assertEquals(menu, f.screen.page().anchoredMenu)
+            f.screen.action("context.details", "")
+            val details = f.screen.page()
+            assertNull(details.anchoredMenu)
+            assertTrue(details.items.any { it.id.startsWith("detail.") })
+            f.screen.action("context.delete", "")
+            assertTrue(f.store.deletions.isEmpty())
+        }
+
+    @Test fun equalRebindDeletesExactLiveOccurrenceAndReplacementRejectsStaleDelete() =
+        NativeIncidentsOwnerFixture().use { f ->
+            val target = RecordingIncident(10_000L, pid = 27, processStartedAtMillis = 1)
+            val anotherDay = RecordingIncident(90_000_000L)
+            f.store.records = listOf(target, anotherDay)
+            f.open()
+            val rowId = "row." + recordingIncidentPresentationKey(target)
+            f.screen.action(rowId, "context.open")
+            val menu = requireNotNull(f.screen.page().anchoredMenu)
+            val updated = target.copy(acknowledgedAtMillis = 50_000)
+            f.publish(listOf(updated, anotherDay))
+            assertEquals(menu, f.screen.page().anchoredMenu)
+            f.screen.action("context.delete", "")
+            assertEquals(listOf(listOf(updated)), f.store.deletions)
+            f.screen.page()
+            f.screen.action(rowId, "context.open")
+            assertEquals(menu, f.screen.page().anchoredMenu)
+            val reusedPid = target.copy(processStartedAtMillis = 2)
+            f.publish(listOf(reusedPid, anotherDay))
+            assertNull(f.screen.page().anchoredMenu)
+            f.screen.action("context.delete", "")
+            assertEquals(listOf(listOf(updated)), f.store.deletions)
+        }
+
+    @Test fun heldHistoryDisablesMutationButDismissDoesNotRequireMutationAdmission() =
+        NativeIncidentsOwnerFixture().use { f ->
+            f.open()
+            val row = f.screen.page().items.single { it.id.startsWith("row.") }
+            f.screen.action(row.id, "context.open")
+            val menu = requireNotNull(f.screen.page().anchoredMenu)
+            assertTrue(menu.actions.single { it.id == "context.delete" }.enabled)
+            f.store.pending = CompletableDeferred<Unit>()
+            f.publish(f.store.records)
+            val held = requireNotNull(f.screen.page().anchoredMenu)
+            assertTrue(held.actions.single { it.id == "context.copy" }.enabled)
+            assertFalse(held.actions.single { it.id == "context.delete" }.enabled)
+            f.screen.action("context.delete", "")
+            assertTrue(f.store.deletions.isEmpty())
+            f.screen.action(requireNotNull(held.dismissId), "")
+            assertNull(f.screen.page().anchoredMenu)
+        }
+
+    @Test fun gestureSuppliesLocalTouchOrKeyboardAnchorBeforeOpeningAndGroupSelectsDirectly() =
+        NativeIncidentsOwnerFixture().use { f ->
+            f.open()
+            val page = f.screen.page()
+            val group = page.items.single { it.id.startsWith("group.") }
+            val row = page.items.single { it.id.startsWith("row.") }
+            val activity = f.window.activity
+            val root = FrameLayout(activity)
+            val heading = TextView(activity)
+            val occurrence = TextView(activity)
+            root.addView(heading)
+            root.addView(occurrence)
+            f.window.motion.content.addView(root)
+            val events = mutableListOf<String>()
+            val origins = mutableListOf<PointF?>()
+            fun bind(item: NativeItem) = NativeIncidentGestures.bind(root, listOf(group, item), onMenuAnchor = { anchor, id, point ->
+                assertSame(occurrence, anchor)
+                assertEquals(item.id, id)
+                origins.add(point)
+                events.add("anchor")
+            }) { id, action ->
+                events.add(action)
+                f.screen.action(id, action)
+            }
+            bind(row)
+            val down = SystemClock.uptimeMillis()
+            fun touch(action: Int, x: Float, y: Float) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+                try { occurrence.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN, 9f, 11f)
+            touch(MotionEvent.ACTION_MOVE, 10f, 13f)
+            bind(row.copy(label = "Updated"))
+            assertTrue(occurrence.performLongClick())
+            assertEquals(PointF(10f, 13f), origins.single())
+            touch(MotionEvent.ACTION_CANCEL, 10f, 13f)
+            assertTrue(f.screen.back())
+            f.screen.page()
+            assertTrue(occurrence.performLongClick())
+            assertNull(origins.last())
+            assertTrue(f.screen.back())
+            f.screen.page()
+            assertTrue(heading.performLongClick())
+            assertEquals(listOf("anchor", "context.open", "anchor", "context.open", "context.select"), events)
+            assertTrue(f.screen.page().items.single { it.id == row.id }.checked)
+            assertNull(f.screen.page().anchoredMenu)
+
+            touch(MotionEvent.ACTION_DOWN, 6f, 7f)
+            bind(row.copy(id = "row.replacement"))
+            val priorCount = events.size
+            occurrence.performLongClick()
+            assertEquals(priorCount, events.size)
+            touch(MotionEvent.ACTION_CANCEL, 6f, 7f)
+            NativeIncidentGestures.clear(root)
+            assertFalse(occurrence.isLongClickable)
+            assertFalse(heading.isLongClickable)
+        }
+}

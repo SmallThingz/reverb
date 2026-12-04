@@ -1,122 +1,13 @@
 package app.smallthingz.reverb
 
 import android.app.Application
-import android.content.Context
-import android.content.Intent
-import android.os.Looper
-import android.view.View
-import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
-
-internal class LibraryScreenFixture(
-    rowIo: CoroutineDispatcher = Dispatchers.IO,
-    describeLocation: (Context, RecordingEntity) -> String = ::describeRecordingLocation,
-) : AutoCloseable {
-    val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
-    private val main = shadowOf(Looper.getMainLooper())
-    fun idle() { main.idle() }
-    val a = recording("A")
-    val b = recording("B")
-    var catalog = listOf(a, b)
-    var scanGate: CompletableDeferred<List<RecordingEntity>>? = null
-    var scans = 0
-    var consumed = 0
-    val starts = mutableListOf<RecordingEntity>()
-    val details = mutableListOf<Detail>()
-    var serviceAccepts = true
-    val transport = MutableStateFlow(RecordingPlaybackState())
-    var measured: IntArray? = null
-    val placements = mutableListOf<Pair<String, Int>>()
-    val host = object : NativeScreenHost {
-        override val activity = owner.get()
-        override fun navigate(route: String) = error(route)
-        override fun invalidate() = Unit
-        override fun viewportPosition(rows: List<String>) = measured?.copyOf()
-        override fun restoreViewport(rows: List<String>, index: Int, offset: Int) { placements += rows[index] to offset }
-        override fun previewTheme(mode: AppThemeMode?) = Unit
-        override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
-        override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
-    }
-    val screen = NativeLibraryScreen(host, knownRecordings = { catalog }, refreshRecordings = {
-        scans++
-        scanGate?.await() ?: catalog
-    }, openDetail = { context, row, id, _, _, _ ->
-        check(details.all { it.closed }) { "Previous range owner still mounted" }
-        Detail(id, View(context), row.durationMillis.toInt()).also(details::add)
-    }, playSaved = { context, row ->
-        starts += row
-        if (!serviceAccepts) RecordingPlayback.play(context, row)
-    },
-        stopPlayback = {}, submitDeletion = { _, rows ->
-            CompletableDeferred(RecordingDeletionBatchResult(List(rows.size) { false }, false))
-        }, playbackState = transport, rowIo = rowIo, describeLocation = describeLocation)
-
-    fun recording(name: String) = RecordingEntity(id = "/Music/$name.wav", displayName = "$name.wav",
-        mimeType = "audio/wav", startedAtMillis = 1000, durationMillis = 2000, sizeBytes = 8000,
-        codecSummary = "PCM", directoryId = "Music", storageType = RecordingStorageType.FILE, fileIdentity = "inode-$name")
-    fun start() { screen.start(); idle() }
-    fun page() = screen.page()
-    fun row(record: RecordingEntity) = page().items.single { it.label == record.displayName && it.kind.startsWith("library-recording") }
-    fun tap(id: String, value: String = "") {
-        assertTrue("Action $id", page().items.any { it.id == id && it.enabled })
-        screen.action(id, value)
-        idle()
-    }
-    fun menu(record: RecordingEntity, option: String) {
-        val id = row(record).id
-        tap(id, "long-press")
-        tap("$id.$option")
-    }
-    fun request(record: RecordingEntity, token: String = "notification") {
-        screen.openSavedRecording(RecordingPlaybackRequest(token, record.id, record.storageType, record.fileIdentity)) { consumed++ }
-        idle()
-    }
-    override fun close() {
-        screen.close()
-        owner.pause().stop().destroy()
-    }
-
-    // The screen owns admission and release. This port lets the test hold prepare and waveform
-    // completion across lifecycle events without opening a device audio track or loading JNI.
-    class Detail(override val id: String, override val view: View, override val duration: Int) : NativeLibraryDetail {
-        override var start = 0
-        override var end = duration
-        override var cursor = 0
-        override var trimming = false
-        override val previewPlaying = false
-        override var prepared = false
-        override var loadingWaveform = true
-        override val touchedPosition = false
-        var pending: Pair<Int, Int>? = null
-        override val selectedStart get() = pending?.first ?: start
-        override val selectedEnd get() = pending?.second ?: end
-        var interactiveTrims = 0
-        var closed = false
-        val waveformReads = mutableListOf<RecordingEntity>()
-        val seeks = mutableListOf<Int>()
-        override fun loadWaveform(recording: RecordingEntity) { waveformReads += recording }
-        override fun playback(state: RecordingPlaybackState) = Unit
-        override fun trim() { interactiveTrims++; trimming = true }
-        override fun restoreTrim(from: Int, until: Int) { trimming = true; pending = from to until }
-        override fun leaveTrim() { trimming = false }
-        override fun seek(millis: Int) { seeks += millis; cursor = millis }
-        override fun interval(lower: Int, upper: Int) { start = lower; end = upper }
-        override fun stopPreview() = Unit
-        override fun togglePreview() = error("Unexpected preview")
-        override fun close() { check(!closed); closed = true }
-    }
-}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], application = Application::class)

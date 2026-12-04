@@ -1,27 +1,120 @@
 package app.smallthingz.reverb
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
+import android.app.Application
+import android.os.Bundle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@LooperMode(LooperMode.Mode.PAUSED)
 class LibraryInlineRenameResultTest {
-    private fun recording(id: String) = RecordingEntity(id, "$id.wav", "audio/wav", 1L, 2L, 3L,
-        "PCM", RecordingStorageType.DOCUMENT, "directory")
+    @Test fun acceptedACompletionCannotReplaceBWhenAnotherEditorIsCurrent() = withCatalog { f, original, observed ->
+        f.catalog = listOf(original, f.b)
+        f.start()
+        f.menu(f.b, "rename")
+        f.tap(f.nameField().id, "B's unfinished name")
+        val savedB = f.screen.saveState()
+        val editorKey = checkNotNull(f.nameField().editorRestoreKey)
+        assertTrue(f.screen.back())
 
-    @Test fun acceptedACompletionCannotReplaceBWhenAnotherEditorIsCurrent() {
-        val a = recording("A")
-        val b = recording("B")
-        val renamed = a.copy(id = "renamed-A", displayName = "new.wav")
-        val rows = libraryRecordingsAfterRename(listOf(a, b), a, renamed)
-        assertEquals(listOf(renamed, b), rows)
-        assertSame(b, rows[1])
+        val completion = f.submitRename(original)
+        f.screen.restoreState(savedB)
+        f.idle()
+        assertEquals(editorKey, f.nameField().editorRestoreKey)
+        val renamed = original.copy(id = "renamed-A", displayName = "new.wav")
+        val refresh = CompletableDeferred<List<RecordingEntity>>()
+        f.scanGate = refresh
+        completion.complete(renamed)
+        f.idle()
+
+        // The next scan has started but cannot supply the renamed row or repair a lost B draft.
+        assertFalse(f.page().editorsReady)
+        assertEquals(listOf(renamed.displayName, f.b.displayName), f.visibleNames())
+        assertEquals(savedB.getString("editor_owner"), f.screen.saveState().getString("editor_owner"))
+        assertEquals("B's unfinished name", f.nameField().value)
+        assertEquals(f.b.id, f.screen.saveState().getString("id"))
+        assertNull(f.page().sheet)
+
+        assertTrue(f.screen.back())
+        f.assertInfoTarget(f.b, observed)
+        f.assertInfoTarget(renamed, observed)
+        refresh.complete(listOf(renamed, f.b))
+        f.idle()
+        assertEquals(listOf(renamed.displayName, f.b.displayName), f.visibleNames())
     }
 
     @Test fun completionCannotOverwriteReusedIdentityOrReinsertAnAbsentTarget() {
-        val original = recording("A")
-        val replaced = original.copy(sizeBytes = 99L)
-        val renamed = original.copy(id = "renamed-A")
-        assertSame(replaced, libraryRecordingsAfterRename(listOf(replaced), original, renamed).single())
-        assertEquals(emptyList<RecordingEntity>(), libraryRecordingsAfterRename(emptyList(), original, renamed))
+        for (removed in listOf(false, true)) withCatalog { f, original, observed ->
+            f.catalog = listOf(original)
+            f.start()
+            val completion = f.submitRename(original)
+            val replaced = original.copy(sizeBytes = 99L)
+            f.catalog = if (removed) emptyList() else listOf(replaced)
+            f.screen.restoreState(Bundle())
+            f.idle()
+            assertNull(f.screen.saveState().getString("id"))
+
+            val refresh = CompletableDeferred<List<RecordingEntity>>()
+            f.scanGate = refresh
+            completion.complete(original.copy(id = "renamed-A", displayName = "new.wav"))
+            f.idle()
+            assertEquals(f.catalog.map { it.displayName }, f.visibleNames())
+            if (!removed) f.assertInfoTarget(replaced, observed)
+            assertNull(f.page().sheet)
+
+            refresh.complete(f.catalog)
+            f.idle()
+            assertEquals(f.catalog.map { it.displayName }, f.visibleNames())
+        }
+    }
+
+    private fun withCatalog(test: (LibraryScreenFixture, RecordingEntity, List<RecordingEntity>) -> Unit) {
+        val observed = mutableListOf<RecordingEntity>()
+        // Released catalogs can contain document rows without a stored identity. Their metadata
+        // distinguishes reuse of the same document id while the accepted transaction is in flight.
+        val original = RecordingEntity("A", "A.wav", "audio/wav", 1L, 2L, 3L,
+            "PCM", RecordingStorageType.DOCUMENT, "directory")
+        LibraryScreenFixture(Dispatchers.Main.immediate) { _, row ->
+            observed += row
+            row.id
+        }.use { test(it, original, observed) }
+    }
+
+    private fun LibraryScreenFixture.nameField() = page().items.single { it.id.endsWith(".name-edit") }
+
+    private fun LibraryScreenFixture.visibleNames() = page().items.filter {
+        it.kind.startsWith("library-recording") || (it.kind == "heading" && it.id.endsWith(".name"))
+    }.map { it.label }
+
+    private fun LibraryScreenFixture.submitRename(original: RecordingEntity): CompletableDeferred<RecordingEntity?> {
+        val result = CompletableDeferred<RecordingEntity?>()
+        val requests = mutableListOf<Pair<RecordingEntity, String>>()
+        renameRecording = { _, target, name ->
+            requests += target to name
+            result.await()
+        }
+        menu(original, "rename")
+        tap(nameField().id, "new")
+        tap(page().items.single { it.id.endsWith(".save") }.id)
+        val (target, name) = requests.single()
+        assertSame(original, target)
+        assertEquals("new", name)
+        return result
+    }
+
+    private fun LibraryScreenFixture.assertInfoTarget(record: RecordingEntity, observed: List<RecordingEntity>) {
+        val before = observed.size
+        menu(record, "info")
+        assertEquals(before + 1, observed.size)
+        assertSame(record, observed.last())
+        assertEquals(record.id, page().items.single { it.id.endsWith(".location") }.value)
+        assertTrue(screen.back())
     }
 }

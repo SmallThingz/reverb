@@ -105,4 +105,8 @@
     <string name="restart_invitation_read_failed">Erinnerung an die Autostart-Berechtigung konnte nicht geprüft werden</string>
     <string name="restart_invitation_save_failed">Deine Auswahl zur Erinnerung an die Autostart-Berechtigung konnte nicht gespeichert werden</string>
     <string name="recording_playback_channel">Aufnahmewiedergabe</string>
+    <string name="incidents_filter_date">Datum</string>
+    <string name="incidents_filter_all_dates">Alle Tage</string>
+    <string name="incidents_filter_empty">Keine Vorfälle an diesem Tag.</string>
+    <string name="incident_menu_details">Details</string>
 </resources>
