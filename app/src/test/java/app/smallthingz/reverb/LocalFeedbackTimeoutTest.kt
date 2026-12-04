@@ -1,6 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.platform.AccessibilityManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -307,7 +306,7 @@ class LocalFeedbackTimeoutTest {
 
     private class RecordingAccessibilityManager(
         val recommendation: (TimeoutRequest) -> Long,
-    ) : AccessibilityManager {
+    ) : FeedbackTimeoutPolicy {
         val requests = mutableListOf<TimeoutRequest>()
 
         override fun calculateRecommendedTimeoutMillis(

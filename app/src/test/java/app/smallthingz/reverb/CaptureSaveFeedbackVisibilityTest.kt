@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.runtime.mutableStateOf
-import smallthingz.ui.platform.AccessibilityManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -67,11 +65,11 @@ class CaptureSaveFeedbackVisibilityTest {
     @Test
     fun attachedHiddenReceiverReadsLiveAdmissionBeforeRecomposition() {
         for (overlay in listOf("Settings", "Library", "Incidents", "About", "panel transition")) {
-            val visible = mutableStateOf(true)
-            val host = Host { visible.value }
+            var visible = true
+            val host = Host { visible }
             val recording = recording(overlay)
             // The callback is already installed. Navigation changes before any recomposition.
-            visible.value = false
+            visible = false
             host.receiver.fileReady(recording)
 
             assertNull(host.status)
@@ -81,7 +79,7 @@ class CaptureSaveFeedbackVisibilityTest {
             assertEquals(1, host.refreshes)
             assertEquals(1, host.terminals)
             assertFalse(host.gate.attached)
-            visible.value = true
+            visible = true
             host.receiver.fileReady(recording)
             host.receiver.fileCancelled()
             assertNull(host.status)
@@ -93,9 +91,9 @@ class CaptureSaveFeedbackVisibilityTest {
 
     @Test
     fun liveReopenBeforeCompletionAllowsTheCurrentVisibleResult() {
-        val visible = mutableStateOf(false)
-        val host = Host { visible.value }
-        visible.value = true
+        var visible = false
+        val host = Host { visible }
+        visible = true
         val recording = recording("reopened")
         host.receiver.fileReady(recording)
         assertEquals(CaptureSaveStatus.Saved(recording), host.status)
@@ -435,7 +433,7 @@ class CaptureSaveFeedbackVisibilityTest {
         fun advance(duration: Long) { now.value += duration }
     }
 
-    private class ExtendedTimeout : AccessibilityManager {
+    private class ExtendedTimeout : FeedbackTimeoutPolicy {
         val originals = mutableListOf<Long>()
         override fun calculateRecommendedTimeoutMillis(
             originalTimeoutMillis: Long,

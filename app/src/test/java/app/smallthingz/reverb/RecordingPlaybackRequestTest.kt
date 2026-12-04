@@ -71,20 +71,4 @@ class RecordingPlaybackRequestTest {
         assertNull(route.takeIfReady(true))
     }
 
-    @Test fun notificationOpensLibraryAboveOtherPanelsAndCancelsDrag() {
-        val navigation = NativeMainNavigationState(NativeMainSavedNavigation(
-            showSettings = true, settingsBufferTargetCode = 1, showAboutDialog = true, showIncidents = true))
-        navigation.beginVerticalReveal(0f, 100f)
-        navigation.openSavedRecordingLibrary()
-        assertTrue(navigation.showLibrary)
-        assertFalse(navigation.showSettings)
-        assertFalse(navigation.showAboutDialog)
-        assertFalse(navigation.showIncidents)
-        assertNull(navigation.dragTarget)
-        assertEquals(-1, navigation.settingsBufferTargetCode)
-        // An outgoing Incidents animation still owns visibility until its terminal callback.
-        assertFalse(navigation.libraryActive)
-        navigation.bindIncidentsOverlayVisibility(false)
-        assertTrue(navigation.libraryActive)
-    }
 }

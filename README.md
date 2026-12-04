@@ -39,6 +39,8 @@ Forked from `Echo`, now reworked and shipped as `Reverb`.
 
 ## 🛠️ Build
 
+Install the Android SDK and Rust targets listed in the [native build guide](docs/native-ui.md).
+
 ```bash
 python3 scripts/bootstrap-native-ui.py
 ./gradlew :app:assembleDebug

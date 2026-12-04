@@ -1,6 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.platform.AccessibilityManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
@@ -58,7 +57,7 @@ class FeedbackAccessibilityTimeoutTest {
     @Test
     fun missingManagerAndPlatformDefaultPreserveTheCurrentEventToneAndQueueOrder() = runBlocking {
         val events = listOf(error, success, FeedbackEvent(3L, "Ready", FeedbackTone.INFO))
-        suspend fun deliverAll(manager: AccessibilityManager?): List<Long> {
+        suspend fun deliverAll(manager: FeedbackTimeoutPolicy?): List<Long> {
             var pending = events
             val durations = mutableListOf<Long>()
             val deliveredIds = mutableListOf<Long>()
@@ -207,7 +206,7 @@ class FeedbackAccessibilityTimeoutTest {
 
     private class RecordingAccessibilityManager(
         var recommendation: (TimeoutRequest) -> Long,
-    ) : AccessibilityManager {
+    ) : FeedbackTimeoutPolicy {
         val requests = mutableListOf<TimeoutRequest>()
 
         override fun calculateRecommendedTimeoutMillis(

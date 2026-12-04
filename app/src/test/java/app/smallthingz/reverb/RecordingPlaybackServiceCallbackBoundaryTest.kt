@@ -65,7 +65,6 @@ import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowMediaPlayer
-import smallthingz.ui.util.closePreservingPrimaryFailure
 
 /** Exercises registered service callbacks on their real Handler; platform routing is not qualified. */
 @RunWith(org.robolectric.RobolectricTestRunner::class)

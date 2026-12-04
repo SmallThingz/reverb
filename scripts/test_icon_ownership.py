@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import unittest
 import hashlib
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,6 +17,18 @@ PLATFORM_ICON_HASHES = {
 }
 
 
+DRAWABLE = ROOT / "app/src/main/res/drawable"
+ANDROID = "{http://schemas.android.com/apk/res/android}"
+
+
+def material_sources():
+    for line in (ROOT / "scripts/toolbar_icon_sources.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            digest, path = line.split()
+            name = Path(path).stem.removeprefix("round_").removesuffix("_24")
+            yield name, digest
+
+
 class AppIconOwnershipTest(unittest.TestCase):
     def test_platform_drawables_keep_their_ids_and_artwork(self):
         drawable = ROOT / 'app/src/main/res/drawable'
@@ -24,7 +37,30 @@ class AppIconOwnershipTest(unittest.TestCase):
             self.assertEqual(expected, hashlib.sha256(resource.read_bytes()).hexdigest())
             self.assertEqual([resource], list((ROOT / 'app/src').glob(f'*/res/drawable*/{name}.xml')))
 
-    def test_only_platform_and_launcher_assets_have_app_vector_geometry(self):
+    def test_material_artwork_matches_pinned_android_vectors(self):
+        expected_names = {"warning", "settings", "format_list_bulleted", "arrow_back", "save", "delete",
+                          "close", "check", "undo", "share", "select_all", "info", "edit", "content_cut"}
+        self.assertEqual(expected_names, {name for name, _ in material_sources()})
+        for name, digest in material_sources():
+            with self.subTest(name=name):
+                local = (DRAWABLE / f"reverb_icon_{name}.xml").read_bytes()
+                upstream = local.replace(b"?android:attr/colorControlNormal", b"?attr/colorControlNormal")
+                self.assertEqual(digest, hashlib.sha256(upstream).hexdigest())
+                self.assertEqual(name in {"arrow_back", "format_list_bulleted", "undo"},
+                                 ET.fromstring(local).get(ANDROID + "autoMirrored") == "true")
+        license_file = ROOT / "app/src/main/assets/licenses/google-material-icons.txt"
+        self.assertIn("Apache License", license_file.read_text())
+
+    def test_range_uses_the_released_reverb_mark(self):
+        vector = ET.parse(DRAWABLE / "reverb_icon_export_range.xml").getroot()
+        path = vector.find("path")
+        self.assertIsNotNone(path)
+        self.assertEqual("M5,5V19 M19,5V19 M8.5,8H15.5 M12,11V17 M9.25,14.5L12,17.25L14.75,14.5",
+                         path.get(ANDROID + "pathData"))
+        self.assertEqual(("2.2", "round", "round"), tuple(path.get(ANDROID + a) for a in
+                         ("strokeWidth", "strokeLineCap", "strokeLineJoin")))
+
+    def test_vector_geometry_has_an_explicit_source(self):
         drawable = ROOT / 'app/src/main/res/drawable'
         allowed = {
             drawable / 'ic_launcher_background.xml',
@@ -34,12 +70,16 @@ class AppIconOwnershipTest(unittest.TestCase):
             drawable / 'reverb_splash_vector.xml',
         }
         allowed.update(drawable / (name + '.xml') for name in PLATFORM_ICON_HASHES)
+        allowed.update(drawable / f'reverb_icon_{name}.xml' for name, _ in material_sources())
+        allowed.add(drawable / 'reverb_icon_export_range.xml')
         for resource in (ROOT / 'app/src').glob('*/res/**/*.xml'):
             if 'android:pathData=' in resource.read_text():
                 self.assertIn(resource, allowed, str(resource))
 
     def test_icon_adapters_do_not_generate_paths(self):
-        for source in (ROOT / 'app/src/main').rglob('*Icon*.kt'):
+        sources = ROOT / 'app/src'
+        for source in [*(sources / 'main/java').rglob('*Icon*.kt'),
+                       sources / 'nativeAndroid/java/app/smallthingz/reverb/ReverbToolbarIcons.kt']:
             self.assertIsNone(re.search(r'\b(?:moveTo|lineTo|cubicTo|rCubicTo|pathData|ImageVector)\b',
                                         source.read_text()), str(source))
 
