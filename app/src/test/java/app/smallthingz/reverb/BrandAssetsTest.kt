@@ -1,23 +1,16 @@
 package app.smallthingz.reverb
 
-import android.R as AndroidR
 import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
-import kotlin.math.roundToInt
 import org.junit.Assert.*
 import org.junit.Test
 import org.w3c.dom.Element
-import smallthingz.ui.components.NativeColorScheme
-import smallthingz.ui.components.NativeDarkSurfacePreset
-import smallthingz.ui.components.NativeDefaultColorScheme
-import smallthingz.ui.graphics.NOISE_TILE_SIZE
-import smallthingz.ui.graphics.generateNoisePixels
 
 class BrandAssetsTest {
-    private val root = listOf(File(".."), File(".")).first { File(it, "native-ui/applications/reverb/src/main/brand/reverb.svg").isFile }
+    private val root = listOf(File(".."), File(".")).first { File(it, "app/src/main/icon.svg").isFile }
     private val android = "http://schemas.android.com/apk/res/android"
     private fun file(path: String) = File(root, path)
     private fun document(path: String): Element = DocumentBuilderFactory.newInstance().apply {
@@ -29,7 +22,7 @@ class BrandAssetsTest {
     }
     private fun Element.a(name: String) = getAttributeNS(android, name)
     private fun Element.namedGroup(name: String) = nodes("group").single { it.a("name") == name }
-    private val svg get() = document("native-ui/applications/reverb/src/main/brand/reverb.svg")
+    private val svg get() = document("app/src/main/icon.svg")
     private fun vector(name: String) = document("app/src/main/res/drawable/$name.xml")
     private fun animator(name: String) = document("app/src/main/res/animator/reverb_splash_$name.xml")
 
@@ -84,7 +77,7 @@ class BrandAssetsTest {
         assertFalse(file("app/src/main/res/animator/reverb_splash_main_translate.xml").exists())
     }
 
-    @Test fun launcherAndInAppMarksHaveNoSeparateOffsets() {
+    @Test fun launcherAndMonochromeUseTheCanonicalBounds() {
         for (qualifier in listOf("v26", "v33")) {
             for (name in listOf("ic_launcher", "ic_launcher_round")) {
                 val adaptive = document("app/src/main/res/mipmap-anydpi-$qualifier/$name.xml")
@@ -98,31 +91,9 @@ class BrandAssetsTest {
             assertEquals("@drawable/ic_launcher_$name", inset.a("drawable"))
             for (edge in listOf("Left", "Top", "Right", "Bottom")) assertEquals("0dp", inset.a("inset$edge"))
         }
-        val inApp = file("native-ui/applications/reverb/src/main/kotlin/smallthingz/ui/reverb/ReverbBrandMarkView.kt").readText()
-        assertTrue(inApp.contains("Generated from native-ui/applications/reverb/src/main/brand/reverb.svg"))
-        assertTrue(inApp.contains("NativeLayeredMarkView(context, description, reverbBrandArt, ::readReverbBrandPalette)"))
-        assertTrue(inApp.contains("init { bindDefaultReverbBrandSurface() }"))
-        val appAdapter = file("app/src/main/java/app/smallthingz/reverb/nativeui/ReverbBrandMarkView.kt").readText()
-        assertTrue(appAdapter.contains("typealias ReverbBrandMarkView = smallthingz.ui.reverb.ReverbBrandMarkView"))
-        assertFalse(appAdapter.contains("Path("))
-        assertFalse(appAdapter.contains("translationX"))
-        val home = file("app/src/main/java/app/smallthingz/reverb/nativeui/ReverbAppTopBarView.kt").readText()
-        assertFalse(home.contains("bindReverbBrandSurface"))
-        assertTrue(home.contains("import smallthingz.ui.reverb.setReverbBrandOutline"))
-        assertTrue(home.contains("val onBack = actions.back"))
-        assertTrue(home.contains("brand.bind(value, onBack == null, actions.brand)"))
-        // Source wiring guard: each bind forwards Home=true, Back=false, Home=true again.
-        // Require the setter unconditionally at bind entry; rendering is covered by the library.
-        assertTrue("A reused brand action must refresh and replace its outline on every bind",
-            Regex("""fun bind\(value: ReverbViewEnvironment, outlined: Boolean, callback: \(\) -> Unit\)\s*\{\s*mark\.refreshResourcePalette\(\)\s*mark\.setReverbBrandOutline\(outlined\)""")
-                .containsMatchIn(home))
-        val boot = file("app/src/main/java/app/smallthingz/reverb/BootResumeActivity.kt").readText()
-        assertFalse(boot.contains("bindReverbBrandSurface"))
-        assertFalse(boot.contains("setReverbBrandOutline"))
-        assertTrue(boot.contains("ReverbBrandMarkView(context, context.getString(R.string.app_name)),"))
     }
 
-    @Test fun generatedRuntimeAssetsMatchCanonicalLibrarySourceWithoutStoreRenderer() {
+    @Test fun generatedRuntimeAssetsMatchSvgAndComponentMaterialWithoutStoreRenderer() {
         val process = ProcessBuilder("python3", "scripts/generate_brand_assets.py", "--check", "--android-only")
             .directory(root).redirectErrorStream(true).start()
         val completed = process.waitFor(30, TimeUnit.SECONDS)
@@ -132,135 +103,45 @@ class BrandAssetsTest {
         assertEquals(output, 0, process.exitValue())
     }
 
-    @Test fun everyLauncherPaletteAliasesTheQualifiedLibraryBrandRoles() {
-        val libraryPalettes = file("native-ui/applications/reverb/src/main/res").listFiles()!!.filter {
-            it.name.startsWith("values") && File(it, "reverb_brand_colors.xml").isFile
+    @Test fun launcherAndSplashUseTheQualifiedDarkPlateAndContrastingSplashInk() {
+        fun colors(directory: String, filename: String) =
+            document("app/src/main/res/$directory/$filename.xml").nodes("color")
+                .associate { it.getAttribute("name") to it.textContent.trim() }
+        val base = colors("values", "colors")
+        for (role in listOf("background", "main", "accent")) {
+            assertEquals("@color/reverb_brand_$role", base["launcher_$role"])
         }
-        assertTrue(libraryPalettes.map { it.name }.containsAll(listOf("values", "values-v31", "values-night-v31")))
-        val roles = listOf("background", "accent", "main")
-        for (directory in libraryPalettes) {
-            val library = document("native-ui/applications/reverb/src/main/res/${directory.name}/reverb_brand_colors.xml")
-                .nodes("color").associate { it.getAttribute("name") to it.textContent.trim() }
-            assertEquals(roles.map { "reverb_brand_$it" }.toSet(), library.keys)
-            assertEquals("@color/reverb_brand_surface", library["reverb_brand_background"])
-            assertEquals("@color/reverb_brand_surface_accent", library["reverb_brand_accent"])
-            assertEquals("@color/reverb_brand_surface_main", library["reverb_brand_main"])
-            val launcher = document("app/src/main/res/${directory.name}/colors.xml")
-                .nodes("color").associate { it.getAttribute("name") to it.textContent.trim() }
-            for (role in roles) assertEquals("@color/reverb_brand_$role", launcher["launcher_$role"])
-        }
+        val android31 = colors("values-v31", "colors")
+        assertEquals("@android:color/system_neutral2_100", android31["reverb_brand_main"])
+        assertEquals("@android:color/system_accent1_200", android31["reverb_brand_accent"])
+        val android34 = colors("values-v34", "colors")
+        assertEquals("@android:color/system_on_surface_dark", android34["reverb_brand_main"])
+        assertEquals("@android:color/system_primary_dark", android34["reverb_brand_accent"])
+        val day = colors("values", "reverb_splash_colors")
+        val night = colors("values-night", "reverb_splash_colors")
+        assertEquals("@color/reverb_window_light", day["reverb_splash_background"])
+        assertEquals("@color/reverb_brand_background", day["reverb_splash_compat_main"])
+        assertEquals("@color/reverb_window_dark", night["reverb_splash_background"])
+        assertEquals("@color/reverb_brand_main", night["reverb_splash_compat_main"])
     }
 
-    @Test fun launcherPlateDelegatesToOneLibraryDrawableWithoutLocalGeometry() {
-        val wrapper = vector("ic_launcher_background")
-        assertEquals("layer-list", wrapper.tagName)
-        val items = wrapper.nodes("item")
-        assertEquals(1, items.size)
-        assertEquals("@drawable/reverb_brand_plate", items.single().a("drawable"))
-        assertEquals("The launcher wrapper must not add padding, tint or a second material",
-            1, items.single().attributes.length)
-        assertTrue(wrapper.nodes("path").isEmpty())
-        assertTrue(wrapper.nodes("shape").isEmpty())
-        assertTrue(wrapper.nodes("bitmap").isEmpty())
-    }
-
-    @Test fun libraryPlateAndInksUseFixedDarkSharedRolesInEveryTheme() {
-        fun roles(colors: NativeColorScheme) = mapOf(
-            "reverb_brand_surface_main" to colors.ink,
-            "reverb_brand_surface_accent" to colors.primary,
-        )
-        val surfaces = file("native-ui/applications/reverb/src/main/res").listFiles()!!.filter {
-            it.name.startsWith("values") && File(it, "reverb_brand_surface.xml").isFile
-        }
-        assertEquals(setOf("values", "values-night", "values-v31", "values-night-v31",
-            "values-v34", "values-night-v34"), surfaces.map { it.name }.toSet())
-        for (directory in surfaces) {
-            val qualifier = directory.name
-            val sdk = Regex("-v(\\d+)").find(qualifier)?.groupValues?.get(1)?.toInt() ?: 28
-            val declared = document("native-ui/applications/reverb/src/main/res/$qualifier/reverb_brand_surface.xml")
-                .nodes("color").associate { it.getAttribute("name") to it.textContent.trim() }
-            assertEquals("@color/native_amoled_foreground_fill", declared.getValue("reverb_brand_surface"))
-            // The icon always uses the shared AMOLED dark roles, including in light qualifiers.
-            // Resource IDs stand in for dynamic colors to verify platform roles without literals.
-            val expected = roles(NativeDefaultColorScheme.resolve(true, sdk) { it })
-            for ((name, value) in expected) {
-                val color = declared.getValue(name)
-                if (color.startsWith("#")) {
-                    val rgb = color.removePrefix("#")
-                    assertTrue(rgb.length == 6 || rgb.length == 8)
-                    val argb = rgb.toLong(16).toInt() or if (rgb.length == 6) 0xff000000.toInt() else 0
-                    assertEquals("$qualifier/$name", value, argb)
-                } else {
-                    val roleName = AndroidR.color::class.java.fields.single { it.getInt(null) == value }.name
-                    assertEquals("$qualifier/$name", "@android:color/$roleName", color)
-                }
-            }
-        }
-    }
-
-    @Test fun launcherPlateAndGrainRemainLibraryOwnedAcrossAppSourceSets() {
-        val owned = setOf("native_amoled_foreground_fill", "reverb_brand_surface",
-            "reverb_brand_surface_main", "reverb_brand_surface_accent",
-            "reverb_brand_plate", "reverb_brand_grain", "reverb_brand_grain_tile")
-        val appSources = file("app/src")
-        val shadows = appSources.walkTopDown().filter { it.isFile &&
-            "/res/" in it.relativeTo(appSources).invariantSeparatorsPath }.filter { resource ->
-            resource.nameWithoutExtension in owned ||
-                (resource.extension == "xml" && resource.parentFile.name.startsWith("values") &&
-                    document(resource.relativeTo(root).invariantSeparatorsPath).nodes("*")
-                        .any { it.getAttribute("name") in owned })
-        }.map { it.relativeTo(appSources).invariantSeparatorsPath }.toList()
-        assertEquals("App variants must not shadow the shared plate material", emptyList<String>(), shadows)
-    }
-
-    @Test fun libraryPlateComposesItsSurfaceUnderTheSharedRepeatingGrain() {
-        fun Element.references(): Set<String> = (listOf(this) + nodes("*")).flatMap { element ->
-            List(element.attributes.length) { element.attributes.item(it).nodeValue }
-        }.filter { it.startsWith("@") }.toSet()
-        val plate = document("native-ui/applications/reverb/src/main/res/drawable/reverb_brand_plate.xml")
-        assertEquals("layer-list", plate.tagName)
-        val layers = plate.nodes("item")
+    @Test fun launcherAppliesGrainOpacityOnceToTheRawNativeTile() {
+        assertEquals("@drawable/reverb_brand_plate", vector("ic_launcher_background").nodes("item").single().a("drawable"))
+        val layers = vector("reverb_brand_plate").nodes("item")
         assertEquals(2, layers.size)
-        assertEquals(setOf("@color/reverb_brand_surface"), layers[0].references())
-        assertEquals(setOf("@drawable/reverb_brand_grain_tile"), layers[1].references())
-        assertTrue("The plate must not duplicate the SVG mark", plate.nodes("path").isEmpty())
+        assertEquals("@color/reverb_brand_background", layers[0].a("drawable"))
+        val bitmap = layers[1].nodes("bitmap").single()
+        assertEquals("@drawable/reverb_brand_grain_tile", bitmap.a("src"))
+        assertEquals("repeat", bitmap.a("tileMode"))
+        assertEquals("false", bitmap.a("filter"))
+        assertEquals("0.5", bitmap.a("alpha"))
 
-        val grain = document("native-ui/applications/reverb/src/main/res/drawable/reverb_brand_grain.xml")
-        assertEquals("bitmap", grain.tagName)
-        assertEquals("@drawable/reverb_brand_grain_tile", grain.a("src"))
-        assertEquals("repeat", grain.a("tileMode"))
-        assertEquals("false", grain.a("filter"))
-        assertEquals("The native grain resource must remain raw", "", grain.a("alpha"))
-        val launcherGrain = layers[1].nodes("bitmap").single()
-        for (attribute in listOf("src", "tileMode", "filter")) {
-            assertEquals("Launcher and native marks must sample the same raw texture: $attribute",
-                grain.a(attribute), launcherGrain.a(attribute))
-        }
-        val alphaNodes = (listOf(plate) + plate.nodes("*")).filter { it.a("alpha").isNotBlank() }
-        assertEquals("Apply foreground grain intensity once, not to both the PNG and drawable", 1, alphaNodes.size)
-        assertEquals((NativeDarkSurfacePreset.Amoled.foregroundGrain * 255f).roundToInt(),
-            (alphaNodes.single().a("alpha").toFloat() * 255f).roundToInt())
-        assertTrue(file("native-ui/applications/reverb/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png").isFile)
-        for (qualifier in listOf("values", "values-night", "values-v31", "values-v34")) {
-            val surface = document("native-ui/applications/reverb/src/main/res/$qualifier/reverb_brand_surface.xml")
-            assertFalse("The shared role must not be transformed by a separate lStar rule",
-                (listOf(surface) + surface.nodes("*")).any { element ->
-                    (0 until element.attributes.length).any { element.attributes.item(it).localName == "lStar" }
-                })
-        }
-    }
-
-    @Test fun iconGrainIsTheRawPhaseZeroCropOfTheSharedNoiseDistribution() {
-        val tile = ImageIO.read(file("native-ui/applications/reverb/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png"))
-        // Icon-specific repetition period; general UI continues to use the full shared noise tile.
+        val tile = ImageIO.read(file("app/src/main/res/drawable-nodpi/reverb_brand_grain_tile.png"))
         assertEquals(64, tile.width)
         assertEquals(64, tile.height)
-        assertTrue(tile.width < NOISE_TILE_SIZE)
-        val shared = generateNoisePixels()
-        for (y in 0 until tile.height) for (x in 0 until tile.width) {
-            assertEquals("Raw grain drift or baked opacity at ($x, $y)",
-                shared[y * NOISE_TILE_SIZE + x], tile.getRGB(x, y))
-        }
+        val pixels = tile.getRGB(0, 0, tile.width, tile.height, null, 0, tile.width)
+        assertEquals(setOf(0x000000, 0xffffff), pixels.map { it and 0xffffff }.toSet())
+        assertEquals((5..17).toSet(), pixels.map { it ushr 24 }.toSet())
     }
 
     @Test fun storeIconBalancesTheCompleteMarkWithCircularClearance() {

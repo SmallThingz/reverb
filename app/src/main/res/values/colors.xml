@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Generated from native-ui/applications/reverb/src/main/brand/reverb.svg; run scripts/generate_brand_assets.py. -->
 <resources>
+    <color name="reverb_window_light">#FFF6F6F6</color>
+    <color name="reverb_window_dark">#FF000000</color>
+    <color name="reverb_brand_background">#FF0E0E0E</color>
+    <color name="reverb_brand_main">#FFE6E0E9</color>
+    <color name="reverb_brand_accent">#FFD0BCFF</color>
     <color name="launcher_background">@color/reverb_brand_background</color>
-    <color name="launcher_accent">@color/reverb_brand_accent</color>
     <color name="launcher_main">@color/reverb_brand_main</color>
+    <color name="launcher_accent">@color/reverb_brand_accent</color>
 </resources>

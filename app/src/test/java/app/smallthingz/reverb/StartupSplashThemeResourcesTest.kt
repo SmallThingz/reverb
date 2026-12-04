@@ -14,7 +14,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.xmlpull.v1.XmlPullParser
-import smallthingz.ui.R as NativeUiR
 
 private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
@@ -36,9 +35,9 @@ class StartupSplashThemeResourcesTest {
 
     private fun assertCompatibilityTheme(dark: Boolean) {
         val context = splashContext(dark)
-        val backdrop = context.getColor(if (dark) NativeUiR.color.native_default_amoled_background
-            else NativeUiR.color.native_default_light_background)
-        assertEquals(context.getColor(NativeUiR.color.native_default_amoled_background),
+        val backdrop = context.getColor(if (dark) R.color.reverb_window_dark
+            else R.color.reverb_window_light)
+        assertEquals(context.getColor(R.color.reverb_window_dark),
             context.colorAttribute(android.R.attr.statusBarColor))
         assertEquals(backdrop, context.colorAttribute(android.R.attr.navigationBarColor))
         assertEquals(backdrop, context.colorAttribute(SplashR.attr.windowSplashScreenBackground))
@@ -52,8 +51,8 @@ class StartupSplashThemeResourcesTest {
 
     private fun assertPlatformTheme(dark: Boolean) {
         val context = splashContext(dark)
-        val backdrop = context.getColor(if (dark) NativeUiR.color.native_default_amoled_background
-            else NativeUiR.color.native_default_light_background)
+        val backdrop = context.getColor(if (dark) R.color.reverb_window_dark
+            else R.color.reverb_window_light)
         assertEquals(backdrop, context.colorAttribute(android.R.attr.windowSplashScreenBackground))
         assertEquals(backdrop, context.colorAttribute(SplashR.attr.windowSplashScreenBackground))
         val animatedIcon = context.attribute(android.R.attr.windowSplashScreenAnimatedIcon).resourceId

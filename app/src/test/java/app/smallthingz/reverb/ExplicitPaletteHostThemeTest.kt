@@ -16,7 +16,6 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import smallthingz.ui.R as NativeUiR
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [28, 29, 35])
@@ -54,8 +53,8 @@ class ExplicitPaletteHostThemeTest {
         val attrs = context.obtainStyledAttributes(intArrayOf(
             android.R.attr.windowBackground, android.R.attr.windowNoTitle))
         try {
-            val background = if (light) NativeUiR.color.native_default_light_background
-                else NativeUiR.color.native_default_amoled_background
+            val background = if (light) R.color.reverb_window_light
+                else R.color.reverb_window_dark
             assertEquals(context.getColor(background), attrs.getColor(0, 0))
             assertTrue(attrs.getBoolean(1, false))
         } finally {

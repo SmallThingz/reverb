@@ -1,36 +1,28 @@
 #!/usr/bin/env python3
-"""Generate Reverb brand assets from library artwork and foreground exports; Python only."""
+"""Generate Reverb brand assets from Reverb artwork and the native-components surface material."""
 from pathlib import Path
 import argparse
 import math
+import os
 import re
+import struct
 import subprocess
 import sys
+import tempfile
+import zlib
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-APPLICATION = "native-ui/applications/reverb"
-RES = f"{APPLICATION}/src/main/res"
-SOURCE = f"{APPLICATION}/src/main/brand/reverb.svg"
-PLATE_CHECKER = f"{APPLICATION}/scripts/generate_reverb_brand_plate.py"
-NATIVE_MARK = f"{APPLICATION}/src/main/kotlin/smallthingz/ui/reverb/ReverbBrandMarkView.kt"
+RES = "app/src/main/res"
+SOURCE = "app/src/main/icon.svg"
+SURFACE = "native-components/platform/common/surface.rs"
 MARK_SIZE_DP = 108
-# Library-owned exports of the fixed-dark foreground and deterministic icon grain.
-BRAND_SURFACE_FILES = {
-    f"{RES}/{qualifier}/reverb_brand_surface.xml"
-    for qualifier in ("values", "values-night", "values-v31", "values-night-v31", "values-v34", "values-night-v34")
-}
-BRAND_PLATE_FILES = {
-    f"{RES}/drawable/reverb_brand_plate.xml",
-    f"{RES}/drawable/reverb_brand_grain.xml",
-    f"{RES}/drawable-nodpi/reverb_brand_grain_tile.png",
-}
 SPLASH_PALETTES = {
     "app/src/main/res/values/reverb_splash_colors.xml": (
-        "@color/native_default_light_background", "true", "@color/reverb_brand_background",
+        "@color/reverb_window_light", "true", "@color/reverb_brand_background",
     ),
     "app/src/main/res/values-night/reverb_splash_colors.xml": (
-        "@color/native_default_amoled_background", "false", "@color/reverb_brand_main",
+        "@color/reverb_window_dark", "false", "@color/reverb_brand_main",
     ),
 }
 SVG = "{http://www.w3.org/2000/svg}"
@@ -77,89 +69,69 @@ def resource_key(path):
     return path.parent.name.split("-", 1)[0], path.name.split(".", 1)[0]
 
 
-def kotlin_float(value):
-    if not math.isfinite(float(value)):
-        raise ValueError("Brand coordinates must be finite")
-    return value + "f"
-
-
-def native_path(data):
+def validate_path(data):
     token = r"[MLC]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
-    if re.sub(token, "", data).strip(" ,\t\r\n"):
-        raise ValueError("Native brand paths support only explicit absolute M, L and C commands")
     tokens = re.findall(token, data)
-    if not tokens or tokens[0] != "M":
-        raise ValueError("Each brand path must start with M")
-    commands = {"M": ("moveTo", 2), "L": ("lineTo", 2), "C": ("cubicTo", 6)}
-    lines = []
-    index = 0
-    while index < len(tokens):
-        command = tokens[index]
-        if command not in commands:
-            raise ValueError("Every native brand path segment needs an explicit command")
-        method, count = commands[command]
-        arguments = tokens[index + 1:index + 1 + count]
-        if len(arguments) != count:
-            raise ValueError("Incomplete brand path segment")
-        lines.append("            " + method + "(" + ", ".join(map(kotlin_float, arguments)) + ")")
-        index += 1 + count
-    return "\n".join(lines)
+    if not tokens or tokens[0] != "M" or re.sub(token, "", data).strip(" ,\t\r\n"):
+        raise ValueError("Expected absolute M, L and C path geometry")
+    offset = 0
+    while offset < len(tokens):
+        count = {"M": 2, "L": 2, "C": 6}.get(tokens[offset])
+        if count is None or offset + count >= len(tokens):
+            raise ValueError("Expected a complete path segment")
+        if not all(math.isfinite(float(t)) for t in tokens[offset + 1:offset + count + 1]):
+            raise ValueError("Path coordinates must be finite")
+        offset += count + 1
 
 
-def native_mark(glyph, mark, origin):
-    paths = ",\n".join("        Path().apply {\n" + native_path(path.attrib["d"]) + "\n        }" for path in glyph)
-    layers = ",\n".join("        NativeLayeredMarkStroke(" + kotlin_float(layer.attrib["x"]) + ", "
-                         + kotlin_float(layer.attrib["stroke-opacity"]) + ", accent = "
-                         + ("false" if layer.attrib["id"] == "main" else "true") + ")" for layer in mark)
-    return f'''// Generated from {SOURCE}; run scripts/generate_brand_assets.py. Do not edit.
-package smallthingz.ui.reverb
+def component_surface():
+    # Launchers and system starting windows inflate resources before any app JNI can run.
+    # Export the component's actual fallback roles and phase-zero grain into Android resources.
+    program = r"""
+mod surface;
+use std::io::{self, Write};
+fn main() -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for (dark, role) in [(1, 0), (1, 1), (1, 2), (0, 6), (1, 6)] {
+        out.write_all(&surface::stui_v1_inspection_color(dark, role).to_be_bytes())?;
+    }
+    let mut row = [0u32; surface::TILE_SIDE];
+    let mut state = surface::GRAIN_SEED;
+    for _ in 0..64 {
+        state = surface::fill_grain(&mut row, state);
+        out.write_all(&[0])?; // PNG scanline with filter None
+        for pixel in &row[..64] {
+            out.write_all(&pixel.rotate_left(8).to_be_bytes())?; // ARGB to RGBA
+        }
+    }
+    out.flush()
+}
+"""
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        (work / "surface.rs").symlink_to(ROOT / SURFACE)
+        (work / "export.rs").write_text(program)
+        subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2021", "-Adead_code",
+                        "export.rs", "-o", "export"], cwd=work, check=True)
+        data = subprocess.check_output([work / "export"])
+    colors = [f"#{value:08X}" for value in struct.unpack(">5I", data[:20])]
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload +
+                struct.pack(">I", zlib.crc32(tag + payload)))
+    header = struct.pack(">2I5B", 64, 64, 8, 6, 0, 0, 0)
+    png = (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header) +
+           chunk(b"IDAT", zlib.compress(data[20:], 0)) + chunk(b"IEND", b""))
+    return colors, png
 
-import android.content.Context
-import android.graphics.Path
-import smallthingz.ui.R
-import smallthingz.ui.components.NativeLayeredMarkArt
-import smallthingz.ui.components.NativeLayeredMarkPalette
-import smallthingz.ui.components.NativeLayeredMarkStroke
-import smallthingz.ui.components.NativeLayeredMarkView
-import smallthingz.ui.components.nativeLayeredMarkBounds
 
-/** Canonical Reverb artwork in the retained native renderer; palette ownership stays in this library. */
-class ReverbBrandMarkView(context: Context, description: CharSequence? = null) :
-    NativeLayeredMarkView(context, description, reverbBrandArt, ::readReverbBrandPalette) {{
-    init {{ bindDefaultReverbBrandSurface() }}
-}}
-
-private const val BRAND_SIZE_DP = {MARK_SIZE_DP}f
-
-private val reverbBrandArt = NativeLayeredMarkArt(
-    sizeDp = BRAND_SIZE_DP,
-    viewport = 512f,
-    strokeWidth = {kotlin_float(glyph.attrib["stroke-width"])},
-    originX = {kotlin_float(origin)},
-    paths = listOf(
-{paths},
-    ),
-    layers = listOf(
-{layers},
-    ),
-)
-
-fun readReverbBrandPalette(context: Context): NativeLayeredMarkPalette = NativeLayeredMarkPalette(
-    context.resources.getColor(R.color.reverb_brand_background, context.theme),
-    context.resources.getColor(R.color.reverb_brand_accent, context.theme),
-    context.resources.getColor(R.color.reverb_brand_main, context.theme),
-)
-
-fun reverbBrandFillBounds(density: Float, width: Int, height: Int) = nativeLayeredMarkBounds(BRAND_SIZE_DP, density, width, height)
-'''.encode()
+def color_resources(entries):
+    colors = ET.Element("resources")
+    for name, value in entries.items():
+        ET.SubElement(colors, "color", name=name).text = value
+    return encode(colors, generated_comment=False)
 
 
 def assets(android_only=False):
-    # The library owns the color/texture derivation, including source and output drift checks.
-    plate_check = subprocess.run([sys.executable, "-B", str(ROOT / PLATE_CHECKER), "--check"],
-                                 capture_output=True, text=True, timeout=30)
-    if plate_check.returncode != 0:
-        raise ValueError("Shared brand plate export is stale: " + plate_check.stdout + plate_check.stderr)
     source = ROOT / SOURCE
     document = ET.parse(source).getroot()
     glyph = document.find(f"{SVG}defs/{SVG}g[@id='r']")
@@ -213,12 +185,27 @@ def assets(android_only=False):
         raise ValueError("Canonical SVG colors must use opaque six-digit RGB values")
     if far.get("stroke") != near.get("stroke"):
         raise ValueError("Both echoes must use the shared accent role")
-    output = {
-        "app/src/main/icon.svg": (f"<!-- Generated from {SOURCE}; run scripts/generate_brand_assets.py. -->\n".encode()
-                                  + source.read_bytes()),
-        NATIVE_MARK: native_mark(glyph, mark, translation[1]),
-    }
-    # The launcher cannot instantiate an app View: consume the library's resource plate directly.
+    for path in glyph:
+        validate_path(path.attrib["d"])
+    roles, tile = component_surface()
+    surface, ink, accent, light, dark = roles
+    output = {f"{RES}/drawable-nodpi/reverb_brand_grain_tile.png": tile}
+    output[f"{RES}/values/colors.xml"] = color_resources({
+        "reverb_window_light": light, "reverb_window_dark": dark,
+        "reverb_brand_background": surface, "reverb_brand_main": ink, "reverb_brand_accent": accent,
+        **{"launcher_" + role: "@color/reverb_brand_" + role for role in ("background", "main", "accent")},
+    })
+    # Android's public dynamic roles used by NativeSurfaceMaterial for dark ink and primary.
+    for sdk, main, accent in ((31, "system_neutral2_100", "system_accent1_200"),
+                              (34, "system_on_surface_dark", "system_primary_dark")):
+        output[f"{RES}/values-v{sdk}/colors.xml"] = color_resources({
+            "reverb_brand_main": "@android:color/" + main, "reverb_brand_accent": "@android:color/" + accent})
+    plate = ET.Element("layer-list")
+    ET.SubElement(plate, "item", android(drawable="@color/reverb_brand_background"))
+    bitmap = ET.SubElement(plate, "item")
+    ET.SubElement(bitmap, "bitmap", android(src="@drawable/reverb_brand_grain_tile", tileMode="repeat",
+                                            filter="false", alpha="0.5"))
+    output[f"{RES}/drawable/reverb_brand_plate.xml"] = encode(plate, generated_comment=False)
     background = ET.Element("layer-list")
     ET.SubElement(background, "item", android(drawable="@drawable/reverb_brand_plate"))
     output["app/src/main/res/drawable/ic_launcher_background.xml"] = encode(background)
@@ -255,46 +242,11 @@ def assets(android_only=False):
             duration="960", interpolator="@interpolator/reverb_splash_reveal", propertyName=prop,
             valueFrom=start, valueTo=end, valueType="floatType",
         )))
-    colors = ET.Element("resources")
-    for name, value in (("background", "@color/reverb_brand_surface"),
-                        ("accent", "@color/reverb_brand_surface_accent"),
-                        ("main", "@color/reverb_brand_surface_main")):
-        ET.SubElement(colors, "color", {"name": "reverb_brand_" + name}).text = value
-    output[f"{RES}/values/reverb_brand_colors.xml"] = encode(colors)
-    # Runtime palette ownership stays in native-ui. Android resolves each alias through the
-    # library's active qualifier, so launcher and in-app colors cannot acquire separate values.
-    qualifiers = {"values"} | {path.parent.name for path in
-        (ROOT / RES).glob("values*/reverb_brand_colors.xml")}
-    roles = {"reverb_brand_background", "reverb_brand_accent", "reverb_brand_main"}
-    for qualifier in sorted(qualifiers):
-        if qualifier != "values":
-            palette = ET.parse(ROOT / f"{RES}/{qualifier}/reverb_brand_colors.xml").getroot()
-            if {entry.get("name") for entry in palette} != roles:
-                raise ValueError(f"{qualifier} must define the three canonical brand color roles")
-            # All configurations use one shared foreground/content chain, including fallback ink.
-            for entry in palette:
-                role = entry.get("name")[len("reverb_brand_"):]
-                entry.text = "@color/reverb_brand_surface" + ("" if role == "background" else "_" + role)
-            output[f"{RES}/{qualifier}/reverb_brand_colors.xml"] = encode(palette)
-        aliases = ET.Element("resources")
-        for role in ("background", "accent", "main"):
-            ET.SubElement(aliases, "color", {"name": "launcher_" + role}).text = "@color/reverb_brand_" + role
-        output[f"app/src/main/res/{qualifier}/colors.xml"] = encode(aliases)
-    # A new qualifier or a second resource file must not override a generated alias silently.
-    owners = [ROOT / "app", ROOT / "native-ui", *(ROOT / "native-ui/applications").iterdir()]
-    for prefix, managed in (
-        ("launcher_", set(output)),
-        ("reverb_brand_", {
-            f"{RES}/{qualifier}/reverb_brand_colors.xml" for qualifier in qualifiers} | BRAND_SURFACE_FILES),
-    ):
-        # The app can shadow a library resource too; ownership crosses the merge boundary.
-        for path in (path for owner in owners
-                     for path in owner.glob("src/*/res/values*/*.xml")):
-            for entry in ET.parse(path).getroot():
-                is_color = entry.tag == "color" or (entry.tag == "item" and entry.get("type") == "color")
-                name = entry.get("name", "")
-                if is_color and (name == "native_amoled_foreground_fill"
-                                 or (name.startswith(prefix) and path.relative_to(ROOT).as_posix() not in managed)):
+    for path in (ROOT / "app/src").glob("*/res/values*/*.xml"):
+        for entry in ET.parse(path).getroot():
+            kind = entry.get("type") if entry.tag == "item" else entry.tag
+            if kind == "color" and entry.get("name", "").startswith(("launcher_", "reverb_brand_")):
+                if path.relative_to(ROOT).as_posix() not in output:
                     raise ValueError(f"Brand color override outside canonical/generated palette: {path.relative_to(ROOT)}")
     for name, (background, dark_navigation_icons, main_ink) in SPLASH_PALETTES.items():
         palette = ET.Element("resources")
@@ -315,11 +267,10 @@ def assets(android_only=False):
     # Android merges resources by type/name, regardless of source set, qualifier or extension.
     # The exact v26/v33 adaptive pairs are both managed, including each round alias.
     managed_geometry = {name for name in output
-                        if name.startswith("app/src/main/res/") and Path(name).parent.name in ("drawable", "animator")}
-    managed_geometry |= BRAND_PLATE_FILES | set(wrappers)
+                        if name.startswith("app/src/main/res/") and resource_key(Path(name))[0] in ("drawable", "animator")}
+    managed_geometry |= set(wrappers)
     geometry = {resource_key(Path(name)) for name in managed_geometry}
-    for path in (path for owner in owners
-                 for path in owner.glob("src/*/res/*/*")):
+    for path in (ROOT / "app/src").glob("*/res/*/*"):
         if not path.is_file():
             continue
         key = resource_key(path)
@@ -351,12 +302,12 @@ def main():
     if args.check:
         if changed:
             raise SystemExit("Regenerate brand assets: " + ", ".join(changed))
-        print(f"All {len(output)} generated brand assets match the canonical library sources")
+        print(f"All {len(output)} generated brand assets match the Reverb SVG and native-components surface")
     else:
         for name in changed:
             (ROOT / name).parent.mkdir(parents=True, exist_ok=True)
             (ROOT / name).write_bytes(output[name])
-        print(f"Updated {len(changed)} brand assets from the canonical library sources")
+        print(f"Updated {len(changed)} brand assets from the Reverb SVG and native-components surface")
 
 
 if __name__ == "__main__":
