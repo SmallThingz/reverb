@@ -8,10 +8,8 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Picture
 import android.graphics.Rect
-import android.graphics.drawable.ColorDrawable
 import android.os.Looper
 import android.view.View
 import android.widget.ScrollView
@@ -36,8 +34,11 @@ import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -139,13 +140,24 @@ class NativeActivityNotificationRangeTest {
 
     private fun exerciseWithAnimations(scenario: CoverCase) {
         val previousScale = ValueAnimator.getDurationScale()
+        val paced = scenario == CoverCase.FORWARD_ENTRY
+        val previousPaused = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
         val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
             .apply { isAccessible = true }
         try {
+            if (paced) {
+                ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+                ShadowChoreographer.setPaused(true)
+            }
             setScale.invoke(null, 1f)
             exercise(scenario)
         } finally {
             setScale.invoke(null, previousScale)
+            if (paced) {
+                ShadowChoreographer.setFrameDelay(previousDelay)
+                ShadowChoreographer.setPaused(previousPaused)
+            }
         }
     }
 
@@ -431,73 +443,124 @@ class NativeActivityNotificationRangeTest {
         }
     }
 
+    // Draw the real compositor first. Compare against the same coordinates in an independently
+    // drawn live subtree or an acquired Picture, including the shell background under transparent pixels.
+    private fun readScene(motion: NativeScreenMotion, bounds: Rect, draw: (Canvas) -> Unit): Bitmap {
+        require(!bounds.isEmpty && Rect(0, 0, motion.width, motion.height).contains(bounds))
+        val bitmap = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+        motion.background?.draw(canvas)
+        draw(canvas)
+        return bitmap
+    }
+
+    private fun assertScenePixels(motion: NativeScreenMotion, bounds: Rect, stage: String,
+                                  same: Boolean = true, actual: (Canvas) -> Unit = motion::draw,
+                                  expected: (Canvas) -> Unit) {
+        val displayed = readScene(motion, bounds, actual)
+        try {
+            val reference = readScene(motion, bounds, expected)
+            try {
+                if (displayed.sameAs(reference) != same) {
+                    var difference = "identical"
+                    for (y in 0 until bounds.height()) {
+                        val x = (0 until bounds.width()).firstOrNull { displayed.getPixel(it, y) != reference.getPixel(it, y) }
+                        if (x != null) {
+                            difference = "(%d,%d) displayed=%08x reference=%08x".format(
+                                bounds.left + x, bounds.top + y, displayed.getPixel(x, y), reference.getPixel(x, y))
+                            break
+                        }
+                    }
+                    fail("$stage bounds=$bounds $difference moving=${motion.moving} " +
+                        "pose=${ReflectionHelpers.getField<Float>(motion, "pose")}")
+                }
+            } finally { reference.recycle() }
+        } finally { displayed.recycle() }
+    }
+
     private fun disconnectDuringEntry(controller: ActivityController<MainActivity>, motion: NativeScreenMotion,
                                       renderer: NativeReverbWindow, home: NativeHomeScreen,
                                       connection: ServiceConnection, slot: String) {
         val activity = controller.get()
         val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
         val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
-        val marker = ColorDrawable(Color.CYAN).apply { setBounds(4, 4, 12, 12) }
-        try {
-            tapNotification(controller) {
-                assertTrue(requireNotNull(motion.content.findViewWithTag<View>(slot)).isShown)
-                motion.content.overlay.add(marker)
-            }
-        } finally {
-            motion.content.overlay.remove(marker)
+        val host = motion.content
+        val wave = requireNotNull(host.findViewWithTag<View>(slot))
+        val export = requireNotNull(host.findViewWithTag<View>("range.submit"))
+        tapNotification(controller) { assertTrue(wave.isShown && export.isShown) }
+        val acquired = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
+        assertSame(wave, host.findViewWithTag<View>(slot))
+        assertSame(export, host.findViewWithTag<View>("range.submit"))
+        val exportBounds = Rect(0, 0, export.width, export.height)
+        host.offsetDescendantRectToMyCoords(export, exportBounds)
+        assertScenePixels(motion, exportBounds, "Acquired Range contains its mounted Export action",
+            actual = { it.drawPicture(acquired) }, expected = host::draw)
+
+        // Unpaused shadow vsync can deliver the entire animator during one looper drain.
+        // Advance the real frame callbacks singly until both owners have visible pixels.
+        val observations = mutableListOf<String>()
+        fun advance(millis: Long) {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(millis))
+            shadowOf(Looper.getMainLooper()).idle()
         }
-        // nativeScreenRoute() is deliberately null during motion. Waiting for "library" there
-        // would miss the period when real Library content and the captured Range are both drawn.
-        await("first presented Library page with an unfinished forward entry") {
-            val pose = ReflectionHelpers.getField<Float>(motion, "pose")
-            motion.moving && ReflectionHelpers.getField<Boolean>(motion, "destinationPresented") &&
-                motion.height * pose > 12f && motion.height * (1f - pose) > 12f
+        var pose = 0f
+        for (i in 0..32) {
+            pose = ReflectionHelpers.getField(motion, "pose")
+            val presented = ReflectionHelpers.getField<Boolean>(motion, "destinationPresented")
+            val about = host.findViewWithTag<View>("nav:about")
+            observations += "$i moving=${motion.moving} presented=$presented pose=$pose header=${about?.width}x${about?.height}"
+            if (motion.moving && presented && pose in 0.25f..0.75f && about?.isLaidOut == true) break
+            if (i == 32 || !motion.moving) fail("Missed unfinished Library entry: " + observations.joinToString())
+            advance(16)
         }
         assertTrue(ReflectionHelpers.getField<Boolean>(motion, "entering"))
         assertTrue(ReflectionHelpers.getField<Boolean>(motion, "committed"))
         assertEquals("library", ReflectionHelpers.getField<String>(motion, "panel"))
+        assertSame(acquired, ReflectionHelpers.getField<Picture>(motion, "source"))
         val library = owners.getValue("library")
         val filesTitle = activity.getString(R.string.files_tab)
         assertEquals(filesTitle, ReflectionHelpers.getField<NativePage>(activity, "presented").title)
         assertEquals(listOf("home", "library"), routes.snapshot())
         assertEquals(slot, requireNotNull(home.coveredRangePreviewPage()).items.single { it.kind == "library-range" }.id)
+        val about = requireNotNull(host.findViewWithTag<View>("nav:about"))
+        assertTrue(about.isAttachedToWindow && about.width > 0 && about.height > 0)
+        assertFalse(wave.isAttachedToWindow)
 
-        val sample = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-        fun pixel(y: Float = 8f, draw: (Canvas) -> Unit): Int {
-            sample.eraseColor(Color.TRANSPARENT)
-            draw(Canvas(sample).apply { translate(-8f, -y) })
-            return sample.getPixel(0, 0)
+        // Exclude the separately composed edge glyph and the fractional pixel at the seam.
+        val left = motion.width / 3
+        val right = motion.width - left
+        val libraryTop = motion.height * (1f - pose)
+        val upper = Rect(left, 0, right, libraryTop.toInt())
+        val lower = Rect(left, libraryTop.toInt() + 1, right, motion.height)
+        assertScenePixels(motion, upper, "Visible acquired Range") { it.drawPicture(acquired) }
+        assertScenePixels(motion, lower, "Translated live Library including its toolbar") {
+            it.translate(0f, libraryTop)
+            motion.background?.draw(it)
+            host.draw(it)
         }
-        val libraryMarker = ColorDrawable(Color.MAGENTA).apply { setBounds(4, 4, 12, 12) }
-        motion.content.overlay.add(libraryMarker)
-        try {
-            val source = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
-            assertEquals("The recorded source is the range that was on screen", Color.CYAN, pixel { it.drawPicture(source) })
-            val libraryTop = motion.height * (1f - ReflectionHelpers.getField<Float>(motion, "pose"))
-            assertEquals("The entry still exposes the outgoing range", Color.CYAN, pixel { motion.draw(it) })
-            assertEquals("Live Library is already visible below the range", Color.MAGENTA, pixel(libraryTop + 8f, motion::draw))
-            connection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
-            assertEquals("The first draw after disconnect uses live Library", Color.MAGENTA, pixel { motion.draw(it) })
-            fun assertSameLibrary() {
-                assertFalse(motion.moving)
-                assertEquals(listOf("home", "library"), routes.snapshot())
-                assertEquals("library", activity.nativeScreenRoute())
-                assertEquals(filesTitle, requireNotNull(activity.nativeScreenPage()).title)
-                assertSame(library, owners.getValue("library"))
-                assertSame(home, owners.getValue("home"))
-            }
-            assertSameLibrary()
-            assertNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
-            assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
-            assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
-            assertNull(home.coveredRangePreviewPage())
-            assertNull(NativeLibraryRangeSlots.published(slot))
-            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
-            assertSameLibrary()
-        } finally {
-            motion.content.overlay.remove(libraryMarker)
-            sample.recycle()
+        assertScenePixels(motion, upper, "Acquired Range differs from stationary Library",
+            same = false, expected = host::draw)
+        connection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
+        assertScenePixels(motion, upper, "First draw after disconnect exposes stationary Library", expected = host::draw)
+        assertSame(about, host.findViewWithTag<View>("nav:about"))
+        fun assertSameLibrary() {
+            assertFalse(motion.moving)
+            assertEquals(listOf("home", "library"), routes.snapshot())
+            assertEquals("library", activity.nativeScreenRoute())
+            assertEquals(filesTitle, requireNotNull(activity.nativeScreenPage()).title)
+            assertSame(library, owners.getValue("library"))
+            assertSame(home, owners.getValue("home"))
         }
+        assertSameLibrary()
+        assertNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
+        assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
+        assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
+        assertNull(home.coveredRangePreviewPage())
+        assertNull(NativeLibraryRangeSlots.published(slot))
+        repeat(31) { advance(16) }
+        advance(4)
+        assertSameLibrary()
     }
 
     private fun disconnectDuringBack(scenario: CoverCase, activity: MainActivity, motion: NativeScreenMotion,
@@ -519,16 +582,12 @@ class NativeActivityNotificationRangeTest {
         assertSame(picture, ReflectionHelpers.getField<Picture?>(motion, "destination"))
         assertEquals(listOf("home", "library"), routes.snapshot())
 
-        // Add a pixel to the live child only after Motion has recorded both pictures.
-        val marker = ColorDrawable(Color.MAGENTA).apply { setBounds(4, 4, 12, 12) }
-        val sample = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-        fun displayedPixel(): Int {
-            sample.eraseColor(Color.TRANSPARENT)
-            val canvas = Canvas(sample)
-            canvas.translate(-(motion.content.left + 8f), -(motion.content.top + 8f))
-            motion.draw(canvas)
-            return sample.getPixel(0, 0)
-        }
+        val host = motion.content
+        val about = requireNotNull(host.findViewWithTag<View>("nav:about"))
+        assertTrue(about.isAttachedToWindow && about.width > 0 && about.height > 0)
+        // At .4 Back progress this upper region is entirely the acquired Home Range.
+        val left = motion.width / 3
+        val upper = Rect(left, 0, motion.width - left, (motion.height * .4f).toInt() - 1)
         fun assertLiveHome() {
             assertEquals(listOf("home"), routes.snapshot())
             assertEquals("home", activity.nativeScreenRoute())
@@ -541,10 +600,19 @@ class NativeActivityNotificationRangeTest {
             assertFalse(motion.moving)
             assertFalse(activity.isFinishing)
         }
-        motion.content.overlay.add(marker)
+        assertScenePixels(motion, upper, "Drag draws acquired Home Range") { it.drawPicture(picture) }
+        assertScenePixels(motion, upper, "Acquired Range differs from live Library", same = false, expected = host::draw)
+        val capturedLibrary = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
+        val buttonBounds = Rect(0, 0, about.width, about.height)
+        host.offsetDescendantRectToMyCoords(about, buttonBounds)
+        var completions = 0
+        val originalAlpha = about.alpha
+        // Both pictures already exist. Change the real About face so even a replay of
+        // the formerly identical Library picture is distinguishable from its current pixels.
+        about.alpha = .5f
         try {
-            assertNotEquals("The drag draws the acquired pictures", Color.MAGENTA, displayedPixel())
-            var completions = 0
+            assertScenePixels(motion, buttonBounds, "Captured and current Library About faces differ",
+                same = false, actual = { it.drawPicture(capturedLibrary) }, expected = host::draw)
             if (scenario == CoverCase.SETTLING) {
                 dispatcher.onBackPressed()
                 assertTrue(motion.closingToHome)
@@ -561,42 +629,57 @@ class NativeActivityNotificationRangeTest {
 
             connection.onServiceDisconnected(ComponentName(activity, ReverbService::class.java))
             // No looper advance or new Back event between disconnect and this draw.
-            assertEquals("Disconnect exposes the live child on the first draw", Color.MAGENTA, displayedPixel())
-            assertFalse(motion.moving)
-            assertFalse(motion.ownsPanelBack)
-            assertNull(ReflectionHelpers.getField<Picture?>(motion, "destination"))
-            assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
-            assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
-            assertNull(home.coveredRangePreviewPage())
-            assertNull(NativeLibraryRangeSlots.published(slot))
-            if (scenario == CoverCase.SETTLING) {
-                assertEquals(1, completions)
-            } else {
-                fun assertLibrary() {
-                    assertEquals(listOf("home", "library"), routes.snapshot())
-                    assertEquals("library", activity.nativeScreenRoute())
-                    assertSame(library, owners.getValue("library"))
-                    assertFalse(motion.moving)
+            val first = readScene(motion, upper, motion::draw)
+            try {
+                val fromFirst: (Canvas) -> Unit = { it.drawBitmap(first, null, upper, null) }
+                assertScenePixels(motion, upper, "Disconnect exposes the live child on the first draw",
+                    actual = fromFirst, expected = host::draw)
+                assertScenePixels(motion, upper, "First live draw retires the acquired Range",
+                    same = false, actual = fromFirst) { it.drawPicture(picture) }
+                assertScenePixels(motion, upper, "First live draw differs from the acquired Library",
+                    same = false, actual = fromFirst) { it.drawPicture(capturedLibrary) }
+                if (scenario == CoverCase.SETTLING) {
+                    assertTrue(requireNotNull(host.findViewWithTag<View>("home.select.one")).isAttachedToWindow)
+                    assertFalse(about.isAttachedToWindow)
+                } else {
+                    assertSame(about, host.findViewWithTag<View>("nav:about"))
+                    assertTrue("First-draw sample includes the whole About face", upper.contains(buttonBounds))
+                    assertScenePixels(motion, buttonBounds, "Retained live About after disconnect",
+                        actual = fromFirst, expected = host::draw)
                 }
+            } finally { first.recycle() }
+        } finally { about.alpha = originalAlpha }
+        assertFalse(motion.moving)
+        assertFalse(motion.ownsPanelBack)
+        assertNull(ReflectionHelpers.getField<Picture?>(motion, "destination"))
+        assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
+        assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
+        assertNull(home.coveredRangePreviewPage())
+        assertNull(NativeLibraryRangeSlots.published(slot))
+        if (scenario == CoverCase.SETTLING) {
+            assertEquals(1, completions)
+        } else {
+            fun assertLibrary() {
+                assertEquals(listOf("home", "library"), routes.snapshot())
+                assertEquals("library", activity.nativeScreenRoute())
+                assertSame(library, owners.getValue("library"))
+                assertFalse(motion.moving)
+            }
+            assertLibrary()
+            if (scenario == CoverCase.DRAG_CANCEL) {
+                dispatcher.dispatchOnBackCancelled()
                 assertLibrary()
-                if (scenario == CoverCase.DRAG_CANCEL) {
-                    dispatcher.dispatchOnBackCancelled()
-                    assertLibrary()
-                    dispatcher.dispatchOnBackStarted(start)
-                    dispatcher.dispatchOnBackProgressed(drag)
-                    assertLibrary()
-                }
-                dispatcher.onBackPressed()
+                dispatcher.dispatchOnBackStarted(start)
+                dispatcher.dispatchOnBackProgressed(drag)
+                assertLibrary()
             }
+            dispatcher.onBackPressed()
+        }
+        assertLiveHome()
+        if (scenario == CoverCase.SETTLING) {
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            assertEquals("The old settle cannot finish again", 1, completions)
             assertLiveHome()
-            if (scenario == CoverCase.SETTLING) {
-                shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
-                assertEquals("The old settle cannot finish again", 1, completions)
-                assertLiveHome()
-            }
-        } finally {
-            motion.content.overlay.remove(marker)
-            sample.recycle()
         }
     }
 }
