@@ -60,6 +60,52 @@ class NativeMainPanelMotionTest {
         }
     }
 
+    @Test fun fullyClosedRevealKeepsZeroDefaultAndClearsPriorBackCompletion() = panels { route ->
+        val slop = ViewConfiguration.get(activity).scaledTouchSlop
+        val handoffs = mutableListOf<Float>()
+        val preview = motion.preview
+        motion.preview = { target ->
+            if (target == route) handoffs += pose
+            preview(target)
+        }
+
+        pull(route, MotionEvent.ACTION_DOWN, 0f)
+        cross(route, 2f)
+        assertEquals(listOf(0f), handoffs)
+        assertEquals(.002f, pose, 1e-6f)
+        pull(route, MotionEvent.ACTION_UP, slop + 2f)
+        settle()
+        assertEquals(listOf("home"), routes.snapshot())
+        assertEquals(0, navigationCount)
+
+        open(route)
+        settle()
+        hardwareBack()
+        assertTrue(motion.closingToHome)
+        assertEquals(route, routes.current)
+        settle()
+        assertEquals(listOf("home"), routes.snapshot())
+        assertEquals(0f, pose, 0f)
+
+        pull(route, MotionEvent.ACTION_DOWN, 0f)
+        cross(route, 2f)
+        assertEquals(listOf(0f, 0f), handoffs)
+        assertEquals(.002f, pose, 1e-6f)
+        cross(route, 202f)
+        assertEquals(.202f, pose, 1e-6f)
+        pull(route, MotionEvent.ACTION_UP, slop + 202f)
+        assertEquals(listOf("home", route), routes.snapshot())
+        settle()
+        // Give any callback left by the prior Back another full settlement interval to run.
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            .idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(1f, pose, 0f)
+        assertEquals(listOf("home", route), routes.snapshot())
+        assertEquals(2, navigationCount)
+        assertFalse(motion.moving)
+        assertNull(animator)
+    }
+
     @Test fun predictiveBackTakesOpeningPoseAndDisownsOldAnimator() = panels { route ->
         open(route); frame(.4f)
         val held = pose

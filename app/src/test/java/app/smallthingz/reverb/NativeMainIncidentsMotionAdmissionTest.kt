@@ -1,25 +1,35 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
 import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.lifecycle.lifecycleScope
+import java.time.Duration
 import java.time.ZoneId
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
@@ -136,5 +146,210 @@ class NativeMainIncidentsMotionAdmissionTest {
         f.host.activity.onBackPressedDispatcher.onBackPressed()
         assertEquals("incidents", f.host.routes.current); assertTrue(f.screen.previewsRouteBack)
         assertTrue(f.store.deleted.isEmpty())
+    }
+
+    /** Only history storage is substituted. Main's renderer, motion guard and dispatcher handle every click. */
+    private class Mounted(val activity: MainActivity, val store: Store) {
+        val motion: NativeScreenMotion = ReflectionHelpers.getField(activity, "motion")
+        val routes: NativeRouteStack = ReflectionHelpers.getField(activity, "routes")
+        private val owners: Map<String, NativeScreen> = ReflectionHelpers.getField(activity, "owners")
+        val screen get() = owners.getValue("incidents") as NativeIncidentsScreen
+        val pose: Float get() = ReflectionHelpers.getField(motion, "pose")
+        val animator: ValueAnimator? get() = ReflectionHelpers.getField(motion, "animator")
+        private val main = shadowOf(Looper.getMainLooper())
+        private val select get() = motion.content.findViewWithTag<Button>("selection.start")
+
+        fun await(description: String, ready: () -> Boolean) {
+            repeat(90) {
+                if (ready()) return
+                main.idleFor(Duration.ofMillis(16))
+            }
+            assertTrue("$description (route=${routes.current}, moving=${motion.moving}, pose=$pose)", ready())
+        }
+
+        fun click(view: View) {
+            assertTrue("Attached and measured action: $view", view.isAttachedToWindow && view.width > 0 && view.height > 0)
+            val node = view.createAccessibilityNodeInfo()
+            try {
+                assertTrue(node.isEnabled)
+                assertTrue(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList)
+            } finally {
+                @Suppress("DEPRECATION")
+                node.recycle()
+            }
+            assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            main.idle()
+        }
+
+        fun open() {
+            await("Home Incidents action") {
+                activity.nativeScreenRoute() == "home" &&
+                    motion.content.findViewWithTag<Button>("nav:incidents")?.isLaidOut == true
+            }
+            click(requireNotNull(motion.content.findViewWithTag<Button>("nav:incidents")))
+            await("Incidents entry animator") { animator != null }
+            hold(.4f)
+            await("Hydrated Select and Clear buttons on the moving panel") {
+                select?.let { it.isLaidOut && it.isEnabled } == true &&
+                    sibling(R.string.incidents_clear_all)?.let { it.isLaidOut && it.isEnabled } == true
+            }
+        }
+
+        fun hold(fraction: Float) = requireNotNull(animator).run {
+            pause()
+            setCurrentFraction(fraction)
+        }
+
+        fun settle(endpoint: Float) {
+            requireNotNull(animator).end()
+            assertFalse(motion.moving)
+            assertEquals(endpoint, pose, 0f)
+        }
+
+        // Clear and Delete have localized labels but no action tags. Resolve only real buttons
+        // in the same mounted controls plane as Select (or Select All in selection mode).
+        private fun sibling(label: Int): Button? {
+            val anchor = select ?: motion.content.findViewWithTag<Button>("selection.all") ?: return null
+            val controls = anchor.parent as ViewGroup
+            return (0 until controls.childCount).map(controls::getChildAt).filterIsInstance<Button>()
+                .singleOrNull { it.text.toString() == activity.getString(label) }
+        }
+
+        fun blocked(phase: String) {
+            val owner = screen
+            val heldAnimator = animator
+            val heldPose = pose
+            val selectButton = requireNotNull(select)
+            val clearButton = requireNotNull(sibling(R.string.incidents_clear_all))
+            assertTrue(phase, motion.moving)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, motion.content.importantForAccessibility)
+            for (button in listOf(selectButton, clearButton)) {
+                click(button)
+                assertEquals(phase, "incidents", routes.current)
+                assertSame(phase, owner, screen)
+                assertTrue("$phase: ${button.text} changed selection or opened Clear", screen.previewsRouteBack)
+                assertNull(phase, screen.page().sheet)
+                assertFalse(phase, ShadowDialog.getLatestDialog()?.isShowing == true)
+                assertTrue(phase, store.deleted.isEmpty())
+                assertTrue(phase, motion.moving)
+                assertEquals(phase, heldPose, pose, 0f)
+                assertSame(phase, heldAnimator, animator)
+            }
+        }
+
+        fun enterSelection() {
+            click(requireNotNull(select))
+            await("Settled Select enters selection and mounts Select All") {
+                !screen.previewsRouteBack && motion.content.findViewWithTag<Button>("selection.all")?.isLaidOut == true
+            }
+        }
+
+        fun checkSettledDeleteAndClear() {
+            enterSelection()
+            click(requireNotNull(motion.content.findViewWithTag<Button>("selection.all")))
+            await("Select All enables the mounted Delete button") {
+                sibling(R.string.incidents_delete_selected)?.isEnabled == true
+            }
+            click(requireNotNull(sibling(R.string.incidents_delete_selected)))
+            assertEquals(listOf(listOf(store.incident)), store.deleted)
+            await("Deletion exits selection and restores Clear") {
+                screen.previewsRouteBack && sibling(R.string.incidents_clear_all)?.isLaidOut == true
+            }
+            click(requireNotNull(sibling(R.string.incidents_clear_all)))
+            await("Clear opens its confirmation") {
+                val dialog = ShadowDialog.getLatestDialog()
+                activity.nativeScreenPage()?.sheet?.destructiveId == "confirm.delete" && dialog?.isShowing == true &&
+                    dialog.findViewById<TextView>(R.id.confirm_message)?.text.toString() ==
+                    activity.getString(R.string.incidents_clear_all_detail)
+            }
+            assertEquals("Opening Clear must not delete again", listOf(listOf(store.incident)), store.deleted)
+        }
+    }
+
+    private fun withMounted(exercise: Mounted.() -> Unit) {
+        val prefs = getRecorderPreferences(RuntimeEnvironment.getApplication())
+        val onboarding = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+        val oldScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+        try {
+            assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+            setScale.invoke(null, 1f)
+            controller.create()
+            val activity = controller.get()
+            val store = Store(activity)
+            val history = ReflectionHelpers.callInstanceMethod<NativeIncidentHistory>(activity, "getIncidentHistory")
+            ReflectionHelpers.setField(history.controller, "access", store)
+            val mounted = Mounted(activity, store)
+            controller.start().resume().visible()
+            mounted.await("Attached Main window") { mounted.motion.isAttachedToWindow }
+            controller.windowFocusChanged(true)
+            mounted.exercise()
+        } finally {
+            try { controller.close() } finally {
+                setScale.invoke(null, oldScale)
+                assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, onboarding).commit())
+            }
+        }
+    }
+
+    @Test
+    @Config(application = ReverbApplication::class, qualifiers = "w360dp-h640dp-mdpi")
+    fun predictiveCancelKeepsHeaderEffectsBlockedThroughReturnAndRestoresDeletion() = withMounted {
+        open()
+        settle(1f)
+        val outgoing = screen
+        val dispatcher = activity.onBackPressedDispatcher
+        dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
+        assertEquals(1f, pose, 0f)
+        blocked("predictive start at zero displacement")
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, .02f, BackEventCompat.EDGE_LEFT))
+        val released = pose
+        assertTrue(released > 0f && released < 1f)
+        blocked("predictive progress")
+        dispatcher.dispatchOnBackCancelled()
+        assertEquals(released, pose, .0001f)
+        hold(.4f)
+        assertTrue(pose > released && pose < 1f)
+        blocked("return after cancel")
+        settle(1f)
+        assertSame(outgoing, screen)
+        assertTrue(screen.previewsRouteBack)
+        checkSettledDeleteAndClear()
+    }
+
+    @Test
+    @Config(application = ReverbApplication::class, qualifiers = "w360dp-h640dp-mdpi")
+    fun entryAndExitBlockHeaderEffectsWhileAccessibleBackCanClose() = withMounted {
+        open()
+        val opening = pose
+        assertTrue(opening > 0f && opening < 1f)
+        blocked("entry")
+        val back = motion.createAccessibilityNodeInfo()
+        try {
+            assertTrue(back.isVisibleToUser)
+            assertEquals(activity.getString(R.string.back), back.contentDescription.toString())
+        } finally {
+            @Suppress("DEPRECATION")
+            back.recycle()
+        }
+        click(motion)
+        assertTrue(motion.closingToHome)
+        assertEquals(opening, pose, .0001f)
+        hold(.5f)
+        assertTrue(pose > 0f && pose < opening)
+        blocked("committed exit")
+        settle(0f)
+        assertEquals("home", routes.current)
+        assertTrue(store.deleted.isEmpty())
+        open()
+        settle(1f)
+        enterSelection()
+        click(requireNotNull(motion.content.findViewWithTag<Button>("back")))
+        assertEquals("incidents", routes.current)
+        assertTrue(screen.previewsRouteBack)
+        assertFalse(motion.moving)
+        assertTrue(store.deleted.isEmpty())
     }
 }
