@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.media.MediaPlayer
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,7 +17,10 @@ class RecordingInlinePlayerLifecycleTest : InlineLibraryPlaybackFixture() {
             RecordingPlayback.seek(row, 1000, true)
             idle()
             assertTrue(queue.pending && queue.resume)
-            touch(range, MotionEvent.ACTION_DOWN, 250f)
+            assertEquals(1000, media.pendingSeek)
+            assertTrue("The prepared service must admit this row's scrub", RecordingPlayback.canScrub(row))
+            assertEquals(View.VISIBLE, range.view.windowVisibility)
+            assertTrue("The mounted waveform must admit DOWN", touch(range, MotionEvent.ACTION_DOWN, 250f))
             assertTrue(range.gestureActive)
             assertFalse(range.touchedPosition)
             if (pauseActivity) controller.pause() else (range.view.parent as ViewGroup).removeView(range.view)
