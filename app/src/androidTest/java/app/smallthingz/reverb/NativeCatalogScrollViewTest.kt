@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -15,7 +16,8 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NativeCatalogScrollViewTest {
     @Test fun physicalRightDragReachesBothEndsInLtrAndRtl() = runOnDeviceMain {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
         for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
             val view = NativeCatalogScrollView(context).apply {
                 layoutDirection = direction
@@ -29,6 +31,15 @@ class NativeCatalogScrollViewTest {
                     View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                 view.layout(0, 0, width, height)
             }
+            val directionName = if (direction == View.LAYOUT_DIRECTION_LTR) "ltr" else "rtl"
+            fun recordPlacement(step: String) {
+                val key = "reverb.catalogThumb.$directionName.$step"
+                instrumentation.addResults(Bundle().apply {
+                    putInt("$key.scrollY", view.scrollY)
+                    putInt("$key.viewportHeight", view.height)
+                    putInt("$key.contentHeight", view.getChildAt(0).height)
+                })
+            }
             layoutViewport()
             view.catalogThumb = true
             val down = SystemClock.uptimeMillis()
@@ -41,14 +52,17 @@ class NativeCatalogScrollViewTest {
             touch(MotionEvent.ACTION_MOVE, height - 1f)
             assertTrue(view.hasPendingThumbPlacement)
             layoutViewport()
+            recordPlacement("moveBottom")
             assertEquals(1_000_000 - height, view.scrollY)
             touch(MotionEvent.ACTION_MOVE, 1f)
             layoutViewport()
+            recordPlacement("moveTop")
             assertEquals(0, view.scrollY)
             touch(MotionEvent.ACTION_UP, height - 1f)
             assertFalse(view.isThumbDragging)
             assertTrue(view.hasPendingThumbPlacement)
             layoutViewport()
+            recordPlacement("upBottom")
             assertFalse(view.hasPendingThumbPlacement)
             assertEquals(1_000_000 - height, view.scrollY)
         }
