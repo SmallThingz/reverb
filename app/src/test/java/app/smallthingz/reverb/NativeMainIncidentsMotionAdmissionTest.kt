@@ -48,14 +48,19 @@ class NativeMainIncidentsMotionAdmissionTest {
             override fun requestPermissions(code: Int, names: Array<String>) = error("unexpected permission")
         }, NativeIncidentHistory(IncidentHistoryController(store), host.activity.lifecycleScope))
         private var target = ""
-        private var delivered = 0
+        private val childTouches = mutableListOf<Int>()
+        private val delivered = mutableListOf<String>()
         init {
             host.activity.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() { if (!screen.back()) host.back() }
             })
             val button = View(host.activity).apply {
+                setOnTouchListener { _, event ->
+                    childTouches.add(event.actionMasked)
+                    false
+                }
                 setOnClickListener {
-                    delivered++
+                    delivered.add(target)
                     screen.action(target, "")
                 }
             }
@@ -67,18 +72,32 @@ class NativeMainIncidentsMotionAdmissionTest {
         }
         fun tap(id: String, expected: Boolean) {
             target = id
-            screen.page()
-            val before = delivered
+            assertTrue("Expected enabled action $id", screen.page().items.any { it.id == id && it.enabled })
+            val touchStart = childTouches.size
+            val clickStart = delivered.size
             host.touch.one(MotionEvent.ACTION_DOWN, 200f, 150f)
             host.touch.one(MotionEvent.ACTION_UP, 200f, 150f)
-            shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(before + if (expected) 1 else 0, delivered)
+            val stream = if (expected) listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP) else emptyList()
+            assertEquals("Child touch stream for $id", stream, childTouches.drop(touchStart))
+            // A settled child can post View.performClick. A blocked child got no input;
+            // draining the looper here would also advance the animator between header probes.
+            if (expected) shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Screen callback for $id", if (expected) listOf(id) else emptyList(), delivered.drop(clickStart))
         }
         fun blocked() {
+            val animator = host.animator
+            val pose = host.pose
+            assertTrue(host.motion.moving)
             assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
                 host.motion.content.importantForAccessibility)
-            tap("selection.start", false); tap("clear.all", false)
-            assertNull(screen.page().sheet); assertTrue(store.deleted.isEmpty())
+            tap("selection.start", false)
+            tap("clear.all", false)
+            assertSame(animator, host.animator)
+            assertEquals(pose, host.pose, 0f)
+            assertTrue(host.motion.moving)
+            assertTrue(screen.previewsRouteBack)
+            assertNull(screen.page().sheet)
+            assertTrue(store.deleted.isEmpty())
         }
         override fun close() { screen.close(); host.close() }
     }
@@ -87,7 +106,12 @@ class NativeMainIncidentsMotionAdmissionTest {
         f.host.open("incidents"); f.host.settle()
         f.host.startBack(); f.blocked()
         f.host.motion.progressBack(.65f); f.blocked()
-        f.host.motion.cancelBack(); f.host.frame(.4f); f.blocked()
+        val released = f.host.pose
+        f.host.motion.cancelBack()
+        assertEquals(released, f.host.pose, .0001f)
+        f.host.frame(.4f)
+        assertTrue(f.host.pose > released && f.host.pose < 1f)
+        f.blocked()
         f.host.settle()
         f.tap("selection.start", true); f.tap("selection.all", true); f.tap("selection.delete", true)
         assertEquals(listOf(listOf(f.store.incident)), f.store.deleted)
@@ -101,7 +125,9 @@ class NativeMainIncidentsMotionAdmissionTest {
         f.host.open("incidents"); f.host.frame(.4f); f.blocked()
         val node = f.host.motion.createAccessibilityNodeInfo()
         assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+        val opening = f.host.pose
         assertTrue(f.host.motion.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(opening, f.host.pose, .0001f)
         assertEquals("home", f.host.routes.current); f.blocked()
         f.host.settle(); assertFalse(f.host.motion.moving)
         f.host.open("incidents"); f.host.settle(); f.tap("selection.start", true)

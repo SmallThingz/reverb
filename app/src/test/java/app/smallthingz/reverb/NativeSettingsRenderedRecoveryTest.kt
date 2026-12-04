@@ -124,6 +124,14 @@ class NativeSettingsRenderedRecoveryTest {
         suspend fun await(predicate: () -> Boolean) = withTimeout(10_000) {
             while (!predicate()) { shadowOf(Looper.getMainLooper()).idle(); delay(1) }
         }
+        suspend fun awaitFirstRetry(gate: ReadGate, failure: String) {
+            await { AppFeedbackCenter.events.value.any { it.message.contains(failure) } }
+            // The owner reports the failure and schedules its backoff on Dispatchers.Main.
+            // idle() drains due tasks but does not advance the PAUSED Android clock.
+            shadowOf(Looper.getMainLooper()).idleFor(DURABLE_UI_RETRY_INITIAL_MILLIS, TimeUnit.MILLISECONDS)
+            await { gate.entered.isCompleted }
+        }
+
         fun errorEvent(fragment: String): FeedbackEvent {
             val event = AppFeedbackCenter.events.value.single { it.message.contains(fragment) }
             assertEquals(FeedbackTone.ERROR, event.tone)
@@ -184,7 +192,7 @@ class NativeSettingsRenderedRecoveryTest {
         val first = f.context.arm(IOException("controlled Back hydration error"))
         f.start(); f.await { first.entered.isCompleted }
         val retry = f.context.arm()
-        first.release(); f.await { retry.entered.isCompleted }
+        first.release(); f.awaitFirstRetry(retry, "controlled Back hydration error")
         f.loading(); f.errorEvent("controlled Back hydration error")
         f.press("nav:back"); f.hide(); retry.release()
         assertEquals(1, f.navigations)
@@ -209,7 +217,11 @@ class NativeSettingsRenderedRecoveryTest {
 
     @Test fun retainedEditorRejectsDirectSourceFocusAndRawAccessibilityUntilHydrationFinishes() = exercise { f ->
         f.open()
-        val id = "time.one"
+        val id = when (f.owner.snapshot.retentionMode) {
+            RetentionMode.TIME -> "time.one"
+            RetentionMode.SIZE -> "size.one"
+        }
+        assertEquals("edit", f.row(id).kind)
         assertTrue(f.row(id).enabled)
         val value = f.owner.snapshot
         f.hide()
@@ -248,7 +260,7 @@ class NativeSettingsRenderedRecoveryTest {
         f.screen.action("save", "")
         assertEquals(revision, f.owner.state.editRevision)
         val retry = f.context.arm()
-        first.release(); f.await { retry.entered.isCompleted }
+        first.release(); f.awaitFirstRetry(retry, "controlled hydration read")
         f.loading(); f.errorEvent("controlled hydration read")
         retry.release(); f.await { f.owner.state.interactionReady }
         assertTrue(f.row("option.theme.LIGHT").checked)
