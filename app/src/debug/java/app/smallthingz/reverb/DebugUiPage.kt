@@ -10,12 +10,14 @@ internal enum class DebugUiControl(val id: String, val nativeId: String = id, va
     INCIDENTS_SELECT("incidents.selection.enter", "selection.start", "incidents"),
     INCIDENTS_SELECT_ALL("incidents.selection.all", "selection.all", "incidents");
 
+    fun itemId(route: String?) = if (this == BACK && route == "incidents") "back" else nativeId
+
     companion object { fun fromId(id: String) = entries.firstOrNull { it.id == id } }
 }
 
 internal enum class DebugUiStatus {
     READY, DISPATCHED, REJECTED, INVALID_REQUEST, NO_ACTIVITY, STALE_OBSERVATION, NOT_RESUMED,
-    DETACHED, HIDDEN, WINDOW_UNFOCUSED, NO_MAIN_ROOT, NOT_LAID_OUT, NOT_PRESENT, AMBIGUOUS,
+    DETACHED, HIDDEN, WINDOW_UNFOCUSED, NO_MAIN_ROOT, NOT_LAID_OUT, MOVING, NOT_PRESENT, AMBIGUOUS,
     DISABLED, NO_ACCESSIBLE_ACTION, SURFACE_BLOCKED, TREE_LIMIT
 }
 
@@ -34,12 +36,12 @@ internal data class DebugUiScroll(val offset: Int, val forward: Boolean, val bac
 internal fun inspectNativePage(
     page: NativePage, route: String, selectAllLabel: String, scroll: DebugUiScroll? = null,
 ): DebugUiSnapshot {
-    if (page.sheet != null) return DebugUiSnapshot(null, DebugUiStatus.SURFACE_BLOCKED, page.title,
+    if (page.sheet != null || page.anchoredMenu != null) return DebugUiSnapshot(null, DebugUiStatus.SURFACE_BLOCKED, page.title,
         DebugUiControl.entries.map { DebugUiControlState(it.id, DebugUiStatus.SURFACE_BLOCKED) }, route)
     if (page.items.size > DEBUG_UI_ITEM_LIMIT) return DebugUiSnapshot(null, DebugUiStatus.TREE_LIMIT, null,
         DebugUiControl.entries.map { DebugUiControlState(it.id, DebugUiStatus.TREE_LIMIT) })
     val controls = DebugUiControl.entries.map { control ->
-        val matches = page.items.filter { it.id == control.nativeId }
+        val matches = page.items.filter { it.id == control.itemId(route) }
         val status = when {
             control.route != null && control.route != route -> DebugUiStatus.NOT_PRESENT
             control == DebugUiControl.LIBRARY_FORWARD -> scrollStatus(scroll?.forward)
@@ -73,12 +75,12 @@ internal fun activateObservedControl(
     control: DebugUiControl,
     generation: String,
     snapshot: () -> DebugUiSnapshot,
+    before: DebugUiSnapshot = snapshot(),
     dispatch: (String, String) -> Boolean,
 ): DebugUiResult {
-    val before = snapshot()
     if (before.generation != generation) return DebugUiResult(DebugUiStatus.STALE_OBSERVATION, before)
     val status = before.controls.single { it.id == control.id }.status
     if (status != DebugUiStatus.READY) return DebugUiResult(status, before)
-    val accepted = dispatch(control.nativeId, "")
+    val accepted = dispatch(control.itemId(before.route), "")
     return DebugUiResult(if (accepted) DebugUiStatus.DISPATCHED else DebugUiStatus.REJECTED, snapshot())
 }

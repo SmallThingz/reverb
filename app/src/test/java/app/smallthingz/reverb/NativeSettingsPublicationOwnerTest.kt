@@ -8,6 +8,9 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -28,7 +31,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowEnvironment
 import kotlin.coroutines.CoroutineContext
 
-/** The current Settings page publishes notification duration as an editable text field. */
+/** The wheel and the legacy raw-draft action share one Settings snapshot. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [SettingsPublicationEnvironmentShadow::class])
 class NativeSettingsPublicationOwnerTest {
@@ -63,7 +66,10 @@ class NativeSettingsPublicationOwnerTest {
 
     @Test fun durationEditorOwnsTextInputAndInvalidTextNeverPublishesOrEnablesDone() = Fixture().use { f ->
         val field = f.field()
-        assertEquals("edit", field.kind)
+        assertEquals("settings-duration", field.kind)
+        val wheel = requireNotNull(field.settingsDuration)
+        assertSame(f.owner.notificationDurationInteraction, wheel.interaction)
+        assertEquals(f.owner.snapshot.quickSaveSeconds, wheel.seconds)
         assertTrue(field.enabled)
         assertEquals("30", field.value)
         f.edit("")
@@ -112,12 +118,123 @@ class NativeSettingsPublicationOwnerTest {
         assertEquals(f.context.binds, f.context.unbinds)
     }
 
+    @Test fun flacSliderKeepsOwnEchoAndRejectsReplacedOwnersBeforeRedraw() = Fixture().use { f ->
+        fun replace(format: ExportFormat, pcm: PcmSampleFormat, level: Int) {
+            val draft = f.owner.state.displayed
+            f.owner.draft.edited(draft.copy(snapshot = draft.snapshot.copy(
+                format = format, sampleFormat = pcm, flacCompression = level)))
+        }
+        fun slider() = f.screen.page().items.single { it.kind == "compression-slider" }
+
+        replace(ExportFormat.WAV, PcmSampleFormat.PCM_16, 5)
+        val collapsed = f.screen.page().items
+        assertFalse(collapsed.single { it.id == "flac" }.checked)
+        assertFalse(collapsed.any { it.kind == "compression-slider" })
+        f.screen.action("flac", "")
+        val first = slider()
+        assertEquals(f.context.getString(R.string.compression_level), first.label)
+        assertEquals("5", first.value)
+        assertTrue(first.enabled)
+        assertNotNull(first.editorRestoreKey)
+        assertFalse(f.screen.page().items.any { it.id == "choice.level" })
+
+        for (value in listOf("0", "8", "3")) {
+            f.screen.action(first.id, value) // The owner synchronously republishes each accepted edit.
+            val echo = slider()
+            assertEquals(first.id, echo.id)
+            assertEquals(first.editorRestoreKey, echo.editorRestoreKey)
+            assertEquals(value, echo.value)
+            assertEquals(value.toInt(), f.owner.snapshot.flacCompression)
+        }
+        val revision = f.owner.state.editRevision
+        for (invalid in listOf("", "-1", "9", "3.5", "08", "+3"))
+            f.screen.action(first.id, invalid)
+        assertEquals(revision, f.owner.state.editRevision)
+
+        f.publishPage = false
+        replace(ExportFormat.FLAC, PcmSampleFormat.PCM_16, 3) // Same displayed number, new draft revision.
+        f.screen.action(first.id, "7")
+        assertEquals(3, f.owner.snapshot.flacCompression)
+        val replacement = slider()
+        assertNotEquals(first.id, replacement.id)
+        assertNotEquals(first.editorRestoreKey, replacement.editorRestoreKey)
+        f.screen.action(first.id, "6")
+        assertEquals(3, f.owner.snapshot.flacCompression)
+        f.screen.action(replacement.id, "6")
+        f.screen.action(replacement.id, "7")
+        assertEquals(7, f.owner.snapshot.flacCompression)
+
+        val saving = requireNotNull(f.owner.draft.beginPersistence())
+        try {
+            f.screen.action(replacement.id, "0")
+            assertEquals(7, f.owner.snapshot.flacCompression)
+            assertFalse(slider().enabled)
+        } finally { f.owner.draft.finishPersistence(saving) }
+        val resumed = slider()
+        assertTrue(resumed.enabled)
+        assertNotEquals(replacement.id, resumed.id)
+        replace(ExportFormat.FLAC, PcmSampleFormat.PCM_FLOAT, 7)
+        f.screen.action(resumed.id, "1")
+        assertEquals(7, f.owner.snapshot.flacCompression)
+        assertFalse(slider().enabled)
+        assertTrue(f.screen.page().items.single { it.id == "flac" }.enabled)
+        f.screen.action("flac", "")
+        assertEquals(ExportFormat.WAV, f.owner.snapshot.format)
+        assertFalse(f.screen.page().items.any { it.kind == "compression-slider" })
+    }
+
+    @Test fun discreteActionsAcknowledgeBeforeTheActualOwnerRebindsTheirWheel() = Fixture().use { f ->
+        val wheel = f.wheel()
+        repeat(6) { index ->
+            val seconds = 31 + index
+            f.published.clear()
+            assertTrue(f.setProgress(wheel, seconds))
+            assertEquals(seconds, f.owner.snapshot.quickSaveSeconds)
+            assertEquals(listOf(seconds), f.published)
+            assertSame(wheel, f.wheel())
+        }
+    }
+
+    @Test fun hideReopenRevokesHeldGestureAndRetiresServiceAndSectionOwners() = Fixture().use { f ->
+        repeat(5) {
+            val old = f.wheel()
+            val column = old.getChildAt(2)
+            val start = SystemClock.uptimeMillis()
+            fun touch(action: Int, y: Float): Boolean {
+                val event = MotionEvent.obtain(start, start + 8L, action, column.width * .5f, y, 0)
+                return try { column.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            assertTrue(touch(MotionEvent.ACTION_DOWN, column.height * .5f))
+            assertTrue(f.owner.notificationDurationInteraction.pending)
+            f.hide()
+            assertFalse(f.owner.notificationDurationInteraction.pending)
+            assertEquals(0, f.context.connections.size)
+            assertFalse(f.setProgress(old, 80))
+            f.reopen()
+            val next = f.wheel()
+            assertNotSame(old, next)
+            assertEquals(1, f.context.connections.size)
+            touch(MotionEvent.ACTION_UP, column.height * .9f)
+            assertEquals(30, f.owner.snapshot.quickSaveSeconds)
+            assertFalse(f.setProgress(old, 90))
+            assertTrue(f.setProgress(next, 31))
+        }
+        val last = f.wheel()
+        f.retire()
+        val count = f.published.size
+        assertFalse(f.setProgress(last, 99))
+        assertEquals(count, f.published.size)
+        assertEquals(0, f.lifecycle.observerCount)
+        assertEquals(f.context.binds, f.context.unbinds)
+    }
+
     @Test fun rendererFailureAfterCommitDoesNotLeaveOwnerPublicationGateHeld() = Fixture().use { f ->
+        val wheel = f.wheel()
         val expected = IllegalStateException("fixture renderer failure")
         f.renderFailure = expected
-        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.edit("31") })
+        assertSame(expected, assertThrows(IllegalStateException::class.java) { f.setProgress(wheel, 31) })
         assertEquals(31, f.owner.snapshot.quickSaveSeconds)
-        f.edit("32")
+        assertTrue(f.setProgress(wheel, 32))
         assertEquals(32, f.published.last())
         assertEquals(0, NativeSettingsOwner::class.java.getDeclaredField("draftReconciliationDepth")
             .apply { isAccessible = true }.getInt(f.owner))
@@ -144,7 +261,9 @@ class NativeSettingsPublicationOwnerTest {
     }
 
     private class Fixture : LifecycleOwner, AutoCloseable {
-        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+        private val slots = NativeSettingsDurationSlots()
+        private var mounted = false
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         val context = CountingContext(activity.get())
         val root = WindowRoot(context).also { activity.get().setContentView(it) }
@@ -154,6 +273,7 @@ class NativeSettingsPublicationOwnerTest {
             override fun dispatch(context: CoroutineContext, block: Runnable) = Unit
         })
         var panelActive = true
+        var publishPage = true
         val published = mutableListOf<Int>()
         var renderFailure: RuntimeException? = null
         private var retired = false
@@ -165,7 +285,10 @@ class NativeSettingsPublicationOwnerTest {
         init {
             hydrate()
             owner.start {
-                if (panelActive) screen.page()
+                if (panelActive && publishPage) {
+                    val page = screen.page()
+                    if (mounted) placeWheel(page)
+                }
                 published.add(owner.snapshot.quickSaveSeconds)
                 renderFailure?.let { renderFailure = null; throw it }
             }
@@ -182,6 +305,29 @@ class NativeSettingsPublicationOwnerTest {
             assertEquals(SettingsDraftHydrationResult.APPLIED, owner.draft.hydrate(
                 readDurable = { SettingsDraftBaseline(values, null) }, restoreFields = { it }))
         }
+        private fun placeWheel(page: NativePage) {
+            slots.retain(page.items)
+            val item = page.items.singleOrNull { it.id == "quick.duration" } ?: return
+            slots.bind(root, item, intArrayOf(0, 0, 0, 320, 160), 0, true, false)
+        }
+
+        fun wheel(): NativeSettingsDurationWheel {
+            mounted = true
+            placeWheel(screen.page())
+            val wheel = requireNotNull(root.findViewWithTag<NativeSettingsDurationWheel>("quick.duration"))
+            val exact = android.view.View.MeasureSpec.EXACTLY
+            wheel.measure(android.view.View.MeasureSpec.makeMeasureSpec(320, exact),
+                android.view.View.MeasureSpec.makeMeasureSpec(160, exact))
+            wheel.layout(0, 0, 320, 160)
+            assertTrue(wheel.isAttachedToWindow && wheel.hasWindowFocus())
+            return wheel
+        }
+
+        fun setProgress(wheel: NativeSettingsDurationWheel, seconds: Int) =
+            wheel.performAccessibilityAction(android.R.id.accessibilityActionSetProgress, Bundle().apply {
+                putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, seconds.toFloat())
+            })
+
         fun field() = screen.page().items.single { it.id == "quick.duration" }
         fun edit(raw: String) {
             assertTrue(field().enabled)
@@ -190,6 +336,7 @@ class NativeSettingsPublicationOwnerTest {
         fun hide() {
             screen.stop()
             panelActive = false
+            slots.clear()
             owner.setActive(false)
         }
         fun reopen() {
@@ -201,6 +348,8 @@ class NativeSettingsPublicationOwnerTest {
         fun retire() {
             if (retired) return
             retired = true
+            panelActive = false
+            slots.clear()
             screen.close()
         }
         override fun close() {

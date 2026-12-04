@@ -42,15 +42,15 @@ The current cases feed Android touch events through NativeScreenMotion and call 
 `app/src/test/java/app/smallthingz/reverb/NativeHomeHorizontalDragTest.kt`
 Original Git blob `8aabe073b815791194691d7a5fe86c497e4ccfd0`.
 
-NativeMeasuredBlob publishes absolute seek fractions and release endpoints. The old source emitted consumed physical deltas after horizontal slop, admitted secondary mouse input with mouse-specific slop, and transferred a lifted controlling finger. The current blob requires primary mouse input and cancels on secondary contact. The corresponding cases below exercise those native semantics. Pointer-pass consumption and restart callbacks remain pinned. The different mouse and multi-contact outcomes are behavioral differences, not evidence of equivalent behavior.
+NativeMeasuredBlob reports physical horizontal deltas after debiting slop once. Mouse drags use touch slop divided by 144, including secondary-button drags. A valid controlling-finger lift retains accumulated travel and rebases the next sample at the replacement finger. The blob's absolute seek/release positions and the capture button's primary click remain separately observable. Android cancellation ends the stream. The original MAIN/FINAL pointer-pass harness remains at the pin.
 
 | Pinned case | Native Android case |
 | --- | --- |
-| `consumedDownStillStartsAndFirstDeltaExcludesOnlyHorizontalSlop` | `acceptedDownWaitsForSlopAndReleasesOnceAtPhysicalEndpoints` |
-| `secondaryMouseDownUsesAndroidAwaitFirstDownAdmission` | `secondaryMouseIsRejectedWhilePrimaryCanCommit` |
+| `consumedDownStillStartsAndFirstDeltaExcludesOnlyHorizontalSlop` | `consumedDownStillStartsAndFirstDeltaExcludesOnlyHorizontalSlop` |
+| `secondaryMouseDownUsesAndroidAwaitFirstDownAdmission` | `secondaryMouseDownUsesAndroidAwaitFirstDownAdmission` |
 | `finalPassConsumptionLosesGestureWithoutDraggablePickup` | `canceledSlopCandidateCannotPickUpUntilFreshDown` |
-| `slopPointerHandoffPreservesAccumulatedDistance` | `replacementFingerBeforeSlopCannotSwitchBuffer` |
-| `dragHandoffIgnoresConsumedLiftBeforeCheckingNextPointersMovement` | `replacementFingerDuringDragCannotInheritRelease` |
+| `slopPointerHandoffPreservesAccumulatedDistance` | `slopPointerHandoffPreservesAccumulatedDistance` |
+| `dragHandoffIgnoresConsumedLiftBeforeCheckingNextPointersMovement` | `dragHandoffIgnoresConsumedLiftBeforeCheckingNextPointersMovement` |
 | `consumedStationaryFrameDoesNotCancelUntilAnAwaitedHorizontalMoveOrFinalUp` | `stationaryFrameRetainsDragAndCanceledTerminalUpCannotCommit` |
 | `keyRestartDoesNotInventCancelButActualCanceledStreamDoes` | `ownerRetirementAndPlatformCancelSuppressLateUp` |
 
@@ -59,12 +59,12 @@ NativeMeasuredBlob publishes absolute seek fractions and release endpoints. The 
 `app/src/test/java/app/smallthingz/reverb/NativeHomeNestedPointerTest.kt`
 Original Git blob `99c340ee76dc0c491dfa63b22d3886882406750b`.
 
-Android sends ACTION_CANCEL to the child on parent takeover. The current host excludes the blob hit rectangle, so a vertical pull beginning on the blob cannot navigate. The old vertical-over-blob case is retained at the pin. The current tests cover takeover of an eligible child, equal-axis blob arbitration, tap delivery, real cancellation and retirement before late UP.
+NativeScreenMotion delivers an eligible Home MOVE to the tracked blob or swipe body first. A horizontal claim keeps the stream through later vertical movement. An eligible vertical reveal sends ACTION_CANCEL to the pending child before opening the panel. The mounted tests check displacement after slop, click cancellation, panel navigation and the held audition path.
 
 | Pinned case | Native Android case |
 | --- | --- |
-| `verticalRevealCancelsBlobClickAndHorizontalSlopInFinal` | `acceptedVerticalRevealCancelsChildOnceAndCommitsOnePanel` |
-| `horizontalChildWinsWhenBothAxesCrossSlopInSameMainPass` | `diagonalBlobDragAndVerticalBlobStreamNeverBecomePanelGestures` |
+| `verticalRevealCancelsBlobClickAndHorizontalSlopInFinal` | `verticalRevealCancelsBlobClickAndHorizontalSlopInFinal` |
+| `horizontalChildWinsWhenBothAxesCrossSlopInSameMainPass` | `horizontalChildWinsWhenBothAxesCrossSlopInSameMainPass` |
 | `childButtonTapSurvivesConsumedDownAndDoesNotRevealEitherPanel` | `buttonTapSurvivesParentObservationExactlyOnce` |
 | `actualStreamCancellationCancelsOneActiveParentDrag` | `canceledParentStreamCannotCommitOrClick` |
 | `pointerInputKeyReplacementDoesNotInventDragCancellationCallback` | `retirementAfterClaimCannotProduceASecondChildCancelOrCommit` |

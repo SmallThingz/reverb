@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.SeekBar
+import org.smallthingz.ui.NativeSurfaceMaterial
 
 internal data class NativeSettingsCurveModel(
     val points: List<SilencePoint>, val selected: Int, val peaks: List<Float>?, val maximumHz: Int, val revision: Long,
@@ -40,7 +41,10 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
     private val valueSize = sp(12f)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
+    private val area = Path()
+    private var paintedEnabled = true
     private var ink = 0
+    private var cutoffInk = 0
     private var accent = 0
     private var plot = SilenceCurvePlot(0f, 0f, 0f, 0f)
     private var pointer = -1
@@ -51,14 +55,16 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
     private fun sp(value: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
     private fun alpha(color: Int, opacity: Int) = (color and 0xffffff) or (opacity shl 24)
 
-    fun bind(item: NativeItem, dark: Boolean) {
+    fun bind(item: NativeItem, dark: Boolean, inputAllowed: Boolean = true) {
         val next = requireNotNull(item.curve)
         if (model?.revision != next.revision) cancelDrag()
-        gesture.bind(next.points, next.selected, item.enabled)
+        paintedEnabled = item.enabled
+        gesture.bind(next.points, next.selected, item.enabled && inputAllowed)
         if (!gesture.active && pointer != -1) cancelDrag()
         model = next
-        isEnabled = item.enabled
+        isEnabled = item.enabled && inputAllowed
         ink = context.getColor(if (dark) android.R.color.white else android.R.color.black)
+        cutoffInk = NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.MUTED_INK)
         val color = TypedValue()
         accent = if (context.theme.resolveAttribute(android.R.attr.colorAccent, color, true)) {
             if (color.resourceId == 0) color.data else context.getColor(color.resourceId)
@@ -139,22 +145,35 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
         for ((i, p) in gesture.points.withIndex()) {
             if (i == 0) path.moveTo(plot.x(p.hz), plot.y(p.db)) else path.lineTo(plot.x(p.hz), plot.y(p.db))
         }
-        paint.style = Paint.Style.STROKE; paint.strokeWidth = 2 * density; paint.color = accent
+        area.set(path)
+        area.lineTo(plot.right, plot.bottom)
+        area.lineTo(plot.left, plot.bottom)
+        area.close()
+        paint.color = alpha(accent, 24)
+        canvas.drawPath(area, paint)
+        if (state.maximumHz < SILENCE_MAX_HZ) {
+            val x = plot.x(state.maximumHz)
+            val save = canvas.save()
+            canvas.clipRect(plot.left, plot.top, plot.right, plot.bottom)
+            paint.color = alpha(cutoffInk, 35)
+            canvas.drawRect(x, plot.top, plot.right, plot.bottom, paint)
+            paint.color = alpha(cutoffInk, 100)
+            paint.strokeWidth = density
+            canvas.drawLine(x, plot.top, x, plot.bottom, paint)
+            canvas.restoreToCount(save)
+        }
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2 * density
+        paint.color = accent
         canvas.drawPath(path, paint)
         paint.style = Paint.Style.FILL
-        path.lineTo(plot.right, plot.bottom); path.lineTo(plot.left, plot.bottom); path.close()
-        paint.color = alpha(accent, 24); canvas.drawPath(path, paint)
-        if (state.maximumHz < SILENCE_MAX_HZ) {
-            paint.color = alpha(ink, 35)
-            canvas.drawRect(plot.x(state.maximumHz), plot.top, plot.right, plot.bottom, paint)
-        }
         for ((i, p) in gesture.points.withIndex()) {
             val chosen = i == gesture.selected
             if (chosen) {
                 paint.color = alpha(accent, 55)
                 canvas.drawCircle(plot.x(p.hz), plot.y(p.db), 14 * density, paint)
             }
-            paint.color = if (isEnabled) accent else alpha(ink, 140)
+            paint.color = if (paintedEnabled) accent else alpha(ink, 140)
             canvas.drawCircle(plot.x(p.hz), plot.y(p.db), (if (chosen) 7 else 5) * density, paint)
         }
     }
@@ -245,9 +264,13 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
         return true
     }
 
-    override fun performClick(): Boolean { super.performClick(); return true }
+    override fun performClick(): Boolean {
+        if (!isEnabled) return false
+        super.performClick()
+        return true
+    }
 
-    private fun cancelDrag() {
+    fun cancelDrag() {
         gesture.cancel()
         if (pointer != -1) parent?.requestDisallowInterceptTouchEvent(false)
         pointer = -1

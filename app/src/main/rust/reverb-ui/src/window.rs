@@ -234,7 +234,7 @@ mod android {
                 crate::home::CaptureRows::measure(width, height, density, rtl, style,
                     (one >= 0 && two >= 0).then_some([one, two]))
             } else { None };
-            let intrinsic_bottom = if let Some(catalog) = &mut self.catalog {
+            let mut intrinsic_bottom = if let Some(catalog) = &mut self.catalog {
                 let trim = if self.page.items.iter().any(|item| item.id.ends_with(".trim-heading")) {
                     let array = env.call_method(self.callbacks.owner.as_obj(), jni_str!("libraryTrimMetrics"),
                         jni_sig!("()[I"), &[])?.l()?;
@@ -256,6 +256,37 @@ mod android {
                 })?;
                 None
             } else { crate::scenes::layout_with_capture(&self.page, &mut scene, settings_geometry, capture.as_ref()) };
+            crate::clearance_dial::reserve_face(&self.page, &mut scene, &mut intrinsic_bottom, |fit_width| -> Result<i32> {
+                Ok(env.call_static_method(jni_str!("app/smallthingz/reverb/NativeSettingsClearanceDial"),
+                    jni_str!("maximumLabelHeight"), jni_sig!("(Landroid/widget/FrameLayout;IZ)I"),
+                    &[self.fields_host.as_obj().into(), fit_width.into(), rtl.into()])?.i()?)
+            })?;
+            let selectors = if let Some(bottom) = &mut intrinsic_bottom {
+                crate::settings_selectors::fit(&self.page, &mut scene, bottom, |id| {
+                    let id = env.new_string(id)?;
+                    let result = env.call_static_method(jni_str!("app/smallthingz/reverb/NativeSettingsSelectorSlots"),
+                        jni_str!("measure"), jni_sig!("(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I"),
+                        &[self.fields_host.as_obj().into(), (&id).into(), width.into(), rtl.into()])?.l()?;
+                    let array = env.cast_local::<jni::objects::JIntArray>(result)?;
+                    let mut sizes = vec![0; array.len(env)?];
+                    if !sizes.is_empty() { env.get_int_array_region(&array, 0, &mut sizes)?; }
+                    Ok(sizes)
+                })?
+            } else { Default::default() };
+            let storage = if let Some(bottom) = &mut intrinsic_bottom {
+                crate::settings::fit_storage(&self.page, &mut scene, bottom, |path, width, label, inner| {
+                    let path = env.new_string(path)?;
+                    let label = env.new_string(label)?;
+                    let array = env.call_static_method(jni_str!("app/smallthingz/reverb/nativeui/NativeSettingsStorage"),
+                        jni_str!("measure"), jni_sig!("(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I"),
+                        &[JValue::Object(self.fields_host.as_obj()), JValue::Object(path.as_ref()), width.into(), JValue::Object(label.as_ref()),
+                          inner.into(), rtl.into()])?.l()?;
+                    let array = env.cast_local::<jni::objects::JIntArray>(array)?;
+                    let mut sizes = [0; 3];
+                    env.get_int_array_region(&array, 0, &mut sizes)?;
+                    Ok(sizes)
+                })?
+            } else { None };
             if self.page.route == "incidents" && self.page.items.iter().any(crate::incidents::detail_text) {
                 let inputs = env.call_method(self.callbacks.owner.as_obj(), jni_str!("incidentDetailHeights"),
                     jni_sig!("()[I"), &[])?.l()?;
@@ -272,13 +303,27 @@ mod android {
             if !self.page.items.iter().any(|item| item.kind == "blob") {
                 for &(index, bounds) in &scene.placements {
                     let item = &self.page.items[index];
+                    if self.page.route == "onboarding" && item.kind == "onboarding-progress" { continue; }
+                    if selectors.owns(index) { continue; }
+                    if let Some((range, body)) = &selectors.body {
+                        if range.contains(&index) {
+                            if range.start == index { groups.push(*body); }
+                            continue;
+                        }
+                    }
+                    if let Some(body) = storage {
+                        if item.id == "storage.title" { continue; }
+                        if item.id == "directory" { groups.push(body); continue; }
+                    }
                     let starts_tile_editor = self.page.route == "settings" && item.id.starts_with("tile.buffer.")
                         && (index == 0 || !self.page.items[index - 1].id.starts_with("tile.buffer."));
                     if starts_tile_editor {
                         let mut editor = bounds;
                         editor.top -= scene.dp(8.);
                         groups.push(editor);
-                    } else if groups.is_empty() || item.kind == "heading" || (self.catalog.is_some() &&
+                    } else if groups.is_empty() || item.kind == "heading" ||
+                        (self.page.route == "settings" && index > 0 && self.page.items[index - 1].id == "tile.cancel") ||
+                        (self.catalog.is_some() &&
                         groups.last().is_some_and(|g| bounds.top.saturating_sub(g.bottom) > scene.dp(16. * font_scale.max(1.)))) {
                         groups.push(bounds);
                     } else if let Some(group) = groups.last_mut() {
@@ -286,13 +331,10 @@ mod android {
                         group.top = group.top.min(bounds.top);
                         group.right = group.right.max(bounds.right);
                         group.bottom = group.bottom.max(bounds.bottom);
+                        if self.page.route == "settings" && item.id == "tile.cancel" {
+                            group.bottom += scene.dp(6.);
+                        }
                     }
-                }
-            }
-            // Include the real selector and footer insets in the child editor's painted surface.
-            if self.page.route == "settings" && self.page.items.last().is_some_and(|i| i.id == "tile.cancel") {
-                if let (Some(group), Some(bottom)) = (groups.last_mut(), intrinsic_bottom) {
-                    group.bottom = group.bottom.max(bottom);
                 }
             }
             let decorations: Vec<_> = groups.into_iter().map(|bounds| Node {
@@ -304,7 +346,8 @@ mod android {
                 children.push(Node { bounds, background: None, content: Content::Text { text: &self.page.title } });
                 styles.push(("title", false, true, self.page.route == "settings", None));
             }
-            let mut content_height = height.max(scene.title_bounds.map_or(0, |rect| rect.bottom));
+            let mut content_height = height.max(scene.title_bounds.map_or(0, |rect| rect.bottom))
+                .max(storage.map_or(0, |body| body.bottom));
             let captions: Vec<_> = self.page.items.iter().map(|item| {
                 if item.value.is_empty() || matches!(item.kind.as_str(), "edit" | "blob" | "library-range") {
                     item.label.clone()
@@ -326,10 +369,11 @@ mod android {
                 if matches!(self.page.route.as_str(), "settings" | "incidents" | "onboarding" | "library") {
                     geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                 }
+                if selectors.owns(index) { continue; }
                 if item.recording() { rows.push((index, bounds)); continue; }
                 if self.catalog.is_some() && (item.rename_editor() || item.rename_support()) { continue; }
                 let content = match item.kind.as_str() {
-                    "library-trim-button" | "settings-curve" | "settings-calibration" | "settings-dropdown" |
+                    "onboarding-progress" | "library-trim-button" | "compression-slider" | "settings-duration" | "settings-curve" | "settings-calibration" | "settings-clearance" | "settings-dropdown" |
                     "settings-tile-label" | "settings-tile-action" => continue,
                     "library-range" | "home-duration" | "fine-seek" if self.page.route == "home" => {
                         // Home owns these controls per draft. Preview uses their geometry
@@ -378,23 +422,44 @@ mod android {
             for (slot, (kind, checked, enabled, readout, item)) in styles.into_iter().enumerate() {
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
                     let child = child_at(env, &controls, slot)?;
-                    if matches!(self.page.route.as_str(), "library" | "home") {
-                        let tag = match item {
+                    if matches!(self.page.route.as_str(), "library" | "home" | "settings" | "incidents") {
+                        let tagged = match self.page.route.as_str() {
+                            "settings" => item.filter(|i| matches!(i.id.as_str(), "nav:back" | "undo" | "save")),
+                            "incidents" => item.filter(|i| matches!(i.id.as_str(), "back" | "selection.start" | "selection.all")),
+                            _ => item,
+                        };
+                        let tag = match tagged {
                             Some(item) => JObject::from(env.new_string(&item.id)?),
                             None => JObject::null(),
                         };
                         env.call_method(&child, jni_str!("setTag"), jni_sig!("(Ljava/lang/Object;)V"), &[(&tag).into()])?;
                     }
-                    crate::appearance::style_control(env, &child, theme, kind, checked, enabled, density, dialog)?;
+                    let storage_id = item.filter(|_| storage.is_some()).map(|i| i.id.as_str());
+                    let path = storage_id == Some("directory");
+                    let storage_button = matches!(storage_id, Some("directory.choose" | "directory.default" | "directory.move"));
+                    crate::appearance::style_control(env, &child, theme, if path { "storage-path" } else { kind },
+                        checked, enabled, density, dialog)?;
                     if matches!(kind, "title" | "heading" | "text") {
-                        let inset = if self.page.route == "settings" && item.is_some_and(|i| i.id == "directory") {
-                            scene.dp(16.)
-                        } else { 0 };
                         env.call_method(&child, jni_str!("setPaddingRelative"), jni_sig!("(IIII)V"),
-                            &[inset.into(), 0.into(), inset.into(), 0.into()])?;
+                            &[0.into(), 0.into(), 0.into(), 0.into()])?;
+                    }
+                    if path || storage_button {
+                        let ink = match storage_id {
+                            Some("directory.move") if enabled => theme.accent,
+                            Some("directory.move") => (theme.ink & 0x00ffffff) | 0x61000000,
+                            _ if !enabled => (theme.muted & 0x00ffffff) | 0x61000000,
+                            _ => theme.muted,
+                        };
+                        env.call_method(&child, jni_str!("setTextColor"), jni_sig!("(I)V"), &[(ink as i32).into()])?;
                     }
                     if let Some(item) = item {
                         crate::toolbar_icons::apply(env, &child, &self.page.route, &item.id, item.checked, theme.edge)?;
+                        if storage_button {
+                            env.call_static_method(jni_str!("app/smallthingz/reverb/nativeui/NativeSettingsStorage"),
+                                jni_str!("surface"), jni_sig!("(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V"),
+                                &[self.fields_host.as_obj().into(), (&child).into(), (item.id == "directory.move").into(), (theme.group as i32).into(),
+                                  theme.button_ripple_color().into()])?;
+                        }
                         if !matches!(kind, "text" | "heading") {
                             let key = env.new_string(&item.id)?;
                             env.call_method(self.callbacks.owner.as_obj(), jni_str!("bindActionKeys"),
@@ -512,6 +577,119 @@ mod android {
             self.host.unmount(env)?;
             crate::appearance::release_background(env, self.backdrop.as_obj())?;
             Ok(())
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod clearance_geometry_tests {
+    use super::{Item, Page, Scene};
+    use crate::{clearance_dial, scenes, settings};
+
+    #[test]
+    fn measured_maximum_grows_the_pair_and_advances_following_content_once() {
+        for route in ["settings", "onboarding"] {
+            for rtl in [false, true] {
+                let page = Page { route: route.into(), title: String::new(),
+                    items: [("calibration.press", "settings-calibration"), ("clearance.fit", "settings-clearance"),
+                            ("following", "text")].map(|(id, kind)| Item {
+                                id: id.into(), kind: kind.into(), ..Default::default()
+                            }).into() };
+                let mut scene = Scene { width: 183, height: 100, density: 1.25, dark: false,
+                    rtl, font_scale: 1.8, title_bounds: None, placements: Vec::new() };
+                let mut bottom = scenes::layout_with_geometry(&page, &mut scene, settings::Geometry {
+                    clearance_width_dp: 17, ..Default::default()
+                });
+                let original = scene.placements.clone();
+                let intrinsic = bottom;
+                for (label, extra) in [(12, 0), (213, 213 + 30 - original[1].1.height())] {
+                    clearance_dial::reserve_face(&page, &mut scene, &mut bottom, |w| {
+                        assert_eq!(w, 21);
+                        Ok::<i32, ()>(label)
+                    }).unwrap();
+                    for i in 0..3 {
+                        let rect = scene.placements[i].1;
+                        let old = original[i].1;
+                        assert_eq!((rect.left, rect.right), (old.left, old.right));
+                        assert_eq!(rect.top, old.top + if i == 2 { extra } else { 0 });
+                        assert_eq!(rect.bottom, old.bottom + extra);
+                    }
+                    assert_eq!(bottom, intrinsic.map(|height| height + extra));
+                }
+                let settled = scene.placements.clone();
+                clearance_dial::reserve_face(&page, &mut scene, &mut bottom, |_| Ok::<i32, ()>(213)).unwrap();
+                assert_eq!(scene.placements, settled);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compression_geometry_tests {
+    use super::{Item, Page, Scene};
+    use crate::{scenes::layout_with_geometry, settings};
+
+    #[test]
+    fn compression_band_uses_the_android_measurement_in_both_scrolling_forms() {
+        for route in ["settings", "onboarding"] {
+            for rtl in [false, true] {
+                for font_scale in [1., 1.8] {
+                    let page = Page { route: route.into(), title: String::new(),
+                        items: [("flac", "toggle"), ("owner-specific-id", "compression-slider"), ("following", "button")]
+                            .map(|(id, kind)| Item { id: id.into(), kind: kind.into(), ..Default::default() }).into() };
+                    for height in [93, 146] {
+                        let mut scene = Scene { width: 245, height: 120, density: 1.25, dark: false, rtl,
+                            font_scale, title_bounds: None, placements: Vec::new() };
+                        let bottom = layout_with_geometry(&page, &mut scene, settings::Geometry {
+                            compression_height_px: height, ..Default::default()
+                        });
+                        let rows = &scene.placements;
+                        assert_eq!(rows.len(), 3);
+                        let band = rows[1].1;
+                        assert_eq!((band.left, band.right, band.top, band.bottom),
+                            (20, 225, rows[0].1.bottom, rows[0].1.bottom + height));
+                        assert!(rows[2].1.top >= band.bottom);
+                        if route == "settings" { assert!(bottom.unwrap() >= rows[2].1.bottom); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_duration_geometry_tests {
+    use super::{Item, Page, Scene};
+
+    #[test]
+    fn settings_wheels_keep_their_measured_bands_and_section_insets() {
+        let page = Page { route: "settings".into(), title: String::new(),
+            items: [("quick.save", "toggle"), ("quick.duration", "settings-duration"),
+                ("restart.auto", "toggle"), ("tile.buffer.ONE_SHOT", "toggle"),
+                ("tile.buffer.LOOPING", "toggle"), ("tile.seconds", "settings-duration"),
+                ("tile.save", "button"), ("tile.cancel", "button")].map(|(id, kind)|
+                Item { id: id.into(), kind: kind.into(), ..Item::default() }).into() };
+        for density in [1.0, 1.25] {
+            for font_scale in [1.0, 1.8] {
+                for rtl in [false, true] {
+                    let mut scene = Scene { width: 450, height: 400, density, dark: false, rtl,
+                        font_scale, title_bounds: None, placements: Vec::new() };
+                    let bottom = crate::scenes::layout_with_geometry(&page, &mut scene,
+                        crate::settings::Geometry { tile_gutter_dp: 24, ..Default::default() }).unwrap();
+                    assert_eq!(scene.placements.len(), page.items.len());
+                    let rows = &scene.placements;
+                    for (index, side, gap) in [(1, scene.dp(16.) + scene.dp(14.), scene.dp(8.)),
+                        (5, scene.dp(24.) + scene.dp(8.), scene.dp(4.))] {
+                        let row = rows[index].1;
+                        assert_eq!((row.left, row.right), (side, scene.width - side));
+                        assert_eq!(row.bottom - row.top, scene.dp(160.));
+                        assert_eq!(row.top - rows[index - 1].1.bottom, gap);
+                        assert_eq!(rows[index + 1].1.top - row.bottom, gap);
+                    }
+                    assert_eq!(rows[6].1.bottom + scene.dp(6.), bottom);
+                }
+            }
         }
     }
 }

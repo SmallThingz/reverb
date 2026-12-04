@@ -32,7 +32,13 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
     private var downX = 0f
     private var downY = 0f
     private var dragging = false
-    private var lastDragX = 0f
+    /** The panel may negotiate this contact until the horizontal detector claims it. */
+    val trackingHomeSwipe get() = pointer != -1 && !dragging
+    private var lastX = 0f
+    private var pendingX = 0f
+    private var threshold = 0f
+    private var mouseButtons = 0
+    private var fromBlob = false
     var onBufferDragStart: (() -> Unit)? = null
     var onBufferDragDelta: ((Float) -> Unit)? = null
     var onBufferDragFinish: ((cancelled: Boolean) -> Unit)? = null
@@ -201,9 +207,16 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean = handleGesture(event, blobContact = true)
 
-    fun onSwipeSurfaceTouch(event: MotionEvent): Boolean = handleGesture(event, blobContact = false)
+    fun onSwipeSurfaceTouch(event: MotionEvent, dx: Float, dy: Float): Boolean {
+        val x = event.x + dx
+        val y = event.y + dy
+        return handleGesture(event, x >= 0f && x < width && y >= 0f && y < height, dx, dy)
+    }
 
-    private fun handleGesture(event: MotionEvent, blobContact: Boolean): Boolean {
+    private fun fraction(x: Float) =
+        ((x - paddingLeft) / (width - paddingLeft - paddingRight).coerceAtLeast(1)).coerceIn(0f, 1f)
+
+    private fun handleGesture(event: MotionEvent, blobContact: Boolean, dx: Float = 0f, dy: Float = 0f): Boolean {
         if (!isEnabled) {
             cancelGesture()
             return false
@@ -213,72 +226,102 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
             cancelGesture()
             return true
         }
-        val mouse = event.isFromSource(InputDevice.SOURCE_MOUSE)
-        fun fraction(x: Float) = ((x - paddingLeft) / (width - paddingLeft - paddingRight).coerceAtLeast(1)).coerceIn(0f, 1f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (mouse && event.buttonState != MotionEvent.BUTTON_PRIMARY) return false
+                cancelGesture()
+                val mouse = event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                if (mouse && event.buttonState == 0) return false
+                mouseButtons = if (mouse) event.buttonState else 0
+                threshold = if (mouse) slop / 144f else slop.toFloat()
                 pointer = event.getPointerId(0)
-                isPressed = blobContact && isClickable
-                downX = event.x
-                downY = event.y
-                dragging = false
+                fromBlob = blobContact && (!mouse || mouseButtons == MotionEvent.BUTTON_PRIMARY)
+                isPressed = fromBlob && isClickable
+                downX = event.x + dx
+                downY = event.y + dy
+                lastX = downX
+                pendingX = 0f
+                // Receive the deciding MOVE even inside the renderer's scrolling viewport.
+                parent?.requestDisallowInterceptTouchEvent(true)
             }
-            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
-                val i = event.findPointerIndex(pointer)
-                if (i < 0) return true
-                val x = event.getX(i)
-                val dx = abs(x - downX)
-                val dy = abs(event.getY(i) - downY)
-                if (mouse && event.actionMasked == MotionEvent.ACTION_MOVE && event.buttonState != MotionEvent.BUTTON_PRIMARY ||
-                    !dragging && dy > slop && dy > dx) {
-                    cancelGesture()
-                    return true
-                }
-                if (!dragging && dx > slop && dx >= dy) {
-                    auditioning = blobContact && onAudition != null && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
-                    isPressed = false
-                    dragging = true
-                    if (!auditioning) {
-                        lastDragX = downX + if (x > downX) slop else -slop
-                        onBufferDragStart?.invoke()
-                    }
-                    parent?.requestDisallowInterceptTouchEvent(true)
-                }
-                if (dragging) {
-                    if (auditioning) {
-                        if (event.actionMasked == MotionEvent.ACTION_MOVE) onAudition?.invoke(fraction(x), event.eventTime)
-                    } else {
-                        val amount = x - lastDragX
-                        lastDragX = x
-                        if (amount != 0f) onBufferDragDelta?.invoke(amount)
-                        onSeek?.invoke(fraction(x))
-                    }
-                }
-                if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    val commit = dragging && !auditioning
-                    val tap = !dragging && dx <= slop && dy <= slop
-                    finishGesture(cancelled = false)
-                    if (commit) onSeekRelease?.invoke(fraction(downX), fraction(x))
-                    else if (blobContact && tap && isClickable) performClick()
-                }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                isPressed = false
+                movePointer(event, dx, dy, up = false)
             }
-            MotionEvent.ACTION_BUTTON_PRESS -> if (event.actionButton != MotionEvent.BUTTON_PRIMARY) cancelGesture()
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE, MotionEvent.ACTION_POINTER_DOWN -> cancelGesture()
-            MotionEvent.ACTION_POINTER_UP -> if (event.getPointerId(event.actionIndex) == pointer) cancelGesture()
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == pointer) {
+                    val next = if (event.actionIndex == 0) 1 else 0
+                    if (next >= event.pointerCount) cancelGesture() else {
+                        pointer = event.getPointerId(next)
+                        // The replacement's position is its origin, never physical travel.
+                        lastX = event.getX(next) + dx
+                    }
+                } else movePointer(event, dx, dy, up = false)
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP ->
+                movePointer(event, dx, dy, up = event.actionMasked == MotionEvent.ACTION_UP)
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancelGesture()
         }
         return true
+    }
+
+    private fun movePointer(event: MotionEvent, dx: Float, dy: Float, up: Boolean) {
+        val i = event.findPointerIndex(pointer)
+        if (i < 0) {
+            cancelGesture()
+            return
+        }
+        if (!up && mouseButtons != 0 && event.buttonState and mouseButtons == 0) {
+            cancelGesture()
+            return
+        }
+        val x = event.getX(i) + dx
+        val y = event.getY(i) + dy
+        var delta = x - lastX
+        lastX = x
+        var crossing = false
+        if (!dragging) {
+            pendingX += delta
+            if (abs(y - downY) >= slop && abs(pendingX) < threshold) {
+                isPressed = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            if (!up && abs(pendingX) >= threshold) {
+                crossing = true
+                delta = if (pendingX < 0f) pendingX + threshold else pendingX - threshold
+                auditioning = fromBlob && onAudition != null &&
+                    event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
+                dragging = true
+                isPressed = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                if (!auditioning) onBufferDragStart?.invoke()
+            }
+        }
+        if (dragging) {
+            if (auditioning) {
+                if (!up && (crossing || delta != 0f)) onAudition?.invoke(fraction(x), event.eventTime)
+            } else {
+                if (crossing || delta != 0f) onBufferDragDelta?.invoke(delta)
+                if (delta != 0f || up) onSeek?.invoke(fraction(x))
+            }
+        }
+        if (up) {
+            val commit = dragging && !auditioning
+            val tap = isPressed && abs(pendingX) < threshold && abs(y - downY) < slop
+            finishGesture(cancelled = false)
+            if (commit) onSeekRelease?.invoke(fraction(downX), fraction(x))
+            else if (tap) performClick()
+        }
     }
 
     fun cancelGesture() = finishGesture(cancelled = true)
 
     private fun finishGesture(cancelled: Boolean) {
         isPressed = false
+        if (pointer != -1) parent?.requestDisallowInterceptTouchEvent(false)
         pointer = -1
         val wasSwiping = dragging && !auditioning
         if (auditioning) onAuditionEnd?.invoke()
         auditioning = false
-        if (dragging) parent?.requestDisallowInterceptTouchEvent(false)
         dragging = false
         if (wasSwiping) onBufferDragFinish?.invoke(cancelled)
     }

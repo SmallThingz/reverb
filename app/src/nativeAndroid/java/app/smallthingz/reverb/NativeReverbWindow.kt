@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.content.res.Configuration
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.os.Looper
 import android.view.ContextThemeWrapper
@@ -11,6 +12,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import androidx.activity.ComponentActivity
 import androidx.annotation.Keep
@@ -24,6 +26,7 @@ import app.smallthingz.reverb.nativeui.NativeSettingsTileRows
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import kotlin.math.roundToInt
+import org.smallthingz.ui.NativeSurfaceMaterial
 
 internal object ReverbAndroidRuntime {
     private val library by lazy { System.loadLibrary("reverb_ui") }
@@ -32,7 +35,11 @@ internal object ReverbAndroidRuntime {
     fun ensureLoaded() = library
 }
 
-internal data class NativeSettingsGeometry(val clearanceWidthDp: Int = 104, val tileGutterDp: Int = 16) {
+internal data class NativeSettingsGeometry(
+    val clearanceWidthDp: Int = 104,
+    val tileGutterDp: Int = 16,
+    val selectors: NativeSettingsSelectorRecipe = NativeSettingsSelectorRecipe(),
+) {
     init { require(clearanceWidthDp >= 0 && tileGutterDp >= 0) }
 }
 
@@ -43,6 +50,7 @@ internal class NativeReverbWindow(
     private val host: FrameLayout,
     private val blobBinding: NativeBlobBinding,
     private val settingsGeometry: NativeSettingsGeometry = NativeSettingsGeometry(),
+    private val feedbackHost: FrameLayout = host,
     private val onAction: (String, String) -> Boolean,
 ) : AutoCloseable {
     private val captureMeasure = NativeCaptureControlMeasure()
@@ -111,6 +119,7 @@ internal class NativeReverbWindow(
     private var onboardingModel: NativeOnboardingPagerModel? = null
     private var onboardingKeys: NativeWindowActionFocus? = null
     private var onboardingHost: NativeOnboardingPagerHost? = null
+    private var onboardingLoading: ProgressBar? = null
     internal fun mountedOnboardingPager(): NativeOnboardingPagerHost? =
         onboardingHost?.takeIf { started && !closed && !awaitingPage && !showingAbout &&
             route == "onboarding" && sheet == null && hasHostArea() && it.isAttachedToWindow &&
@@ -193,6 +202,17 @@ internal class NativeReverbWindow(
         return id to view
     }
 
+    private val settingsDurationSlots = NativeSettingsDurationSlots()
+    private val settingsSelectorSlots = NativeSettingsSelectorSlots(settingsGeometry.selectors) { id, value ->
+        if (route == "settings" && !controlsSuppressed) dispatch(id, value)
+    }
+    private val compressionSlot = NativeSettingsCompressionSlot(::dispatch)
+    private val compressionMeasure = NativeCompressionBandMeasure()
+    private var settingsPublication: NativePage? = null
+    private var submittedCompressionItem: NativeItem? = null
+    private val compressionExpansion = NativeCompressionExpansion(host) {
+        if (route == "settings" && settingsPublication != null) render(false, compressionFrame = true)
+    }
     private val calibrationSlots = NativeSettingsCalibrationSlots(::dispatch)
     private val dropdownSlots = NativeSettingsDropdownSlots(::dispatch)
     private val pinnedToolbar = NativeSettingsPinnedToolbar()
@@ -204,24 +224,49 @@ internal class NativeReverbWindow(
     private var incidentFrame: ViewGroup? = null
     private var pendingEditors = activity.savedStateRegistry.consumeRestoredStateForKey(EDITOR_STATE)
     private var surface: FrameLayout? = null
-    private val feedback = NativeFeedbackOverlay(host)
+    private val feedback = NativeFeedbackOverlay(feedbackHost)
     private var feedbackEvent: FeedbackEvent? = null
 
     private var feedbackRouteAllowed = false
+    private var controlsSuppressed = false
     private var feedbackSuppressed = false
+    private var feedbackPlacement: String? = null
+    private var libraryShowsUndo = false
 
     val canShowFeedback: Boolean
-        get() = started && !closed && !feedbackSuppressed && feedbackRouteAllowed && host.isShown &&
-            host.windowVisibility == View.VISIBLE && host.hasWindowFocus() && host.width > 0 && host.height > 0
+        get() = started && !closed && !feedbackSuppressed && feedbackRouteAllowed &&
+            (feedbackPlacement != null || !libraryShowsUndo) && feedbackHost.isShown &&
+            feedbackHost.windowVisibility == View.VISIBLE && feedbackHost.hasWindowFocus() &&
+            feedbackHost.width > 0 && feedbackHost.height > 0
+
+    fun setControlsSuppressed(suppressed: Boolean) {
+        checkMain()
+        if (closed || suppressed == controlsSuppressed) return
+        controlsSuppressed = suppressed
+        onboardingHost?.refreshSlotInput()
+        calibrationSlots.setDialInputAllowed(!suppressed)
+        compressionSlot.suppress(suppressed)
+        if (settingsSelectorSlots.hasMountedSelectors && route == "settings") {
+            fieldsHost?.let { prepareSettingsSelectors(it) }
+        }
+    }
+
+    fun setFeedbackPlacement(route: String, suppressed: Boolean) {
+        checkMain()
+        if (closed) return
+        feedbackPlacement = route
+        feedbackSuppressed = suppressed
+        if (suppressed) feedbackEvent = null
+        renderFeedback()
+    }
 
     fun setFeedbackSuppressed(suppressed: Boolean) {
-        checkMain()
-        if (closed || suppressed == feedbackSuppressed) return
+        setControlsSuppressed(suppressed)
+        if (closed) return
+        feedbackPlacement = null
         feedbackSuppressed = suppressed
-        if (suppressed) {
-            feedbackEvent = null
-            feedback.reset()
-        }
+        if (suppressed) feedbackEvent = null
+        renderFeedback()
     }
 
     fun showFeedback(event: FeedbackEvent?) {
@@ -232,7 +277,7 @@ internal class NativeReverbWindow(
     }
 
     private fun renderFeedback() {
-        if (canShowFeedback) feedback.bind(feedbackEvent, route, dark)
+        if (canShowFeedback) feedback.bind(feedbackEvent, feedbackPlacement ?: route, dark)
         else feedback.reset()
     }
 
@@ -247,6 +292,7 @@ internal class NativeReverbWindow(
         if (event == Lifecycle.Event.ON_RESUME && renameFocus != null) host.post { promoteRenameFocus() }
     }
     private val detailBackVisuals = NativeLibraryDetailBackVisuals(::detailBackMount)
+    private var creationReveal: NativeSettingsCreationReveal? = null
     private var rowTops = emptyMap<String, Int>()
 
     private fun rowTop(id: String): Int? = rowTops[id]
@@ -259,7 +305,7 @@ internal class NativeReverbWindow(
             try {
                 nativePresent(window, encodePage("library", NativePage("", toolbar)), width, height,
                     host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
-                    host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
+                    host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, 0)
             } finally { drawingPreview = previous }
         }, close = ::nativeClose)
 
@@ -416,6 +462,9 @@ internal class NativeReverbWindow(
         this.started = started
         awaitingPage = true
         if (!started) {
+            clearCoveredHomeRangePreview()
+            creationReveal?.cancel()
+            creationReveal = null
             pendingPosition?.takeIf { it.reveal != null }?.let {
                 it.reveal?.finish()
                 pendingPosition = null
@@ -444,9 +493,12 @@ internal class NativeReverbWindow(
         if (closed || this.dark == dark) return
         // Keep the original row, popup panel and keyboard focus through a palette change.
         val viewport = scroll
-        if (route == "library" && viewport != null) {
-            // The scroll gesture, installed listener and pinned rows belong to this viewport.
-            // Re-resolve palette attributes from its retained widget context.
+        val keepSettingsControls = route == "settings" && (settingsDurationSlots.hasMountedWheels ||
+            compressionSlot.mounted || settingsSelectorSlots.hasMountedSelectors)
+        if (viewport != null && (route == "library" || keepSettingsControls)) {
+            // These controls own the current physical gesture. Retheme the attached widget
+            // context and rebind faces in place; the dropdown constructs a themed ChoiceStyle.
+            if (keepSettingsControls) dropdownSlots.clear()
             (viewport.context as ContextThemeWrapper).setTheme(
                 if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
             mountedContextDark = dark
@@ -459,9 +511,24 @@ internal class NativeReverbWindow(
     fun present(route: String, page: NativePage) {
         checkMain()
         check(!closed)
+        if (route != "about" && (route != "onboarding" || page.items.none { it.kind == "onboarding-progress" })) {
+            retireOnboardingLoading()
+        }
         homeRange?.let { view ->
             if (route != "home" || page.sheet != null ||
                 page.items.none { it.kind == "library-range" && it.id == view.tag }) detachHomeRange()
+        }
+        // The old view can still be attached until the new page is laid out.
+        val publishedFit = if (route == "settings") page.items.firstOrNull { it.kind == "settings-clearance" } else null
+        if (publishedFit == null) calibrationSlots.clearDial()
+        else if (!publishedFit.enabled || page.sheet != null || page.anchoredMenu != null) {
+            calibrationSlots.disableDial(publishedFit, dark)
+        }
+        val reveal = page.settingsCreationReveal.takeIf { route == "settings" && page.sheet == null && page.anchoredMenu == null }
+        val revealChanged = creationReveal !== reveal
+        if (revealChanged) {
+            creationReveal?.cancel()
+            creationReveal = reveal
         }
         val firstPresentation = awaitingPage
         if (started) awaitingPage = false
@@ -508,11 +575,12 @@ internal class NativeReverbWindow(
         val menuChanged = anchoredMenu.publish(route, menu)
         if (menu == null && !showingAbout && handle != 0L && mountedContextDark != dark) release()
         if (route != "settings" && !showingAbout) dropdownSlots.clear()
-        feedbackRouteAllowed = page.sheet == null && menu == null && route != "onboarding" && route != "about" &&
-            !(route == "library" && page.items.any { it.id.endsWith(".undo") })
-        if (!feedbackRouteAllowed) showFeedback(null)
+        libraryShowsUndo = route == "library" && page.items.any { it.id.endsWith(".undo") }
+        feedbackRouteAllowed = page.sheet == null && menu == null && route != "onboarding" && route != "about"
+        if (!feedbackRouteAllowed || (feedbackPlacement == null && libraryShowsUndo)) showFeedback(null)
         // The About owner mounts a separate modal window over the last activity scene.
         if (showingAbout) {
+            onboardingHost?.refreshSlotInput()
             if (aboutChanged) trimButtons.cover()
             pendingPosition?.takeIf { it.reveal != null && !it.ownsRoute() }?.let {
                 it.reveal?.finish()
@@ -526,11 +594,28 @@ internal class NativeReverbWindow(
             if (firstPresentation || (aboutChanged && this.route == "settings")) render(true)
             return
         }
+        if (route == "settings") settingsDurationSlots.retain(page.items) else {
+            settingsDurationSlots.clear()
+            settingsSelectorSlots.clear()
+        }
         val nextPager = page.onboardingPager.takeIf { route == "onboarding" }
         if ((onboardingModel == null) != (nextPager == null)) release()
         onboardingModel = nextPager
+        settingsPublication = page.takeIf { route == "settings" }
+        if (route == "settings") {
+            val wasVisible = compressionExpansion.targetVisible
+            compressionExpansion.bind(page, "flac")
+            val visual = compressionExpansion.visualPage(page)
+            compressionSlot.retain(visual.items.firstOrNull { it.kind == "compression-slider" },
+                page.sheet != null || page.anchoredMenu != null || visual !== page,
+                reversing = !wasVisible && compressionExpansion.targetVisible)
+        } else {
+            compressionExpansion.reset()
+            compressionSlot.close()
+            submittedCompressionItem = null
+        }
         val catalogChanged = catalog.publish(page.libraryWindow)
-        val sameScene = libraryInfo === previousInfo && !menuChanged && !aboutChanged && !catalogChanged &&
+        val sameScene = !revealChanged && libraryInfo === previousInfo && !menuChanged && !aboutChanged && !catalogChanged &&
             handle != 0L && !firstPresentation && packet != null && this.route == route &&
             title == page.title && editorsReady == page.editorsReady && sheet == page.sheet
         if (sameScene && items == page.items) {
@@ -567,32 +652,114 @@ internal class NativeReverbWindow(
         render(true)
     }
 
+    private fun matchesMountedSettings(page: NativePage): Boolean {
+        if (route != "settings" || showingAbout || awaitingPage || updating || title != page.title ||
+            sheet != page.sheet || items.size != page.items.size) return false
+        return items.indices.all { index ->
+            val live = items[index]
+            val next = page.items[index]
+            if (live == next) return@all true
+            // The screen republishes duration callbacks on page(). Only the same editor and
+            // visible model may lend a scrolled, or still settling, wheel to this picture.
+            val current = live.settingsDuration ?: return@all false
+            val requested = next.settingsDuration ?: return@all false
+            current.interaction === requested.interaction && current.revision == requested.revision &&
+                current.seconds == requested.seconds && current.maximum == requested.maximum &&
+                live.copy(settingsDuration = requested) == next
+        }
+    }
+
+    // Store draw commands and display values only. The Home screen remains the sole owner
+    // of the draft, waveform and input callbacks while a notification covers it.
+    private data class RangePictureKey(
+        val boundsInWindow: android.graphics.Rect, val padding: android.graphics.Rect,
+        val insets: androidx.core.graphics.Insets?, val dark: Boolean,
+        val direction: Int, val configuration: Configuration, val title: String, val rows: List<RangePictureRow>,
+    )
+    private data class RangePictureRow(val id: String, val label: String, val value: String, val kind: String,
+        val enabled: Boolean, val checked: Boolean, val seconds: Double?, val maximum: Double?, val timelineSeconds: Float?)
+    private data class CoveredRange(val key: RangePictureKey, val picture: android.graphics.Picture)
+    private var coveredHomeRange: CoveredRange? = null
+
+    private fun rangePictureKey(page: NativePage): RangePictureKey {
+        val origin = IntArray(2)
+        host.getLocationInWindow(origin)
+        val bounds = android.graphics.Rect(origin[0], origin[1], origin[0] + host.width, origin[1] + host.height)
+        val insets = ViewCompat.getRootWindowInsets(host)?.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+        return RangePictureKey(bounds, android.graphics.Rect(host.paddingLeft, host.paddingTop, host.paddingRight, host.paddingBottom),
+            insets, dark, host.layoutDirection, Configuration(host.resources.configuration), page.title,
+            page.items.map { RangePictureRow(it.id, it.label, it.value, it.kind, it.enabled, it.checked,
+                it.durationWheel?.seconds, it.durationWheel?.maximum, it.fineSeek?.durationSeconds) })
+    }
+
+    private fun recordMountedRange(id: String): android.graphics.Picture? {
+        val footer = rangeFooter?.takeIf { it.draft == id } ?: return null
+        val viewport = scroll ?: return null
+        if (!started || closed || !hasHostArea() || !viewport.isAttachedToWindow || !viewport.isLaidOut ||
+            !footer.isAttachedToWindow || !footer.isLaidOut) return null
+        return android.graphics.Picture().apply {
+            val canvas = beginRecording(host.width, host.height)
+            try {
+                for (child in arrayOf<View>(viewport, footer)) {
+                    val save = canvas.save()
+                    try {
+                        canvas.translate(child.left.toFloat(), child.top.toFloat())
+                        canvas.clipRect(0, 0, child.width, child.height)
+                        canvas.translate(-child.scrollX.toFloat(), -child.scrollY.toFloat())
+                        child.draw(canvas)
+                    } finally { canvas.restoreToCount(save) }
+                }
+            } finally { endRecording() }
+        }
+    }
+
+    fun captureCoveredHomeRange(page: NativePage) {
+        checkMain()
+        clearCoveredHomeRangePreview()
+        val wave = homeRange ?: return
+        val id = page.items.singleOrNull { it.kind == "library-range" }?.id ?: return
+        if (route != "home" || showingAbout || awaitingPage || sheet != null || page.sheet != null || rangeLayoutKey != id ||
+            wave.tag != id || wave.parent !== fieldsHost || !wave.isAttachedToWindow || !wave.isLaidOut ||
+            lastWidth <= 0 || lastHeight <= 0 || host.isLayoutRequested) return
+        val key = rangePictureKey(page)
+        if (key != rangePictureKey(NativePage(title, items))) return
+        val picture = recordMountedRange(id) ?: return
+        coveredHomeRange = CoveredRange(key, picture)
+    }
+
+    fun clearCoveredHomeRangePreview() {
+        checkMain()
+        coveredHomeRange = null
+    }
+
     /** Record an inert preview using the same JNI layout and paint path as the live scene. */
     fun motionPreview(route: String, page: NativePage): android.graphics.Picture? {
         val width = host.width
         val height = host.height
         if (!started || closed || width <= 0 || height <= 0) return null
+        val sameSettings = route == "settings" && matchesMountedSettings(page)
+        if (sameSettings) {
+            val viewport = scroll
+            if (viewport != null && viewport.isLaidOut && !viewport.isLayoutRequested) {
+                // Use the live scrollbar position, pinned toolbar, sampled progress and wheel faces.
+                return android.graphics.Picture().apply {
+                    val canvas = beginRecording(width, height)
+                    try {
+                        canvas.clipRect(viewport.left, viewport.top, viewport.right, viewport.bottom)
+                        canvas.translate((viewport.left - viewport.scrollX).toFloat(), (viewport.top - viewport.scrollY).toFloat())
+                        viewport.draw(canvas)
+                    } finally { endRecording() }
+                }
+            }
+        }
         val range = rangeKey(route, page.items)
         if (range != null) {
-            // A Range picture must reflect the actual scrolled body, caret and puck. Taking it
-            // from the mounted layers also avoids binding editable peers against a live draft.
-            val footer = rangeFooter?.takeIf { it.draft == range } ?: return null
-            val viewport = scroll ?: return null
-            return android.graphics.Picture().apply {
-                val canvas = beginRecording(width, height)
-                try {
-                    for (layer in arrayOf<View>(viewport, footer)) {
-                        val save = canvas.save()
-                        try {
-                            canvas.translate(layer.left.toFloat(), layer.top.toFloat())
-                            canvas.clipRect(0, 0, layer.width, layer.height)
-                            // View.draw normally receives its scroll translation from drawChild.
-                            canvas.translate(-layer.scrollX.toFloat(), -layer.scrollY.toFloat())
-                            layer.draw(canvas)
-                        } finally { canvas.restoreToCount(save) }
-                    }
-                } finally { endRecording() }
-            }
+            if (this.route == "home") return recordMountedRange(range)
+            val cached = coveredHomeRange ?: return null
+            if (this.route != "library" || showingAbout || awaitingPage || sheet != null ||
+                page.sheet != null || cached.key != rangePictureKey(page)) return null
+            return cached.picture
         }
         if (route == "onboarding" && page.onboardingPager != null) {
             onboardingHost?.let { surface ->
@@ -602,9 +769,15 @@ internal class NativeReverbWindow(
                 return picture
             }
         }
-        val layers = FrameLayout(host.context)
-        val content = FrameLayout(host.context)
-        val fields = FrameLayout(host.context).also(NativeLibraryRangeSlots::markPreview)
+        // A detached render for a different owner uses only its own target state.
+        val useLiveExpansion = sameSettings && page.items.any { it.id == "flac" }
+        val visual = if (useLiveExpansion) compressionExpansion.visualPage(page) else page
+        val previewContext = if (route == "settings") themedContext() else host.context
+        val layers = FrameLayout(previewContext)
+        val content = FrameLayout(previewContext)
+        val fields = FrameLayout(previewContext).also(NativeLibraryRangeSlots::markPreview)
+        val settingsPreview = if (route == "settings") NativeSettingsPreviewFaces(fields) else null
+        val previewSelectors = if (route == "settings") NativeSettingsSelectorSlots(settingsGeometry.selectors) else null
         layers.layoutDirection = host.layoutDirection
         layers.addView(content)
         layers.addView(fields)
@@ -615,27 +788,41 @@ internal class NativeReverbWindow(
         updating = true
         drawingPreview = true
         try {
+            previewSelectors?.prepare(fields, visual.items, dark, interactive = false)
             val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
-            previewTrim?.prepare(fields, page.items, dark, true)
-            val rename = NativeLibraryRenameField.prepare(fields, page.items, previewCatalog.model != null, dark, null)
+            previewTrim?.prepare(fields, visual.items, dark, true)
+            val rename = NativeLibraryRenameField.prepare(fields, visual.items, previewCatalog.model != null, dark, null)
+            val naturalHeight = if (route == "settings" || route == "onboarding") {
+                compressionMeasure.height(previewContext, visual.items, width, layers.layoutDirection, dark)
+            } else 0
+            val compressionHeightPx = if (useLiveExpansion) compressionExpansion.previewHeight(naturalHeight) else naturalHeight
             fun presentPreview(bytes: ByteArray?) = nativePresent(temporary, bytes, width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
-                host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
-            var geometry = presentPreview(previewCatalog.packet(encodePage(route, page), page.items))
-            if (route == "incidents") geometry = fitIncidentDetails(page.items, content, geometry) { presentPreview(null) }
-            rename?.place(page.items, geometry)
-            previewTrim?.place(page.items, geometry)
-            page.items.firstOrNull { it.id.endsWith(".trim-heading") }?.let {
+                host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
+            var geometry = presentPreview(previewCatalog.packet(encodePage(route, visual), visual.items))
+            if (route == "incidents") geometry = fitIncidentDetails(visual.items, content, geometry) { presentPreview(null) }
+            previewSelectors?.place(visual.items, geometry)
+            settingsPreview?.place(visual.items, geometry, dark, if (useLiveExpansion) compressionExpansion.alpha else 1f)
+            rename?.place(visual.items, geometry)
+            previewTrim?.place(visual.items, geometry)
+            visual.items.firstOrNull { it.id.endsWith(".trim-heading") }?.let {
                 NativeLibraryTrimHeading().bind(content.findViewWithTag<android.widget.TextView>(it.id), trimAppearance)
             }
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             layers.layout(0, 0, width, height)
+            if (route == "home" || route == "library") {
+                generateSequence(host.parent) { it.parent }.filterIsInstance<NativeScreenMotion>()
+                    .firstOrNull()?.prepareLibraryGlyphPreview(route, layers)
+            }
             return android.graphics.Picture().apply {
                 val canvas = beginRecording(width, height)
                 try {
                     layers.draw(canvas)
-                    if (route == "settings") tileRows.drawPreview(canvas, page.items, geometry)
+                    if (route == "settings") {
+                        tileRows.drawPreview(canvas, visual.items, geometry)
+                        settingsDurationSlots.drawPreview(canvas, previewContext, visual.items, geometry, dark, layers.layoutDirection)
+                    }
                     if (route == "home" || route == "library") drawRangeControlsPreview(canvas, route, page, geometry)
                 } finally { endRecording() }
             }
@@ -643,6 +830,8 @@ internal class NativeReverbWindow(
             try { nativeClose(temporary) } finally {
                 drawingPreview = false
                 updating = wasUpdating
+                previewSelectors?.clear()
+                settingsPreview?.close()
                 previewTrim?.clear()
             }
         }
@@ -681,11 +870,13 @@ internal class NativeReverbWindow(
         return bytes.toByteArray()
     }
 
+    private fun themedContext() = ContextThemeWrapper(activity, if (dark) android.R.style.Theme_Material_NoActionBar
+        else android.R.style.Theme_Material_Light_NoActionBar)
+
     private fun attach() {
         ReverbAndroidRuntime.ensureLoaded()
         mountedContextDark = dark
-        val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
-        val context = ContextThemeWrapper(activity, theme)
+        val context = themedContext()
         val viewport = object : NativeLibraryRefreshViewport(context,
             admitsDismiss = { started && !closed && !awaitingPage && !showingAbout && sheet == null && route == "library" &&
                 items.any { it.id == "nav:back" && it.enabled } },
@@ -693,6 +884,7 @@ internal class NativeReverbWindow(
         ) {
             override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
                 super.onScrollChanged(l, t, oldl, oldt)
+                if (scroll === this && route == "settings" && !updating && t != oldt) creationReveal?.cancel()
                 requestLibraryWindow(this)
                 if (!updating) bindVisibleInfo()
             }
@@ -764,6 +956,14 @@ internal class NativeReverbWindow(
         viewport.addOnLayoutChangeListener(resized)
         scroll = viewport
         host.addView(viewport, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // A cold page may first acquire an area inside the host's layout callback.
+        // The host can finish that traversal without measuring the child it just added.
+        if (host.isAttachedToWindow) host.post {
+            if (scroll === viewport && started && !closed && !awaitingPage && hasHostArea() &&
+                viewport.isLayoutRequested && (viewport.width == 0 || viewport.height == 0)) {
+                host.requestLayout()
+            }
+        }
         val position = scrollPosition
         if (position > 0) viewport.post { if (scroll === viewport) viewport.scrollTo(0, position) }
     }
@@ -822,7 +1022,14 @@ internal class NativeReverbWindow(
             sheet == null && route == "library" && scroll === viewport && pendingPosition == null }
     }
 
-    private fun render(changed: Boolean) {
+    private fun prepareSettingsSelectors(layer: FrameLayout) {
+        settingsSelectorSlots.prepare(layer, items, dark,
+            started && !awaitingPage && !closed && !showingAbout && sheet == null && !anchoredMenu.active && !controlsSuppressed)
+    }
+
+    private fun render(changed: Boolean) = render(changed, compressionFrame = false)
+
+    private fun render(changed: Boolean, compressionFrame: Boolean) {
         if (!started || awaitingPage || closed) return
         if (!hasHostArea()) {
             // Finish this layout pass before removing the viewport. A positive resize in
@@ -838,15 +1045,18 @@ internal class NativeReverbWindow(
             val mounted = onboardingHost ?: run {
                 ReverbAndroidRuntime.ensureLoaded()
                 val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
-                NativeOnboardingPagerHost(ContextThemeWrapper(activity, theme),
-                    isCurrentMount = { mountedOnboardingPager() === it },
+                val context = ContextThemeWrapper(activity, theme)
+                NativeOnboardingPagerHost(context, dark = dark,
+                    isCurrentMount = { !controlsSuppressed && mountedOnboardingPager() === it },
                     open = { content, layers, fields -> nativeOpen(content, layers, fields, activity.classLoader) },
-                    paint = { scene, page, width, height, keys ->
+                    paint = { scene, page, width, height, keys, heightForCompression ->
                         onboardingKeys = keys
                         try { nativePresent(scene, encodePage("onboarding", page), width, height,
                             host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                             host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp,
-                            settingsGeometry.tileGutterDp)[0] } finally { onboardingKeys = null }
+                            settingsGeometry.tileGutterDp, heightForCompression(
+                                compressionMeasure.height(context, page.items, width, host.layoutDirection, dark)))
+                        } finally { onboardingKeys = null }
                     }, closeScene = ::nativeClose, action = ::dispatch).also {
                     onboardingHost = it
                     host.addView(it, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -902,7 +1112,7 @@ internal class NativeReverbWindow(
         val rtl = host.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val fontScale = host.resources.configuration.fontScale
         val incidentLocales = if (route == "incidents") host.resources.configuration.locales else null
-        if (!changed && lastWidth == width && lastHeight == height && lastDensity == density &&
+        if (!changed && !compressionFrame && lastWidth == width && lastHeight == height && lastDensity == density &&
             lastRtl == rtl && lastFontScale == fontScale && lastIncidentLocales == incidentLocales) return
         updating = true
         try {
@@ -917,6 +1127,7 @@ internal class NativeReverbWindow(
             } else trimButtons.clear()
             // A provisional Settings page removes its old controls. A queued accessibility
             // action can still hold the actual Android View after native-ui revoked its token.
+            if (route == "settings") prepareSettingsSelectors(checkNotNull(fieldsHost))
             val previousSettingsInputs = if (route == "settings" && !editorsReady && items.any { it.id == "loading" }) {
                 val oldScene = contentHost?.getChildAt(0) as? ViewGroup
                 val oldControls = oldScene?.getChildAt(1) as? ViewGroup
@@ -925,17 +1136,32 @@ internal class NativeReverbWindow(
                     if (oldControls != null) for (i in 0 until oldControls.childCount) add(oldControls.getChildAt(i))
                 }
             } else emptyList()
+            val settings = settingsPublication.takeIf { route == "settings" }
+            if (settings != null && lastWidth < 0) compressionExpansion.bind(settings, "flac")
+            val visual = settings?.let(compressionExpansion::visualPage)
+            val placedItems = visual?.items ?: items
+            val slider = if (settings == null) null else placedItems.firstOrNull { it.kind == "compression-slider" }
+            val animated = slider != null && placedItems.any { it.id == "flac" }
+            val naturalHeight = if (slider != null)
+                compressionMeasure.height(viewport.context, placedItems, width, host.layoutDirection, dark) else 0
+            val compressionHeightPx = if (animated) compressionExpansion.height(naturalHeight) else naturalHeight
             fun presentScene(bytes: ByteArray?) = nativePresent(handle, bytes, width, height, density, dark, rtl, fontScale,
-                settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp)
+                settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
             var geometry = try {
-                val payload = if (changed || progressPacketPending || lastWidth < 0)
-                    catalog.packet(checkNotNull(currentPacket()), items) else null
+                val payload = when {
+                    visual != null && (changed || lastWidth < 0 || submittedCompressionItem != slider) ->
+                        if (visual === settings) currentPacket() else encodePage(route, visual)
+                    visual == null && (changed || progressPacketPending || lastWidth < 0) ->
+                        catalog.packet(checkNotNull(currentPacket()), items)
+                    else -> null
+                }
                 presentScene(payload)
             } catch (failure: Throwable) {
                 catalog.invalidateSubmission()
                 progressPacketPending = true
                 throw failure
             }
+            submittedCompressionItem = slider
             catalog.presented()
             progressPacketPending = false
             if (route == "home" && items.any { it.id.startsWith("home.capture.") }) {
@@ -951,8 +1177,9 @@ internal class NativeReverbWindow(
                 old.isLongClickable = false
                 old.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             }
-            rename?.place(items, geometry)
-            trimButtons.place(items, geometry)
+            if (route == "settings") settingsSelectorSlots.place(placedItems, geometry)
+            rename?.place(placedItems, geometry)
+            trimButtons.place(placedItems, geometry)
             bindTrimGeometry(geometry)
             recordingRows.end()
             footer?.bind(items, actionFocus)
@@ -963,10 +1190,10 @@ internal class NativeReverbWindow(
             val controls = scene?.getChildAt(1) as? ViewGroup
             bindIncidentGestures(controls)
             anchoredMenu.bind(dark)
-            if (route == "settings" && controls != null) pinnedToolbar.bind(controls, viewport, items, dark)
+            if (route == "settings" && controls != null) pinnedToolbar.bind(controls, viewport, placedItems, dark)
             else pinnedToolbar.clear()
             if (route == "settings" && !showingAbout) {
-                tileRows.bind(checkNotNull(fieldsHost), items, geometry, sheet == null && !anchoredMenu.active, dark)
+                tileRows.bind(checkNotNull(fieldsHost), placedItems, geometry, sheet == null && !anchoredMenu.active, dark)
             } else tileRows.clear()
             bindConfirmation()
             restoreEditors()
@@ -975,6 +1202,7 @@ internal class NativeReverbWindow(
             val tops = mutableMapOf<String, Int>()
             var mounted = false
             var calibrationMounted = false
+            var clearanceMounted = false
             var wheelPlaced = false
             var homeRangePlaced = false
             var puckPlaced = false
@@ -1001,8 +1229,11 @@ internal class NativeReverbWindow(
                     anchor = catalog.measured(geometry, offset + 1, viewport.scrollY)
                     break
                 }
-                val item = items[geometry[offset]]
+                val item = placedItems[geometry[offset]]
                 tops[item.id] = geometry[offset + 2]
+                if (route == "onboarding" && item.kind == "onboarding-progress") {
+                    placeOnboardingLoading(item, geometry, offset)
+                }
                 if (item.kind == "fine-seek" && item.fineSeek != null && !showingAbout) {
                     val model = item.fineSeek
                     val enabled = item.enabled && sheet == null && !anchoredMenu.active && model.enabled
@@ -1024,13 +1255,27 @@ internal class NativeReverbWindow(
                         wheelPlaced = true
                     }
                 }
+                if (route == "settings" && item.kind == "compression-slider") {
+                    compressionSlot.place(checkNotNull(fieldsHost), item, geometry, offset, dark,
+                        !showingAbout && sheet == null && !anchoredMenu.active && (!animated || compressionExpansion.targetVisible),
+                        if (animated) compressionExpansion.alpha else 1f)
+                }
+                if (route == "settings" && item.kind == "settings-duration") {
+                    settingsDurationSlots.bind(checkNotNull(fieldsHost), item, geometry, offset,
+                        !showingAbout && sheet == null && !anchoredMenu.active, dark)
+                }
                 if (item.kind == "settings-dropdown" && route == "settings") {
                     val anchor = if (showingAbout || sheet != null) item.copy(enabled = false) else item
                     dropdownSlots.bind(checkNotNull(fieldsHost), anchor, geometry, offset)
                     dropdownIds.add(item.id)
                 }
-                if (route == "settings" && (item.kind == "settings-curve" || item.kind == "settings-calibration")) {
-                    calibrationSlots.bind(checkNotNull(fieldsHost), item, dark, geometry, offset)
+                if (route == "settings" && (item.kind == "settings-curve" || item.kind == "settings-calibration" ||
+                        item.kind == "settings-clearance")) {
+                    val face = if (item.kind == "settings-clearance") {
+                        clearanceMounted = true
+                        if (showingAbout || sheet != null || anchoredMenu.active) item.copy(enabled = false) else item
+                    } else item
+                    calibrationSlots.bind(checkNotNull(fieldsHost), face, dark, geometry, offset)
                     calibrationMounted = true
                 }
                 if (item.kind == "blob") {
@@ -1044,10 +1289,11 @@ internal class NativeReverbWindow(
                 }
                 offset += 5
             }
+            if (slider == null) compressionSlot.close()
             if (!wheelPlaced) releaseDurationWheel()
             if (!homeRangePlaced) detachHomeRange()
             if (!puckPlaced) fineSeek.clear()
-            if (!calibrationMounted) calibrationSlots.clear()
+            if (!calibrationMounted) calibrationSlots.clear() else if (!clearanceMounted) calibrationSlots.clearDial()
             dropdownSlots.retain(dropdownIds)
             if (!mounted) {
                 blobBinding.unmount()
@@ -1065,6 +1311,12 @@ internal class NativeReverbWindow(
             }
             detailBackVisuals.afterLayout()
             rowTops = tops
+            creationReveal?.let { reveal ->
+                reveal.place(viewport, placedItems, geometry) {
+                    creationReveal === reveal && scroll === viewport && started && !closed && !awaitingPage &&
+                        !showingAbout && route == "settings" && sheet == null && pendingPosition == null
+                }
+            }
             val incidentRows = if (route == "incidents") tops.keys.filter { id ->
                 id.startsWith("day.") || id.startsWith("group.") || id.startsWith("row.")
             } else emptyList()
@@ -1433,7 +1685,36 @@ internal class NativeReverbWindow(
         }
     }
 
+    private fun placeOnboardingLoading(item: NativeItem, bounds: IntArray, offset: Int) {
+        val layer = checkNotNull(fieldsHost)
+        val spinner = onboardingLoading ?: ProgressBar(layer.context).apply {
+            tag = "onboarding.loading"
+            isIndeterminate = true
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            indeterminateTintList = ColorStateList.valueOf(NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.FILLED_FILL))
+        }.also { onboardingLoading = it }
+        ViewCompat.setStateDescription(spinner, item.label)
+        val left = bounds[offset + 1]
+        val top = bounds[offset + 2]
+        val width = bounds[offset + 3] - left
+        val height = bounds[offset + 4] - top
+        val old = spinner.layoutParams as? FrameLayout.LayoutParams
+        if (old?.width == width && old.height == height && old.leftMargin == left && old.topMargin == top) return
+        val params = FrameLayout.LayoutParams(width, height, Gravity.LEFT or Gravity.TOP)
+        params.leftMargin = left
+        params.topMargin = top
+        if (spinner.parent == null) layer.addView(spinner, params) else spinner.layoutParams = params
+    }
+
+    private fun retireOnboardingLoading() {
+        val indicator = onboardingLoading ?: return
+        onboardingLoading = null
+        (indicator.parent as? ViewGroup)?.removeView(indicator)
+    }
+
     private fun release(lostSize: Boolean = false) {
+        retireOnboardingLoading()
         host.removeCallbacks(retireEmptyHost)
         host.removeCallbacks(reconcileCapture)
         captureMeasure.clear()
@@ -1457,6 +1738,12 @@ internal class NativeReverbWindow(
         (scroll as? NativeCatalogScrollView)?.detailReveal?.update(null)
         detachHomeRange()
         releaseDurationWheel()
+        compressionSlot.close()
+        compressionExpansion.reset()
+        submittedCompressionItem = null
+        if (!started || closed) settingsPublication = null
+        settingsSelectorSlots.clear()
+        settingsDurationSlots.clear()
         trimButtons.clear()
         trimHeading.bind(null, trimAppearance)
         calibrationSlots.clear()
@@ -1473,7 +1760,7 @@ internal class NativeReverbWindow(
         incidentFrame?.let(NativeIncidentGestures::clear)
         incidentFrame = null
         blobBinding.unmount()
-        feedback.reset()
+        if (feedbackHost === host || !started || lostSize) feedback.reset()
         if (handle != 0L) nativeClose(handle)
         handle = 0
         // The screen can still own its range view (and raster handle) while resized to zero.
@@ -1495,8 +1782,15 @@ internal class NativeReverbWindow(
     override fun close() {
         checkMain()
         if (closed) return
+        creationReveal?.cancel()
+        creationReveal = null
         release()
         closed = true
+        feedbackEvent = null
+        feedback.reset()
+        settingsPublication = null
+        clearCoveredHomeRangePreview()
+        compressionExpansion.close()
         pendingPosition?.reveal?.finish()
         pendingPosition = null
         if (blobBinding.onBufferPose === bufferPose) blobBinding.onBufferPose = null
@@ -1513,7 +1807,7 @@ internal class NativeReverbWindow(
     }
 
     private external fun nativeOpen(host: FrameLayout, backdrop: FrameLayout, fields: FrameLayout, loader: ClassLoader): Long
-    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float, clearanceWidthDp: Int, tileGutterDp: Int): IntArray
+    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float, clearanceWidthDp: Int, tileGutterDp: Int, compressionHeightPx: Int): IntArray
     private external fun nativeClose(handle: Long)
 
     private companion object {

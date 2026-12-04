@@ -213,8 +213,16 @@ class NativeMainLibraryScrollbarGestureTest {
                 fun awaitScan(index: Int) = await("scan ${index + 1}") { provider.entered[index].count == 0L }
                 try {
                     awaitScan(0)
+                    await("Library presented with the first scan held") { activity.nativeScreenRoute() == "library" }
                     assertEquals(metadata, visible())
+                    val library = owners().getValue("library")
                     activity.onBackPressedDispatcher.onBackPressed()
+                    if (field<NativeScreenMotion>(activity, "motion").closingToHome) {
+                        assertSame(library, owners()["library"])
+                        assertNull(field<Job?>(activity, "hiddenLibraryRefresh"))
+                    }
+                    // Keep the first scan held while the main looper delivers the close animation frames.
+                    await("Library close settled on Home") { activity.nativeScreenRoute() == "home" }
                     val hidden = checkNotNull(field<Job?>(activity, "hiddenLibraryRefresh"))
                     assertFalse("library" in owners())
                     provider.release[0].countDown()

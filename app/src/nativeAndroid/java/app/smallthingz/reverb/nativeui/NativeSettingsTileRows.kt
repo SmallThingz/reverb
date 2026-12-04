@@ -23,16 +23,16 @@ internal class NativeSettingsTileRows(private val dispatch: (String, String) -> 
         val faces = listOf(caption, pin, delete)
         var rippleInk: Int? = null
 
-        fun retire() {
-            for (face in faces) {
-                face.setOnClickListener(null)
-                face.isClickable = false
-                face.isEnabled = false
-                face.cancelPendingInputEvents()
-                face.isPressed = false
-                (face.parent as? FrameLayout)?.removeView(face)
-            }
+        fun detach(face: TextView) {
+            face.setOnClickListener(null)
+            face.isClickable = false
+            face.isEnabled = false
+            face.cancelPendingInputEvents()
+            face.isPressed = false
+            (face.parent as? FrameLayout)?.removeView(face)
         }
+
+        fun retire() = faces.forEach(::detach)
     }
 
     private val rows = linkedMapOf<String, Row>()
@@ -68,7 +68,7 @@ internal class NativeSettingsTileRows(private val dispatch: (String, String) -> 
             }
             offset += 5
         }
-        require(positions.values.all { parts -> parts.all { it > 0 } }) { "Incomplete tile row" }
+        require(positions.values.all { parts -> parts[0] > 0 && parts[2] > 0 }) { "Incomplete tile row" }
         keys.begin(layer.findFocus())
         val iterator = rows.iterator()
         while (iterator.hasNext()) {
@@ -82,8 +82,13 @@ internal class NativeSettingsTileRows(private val dispatch: (String, String) -> 
             val row = rows.getOrPut(key) { Row(layer) }
             val ink = NativeSurfaceMaterial.color(layer.context, dark, NativeSurfaceMaterial.NEUTRAL_INK)
             for ((index, at) in parts.withIndex()) {
-                val item = items[geometry[at]]
                 val face = row.faces[index]
+                if (at == 0) {
+                    // An added definition has no Add action. Its caption and Delete keep their identity.
+                    if (face.parent != null) row.detach(face)
+                    continue
+                }
+                val item = items[geometry[at]]
                 val fresh = face.parent == null
                 face.tag = item.id
                 val label = if (item.value.isEmpty()) item.label else "${item.label}\n${item.value}"
@@ -98,7 +103,7 @@ internal class NativeSettingsTileRows(private val dispatch: (String, String) -> 
                                 dispatch(face.tag as String, "")
                         }
                     }
-                    if (row.rippleInk != ink) {
+                    if (fresh || row.rippleInk != ink) {
                         face.backgroundTintList = null
                         val tint = ColorStateList.valueOf((ink and 0xffffff) or 0x1f000000)
                         face.background = RippleDrawable(tint, null, ColorDrawable(Color.WHITE))

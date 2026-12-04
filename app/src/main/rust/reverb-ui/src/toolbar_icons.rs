@@ -31,6 +31,8 @@ fn resolve(route: &str, id: &str, checked: bool) -> Option<Icon> {
         ("library", "library.selection.delete") => Icon::centered("delete", 23),
         ("about", "nav:back") => Icon::centered("cancel", 24),
         (_, "nav:back") | ("incidents", "back") => Icon::centered("back", 24),
+        ("settings", "directory.choose") => Icon::centered("folder", 24),
+        ("settings", "directory.default") => Icon::centered("reset", 24),
         ("settings", "undo") => Icon::centered("undo", 24),
         ("settings", "save") => Icon::centered("check", 24),
         ("home", "range.submit") => Icon { role: "save", dp: 20, leading: true },

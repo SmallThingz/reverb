@@ -188,14 +188,22 @@ class NativeAboutScreenTest {
         host.activity.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { dismissals++ }
         })
+        assertNull(screen.mountedCloseControl())
         screen.start()
+        val first = requireNotNull(sheet.findViewById<View>(R.id.about_handle))
+        assertSame(first, screen.mountedCloseControl())
         screen.stop()
+        assertNull(screen.mountedCloseControl())
         screen.start()
+        val current = requireNotNull(sheet.findViewById<View>(R.id.about_handle))
+        assertNotSame(first, current)
+        assertSame(current, screen.mountedCloseControl())
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(0, dismissals)
         sheet.onBackPressedDispatcher.onBackPressed()
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(1, dismissals)
+        assertNull(screen.mountedCloseControl())
         assertFalse(screen.back())
     }
 }

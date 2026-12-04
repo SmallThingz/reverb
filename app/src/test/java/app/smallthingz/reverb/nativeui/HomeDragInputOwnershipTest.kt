@@ -10,7 +10,9 @@ import android.widget.FrameLayout
 import app.smallthingz.reverb.HomeClearServiceShadow
 import app.smallthingz.reverb.HomeRecorderFixture
 import app.smallthingz.reverb.NativeMotionEvents
+import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.NativeScreenMotion
+import app.smallthingz.reverb.admitsNativeHomePull
 import app.smallthingz.reverb.RetentionMode
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -32,6 +34,7 @@ import org.robolectric.util.ReflectionHelpers
 class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     private val host = NativeScreenMotion(activity)
     private val layer = FrameLayout(activity)
+    private var presented: NativePage? = null
     private val touch = NativeMotionEvents(host::dispatchTouchEvent)
     private val child get() = layer.getChildAt(0) as NativeMeasuredBlob
     private val actions = mutableListOf<String>()
@@ -47,8 +50,9 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     private val endX get() = if (source == "one") 50f else 350f
 
     @Before fun mountWindow() {
-        host.admitsHome = { x, y -> !blob.hit(x, y) }
-        host.admitsHomeOrigin = { true }
+        host.admitsHomeOrigin = { host.hasWindowFocus() && admitsNativeHomePull("home", presented) }
+        host.admitsHome = { _, _ -> host.admitsHomeOrigin() }
+        host.trackingHomeSwipe = { blob.trackingHomeSwipe }
         host.preview = { Picture() }
         host.navigate = { error("Blob stream opened parent panel $it") }
         host.content.addView(layer, FrameLayout.LayoutParams(400, 200))
@@ -94,7 +98,9 @@ class HomeDragInputOwnershipTest : HomeRecorderFixture() {
     }
 
     private fun mount() {
-        val item = screen.page().items.single { it.kind == "blob" }
+        val page = screen.page()
+        presented = page
+        val item = page.items.single { it.kind == "blob" }
         blob.mount(layer, item, 0, 0, 400, 200, false) { id, value ->
             actions += id
             screen.action(id, value)

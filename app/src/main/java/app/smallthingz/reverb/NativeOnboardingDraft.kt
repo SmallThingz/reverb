@@ -12,31 +12,73 @@ internal class NativeOnboardingDraft private constructor(
     var compressionLevel: Int,
     var silenceConfig: SilenceGateConfig,
     var silenceHistogram: String?,
+    private var fittedHistogram: String? = null,
 ) {
     var originalAudio: OnboardingAudioSelection = originalAudio
         private set
     val selectedAudio: OnboardingAudioSelection
         get() = OnboardingAudioSelection(outputCompression, skipSilence, compressionLevel,
-            silenceConfig.copy(enabled = skipSilence), silenceHistogram)
+            silenceConfig.copy(enabled = skipSilence), silenceHistogram, fittedHistogram)
+
+    private var decodedRaw: String? = null
+    private var decoded: SilenceCalibrationHistogram? = null
+    val measurement: SilenceCalibrationHistogram?
+        get() {
+            if (decodedRaw != silenceHistogram) {
+                decodedRaw = silenceHistogram
+                decoded = decodeSilenceCalibrationHistogram(decodedRaw)
+            }
+            return decoded
+        }
+
+    fun applyClearance(db: Float, input: SilenceCalibrationInput?) {
+        val sample = measurement?.takeIf { it.input == input }
+        fittedHistogram = if (sample == null) null else silenceHistogram
+        // Released Onboarding uses the configured input rate, including for a lower-rate measurement.
+        val points = sample?.let { sampledSilenceCurve(it.peaks, minOf(SILENCE_MAX_HZ, it.input.sampleRate / 2), db) }
+        silenceConfig = silenceConfig.copy(enabled = skipSilence, clearanceDb = db, points = points ?: silenceConfig.points)
+    }
+
+    fun replaceCurve(config: SilenceGateConfig) {
+        fittedHistogram = null
+        silenceConfig = config
+    }
 
     /** Fresh durable changes replace only fields this draft has not edited. */
-    fun refreshUntouchedAudio(fresh: OnboardingAudioSelection) {
+    fun refreshUntouchedAudio(fresh: OnboardingAudioSelection, input: SilenceCalibrationInput? = null) {
         val original = originalAudio
         val outputUntouched = outputCompression == original.outputCompressionEnabled
         val skipUntouched = skipSilence == original.skipSilenceEnabled
         val levelUntouched = compressionLevel == original.flacCompression
-        val curveUntouched = silenceConfig.points == original.silenceConfig?.points
+        val originalCurve = original.silenceConfig ?: SilenceGateConfig()
+        val freshCurve = fresh.silenceConfig ?: SilenceGateConfig()
+        var curveUntouched = fittedHistogram == null && silenceConfig.points == originalCurve.points
+        val fitUntouched = silenceConfig.clearanceDb == originalCurve.clearanceDb
         val histogramUntouched = silenceHistogram == original.silenceHistogram
         if (outputUntouched) outputCompression = fresh.outputCompressionEnabled
         if (skipUntouched) skipSilence = fresh.skipSilenceEnabled
         if (levelUntouched) compressionLevel = fresh.flacCompression ?: DEFAULT_FLAC_COMPRESSION
-        if (curveUntouched) silenceConfig = fresh.silenceConfig ?: SilenceGateConfig()
+        silenceConfig = silenceConfig.copy(enabled = if (curveUntouched) freshCurve.enabled else silenceConfig.enabled,
+            points = if (curveUntouched) freshCurve.points else silenceConfig.points,
+            clearanceDb = if (fitUntouched) freshCurve.clearanceDb else silenceConfig.clearanceDb)
         if (histogramUntouched) silenceHistogram = fresh.silenceHistogram
+        if (fittedHistogram != null) {
+            val measured = measurement
+            if (measured == null || measured.input != input) {
+                // Keep the explicit clearance and discard points derived from a departed input.
+                fittedHistogram = null
+                silenceConfig = silenceConfig.copy(points = freshCurve.points, enabled = freshCurve.enabled)
+                curveUntouched = true
+            } else if (fittedHistogram != silenceHistogram || fitUntouched && freshCurve.clearanceDb != originalCurve.clearanceDb) {
+                applyClearance(silenceConfig.clearanceDb, input)
+            }
+        }
         originalAudio = fresh.copy(
             outputCompressionEnabled = if (outputUntouched) fresh.outputCompressionEnabled else original.outputCompressionEnabled,
             skipSilenceEnabled = if (skipUntouched) fresh.skipSilenceEnabled else original.skipSilenceEnabled,
             flacCompression = if (levelUntouched) fresh.flacCompression else original.flacCompression,
-            silenceConfig = if (curveUntouched) fresh.silenceConfig else original.silenceConfig,
+            silenceConfig = freshCurve.copy(points = if (curveUntouched) freshCurve.points else originalCurve.points,
+                clearanceDb = if (fitUntouched) freshCurve.clearanceDb else originalCurve.clearanceDb),
             silenceHistogram = if (histogramUntouched) fresh.silenceHistogram else original.silenceHistogram,
         )
     }
@@ -55,6 +97,7 @@ internal class NativeOnboardingDraft private constructor(
         putInt(LEVEL, compressionLevel)
         putString(CURVE, encodeSilenceGate(silenceConfig))
         putString(HISTOGRAM, silenceHistogram)
+        putString(FITTED_HISTOGRAM, fittedHistogram)
     }
 
     companion object {
@@ -71,6 +114,7 @@ internal class NativeOnboardingDraft private constructor(
         private const val LEVEL = "level"
         private const val CURVE = "curve"
         private const val HISTOGRAM = "histogram"
+        private const val FITTED_HISTOGRAM = "fitted_histogram"
 
         fun restore(configuration: OnboardingConfiguration, saved: Bundle?): NativeOnboardingDraft {
             fun value(key: String, initial: Boolean): Boolean =
@@ -100,6 +144,7 @@ internal class NativeOnboardingDraft private constructor(
                 compressionLevel = level(LEVEL),
                 silenceConfig = curve(CURVE),
                 silenceHistogram = histogram(HISTOGRAM),
+                fittedHistogram = saved?.getString(FITTED_HISTOGRAM),
             )
         }
     }

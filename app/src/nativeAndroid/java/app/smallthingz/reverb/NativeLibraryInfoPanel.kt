@@ -87,6 +87,7 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
         }
 
         private fun stopMotion() {
+            viewport.cancelCatalogMotion()
             // ScrollView consumes DOWN to abort an existing OverScroller. Deliver directly to
             // the scroll owner so neither the catalog row nor the panel recognizer gets a click.
             val now = SystemClock.uptimeMillis()
@@ -94,6 +95,9 @@ internal class NativeLibraryInfoPanel(private val dispatch: (String, String) -> 
             try {
                 // Adding a sibling does not cancel a DOWN already held by a row or edge recognizer.
                 viewport.dispatchTouchEvent(event)
+                // An edge fling can leave ScrollView briefly outside its scroll range. Clamp
+                // that displacement so the synthetic CANCEL cannot start a new spring-back.
+                viewport.scrollTo(viewport.scrollX, viewport.scrollY)
                 event.action = MotionEvent.ACTION_DOWN
                 viewport.onTouchEvent(event)
                 event.action = MotionEvent.ACTION_CANCEL

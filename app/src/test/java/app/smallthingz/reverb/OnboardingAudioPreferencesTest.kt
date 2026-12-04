@@ -175,6 +175,45 @@ class OnboardingAudioPreferencesTest {
         assertEquals(freshCurve, result.silenceConfig)
     }
 
+    @Test fun automaticFitUsesRequestedNyquistAndManualPointsRemainIndependent() {
+        val requested = input.copy(sampleRate = 48_000)
+        val sample = SilenceCalibrationHistogram(requested, 16_000, List(SILENCE_GRAPH_BINS) { -72f })
+        val encoded = encodeSilenceCalibrationHistogram(sample)
+        val durable = customCurve.copy(enabled = true)
+        val original = OnboardingAudioSelection(false, true, 5, durable, encoded)
+        val configuration = OnboardingConfiguration(ConfiguredBufferAvailability(true, true), original, true, true, requested)
+        val draft = NativeOnboardingDraft.restore(configuration, null)
+        draft.applyClearance(8f, requested)
+        assertEquals(-64, draft.silenceConfig.points.last().db)
+        assertEquals(encoded, draft.selectedAudio.fittedHistogram)
+        val manual = draft.silenceConfig.copy(points = draft.silenceConfig.points.map { it.copy(db = -51) })
+        draft.replaceCurve(manual)
+        val fresh = original.copy(silenceHistogram = histogram(requested, -42f))
+        draft.refreshUntouchedAudio(fresh, requested)
+        assertNull(draft.selectedAudio.fittedHistogram)
+        val result = requireNotNull(resolveOnboardingAudioSelection(draft.originalAudio, draft.selectedAudio,
+            ExportFormat.WAV, durable, PcmSampleFormat.PCM_16, currentInput = requested, currentHistogram = fresh.silenceHistogram))
+        assertEquals(manual, result.silenceConfig)
+    }
+
+    @Test fun fitOnlyDraftSurvivesFreshPointsAndFinishWithoutAMeasurement() {
+        val original = OnboardingAudioSelection(false, true, 5, customCurve.copy(enabled = true), null)
+        val configuration = OnboardingConfiguration(ConfiguredBufferAvailability(true, true), original, true, true, input)
+        val draft = NativeOnboardingDraft.restore(configuration, null)
+        draft.applyClearance(7.375f, input)
+        assertNull(draft.selectedAudio.fittedHistogram)
+        val fresh = customCurve.copy(enabled = true, points = customCurve.points.map { it.copy(db = -69) })
+        draft.refreshUntouchedAudio(original.copy(silenceConfig = fresh))
+        val expected = fresh.copy(clearanceDb = 7.375f)
+        assertEquals(expected, draft.silenceConfig)
+        val result = requireNotNull(resolveOnboardingAudioSelection(draft.originalAudio, draft.selectedAudio,
+            ExportFormat.WAV, fresh, PcmSampleFormat.PCM_16, currentInput = input))
+        assertEquals(expected, result.silenceConfig)
+        assertNull(result.silenceHistogram)
+        assertNull(resolveOnboardingAudioSelection(draft.originalAudio, draft.selectedAudio, ExportFormat.WAV,
+            fresh.copy(clearanceDb = 12f), PcmSampleFormat.PCM_16, currentInput = input))
+    }
+
     @Test
     fun editedLevelAndCalibrationPersistTogether() {
         val old = OnboardingAudioSelection(false, false, 5, customCurve, null)

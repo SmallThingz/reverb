@@ -8,6 +8,8 @@ internal data class OnboardingAudioSelection(
     val flacCompression: Int? = null,
     val silenceConfig: SilenceGateConfig? = null,
     val silenceHistogram: String? = null,
+    /** Exact measurement used to derive this draft's automatic fit. */
+    val fittedHistogram: String? = null,
 )
 
 internal data class OnboardingAudioCommit(
@@ -78,10 +80,24 @@ internal fun resolveOnboardingAudioSelection(
     if (curveChanged && original.silenceConfig != null &&
         currentSilence.points != original.silenceConfig.points && currentSilence.points != selectedCurve?.points
     ) return null
-    val curve = if (curveChanged) checkNotNull(selectedCurve) else currentSilence
+    val editedFit = selectedCurve?.clearanceDb?.takeIf { it != original.silenceConfig?.clearanceDb }
+    if (editedFit != null) {
+        if (editedFit !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) return null
+        val originalFit = original.silenceConfig?.clearanceDb
+        if (originalFit != null && currentSilence.clearanceDb != originalFit &&
+            currentSilence.clearanceDb != editedFit) return null
+    }
+    val curve = currentSilence.copy(points = if (curveChanged) checkNotNull(selectedCurve).points else currentSilence.points,
+        clearanceDb = editedFit ?: currentSilence.clearanceDb)
     val histogramChanged = selected.silenceHistogram != original.silenceHistogram
     val histogram = if (histogramChanged) selected.silenceHistogram else currentHistogram
     val measured = decodeSilenceCalibrationHistogram(histogram)
+    if (selected.fittedHistogram != null) {
+        if (selected.fittedHistogram != histogram || selected.fittedHistogram != selected.silenceHistogram) return null
+        if (measured == null || currentInput != null && measured.input != currentInput) return null
+        if (histogramChanged && currentHistogram != original.silenceHistogram && currentHistogram != histogram) return null
+        if (selectedCurve == null || curve.points != selectedCurve.points || curve.clearanceDb != selectedCurve.clearanceDb) return null
+    }
     if (histogramChanged && histogram != null && measured == null) return null
     if (histogramChanged && measured != null && currentInput != null && measured.input != currentInput) return null
     // A dormant manually edited curve does not claim a calibration measurement.

@@ -31,6 +31,7 @@ internal object ReverbToolbarIcons {
         "share" to R.drawable.reverb_icon_share, "select" to R.drawable.reverb_icon_select_all,
         "info" to R.drawable.reverb_icon_info, "edit" to R.drawable.reverb_icon_edit,
         "trim" to R.drawable.reverb_icon_content_cut,
+        "folder" to R.drawable.reverb_icon_folder, "reset" to R.drawable.reverb_icon_restart_alt,
     )
 
     private val captureActions = setOf("save", "range", "discard", "library")
@@ -56,6 +57,7 @@ internal object ReverbToolbarIcons {
         if (previous?.role == "brand" && button.background == null && role != "brand") {
             button.background = previous.brandBackground
         }
+        app.smallthingz.reverb.nativeui.NativeSettingsStorage.restorePadding(button)
         if (role == null) {
             if (previous != null) {
                 button.setTextColor(ink)
@@ -128,6 +130,15 @@ internal object ReverbToolbarIcons {
                 button.background = null
             }
         }
+    }
+
+    /** The actual themed vector, size and ink of a mounted Home/Library toolbar action. */
+    internal fun motionArt(button: Button, home: Boolean): NativeToolbarGlyphArt? {
+        val binding = button.getTag(R.id.reverb_toolbar_icon_binding) as? Binding ?: return null
+        if (if (home) binding.role != "incidents" && binding.role != "incidents-alert" else binding.role != "back") return null
+        val colors = binding.errorInk ?: binding.ink
+        return NativeToolbarGlyphArt(binding.art, binding.size,
+            colors.getColorForState(button.drawableState, colors.defaultColor))
     }
 
     private fun brandFace(context: Context): Drawable {

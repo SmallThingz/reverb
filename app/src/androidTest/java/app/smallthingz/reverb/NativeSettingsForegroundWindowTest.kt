@@ -97,15 +97,21 @@ class NativeSettingsForegroundWindowTest {
         withNativeDropdownDevice {
             await("notification control") { screen.page().items.any { it.id == "quick.save" && it.enabled } }
             runOnDeviceMain { if (!item("quick.save").checked) screen.action("quick.save", "") }
-            await("mounted notification duration") { surface.findViewWithTag<EditText>("quick.duration")?.height?.let { it > 0 } == true }
+            await("mounted notification duration") { surface.findViewWithTag<NativeSettingsDurationWheel>("quick.duration")?.height?.let { it > 0 } == true }
             runOnDeviceMain {
-                val duration = surface.findViewWithTag<EditText>("quick.duration")
+                val duration = surface.findViewWithTag<NativeSettingsDurationWheel>("quick.duration")
                 val restart = requireNotNull(surface.findViewWithTag<View>("restart.auto"))
                 assertSame(groupFor(duration), groupFor(restart))
                 val scene = scene()
-                assertEquals("No intervening row or spacer", bounds(scene, duration).bottom, bounds(scene, restart).top)
+                val density = duration.resources.displayMetrics.density
+                assertEquals((160 * density).roundToInt(), duration.height)
+                assertEquals("Notification ends after its wheel's bottom inset",
+                    bounds(scene, duration).bottom + (8 * density).roundToInt(), bounds(scene, restart).top)
+                val group = bounds(scene, groupFor(duration))
+                assertEquals(group.left + (14 * density).roundToInt(), bounds(scene, duration).left)
+                assertEquals(group.right - (14 * density).roundToInt(), bounds(scene, duration).right)
                 invalidate()
-                assertSame(duration, surface.findViewWithTag<EditText>("quick.duration"))
+                assertSame(duration, surface.findViewWithTag<NativeSettingsDurationWheel>("quick.duration"))
                 assertSame(restart, surface.findViewWithTag<View>("restart.auto"))
             }
         }
@@ -230,7 +236,7 @@ class NativeSettingsForegroundWindowTest {
                 it.text.toString() == activity.getString(R.string.tiles_ui_create) && it.width > 0
             } }) { sample(create()) }
             runOnDeviceMain { assertTrue(create().performClick()) }
-            await("real child editor capacity") { surface.findViewWithTag<EditText>("tile.seconds")?.width?.let { it > 0 } == true }
+            await("real child editor capacity") { surface.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds")?.width?.let { it > 0 } == true }
             fun inlineOwner(): NativeQuickTileInlineOwner {
                 val tiles = NativeSettingsScreen::class.java.getDeclaredField("tiles").run {
                     isAccessible = true; get(screen) as NativeQuickSettingsTilesOwner
@@ -239,18 +245,22 @@ class NativeSettingsForegroundWindowTest {
             }
             lateinit var original: NativeQuickTileInlineOwner
             lateinit var draft: QuickSettingsTileEditorTarget
-            lateinit var seconds: String
+            lateinit var wheel: NativeSettingsDurationWheel
+            var seconds = 0
             runOnDeviceMain {
                 original = inlineOwner()
                 draft = original.target
-                seconds = item("tile.seconds").value
+                wheel = requireNotNull(surface.findViewWithTag("tile.seconds"))
+                seconds = draft.seconds
             }
             roundTrip({ surface.findViewWithTag<View>("tile.seconds")?.width?.let { it > 0 } == true }) {
-                val editor = surface.findViewWithTag<EditText>("tile.seconds")
+                val editor = surface.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds")
                 assertTrue(settingsOwner.quickTileEditorState.editorOpen)
                 assertSame(original, inlineOwner())
                 assertSame(draft, inlineOwner().target)
-                assertEquals(seconds, editor.text.toString())
+                assertSame(wheel, editor)
+                assertEquals(seconds, draft.seconds)
+                assertEquals(seconds.toFloat(), editor.createAccessibilityNodeInfo().rangeInfo.current, 0f)
                 sample(editor)
             }
         }

@@ -56,8 +56,9 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     private val sign get() = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1 else 1
     private val pixels get() = (position * width).roundToLong()
     private val page get() = if (width > 0) nativePagerCurrentPage(pixels, width) else position.roundToInt()
-    val admitsActions get() = pendingPlacement == null && !backPreview && model?.enabled == true && !moving &&
+    val exposesSettledPage get() = pendingPlacement == null && !backPreview && !moving &&
         isShown && isAttachedToWindow && windowVisibility == VISIBLE && width > 0 && height > 0
+    val admitsActions get() = model?.enabled == true && exposesSettledPage
     val currentPage get() = pendingPlacement?.index ?: page
     val currentPageOffsetFraction get() = pendingPlacement?.fraction ?: if (width > 0) (pixels - page * width.toLong()).toFloat() / width else position - page
     var settledPage = 0

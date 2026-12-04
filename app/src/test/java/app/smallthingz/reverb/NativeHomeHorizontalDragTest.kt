@@ -38,6 +38,25 @@ class NativeHomeHorizontalDragTest {
         assertEquals(listOf(.25f to .5f), release)
     }
 
+    @Test fun consumedDownStillStartsAndFirstDeltaExcludesOnlyHorizontalSlop() {
+        val deltas = mutableListOf<Float>()
+        val events = mutableListOf<String>()
+        blob.bindCaptureAction { error("Claimed drag activated capture") }
+        blob.onBufferDragStart = { events += "start" }
+        blob.onBufferDragDelta = { events += "delta"; deltas += it }
+        blob.onBufferDragFinish = { cancelled -> events += if (cancelled) "cancel" else "end" }
+        assertTrue(one(MotionEvent.ACTION_DOWN, 0f))
+        assertTrue(blob.isPressed)
+        one(MotionEvent.ACTION_MOVE, slop - 4f)
+        assertTrue(events.isEmpty())
+        one(MotionEvent.ACTION_MOVE, slop + 5f)
+        assertEquals(listOf("start", "delta"), events)
+        assertEquals(5f, deltas.single(), 0f)
+        assertFalse(blob.isPressed)
+        one(MotionEvent.ACTION_UP, slop + 5f)
+        assertEquals("end", events.last())
+    }
+
     @Test fun stationarySwipeAreaDeliversPhysicalPostSlopDeltasWithoutAuditionOrClick() {
         val deltas = mutableListOf<Float>()
         val finishes = mutableListOf<Boolean>()
@@ -48,7 +67,7 @@ class NativeHomeHorizontalDragTest {
         blob.onBufferDragFinish = { finishes += it }
         blob.onAudition = { _, _ -> error("Outside-blob swipe entered audition") }
         blob.setOnClickListener { error("Outside-blob tap invoked capture") }
-        val surfaceInput = NativeMotionEvents(blob::onSwipeSurfaceTouch)
+        val surfaceInput = NativeMotionEvents { blob.onSwipeSurfaceTouch(it, 0f, 200f) }
         fun send(action: Int, x: Float) = surfaceInput.one(action, x, 20f)
         send(MotionEvent.ACTION_DOWN, 200f)
         send(MotionEvent.ACTION_UP, 200f)
@@ -63,17 +82,20 @@ class NativeHomeHorizontalDragTest {
         assertEquals(listOf(false, true), finishes)
     }
 
-    @Test fun secondaryMouseIsRejectedWhilePrimaryCanCommit() {
-        val contact = Contact(7, 100f, 20f)
-        fun mouse(action: Int, x: Float, button: Int) =
-            input.event(action, contact.copy(x = x), mouse = true, buttons = button)
-        assertFalse(mouse(MotionEvent.ACTION_DOWN, 100f, MotionEvent.BUTTON_SECONDARY))
-        mouse(MotionEvent.ACTION_UP, 200f, 0)
-        assertTrue(release.isEmpty())
-        assertTrue(mouse(MotionEvent.ACTION_DOWN, 100f, MotionEvent.BUTTON_PRIMARY))
-        mouse(MotionEvent.ACTION_MOVE, 200f, MotionEvent.BUTTON_PRIMARY)
-        mouse(MotionEvent.ACTION_UP, 200f, 0)
-        assertEquals(listOf(.25f to .5f), release)
+    @Test fun secondaryMouseDownUsesAndroidAwaitFirstDownAdmission() {
+        val deltas = mutableListOf<Float>()
+        val ends = mutableListOf<Boolean>()
+        blob.onBufferDragDelta = { deltas += it }
+        blob.onBufferDragFinish = { ends += it }
+        blob.setOnClickListener { error("Secondary mouse drag clicked capture") }
+        val contact = Contact(7, 0f, 20f)
+        fun mouse(action: Int, x: Float, buttons: Int) =
+            input.event(action, contact.copy(x = x), mouse = true, buttons = buttons)
+        assertTrue(mouse(MotionEvent.ACTION_DOWN, 0f, MotionEvent.BUTTON_SECONDARY))
+        mouse(MotionEvent.ACTION_MOVE, 1f, MotionEvent.BUTTON_SECONDARY)
+        assertEquals(1f - slop / 144f, deltas.single(), 0f)
+        mouse(MotionEvent.ACTION_UP, 1f, 0)
+        assertEquals(listOf(false), ends)
     }
 
     @Test fun canceledSlopCandidateCannotPickUpUntilFreshDown() {
@@ -84,26 +106,39 @@ class NativeHomeHorizontalDragTest {
         assertEquals(listOf(.5f to .25f), release)
     }
 
-    private fun secondFinger(firstX: Float) {
+    private fun transfer(firstX: Float) {
         val first = Contact(7, firstX, 20f)
-        val second = Contact(19, 280f, 20f)
+        val second = Contact(19, 100f, 20f)
         input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
         input.event(MotionEvent.ACTION_POINTER_UP, first, second)
-        input.event(MotionEvent.ACTION_MOVE, second.copy(x = 360f))
-        input.event(MotionEvent.ACTION_UP, second.copy(x = 360f))
     }
 
-    @Test fun replacementFingerBeforeSlopCannotSwitchBuffer() {
-        one(MotionEvent.ACTION_DOWN, 100f); one(MotionEvent.ACTION_MOVE, 101f)
-        secondFinger(101f)
-        assertTrue(seek.isEmpty()); assertTrue(release.isEmpty())
+    @Test fun slopPointerHandoffPreservesAccumulatedDistance() {
+        val deltas = mutableListOf<Float>()
+        blob.onBufferDragDelta = { deltas += it }
+        one(MotionEvent.ACTION_DOWN, 0f)
+        one(MotionEvent.ACTION_MOVE, slop - 4f)
+        transfer(slop - 4f)
+        assertTrue(deltas.isEmpty())
+        input.event(MotionEvent.ACTION_MOVE, Contact(19, 105f, 20f))
+        assertEquals(1f, deltas.single(), 0f)
+        input.event(MotionEvent.ACTION_UP, Contact(19, 105f, 20f))
+        assertEquals(listOf(0f to 105f / 400f), release)
     }
 
-    @Test fun replacementFingerDuringDragCannotInheritRelease() {
-        one(MotionEvent.ACTION_DOWN, 100f); one(MotionEvent.ACTION_MOVE, 160f)
-        assertEquals(listOf(.4f), seek)
-        secondFinger(160f)
-        assertEquals(listOf(.4f), seek); assertTrue(release.isEmpty())
+    @Test fun dragHandoffIgnoresConsumedLiftBeforeCheckingNextPointersMovement() {
+        val deltas = mutableListOf<Float>()
+        val ends = mutableListOf<Boolean>()
+        blob.onBufferDragDelta = { deltas += it }
+        blob.onBufferDragFinish = { ends += it }
+        one(MotionEvent.ACTION_DOWN, 0f)
+        one(MotionEvent.ACTION_MOVE, slop + 2f)
+        transfer(slop + 2f)
+        input.event(MotionEvent.ACTION_MOVE, Contact(19, 104f, 20f))
+        assertEquals(listOf(2f, 4f), deltas)
+        assertTrue(ends.isEmpty())
+        input.event(MotionEvent.ACTION_UP, Contact(19, 104f, 20f))
+        assertEquals(listOf(false), ends)
     }
 
     @Test fun stationaryFrameRetainsDragAndCanceledTerminalUpCannotCommit() {

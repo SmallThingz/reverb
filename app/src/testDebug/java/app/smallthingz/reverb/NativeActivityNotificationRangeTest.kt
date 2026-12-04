@@ -4,7 +4,12 @@ import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Picture
 import android.os.Looper
+import android.view.View
+import androidx.activity.BackEventCompat
 import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -20,6 +25,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.RealObject
@@ -96,7 +102,15 @@ class NativeActivityNotificationRangeTest {
     @Test fun stoppingActivityWhileLibraryCoversHomeReleasesTheOriginalPinOnce() =
         exercise(stopWhileCovered = true)
 
-    private fun exercise(stopWhileCovered: Boolean) = withHomeCaptureStores(temporary.newFolder()) { service, store ->
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun libraryBackAfterNotificationAndWindowRefocusDrawsTheCoveredRange() =
+        exercise(stopWhileCovered = false, renderPreview = true)
+
+    private fun frame(picture: Picture) = Bitmap.createBitmap(picture.width, picture.height, Bitmap.Config.ARGB_8888).also {
+        Canvas(it).drawPicture(picture)
+    }
+
+    private fun exercise(stopWhileCovered: Boolean, renderPreview: Boolean = false) = withHomeCaptureStores(temporary.newFolder()) { service, store ->
         val pcm = ByteArray(8000 * 4 * 2)
         assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
         store.sealActiveChunk()
@@ -128,10 +142,12 @@ class NativeActivityNotificationRangeTest {
             var stopped = false
             lateinit var released: NotificationRangeLeaseProbe
             try {
-                // This host lane drives Activity presentation/dispatch and service binding.
-                // Android window painting has its own installed-APK lane.
-                ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer").setStarted(false)
-                ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
+                // The two lease-only cases drive the Activity without requiring native painting.
+                val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+                if (!renderPreview) {
+                    renderer.setStarted(false)
+                    ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
+                }
                 controller.visible().windowFocusChanged(true)
                 fun item(id: String) = activity.nativeScreenPage()?.items?.singleOrNull { it.id == id }
                 fun wave() = activity.nativeScreenPage()?.items?.singleOrNull { it.kind == "library-range" }
@@ -162,6 +178,29 @@ class NativeActivityNotificationRangeTest {
                     assertEquals(0, released.releases.get())
                 }
                 assertPinned()
+                val motion = ReflectionHelpers.getField<NativeScreenMotion>(activity, "motion")
+                val live = if (renderPreview) {
+                    await("settled physical range and footer") {
+                        val waveView = motion.content.findViewWithTag<View>(slot)
+                        val footer = motion.content.findViewWithTag<View>("range.footer")
+                        waveView != null && waveView.isLaidOut && waveView.alpha == 1f && footer?.isLaidOut == true &&
+                            !motion.content.isLayoutRequested && !motion.moving
+                    }
+                    val page = requireNotNull(activity.nativeScreenPage())
+                    fun capture() = frame(requireNotNull(renderer.motionPreview("home", page)))
+                    val submit = requireNotNull(motion.content.findViewWithTag<View>("range.submit"))
+                    val withFooterAction = capture()
+                    val alpha = submit.alpha
+                    try {
+                        submit.alpha = 0f
+                        val withoutFooterAction = capture()
+                        try {
+                            assertFalse("The recorded range contains the visible Export action",
+                                withFooterAction.sameAs(withoutFooterAction))
+                        } finally { withoutFooterAction.recycle() }
+                    } finally { submit.alpha = alpha }
+                    withFooterAction
+                } else null
                 tapNotification(controller)
                 await("notification routed to Library") { activity.nativeScreenRoute() == "library" }
                 assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
@@ -170,8 +209,33 @@ class NativeActivityNotificationRangeTest {
                     controller.pause().stop()
                     stopped = true
                 } else {
+                    if (live != null) {
+                        controller.windowFocusChanged(false)
+                        controller.windowFocusChanged(true)
+                        assertNull(motion.content.findViewWithTag<View>(slot))
+                        val event = BackEventCompat(1f, 10f, .25f, BackEventCompat.EDGE_LEFT)
+                        activity.onBackPressedDispatcher.dispatchOnBackStarted(event)
+                        activity.onBackPressedDispatcher.dispatchOnBackProgressed(event)
+                        assertTrue("Back has the real covered destination after focus loss", motion.ownsPanelBack)
+                        val destination = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "destination"))
+                        val result = frame(destination)
+                        try {
+                            assertTrue("The destination includes the same scrolled range and fixed footer", live.sameAs(result))
+                        } finally {
+                            result.recycle()
+                            live.recycle()
+                        }
+                        val savedPage = home.page()
+                        val changed = savedPage.copy(items = savedPage.items.map { row ->
+                            if (row.id == "range.end") row.copy(value = "2.00") else row
+                        })
+                        assertNull(renderer.motionPreview("home", changed))
+                        assertNull(motion.content.findViewWithTag<View>(slot))
+                        assertPinned()
+                    }
                     activity.onBackPressedDispatcher.onBackPressed()
                     await("Back returned to the same Home range") { activity.nativeScreenRoute() == "home" && wave()?.id == slot }
+                    if (renderPreview) assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
                     assertTrue(edited())
                     assertPinned()
                     assertTrue(activity.dispatchNativeAction("draft.cancel", ""))

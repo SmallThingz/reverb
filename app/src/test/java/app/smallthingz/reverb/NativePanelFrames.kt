@@ -42,6 +42,12 @@ internal class NativePanelFrames(val route: String, width: Int = 500) : AutoClos
         color()
     }
 
+    fun commitBack() {
+        start = if (motion.moving) host.pose else 1f
+        end = 0f
+        assertTrue(host.commitBack(::color))
+    }
+
     fun cancel() {
         start = host.pose
         end = 1f

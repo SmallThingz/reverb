@@ -13,6 +13,8 @@ import kotlinx.coroutines.launch
 import app.smallthingz.reverb.nativeui.isReadyForHighlightedContinue
 import app.smallthingz.reverb.nativeui.OnboardingPageContentState
 import app.smallthingz.reverb.nativeui.OnboardingPermission
+import app.smallthingz.reverb.nativeui.SettingsSilenceActions
+import app.smallthingz.reverb.nativeui.SettingsSilenceState
 
 internal class NativeOnboardingScreen(private val host: NativeScreenHost) : NativeScreen, NativeOnboardingBackOwner {
     private val activity get() = host.activity
@@ -40,8 +42,15 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var error: String? = null
     private var editing: String? = null
     private var raw = ""
+    private class FitSession(val generation: Long, var edit: Long)
+    private var fitSession: FitSession? = null
+    private class CompressionSession(val generation: Long, var revision: Long, var level: Int, val enabled: Boolean) {
+        val id = "level.${java.util.UUID.randomUUID()}"
+    }
+    private var compressionSession: CompressionSession? = null
     private var originalCurve: String? = null
-    private var point = 0
+    private var point = 1
+    private var pressedSample: Long? = null
 
     override fun restoreState(state: Bundle) {
         // The queue and its IDs belong to the current process. Older saves stored a dismissed ID.
@@ -62,7 +71,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         editing = state.getString("field")
         raw = state.getString("raw").orEmpty()
         originalCurve = state.getString("curve")
-        point = state.getInt("point").coerceAtLeast(0)
+        point = state.getInt("point", 1).coerceAtLeast(0)
     }
 
     override fun saveState() = Bundle(restored ?: Bundle()).apply {
@@ -211,6 +220,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             owner?.snapshot?.page?.interactionEnabled == true && firstFailure(AppFeedbackCenter.events.value) == null
         val page = if (editorActive || admitsBody()) step else -1
         if (reportedPage != page) {
+            if (page != 2) pressedSample = null
             reportedPage = page
             owner?.actions?.pageChanged(page)
         }
@@ -240,14 +250,15 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         val state = current?.snapshot?.page
         reportPage()
         if (current == null || state == null) {
-            result.text("loading", activity.getString(R.string.recording_details_loading))
             bindFailure(result)
-            return result.page(editorsReady = false)
+            val progress = NativeItem("loading", activity.getString(R.string.in_progress), kind = "onboarding-progress", enabled = false)
+            return result.page(editorsReady = false).copy(title = "", items = listOf(progress))
         }
         if (step == 2 && editing != null) {
             editorPage(result, current, state)
             return publishPage(result)
         }
+        if (!state.skipSilence || state.silenceState?.calibrating != false) fitSession = null
         val forms = titles.mapIndexed { index, title -> body(index, activity.getString(title), current, state) }
         publishedStep = step
         bodyForm = forms[step]
@@ -297,7 +308,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             }, onVertical = { page, offset ->
                 if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
                     vertical[page] = offset.coerceAtLeast(0)
-            })
+            }, clearanceSession = fitSession)
         return footer.copy(items = bodies[step].items + footer.items, onboardingPager = pager)
     }
 
@@ -339,54 +350,117 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
                 2 -> {
                     toggle("compression", activity.getString(R.string.output_compression), state.outputCompression,
                         ready && (state.compressionAvailable || state.outputCompression), change = actions.compressionChanged)
-                    if (state.outputCompression) button("level", "FLAC compression level", state.compressionLevel.toString(), ready) {
-                        openEditor("level", state.compressionLevel.toString(), null)
-                    }
+                    compressionControl(current, state)
                     toggle("silence", activity.getString(R.string.silence_title), state.skipSilence, ready, change = actions.skipSilenceChanged)
-                    if (!state.silenceValid) text("invalid.silence", "Stored silence settings are unreadable. Finishing setup can replace them.")
+                    if (!state.silenceValid) text("invalid.silence", activity.getString(R.string.silence_invalid_settings))
                     val silence = state.silenceState
                     val commands = actions.silenceActions
                     if (state.skipSilence && silence != null && commands != null) {
                         val config = silence.config
-                        val curve = encodeSilenceGate(config)
                         val mutable = ready && !silence.calibrating
-                        button("clearance", "Noise clearance", "${config.clearanceDb} dB", mutable) {
-                            openEditor("clearance", config.clearanceDb.toString(), curve)
+                        calibrationControls(current, state, silence, commands)
+                        val session = fitSession?.takeIf { it.generation == generation && it.edit == current.editRevision }
+                            ?: FitSession(generation, current.editRevision).also { fitSession = it }
+                        val fit = NativeItem("clearance.fit", activity.getString(R.string.silence_fit_description),
+                            config.clearanceDb.toString(), "settings-clearance",
+                            enabled = mutable && state.controlsEnabled && silence.enabled && config.enabled)
+                        interactive(fit) { input ->
+                            val db = input.toFloatOrNull() ?: return@interactive
+                            if (db !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB ||
+                                session !== fitSession || generation != session.generation || owner !== current ||
+                                step != 2 || !admitsBody() || current.editRevision != session.edit) return@interactive
+                            val live = current.snapshot.page?.silenceState ?: return@interactive
+                            if (!live.enabled || !live.config.enabled || live.calibrating ||
+                                live.config.clearanceDb == db) return@interactive
+                            // Carry the active gesture across its own synchronous draft publication.
+                            session.edit = current.editRevision + 1
+                            current.fitClearance(db)
                         }
-                        if (silence.sampledPeaks != null) {
-                            val index = point.coerceIn(config.points.indices)
-                            val currentPoint = config.points[index]
-                            text("point", "Noise threshold point ${index + 1} of ${config.points.size}",
-                                "${currentPoint.hz} Hz · ${currentPoint.db} dBFS")
-                            button("point.previous", "Previous point", enabled = mutable && index > 0) {
-                                point = index - 1; host.invalidate()
-                            }
-                            button("point.next", "Next point", enabled = mutable && index < config.points.lastIndex) {
-                                point = index + 1; host.invalidate()
-                            }
-                            button("point.cutoff", "Adjust threshold", enabled = mutable) {
-                                point = index
-                                openEditor("cutoff", currentPoint.db.toString(), curve)
-                            }
-                            if (index in 1 until config.points.lastIndex)
-                                button("point.frequency", "Adjust frequency", enabled = mutable) {
-                                    point = index
-                                    openEditor("frequency", currentPoint.hz.toString(), curve)
-                                }
-                        }
-                        if (silence.calibrating) {
-                            if (silence.holdingCalibration)
-                                button("calibration.finish", "Finish measurement", click = commands::finishHeld)
-                            button("calibration.cancel", "Cancel calibration", click = commands::cancel)
-                        } else {
-                            button("calibration.start", "Measure for four seconds", enabled = ready && silence.calibrationAllowed,
-                                click = commands::calibrate)
-                            button("calibration.manual", "Start manual measurement", enabled = ready && silence.calibrationAllowed) {
-                                commands.beginHeld()
-                            }
-                        }
+                        silence.calibrationUnavailableReason?.let { text("calibration.unavailable", it) }
                         silence.calibrationError?.let { text("calibration.error", it) }
                     }
+                }
+            }
+        }
+    }
+
+    private fun NativeFormEntries.compressionControl(current: NativeOnboardingScreenOwner, state: OnboardingPageContentState) {
+        if (!state.outputCompression) {
+            compressionSession = null
+            return
+        }
+        val enabled = state.controlsEnabled && state.interactionEnabled
+        val session = compressionSession?.takeIf {
+            it.generation == generation && it.revision == current.editRevision &&
+                it.level == state.compressionLevel && it.enabled == enabled
+        } ?: CompressionSession(generation, current.editRevision, state.compressionLevel, enabled).also { compressionSession = it }
+        val shown = state.compressionLevel.takeIf(::validFlacCompression) ?: DEFAULT_FLAC_COMPRESSION
+        interactive(NativeItem(session.id, activity.getString(R.string.compression_level),
+            shown.toString(), "compression-slider", enabled = enabled, editorRestoreKey = session.id)) { value ->
+            val level = value.toIntOrNull() ?: return@interactive
+            if (!validFlacCompression(level) || value != level.toString() || compressionSession !== session ||
+                owner !== current || generation != session.generation || current.editRevision != session.revision ||
+                step != 2 || !admitsBody()) return@interactive
+            val live = current.snapshot.page ?: return@interactive
+            if (!live.outputCompression || !live.controlsEnabled || !live.interactionEnabled ||
+                live.compressionLevel != session.level || live.compressionLevel == level) return@interactive
+            // edit() publishes synchronously. Only this gesture's accepted edit keeps the same item.
+            session.revision = current.editRevision + 1
+            session.level = level
+            current.actions.compressionLevelChanged(level)
+        }
+    }
+
+    private fun NativeFormEntries.calibrationControls(current: NativeOnboardingScreenOwner,
+        state: OnboardingPageContentState, silence: SettingsSilenceState, commands: SettingsSilenceActions) {
+        val config = silence.config
+        val revision = current.editRevision
+        val pageGeneration = generation
+        val enabled = state.controlsEnabled && silence.enabled && config.enabled
+        fun admitted() = owner === current && generation == pageGeneration && step == 2 && admitsBody() &&
+            current.editRevision == revision && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            activity.window.decorView.hasWindowFocus()
+
+        val graph = NativeSettingsCurveModel(config.points, point.coerceIn(config.points.indices),
+            silence.sampledPeaks, silence.maximumHz, revision)
+        interactive(NativeItem("curve.graph", activity.getString(R.string.silence_graph_description),
+            kind = "settings-curve", enabled = enabled && !silence.calibrating, curve = graph)) { payload ->
+            if (!admitted() || current.calibration.running) return@interactive
+            val edit = graph.decodeEdit(payload) ?: return@interactive
+            point = edit.selected
+            if (edit.changed) commands.configChanged(config.copy(points = edit.points))
+            else host.invalidate()
+        }
+
+        val calibration = current.calibration
+        val sample = calibration.sampleId
+        val label = when {
+            silence.holdingCalibration -> R.string.silence_release_to_finish
+            silence.calibrating -> R.string.cancel
+            else -> R.string.silence_calibrate
+        }
+        val mode = if (silence.holdingCalibration) "holding" else if (silence.calibrating) "timed" else "idle"
+        interactive(NativeItem("calibration.press", activity.getString(label), mode, "settings-calibration",
+            enabled && (silence.calibrationAllowed || silence.calibrating),
+            calibrationProgress = silence.calibrationProgress, calibrationSampleId = sample)) { event ->
+            if (!admitted()) return@interactive
+            when (event) {
+                "down" -> if (sample == null && silence.calibrationAllowed && calibration.sampleId == null && commands.beginHeld()) {
+                    pressedSample = calibration.heldSampleId
+                }
+                "tap", "release", "cancel" -> {
+                    val owned = pressedSample
+                    pressedSample = null
+                    if (owned != null && owned == calibration.heldSampleId) {
+                        when (event) {
+                            "tap" -> commands.completeTap()
+                            "release" -> commands.finishHeld()
+                            else -> commands.cancel()
+                        }
+                    }
+                }
+                "click" -> if (sample == calibration.sampleId) {
+                    if (sample != null) commands.cancel() else if (silence.calibrationAllowed) commands.calibrate()
                 }
             }
         }
@@ -424,8 +498,10 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         }
         val silence = state.silenceState
         val current = silence?.config
+        val editRevision = owner.editRevision
         val enabled = state.interactionEnabled && if (field == "level") state.outputCompression else
-            current != null && state.skipSilence && originalCurve == encodeSilenceGate(current)
+            current != null && state.skipSilence && originalCurve == encodeSilenceGate(current) &&
+                (field != "clearance" || silence?.calibrating == false)
         with(result) {
             edit("field.$field", label, raw, enabled) { raw = it; error = null; host.invalidate() }
             if (!enabled) text("field.stale", "Recording settings changed. Reopen this field to edit the current value.")
@@ -442,16 +518,24 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
                 if (current == null || silence == null) return@button
                 val changed = when (field) {
                     "clearance" -> {
+                        val live = owner.snapshot.page?.silenceState ?: return@button
+                        if (this@NativeOnboardingScreen.owner !== owner || !host.isCurrentRoute ||
+                            owner.editRevision != editRevision || live.config != current ||
+                            !live.enabled || !live.config.enabled || live.calibrating) return@button
                         val db = number.toFloatOrNull()
                         if (db == null || db !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) {
                             showError("Enter a clearance from ${SILENCE_MIN_CLEARANCE_DB} to ${SILENCE_MAX_CLEARANCE_DB} dB.")
                             return@button
                         }
-                        current.copy(clearanceDb = db, points = silence.sampledPeaks?.let {
-                            sampledSilenceCurve(it, silence.maximumHz, db)
-                        } ?: current.points)
+                        owner.fitClearance(db)
+                        dismissEditor()
+                        return@button
                     }
                     "frequency", "cutoff" -> {
+                        val live = owner.snapshot.page?.silenceState ?: return@button
+                        if (this@NativeOnboardingScreen.owner !== owner || !host.isCurrentRoute ||
+                            owner.editRevision != editRevision || live.config != current ||
+                            !live.enabled || !live.config.enabled || live.calibrating) return@button
                         val at = current.points.getOrNull(point) ?: return@button
                         val n = number.toIntOrNull()
                         val range = if (field == "cutoff") SILENCE_MIN_DB..0 else {

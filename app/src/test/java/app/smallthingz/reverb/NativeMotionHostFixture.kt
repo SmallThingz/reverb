@@ -29,7 +29,7 @@ internal class NativeMotionHostFixture : AutoCloseable {
             override fun handleOnBackPressed() {
                 if (motion.closingToHome) return
                 check(routes.current != "home") { "Repeated Back escaped a committing route close" }
-                back()
+                if (!commitBack()) back()
             }
         })
         activity.setContentView(motion)
@@ -54,6 +54,14 @@ internal class NativeMotionHostFixture : AutoCloseable {
         }
     }
     fun hardwareBack() = activity.onBackPressedDispatcher.onBackPressed()
+    fun commitBack(onSettled: () -> Unit = {}): Boolean {
+        if (routes.snapshot().dropLast(1).lastOrNull() != "home") return false
+        val route = routes.current
+        return motion.commitBack(route) {
+            check(routes.current == route && routes.back()) { "Stale or duplicate terminal Back for $route" }
+            onSettled()
+        }
+    }
     fun back() {
         val old = routes.current
         if (routes.back()) {

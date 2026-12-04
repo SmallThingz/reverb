@@ -31,7 +31,7 @@ ABIS = {'armeabi-v7a': (1, 40), 'arm64-v8a': (2, 183), 'x86': (1, 3),
         'x86_64': (2, 62), 'riscv64': (2, 243)}
 WINDOW_METHODS = {
     'nativeOpen': '(' + 'Landroid/widget/FrameLayout;' * 3 + 'Ljava/lang/ClassLoader;)J',
-    'nativePresent': '(J[BIIFZZFII)[I',
+    'nativePresent': '(J[BIIFZZFIII)[I',
     'nativeClose': '(J)V',
 }
 
@@ -59,6 +59,13 @@ RENDERER_LIB = 'libreverb_ui.so'
 MOVE_LIB = 'libreverb_file_move.so'
 SURFACE_LIB = 'libsmallthingz_ui_jni.so'
 
+CLEARANCE_DIAL = APP + 'NativeClearanceDialRust;'
+COMPRESSION_SLIDER = APP + 'NativeCompressionSliderRust;'
+CONTROL_SOURCES = {
+    CLEARANCE_DIAL: ('NativeSettingsClearanceDial.kt', 'clearance_dial.rs'),
+    COMPRESSION_SLIDER: ('NativeCompressionSlider.kt', 'compression_slider.rs'),
+}
+CONTROL_PREFIXES = {'Java_' + owner[1:-1].replace('/', '_') + '_': owner for owner in CONTROL_SOURCES}
 FINE_SEEK = APP + 'NativeFineSeekRust;'
 HOST_PROBES = {APP + 'NativeFineSeekProbe;', APP + 'NativeFineSeekPhaseProbe;'}
 HOST_PROBE_EXPORT = re.compile(r'Java_app_smallthingz_reverb_NativeFineSeek(?:'
@@ -68,6 +75,10 @@ ANCHORED_MENU = APP + 'NativeAnchoredMenu;'
 TYPOGRAPHY = APP + 'nativeui/ReverbAndroidTypography;'
 
 EXPORTED = {
+    COMPRESSION_SLIDER: {'create': '()J', 'bind': '(JIZIIFZ)V', 'input': '(JIF)I',
+                         'draw': '(JLjava/nio/ByteBuffer;IIIII)Z', 'close': '(J)V'},
+    CLEARANCE_DIAL: {'create': '(FFF)J', 'bind': '(JFZ)V', 'event': '(JIIFFF)J',
+                     'face': '(JIIIIIF[F)V', 'close': '(J)V'},
     FINE_SEEK: {'create': '()J', 'close': '(J)V', 'step': '(JIIIIFFFZZJFFJ[F)V'},
     DURATION_WHEEL: {'readFaces': '(DDIII[I)V'},
     ANCHORED_MENU: {'mountAction': f'(Landroid/widget/LinearLayout;{STRING}Z{CLICK}){BUTTON}'},
@@ -100,9 +111,15 @@ EXPORTED = {
 
 # Rust resolves these managed constructors and members by name or passes an
 # instance to Android through a framework callback interface.
+SETTINGS_DIAL = APP + 'NativeSettingsClearanceDial;'
+SETTINGS_SELECTORS = APP + 'NativeSettingsSelectorSlots;'
+SETTINGS_STORAGE = APP + 'nativeui/NativeSettingsStorage;'
 SETTINGS_APPEARANCE = APP + 'nativeui/ReverbSettingsAppearance;'
 RENAME_FIELD = APP + 'NativeLibraryRenameField;'
 MANAGED = {
+    SETTINGS_DIAL: {'maximumLabelHeight': f'({FRAME}IZ)I'},
+    SETTINGS_SELECTORS: {'measure': f'({FRAME}{STRING}IZ)[I'},
+    SETTINGS_STORAGE: {'measure': f'({FRAME}{STRING}I{STRING}IZ)[I', 'surface': f'({FRAME}{BUTTON}ZII)V'},
     TYPOGRAPHY: {'bind': '(Landroid/widget/TextView;Ljava/lang/String;)V'},
     SETTINGS_APPEARANCE: {'bindEditor': '(Landroid/widget/EditText;I)V'},
     RENAME_FIELD: {'measureParts': f'({FRAME}I)J'},
@@ -123,13 +140,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
+FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -157,13 +174,19 @@ def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
     exported = EXPORTED.copy()
+    for owner in CONTROL_SOURCES:
+        del exported[owner]
+    exported[WINDOW] = WINDOW_METHODS | {'nativePresent': '(J[BIIFZZFII)[I'}
+    managed = MANAGED.copy()
+    del managed[SETTINGS_DIAL]
+    del managed[SETTINGS_SELECTORS]
+    del managed[SETTINGS_STORAGE]
     if contract in (INCIDENT_CAPTURE, INCIDENT_CAPTURE[:8]):
-        return exported, MANAGED
+        return exported, managed
     del exported[FINE_SEEK]
     exported[RANGE] = exported[RANGE].copy()
     del exported[RANGE]['progress']
     del exported[RANGE]['motion']
-    managed = MANAGED.copy()
     managed[WINDOW] = managed[WINDOW].copy()
     del managed[WINDOW]['captureControlInputs']
     del managed[WINDOW]['incidentDetailHeights']
@@ -294,6 +317,47 @@ def check_incident_lookup(window, renderer):
             'missing incidentDetailHeights instance lookup on the window owner')
 
 
+def check_settings_lookups(renderer):
+    calls = re.findall(r'call_static_method\s*\(\s*jni_str!\("([^"]+)"\)\s*,\s*'
+                       r'jni_str!\("([^"]+)"\)\s*,\s*jni_sig!\("([^"]+)"\)', renderer)
+    for owner in (SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_DIAL):
+        for name, sig in MANAGED[owner].items():
+            require((owner[1:-1], name, sig) in calls, f'missing Rust static lookup {owner}.{name}{sig}')
+
+
+def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
+    # A dynamically resolved short JNI name carries no parameter, receiver or return type.
+    prefix = 'Java_' + owner[1:-1].replace('/', '_') + '_'
+    entry = re.compile(r'#\[unsafe\(no_mangle\)\]\s*pub\s+extern\s+"system"\s+fn\s+'
+                       + prefix + '(' + method_pattern + r")(?:<'\w+>)?\s*\(([^)]*)\)\s*(?:->\s*(\w+))?\s*\{")
+    types = {'jlong': 'J', 'jint': 'I', 'jfloat': 'F', 'jboolean': 'Z', 'jintArray': '[I',
+             'i64': 'J', 'i32': 'I', 'f32': 'F', 'bool': 'Z', 'JFloatArray': '[F', 'JByteArray': '[B',
+             'JByteBuffer': BUFFER, '': 'V'}
+    descriptors = {}
+    for name, params, result in entry.findall(rust):
+        args = [re.sub(r"<'\w+>", '', param.split(':', 1)[-1].strip())
+                for param in params.split(',') if param.strip()]
+        require(args[:2] == ['EnvUnowned', 'JObject'], f'wrong Rust instance receiver for {owner}.{name}')
+        require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
+        descriptors[name] = '(' + ''.join(types.get(arg, '?') for arg in args[2:]) + ')' + types.get(result, '?')
+    require(descriptors == expected, f'incompatible Rust signatures for {owner}: {descriptors}')
+
+
+def check_control_sources(inputs):
+    for owner, (kt, rs) in CONTROL_SOURCES.items():
+        paths = [path for path in inputs if path.name == kt]
+        require(len(paths) == 1, f'expected one selected {kt}')
+        managed = paths[0].read_text()
+        name = owner[1:-1].split('/')[-1]
+        require(declared_package(managed) == PACKAGE and
+                re.search(r'@Keep\s+(?:(?:internal|public)\s+)?object\s+' + name + r'\b', managed),
+                f'missing kept instance owner {owner}')
+        native = next((p for p in paths[0].parents if p.name == 'nativeAndroid'), None)
+        require(native, f'{kt} outside nativeAndroid sources')
+        rust = native.parent / 'main/rust/reverb-ui/src' / rs
+        check_rust_signatures(rust.read_text(), owner, EXPORTED[owner])
+
+
 def check_sources(receipts, variant='release', contract='current'):
     artifacts = set()
     sources = 0
@@ -304,7 +368,11 @@ def check_sources(receipts, variant='release', contract='current'):
             receipt = receipts / f'configured-{task}.json'
         if suffix == 'Kotlin' and contract in ('current', INCIDENT_CAPTURE, INCIDENT_CAPTURE[:8]):
             inputs = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
-            for window in (path for path in inputs if path.name == 'NativeReverbWindow.kt'):
+            windows = [path for path in inputs if path.name == 'NativeReverbWindow.kt']
+            if contract == 'current':
+                check_control_sources(inputs)
+                require(len(windows) == 1, 'expected one selected NativeReverbWindow.kt')
+            for window in windows:
                 style = window.with_name('NativeCaptureControlStyle.kt')
                 require(style in inputs, 'missing selected capture control packet producer')
                 app_src = next(parent for parent in window.parents if parent.name == 'nativeAndroid').parent
@@ -312,6 +380,12 @@ def check_sources(receipts, variant='release', contract='current'):
                 window_source = window.read_text()
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
+                if contract == 'current':
+                    require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
+                    require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
+                    check_settings_lookups(renderer)
+                    bridge = (app_src / 'main/rust/reverb-ui/src/lib.rs').read_text()
+                    check_rust_signatures(bridge, WINDOW, {'nativePresent': WINDOW_METHODS['nativePresent']}, 'nativePresent')
         count, compiler_archives = check_compile_inputs(receipt, task)
         sources += count
         artifacts.update(compiler_archives)
@@ -370,7 +444,8 @@ def class_blocks(lines):
                 yield descriptor, ''.join(body)
             descriptor = header[1]
             body = []
-        elif descriptor in DEX_OWNERS or ('invoke-' in line and (WINDOW in line or FINE_SEEK in line)):
+        elif descriptor in DEX_OWNERS or ('invoke-' in line and
+                                          any(owner in line for owner in (WINDOW, FINE_SEEK, *CONTROL_SOURCES))):
             body.append(line)
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
@@ -386,10 +461,11 @@ def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
-    fine_seek_calls = set()
-    virtual_call = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, '
-                              + re.escape(FINE_SEEK) + r'\.([^:]+):([^\s]+)')
-    call = re.compile(r'\|[0-9a-f]+: invoke-[^\n]+, ' + re.escape(WINDOW) + r'\.([^:]+):([^\s]+)')
+    virtual_calls = set()
+    virtual_owners = (FINE_SEEK, *CONTROL_SOURCES)
+    control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
+                              + '|'.join(map(re.escape, virtual_owners)) + r')\.([^:]+):([^\s]+)')
+    call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ' + re.escape(WINDOW) + r'\.([^:]+):([^\s]+)')
     for descriptor, body in blocks:
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
@@ -399,9 +475,17 @@ def check_dex(blocks, contract='current'):
                 probe = re.search(r"name\s*: '(geometry|sampleHorizontal)'", body)
                 require(not probe, f'host-only probe in Android DEX: {probe[1] if probe else ""}')
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
-        window_calls.update(call.findall(body))
-        if FINE_SEEK in exported:
-            fine_seek_calls.update(virtual_call.findall(body))
+        for opcode, name, sig in call.findall(body):
+            if contract == 'current' and name == 'nativePresent':
+                require(opcode in ('direct', 'virtual') and sig == exported[WINDOW][name],
+                        f'incompatible nativePresent invocation in {descriptor}: {opcode} {sig}')
+            window_calls.add((name, sig))
+        for opcode, owner, name, sig in control_call.findall(body):
+            if contract == 'current' and owner in CONTROL_SOURCES and name in exported[owner]:
+                require(opcode == 'virtual' and sig == exported[owner][name],
+                        f'incompatible instance invocation of {owner}.{name} in {descriptor}: {opcode} {sig}')
+            if opcode == 'virtual':
+                virtual_calls.add((owner, name, sig))
     require(any(name == '<init>' for name, _ in window_calls), 'missing invocation of native window constructor')
     for name, signature in exported[WINDOW].items():
         require((name, signature) in window_calls, f'missing invocation of {WINDOW}.{name}')
@@ -416,6 +500,8 @@ def check_dex(blocks, contract='current'):
                 flags = match[1].split() if match else ()
                 if owner == WINDOW and name == 'incidentDetailHeights':
                     require('PRIVATE' in flags, f'{owner} missing private instance {name}{sig}')
+                if owner in CONTROL_SOURCES:
+                    require('PUBLIC' in flags, f'{owner} missing virtual method {name}{sig}')
                 if owner == ANCHORED_MENU:
                     require('PRIVATE' in flags and 'FINAL' in flags,
                             f'{owner} missing private final instance native {name}{sig}')
@@ -423,11 +509,9 @@ def check_dex(blocks, contract='current'):
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
 
-    if FINE_SEEK in exported:
-        # Only the three production operations require call sites in the shipped app.
-        for name in ('create', 'step', 'close'):
-            sig = exported[FINE_SEEK][name]
-            require((name, sig) in fine_seek_calls, f'missing instance invocation of {FINE_SEEK}.{name}{sig}')
+    for owner in virtual_owners:
+        for name, sig in exported.get(owner, {}).items():
+            require((owner, name, sig) in virtual_calls, f'missing instance invocation of {owner}.{name}{sig}')
 
     # ART resolves a short exported JNI name before the overload-qualified name.
     # A second native declaration with that name could call the same C function
@@ -438,6 +522,8 @@ def check_dex(blocks, contract='current'):
         counts = Counter(name for name, flags in native_header.findall(classes[owner]) if 'NATIVE' in flags.split())
         for name in methods:
             require(counts[name] == 1, f'ambiguous JNI export for {owner}.{name}')
+        if owner in CONTROL_SOURCES:
+            require(counts.keys() == methods.keys(), f'unexpected native methods on {owner}: {counts.keys() - methods.keys()}')
     require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
             'confirmation cancel override must extend ComponentDialog')
     require(re.search(r"^    #\d+\s*: '" + re.escape(CLICK) + "'$", classes[ABOUT], re.M),
@@ -529,6 +615,10 @@ def check_surface_linkage(abi, reports, contract='current'):
             base = symbol.partition('@')[0]
             if contract == 'current':
                 require(not HOST_PROBE_EXPORT.fullmatch(base), f'{origin}: host-only JNI symbol {symbol}')
+                for prefix, owner in CONTROL_PREFIXES.items():
+                    if section != 'UND' and base.startswith(prefix):
+                        require(lib == RENDERER_LIB and base == symbol and base.removeprefix(prefix) in EXPORTED[owner],
+                                f'{origin}: unexpected JNI definition {symbol}')
             if not (base.startswith('stui_') or base.startswith(SURFACE_JNI_PREFIX)):
                 continue
             if section == 'UND':

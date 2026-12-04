@@ -573,7 +573,11 @@ internal class NativeSettingsDropdownWindow(
         hidden.clear()
         savedFocusPolicy.clear()
         if (host.hasWindowFocus() && anchor.isAttachedToWindow) {
-            (originalFocus?.takeIf { it.isShown && it.windowToken == anchor.windowToken } ?: anchor).requestFocus()
+            val previous = originalFocus?.takeIf { it.isEnabled && it.isShown && it.windowToken == anchor.windowToken }
+            // A still-visible leaf can now sit inside a blocked focus group.
+            if (previous?.requestFocus() != true && previous !== anchor && anchor.isEnabled && anchor.isShown) {
+                anchor.requestFocus()
+            }
         }
         terminal(this)
     }

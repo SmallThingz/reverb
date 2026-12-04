@@ -6,6 +6,7 @@ import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sqrt
 
@@ -17,6 +18,7 @@ internal class NativeCatalogScrollMotion(
     private val beginNestedScroll: () -> Unit,
     private val endNestedScroll: () -> Unit,
     private val consumePhysical: (Float) -> Float,
+    private val flingAtEdge: (Int) -> Unit,
 ) {
     private val friction = ViewConfiguration.getScrollFriction() *
         (SensorManager.GRAVITY_EARTH * 39.37f * density * 160f * .84f)
@@ -73,9 +75,20 @@ internal class NativeCatalogScrollMotion(
                 val used = -consumePhysical(-delta)
                 if (pending !== this) return
                 consumed += used
-                if (value == target || abs(delta - used) > .5f) {
+                val hitEdge = abs(delta - used) > .5f
+                if (value == target || hitEdge) {
                     pending = null
-                    endNestedScroll()
+                    try {
+                        if (hitEdge && durationMillis != null && scale > 0f) {
+                            // Velocity of the spline where scrolling actually stopped, even when
+                            // this frame crossed the boundary partway through its displacement.
+                            val fraction = (consumed / target).coerceIn(0f, 1f)
+                            val found = spline.binarySearch(fraction)
+                            val index = (if (found >= 0) found else -found - 2).coerceIn(0, 99)
+                            val velocity = target * (spline[index + 1] - spline[index]) * 100_000f / durationMillis
+                            flingAtEdge(velocity.roundToInt())
+                        }
+                    } finally { endNestedScroll() }
                 } else clock.post(this)
             }
         }

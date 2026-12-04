@@ -7,12 +7,16 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
 
 internal class NativeOnboardingPagerHost(
     context: Context,
     private val isCurrentMount: (NativeOnboardingPagerHost) -> Boolean,
     private val open: (FrameLayout, FrameLayout, FrameLayout) -> Long,
-    private val paint: (Long, NativePage, Int, Int, NativeWindowActionFocus) -> Int,
+    private val paint: (Long, NativePage, Int, Int, NativeWindowActionFocus, (Int) -> Int) -> IntArray,
+    private val dark: Boolean = false,
     private val closeScene: (Long) -> Unit,
     private val action: (String, String) -> Unit,
 ) : LinearLayout(context), NativeOnboardingBackViewport {
@@ -23,6 +27,8 @@ internal class NativeOnboardingPagerHost(
     private val footerKeys = NativeWindowActionFocus()
     private val footerViews = mutableMapOf<Pair<String, String>, TextView>()
     private val bodies = mutableListOf<Body>()
+    private var lifecycle: Lifecycle? = null
+    private val slotLifecycle = LifecycleEventObserver { _, _ -> refreshSlotInput() }
 
     private var previewLayers: NativeOnboardingPreviewLayers? = null
 
@@ -44,6 +50,7 @@ internal class NativeOnboardingPagerHost(
             if (!admittedPhases.add(phase)) return false
             pager.startBackPlacement(phase.source)
             backPhase = phase
+            bodies.forEach { it.bindSlotInput() }
             previewLayers = NativeOnboardingPreviewLayers(preview, pager, foreground)
             previous.bindPreviewText()
             preview.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -77,8 +84,18 @@ internal class NativeOnboardingPagerHost(
     }
 
     override fun onDetachedFromWindow() {
+        lifecycle?.removeObserver(slotLifecycle)
+        lifecycle = null
         clearBackPreview()
+        bodies.forEach { it.bindSlotInput(attached = false) }
         super.onDetachedFromWindow()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        lifecycle = findViewTreeLifecycleOwner()?.lifecycle
+        lifecycle?.addObserver(slotLifecycle)
+        refreshSlotInput()
     }
 
     init {
@@ -97,12 +114,21 @@ internal class NativeOnboardingPagerHost(
             previewLayers?.takeIf { it.preview === viewport && viewport.parent === pager && viewport.isAttachedToWindow }
         }
         private val keys = NativeWindowActionFocus()
+        private val slots = NativeOnboardingBodySlots(fields, dark, ::ownsSlotInput, action)
         private val handle: Long
         private var rendered: NativePage? = null
         private var renderWidth = 0
         private var renderHeight = 0
         private var renderDirection = -1
         private var restore: Int? = null
+        private val compression = if (index == 2) NativeCompressionExpansion(viewport) {
+            rendered = null
+            render()
+        } else null
+        private val compressionHeight: (Int) -> Int = { natural ->
+            if (backPhase != null) compression?.previewHeight(natural) ?: natural
+            else compression?.height(natural) ?: natural
+        }
 
         init {
             viewport.tag = "onboarding.page.$index"
@@ -119,20 +145,40 @@ internal class NativeOnboardingPagerHost(
         }
 
         fun bind(y: Int) {
+            val page = requireNotNull(model).pages[index]
+            compression?.bind(page, "compression")
+            slots.retain(compression?.visualPage(page) ?: page)
+            bindSlotInput()
             if (y != viewport.scrollY) restore = y
             render()
         }
 
+        private fun exposesSlotPage() = lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true &&
+            backPhase == null && model?.targetPage == null && index == pager.settledPage &&
+            pager.exposesSettledPage && isCurrentMount(this@NativeOnboardingPagerHost)
+
+        private fun ownsSlotInput() = model?.enabled == true && pager.admitsActions && exposesSlotPage()
+
+        fun bindSlotInput(attached: Boolean = true) = slots.bindInput(model?.clearanceSession,
+            compression?.targetVisible == true, attached, settledReadOnly = model?.visible == true && exposesSlotPage())
+
         fun bindPreviewText() = previewText.bind(content)
 
         fun render() {
-            val page = model?.pages?.getOrNull(index) ?: return
+            val actual = model?.pages?.getOrNull(index) ?: return
+            val page = compression?.visualPage(actual) ?: actual
             val w = viewport.width
             val h = viewport.height
-            if (w <= 0 || h <= 0) return
+            if (w <= 0 || h <= 0) {
+                slots.clear()
+                rendered = null
+                return
+            }
             if (rendered != page || renderWidth != w || renderHeight != h || renderDirection != layoutDirection) {
                 keys.begin(viewport.findFocus())
-                val height = try { paint(handle, page, w, h, keys) } finally { keys.end() }
+                val geometry = try { paint(handle, page, w, h, keys, compressionHeight) } finally { keys.end() }
+                val height = geometry[0]
+                slots.place(page, geometry, compression?.alpha ?: 1f)
                 if (previewLayers?.preview === viewport) bindPreviewText()
                 rendered = page
                 renderWidth = w
@@ -140,6 +186,7 @@ internal class NativeOnboardingPagerHost(
                 renderDirection = layoutDirection
                 if (layers.layoutParams.height != height) layers.layoutParams = layers.layoutParams.apply { this.height = height }
             }
+            bindSlotInput()
             restore?.let { y ->
                 viewport.post {
                     if (model != null && restore == y) {
@@ -153,6 +200,8 @@ internal class NativeOnboardingPagerHost(
 
         fun retire() {
             if (previewLayers?.preview === viewport || previewLayers?.foreground === viewport) clearBackPreview()
+            compression?.close()
+            slots.clear()
             keys.clear()
             closeScene(handle)
         }
@@ -190,6 +239,7 @@ internal class NativeOnboardingPagerHost(
                             return super.performAccessibilityAction(action, arguments)
                         }
                     }.apply {
+                        isAllCaps = false
                         setOnClickListener { if (model?.footer?.any { it.id == item.id && it.enabled } == true) action(item.id, "") }
                     }
                 }
@@ -204,7 +254,18 @@ internal class NativeOnboardingPagerHost(
             }
             footerKeys.end()
         }
-        pager.bind(next)
+        pager.bind(next.copy(onPosition = { page, offset, moving, visible ->
+            bodies.forEach { it.bindSlotInput() }
+            next.onPosition(page, offset, moving, visible)
+        }))
+        bodies.forEach { it.bindSlotInput() }
+    }
+
+    fun refreshSlotInput() = bodies.forEach { it.bindSlotInput() }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        refreshSlotInput()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

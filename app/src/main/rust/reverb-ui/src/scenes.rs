@@ -28,6 +28,13 @@ pub(crate) fn layout_with_capture(page: &Page, scene: &mut Scene, geometry: sett
     capture: Option<&home::CaptureRows>) -> Option<i32> {
     let margin = scene.dp(16.).min(scene.width / 8);
     let right = scene.width - margin;
+    if page.route == "onboarding" && page.items.len() == 1 && page.items[0].kind == "onboarding-progress" {
+        let size = scene.dp(40.).min(scene.width).min(scene.height);
+        let x = (scene.width - size + 1) / 2;
+        let y = (scene.height - size + 1) / 2;
+        scene.item(0, x, y, x + size, y + size);
+        return None;
+    }
     let text_scale = scene.font_scale.max(1.);
     if page.route == "home" && page.items.iter().any(|item| item.kind == "library-range" || item.id == "range.preparing") {
         super::home_range::layout(page, scene);
@@ -89,7 +96,7 @@ pub(crate) fn layout_with_capture(page: &Page, scene: &mut Scene, geometry: sett
         "settings-tile-label" => "text", "settings-tile-action" => "button", kind => kind,
     }));
     let (rows, body_bottom) = match page.route.as_str() {
-        "onboarding" => onboarding::layout(keys, margin, right, top, scene.density),
+        "onboarding" => onboarding::layout(keys, margin, right, top, scene.density, geometry.clearance_width_dp, geometry.compression_height_px),
         "library" => library::layout(keys, margin, right, top, scene.density),
         "incidents" => incidents::layout(keys, margin, right, top, scene.density),
         "settings" => settings::layout_with_geometry(keys, margin, right, top, scene.density, geometry),
@@ -98,7 +105,7 @@ pub(crate) fn layout_with_capture(page: &Page, scene: &mut Scene, geometry: sett
     let mut rows = rows.into_iter();
     let scaled_y = |y: i32| top + ((y - top) as f32 * text_scale).round() as i32;
     let mut editor_offset = 0;
-    let mut editor_bottom = None;
+    let mut measured_offset = 0;
 
     for (index, item) in page.items.iter().enumerate() {
         if let Some(rect) = toolbar_bounds(&item.id) {
@@ -114,12 +121,33 @@ pub(crate) fn layout_with_capture(page: &Page, scene: &mut Scene, geometry: sett
             let inset = scene.dp(8.);
             editor_offset = scaled_y(row.top - inset) + inset - scaled_y(row.top);
         }
-        row.top = scaled_y(row.top) + editor_offset;
-        row.bottom = scaled_y(row.bottom) + editor_offset;
+        let body_row_bottom = row.bottom;
+        let offset = editor_offset + measured_offset;
+        if page.route == "settings" && item.kind == "settings-duration" {
+            // The released faces use sp for text inside a fixed dp band. Carry the difference
+            // forward so the next control starts at the wheel's actual bottom inset.
+            let gap = scene.dp(settings::duration_vertical_inset(&item.id) as f32);
+            let before = if index == 0 { 0 } else { gap };
+            let wheel_top = scaled_y(row.top - before) + before + offset;
+            let wheel_bottom = wheel_top + row.bottom - row.top;
+            measured_offset += wheel_bottom + gap - (scaled_y(row.bottom + gap) + offset);
+            row.top = wheel_top;
+            row.bottom = wheel_bottom;
+        } else if item.kind == "compression-slider" {
+            // The Android height already includes the current font size. Only scale its origin.
+            row.top = scaled_y(row.top) + offset;
+            row.bottom = row.top + geometry.compression_height_px;
+            measured_offset += row.bottom - (scaled_y(body_row_bottom) + offset);
+        } else {
+            row.top = scaled_y(row.top) + offset;
+            row.bottom = scaled_y(row.bottom) + offset;
+        }
         if page.route == "settings" && item.id == "tile.cancel" {
-            editor_bottom = Some(row.bottom + scene.dp(6.));
+            // The footer inset is fixed in dp, even when more Settings sections follow it.
+            let inset = scene.dp(6.);
+            editor_offset += row.bottom + inset - (scaled_y(body_row_bottom + inset) + offset);
         }
         place(scene, index, row);
     }
-    (page.route == "settings").then(|| editor_bottom.unwrap_or_else(|| scaled_y(body_bottom)))
+    (page.route == "settings").then(|| scaled_y(body_bottom) + editor_offset + measured_offset)
 }

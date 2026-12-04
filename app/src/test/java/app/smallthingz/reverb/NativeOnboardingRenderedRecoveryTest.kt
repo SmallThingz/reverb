@@ -12,12 +12,14 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import org.robolectric.shadows.ShadowDialog
 import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
@@ -35,6 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -94,15 +97,20 @@ class NativeOnboardingRenderedRecoveryTest {
             val failedRead = f.storage.armRead(IOException("onboarding controlled read"))
             f.start()
             f.await("initial durable read entered") { failedRead.entered.count == 0L }
-            f.assertLoading()
+            val initialSpinner = f.assertLoading("initial", failedRead)
             val retriedRead = f.storage.armRead()
             failedRead.release()
             f.awaitError("onboarding controlled read")
             f.await("hydration retries the durable read") { retriedRead.entered.count == 0L }
-            f.assertLoading()
+            val retrySpinner = f.assertLoading("retry", retriedRead)
             assertFalse(f.shown())
             retriedRead.release()
             f.awaitPage(0)
+            assertFalse(initialSpinner.isAttachedToWindow)
+            assertFalse(retrySpinner.isAttachedToWindow)
+            assertTrue(f.loadingIndicators().isEmpty())
+            assertNull(f.content.findViewWithTag<View>("onboarding.loading"))
+            assertTrue(requireNotNull(f.content.findViewWithTag<View>("onboarding.pager")).isAttachedToWindow)
             f.click(R.string.onboarding_continue)
             f.awaitPage(1)
             val row = f.control(R.string.onboarding_one_shot_title)
@@ -218,6 +226,7 @@ class NativeOnboardingRenderedRecoveryTest {
     internal class IoGate(private val failure: IOException?) {
         val entered = CountDownLatch(1)
         private val released = CountDownLatch(1)
+        val held get() = entered.count == 0L && released.count != 0L
         fun cross() {
             check(Looper.myLooper() != Looper.getMainLooper()) { "Durable IO ran on Main" }
             entered.countDown()
@@ -301,7 +310,14 @@ class NativeOnboardingRenderedRecoveryTest {
         private lateinit var blob: NativeBlobBinding
         private var route = "onboarding"
         private var closed = false
-        private val render = Runnable { if (!closed) window.present(route, mounted.page()) }
+        private var presented: NativePage? = null
+        private val render = Runnable {
+            if (!closed) {
+                val page = mounted.page()
+                window.present(route, page)
+                presented = page
+            }
+        }
         private lateinit var lifecycleJob: Job
         private var ownsRoot = false
         private var oldOverlay: Boolean? = null
@@ -400,10 +416,20 @@ class NativeOnboardingRenderedRecoveryTest {
             val rect = Rect(0, 0, view.width, view.height)
             view.requestRectangleOnScreen(rect, true)
             await("visible action: " + activity.getString(label)) {
-                view.createAccessibilityNodeInfo().isVisibleToUser && view.getLocalVisibleRect(rect)
+                val node = view.createAccessibilityNodeInfo()
+                try { node.isVisibleToUser && view.getLocalVisibleRect(rect) } finally { node.recycle() }
             }
             val node = view.createAccessibilityNodeInfo()
-            assertEquals((view as TextView).text.toString(), node.text.toString())
+            try {
+                assertEquals((view as TextView).text.toString(), node.text.toString())
+                if (label == R.string.onboarding_continue || label == R.string.onboarding_back ||
+                    label == R.string.onboarding_get_started) {
+                    val localized = activity.getString(label)
+                    val displayed = view.transformationMethod?.getTransformation(view.text, view) ?: view.text
+                    assertEquals(localized, view.text.toString())
+                    assertEquals("Rendered footer label for ${view.tag}", localized, displayed.toString())
+                }
+            } finally { node.recycle() }
             assertTrue(view.isEnabled)
             assertEquals(view.width, rect.width())
             assertEquals(view.height, rect.height())
@@ -420,14 +446,105 @@ class NativeOnboardingRenderedRecoveryTest {
         fun homeMounted() = route == "home" && descendants(content).filterIsInstance<NativeMeasuredBlob>().any {
             it.isAttachedToWindow && it.hasWindowFocus() && it.isShown && it.width > 0 && it.height > 0
         }
-        suspend fun assertLoading() {
-            await("mounted loading label") {
-                descendants(content).filterIsInstance<TextView>().any {
-                    it.text == activity.getString(R.string.recording_details_loading) && it.createAccessibilityNodeInfo().isVisibleToUser
+        fun loadingIndicators() = descendants(content).filterIsInstance<ProgressBar>().toList()
+
+        private fun assertLoadingBackdrop(stage: String, indicator: ProgressBar) {
+            val page = generateSequence(indicator.parent) { it.parent }.filterIsInstance<ViewGroup>()
+                .first { it.background is ReverbMaterialBinding }
+            val bounds = Rect(0, 0, indicator.width, indicator.height)
+            page.offsetDescendantRectToMyCoords(indicator, bounds)
+            val pixels = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(pixels)
+                val inset = pixels.width / 16
+                val right = pixels.width - 1 - inset
+                val bottom = pixels.height - 1 - inset
+                // The center also catches a rounded group surface that clips its outer corners.
+                val probes = listOf(inset to inset, right to inset, inset to bottom, right to bottom,
+                    pixels.width / 2 to pixels.height / 2)
+                indicator.draw(canvas)
+                for ((x, y) in probes) {
+                    assertEquals("$stage spinner must be transparent at ($x,$y)", 0, Color.alpha(pixels.getPixel(x, y)))
+                }
+                pixels.eraseColor(Color.TRANSPARENT)
+                canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+                page.draw(canvas)
+                val mounted = probes.map { (x, y) -> pixels.getPixel(x, y) }
+                pixels.eraseColor(Color.TRANSPARENT)
+                page.background.draw(canvas)
+                probes.forEachIndexed { i, (x, y) ->
+                    val grain = pixels.getPixel(x, y)
+                    assertEquals("$stage page must paint at ($x,$y)", 255, Color.alpha(grain))
+                    assertEquals("$stage page grain through spinner at ($x,$y) in $bounds", grain, mounted[i])
+                }
+            } finally {
+                pixels.recycle()
+            }
+        }
+
+        suspend fun assertLoading(stage: String, read: IoGate): View {
+            fun evidence() = buildString {
+                append("$stage loading: route=$route readHeld=${read.held} activeIO=${storage.activeCalls.get()}")
+                append(" published=${presented?.items?.map { it.id to it.label }} editorsReady=${presented?.editorsReady}")
+                for (view in descendants(content)) {
+                    val bounds = Rect()
+                    val visible = view.getGlobalVisibleRect(bounds)
+                    append("\n${view.javaClass.simpleName} tag=${view.tag} attached=${view.isAttachedToWindow} shown=${view.isShown}")
+                    append(" measured=${view.measuredWidth}x${view.measuredHeight} visible=$visible bounds=$bounds")
+                    val node = view.createAccessibilityNodeInfo()
+                    if (view is TextView) append(" raw='${view.text}'")
+                    append(" node=${node.className} text='${node.text}' state='${node.stateDescription}'")
+                    append(" range=${node.rangeInfo} nodeVisible=${node.isVisibleToUser}")
                 }
             }
-            assertFalse(screen.page().editorsReady)
-            assertFalse(screen.page().items.any { it.id == "next" || it.id == "finish" })
+            try {
+                await("$stage loading publication and measured progress control") {
+                    check(read.held && storage.activeCalls.get() > 0) { "$stage durable read is no longer blocked" }
+                    presented != null && loadingIndicators().any { it.isAttachedToWindow && it.width > 0 && it.height > 0 }
+                }
+                val page = requireNotNull(presented)
+                assertFalse(page.editorsReady)
+                assertFalse(page.items.any { it.id == "next" || it.id == "finish" })
+                assertEquals("", page.title)
+                val progressItem = page.items.single()
+                assertEquals("onboarding-progress", progressItem.kind)
+                val description = activity.getString(R.string.in_progress)
+                assertEquals(description, progressItem.label)
+                assertNull(page.onboardingPager)
+                assertNull(content.findViewWithTag<View>("onboarding.pager"))
+                val indicator = loadingIndicators().single()
+                assertSame(indicator, content.findViewWithTag<View>("onboarding.loading"))
+                assertTrue(indicator.isIndeterminate)
+                val obsoleteLabels = setOf(activity.getString(R.string.recording_details_loading),
+                    activity.getString(R.string.onboarding_permissions_title))
+                assertFalse(descendants(content).filterIsInstance<TextView>().any {
+                    it.text.toString() in obsoleteLabels && it.isShown && it.getGlobalVisibleRect(Rect())
+                })
+                val size = minOf(content.width, content.height, (40 * content.resources.displayMetrics.density).roundToInt())
+                val left = ((content.width - size) * .5f).roundToInt()
+                val top = ((content.height - size) * .5f).roundToInt()
+                assertEquals(size, indicator.measuredWidth)
+                assertEquals(size, indicator.measuredHeight)
+                val bounds = Rect(0, 0, indicator.width, indicator.height)
+                content.offsetDescendantRectToMyCoords(indicator, bounds)
+                assertEquals(Rect(left, top, left + size, top + size), bounds)
+                val visible = Rect()
+                assertTrue(indicator.getLocalVisibleRect(visible))
+                assertEquals(Rect(0, 0, size, size), visible)
+                val node = indicator.createAccessibilityNodeInfo()
+                assertEquals("android.widget.ProgressBar", node.className.toString())
+                assertTrue(node.isVisibleToUser)
+                assertEquals("In progress", description)
+                assertEquals(description, node.stateDescription?.toString())
+                assertNull(node.rangeInfo)
+                assertFalse(indicator.isFocusable)
+                assertLoadingBackdrop(stage, indicator)
+                assertTrue("$stage durable read must still be blocked", read.held && storage.activeCalls.get() > 0)
+                println(evidence())
+                return indicator
+            } catch (failure: Throwable) {
+                throw AssertionError(evidence(), failure)
+            }
         }
         suspend fun awaitError(marker: String) {
             await("mounted error: $marker") {

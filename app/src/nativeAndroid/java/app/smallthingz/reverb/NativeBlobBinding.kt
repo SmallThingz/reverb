@@ -21,6 +21,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var slot: ReverbService.BufferSlot? = null
     private var generation = Long.MIN_VALUE
     private var swipeSurface: View? = null
+    val trackingHomeSwipe get() = view?.trackingHomeSwipe == true
     private var mountedId = ""
     private var recording = false
     private var full = false
@@ -197,8 +198,12 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             val surface = swipeSurface ?: View(activity).also { surface ->
                 swipeSurface = surface
                 surface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                surface.setOnTouchListener { _, event -> target.onSwipeSurfaceTouch(event) }
-                layer.addView(surface, layer.indexOfChild(target))
+                // One stationary input surface keeps both fingers in the same Android stream
+                // when one lands on the blob and the other lands elsewhere in the swipe body.
+                surface.setOnTouchListener { _, event ->
+                    target.onSwipeSurfaceTouch(event, (surface.left - target.left).toFloat(), (surface.top - target.top).toFloat())
+                }
+                layer.addView(surface, layer.indexOfChild(target) + 1)
             }
             val bounds = surface.layoutParams as FrameLayout.LayoutParams
             if (bounds.width != swipeBounds.width() || bounds.height != swipeBounds.height() ||

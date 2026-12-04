@@ -137,6 +137,7 @@ internal class NativeLibraryScreen(
     // finished can replace this catalog. Keep the exact targets protected in the meantime.
     private var unknownDeletion: List<Row>? = null
     private var undoRevision: Long? = null
+    internal val showsUndo: Boolean get() = undoRevision != null
     private var classifyingDeletion = false
     private var retiredDuringCheck = false
     private var promptReceipt: Deferred<Unit>? = null

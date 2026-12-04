@@ -52,7 +52,7 @@ class NativeMainIncidentsMotionAdmissionTest {
         private val delivered = mutableListOf<String>()
         init {
             host.activity.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() { if (!screen.back()) host.back() }
+                override fun handleOnBackPressed() { if (!screen.back()) check(host.commitBack()) }
             })
             val button = View(host.activity).apply {
                 setOnTouchListener { _, event ->
@@ -128,8 +128,9 @@ class NativeMainIncidentsMotionAdmissionTest {
         val opening = f.host.pose
         assertTrue(f.host.motion.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         assertEquals(opening, f.host.pose, .0001f)
-        assertEquals("home", f.host.routes.current); f.blocked()
+        assertEquals("incidents", f.host.routes.current); f.blocked()
         f.host.settle(); assertFalse(f.host.motion.moving)
+        assertEquals("home", f.host.routes.current)
         f.host.open("incidents"); f.host.settle(); f.tap("selection.start", true)
         assertFalse(f.screen.previewsRouteBack)
         f.host.activity.onBackPressedDispatcher.onBackPressed()

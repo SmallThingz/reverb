@@ -1,0 +1,7 @@
+<!-- Material Rounded mask from the pinned MaterialRoundedPaths. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="@android:color/white"
+        android:pathData="M10.5900002,4.59000015 C10.21,4.21000004,9.69999981,4.0,9.17000008,4.0 L4.0,4.0 c-1.10000002,0.0,-1.99000001,0.899999976,-1.99000001,2.0 L2.0,18.0 c0.0,1.10000002,0.899999976,2.0,2.0,2.0 l16.0,0.0 c1.10000002,0.0,2.0,-0.899999976,2.0,-2.0 L22.0,8.0 c0.0,-1.10000002,-0.899999976,-2.0,-2.0,-2.0 l-8.0,0.0 l-1.40999997,-1.40999997 z" />
+</vector>

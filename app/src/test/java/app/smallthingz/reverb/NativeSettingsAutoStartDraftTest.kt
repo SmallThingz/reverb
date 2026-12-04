@@ -422,6 +422,23 @@ class NativeSettingsAutoStartDraftTest {
             assertEquals("", f.item("quick.duration").value)
             assertNotNull(f.item("quick.duration").validationError)
             assertFalse(f.item("save").enabled)
+            // A pre-wheel installation saved the rejected spelling and its accepted owner.
+            // The restored wheel displays that canonical duration; a real binding receipt repairs the draft.
+            val row = f.item("quick.duration")
+            assertEquals("settings-duration", row.kind)
+            val wheel = requireNotNull(row.settingsDuration)
+            assertEquals(next, wheel.seconds)
+            val binding = NotificationDurationBinding(wheel.interaction)
+            binding.update(wheel.seconds, wheel.maximum, row.enabled, wheel.revision)
+            val corrected = next + 1
+            assertEquals(corrected, binding.commitInput(corrected, wheel.readOwner(), wheel.change))
+            wheel.interactionChanged()
+            assertNull(f.item("quick.duration").validationError)
+            assertEquals(corrected, f.owner.snapshot.quickSaveSeconds)
+            val repaired = f.screen.saveState()
+            for (key in listOf("rawEditors", "editorModels"))
+                assertFalse(requireNotNull(repaired.getBundle(key)).containsKey("quick.duration"))
+            assertTrue(f.item("save").enabled)
         }
     }
 

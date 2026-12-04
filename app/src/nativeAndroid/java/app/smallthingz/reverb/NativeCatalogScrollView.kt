@@ -36,7 +36,8 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
     private val motion = NativeCatalogScrollMotion(density, clock, durationScale,
         beginNestedScroll = { nested.startNestedScroll(ViewCompat.SCROLL_AXIS_VERTICAL, ViewCompat.TYPE_NON_TOUCH) },
         endNestedScroll = { nested.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH) },
-        consumePhysical = ::dispatchPhysicalScroll)
+        consumePhysical = ::dispatchPhysicalScroll,
+        flingAtEdge = ::flingAtEdge)
 
     private var interruptingMotion = false
     private var pendingThumbY: Float? = null
@@ -326,6 +327,16 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
     override fun fling(velocityY: Int) {
         if (catalogThumb) motion.fling(velocityY) else super.fling(velocityY)
     }
+
+    private fun flingAtEdge(velocityY: Int) {
+        if (overScrollMode == OVER_SCROLL_NEVER || (overScrollMode == OVER_SCROLL_IF_CONTENT_SCROLLS && maximum == 0)) return
+        if (velocityY < 0 && scrollY == 0 || velocityY > 0 && scrollY == maximum) {
+            // ScrollView owns the platform edge effects. Give it only the outward residual.
+            super.fling(velocityY)
+        }
+    }
+
+    fun cancelCatalogMotion() = motion.cancel()
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (catalogThumb && event.actionMasked == MotionEvent.ACTION_SCROLL && (event.metaState and KeyEvent.META_SHIFT_ON) == 0) {

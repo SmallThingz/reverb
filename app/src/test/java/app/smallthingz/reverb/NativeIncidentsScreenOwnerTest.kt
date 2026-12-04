@@ -101,9 +101,19 @@ internal class NativeIncidentsOwnerFixture(
 
     fun leave() {
         check(!screen.back()) { "A screen-local Back must be handled before popping the route" }
-        window.hardwareBack()
+        window.back()
         mounted?.close()
         mounted = null
+    }
+
+    fun commitBack() {
+        val outgoing = screen
+        check(!outgoing.back())
+        check(window.commitBack {
+            check(mounted === outgoing)
+            outgoing.close()
+            mounted = null
+        })
     }
 
     fun idle() = shadowOf(Looper.getMainLooper()).idle()
@@ -186,13 +196,18 @@ class NativeIncidentsScreenOwnerTest {
         host.settle()
         host.startBack()
         host.motion.progressBack(.4f)
-        f.leave()
+        val outgoing = f.screen
+        f.commitBack()
         assertTrue(host.motion.closingToHome)
-        assertEquals(listOf("home"), host.routes.snapshot())
+        assertEquals(listOf("home", "incidents"), host.routes.snapshot())
         val exit = checkNotNull(host.animator)
         host.motion.presented() // A repeat render during the accepted exit cannot restart it.
         assertSame(exit, host.animator)
+        host.frame(.5f)
+        assertSame(outgoing, f.screen)
+        assertEquals("incidents", host.routes.current)
         host.settle()
+        assertEquals(listOf("home"), host.routes.snapshot())
         assertFalse(host.motion.moving)
         assertNull(host.animator)
         f.open()

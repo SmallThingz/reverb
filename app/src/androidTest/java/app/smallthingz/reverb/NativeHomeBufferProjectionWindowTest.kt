@@ -21,6 +21,64 @@ import kotlin.math.roundToInt
 
 @RunWith(AndroidJUnit4::class)
 class NativeHomeBufferProjectionWindowTest {
+    @Test fun controllingFingerCanTransferBetweenBlobAndSwipeMargin() {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val layer = FrameLayout(activity)
+                activity.setContentView(layer)
+                val binding = NativeBlobBinding(activity)
+                try {
+                    binding.mount(layer, NativeItem("home.capture.one", "Capture", kind = "blob"),
+                        120, 20, 360, 220, false, Rect(0, 0, 480, 240)) { _, _ -> fail("Drag activated capture") }
+                    val exactly = View.MeasureSpec.EXACTLY
+                    layer.measure(View.MeasureSpec.makeMeasureSpec(480, exactly), View.MeasureSpec.makeMeasureSpec(240, exactly))
+                    layer.layout(0, 0, 480, 240)
+                    val blob = descendants(layer).filterIsInstance<NativeMeasuredBlob>().single()
+                    val deltas = mutableListOf<Float>()
+                    val ends = mutableListOf<Boolean>()
+                    val move = checkNotNull(blob.onBufferDragDelta)
+                    val finish = checkNotNull(blob.onBufferDragFinish)
+                    blob.onBufferDragDelta = { deltas += it; move(it) }
+                    blob.onBufferDragFinish = { ends += it; finish(it) }
+                    val slop = ViewConfiguration.get(activity).scaledTouchSlop
+                    // Transfer before slop from margin to blob, then after slop from blob to margin.
+                    for (beforeSlop in listOf(true, false)) {
+                        val origin = if (beforeSlop) 40f else 160f
+                        val replacement = if (beforeSlop) 160f else 40f
+                        val down = SystemClock.uptimeMillis()
+                        fun send(action: Int, elapsed: Long, vararg contacts: Pair<Int, Float>) {
+                            val props = contacts.map { (pointerId, _) -> MotionEvent.PointerProperties().apply {
+                                id = pointerId
+                                toolType = MotionEvent.TOOL_TYPE_FINGER
+                            } }.toTypedArray()
+                            val coords = contacts.map { (_, position) -> MotionEvent.PointerCoords().apply {
+                                x = position
+                                y = 100f
+                                pressure = 1f
+                            } }.toTypedArray()
+                            val event = MotionEvent.obtain(down, down + elapsed, action, contacts.size,
+                                props, coords, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+                            try { assertTrue(layer.dispatchTouchEvent(event)) } finally { event.recycle() }
+                        }
+                        val first = 7 to (origin + slop + if (beforeSlop) -4f else 2f)
+                        send(MotionEvent.ACTION_DOWN, 0, 7 to origin)
+                        send(MotionEvent.ACTION_MOVE, 10, first)
+                        send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                            20, first, 19 to replacement)
+                        send(MotionEvent.ACTION_POINTER_UP, 30, first, 19 to replacement)
+                        val next = 19 to (replacement + if (beforeSlop) 5f else 4f)
+                        send(MotionEvent.ACTION_MOVE, 40, next)
+                        send(MotionEvent.ACTION_UP, 50, next)
+                        assertEquals(if (beforeSlop) listOf(1f) else listOf(2f, 4f), deltas)
+                        assertEquals(listOf(false), ends)
+                        deltas.clear()
+                        ends.clear()
+                    }
+                } finally { binding.unmount() }
+            }
+        }
+    }
+
     @Test fun bodyMarginDragProjectsReadoutsAndGlyphsWhileActionTargetsStayStill() {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             lateinit var frame: FrameLayout

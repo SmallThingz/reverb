@@ -82,11 +82,19 @@ class NativeLibraryEdgeDismissTest {
             s.x = x
             if (fling) s.viewport.fling(1500)
             s.down(); s.move(s.slop + 80)
-            assertEquals("library", s.host.routes.current)
+            assertEquals(listOf("home", "library"), s.host.routes.snapshot())
+            assertEquals(0, s.dismissals)
             s.up(s.slop + 80)
             assertEquals(1, s.dismissals)
-            assertEquals("home", s.host.routes.current)
+            assertTrue(s.host.motion.closingToHome)
+            assertEquals(listOf("home", "library"), s.host.routes.snapshot())
             assertEquals(500, s.viewport.scrollY)
+            s.host.settle()
+            assertEquals(listOf("home"), s.host.routes.snapshot())
+            assertEquals(1, s.dismissals)
+            s.host.settle()
+            assertEquals(listOf("home"), s.host.routes.snapshot())
+            assertEquals(1, s.dismissals)
         }
     }
 

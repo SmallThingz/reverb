@@ -1,11 +1,11 @@
 package app.smallthingz.reverb
 
+import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -26,20 +26,25 @@ class SettingsVisualWindowTest {
 
     private fun withWindow(items: List<NativeItem>, width: Int, rtl: Boolean = false,
                            recipe: NativeSettingsGeometry = NativeSettingsGeometry(), height: Int = 80,
+                           fontScale: Float? = null, onAction: (String) -> Boolean = { error("Measuring Settings dispatched $it") },
                            verify: (FrameLayout, NativeReverbWindow) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext,
             ComponentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
         lateinit var host: FrameLayout
         var window: NativeReverbWindow? = null
+        val original = Configuration(activity.resources.configuration)
+        @Suppress("DEPRECATION")
+        fun configure(config: Configuration) = activity.resources.updateConfiguration(config, activity.resources.displayMetrics)
         try {
             runOnDeviceMain {
+                if (fontScale != null) configure(Configuration(original).apply { this.fontScale = fontScale })
                 host = FrameLayout(activity).apply {
                     layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
                 }
                 activity.setContentView(FrameLayout(activity).apply { addView(host, host.dp(width), host.dp(height)) })
                 window = NativeReverbWindow(activity, host, NativeBlobBinding(activity), recipe) { id, _ ->
-                    error("Measuring Settings dispatched $id")
+                    onAction(id)
                 }.also {
                     it.setStarted(true)
                     it.present("settings", NativePage("", items))
@@ -55,7 +60,12 @@ class SettingsVisualWindowTest {
             assertTrue("The native Settings rows must mount", ready)
             runOnDeviceMain { verify(host, checkNotNull(window)) }
         } finally {
-            runOnDeviceMain { window?.close(); activity.finish() }
+            runOnDeviceMain {
+                try { window?.close() } finally {
+                    if (fontScale != null) configure(original)
+                    activity.finish()
+                }
+            }
         }
     }
 
@@ -72,14 +82,17 @@ class SettingsVisualWindowTest {
         val items = listOf(
             NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "toggle"),
             NativeItem("tile.buffer.LOOPING", "Looping", kind = "toggle", checked = true),
-            NativeItem("tile.seconds", "Duration", "30", kind = "edit"),
+            NativeItem("tile.seconds", "Duration", "30", kind = "settings-duration",
+                settingsDuration = NativeSettingsDurationModel(NotificationDurationInteractionState(), 30, 3600, 1,
+                    { error("Measurement requested an owner") }, { error("Measurement changed duration") },
+                    { error("Measurement started an interaction") }, ::quickTileStepSeconds)),
             NativeItem("tile.message", "Duration warning", kind = "text"),
             NativeItem("tile.save", "Save"), NativeItem("tile.cancel", "Cancel"),
         )
         for (height in listOf(80, 640)) withWindow(items, 360, height = height) { host, renderer ->
             val one = host.bounds(host.label("One-shot"))
             val looping = host.bounds(host.label("Looping"))
-            val duration = host.bounds(host.findViewWithTag<EditText>("tile.seconds"))
+            val duration = host.bounds(host.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds"))
             val cancel = host.bounds(host.label("Cancel"))
             val save = host.bounds(host.label("Save"))
             val content = descendants(host).filterIsInstance<ScrollView>().single().getChildAt(0)
@@ -103,13 +116,18 @@ class SettingsVisualWindowTest {
     }
 
     @Test fun sectionGuttersAndStorageInnerPaddingMirrorIndependently() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = NativeFormEntries("").apply {
+            storageDirectory(context, "Music/Reverb", custom = false, editable = true, canMove = false,
+                onDefault = { fail("Hidden Default dispatched") }, onChoose = {}, onMove = { fail("Disabled Move dispatched") })
+        }.page()
+        assertFalse(storage.items.any { it.id == "directory.default" })
         val items = listOf(
             NativeItem("restart.warning", "Warning", kind = "text"),
             NativeItem("tiles.title", "Tiles", kind = "heading"),
             NativeItem("tile.create", "Create"),
             NativeItem("storage.title", "Storage", kind = "heading"),
-            NativeItem("directory", "Recording directory", "Music/Reverb", kind = "text"),
-        )
+        ) + storage.items
         for (recipe in listOf(NativeSettingsGeometry(), NativeSettingsGeometry(78, 24)))
             for (rtl in listOf(false, true)) withWindow(items, 360, rtl, recipe) { host, _ ->
             for (label in listOf("Warning", "Tiles", "Create", "Storage")) {
@@ -119,11 +137,96 @@ class SettingsVisualWindowTest {
                 assertEquals(host.width - inset, row.right)
                 assertEquals(host.width - 2 * inset, row.width())
             }
-            val path = host.label("Recording directory\nMusic/Reverb")
-            val row = host.bounds(path)
-            val start = if (rtl) host.width - row.right else row.left
-            assertEquals("Directory row outer gutter", host.dp(16), start)
-            assertEquals("Directory text inner start inset", host.dp(16), path.paddingStart)
+            val path = host.bounds(host.label("Music/Reverb"))
+            val choose = host.label(context.getString(R.string.choose_folder)) as android.widget.Button
+            val icon = host.bounds(choose)
+            val start = if (rtl) host.width - path.right else path.left
+            val end = if (rtl) icon.left else host.width - icon.right
+            assertEquals(2 * host.dp(16), start)
+            assertEquals(start, end)
+            assertEquals(host.dp(8), if (rtl) path.left - icon.right else icon.left - path.right)
+            assertEquals(host.dp(48), icon.width())
+            assertEquals(icon.width(), icon.height())
+            assertNotNull(choose.foreground)
+            assertTrue(kotlin.math.abs(icon.centerY() - path.centerY()) <= 1)
+            val move = host.label(context.getString(R.string.move_recordings))
+            assertFalse(move.isEnabled)
+            assertEquals(maxOf(icon.bottom, path.bottom), host.bounds(move).top)
+            assertTrue(descendants(host).filterIsInstance<TextView>().none { it.text.toString() == context.getString(R.string.default_folder) })
+        }
+    }
+
+    private fun assertStorageIcon(button: android.widget.Button, resource: Int) {
+        val layer = button.foreground as android.graphics.drawable.LayerDrawable
+        val size = button.dp(24)
+        assertEquals(size, layer.getLayerWidth(0))
+        assertEquals(size, layer.getLayerHeight(0))
+        fun pixels(drawable: android.graphics.drawable.Drawable): IntArray {
+            val bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                val art = requireNotNull(drawable.constantState).newDrawable(button.resources).mutate()
+                art.setBounds(0, 0, size, size)
+                art.setTint(android.graphics.Color.BLACK)
+                art.draw(android.graphics.Canvas(bitmap))
+                return IntArray(size * size).also { bitmap.getPixels(it, 0, size, 0, 0, size, size) }
+            } finally { bitmap.recycle() }
+        }
+        assertArrayEquals(pixels(requireNotNull(button.context.getDrawable(resource))), pixels(layer.getDrawable(0)))
+    }
+
+    @Test fun storageCustomPathWrapsBetweenLogicalInsetsAndRoutesBothIconButtonsAtLargeFont() {
+        val path = "Music/Reverb/Live recordings/Conference sessions/Wednesday afternoon"
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for (rtl in listOf(false, true)) {
+            val clicks = mutableListOf<String>()
+            val form = NativeFormEntries("").apply {
+                text("storage.title", "Storage", heading = true)
+                storageDirectory(context, path, custom = true, editable = true, canMove = true,
+                    onDefault = { clicks += "default" }, onChoose = { clicks += "choose" }, onMove = { clicks += "move" })
+                button("access.files", "Review") {}
+            }
+            withWindow(form.page().items, 300, rtl, height = 640, fontScale = 1.8f,
+                onAction = { id ->
+                    form.action(id, "")
+                    true
+                }) { host, _ ->
+                val text = host.label(path)
+                val reset = host.label(context.getString(R.string.default_folder)) as android.widget.Button
+                val choose = host.label(context.getString(R.string.choose_folder)) as android.widget.Button
+                val move = host.label(context.getString(R.string.move_recordings)) as android.widget.Button
+                fun logical(view: View) = host.bounds(view).let {
+                    if (rtl) Rect(host.width - it.right, it.top, host.width - it.left, it.bottom) else it
+                }
+                val p = logical(text)
+                val d = logical(reset)
+                val c = logical(choose)
+                val m = logical(move)
+                assertTrue(text.resources.configuration.fontScale >= 1.8f)
+                assertTrue(text.lineCount > 1 && text.height > choose.height)
+                assertEquals(path.length, text.layout.getLineEnd(text.lineCount - 1))
+                assertTrue(text.layout.height <= text.height)
+                assertEquals(2 * host.dp(16), p.left)
+                assertEquals(p.right + host.dp(8), d.left)
+                assertEquals(d.right + host.dp(8), c.left)
+                assertEquals(host.width - p.left, c.right)
+                for (r in listOf(c, d)) {
+                    assertEquals(host.dp(48), r.width())
+                    assertEquals(host.dp(48), r.height())
+                    assertTrue(kotlin.math.abs(p.centerY() - r.centerY()) <= 1)
+                }
+                assertStorageIcon(reset, R.drawable.reverb_icon_restart_alt)
+                assertStorageIcon(choose, R.drawable.reverb_icon_folder)
+                assertEquals(android.graphics.Color.TRANSPARENT, choose.currentTextColor)
+                assertEquals(android.graphics.Color.TRANSPARENT, reset.currentTextColor)
+                assertEquals(p.left, m.left)
+                assertEquals(p.bottom, m.top)
+                assertTrue(m.width() >= host.dp(58) && m.right <= host.width - p.left)
+                assertTrue(logical(host.label("Review")).top >= m.bottom + host.dp(10))
+                assertTrue(reset.performClick())
+                assertTrue(choose.performClick())
+                assertTrue(move.performClick())
+                assertEquals(listOf("default", "choose", "move"), clicks)
+            }
         }
     }
 
@@ -160,14 +263,14 @@ class SettingsVisualWindowTest {
             NativeItem("curve.graph", "Cutoff", kind = "settings-curve",
                 curve = NativeSettingsCurveModel(SilenceGateConfig().points, 0, null, 20000, 1)),
             NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration"),
-            NativeItem("clearance", "Clearance", "8", "edit"),
+            NativeItem("clearance.fit", "Curve fit", "8.0", "settings-clearance"),
             NativeItem("test.button", "Two\nlines"),
         )
         for (recipe in listOf(NativeSettingsGeometry(), NativeSettingsGeometry(78, 24))) withWindow(items, 480, recipe = recipe) { host, _ ->
             val graph = descendants(host).filterIsInstance<NativeSettingsCurve>().single()
             val content = descendants(host).filterIsInstance<ScrollView>().single().getChildAt(0)
             assertEquals(host.bounds(content).top + host.dp(8), host.bounds(graph).top)
-            val field = host.findViewWithTag<EditText>("clearance")
+            val field = host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit")
             assertTrue(host.bounds(graph).bottom < host.bounds(field).top)
             assertEquals(host.dp(recipe.clearanceWidthDp), field.width)
             assertEquals(field.width, field.measuredWidth)

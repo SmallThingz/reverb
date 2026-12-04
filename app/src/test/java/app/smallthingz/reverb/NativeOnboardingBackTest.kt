@@ -94,7 +94,7 @@ class NativeOnboardingBackTest {
                 content.addView(label)
                 labels += label
                 labels.size.toLong()
-            }, paint = { _, _, _, height, _ -> height }, closeScene = {}, action = { _, _ -> })
+            }, paint = { _, _, _, height, _, _ -> intArrayOf(height) }, closeScene = {}, action = { _, _ -> })
         val back = NativeOnboardingBack(screen) { host }
         try {
             context.setContentView(host)

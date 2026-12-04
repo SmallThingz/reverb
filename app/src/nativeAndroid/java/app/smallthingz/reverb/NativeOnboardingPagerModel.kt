@@ -15,4 +15,5 @@ internal data class NativeOnboardingPagerModel(
     // Report the measured position on each change. Only an idle, visible viewport admits body actions.
     val onPosition: (page: Int, offset: Float, moving: Boolean, visible: Boolean) -> Unit,
     val onVertical: (page: Int, offset: Int) -> Unit,
+    val clearanceSession: Any? = null,
 )

@@ -52,6 +52,13 @@ class NativeLibraryListUpdatesTest {
         play(record)
         tap(row(record).id)
     }
+    private fun LibraryScreenFixture.openMountedTrim(record: RecordingEntity) {
+        menu(record, "trim")
+        val detail = details.last()
+        assertEquals(detail.id, page().items.single { it.kind == "library-range" }.id)
+        host.activity.setContentView(detail.view)
+        assertTrue(detail.trimming && detail.view.isAttachedToWindow)
+    }
     private fun LibraryScreenFixture.closeDetail() = tap(page().items.single { it.id.endsWith(".collapse") }.id)
     private fun LibraryScreenFixture.refresh() = tap("library.refresh")
     private fun NativePage.item(suffix: String) = items.single { it.id.endsWith(".$suffix") }
@@ -210,14 +217,14 @@ class NativeLibraryListUpdatesTest {
     }
 
     @Test fun trimRequestMovesAndClearsOnTheCorrectRows() = fixture {
-        menu(a, "trim")
+        openMountedTrim(a)
         val first = details.single()
         val from = page()
         assertEquals(a.displayName, from.item("name").label)
         assertTrue(first.trimming)
         assertTrue(screen.back())
         closeDetail()
-        menu(b, "trim")
+        openMountedTrim(b)
         val second = page()
         sameCatalog(from, second)
         assertTrue(first.closed)
@@ -379,7 +386,11 @@ class NativeLibraryListUpdatesTest {
     @Test fun playbackOnlyUpdatePreservesEditorSelectionTrimAndOwnerIdentity() = fixture {
         for (mode in listOf("trim", "select", "info", "rename")) {
             play(null)
-            if (mode == "select") tap(row(a).id, "select") else menu(a, mode)
+            when (mode) {
+                "select" -> tap(row(a).id, "select")
+                "trim" -> openMountedTrim(a)
+                else -> menu(a, mode)
+            }
             val before = page()
             val owner = details.lastOrNull()
             play(b)
@@ -432,7 +443,7 @@ class NativeLibraryListUpdatesTest {
         tap(page().item("cancel").id); publish()
         menu(b, "rename"); publish()
         tap(page().item("cancel").id); publish()
-        menu(b, "trim"); publish()
+        openMountedTrim(b); publish()
         assertTrue(screen.back()); publish()
         closeDetail(); publish()
         val old = publications.last().window

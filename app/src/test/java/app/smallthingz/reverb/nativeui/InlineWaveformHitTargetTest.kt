@@ -91,8 +91,13 @@ class InlineWaveformHitTargetTest : InlineLibraryPlaybackFixture() {
         val scene = Scene()
         val hits = mutableListOf<Int>()
         val sibling = View(activity).apply { setOnTouchListener { _, e -> hits += e.actionMasked; true } }
-        scene.player.addView(sibling, 0, FrameLayout.LayoutParams(40, height).apply { leftMargin = left + width })
+        scene.player.addView(sibling, 0, FrameLayout.LayoutParams(40, height).apply {
+            leftMargin = scene.range.view.right
+        })
         scene.layout()
+        assertEquals(scene.range.view.right, sibling.left)
+        assertTrue(left + width + 4 in sibling.left until sibling.right)
+        assertTrue(160 in sibling.top until sibling.bottom)
         assertTrue(scene.send(MotionEvent.ACTION_DOWN, width + 4f))
         assertTrue(scene.send(MotionEvent.ACTION_UP, width + 4f))
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), hits)

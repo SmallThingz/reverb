@@ -128,9 +128,8 @@ internal class NativeOnboardingScreenOwner(
     private var configuration: OnboardingConfiguration? = null
     private var draft: NativeOnboardingDraft? = null
     private var finishState = processOnboardingFinish.state.value
-    private var editRevision = 0L
-    private var histogramRaw: String? = null
-    private var histogram: SilenceCalibrationHistogram? = null
+    internal var editRevision = 0L
+        private set
     private val calibrationBindingDelegate = lazy(LazyThreadSafetyMode.NONE) { NativeSettingsCalibrationBinding(
         activity, scope, activity.window.decorView, activity.lifecycle,
         readOwner = { config, input ->
@@ -142,7 +141,7 @@ internal class NativeOnboardingScreenOwner(
         },
         onCalibrated = { config, measured ->
             draft?.let { current ->
-                current.silenceConfig = config
+                current.replaceCurve(config)
                 current.silenceHistogram = encodeSilenceCalibrationHistogram(measured)
                 configuration = configuration?.copy(silenceValid = true)
                 editRevision++
@@ -152,12 +151,12 @@ internal class NativeOnboardingScreenOwner(
         onChanged = ::publish,
     ) }
     private val calibrationBinding by calibrationBindingDelegate
-    private val calibration get() = calibrationBinding.controller
+    internal val calibration get() = calibrationBinding.controller
     private val silenceActions = object : SettingsSilenceActions {
         override fun configChanged(config: SilenceGateConfig) {
             if (visiblePage != 2) return
             edit {
-                silenceConfig = config
+                replaceCurve(config)
                 skipSilence = config.enabled
                 configuration = configuration?.copy(silenceValid = true)
             }
@@ -546,18 +545,24 @@ internal class NativeOnboardingScreenOwner(
         if (held) calibration.beginHeld(config, input) else calibration.beginTimed(config, input)
     }
 
+    internal fun fitClearance(db: Float) {
+        if (visiblePage != 2 || db !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) return
+        val live = snapshot.page?.silenceState ?: return
+        if (!live.enabled || !live.config.enabled || live.calibrating) return
+        edit {
+            applyClearance(db, configuration?.input)
+            configuration = configuration?.copy(silenceValid = true)
+        }
+    }
+
     private fun silenceState(current: NativeOnboardingDraft, loaded: OnboardingConfiguration,
         enabled: Boolean): SettingsSilenceState {
-        if (histogramRaw != current.silenceHistogram) {
-            histogramRaw = current.silenceHistogram
-            histogram = decodeSilenceCalibrationHistogram(histogramRaw)
-        }
         val input = loaded.input
         return SettingsSilenceState(
             config = current.silenceConfig.copy(enabled = current.skipSilence),
             enabled = enabled,
             maximumHz = minOf(SILENCE_MAX_HZ, input?.sampleRate?.div(2) ?: SILENCE_MAX_HZ),
-            sampledPeaks = input?.let { histogram?.peaksFor(it) },
+            sampledPeaks = input?.let { current.measurement?.peaksFor(it) },
             calibrationAllowed = input != null,
             calibrating = calibration.running,
             holdingCalibration = calibration.holding,
@@ -581,7 +586,7 @@ internal class NativeOnboardingScreenOwner(
                         val current = draft
                         if (!closed && showingOnboarding && loaded != null && current != null) {
                             val before = current.selectedAudio
-                            current.refreshUntouchedAudio(fresh.audio)
+                            current.refreshUntouchedAudio(fresh.audio, fresh.input)
                             configuration = loaded.copy(input = fresh.input, audio = fresh.audio,
                                 compressionAvailable = fresh.compressionAvailable, silenceValid = fresh.silenceValid)
                             if (loaded.input != fresh.input || before != current.selectedAudio) {
@@ -656,8 +661,6 @@ internal class NativeOnboardingScreenOwner(
                         configuration = null
                         draft = null
                         showingOnboarding = false
-                        histogramRaw = null
-                        histogram = null
                         if (calibrationBindingDelegate.isInitialized()) calibrationBinding.close()
                         beginPermissionFlow()
                         publish()

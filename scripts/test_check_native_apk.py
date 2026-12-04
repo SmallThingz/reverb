@@ -47,8 +47,9 @@ def managed(owner):
 
 def other_classes():
     blocks = []
-    for owner in (gate.EXPORTED.keys() | gate.MANAGED.keys()) - {gate.WINDOW, *gate.BRIDGES}:
+    for owner in (gate.EXPORTED.keys() | gate.MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE FINAL NATIVE' if owner == gate.ANCHORED_MENU else
+                                 'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.EXPORTED.get(owner, {}).items())
         interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
@@ -60,9 +61,15 @@ def other_classes():
                       '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
                       '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
         blocks.append(dex_class(owner, interface + natives + managed(owner) + loader, parent))
-    calls = ''.join(call(gate.FINE_SEEK, name, sig).replace('invoke-direct', 'invoke-virtual')
-                    for name, sig in gate.EXPORTED[gate.FINE_SEEK].items())
-    blocks.append(dex_class(gate.APP + 'NativeFineSeekPuck;', calls))
+    for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'NativeSettingsClearanceDial'),
+                          (gate.COMPRESSION_SLIDER, 'NativeCompressionSlider')):
+        calls = ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-virtual')
+                        for name, sig in gate.EXPORTED[owner].items())
+        target = gate.APP + caller + ';'
+        if target in gate.MANAGED:
+            # Keep the managed callback and the actual native invocations on their single DEX owner.
+            calls = managed(target) + calls
+        blocks.append(dex_class(target, calls))
     return ''.join(blocks)
 
 
@@ -251,6 +258,15 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False):
                 private static native float convert(float v,float d,float scale,boolean inverse);
                 static void bind(android.widget.TextView view,String kind) {}
             }"""
+        sources['NativeSettingsStorage.java'] = """package app.smallthingz.reverb.nativeui;
+            import android.widget.FrameLayout;
+            import android.widget.Button;
+            class NativeSettingsStorage {
+                public static int[] measure(FrameLayout host, String path, int width, String move, int inner, boolean rtl) {
+                    return new int[]{width, inner};
+                }
+                public static void surface(FrameLayout host, Button button, boolean move, int fill, int ripple) {}
+            }"""
         sources['ReverbSettingsAppearance.java'] = """package app.smallthingz.reverb.nativeui;
             class ReverbSettingsAppearance {
                 static void bindEditor(android.widget.EditText view,int accent) {}
@@ -318,13 +334,51 @@ final class NativeFineSeekRust {
         float x, float y, long nanos, float[] output);
 }
 """
+            dial = """
+final class NativeClearanceDialRust {
+    public final native long create(float min, float max, float reset);
+    public final native void bind(long handle, float value, boolean enabled);
+    public final native long event(long handle, int op, int id, float x, float y, float density);
+    public final native void face(long handle, int width, int height, int maxLabelHeight,
+        int labelWidth, int labelHeight, float density, float[] out);
+    public final native void close(long handle);
+}
+"""
+            slider = """
+final class NativeCompressionSliderRust {
+    public final native long create();
+    public final native void bind(long id, int level, boolean enabled, int width, int height, float density, boolean rtl);
+    public final native int input(long id, int operation, float argument);
+    public final native boolean draw(long id, ByteBuffer pixels, int thumb, int active, int inactive, int tick, int grainAlpha);
+    public final native void close(long id);
+}
+"""
             range_updates = """
     native void progress(long handle, float[] coarse, int coarseBuilt, float[] detail, int detailBuilt);
     native void motion(long handle, float morph, float coarse, float detail, float phase);
 """
             successor_source = successor_source.replace('class RangeLayers {', 'class RangeLayers {' + range_updates)
-            successor_source += fine_seek
+            successor_source += fine_seek + dial + slider
             caller = """
+class NativeCompressionSlider {
+    void exercise(NativeCompressionSliderRust slider, ByteBuffer pixels) {
+        long id = slider.create();
+        slider.bind(id, 2, true, 192, 48, 2f, false);
+        slider.input(id, 1, 4f);
+        slider.draw(id, pixels, 1, 2, 3, 4, 51);
+        slider.close(id);
+    }
+}
+class NativeSettingsClearanceDial {
+    public static int maximumLabelHeight(FrameLayout layer, int width, boolean rtl) {return width;}
+    void exercise(NativeClearanceDialRust dial) {
+        long handle = dial.create(0f, 8f, 3f);
+        dial.bind(handle, 3f, true);
+        dial.event(handle, 1, 2, 1f, 2f, 3f);
+        dial.face(handle, 100, 120, 20, 30, 40, 1f, new float[9]);
+        dial.close(handle);
+    }
+}
 class NativeFineSeekPuck {
     void exercise(NativeFineSeekRust puck) {
         long handle = puck.create();
@@ -333,7 +387,35 @@ class NativeFineSeekPuck {
     }
 }
 """
+            pre_grain = (successor_source + caller).replace('int tick, int grainAlpha);', 'int tick);').replace(
+                'slider.draw(id, pixels, 1, 2, 3, 4, 51);', 'slider.draw(id, pixels, 1, 2, 3, 4);')
+            before_height = d8_fixture(root / 'before-height', pre_grain, typography=True)
+            old_window = {owner: before_height[owner] for owner in (gate.WINDOW, gate.ACTIVITY)}
+            successor_source = successor_source.replace('int clearanceWidthDp, int tileGutterDp);',
+                'int clearanceWidthDp, int tileGutterDp, int compressionHeightPx);').replace(
+                '1f,false,true,1f,12,4);', '1f,false,true,1f,12,4,60);')
+            selector = """class NativeSettingsSelectorSlots {
+    public static int[] measure(FrameLayout layer, String id, int width, boolean rtl) {return new int[]{width};}
+}
+"""
+            successor_source += selector
             good = d8_fixture(root / 'good', successor_source + caller, typography=True)
+            # Storage.measure exists in both sets. It cannot fulfill the missing selector callback.
+            with self.assertRaisesRegex(ValueError, 'missing DEX definition .*NativeSettingsSelectorSlots'):
+                gate.check_dex({owner: body for owner, body in good.items() if owner != gate.SETTINGS_SELECTORS}.items())
+            # The four-color predecessor and the foreground-grain ABI share an ELF short name.
+            with self.assertRaisesRegex(ValueError, 'NativeCompressionSliderRust.*draw'):
+                gate.check_dex((good | {gate.COMPRESSION_SLIDER: before_height[gate.COMPRESSION_SLIDER]}).items())
+            old_draw_calls = before_height[gate.APP + 'NativeCompressionSlider;']
+            with self.assertRaisesRegex(ValueError, 'incompatible instance invocation.*draw'):
+                gate.check_dex((good | {'Lfixture/SecondaryDraw;': old_draw_calls}).items())
+            # A stale secondary caller must fail even while the live call and declaration match.
+            for old_caller in (old_window[gate.ACTIVITY],
+                               good[gate.ACTIVITY].replace('invoke-virtual/range', 'invoke-static/range')):
+                with self.assertRaisesRegex(ValueError, 'incompatible nativePresent invocation'):
+                    gate.check_dex((good | {'Lfixture/SecondaryWindow;': old_caller}).items())
+            with self.assertRaisesRegex(ValueError, 'nativePresent'):
+                gate.check_dex((good | {gate.WINDOW: old_window[gate.WINDOW]}).items())
             probes = """
                 final native void geometry(int w,int h,int logical,float density,float start,float delta,float[] out);
                 final native void sampleHorizontal(int w,int h,int logical,float density,float pull,long elapsed,float[] out);
@@ -348,7 +430,7 @@ class NativeFineSeekPuck {
                 body = leaked[gate.FINE_SEEK].replace(remove, 'unused')
                 with self.assertRaisesRegex(ValueError, retain):
                     gate.check_dex((good | {gate.FINE_SEEK: body}).items())
-                gate.check_dex((good | {gate.FINE_SEEK: body}).items(), gate.INCIDENT_CAPTURE)
+                gate.check_dex((before_height | {gate.FINE_SEEK: body}).items(), gate.INCIDENT_CAPTURE)
             body = good[gate.WINDOW]
             header = r"(name\s*: 'captureControlInputs'\s+type\s*: ')\(\)\[I('\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
             for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'), ('()[I', 'PRIVATE NATIVE')):
@@ -369,8 +451,29 @@ class NativeFineSeekPuck {
                 self.assertNotEqual(wrong, good[caller_owner])
                 with self.assertRaisesRegex(ValueError, 'missing instance invocation.*' + name):
                     gate.check_dex((good | {caller_owner: wrong}).items())
+            dial_caller = gate.APP + 'NativeSettingsClearanceDial;'
+            before_dial = {owner: body for owner, body in good.items() if owner not in (gate.CLEARANCE_DIAL, dial_caller)}
+            gate.check_dex((before_dial | old_window).items(), gate.INCIDENT_CAPTURE)
+            with self.assertRaisesRegex(ValueError, 'NativeClearanceDialRust'):
+                gate.check_dex(before_dial.items())
+            for owner, mount, operations in (
+                (gate.CLEARANCE_DIAL, dial_caller, ('create', 'bind', 'event', 'face', 'close')),
+                (gate.COMPRESSION_SLIDER, gate.APP + 'NativeCompressionSlider;', ('create', 'bind', 'input', 'draw', 'close')),
+            ):
+                for name in operations:
+                    symbol = owner + '.' + name + ':'
+                    wrong = good[mount].replace(symbol, 'Lother/Owner;.' + name + ':')
+                    self.assertNotEqual(wrong, good[mount])
+                    with self.subTest(owner=owner, name=name), self.assertRaisesRegex(ValueError, 'missing instance invocation.*' + name):
+                        gate.check_dex((good | {mount: wrong}).items())
+                wrong_opcode = good[mount].replace('invoke-virtual', 'invoke-static')
+                with self.assertRaisesRegex(ValueError, 'incompatible instance invocation'):
+                    gate.check_dex((good | {mount: wrong_opcode}).items())
+                extra_native = good[owner] + method('oldInput', '(JII)J')
+                with self.assertRaisesRegex(ValueError, 'unexpected native methods'):
+                    gate.check_dex((good | {owner: extra_native}).items())
             before_fine_seek = {owner: body for owner, body in good.items() if owner != gate.FINE_SEEK}
-            gate.check_dex(before_fine_seek.items(), gate.RENAME_CAPTURE)
+            gate.check_dex((before_fine_seek | old_window).items(), gate.RENAME_CAPTURE)
             with self.assertRaisesRegex(ValueError, 'NativeFineSeekRust'):
                 gate.check_dex(before_fine_seek.items())
             for label, changed in (
@@ -383,9 +486,31 @@ class NativeFineSeekPuck {
                                 else range_updates.replace('int coarseBuilt', 'long coarseBuilt')
                                                   .replace('float phase', 'double phase'))
                 variant = successor_source.replace(fine_seek, changed).replace(range_updates, range_change)
+                dial_change = (dial.replace('final native', 'static final native') if label == 'static'
+                               else dial.replace('float min', 'double min').replace('boolean enabled', 'int enabled')
+                                        .replace('long event', 'int event').replace('float[] out', 'int[] out')
+                                        .replace('close(long', 'close(int'))
+                slider_change = (slider.replace('final native', 'static final native') if label == 'static'
+                                 else slider.replace('long create', 'int create').replace('boolean rtl', 'int rtl')
+                                            .replace('float argument', 'double argument').replace('ByteBuffer pixels', 'byte[] pixels')
+                                            .replace('close(long', 'close(int'))
+                variant = variant.replace(dial, dial_change).replace(slider, slider_change)
+                selector_change = (selector.replace('static int[]', 'int[]') if label == 'static'
+                                   else selector.replace('int width', 'long width'))
+                variant = variant.replace(selector, selector_change)
+                dial_callback = ('public int maximumLabelHeight(FrameLayout layer, int width, boolean rtl)'
+                                 if label == 'static' else
+                                 'public static int maximumLabelHeight(FrameLayout layer, int width, int rtl)')
+                variant += 'class NativeSettingsClearanceDial {' + dial_callback + ' {return width;}}'
                 bad = d8_fixture(root / ('native-' + label), variant, typography=True)
+                with self.assertRaisesRegex(ValueError, 'NativeSettingsClearanceDial.*maximumLabelHeight'):
+                    gate.check_dex((good | {gate.SETTINGS_DIAL: bad[gate.SETTINGS_DIAL]}).items())
+                with self.assertRaisesRegex(ValueError, 'NativeSettingsSelectorSlots.*measure'):
+                    gate.check_dex((good | {gate.SETTINGS_SELECTORS: bad[gate.SETTINGS_SELECTORS]}).items())
                 for owner, name in ((gate.FINE_SEEK, 'create'), (gate.FINE_SEEK, 'close'), (gate.FINE_SEEK, 'step'),
-                                    (gate.RANGE, 'progress'), (gate.RANGE, 'motion')):
+                                    (gate.RANGE, 'progress'), (gate.RANGE, 'motion'),
+                                    *((gate.CLEARANCE_DIAL, n) for n in ('create', 'bind', 'event', 'face', 'close')),
+                                    *((gate.COMPRESSION_SLIDER, n) for n in ('create', 'bind', 'input', 'draw', 'close'))):
                     declaration = r"name\s*: '" + name + r"'\s+type\s*: '[^']+'\s+access\s*: [^\n]+"
                     replacement = re.search(declaration, bad[owner]).group()
                     wrong, hits = re.subn(declaration, replacement, good[owner])
@@ -393,6 +518,10 @@ class NativeFineSeekPuck {
                     with self.subTest(method=name, change=label), self.assertRaisesRegex(ValueError, name):
                         gate.check_dex((good | {owner: wrong}).items())
             for owner, name, signature in (
+                (gate.SETTINGS_DIAL, 'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I'),
+                (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
+                (gate.SETTINGS_STORAGE, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
+                (gate.SETTINGS_STORAGE, 'surface', '(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V'),
                 (gate.TYPOGRAPHY, 'bind', '(Landroid/widget/TextView;Ljava/lang/String;)V'),
                 (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
             ):
@@ -405,7 +534,7 @@ class NativeFineSeekPuck {
                     broken = good | {owner: wrong}
                     with self.assertRaisesRegex(ValueError, name):
                         gate.check_dex(broken.items())
-                    gate.check_dex(broken.items(), gate.RENAME_CAPTURE)
+                    gate.check_dex((broken | old_window).items(), gate.RENAME_CAPTURE)
             rename = good[gate.RENAME_FIELD]
             for wrong in (rename.replace('STATIC', ''), rename.replace('STATIC', 'STATIC NATIVE'),
                           rename.replace('(Landroid/widget/FrameLayout;I)J', '(Landroid/widget/FrameLayout;I)I')):
@@ -562,28 +691,26 @@ class PackageBoundaryTest(unittest.TestCase):
 
     def test_each_renderer_export_must_be_defined_and_each_lookup_present(self):
         path = self.root / 'libreverb_ui.so'
-        header = b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\xb7\x00'
         literals = gate.lookup_literals()
         symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
                    for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in gate.EXPORTED[owner]}
-
-        def elf(strings):
-            path.write_bytes(header + b'\0'.join(s.encode() for s in strings) + b'\0')
-
-        def table(names):
-            return '\n'.join('FUNC GLOBAL DEFAULT 12 ' + name for name in names)
-
-        elf(literals)
-        with patch.object(gate, 'run', return_value=table(symbols)):
-            gate.check_library(path, 'arm64-v8a', True)
-        for missing in symbols:
-            with self.subTest(symbol=missing), patch.object(gate, 'run', return_value=table(symbols - {missing})), \
-                    self.assertRaisesRegex(ValueError, 'missing JNI export'):
-                gate.check_library(path, 'arm64-v8a', True)
-        # Use a lookup that is not a suffix of another modified-UTF8 string.
-        elf(literals - {'bindRecordingRow'})
-        with patch.object(gate, 'run', return_value=table(symbols)), self.assertRaisesRegex(ValueError, 'bindRecordingRow'):
-            gate.check_library(path, 'arm64-v8a', True)
+        rows = {name: 'FUNC GLOBAL DEFAULT 12 ' + name for name in symbols}
+        table = '\n'.join(rows.values()) + '\n'
+        for abi, (elf_class, machine) in gate.ABIS.items():
+            header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+            path.write_bytes(header + b'\0'.join(s.encode() for s in literals) + b'\0')
+            gate.check_library(path, abi, report=table)
+            for symbol, row in rows.items():
+                broken = table.replace(row + '\n', row.replace('DEFAULT 12', 'DEFAULT UND') + '\n')
+                with self.subTest(abi=abi, symbol=symbol), self.assertRaisesRegex(ValueError, symbol):
+                    gate.check_library(path, abi, report=broken)
+            for literal in ('bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
+                            'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I',
+                            'app/smallthingz/reverb/NativeSettingsSelectorSlots',
+                            '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'):
+                path.write_bytes(header + b'\0'.join(s.encode() for s in literals - {literal}) + b'\0')
+                with self.subTest(abi=abi, literal=literal), self.assertRaisesRegex(ValueError, re.escape(literal)):
+                    gate.check_library(path, abi, report=table)
 
     def test_rename_measurement_is_a_successor_managed_lookup(self):
         literals = {'app/smallthingz/reverb/NativeLibraryRenameField', 'measureParts',
@@ -593,6 +720,46 @@ class PackageBoundaryTest(unittest.TestCase):
         for profile in (gate.MENU_CAPTURE, gate.LINKED_SHIM_CAPTURE, gate.STATIC_SHIM_CAPTURE, gate.CAPTURE):
             self.assertNotIn('measureParts', gate.lookup_literals(profile))
             self.assertNotIn(gate.RENAME_FIELD, gate.contract_tables(profile)[1])
+
+    def test_control_rust_receivers_and_signatures(self):
+        src = Path(gate.__file__).resolve().parents[1] / 'app/src'
+        for owner, filename, replacements in (
+            (gate.CLEARANCE_DIAL, 'clearance_dial.rs', [('JObject', 'JClass'), ('JFloatArray', 'JIntArray')]),
+            (gate.COMPRESSION_SLIDER, 'compression_slider.rs', [('JObject', 'JClass'), ('JByteBuffer', 'JByteArray')]),
+            (gate.WINDOW, 'lib.rs', [('JObject', 'JClass'), ('compression_height_px: jint', 'compression_height_px: jlong')]),
+        ):
+            rust = (src / 'main/rust/reverb-ui/src' / filename).read_text()
+            signature = gate.EXPORTED[owner]
+            pattern = r'\w+'
+            if owner == gate.WINDOW:
+                signature = {'nativePresent': signature['nativePresent']}
+                pattern = 'nativePresent'
+            gate.check_rust_signatures(rust, owner, signature, pattern)
+            for old, new in replacements:
+                wrong = rust.replace(old, new)
+                self.assertNotEqual(wrong, rust)
+                with self.subTest(owner=owner, change=new), self.assertRaisesRegex(ValueError, 'Rust'):
+                    gate.check_rust_signatures(wrong, owner, signature, pattern)
+        for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exports, _ = gate.contract_tables(contract)
+            self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
+            self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
+
+    def test_settings_static_lookups_in_successor_only(self):
+        renderer = (Path(gate.__file__).resolve().parents[1] / 'app/src/main/rust/reverb-ui/src/window.rs').read_text()
+        gate.check_settings_lookups(renderer)
+        for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),
+                             (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS),
+                             (gate.SETTINGS_DIAL, gate.CLEARANCE_DIAL)):
+            for name, sig in gate.MANAGED[owner].items():
+                self.assertTrue({owner[1:-1], name, sig} <= gate.lookup_literals())
+                for old, new in ((owner[1:-1], other[1:-1]), ('call_static_method', 'call_method'), (sig, '()I')):
+                    with self.subTest(owner=owner, method=name, change=new), self.assertRaisesRegex(ValueError, 'missing Rust static lookup'):
+                        gate.check_settings_lookups(renderer.replace(old, new))
+            self.assertNotIn(owner, gate.EXPORTED)
+            for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+                self.assertNotIn(owner, gate.contract_tables(contract)[1])
+                self.assertNotIn(owner[1:-1], gate.lookup_literals(contract))
 
     def test_capture_control_packet_order_and_bound(self):
         src = Path(gate.__file__).resolve().parents[1] / 'app/src'
@@ -730,7 +897,11 @@ class PackageBoundaryTest(unittest.TestCase):
         jar = self.root / 'official.jar'
         with ZipFile(jar, 'w') as archive:
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
-        for suffix, paths in [('Kotlin', [str(owner)]), ('JavaWithJavac', [])]:
+        directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
+        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeCaptureControlStyle.kt',
+                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt')]
+        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]), ('JavaWithJavac', [])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -743,6 +914,25 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
+
+    def test_missing_selector_compiler_input(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        data = json.loads(receipt.read_text())
+        data['inputFiles'] = [p for p in data['inputFiles'] if Path(p).name != 'NativeSettingsSelectorSlots.kt']
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'missing selected NativeSettingsSelectorSlots'):
+            gate.check_sources(self.root)
+
+    def test_missing_clearance_dial_compiler_input(self):
+        owner = self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        data = json.loads(receipt.read_text())
+        data['inputFiles'] = [str(owner)]
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'selected NativeSettingsClearanceDial'):
+            gate.check_sources(self.root)
+        gate.check_sources(self.root, contract=gate.INCIDENT_CAPTURE)
 
     def test_selected_obsolete_package(self):
         owner = self.receipts()
@@ -838,6 +1028,13 @@ class DynamicMaterialLinkTest(unittest.TestCase):
         self.link(self.shim, self.shim_source(self.api), (self.renderer, self.helper))
         with self.assertRaisesRegex(ValueError, 'missing material definitions|must be defined solely'):
             gate.check_surface_linkage('fixture', self.reports())
+
+    def test_clearance_dial_export_in_wrong_dso(self):
+        for name in ('Java_app_smallthingz_reverb_NativeClearanceDialRust_event',
+                     'Java_app_smallthingz_reverb_NativeCompressionSliderRust_draw'):
+            self.link(self.helper, self.api_source([name]))
+            with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + name):
+                gate.check_surface_linkage('fixture', self.reports())
 
     def test_android_libraries_exclude_host_probe_symbols(self):
         for owner, method in (('NativeFineSeekProbe', 'geometry'), ('NativeFineSeekProbe', 'sampleHorizontal'),

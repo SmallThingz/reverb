@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.animation.ValueAnimator
 import android.app.Application
 import android.content.Intent
 import android.content.ComponentName
@@ -52,7 +53,13 @@ class NativeMainSettingsRetainedShellTest {
     @Test fun cleanLoadingKeepsMainPredictiveBack() = runBlocking {
         // Replacement Settings must await a previously accepted save before reading its baseline.
         // Hold that production barrier through Back and teardown, including focus-driven frames.
-        processSettingsCommitBarrier.runAcceptedSave { verifyLoadingBack() }
+        val previousScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            setScale.invoke(null, 1f)
+            processSettingsCommitBarrier.runAcceptedSave { verifyLoadingBack() }
+        } finally { setScale.invoke(null, previousScale) }
     }
 
     private fun verifyLoadingBack() {
@@ -60,9 +67,12 @@ class NativeMainSettingsRetainedShellTest {
         val activity = controller.get()
         try {
             controller.visible().windowFocusChanged(true)
-            val screen = field<Map<String, NativeScreen>>(activity, "owners").getValue("settings") as NativeSettingsScreen
+            val routes = field<NativeRouteStack>(activity, "routes")
+            val owners = field<Map<String, NativeScreen>>(activity, "owners")
+            val screen = owners.getValue("settings") as NativeSettingsScreen
             val owner = field<NativeSettingsOwner>(screen, "owner")
             val activation = owner.state.activation
+            val scope = requireNotNull(owner.scope.coroutineContext[Job])
             val page = screen.page()
             assertTrue(field<Job>(owner, "hydrationJob").isActive)
             assertTrue(owner.saveDraft().isEmpty())
@@ -72,7 +82,10 @@ class NativeMainSettingsRetainedShellTest {
             // Supply the published page and an inert Home picture without mounting the JNI renderer on the host.
             MainActivity::class.java.getDeclaredField("presented").apply { isAccessible = true }.set(activity, page)
             val motion = field<NativeScreenMotion>(activity, "motion")
-            motion.preview = { Picture() }
+            motion.preview = { route ->
+                assertEquals("home", route)
+                Picture().apply { beginRecording(400, 800); endRecording() }
+            }
             motion.layout(0, 0, 400, 800)
             val back = activity.onBackPressedDispatcher
             back.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
@@ -80,11 +93,32 @@ class NativeMainSettingsRetainedShellTest {
             assertTrue(motion.moving)
             assertEquals(.5f, field<Float>(motion, "pose"), .001f)
             assertSame(activation, owner.state.activation)
-            assertEquals("settings", field<NativeRouteStack>(activity, "routes").current)
+            assertEquals("settings", routes.current)
             back.onBackPressed()
-            assertEquals("home", field<NativeRouteStack>(activity, "routes").current)
+
+            fun assertSettingsStillOwnsBack() {
+                assertEquals(listOf("home", "settings"), routes.snapshot())
+                assertSame(screen, owners.getValue("settings"))
+                assertSame(activation, owner.state.activation)
+                assertTrue(owner.ownsHydrationBack)
+                assertTrue(scope.isActive)
+            }
+            assertSettingsStillOwnsBack()
+            assertTrue(motion.closingToHome)
+            val continuation = requireNotNull(field<ValueAnimator?>(motion, "animator"))
+            assertEquals(110L, continuation.duration)
+            continuation.currentPlayTime = continuation.duration / 2
+            val halfway = field<Float>(motion, "pose")
+            assertTrue("The closing panel must still be visible", halfway > 0f && halfway < .5f)
+            assertSettingsStillOwnsBack()
+
+            continuation.end()
+            assertEquals(0f, field<Float>(motion, "pose"), .001f)
+            assertFalse(motion.moving)
+            assertEquals(listOf("home"), routes.snapshot())
+            assertFalse("settings" in owners)
             assertFalse(owner.acceptsInput(activation))
-            assertTrue(requireNotNull(owner.scope.coroutineContext[Job]).isCancelled)
+            assertTrue(scope.isCancelled)
         } finally { controller.pause().stop().destroy() }
     }
 
@@ -96,6 +130,7 @@ class NativeMainSettingsRetainedShellTest {
             val owners = field<Map<String, NativeScreen>>(activity, "owners")
             val routes = field<NativeRouteStack>(activity, "routes")
             val renderer = field<NativeReverbWindow>(activity, "renderer")
+            val motion = field<NativeScreenMotion>(activity, "motion")
             val hostFactory = MainActivity::class.java.getDeclaredMethod("screenHost", String::class.java)
                 .apply { isAccessible = true }
             val jobs = mutableSetOf<Job>()
@@ -119,7 +154,11 @@ class NativeMainSettingsRetainedShellTest {
                     controller.pause().stop().destroy()
                     destroyed = true
                 } else {
+                    assertTrue("This shell has no visible transition surface",
+                        !motion.hasWindowFocus() || motion.width == 0 || motion.height == 0)
                     activity.onBackPressedDispatcher.onBackPressed()
+                    assertFalse(motion.moving)
+                    assertNull(field<ValueAnimator?>(motion, "animator"))
                     assertEquals("home", routes.current)
                     assertFalse("Popping the route must retire its owner", "settings" in owners)
                     val observers = (activity.lifecycle as androidx.lifecycle.LifecycleRegistry).observerCount
@@ -143,7 +182,7 @@ class NativeMainSettingsRetainedShellTest {
             }
             assertEquals(24, jobs.count { it.isCancelled })
             assertTrue(field<Boolean>(renderer, "closed"))
-            assertFalse(field<NativeScreenMotion>(activity, "motion").moving)
+            assertFalse(motion.moving)
         } finally { if (!destroyed) controller.pause().stop().destroy() }
     }
 }

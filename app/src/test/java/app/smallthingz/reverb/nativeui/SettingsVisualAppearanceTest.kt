@@ -22,7 +22,8 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi",
     shadows = [SettingsPublicationEnvironmentShadow::class])
 class SettingsVisualAppearanceTest {
-    @Test fun calibrationAndRetentionUseTheWindowRecipeWithTheirExistingEdits() {
+    private fun withHydratedSettings(snapshot: SettingsSnapshot,
+        verify: (ComponentActivity, NativeSettingsScreen, NativeSettingsOwner) -> Unit) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val root = object : FrameLayout(activity) {
@@ -38,32 +39,74 @@ class SettingsVisualAppearanceTest {
             launchDirectory = { error("Unexpected directory launch") }, onBack = {})
         val screen = settingsTestScreen(activity, owner)
         try {
-            val initial = SilenceGateConfig(enabled = true)
-            val values = resolveNativeSettingsRestoredDraft(SettingsUiDraft.normalized(
-                SettingsSnapshot(silenceGate = encodeSilenceGate(initial))), listOf(InputRouteMode.AUTO))
+            val values = resolveNativeSettingsRestoredDraft(SettingsUiDraft.normalized(snapshot), listOf(InputRouteMode.AUTO))
             runBlocking {
                 assertEquals(SettingsDraftHydrationResult.APPLIED, owner.draft.hydrate(
                     readDurable = { SettingsDraftBaseline(values, null) }, restoreFields = { it }))
             }
+            verify(activity, screen, owner)
+        } finally {
+            screen.close()
+            scope.cancel()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun calibrationAndRetentionUseTheWindowRecipeWithTheirExistingEdits() {
+        val initial = SilenceGateConfig(enabled = true)
+        withHydratedSettings(SettingsSnapshot(silenceGate = encodeSilenceGate(initial))) { activity, screen, owner ->
             val edits = mutableListOf<SilenceGateConfig>()
             owner.start { edits += decodeSilenceGate(owner.snapshot.silenceGate) }
             val items = screen.page().items
             val silence = items.indexOfFirst { it.id == "silence" }
             assertTrue(silence >= 0)
-            assertEquals(listOf("curve.graph", "calibration.press", "clearance"),
+            assertEquals(listOf("curve.graph", "calibration.press", "clearance.fit"),
                 items.drop(silence + 1).take(3).map { it.id })
             val discarded = setOf(activity.getString(R.string.silence_calibration_heading),
                 activity.getString(R.string.silence_calibration_hint))
             assertFalse(items.any { it.label in discarded || it.value in discarded })
-            assertTrue(items.single { it.id == "clearance" }.enabled)
+            val fit = items.single { it.id == "clearance.fit" }
+            assertEquals("settings-clearance", fit.kind)
+            assertTrue(fit.enabled)
+            assertFalse(items.any { it.id == "clearance" })
             edits.clear()
-            screen.action("clearance", "8")
+            screen.action("clearance.fit", "8.0")
             assertEquals(listOf(initial.copy(clearanceDb = 8f)), edits)
             assertFalse(owner.calibration.running)
-        } finally {
-            screen.close()
-            scope.cancel()
-            controller.pause().stop().destroy()
+            // A numeric draft from a previous installation survives only beside its canonical config.
+            val saved = screen.saveState().apply {
+                putBundle("rawEditors", android.os.Bundle().apply { putString("clearance", "-") })
+                putBundle("editorModels", android.os.Bundle().apply { putString("clearance", "8.0") })
+            }
+            screen.restoreState(saved)
+            val restored = screen.page().items
+            assertEquals("-", restored.single { it.id == "clearance" }.value)
+            assertFalse(restored.single { it.id == "save" }.enabled)
+            screen.action("clearance.fit", "8.5")
+            assertEquals(8.5f, decodeSilenceGate(owner.snapshot.silenceGate).clearanceDb, 0f)
+            assertFalse(screen.page().items.any { it.id == "clearance" })
+            assertFalse(screen.saveState().getBundle("rawEditors")!!.containsKey("clearance"))
+        }
+    }
+
+    @Test fun fitRefitsOnlyMatchingHistoricalPeaksAtTheirMeasuredBandwidth() {
+        val initial = SilenceGateConfig(enabled = true)
+        val snapshot = SettingsSnapshot(sampleRate = 48_000, channelMode = ChannelMode.MONO,
+            source = AudioSourceMode.MIC, route = InputRouteMode.AUTO, silenceGate = encodeSilenceGate(initial))
+        val peaks = List(SILENCE_GRAPH_BINS) { -95f + it % 24 }
+        val input = snapshot.silenceCalibrationInput()
+        for (recorded in listOf(input, input.copy(sampleRate = 44_100))) {
+            val histogram = SilenceCalibrationHistogram(recorded, 16_000, peaks)
+            withHydratedSettings(snapshot.copy(silenceHistogram = encodeSilenceCalibrationHistogram(histogram))) { _, screen, owner ->
+                owner.start {}
+                assertTrue(screen.page().items.single { it.id == "clearance.fit" }.enabled)
+                screen.action("clearance.fit", "7.25")
+                screen.action("clearance.fit", "8.75")
+                val expectedPoints = if (recorded == input) sampledSilenceCurve(peaks, 8_000, 8.75f) else initial.points
+                assertEquals(initial.copy(clearanceDb = 8.75f, points = expectedPoints),
+                    decodeSilenceGate(owner.snapshot.silenceGate))
+                assertFalse(owner.calibration.running)
+            }
         }
     }
 

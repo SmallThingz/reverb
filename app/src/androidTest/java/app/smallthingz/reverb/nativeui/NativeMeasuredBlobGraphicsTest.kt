@@ -109,17 +109,27 @@ internal class NativeMeasuredBlobChecks(private val context: Context) {
                 0, buttons, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0)
             return try { view.dispatchTouchEvent(event) } finally { event.recycle() }
         }
-        check(!mouse(MotionEvent.ACTION_DOWN, 50f, MotionEvent.BUTTON_SECONDARY))
+        val deltas = mutableListOf<Float>()
+        view.onBufferDragDelta = { deltas += it }
+        check(mouse(MotionEvent.ACTION_DOWN, 50f, MotionEvent.BUTTON_SECONDARY))
+        mouse(MotionEvent.ACTION_MOVE, 51f, MotionEvent.BUTTON_SECONDARY)
+        val threshold = android.view.ViewConfiguration.get(context).scaledTouchSlop / 144f
+        assertEquals(1f - threshold, deltas.single(), 0f)
+        mouse(MotionEvent.ACTION_UP, 51f, 0)
+        assertEquals(1, commits)
+        mouse(MotionEvent.ACTION_DOWN, 50f, MotionEvent.BUTTON_SECONDARY)
+        mouse(MotionEvent.ACTION_UP, 50f, 0)
+        assertEquals(0, taps)
         mouse(MotionEvent.ACTION_DOWN, 50f, MotionEvent.BUTTON_PRIMARY)
         mouse(MotionEvent.ACTION_MOVE, 200f, MotionEvent.BUTTON_PRIMARY)
         mouse(MotionEvent.ACTION_MOVE, 230f, 0)
         mouse(MotionEvent.ACTION_UP, 250f, 0)
-        assertEquals(0, commits)
+        assertEquals(1, commits)
         assertEquals(0, taps)
         mouse(MotionEvent.ACTION_DOWN, 50f, MotionEvent.BUTTON_PRIMARY)
         mouse(MotionEvent.ACTION_MOVE, 200f, MotionEvent.BUTTON_PRIMARY)
         mouse(MotionEvent.ACTION_UP, 250f, 0)
-        assertEquals(1, commits)
+        assertEquals(2, commits)
         assertEquals(0, taps)
     }
 

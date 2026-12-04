@@ -15,6 +15,7 @@ internal data class NativePage(
     val libraryRenameFocus: NativeLibraryRenameFocus? = null,
     val libraryInfo: NativeLibraryInfoPresentation? = null,
     val onboardingPager: NativeOnboardingPagerModel? = null,
+    val settingsCreationReveal: NativeSettingsCreationReveal? = null,
 )
 
 internal data class NativeItem(
@@ -35,6 +36,8 @@ internal data class NativeItem(
     val trimBoundaryProgress: NativeTrimBoundaryProgress? = null,
     val saveJobPhase: SavePhase? = null,
     val saveJobStatus: String? = null,
+    val settingsDuration: NativeSettingsDurationModel? = null,
+    val clearanceSession: Any? = null,
 )
 
 internal interface NativeScreenHost {

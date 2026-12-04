@@ -10,7 +10,10 @@ import androidx.activity.ComponentActivity
 import androidx.test.platform.app.InstrumentationRegistry
 
 /** A real Settings draft, form publisher and same-window renderer, with no durable save. */
-internal class NativeDropdownDeviceFixture(override val activity: ComponentActivity) : NativeScreenHost {
+internal class NativeDropdownDeviceFixture(
+    override val activity: ComponentActivity,
+    geometry: NativeSettingsGeometry = NativeSettingsGeometry(),
+) : NativeScreenHost {
     val surface = FrameLayout(activity)
     val content: FrameLayout
     val screen = NativeSettingsScreen(this)
@@ -24,7 +27,7 @@ internal class NativeDropdownDeviceFixture(override val activity: ComponentActiv
     init {
         activity.setContentView(surface)
         content = activity.findViewById(android.R.id.content)
-        renderer = NativeReverbWindow(activity, surface, NativeBlobBinding(activity), onAction = ::dispatch)
+        renderer = NativeReverbWindow(activity, surface, NativeBlobBinding(activity), geometry, onAction = ::dispatch)
         renderer.setStarted(true)
     }
 
@@ -96,14 +99,17 @@ internal class NativeDropdownDeviceFixture(override val activity: ComponentActiv
     }
 }
 
-internal fun withNativeDropdownDevice(block: NativeDropdownDeviceFixture.() -> Unit) {
+internal fun withNativeDropdownDevice(
+    geometry: NativeSettingsGeometry = NativeSettingsGeometry(),
+    block: NativeDropdownDeviceFixture.() -> Unit,
+) {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
     var fixture: NativeDropdownDeviceFixture? = null
     try {
         runOnDeviceMain {
-            val mounted = NativeDropdownDeviceFixture(activity)
+            val mounted = NativeDropdownDeviceFixture(activity, geometry)
             fixture = mounted
             mounted.screen.start()
         }

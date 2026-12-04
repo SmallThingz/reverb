@@ -26,6 +26,13 @@ import android.widget.FrameLayout
 internal class NativeSettingsCalibrationSlots(private val dispatch: (String, String) -> Unit) {
     private var curve: NativeSettingsCurve? = null
     private var button: NativeCalibrationPressButton? = null
+    private var dial: NativeSettingsClearanceDial? = null
+    private var hostInputAllowed = true
+
+    fun setDialInputAllowed(allowed: Boolean) {
+        hostInputAllowed = allowed
+        dial?.setHostInputAllowed(allowed)
+    }
 
     fun bind(layer: FrameLayout, item: NativeItem, dark: Boolean, bounds: IntArray, offset: Int) {
         val view: View = when (item.kind) {
@@ -34,6 +41,14 @@ internal class NativeSettingsCalibrationSlots(private val dispatch: (String, Str
                 val graph = curve ?: NativeSettingsCurve(layer.context) { dispatch("curve.graph", it) }.also { curve = it }
                 graph.bind(item, dark)
                 graph
+            }
+            "settings-clearance" -> {
+                val fit = dial ?: NativeSettingsClearanceDial(layer.context).also { dial = it }
+                fit.setHostInputAllowed(hostInputAllowed)
+                fit.bind(item, dark) { value ->
+                    if (dial === fit && fit.parent === layer) dispatch(item.id, value.toString())
+                }
+                fit
             }
             "settings-calibration" -> {
                 val press = button ?: NativeCalibrationPressButton(layer.context) { dispatch("calibration.press", it) }
@@ -57,7 +72,17 @@ internal class NativeSettingsCalibrationSlots(private val dispatch: (String, Str
         }
     }
 
+    fun disableDial(item: NativeItem, dark: Boolean) {
+        dial?.bind(item.copy(enabled = false), dark) {}
+    }
+
+    fun clearDial() {
+        dial?.let { it.close(); (it.parent as? FrameLayout)?.removeView(it) }
+        dial = null
+    }
+
     fun clear() {
+        clearDial()
         curve?.let { (it.parent as? FrameLayout)?.removeView(it) }
         button?.let { it.retire(); (it.parent as? FrameLayout)?.removeView(it) }
         curve = null
@@ -84,11 +109,13 @@ internal class NativeCalibrationPressButton(context: Context, private val action
 
     init { isAllCaps = false }
 
-    fun bind(item: NativeItem, dark: Boolean? = null) {
+    fun bind(item: NativeItem, dark: Boolean? = null, inputAllowed: Boolean = true) {
         if (retired) return
         val nextId = item.calibrationSampleId
         if (sampleId != nextId) {
-            if (cancelButtonPress) cancelSample()
+            // A down starts its own held sample before the first non-null publication.
+            // Any later replacement retires the captured pointer without acting on the new sample.
+            if (sampleId != null || cancelButtonPress) forgetPointer()
             beganAt = SystemClock.uptimeMillis()
         }
         sampleId = nextId
@@ -96,9 +123,9 @@ internal class NativeCalibrationPressButton(context: Context, private val action
         timed = item.value == "timed"
         holding = item.value == "holding"
         if (cancelButtonPress && !timed) cancelSample()
-        isEnabled = item.enabled
+        isEnabled = item.enabled && inputAllowed
         if (!isEnabled) cancelSample()
-        if (dark != null) bindMaterial(dark)
+        if (dark != null) bindMaterial(dark, item.enabled || holding || timed)
         ViewCompat.setStateDescription(this, if (holding || timed) progress?.let { "${(it * 100).roundToInt()}%" }
             ?: context.getString(R.string.silence_sampling) else null)
         invalidate()
@@ -107,12 +134,11 @@ internal class NativeCalibrationPressButton(context: Context, private val action
             "${item.label}. ${context.getString(R.string.silence_calibration_hint)}" else item.label
     }
 
-    private fun bindMaterial(dark: Boolean) {
+    private fun bindMaterial(dark: Boolean, active: Boolean) {
         // The Rust window publishes this tile before mounting its Kotlin-owned controls.
         val tile = ReverbMaterialBinding.cachedGrain() ?: return
         val density = resources.displayMetrics.density
         val alpha = NativeSurfaceMaterial.foregroundGrainAlpha(dark)
-        val active = isEnabled || holding || timed
         val key = alpha or (if (active) 256 else 0)
         val primary = NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.FILLED_FILL)
         val field = NativeSurfaceMaterial.color(context, dark, NativeSurfaceMaterial.NEUTRAL_FILL)
@@ -201,12 +227,16 @@ internal class NativeCalibrationPressButton(context: Context, private val action
         return true
     }
 
-    private fun cancelSample() {
-        if (sampledPointer == -1) return
+    private fun forgetPointer() {
         sampledPointer = -1
         isPressed = false
-        val ownedStart = !cancelButtonPress
         cancelButtonPress = false
+    }
+
+    fun cancelSample() {
+        if (sampledPointer == -1) return
+        val ownedStart = !cancelButtonPress
+        forgetPointer()
         if (ownedStart) action("cancel")
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {

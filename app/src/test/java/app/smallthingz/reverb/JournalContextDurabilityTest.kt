@@ -124,6 +124,55 @@ class JournalContextDurabilityTest {
         assertEquals(0, JournalHostIoShadow.outstandingOwners)
     }
 
+    @Test fun onboardingFitRefreshAndFinishUseTheReplacementInputMeasurement() =
+        refreshedFitCommitsCurrentHistogram(44100)
+
+    @Test fun onboardingFitRefreshAndFinishDistinguishTwoMeasurementsOfTheSameInput() =
+        refreshedFitCommitsCurrentHistogram(48000)
+
+    private fun refreshedFitCommitsCurrentHistogram(nextRate: Int) = fixture { context, root ->
+        val prefs = getRecorderPreferences(context)
+        File(root, "retention-config.v1").writeBytes(retentionBytes)
+        assertTrue(prefs.edit().putInt(PrefKey.SAMPLE_RATE.name, 48000).commit())
+        val input = readSilenceCalibrationInput(context)
+        assertEquals(48000, input.sampleRate)
+        fun measurement(input: SilenceCalibrationInput, db: Float) = SilenceCalibrationHistogram(input,
+            input.sampleRate, List(SILENCE_GRAPH_BINS) { db })
+        val a = measurement(input, -72f)
+        val durable = SilenceGateConfig(enabled = true, clearanceDb = 6f,
+            points = sampledSilenceCurve(a.peaks, SILENCE_MAX_HZ, 6f))
+        val original = encodeSilenceGate(durable)
+        assertTrue(prefs.edit().putString(PrefKey.SILENCE_GATE.name, original)
+            .putString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM.name, encodeSilenceCalibrationHistogram(a)).commit())
+        val initial = getOnboardingConfiguration(context)
+        val draft = NativeOnboardingDraft.restore(initial, null)
+        draft.applyClearance(8f, input)
+        assertTrue(draft.silenceConfig.points.all { it.db == -64 })
+        val restored = NativeOnboardingDraft.restore(initial, draft.save())
+        assertEquals(draft.selectedAudio, restored.selectedAudio)
+
+        assertTrue(prefs.edit().putInt(PrefKey.SAMPLE_RATE.name, nextRate).commit())
+        val b = measurement(readSilenceCalibrationInput(context), -42f)
+        assertEquals(nextRate, b.input.sampleRate)
+        val encodedB = encodeSilenceCalibrationHistogram(b)
+        assertTrue(prefs.edit().putString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM.name, encodedB).commit())
+        assertFalse(finishOnboarding(context, true, true, restored.originalAudio, restored.selectedAudio))
+        assertEquals(original, prefs.getString(PrefKey.SILENCE_GATE.name, null))
+        assertFalse(prefs.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+
+        val fresh = getOnboardingConfiguration(context)
+        restored.refreshUntouchedAudio(fresh.audio, fresh.input)
+        val ready = NativeOnboardingDraft.restore(fresh, restored.save())
+        assertEquals(encodedB, ready.selectedAudio.fittedHistogram)
+        assertTrue(finishOnboarding(context, true, true, ready.originalAudio, ready.selectedAudio))
+        val written = decodeSilenceGate(prefs.getString(PrefKey.SILENCE_GATE.name, null))
+        assertEquals(8f, written.clearanceDb, 0f)
+        assertEquals(sampledSilenceCurve(b.peaks, SILENCE_MAX_HZ, 8f), written.points)
+        assertTrue(written.points.all { it.db == -34 })
+        assertEquals(encodedB, prefs.getString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM.name, null))
+        assertTrue(prefs.getBoolean(PrefKey.ONBOARDING_SHOWN.name, false))
+    }
+
     @Test fun actualOnboardingFalseCommitRestoresRawPreferencesAndPublishedRecovery() = fixture { context, root ->
         val isolated = context as IsolatedContext
         seedMalformedPreferences(isolated)

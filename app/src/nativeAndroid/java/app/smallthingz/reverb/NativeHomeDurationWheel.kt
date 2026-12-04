@@ -26,7 +26,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** Four platform accessibility/focus targets share native-ui's duration, profile and choice rules. */
-internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
+internal open class NativeHomeDurationWheel(context: Context, private val settingsInput: Boolean) : ViewGroup(context) {
+    constructor(context: Context) : this(context, false)
+
     private companion object {
         const val STRIDE = 9
         val profiles = arrayOf("1x", "5x", "15x")
@@ -70,7 +72,7 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
     fun bind(model: NativeHomeDurationModel, label: String, enabled: Boolean, dark: Boolean) {
         val changed = this.model != model
         if (!changed && this.label == label && isEnabled == enabled && boundDark == dark) return
-        if (changed || !enabled) end(false)
+        if (changed || (!enabled && !settingsInput)) end(false)
         this.model = model
         this.label = label
         boundDark = dark
@@ -92,7 +94,7 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
         bind(current, label, isEnabled, dark)
     }
 
-    fun release() {
+    open fun release() {
         end(false)
         model = null
         isEnabled = false
@@ -123,7 +125,9 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
         val format = MeasureFormat.getInstance(resources.configuration.locales[0], MeasureFormat.FormatWidth.WIDE)
         for (i in units.indices) cols[i].contentDescription = format.formatMeasures(Measure(current(i), units[i]))
         cols[3].contentDescription = profiles[current(3)]
-        contentDescription = "$label ${names[0][3]}:${names[1][3]}:${names[2][3]} ${profiles[profile]}"
+        contentDescription = if (settingsInput)
+            "$label, ${current(0)}:${names[1][3]}:${names[2][3]} ${profiles[profile]}"
+        else "$label ${names[0][3]}:${names[1][3]}:${names[2][3]} ${profiles[profile]}"
     }
 
     private fun invalidateColumns() { invalidate(); cols.forEach { it.invalidate() } }
@@ -156,9 +160,11 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
 
     private fun begin(i: Int): Boolean {
         if (!isEnabled || !isAttachedToWindow || !hasWindowFocus() || !isShown) return false
-        end(false)
+        // The Settings binding acquires its new Save lock before returning the old snap's lock.
+        if (!settingsInput) end(false)
         val m = model ?: return false
         val next = m.begin() ?: return false
+        if (settingsInput) end(false)
         if (model != m || !isAttachedToWindow || !isEnabled) {
             next.finish(null)
             return false
@@ -173,7 +179,7 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
 
     private fun move(to: Float) {
         position = to
-        val slot = to.roundToInt()
+        val slot = if (settingsInput) kotlin.math.round(to).toInt() else to.roundToInt()
         if (rounded != slot) {
             rounded = slot
             load()
@@ -209,6 +215,10 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
         if (position == target || !ValueAnimator.areAnimatorsEnabled()) { end(true); return }
         snap = ValueAnimator.ofFloat(position, target).apply {
             duration = 150
+            if (settingsInput) setInterpolator { t ->
+                val remaining = 1f - t
+                1f - remaining * remaining * remaining
+            }
             addUpdateListener { if (snap === it) move(it.animatedValue as Float) }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) { if (snap === animation) end(true) }
@@ -251,9 +261,9 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
 
     private inner class Column(val index: Int) : View(this@NativeHomeDurationWheel.context) {
         init {
-            isFocusable = true
+            isFocusable = !settingsInput
             isClickable = true
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            importantForAccessibility = if (settingsInput) IMPORTANT_FOR_ACCESSIBILITY_NO else IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         override fun onDraw(canvas: Canvas) {
             if (model == null) return
@@ -309,7 +319,9 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
                 (column != index || streamStart != event.downTime || pointer < 0)) return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (settingsInput && !settingsHit(event.x)) return false
                     if (!begin(index)) return false
+                    if (settingsInput) this@NativeHomeDurationWheel.requestFocus()
                     pointer = event.getPointerId(0)
                     streamStart = event.downTime
                     downY = event.y
@@ -323,24 +335,37 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (column != index || pointer != event.getPointerId(0)) return false
-                    dragTo(event.y)
+                    if (!settingsInput) dragTo(event.y)
                     pointer = -1
                     if (!dragged) {
                         performClick()
-                        val offset = ((event.y - height * .5f) / (32 * dp)).roundToInt().coerceIn(-2, 2)
-                        move((downSlot + offset).toFloat())
+                        val offset = if (settingsInput) when {
+                            event.y < height / 3f -> -1
+                            event.y > height * 2f / 3f -> 1
+                            else -> 0
+                        } else ((event.y - height * .5f) / (32 * dp)).roundToInt().coerceIn(-2, 2)
+                        move((if (settingsInput) position else downSlot.toFloat()) + offset)
                     }
                     settle()
                 }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> end(false)
+                MotionEvent.ACTION_CANCEL -> end(false)
+                MotionEvent.ACTION_POINTER_DOWN -> if (!settingsInput) end(false)
+                MotionEvent.ACTION_POINTER_UP -> if (settingsInput && event.getPointerId(event.actionIndex) == pointer) {
+                    if (event.flags and MotionEvent.FLAG_CANCELED != 0) end(false) else {
+                        pointer = -1
+                        settle()
+                    }
+                }
             }
             return true
         }
         private fun dragTo(y: Float) {
             val delta = downY - y
             if (abs(delta) > slop) dragged = true
-            if (dragged) move(downSlot + delta / (32 * dp))
+            if (settingsInput || dragged) move(downSlot + delta / ((if (settingsInput) 56 else 32) * dp))
         }
+        private fun settingsHit(x: Float) = index == 3 || abs(x - width * .5f) <= width * .40f
+
         override fun performClick(): Boolean { super.performClick(); return true }
         override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_PLUS -> step(index, 1)
@@ -349,6 +374,14 @@ internal class NativeHomeDurationWheel(context: Context) : ViewGroup(context) {
         }
         override fun onGenericMotionEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+                if (settingsInput) {
+                    if (!event.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER) || !settingsHit(event.x))
+                        return false
+                    val delta = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    if (delta == 0f) return false
+                    if (pointer >= 0) return true
+                    return step(index, if (delta > 0f) -1 else 1)
+                }
                 val delta = event.getAxisValue(MotionEvent.AXIS_VSCROLL).takeIf { it != 0f }
                     ?: event.getAxisValue(MotionEvent.AXIS_SCROLL)
                 if (delta != 0f) return step(index, if (delta > 0f) 1 else -1)

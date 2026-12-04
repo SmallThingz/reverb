@@ -3,7 +3,6 @@ package app.smallthingz.reverb
 import android.app.Application
 import android.view.KeyEvent
 import android.view.View
-import android.widget.TextView
 import android.widget.ScrollView
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -49,6 +48,33 @@ class NativeOnboardingMembershipTest {
     private fun NativeOnboardingRenderedRecoveryTest.Fixture.pager() =
         requireNotNull(content.findViewWithTag<NativeOnboardingPagerViewport>("onboarding.pager"))
 
+    private fun NativeOnboardingRenderedRecoveryTest.Fixture.assertFocused(page: Int, leaf: View, case: String) {
+        val pager = pager()
+        val body = pager.getChildAt(page)
+        val decor = activity.window.decorView
+        val context = "$case leaf=$leaf attached=${leaf.isAttachedToWindow} root=${leaf.rootView} " +
+            "bodyFocus=${body.findFocus()} pagerFocus=${pager.findFocus()} decorFocus=${decor.findFocus()} " +
+            "windowFocus=${activity.window.currentFocus}"
+        assertTrue(context, leaf.isAttachedToWindow && leaf.isFocused)
+        assertSame(context, decor, leaf.rootView)
+        assertSame(context, leaf, body.findFocus())
+        assertSame(context, leaf, pager.findFocus())
+        assertSame(context, leaf, decor.findFocus())
+        // ShadowActivity.getCurrentFocus() reads an unrelated shadow field in Robolectric 4.15.1.
+        assertSame(context, leaf, activity.window.currentFocus)
+    }
+
+    private suspend fun NativeOnboardingRenderedRecoveryTest.Fixture.focusSource(page: Int, leaf: View, case: String) {
+        val body = pager().getChildAt(page)
+        assertTrue("$case source must belong to page $page", generateSequence(leaf.parent) { it.parent }.any { it === body })
+        await("$case measured enabled nested source") {
+            leaf.isAttachedToWindow && leaf.hasWindowFocus() && leaf.isShown && leaf.isEnabled &&
+                leaf.isFocusable && leaf.isLaidOut && !leaf.isLayoutRequested && leaf.width > 0 && leaf.height > 0
+        }
+        assertTrue("$case requestFocusFromTouch", leaf.requestFocusFromTouch())
+        assertFocused(page, leaf, "$case before search")
+    }
+
     private fun NativeOnboardingRenderedRecoveryTest.Fixture.assertMembership(step: Int, placed: IntRange = step..step) {
         val ids = screen.page().items.map { it.id }
         assertEquals(listOf(markers[step]), markers.filter { it in ids })
@@ -78,18 +104,18 @@ class NativeOnboardingMembershipTest {
         val forward = to > from
         fun candidates(page: Int) = (pager.getChildAt(page) as ScrollView).getFocusables(View.FOCUS_FORWARD)
             .filter { it.isClickable && it.isEnabled }
-        activity.window.decorView.requestFocusFromTouch()
         val source = if (forward) candidates(from).last() else candidates(from).first()
         val expected = if (forward) candidates(to).first() else candidates(to).last()
+        val case = "from=$from to=$to direction=${if (forward) "NAVIGATE_NEXT" else "NAVIGATE_PREVIOUS"}"
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, pager.getChildAt(to).importantForAccessibility)
-        assertTrue(source.requestFocus())
+        focusSource(from, source, case)
         val key = if (forward) KeyEvent.KEYCODE_NAVIGATE_NEXT else KeyEvent.KEYCODE_NAVIGATE_PREVIOUS
-        assertTrue(pager.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
-        assertSame("Cross-page search must grant focus to the actual offscreen target", expected, activity.currentFocus)
+        assertTrue(case, pager.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
+        assertFocused(to, expected, "$case offscreen target after DOWN")
         pager.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
         await("Retained focus follows the reveal to step $to") {
             assertTrue(expected.isAttachedToWindow)
-            assertSame(expected, activity.currentFocus)
+            assertFocused(to, expected, "$case retained through reveal")
             val state = screen.page().onboardingPager
             state?.visible == true && !state.moving && state.settledPage == to &&
                 pager.getChildAt(to).importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -101,7 +127,7 @@ class NativeOnboardingMembershipTest {
 
     private fun NativeOnboardingRenderedRecoveryTest.Fixture.retainedPins(): List<Pins> {
         val pager = pager()
-        val bodyByPage = labels.mapIndexed { index, label ->
+        val bodyByPage: List<View> = labels.mapIndexed { index, label ->
             val marker = control(label)
             val body = generateSequence(marker.parent) { it.parent }.filterIsInstance<ScrollView>().first()
             assertSame(pager.getChildAt(index), body)
@@ -114,7 +140,12 @@ class NativeOnboardingMembershipTest {
                 val search = labels.indices.filter { bits and (1 shl it) != 0 }
                 // Independent released membership oracle. All potentially pinned bodies now stay mounted.
                 val required = (placed.toSet() + search + listOfNotNull(focused)).toSortedSet()
-                add(Pins(placed, required, required.map(bodyByPage::get)))
+                val retained = (0 until pager.childCount).map(pager::getChildAt).filter { body ->
+                    val index = bodyByPage.indexOf(body)
+                    index in placed || index in search || index == focused
+                }
+                assertEquals("placed=$placed search=$bits focused=$focused", required.toList(), retained.map(bodyByPage::indexOf))
+                add(Pins(placed, required, retained))
             }
         }
     }
@@ -125,16 +156,23 @@ class NativeOnboardingMembershipTest {
         for (from in 0..2) for (to in 0..2) {
             move(last, from)
             assertMembership(from)
-            val source = control(if (from == 2) R.string.onboarding_get_started else R.string.onboarding_continue)
-            activity.window.decorView.requestFocusFromTouch()
-            assertTrue(source.requestFocus())
-            for (direction in listOf(View.FOCUS_FORWARD, View.FOCUS_BACKWARD, View.FOCUS_UP, View.FOCUS_DOWN)) {
+            // The all-files app-op is absent in this fixture, while the microphone permission is granted.
+            val source = control(listOf(R.string.all_files_access_title, R.string.onboarding_one_shot_title,
+                R.string.silence_title)[from])
+            focusSource(from, source, "from=$from to=$to direction=FORWARD")
+            for ((name, direction) in listOf("FORWARD" to View.FOCUS_FORWARD, "BACKWARD" to View.FOCUS_BACKWARD,
+                "UP" to View.FOCUS_UP, "DOWN" to View.FOCUS_DOWN)) {
+                val case = "from=$from to=$to direction=$name"
+                assertFocused(from, source, "$case before focusSearch")
                 source.focusSearch(direction)?.let { candidate ->
-                    assertTrue(candidate.isAttachedToWindow && candidate.isShown)
-                    val targetLabel = (candidate as? TextView)?.text?.toString()?.substringBefore('\n')
-                    assertFalse(labels.indices.filter { it != from }.any { activity.getString(labels[it]) == targetLabel })
+                    assertTrue("$case attached and shown candidate $candidate", candidate.isAttachedToWindow && candidate.isShown)
+                    for (other in labels.indices.filter { it != from }) {
+                        val offscreen = pager().getChildAt(other)
+                        assertFalse("$case candidate belongs to offscreen page $other",
+                            candidate === offscreen || generateSequence(candidate.parent) { it.parent }.any { it === offscreen })
+                    }
                 }
-                assertSame(source, activity.currentFocus)
+                assertFocused(from, source, "$case after focusSearch")
                 assertMembership(from)
             }
             move(from, to)

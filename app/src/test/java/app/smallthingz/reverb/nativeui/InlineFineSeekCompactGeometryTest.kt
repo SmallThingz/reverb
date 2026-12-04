@@ -1,6 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
+import android.os.Looper
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
@@ -11,10 +13,12 @@ import app.smallthingz.reverb.ReverbAndroidRuntime
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
+import java.time.Duration
 import kotlin.math.roundToInt
 
 @Config(qualifiers = "en-w360dp-h800dp-mdpi")
@@ -82,43 +86,68 @@ class InlineFineSeekCompactGeometryTest : InlineLibraryPlaybackFixture() {
         val range = open(a)
         val root = ReflectionHelpers.getField<FrameLayout>(activity, "root")
         val window = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
-        fun layout() {
-            root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(1400, View.MeasureSpec.EXACTLY))
-            root.layout(0, 0, 360, 1400)
-        }
         fun render() {
-            layout()
             window.present("library", library.page())
-            layout()
             ReflectionHelpers.callInstanceMethod<Unit>(window, "render",
                 ClassParameter.from(Boolean::class.javaPrimitiveType!!, false))
-            layout()
+            // Binding changes the mounted child's layout params. Let ViewRootImpl apply them.
+            val decor = activity.window.decorView
+            var traversed = false
+            val listener = ViewTreeObserver.OnGlobalLayoutListener { traversed = true }
+            decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
+            try {
+                decor.requestLayout()
+                val main = shadowOf(Looper.getMainLooper())
+                repeat(4) { frameIndex ->
+                    main.idleFor(Duration.ofMillis(17))
+                    if (frameIndex > 0 && traversed && !decor.isLayoutRequested && !root.isLayoutRequested) return
+                }
+                fail("Library layout did not settle (globalLayout=$traversed, decorRequested=${decor.isLayoutRequested})")
+            } finally {
+                decor.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+            }
         }
         window.setStarted(true)
         frame()
         render()
-        val viewport = checkNotNull(window.libraryViewport)
-        val originalBottom = viewport.paddingBottom
-        try {
-            for (logicalDp in listOf(120, 104)) {
-                if (logicalDp == 104) {
-                    action("trim")
-                    InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
-                }
+        for (logicalDp in listOf(120, 104)) {
+            if (logicalDp == 104) {
+                action("trim")
+                InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
+                render()
+            }
+            val viewport = checkNotNull(window.libraryViewport)
+            val originalBottom = viewport.paddingBottom
+            try {
                 for (available in listOf(160, 100, 64)) {
                     val bottom = viewport.height - viewport.paddingTop - available
                     assertTrue("Viewport must fit the requested mdpi height", bottom >= 0)
                     viewport.setPadding(viewport.paddingLeft, viewport.paddingTop, viewport.paddingRight, bottom)
                     render()
-                    val puck = checkNotNull(root.findViewWithTag<NativeFineSeekPuck>(range.id + ".fine-seek"))
+                    val id = range.id + ".fine-seek"
+                    val puck = checkNotNull(root.findViewWithTag<NativeFineSeekPuck>(id))
+                    val active = checkNotNull(window.libraryViewport)
+                    val renderedHeight = ReflectionHelpers.getField<Int>(window, "lastHeight")
+                    val rows = checkNotNull(library.page().libraryWindow).itemRows
+                    val logical = puck.verticalGestureHeightPx
+                    val expectedBand = minOf(96, available)
+                    val sample = "available=$available logicalDp=$logicalDp viewport=${active.height} " +
+                        "padding=${active.paddingTop},${active.paddingBottom} rendered=$renderedHeight " +
+                        "slot=${rows[id]} logicalPx=$logical requested=${puck.layoutParams.height} " +
+                        "measured=${puck.measuredHeight} laidOut=${puck.height}"
+                    assertSame(sample, viewport, active)
+                    assertEquals(sample, available, active.height - active.paddingTop - active.paddingBottom)
+                    assertEquals(sample, available, renderedHeight)
+                    assertNotNull(sample, rows[id])
+                    assertEquals(sample, rows[range.id], rows[id])
                     assertSame(range.view, root.findViewWithTag<View>(range.id))
                     assertSame(range.view.parent, puck.parent)
                     assertTrue(range.view.isAttachedToWindow && range.view.height > 0 && puck.top >= range.view.bottom)
                     assertEquals(1f, puck.resources.displayMetrics.density, 0f)
-                    assertEquals(minOf(96, available), puck.height)
-                    val logical = checkNotNull(puck.verticalGestureHeightPx)
-                    assertEquals(minOf(logicalDp, available), logical)
+                    assertEquals(sample, expectedBand, puck.layoutParams.height)
+                    assertEquals(sample, expectedBand, puck.measuredHeight)
+                    assertEquals(sample, expectedBand, puck.height)
+                    assertEquals(sample, minOf(logicalDp, available), checkNotNull(logical))
 
                     val expected = Geometry(puck.width, puck.height, 1f, logical)
                     val state = ReflectionHelpers.getField<FloatArray>(puck, "state")
@@ -126,9 +155,9 @@ class InlineFineSeekCompactGeometryTest : InlineLibraryPlaybackFixture() {
                     assertEquals(expected.hitHeight, state[3] - state[1], 0f)
                     assertEquals(expected.restingTop, state[1], 0f)
                 }
+            } finally {
+                viewport.setPadding(viewport.paddingLeft, viewport.paddingTop, viewport.paddingRight, originalBottom)
             }
-        } finally {
-            viewport.setPadding(viewport.paddingLeft, viewport.paddingTop, viewport.paddingRight, originalBottom)
         }
     }
 }

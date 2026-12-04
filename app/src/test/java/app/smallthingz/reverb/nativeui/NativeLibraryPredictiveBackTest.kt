@@ -132,13 +132,14 @@ class NativeLibraryPredictiveBackTest {
         val close = checkNotNull(animator)
         assertTrue(motion.closingToHome)
         assertEquals(held, pose, .0001f)
-        assertEquals(listOf("home"), routes.snapshot())
+        assertEquals(listOf("home", "library"), routes.snapshot())
         motion.progressBack(.9f)
         motion.cancelBack()
         hardwareBack()
         assertSame(close, animator)
         assertEquals(held, pose, .0001f)
         settle()
+        assertEquals(listOf("home"), routes.snapshot())
         assertFalse(motion.moving)
         assertNull(animator)
     }
@@ -160,7 +161,7 @@ class NativeLibraryPredictiveBackTest {
     }
 
     @Test fun releaseOfAReplacedOpeningDoesNotCommitItsRetiredOwner() = library {
-        hardwareBack()
+        back()
         frame(.4f)
         val closing = checkNotNull(animator)
         val held = pose
@@ -259,11 +260,12 @@ class NativeLibraryPredictiveBackTest {
         assertLibraryIdle()
         hardwareBack()
         val closing = checkNotNull(animator)
-        assertEquals(listOf("home"), routes.snapshot())
+        assertEquals(listOf("home", "library"), routes.snapshot())
         hardwareBack()
         assertSame(closing, animator)
         settle()
         assertFalse(motion.moving)
+        assertEquals(listOf("home"), routes.snapshot())
     }
 
     @Test fun acceptedCloseIgnoresCancellationAndCanRetireInsideItsTerminalPublication() = library {
@@ -272,7 +274,7 @@ class NativeLibraryPredictiveBackTest {
         val closing = checkNotNull(animator)
         motion.cancelBack()
         assertSame(closing, animator)
-        assertEquals(listOf("home"), routes.snapshot())
+        assertEquals(listOf("home", "library"), routes.snapshot())
         var released = 0
         motion.movementChanged = {
             if (!motion.moving) {
@@ -331,6 +333,17 @@ class NativeLibraryPredictiveBackTest {
                     back.dispatchOnBackStarted(progress(0f))
                     assertEquals(parent == "home", motion.moving)
                     back.onBackPressed()
+                    if (parent == "home") {
+                        assertEquals(history, routes.snapshot())
+                        assertTrue(motion.closingToHome)
+                        val continuation = NativeScreenMotion::class.java.getDeclaredField("animator").run {
+                            isAccessible = true
+                            get(motion) as ValueAnimator
+                        }
+                        continuation.currentPlayTime = continuation.duration / 2
+                        assertEquals(history, routes.snapshot())
+                        continuation.end()
+                    }
                     assertEquals(parent, routes.current)
                     assertEquals(history.dropLast(1), routes.snapshot())
                 } finally {

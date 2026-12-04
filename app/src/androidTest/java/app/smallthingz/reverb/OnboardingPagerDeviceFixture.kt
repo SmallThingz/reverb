@@ -50,8 +50,8 @@ internal class OnboardingPagerDeviceFixture(
         activity.setContentView(frame)
     }
 
-    fun start(initial: Int, offset: Float) {
-        screen.restoreState(Bundle().apply {
+    fun start(initial: Int, offset: Float, saved: Bundle? = null) {
+        screen.restoreState((saved?.let(::Bundle) ?: Bundle()).apply {
             putInt("step", initial)
             putBundle("native_onboarding_viewport", Bundle().apply {
                 putInt("page", initial)
@@ -117,7 +117,7 @@ internal class OnboardingPagerDeviceFixture(
 }
 
 internal fun withOnboardingPager(step: Int, widthDp: Int, heightDp: Int, rtl: Boolean,
-                                 offset: Float = 0f, block: OnboardingPagerDeviceFixture.() -> Unit) {
+                                 offset: Float = 0f, saved: Bundle? = null, block: OnboardingPagerDeviceFixture.() -> Unit) {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
@@ -130,9 +130,17 @@ internal fun withOnboardingPager(step: Int, widthDp: Int, heightDp: Int, rtl: Bo
         if (!wasPending) assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, false).commit())
         runOnDeviceMain {
             fixture = OnboardingPagerDeviceFixture(activity, widthDp, heightDp, rtl)
-            requireNotNull(fixture).start(step, offset)
+            requireNotNull(fixture).start(step, offset, saved)
         }
-        requireNotNull(fixture).apply { awaitMount(); block() }
+        requireNotNull(fixture).apply {
+            val field = saved?.getString("field")
+            if (step == 2 && field in setOf("cutoff", "frequency", "clearance", "level")) {
+                await("restored Audio editor $field") {
+                    host.findViewWithTag<View>("field.$field")?.isLaidOut == true && host.hasWindowFocus()
+                }
+            } else awaitMount()
+            block()
+        }
     } finally {
         try {
             runOnDeviceMain { try { fixture?.close() } finally { activity.finish() } }

@@ -26,6 +26,12 @@ internal fun settingsDropdownRow(context: Context, style: ChoiceStyle): ChoiceRo
     return ChoiceRow(context, style).also(::clipLabels)
 }
 
+internal fun ChoiceRow.bindSettingsAnchor(item: NativeItem) {
+    val model = requireNotNull(item.dropdown)
+    bind(item.label, item.value, option = false, marked = false)
+    isEnabled = item.enabled && model.selected in model.keys.indices
+}
+
 internal class NativeSettingsDropdownSlots(private val dispatch: (String, String) -> Unit) {
     private class Slot(val face: ChoiceRow, val style: ChoiceStyle, var item: NativeItem)
     private val slots = mutableMapOf<String, Slot>()
@@ -41,7 +47,7 @@ internal class NativeSettingsDropdownSlots(private val dispatch: (String, String
     }
 
     fun bind(layer: FrameLayout, item: NativeItem, bounds: IntArray, offset: Int) {
-        val model = item.dropdown ?: return
+        if (item.dropdown == null) return
         val slot = slots.getOrPut(item.id) {
             val style = ChoiceStyle(layer.context, android.R.attr.isLightTheme)
             val face = settingsDropdownRow(layer.context, style)
@@ -55,8 +61,7 @@ internal class NativeSettingsDropdownSlots(private val dispatch: (String, String
         }
         popup?.takeIf { it.anchor === slot.face }?.let { if (!it.accepts(item)) it.close() }
         slot.item = item
-        slot.face.bind(item.label, item.value, option = false, marked = false)
-        slot.face.isEnabled = item.enabled && model.selected in model.keys.indices
+        slot.face.bindSettingsAnchor(item)
         val left = bounds[offset + 1]
         val top = bounds[offset + 2]
         val width = bounds[offset + 3] - left

@@ -6,15 +6,18 @@ import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import androidx.annotation.Keep
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlin.math.roundToInt
 
-/** A window sibling of the scrolling route, measured within the inset host's available space. */
+/** General feedback stays in shell coordinates while the panel compositor moves its pages. */
 @Keep
 internal class NativeFeedbackOverlay(private val host: FrameLayout) {
     private var card: FrameLayout? = null
     private var current: FeedbackEvent? = null
     private var currentDark = false
-    private var home = false
+    private var placementRoute = "home"
+    private var navigationBottom = 0
 
     private val motion = NativeFeedbackVisibilityMotion()
     private val clock = Choreographer.getInstance()
@@ -49,18 +52,32 @@ internal class NativeFeedbackOverlay(private val host: FrameLayout) {
         current = null
     }
 
+    private fun place(view: FrameLayout) {
+        val density = host.resources.displayMetrics.density
+        val side = (18 * density).roundToInt()
+        val panel = placementRoute == "library" || placementRoute == "incidents"
+        val bottom = ((if (placementRoute == "home") 104 else 20) * density).roundToInt() +
+            if (panel) navigationBottom else 0
+        val params = view.layoutParams as FrameLayout.LayoutParams
+        if (params.leftMargin != side || params.rightMargin != side || params.bottomMargin != bottom) {
+            params.setMargins(side, 0, side, bottom)
+            view.layoutParams = params
+        }
+    }
+
     fun bind(event: FeedbackEvent?, route: String, dark: Boolean) {
-        if (event == current && (event == null || (currentDark == dark && home == (route == "home")))) return
+        placementRoute = route
+        if (event == current && (event == null || currentDark == dark)) {
+            card?.let(::place)
+            return
+        }
         val next = event?.let {
             val density = host.resources.displayMetrics.density
-            fun dp(value: Int) = (density * value).roundToInt()
             FrameLayout(host.context).apply {
                 ReverbAndroidRuntime.ensureLoaded()
                 mount(this, it.message, it.tone.name, dark, density)
                 layoutParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
-                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                    setMargins(dp(18), 0, dp(18), dp(if (route == "home") 104 else 20))
-                }
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             }
         }
         card?.let(host::removeView)
@@ -68,15 +85,24 @@ internal class NativeFeedbackOverlay(private val host: FrameLayout) {
         if (next == null) {
             target(false, 0)
         } else {
+            val bars = WindowInsetsCompat.Type.navigationBars()
+            navigationBottom = ViewCompat.getRootWindowInsets(host)?.getInsets(bars)?.bottom ?: 0
+            place(next)
+            ViewCompat.setOnApplyWindowInsetsListener(next) { _, insets ->
+                if (next === card) {
+                    navigationBottom = insets.getInsets(bars).bottom
+                    place(next)
+                }
+                insets
+            }
             applyPose()
-            next.addOnLayoutChangeListener { view, _, top, _, bottom, _, _, _, _ ->
-                if (card === view) target(true, bottom - top)
+            next.addOnLayoutChangeListener { view, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if (card === view && (!motion.composed || bottom - top != oldBottom - oldTop)) target(true, bottom - top)
             }
             host.addView(next)
         }
         current = event
         currentDark = dark
-        home = route == "home"
     }
 
     private external fun mount(parent: FrameLayout, message: String, tone: String, dark: Boolean, density: Float)

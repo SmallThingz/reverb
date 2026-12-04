@@ -13,10 +13,11 @@ pub fn layout<'a>(
 pub(crate) struct Geometry {
     pub clearance_width_dp: i32,
     pub tile_gutter_dp: i32,
+    pub compression_height_px: i32,
 }
 
 impl Default for Geometry {
-    fn default() -> Self { Self { clearance_width_dp: 104, tile_gutter_dp: 16 } }
+    fn default() -> Self { Self { clearance_width_dp: 104, tile_gutter_dp: 16, compression_height_px: 0 } }
 }
 
 pub(crate) fn layout_with_geometry<'a>(
@@ -122,7 +123,7 @@ pub(crate) fn layout_with_geometry<'a>(
             y = bottom;
             continue;
         }
-        if kind == "settings-calibration" && items.peek().is_some_and(|(id, _)| *id == "clearance")
+        if kind == "settings-calibration" && items.peek().is_some_and(|(_, kind)| *kind == "settings-clearance")
         {
             let fit_width = px(geometry.clearance_width_dp).clamp(0, width / 3);
             let bottom = y + px(72);
@@ -130,6 +131,20 @@ pub(crate) fn layout_with_geometry<'a>(
             bounds.push(IRect::new(right - fit_width, y, right, bottom));
             items.next();
             y = bottom + px(4);
+            continue;
+        }
+        if kind == "compression-slider" {
+            // Width and height include the composite's padding and measured endpoint labels.
+            let bottom = y + geometry.compression_height_px;
+            bounds.push(IRect::new(left, y, right, bottom));
+            y = bottom + px(4);
+            continue;
+        }
+        if kind == "settings-duration" {
+            let inset = px(if id == "quick.duration" { 14 } else { 8 }).min(width / 2);
+            let bottom = y + px(160);
+            bounds.push(IRect::new(left + inset, y, right - inset, bottom));
+            y = bottom + px(duration_vertical_inset(id));
             continue;
         }
         let height = match (id, kind) {
@@ -147,9 +162,74 @@ pub(crate) fn layout_with_geometry<'a>(
         // The released recording group joins the end of notification settings to restart.
         let joins_restart = matches!(id, "quick.save" | "quick.duration" | "quick.duration.error")
             && items.peek().is_some_and(|(next, _)| *next == "restart.auto");
-        y = if joins_restart { bottom } else { bottom + px(4) };
+        let gap = match items.peek() {
+            Some(&(_, "compression-slider")) => 0,
+            Some(&(id, "settings-duration")) => duration_vertical_inset(id),
+            _ if joins_restart => 0,
+            _ => 4,
+        };
+        y = bottom + px(gap);
     }
     (bounds, y)
+}
+
+/// Replace the form's Storage slots with the released weighted paragraph/icon row.
+/// The same scene feeds mounted controls, scrolling and the detached preview.
+pub(crate) fn fit_storage(
+    page: &crate::window::Page, scene: &mut crate::window::Scene, intrinsic: &mut i32,
+    measure: impl FnOnce(&str, i32, &str, i32) -> crate::window::Result<[i32; 3]>,
+) -> crate::window::Result<Option<IRect>> {
+    let placements = &scene.placements;
+    let Some(first) = placements.iter().position(|&(i, _)| page.items[i].id == "directory") else {
+        return Ok(None);
+    };
+    let key = |slot: usize| placements.get(slot).map(|&(i, _)| page.items[i].id.as_str());
+    let custom = key(first + 1) == Some("directory.default");
+    let choose = first + 1 + usize::from(custom);
+    if key(choose) != Some("directory.choose") { return Ok(None); }
+    let has_move = key(choose + 1) == Some("directory.move");
+    let last = choose + usize::from(has_move);
+    let outer = placements[first].1;
+    let width = outer.right - outer.left;
+    let inset = scene.dp(16.).min(width / 2);
+    let inner = width - 2 * inset;
+    let target = scene.dp(48.);
+    let gap = scene.dp(8.);
+    let reset_width = if custom { target.min(inner) } else { 0 };
+    let reset_gap = if custom { gap.min(inner - reset_width) } else { 0 };
+    let available = inner - reset_width - reset_gap;
+    let choose_width = target.min(available);
+    let path_gap = gap.min(available - choose_width);
+    let path_width = available - choose_width - path_gap;
+    let path = &page.items[placements[first].0].label;
+    let move_label = if has_move { page.items[placements[last].0].label.as_str() } else { "" };
+    let [path_height, move_width, move_height] = measure(path, path_width, move_label, inner)?;
+    let row_height = path_height.max(target);
+    let pad_y = scene.dp(10.);
+    let top = outer.top + pad_y;
+    let bottom = top + row_height + if has_move { move_height } else { 0 } + pad_y;
+    let delta = bottom - placements[last].1.bottom;
+    let rtl = scene.rtl;
+    let rect = |start: i32, y, w, h| {
+        let x = if rtl { outer.right - inset - start - w } else { outer.left + inset + start };
+        IRect::new(x, y, x + w, y + h)
+    };
+    let rows = &mut scene.placements;
+    rows[first].1 = rect(0, top + (row_height - path_height) / 2, path_width, path_height);
+    let icon_top = top + (row_height - target) / 2;
+    if custom { rows[first + 1].1 = rect(path_width + path_gap, icon_top, reset_width, target); }
+    rows[choose].1 = rect(inner - choose_width, icon_top, choose_width, target);
+    if has_move { rows[last].1 = rect(0, top + row_height, move_width.min(inner), move_height); }
+    for (_, bounds) in &mut rows[last + 1..] {
+        bounds.top += delta;
+        bounds.bottom += delta;
+    }
+    *intrinsic += delta;
+    Ok(Some(IRect::new(outer.left, outer.top, outer.right, bottom)))
+}
+
+pub(crate) fn duration_vertical_inset(id: &str) -> i32 {
+    if id == "quick.duration" { 8 } else { 4 }
 }
 
 #[cfg(test)]
@@ -175,13 +255,13 @@ mod tests {
     #[test]
     fn window_recipe_places_clearance_tile_selectors_footer_and_section_gutters() {
         let calibration = [("curve.graph", "settings-curve"),
-            ("calibration.press", "settings-calibration"), ("clearance", "edit")];
+            ("calibration.press", "settings-calibration"), ("clearance.fit", "settings-clearance")];
         let tiles = [("tile.buffer.ONE_SHOT", "toggle"), ("tile.buffer.LOOPING", "toggle"),
             ("tile.seconds", "edit"), ("tile.message", "text"), ("tile.save", "button"), ("tile.cancel", "button")];
         let groups = [("restart.warning", "text"), ("tiles.title", "heading"), ("tile.create", "button"),
             ("storage.title", "heading"), ("directory", "text")];
         for (recipe, width, gutter) in [(Geometry::default(), 104, 16),
-            (Geometry { clearance_width_dp: 78, tile_gutter_dp: 24 }, 78, 24)] {
+            (Geometry { clearance_width_dp: 78, tile_gutter_dp: 24, ..Geometry::default() }, 78, 24)] {
             let (rows, _) = layout_with_geometry(calibration, 16, 464, 0, 1., recipe);
             assert_eq!(rows[0].top, 0);
             assert_eq!(rows[2].right - rows[2].left, width);
@@ -203,7 +283,7 @@ mod tests {
     #[test]
     fn graph_precedes_calibration_and_fit_controls() {
         let items = [("curve.graph", "settings-curve"), ("calibration.press", "settings-calibration"),
-            ("clearance", "edit"), ("calibration.elapsed", "text")];
+            ("clearance.fit", "settings-clearance"), ("calibration.elapsed", "text")];
         for width in [160, 300, 480] {
             let (rows, _) = layout(items, 16, 16 + width, 70, 1.0);
             assert_eq!(rows.len(), 4);

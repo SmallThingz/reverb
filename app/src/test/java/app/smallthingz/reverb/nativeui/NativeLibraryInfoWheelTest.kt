@@ -4,8 +4,11 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
+import android.graphics.Point
+import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -27,6 +30,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28, 35], application = Application::class)
@@ -116,13 +121,18 @@ class NativeLibraryInfoWheelTest {
         assertSame(source, f.backdrop())
         var cardClicks = 0
         f.location.setOnClickListener { cardClicks++ }
-        val cardX = body.x + viewport.x + f.location.x + 10f
-        val cardY = body.y + viewport.y + f.location.y + 10f
-        f.tapHost(cardX, cardY)
+        val card = f.visibleInHost(f.location)
+        f.tapHost(card.exactCenterX(), card.exactCenterY())
         f.library.idle()
         assertEquals(1, cardClicks)
         assertEquals(LibraryDetailMode.INFO, f.library.page().detailTarget?.mode)
-        f.tapHost(420f, 500f)
+        // The attached decor can lay out the host at the SDK's actual display size
+        // while the click runs. Pick the second point from that live clipped backdrop.
+        val outside = f.visibleInHost(source)
+        val currentCard = f.visibleInHost(f.location)
+        outside.top = maxOf(outside.top, currentCard.bottom)
+        assertFalse("No visible backdrop below the card: backdrop=$outside card=$currentCard", outside.isEmpty)
+        f.tapHost(outside.exactCenterX(), outside.exactCenterY())
         assertEquals(1, cardClicks)
         assertNull(f.library.page().detailTarget)
         assertNull(f.library.page().anchoredMenu)
@@ -131,9 +141,12 @@ class NativeLibraryInfoWheelTest {
     @Test fun infoOpeningRetiresEffectsAndClosingAdmitsOnlyFreshFlingHandles() {
         for (dark in listOf(false, true)) MountedLibraryInfo(dark = dark).use { f ->
             val viewport = f.viewport
+            assertTrue(viewport.isAttachedToWindow && viewport.height > 0)
+            assertTrue(viewport.getChildAt(0).height > viewport.height)
             val original = viewport.overScrollMode
             val scroller = ScrollView::class.java.getDeclaredField("mScroller").apply { isAccessible = true }
                 .get(viewport) as OverScroller
+            val motion = ReflectionHelpers.getField<NativeCatalogScrollMotion>(viewport, "motion")
             val initialEdge = observeTopEdge(viewport)
             f.drag(viewport, MotionEvent.ACTION_DOWN, 200f)
             f.drag(viewport, MotionEvent.ACTION_MOVE, 280f)
@@ -141,10 +154,14 @@ class NativeLibraryInfoWheelTest {
             assertTrue("Ordinary Library input stretches or glows at its leading edge", initialEdge.pulls > 0)
             f.drag(viewport, MotionEvent.ACTION_CANCEL, 320f)
             viewport.scrollTo(0, 500)
+            assertEquals(500, viewport.scrollY)
+            assertTrue(viewport.canScrollVertically(1))
             viewport.fling(900)
-            assertFalse(scroller.isFinished)
+            assertTrue("The catalog owns the active spline", motion.running)
+            val outgoing = ReflectionHelpers.getField<Choreographer.FrameCallback>(motion, "pending")
             f.open()
-            assertTrue("The active list fling must be aborted on Info opening", scroller.isFinished)
+            assertFalse("The active list fling must be aborted on Info opening", motion.running)
+            assertTrue(scroller.isFinished)
             assertEquals(if (Build.VERSION.SDK_INT >= 31) View.OVER_SCROLL_NEVER else original, viewport.overScrollMode)
             val retired = f.backdrop()
             val modalEdge = observeTopEdge(viewport)
@@ -164,21 +181,28 @@ class NativeLibraryInfoWheelTest {
             assertEquals(LibraryDetailMode.INFO, f.library.page().detailTarget?.mode)
             f.dismiss()
             assertEquals(original, viewport.overScrollMode)
+            assertFalse(motion.running)
             assertTrue(scroller.isFinished)
             f.drag(retired, MotionEvent.ACTION_UP, 120f, handled = false)
+            assertFalse("Late release cannot start a catalog spline", motion.running)
             assertTrue("Late release from the retired backdrop cannot fling", scroller.isFinished)
             val freshEdge = observeTopEdge(viewport)
             viewport.scrollTo(0, 1)
             viewport.fling(-500)
-            assertFalse("Fresh viewport fling after closing Info", scroller.isFinished)
+            assertTrue("Fresh viewport fling after closing Info", motion.running)
+            outgoing.doFrame(SystemClock.uptimeMillis() * 1_000_000L)
+            assertEquals(1, viewport.scrollY)
+            assertTrue(freshEdge.absorbs.isEmpty())
             for (frame in 1..16) {
-                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(8))
+                shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(8))
                 viewport.computeScroll()
                 if (freshEdge.absorbs.isNotEmpty()) break
             }
-            assertTrue("Only the fresh fling may deliver velocity to the near edge", freshEdge.absorbs.single() > 0)
+            assertEquals("Only the fresh fling may deliver velocity to the near edge", 1, freshEdge.absorbs.size)
+            assertTrue(freshEdge.absorbs.single() > 0)
             assertTrue(modalEdge.absorbs.isEmpty())
             f.open()
+            assertFalse(motion.running)
             assertTrue(scroller.isFinished)
             assertNotSame(retired, f.backdrop())
             assertSame(viewport, f.viewport)
@@ -278,11 +302,22 @@ internal class MountedLibraryInfo(io: CoroutineDispatcher = Dispatchers.Main.imm
         assertTrue(library.screen.back())
         present()
     }
+    fun visibleInHost(view: View): Rect {
+        val hostOffset = Point()
+        val bounds = Rect()
+        assertTrue("Info host must be visible", host.getGlobalVisibleRect(bounds, hostOffset))
+        assertTrue("Info target must be visible: ${view.tag}", view.getGlobalVisibleRect(bounds))
+        bounds.offset(-hostOffset.x, -hostOffset.y)
+        return bounds
+    }
     fun tapHost(x: Float, y: Float) {
         val time = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(time, time, action, x, y, 0)
-            try { assertTrue(host.dispatchTouchEvent(event)) } finally { event.recycle() }
+            try {
+                assertTrue("Host rejected ${MotionEvent.actionToString(action)} at ($x,$y) in ${host.width}x${host.height}",
+                    host.dispatchTouchEvent(event))
+            } finally { event.recycle() }
         }
     }
     fun drag(view: View, action: Int, y: Float, handled: Boolean = true) {

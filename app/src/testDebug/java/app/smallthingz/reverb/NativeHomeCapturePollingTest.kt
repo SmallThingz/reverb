@@ -100,8 +100,9 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
 
         val motion = NativeScreenMotion(activity).apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            admitsHomeOrigin = { true }
-            admitsHome = { x, y -> !blob.hit(x, y) }
+            admitsHomeOrigin = { hasWindowFocus() && admitsNativeHomePull("home", screen.page()) }
+            admitsHome = { _, _ -> admitsHomeOrigin() }
+            trackingHomeSwipe = { blob.trackingHomeSwipe }
             navigate = { error("Blob gesture opened panel $it") }
             preview = { error("Blob gesture started panel preview $it") }
         }
@@ -125,6 +126,7 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
 
             val origin = IntArray(2).also(motion::getLocationOnScreen)
             assertTrue(blob.hit(origin[0] + 200f, origin[1] + 60f))
+            assertFalse(motion.admitsHome(origin[0] + 200f, origin[1] + 60f))
             var down = SystemClock.uptimeMillis()
             fun touch(action: Int, elapsed: Long, x: Float) {
                 val event = MotionEvent.obtain(down, down + elapsed, action, x + origin[0], 60f + origin[1], 0)
@@ -147,6 +149,7 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
             assertTrue(item("home.range.one").enabled)
             mount()
             assertSame(view, motion.content.getChildAt(0))
+            assertTrue(motion.admitsHome(origin[0] + 200f, origin[1] + 60f))
             assertFalse(view.createAccessibilityNodeInfo().actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
             down += held + 20
             touch(MotionEvent.ACTION_DOWN, 0, 200f)

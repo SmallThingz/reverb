@@ -28,6 +28,8 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     private var raw = Bundle()
     private var canonical = Bundle()
     private var pressedSampleId: Long? = null
+    private class FitSession(val activation: Any, var revision: Long, var config: SilenceGateConfig)
+    private var clearanceSession: FitSession? = null
     private var selectedPoint = 1
     private var pendingRetentionTarget: ReverbService.BufferSlot? = null
     private val invalidBack = SettingsBackConfirmation()
@@ -35,6 +37,9 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     private var owner: NativeSettingsOwner? = null
     private var tiles: NativeQuickSettingsTilesOwner? = null
     private var form: NativeFormEntries? = null
+    private var compression: CompressionPublication? = null
+    private var tileDraft: QuickSettingsTileEditorTarget? = null
+    private var creationReveal: NativeSettingsCreationReveal? = null
 
     override fun restoreState(state: Bundle) {
         restored = state
@@ -51,15 +56,21 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
 
     override fun saveState() = Bundle(restored ?: Bundle()).apply {
         putInt("buffer_target", pendingRetentionTarget?.storageCode?.toInt() ?: -1)
-        (host.viewportPosition(sectionRows) ?: position)?.let { putIntArray("settings_position", it) }
+        currentPosition()?.let { putIntArray("settings_position", it) }
         putString(DIRECTORY_KEY, pickerKey)
+        owner?.let(::syncTileDraft)
         putBundle("rawEditors", Bundle(raw))
         putBundle("editorModels", Bundle(canonical))
         putInt("curvePoint", selectedPoint)
         owner?.let {
             putSerializable("draft", ArrayList(it.saveDraft()))
             putSerializable("picker", ArrayList(it.saveDirectoryPicker()))
-            putSerializable("tile", ArrayList(it.saveTileEditor()))
+            val tile = it.saveTileEditor()
+            putSerializable("tile", ArrayList(tile))
+            if (tile.isEmpty()) {
+                getBundle("rawEditors")?.remove("tile.seconds")
+                getBundle("editorModels")?.remove("tile.seconds")
+            }
         }
     }
 
@@ -108,12 +119,16 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         val o = owner
         val dirty = o?.state?.hasUnsavedChanges == true
         val ready = o != null && o.state.hydrated && o.state.interactionReady
+        val activation = o?.state?.activation
+        val target = o?.quickTileEditorState?.target
         val child = o?.quickTileEditorState?.editorOpen == true
         val hasInvalid = invalidEditors(o)
         val undo = dirty || hasInvalid
         val toolbarEnabled = ready || o?.canUseHydrationToolbarBack() == true
         result.button(if (undo) "undo" else "nav:back", activity.getString(if (undo) R.string.undo else R.string.back),
             enabled = toolbarEnabled) {
+            if (o?.state?.activation !== activation || o?.quickTileEditorState?.target !== target ||
+                (o?.quickTileEditorState?.editorOpen == true) != child) return@button
             if (undo) {
                 if (!child && o != null && !o.calibration.running && !o.state.persisting &&
                     !o.notificationDurationInteraction.pending) {
@@ -128,34 +143,21 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         }
         result.button("save", activity.getString(R.string.done),
             enabled = ready && dirty && !hasInvalid && o?.settingsCommitBlocked == false) {
-            if (o != null && !invalidEditors(o)) o.done(o.state.activation)
+            if (o != null && activation != null && !invalidEditors(o)) o.done(activation)
         }
         if (o?.backHint != null || invalidBackHint) {
             result.text("back.hint", activity.getString(R.string.settings_back_discard_hint))
         }
         if (o == null || !ready) {
-            result.text("loading", activity.getString(R.string.tiles_ui_loading))
+            compression = null
+            if (active) result.text("loading", activity.getString(R.string.tiles_ui_loading))
             return result.page(editorsReady = false)
         }
         with(result) {
             val session = o.state.activation
             val value = o.snapshot
             val editable = !o.state.persisting
-            if (child && o.quickTileEditorState.deleting == null) {
-                if (sectionRows.isNotEmpty()) {
-                    position = host.viewportPosition(sectionRows) ?: position
-                    sectionRows = emptyList()
-                    restorePosition = true
-                    host.restoreViewport(listOf("tile.buffer.${ReverbService.BufferSlot.ONE_SHOT}"), 0, 0)
-                }
-                tiles?.let { tilePage(this, o, it) }
-                // A restored tile draft owns its input before its capacity has loaded.
-                val inline = tiles?.inline
-                return result.page(editorsReady = inline != null && inline.capacityReady &&
-                    (inline.capacity?.maximumSeconds ?: 0) >= 1 && inline.durationSubmissionAllowed && inline.enabled)
-            }
-            raw.remove("tile.seconds")
-            canonical.remove("tile.seconds")
+            syncTileDraft(o)
             val warningRow = when {
                 o.batteryOptimizationRestricted -> "restart.battery"
                 o.resumeNotificationBlocked -> "restart.notifications"
@@ -168,9 +170,17 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 restorePosition = true
                 pendingRetentionTarget = null
             }
-            if (restorePosition) {
-                position?.let { host.restoreViewport(sectionRows, it[0], it[1]) }
-                restorePosition = false
+            if (restorePosition) position?.let { saved ->
+                val afterTiles = saved[0] >= sectionRows.indexOf("tiles.title")
+                val t = tiles
+                val inline = t?.inline
+                // Stored options and the restored editor both contribute to a trailing section's top.
+                val tileListReady = t == null || t.options != null || t.failure != null
+                val creationPending = child && target == null && o.quickTileEditorState.deleting == null
+                if (!afterTiles || (tileListReady && !creationPending && (inline == null || tileGeometryReady(inline)))) {
+                    host.restoreViewport(sectionRows, saved[0], saved[1])
+                    restorePosition = false
+                }
             }
             if (o.batteryOptimizationRestricted) button("restart.battery", activity.getString(R.string.background_use_restricted),
                 activity.getString(R.string.background_review)) { o.reviewBattery(session) }
@@ -182,11 +192,11 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             }
             text("theme", activity.getString(R.string.native_theme_title), heading = true)
             for (mode in AppThemeMode.entries) choice("option.theme.$mode", activity.getString(settingsThemeLabel(mode)),
-                mode == value.themeMode, editable) { o.themeChanged(session, mode) }
+                mode == value.themeMode, editable) { if (o.featureInputReady(session)) o.themeChanged(session, mode) }
             text("choice.mode", activity.getString(R.string.retention_mode_title), heading = true)
             for (mode in listOf(RetentionMode.TIME, RetentionMode.SIZE)) {
                 choice("option.mode.$mode", activity.getString(settingsRetentionLabel(mode)),
-                    mode == value.retentionMode, editable) { o.retentionModeChanged(session, mode) }
+                    mode == value.retentionMode, editable) { if (o.featureInputReady(session)) o.retentionModeChanged(session, mode) }
             }
             val d = o.state.displayed
             val e = o.errors
@@ -220,8 +230,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             toggle("flac", activity.getString(R.string.output_compression), flac, editable && (flac || value.sampleFormat == PcmSampleFormat.PCM_16)) {
                 o.outputCompressionChanged(session, it)
             }
-            if (flac) choices(this, "level", activity.getString(R.string.compression_level), value.flacCompression, (0..8).toList(),
-                Int::toString, editable) { o.compressionLevelChanged(session, it) }
+            publishCompression(this, o)
             val config = decodeSilenceGate(value.silenceGate)
             val revision = o.state.editRevision
             toggle("silence", activity.getString(R.string.silence_title), config.enabled, editable) {
@@ -270,19 +279,42 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                     }
                 }
                 val clearanceText = editorText("clearance", config.clearanceDb.toString())
-                val clearanceError = if ((clearanceText.toFloatOrNull() ?: Float.NaN) !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) {
-                    "Enter a clearance from $SILENCE_MIN_CLEARANCE_DB to $SILENCE_MAX_CLEARANCE_DB dB."
-                } else null
-                edit("clearance", "Clearance (dB)", clearanceText, editable && !o.calibration.running, clearanceError) {
-                    val db = it.toFloatOrNull()
-                    val valid = db != null && db in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB
-                    remember("clearance", it, if (valid) db.toString() else config.clearanceDb.toString())
-                    if (db != null && valid) {
-                        val points = histogram?.let { sampledSilenceCurve(it.peaks, model.maximumHz, db) } ?: config.points
-                        o.silenceChanged(session, config, revision, config.copy(clearanceDb = db, points = points))
-                    }
+                val fit = clearanceSession?.takeIf { it.activation === session && it.revision == revision && it.config == config }
+                    ?: FitSession(session, revision, config).also { clearanceSession = it }
+                fun acceptsFit() = clearanceSession === fit && o.featureInputReady(session) && !o.calibration.running &&
+                    o.state.editRevision == fit.revision && decodeSilenceGate(o.snapshot.silenceGate) == fit.config
+                fun setFit(db: Float) {
+                    if (db !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB || !acceptsFit()) return
+                    val previous = fit.config
+                    val revisionBefore = fit.revision
+                    val points = histogram?.let { sampledSilenceCurve(it.peaks, model.maximumHz, db) } ?: previous.points
+                    val next = previous.copy(clearanceDb = db, points = points)
+                    // SettingsDraftController.edited increments once, then publishes synchronously.
+                    // Claim just that revision so a reentrant bind can keep this pointer.
+                    fit.config = next
+                    fit.revision = revisionBefore + 1
+                    o.silenceChanged(session, previous, revisionBefore, next)
+                    if (o.state.editRevision == fit.revision && decodeSilenceGate(o.snapshot.silenceGate) == next) {
+                        forgetEditor("clearance")
+                    } else if (clearanceSession === fit) clearanceSession = null
                 }
-                clearanceError?.let { text("clearance.error", it) }
+                interactive(NativeItem("clearance.fit", activity.getString(R.string.silence_fit_description),
+                    config.clearanceDb.toString(), "settings-clearance", enabled = editable && !sampling.running, clearanceSession = fit)) {
+                    it.toFloatOrNull()?.let(::setFit)
+                }
+                // Preserve text and selection restored from the earlier numeric editor.
+                if (raw.containsKey("clearance")) {
+                    val error = if ((clearanceText.toFloatOrNull() ?: Float.NaN) in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) null
+                        else "Enter a clearance from $SILENCE_MIN_CLEARANCE_DB to $SILENCE_MAX_CLEARANCE_DB dB."
+                    edit("clearance", "Clearance (dB)", clearanceText, editable && !sampling.running, error) { input ->
+                        if (acceptsFit()) {
+                            val db = input.toFloatOrNull()
+                            if (db != null && db in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) setFit(db)
+                            else remember("clearance", input, fit.config.clearanceDb.toString())
+                        }
+                    }
+                    error?.let { text("clearance.error", it) }
+                }
                 if (sampling.running) text("calibration.elapsed", activity.getString(R.string.silence_sampling),
                     formatSavedRecordingDuration(activity, sampling.elapsedMillis))
                 else if (!allowed && editable) text("calibration.unavailable", activity.getString(R.string.silence_apply_input_first))
@@ -298,7 +330,24 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 val durationError = if (raw.containsKey("quick.duration") && (durationText.toIntOrNull() ?: 0) !in 1..max) {
                     "Enter a duration from 1 to $max seconds."
                 } else null
-                edit("quick.duration", "Duration in seconds (1–$max)", durationText, editable, durationError) {
+                val readOwner = { o.notificationEditRevision()?.takeIf {
+                    active && !closed && host.isCurrentRoute && owner === o &&
+                        o.state.activation === session && o.quickTileEditorState.deleting == null
+                } }
+                val model = NativeSettingsDurationModel(o.notificationDurationInteraction,
+                    value.quickSaveSeconds, max, o.state.editRevision, readOwner,
+                    change = { seconds ->
+                        if (readOwner() == null) null else {
+                            o.notificationSecondsChanged(seconds)
+                            forgetEditor("quick.duration")
+                            readOwner()?.let { NotificationDurationCommit(o.snapshot.quickSaveSeconds, it) }
+                        }
+                    }, interactionChanged = o::childInteractionChanged)
+                interactive(NativeItem("quick.duration", activity.getString(R.string.range_export_duration),
+                    durationText, "settings-duration", editable, validationError = durationError,
+                    settingsDuration = model)) {
+                    // Older publishers used a raw-string action. Keep its draft repair/restore contract.
+                    if (readOwner() == null || model.interaction.pending) return@interactive
                     val seconds = it.toIntOrNull()
                     remember("quick.duration", it, if (seconds != null && seconds in 1..max) seconds.toString() else o.snapshot.quickSaveSeconds.toString())
                     if (seconds != null && seconds in 1..max && o.notificationEditRevision() != null) {
@@ -321,14 +370,10 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             text("tiles.title", activity.getString(R.string.tiles_ui_title), heading = true)
             tiles?.let { tilePage(this, o, it) }
             text("storage.title", activity.getString(R.string.storage_settings_title), heading = true)
-            text("directory", "Recording directory", o.exportPathText)
-            button("directory.choose", activity.getString(R.string.choose_folder), enabled = editable) { o.chooseDirectory(session) }
-            button("directory.default", activity.getString(R.string.default_folder), enabled = editable && value.exportDirectoryUri != null) {
-                o.useDefaultDirectory(session)
-            }
-            button("directory.move", activity.getString(R.string.move_recordings), enabled = o.canMove && !o.settingsCommitBlocked) {
-                o.moveExistingRecordings(session)
-            }
+            storageDirectory(activity, o.exportPathText, value.exportDirectoryUri != null, editable,
+                canMove = o.canMove && !o.settingsCommitBlocked,
+                onDefault = { o.useDefaultDirectory(session) }, onChoose = { o.chooseDirectory(session) },
+                onMove = { o.moveExistingRecordings(session) })
             if (supportsAllFilesAccess()) button("access.files", activity.getString(R.string.all_files_access_settings), if (o.allFilesAllowed) activity.getString(R.string.onboarding_allowed) else activity.getString(R.string.state_off)) {
                 o.reviewAllFilesAccess(session)
             }
@@ -338,6 +383,30 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 }
         }
         return result.page(editorsReady = !o.state.persisting && o.quickTileEditorState.deleting == null)
+            .copy(settingsCreationReveal = creationReveal)
+    }
+
+    private fun currentPosition() = if (restorePosition) position else host.viewportPosition(sectionRows) ?: position
+
+    private fun tileGeometryReady(inline: NativeQuickTileInlineOwner) =
+        inline.capacity != null || inline.message != null || !inline.durationSubmissionAllowed
+
+    private fun syncTileDraft(o: NativeSettingsOwner) {
+        val target = o.quickTileEditorState.target
+        if (tileDraft !== target || !o.quickTileEditorState.editorOpen) {
+            // A restored raw value belongs to the first restored target. A later opening starts fresh.
+            if (tileDraft != null || target == null) forgetEditor("tile.seconds")
+            tileDraft = target
+        }
+        if (creationReveal?.target !== target) {
+            creationReveal?.cancel()
+            creationReveal = null
+        }
+    }
+
+    private fun forgetEditor(id: String) {
+        raw.remove(id)
+        canonical.remove(id)
     }
 
     private fun remember(id: String, text: String, model: String) {
@@ -350,6 +419,46 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         raw.remove(id)
         canonical.remove(id)
         return model
+    }
+
+    private class CompressionPublication(state: SettingsDraftPresentation, val enabled: Boolean) {
+        val id = "compression.level.${UUID.randomUUID()}"
+        val activation = state.activation
+        private val outputRevision = state.outputSelectionRevision
+        var revision = state.editRevision
+        var level = state.displayed.snapshot.flacCompression
+
+        fun matches(state: SettingsDraftPresentation) = state.activation === activation &&
+            state.outputSelectionRevision == outputRevision && state.editRevision == revision &&
+            state.displayed.snapshot.flacCompression == level
+    }
+
+    private fun publishCompression(form: NativeFormEntries, o: NativeSettingsOwner) {
+        val state = o.state
+        val value = state.displayed.snapshot
+        if (value.format != ExportFormat.FLAC) {
+            compression = null
+            return
+        }
+        val editable = !state.persisting && value.sampleFormat == PcmSampleFormat.PCM_16
+        val publication = compression?.takeIf { it.enabled == editable && it.matches(state) }
+            ?: CompressionPublication(state, editable).also { compression = it }
+        val shown = value.flacCompression.takeIf(::validFlacCompression) ?: DEFAULT_FLAC_COMPRESSION
+        form.interactive(NativeItem(publication.id, activity.getString(R.string.compression_level),
+            shown.toString(), "compression-slider", enabled = editable, editorRestoreKey = publication.id)) { raw ->
+            val level = raw.toIntOrNull() ?: return@interactive
+            if (!validFlacCompression(level) || raw != level.toString()) return@interactive
+            val live = o.state
+            val snapshot = live.displayed.snapshot
+            if (compression !== publication || !publication.matches(live) ||
+                !o.featureInputReady(publication.activation) || !active || closed || !host.isCurrentRoute ||
+                o.quickTileEditorState.deleting != null || snapshot.format != ExportFormat.FLAC ||
+                snapshot.sampleFormat != PcmSampleFormat.PCM_16 || snapshot.flacCompression == level) return@interactive
+            // edited() increments once and can synchronously republish before this call returns.
+            publication.revision = live.editRevision + 1
+            publication.level = level
+            o.compressionLevelChanged(publication.activation, level)
+        }
     }
 
     private fun notificationLimit(value: SettingsSnapshot): Int =
@@ -399,24 +508,55 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                     delete to { t.confirmDelete(deleting, sheetReady = true) },
                 ), dismissId = cancel.id, destructiveId = delete.id)
         }
-        when {
-            inline != null -> {
-                for (slot in ReverbService.BufferSlot.entries) toggle("tile.buffer.$slot",
-                    bufferLabel(slot), inline.target.buffer == slot, inline.enabled) { inline.selectBuffer(slot) }
-                val field = settingsTileDurationField(inline.durationSubmissionAllowed, inline.capacity?.maximumSeconds,
-                    inline.message, inline.target.seconds)
-                val maximum = field.maximum
-                field.status?.let { text("tile.capacity.status", activity.getString(it)) }
-                if (field.reduceDuration) text("tile.capacity.reduce",
-                    activity.getString(R.string.tiles_ui_reduce_duration, formatDurationInput(inline.target.seconds)))
-                val secondsText = editorText("tile.seconds", inline.target.seconds.toString())
-                val shownSeconds = secondsText.toIntOrNull()
-                val tileError = if (maximum != null && raw.containsKey("tile.seconds") && (shownSeconds == null || shownSeconds !in 1..maximum ||
-                        shownSeconds != quickTileRepresentableSeconds(shownSeconds))) {
-                    activity.getString(R.string.tile_duration_invalid)
-                } else null
-                if (maximum != null) edit("tile.seconds", "Duration in seconds (1–$maximum)", secondsText,
-                    inline.enabled && inline.capacityReady, tileError) {
+        val entries = t.options
+        val rowEnabled = t.interactive && !t.editorState.editorOpen && t.failure == null
+        for (option in entries.orEmpty()) {
+            val id = "${option.slot}.${option.revision}"
+            val added = quickSaveTileAddedState(option, t.observations)
+            val status = when (added) {
+                QuickSaveTileAddedState.ADDED -> R.string.tiles_ui_added
+                QuickSaveTileAddedState.NOT_ADDED -> R.string.tiles_ui_not_added
+                QuickSaveTileAddedState.UNKNOWN -> R.string.tile_state_unavailable
+            }
+            val duration = activity.getString(R.string.duration_seconds, option.seconds)
+            text("tile.$id", activity.getString(R.string.tile_slot_label, option.slot + 1),
+                "${bufferLabel(option.buffer)} · $duration · ${activity.getString(status)}")
+            if (added != QuickSaveTileAddedState.ADDED) {
+                val label = if (added == QuickSaveTileAddedState.NOT_ADDED) R.string.tiles_ui_add else R.string.tiles_ui_setup
+                button("tile.pin.$id", activity.getString(label), enabled = rowEnabled) { t.add(option) }
+            }
+            button("tile.delete.$id", activity.getString(R.string.tiles_ui_delete), enabled = rowEnabled) { t.requestDelete(option) }
+        }
+        if (entries == null && t.failure == null) text("tile.loading", activity.getString(R.string.tiles_ui_loading))
+        if (inline != null) {
+            for (slot in ReverbService.BufferSlot.entries) toggle("tile.buffer.$slot",
+                bufferLabel(slot), inline.target.buffer == slot, inline.enabled) { inline.selectBuffer(slot) }
+            val field = settingsTileDurationField(inline.durationSubmissionAllowed, inline.capacity?.maximumSeconds,
+                inline.message, inline.target.seconds)
+            val maximum = field.maximum
+            field.status?.let { text("tile.capacity.status", activity.getString(it)) }
+            val secondsText = editorText("tile.seconds", inline.target.seconds.toString())
+            val shownSeconds = secondsText.toIntOrNull()
+            val tileError = if (maximum != null && raw.containsKey("tile.seconds") && (shownSeconds == null || shownSeconds !in 1..maximum ||
+                    shownSeconds != quickTileRepresentableSeconds(shownSeconds))) {
+                activity.getString(R.string.tile_duration_invalid)
+            } else null
+            if (maximum != null) {
+                val readOwner = { inline.wheelOwner(maximum)?.takeIf {
+                    active && !closed && host.isCurrentRoute && t.inline === inline &&
+                        t.editorState.deleting == null
+                } }
+                val model = NativeSettingsDurationModel(inline.durationInteraction,
+                    inline.target.seconds, maximum, inline.target.wheelOwner(inline.renderedRevision),
+                    readOwner, change = { seconds ->
+                        if (readOwner() == null) null else inline.changeSeconds(seconds, maximum)?.also {
+                            forgetEditor("tile.seconds")
+                        }
+                    }, interactionChanged = inline::interactionChanged, step = ::quickTileStepSeconds)
+                interactive(NativeItem("tile.seconds", activity.getString(R.string.range_export_duration),
+                    secondsText, "settings-duration", inline.enabled && inline.capacityReady,
+                    validationError = tileError, settingsDuration = model)) {
+                    if (readOwner() == null || model.interaction.pending) return@interactive
                     val seconds = it.toIntOrNull()
                     val valid = seconds != null && seconds in 1..maximum && seconds == quickTileRepresentableSeconds(seconds)
                     remember("tile.seconds", it, if (valid) seconds.toString() else inline.target.seconds.toString())
@@ -425,39 +565,44 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                         inline.interactionChanged()
                     }
                 }
-                tileError?.let { text("tile.seconds.error", it) }
-                inline.message?.let { text("tile.message", it) }
-                button("tile.save", activity.getString(if (inline.shortened == null) R.string.tiles_ui_save else R.string.tiles_ui_save_anyway),
-                    enabled = inline.saveEnabled && shownSeconds == inline.target.seconds, click = inline::save)
-                button("tile.cancel", activity.getString(R.string.common_cancel), enabled = !inline.target.busy, click = inline::dismiss)
             }
-            else -> {
-                val entries = t.options
-                if (t.failure != null || t.observationFailure != null) button("tile.retry", "${activity.getString(R.string.tile_state_unavailable)} ${activity.getString(R.string.tiles_ui_retry)}", click = t::retry)
-                if (entries == null) text("tile.loading", activity.getString(R.string.tiles_ui_loading))
-                for (option in entries.orEmpty()) {
-                    val id = "${option.slot}.${option.revision}"
-                    val added = quickSaveTileAddedState(option, t.observations)
-                    val status = when (added) {
-                        QuickSaveTileAddedState.ADDED -> R.string.tiles_ui_added
-                        QuickSaveTileAddedState.NOT_ADDED -> R.string.tiles_ui_not_added
-                        QuickSaveTileAddedState.UNKNOWN -> R.string.tile_state_unavailable
+            if (field.reduceDuration) text("tile.capacity.reduce",
+                activity.getString(R.string.tiles_ui_reduce_duration, formatDurationInput(inline.target.seconds)))
+            tileError?.let { text("tile.seconds.error", it) }
+            inline.message?.let { text("tile.message", it) }
+            button("tile.save", activity.getString(if (inline.shortened == null) R.string.tiles_ui_save else R.string.tiles_ui_save_anyway),
+                enabled = inline.saveEnabled && shownSeconds == inline.target.seconds) {
+                if (t.inline === inline && inline.saveEnabled &&
+                    editorText("tile.seconds", inline.target.seconds.toString()).toIntOrNull() == inline.target.seconds) inline.save()
+            }
+            button("tile.cancel", activity.getString(R.string.common_cancel), enabled = !inline.target.busy) {
+                if (t.inline === inline && o.featureInputReady() && t.editorState.deleting == null) inline.dismiss()
+            }
+        } else if (entries != null && entries.size < QUICK_SAVE_TILE_COUNT && t.failure == null) {
+            button("tile.create", activity.getString(R.string.tiles_ui_create),
+                enabled = rowEnabled && o.tileCapacityDraftReady()) {
+                if (!t.editorState.editorOpen && t.options?.size?.let { it < QUICK_SAVE_TILE_COUNT } == true) {
+                    t.openCreation()
+                    t.inline?.let { opened ->
+                        creationReveal = NativeSettingsCreationReveal(opened.target, ready = {
+                            tileGeometryReady(opened)
+                        }) {
+                            active && !closed && host.isCurrentRoute && t.inline === opened &&
+                                t.editorState.target === opened.target && t.editorState.deleting == null
+                        }
                     }
-                    val duration = activity.getString(R.string.duration_seconds, option.seconds)
-                    text("tile.$id", activity.getString(R.string.tile_slot_label, option.slot + 1),
-                        "${bufferLabel(option.buffer)} · $duration · ${activity.getString(status)}")
-                    button("tile.pin.$id", activity.getString(R.string.tiles_ui_add),
-                        enabled = t.interactive && added != QuickSaveTileAddedState.ADDED) { t.add(option) }
-                    button("tile.delete.$id", activity.getString(R.string.tiles_ui_delete), enabled = t.interactive) { t.requestDelete(option) }
                 }
-                button("tile.create", activity.getString(R.string.tiles_ui_create), enabled = entries != null && entries.size < QUICK_SAVE_TILE_COUNT &&
-                    t.interactive && o.tileCapacityDraftReady(), click = t::openCreation)
             }
+        }
+        if (!t.inputs.durationSubmissionAllowed) text("tile.apply", activity.getString(R.string.tiles_ui_apply_first))
+        (t.failure ?: t.observationFailure)?.let { failure ->
+            text("tile.failure", failure)
+            button("tile.retry", activity.getString(R.string.tiles_ui_retry), enabled = t.interactive, click = t::retry)
         }
     }
 
     override fun action(id: String, value: String) {
-        if (!active) return
+        if (!active || closed || !host.isCurrentRoute) return
         invalidBack.reset()
         invalidBackHint = false
         form?.action(id, value)
@@ -477,7 +622,8 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         val o = owner ?: return false
         handlingBack = true
         try {
-            if (o.quickTileEditorState.editorOpen || o.calibration.running || o.state.persisting) o.navigateBack(o.state.activation)
+            if (o.quickTileEditorState.editorOpen || o.calibration.running || o.state.persisting ||
+                o.notificationDurationInteraction.pending) o.navigateBack(o.state.activation)
             else if (!o.state.hasUnsavedChanges && invalidEditors(o) &&
                 !invalidBack.confirm(android.os.SystemClock.uptimeMillis(), o.state.editRevision)) {
                 invalidBackHint = true
@@ -497,11 +643,15 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     }
 
     override fun stop() {
+        clearanceSession = null
+        compression = null
+        creationReveal?.cancel()
+        creationReveal = null
         releaseLoadingFocus()
         owner?.calibration?.takeIf { it.holding }?.cancel()
         invalidBack.reset()
         invalidBackHint = false
-        position = host.viewportPosition(sectionRows) ?: position
+        position = currentPosition()
         restorePosition = position != null
         active = false
         form = null
@@ -509,6 +659,11 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     }
 
     override fun close() {
+        clearanceSession = null
+        compression = null
+        creationReveal?.cancel()
+        creationReveal = null
+        form = null
         releaseLoadingFocus()
         closed = true
         picker?.unregister()
@@ -549,4 +704,14 @@ internal fun settingsTileDurationField(allowed: Boolean, capacity: Int?, error: 
     if (capacity < 1) return SettingsTileDurationField(null, R.string.tiles_ui_unavailable, false)
     val maximum = quickTileRepresentableSeconds(capacity)
     return SettingsTileDurationField(maximum, null, seconds > maximum)
+}
+
+internal fun NativeFormEntries.storageDirectory(
+    context: android.content.Context, path: String, custom: Boolean, editable: Boolean, canMove: Boolean,
+    onDefault: () -> Unit, onChoose: () -> Unit, onMove: () -> Unit,
+) {
+    text("directory", path)
+    if (custom) button("directory.default", context.getString(R.string.default_folder), enabled = editable, click = onDefault)
+    button("directory.choose", context.getString(R.string.choose_folder), enabled = editable, click = onChoose)
+    button("directory.move", context.getString(R.string.move_recordings), enabled = canMove, click = onMove)
 }

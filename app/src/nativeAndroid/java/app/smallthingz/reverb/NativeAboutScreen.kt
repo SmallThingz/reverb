@@ -49,6 +49,8 @@ internal class NativeAboutScreen(
         NativeItem("nav:back", activity.getString(R.string.close)),
     ))
 
+    fun mountedCloseControl(): View? = dialog?.takeIf { it.isShowing }?.findViewById(R.id.about_handle)
+
     private fun newDialog(theme: Int): ComponentDialog {
         ReverbAndroidRuntime.ensureLoaded()
         return createDialog(activity, theme,
