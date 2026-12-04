@@ -10,6 +10,7 @@ import app.smallthingz.reverb.NativeLibraryScreen
 import app.smallthingz.reverb.NativeScreenHost
 import app.smallthingz.reverb.PendingSave
 import app.smallthingz.reverb.R
+import app.smallthingz.reverb.grantDeclaredReceiverPermission
 import app.smallthingz.reverb.SavePhase
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -46,6 +47,7 @@ class PendingSaveProgressTest {
 
     @Before fun openLibrary() {
         owner.visible().windowFocusChanged(true)
+        grantDeclaredReceiverPermission(activity)
         screen.start()
         main.idle()
     }

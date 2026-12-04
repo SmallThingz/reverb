@@ -1,7 +1,11 @@
 package app.smallthingz.reverb
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.PermissionInfo
+import android.os.Build
 import android.os.Looper
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -13,11 +17,31 @@ import org.junit.Assert.*
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 
+// Before API 33 AndroidX protects non-exported receivers with the app's signature
+// permission. Robolectric can parse the declaration without granting it at install.
+internal fun grantDeclaredReceiverPermission(activity: Activity) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+    val app = activity.application
+    assertEquals(app.packageName, activity.packageName)
+    val permission = "${activity.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+    val pm = activity.packageManager
+    val declared = pm.getPermissionInfo(permission, 0)
+    assertEquals(activity.packageName, declared.packageName)
+    assertEquals(PermissionInfo.PROTECTION_SIGNATURE, declared.protectionLevel and PermissionInfo.PROTECTION_MASK_BASE)
+    val requested = pm.getPackageInfo(activity.packageName, PackageManager.GET_PERMISSIONS).requestedPermissions
+    assertTrue("Manifest must request $permission", permission in requested.orEmpty())
+    if (activity.checkSelfPermission(permission) == PackageManager.PERMISSION_DENIED) {
+        shadowOf(app).grantPermissions(permission)
+    }
+    assertEquals(PackageManager.PERMISSION_GRANTED, activity.checkSelfPermission(permission))
+}
+
 internal class LibraryScreenFixture(
     rowIo: CoroutineDispatcher = Dispatchers.IO,
     describeLocation: (Context, RecordingEntity) -> String = ::describeRecordingLocation,
 ) : AutoCloseable {
     val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+    init { grantDeclaredReceiverPermission(owner.get()) }
     private val main = shadowOf(Looper.getMainLooper())
     fun idle() { main.idle() }
     val a = recording("A")

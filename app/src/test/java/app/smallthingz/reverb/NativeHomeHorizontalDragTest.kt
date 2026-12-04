@@ -15,7 +15,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
 class NativeHomeHorizontalDragTest {
-    private val context: Context = RuntimeEnvironment.getApplication<Application>()
+    private val context: Context = RuntimeEnvironment.getApplication()
     private val blob = NativeMeasuredBlob(context).apply { layout(0, 0, 400, 200) }
     private val input = NativeMotionEvents(blob::dispatchTouchEvent)
     private val seek = mutableListOf<Float>()

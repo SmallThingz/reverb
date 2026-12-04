@@ -34,7 +34,7 @@ class ReverbToolbarIconsTest {
     }
 
     @Test fun centeredArtKeepsButtonSemanticsAndRebindingRestoresVisibleLabels() {
-        val button = Button(context)
+        val button = Button(context).apply { isAllCaps = false }
         val ink = Color.CYAN
         val freshInk = Color.YELLOW
         var clicks = 0
@@ -112,7 +112,7 @@ class ReverbToolbarIconsTest {
     }
 
     @Test fun incidentHistoryChangesGlyphAndOutlineWithoutChangingButtonSemantics() {
-        val button = Button(context)
+        val button = Button(context).apply { isAllCaps = false }
         button.text = "Incidents"
         button.setTextColor(Color.WHITE)
         var clicks = 0

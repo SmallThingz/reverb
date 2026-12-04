@@ -63,6 +63,15 @@ class NativeLibraryPlaybackObservationTest {
         assertFalse(reason, RecordingPlayback.hasPendingStart())
     }
 
+    private fun mountedCatalog(screen: NativeLibraryScreen): List<NativeItem> {
+        // This host only counts invalidations. The Android viewport would request
+        // its visible slots again after the authoritative list grows.
+        val window = checkNotNull(screen.page().libraryWindow)
+        assertTrue(window.slots.isNotEmpty())
+        window.request(window.revision, 0, window.slots.size)
+        return screen.page().items
+    }
+
     @Before fun attach() { RecordingPlayback.attach(service) }
 
     @After fun close() {
@@ -122,7 +131,7 @@ class NativeLibraryPlaybackObservationTest {
                 val current = requireNotNull(next.recording)
                 gate.complete(listOf(current))
                 main.idle()
-                val items = late.page().items
+                val items = mountedCatalog(late)
                 assertEquals(current.displayName, items.single { it.kind == "library-recording" }.label)
                 assertFalse("Superseded opening transport: $next", items.any { it.kind == "library-range" })
                 assertEquals(next, RecordingPlayback.state.value)
@@ -144,7 +153,7 @@ class NativeLibraryPlaybackObservationTest {
             requireNotNull(cheap.libraryWindow).onUserScroll()
             gate.complete(listOf(a, b))
             main.idle()
-            val items = late.page().items
+            val items = mountedCatalog(late)
             assertEquals(setOf(a.displayName, b.displayName), items.filter { it.kind == "library-recording" }
                 .mapTo(mutableSetOf()) { it.label })
             assertFalse(items.any { it.kind == "library-range" })

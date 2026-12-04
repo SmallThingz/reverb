@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
+import org.junit.Before
 import org.junit.After
 import org.robolectric.Shadows.shadowOf
 import androidx.activity.ComponentActivity
@@ -36,6 +37,14 @@ class NativeLibraryRecordingPageTest {
         failure?.let { throw it }
         catalog
     })
+
+    @Before fun readyEmptySaveJournal() {
+        // These catalogs have no saving or recovering jobs. Establish both journal
+        // inputs before start() subscribes and decides whether to retry recovery.
+        DurableSaveJobs.reconcileAuthoritativeJobs(emptySet())
+        DurableSaveJobs.recovered()
+        assertTrue(DurableSaveJobs.state.value.isEmpty())
+    }
 
     @After fun close() = screen.close()
     private val records = (1..85).map { n ->
@@ -213,9 +222,10 @@ class NativeLibraryRecordingPageTest {
         assertEquals(6, menu.actions.size)
         assertEquals(expected.toSet(), menu.actions.map { it.id }.toSet())
         assertEquals(host.activity.getString(R.string.rename_recording), menu.actions.single { it.id == live.id + ".rename" }.label)
-        assertFalse(menu.actions.any { it.id == menu.dismissId })
-        assertFalse(opened.items.any { it.id in expected || it.id == menu.dismissId })
-        screen.action(menu.dismissId, "")
+        val dismissId = requireNotNull(menu.dismissId) { "Recording menu must supply a dismiss action" }
+        assertFalse(menu.actions.any { it.id == dismissId })
+        assertFalse(opened.items.any { it.id in expected || it.id == dismissId })
+        screen.action(dismissId, "")
         assertNull(screen.page().anchoredMenu)
         screen.action(live.id, "select")
         assertEquals("library-recording-selected", screen.page().items.single { it.id == live.id }.kind)

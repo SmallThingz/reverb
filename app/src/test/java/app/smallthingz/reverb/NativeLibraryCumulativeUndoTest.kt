@@ -70,7 +70,11 @@ class NativeLibraryCumulativeUndoTest {
                 CompletableDeferred(RecordingDeletionBatchResult(reportedOutcomes ?: List(targets.size) { true }, false))
             })
 
-        init { screen.start(); main.idle() }
+        init {
+            grantDeclaredReceiverPermission(owner.get())
+            screen.start()
+            main.idle()
+        }
         fun items() = screen.page().items
         fun undo() = items().single { it.id.endsWith(".undo") }.id
         fun advance(ms: Long) = main.idleFor(Duration.ofMillis(ms))

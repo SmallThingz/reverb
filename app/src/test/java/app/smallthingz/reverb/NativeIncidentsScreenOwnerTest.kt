@@ -70,13 +70,19 @@ internal class NativeIncidentsOwnerFixture(
         override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission")
     }
 
-    fun open(saved: Bundle? = null) {
+    fun open(saved: Bundle? = null, sampleEntry: Boolean = false) {
         check(!closed && mounted == null)
+        if (sampleEntry && !window.motion.moving) {
+            // Home already observes the activity history. Deliver that read and the initial
+            // decor traversal before starting the animation whose frames the test owns.
+            history.states
+            idle()
+        }
         window.open("incidents")
         mounted = NativeIncidentsScreen(host, history)
         saved?.let(screen::restoreState)
         screen.start()
-        idle()
+        if (!sampleEntry) idle()
         screen.page()
     }
 
@@ -119,7 +125,7 @@ internal class NativeIncidentsOwnerFixture(
 class NativeIncidentsScreenOwnerTest {
     @Test fun closeDuringEntryAndReopenDuringExitPreserveTheDeliveredPose() = NativeIncidentsOwnerFixture().use { f ->
         val motion = f.window
-        f.open()
+        f.open(sampleEntry = true)
         motion.frame(.5f)
         val opening = motion.pose
         assertTrue(opening > 0f && opening < 1f)
@@ -128,7 +134,7 @@ class NativeIncidentsScreenOwnerTest {
         motion.frame(.4f)
         val closing = motion.pose
         assertTrue(closing > 0f && closing < opening)
-        f.open()
+        f.open(sampleEntry = true)
         assertEquals(closing, motion.pose, .0001f)
         motion.settle()
         assertEquals("incidents", motion.routes.current)
@@ -144,7 +150,7 @@ class NativeIncidentsScreenOwnerTest {
 
     @Test fun cancelledBackDuringEntryAndInterruptedReturnUseTheDeliveredPose() = NativeIncidentsOwnerFixture().use { f ->
         val host = f.window
-        f.open()
+        f.open(sampleEntry = true)
         assertTrue(f.screen.previewsRouteBack)
         host.frame(.6f)
         val opening = host.pose

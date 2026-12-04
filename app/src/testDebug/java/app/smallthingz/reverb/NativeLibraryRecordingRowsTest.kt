@@ -6,6 +6,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.RippleDrawable
+import android.os.Looper
+import java.time.Duration
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import android.widget.FrameLayout
 import org.robolectric.Robolectric
@@ -50,8 +53,12 @@ class NativeLibraryRecordingRowsTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun retainedRippleRecolorsTheSameMaskWithoutRevivingRetiredActions() {
         val rows = NativeLibraryRecordingRows()
-        val button = Button(activity)
-        activity.setContentView(button)
+        val button = Button(activity).apply { isFocusableInTouchMode = true }
+        val root = FrameLayout(activity)
+        root.addView(button, FrameLayout.LayoutParams(64, 64))
+        activity.setContentView(root)
+        controller.visible().windowFocusChanged(true)
+        assertTrue(button.requestFocus())
         val events = mutableListOf<String>()
         fun bind(id: String, color: Int) = rows.bind(button, id, false, "Select recording", color) { key, _ ->
             events.add(key)
@@ -62,11 +69,16 @@ class NativeLibraryRecordingRowsTest {
         assertNotNull(mask)
         fun focusedPixel(): Int {
             ripple.setBounds(0, 0, 64, 64)
-            ripple.state = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_focused)
-            ripple.jumpToCurrentState()
+            assertTrue(button.isFocused)
+            assertTrue(android.R.attr.state_focused in ripple.state)
             val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
             return try {
-                ripple.draw(Canvas(bitmap))
+                val canvas = Canvas(bitmap)
+                // The patterned drawable starts its focus animator on its first draw.
+                ripple.draw(canvas)
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+                bitmap.eraseColor(Color.TRANSPARENT)
+                ripple.draw(canvas)
                 bitmap.getPixel(32, 32)
             } finally { bitmap.recycle() }
         }
@@ -78,6 +90,12 @@ class NativeLibraryRecordingRowsTest {
         assertSame(mask, ripple.findDrawableByLayerId(android.R.id.mask))
         val blue = focusedPixel()
         assertTrue("Expected blue focused ripple", Color.blue(blue) > Color.red(blue))
+        button.isPressed = true
+        bind("original", Color.BLUE)
+        assertSame(ripple, button.background)
+        assertTrue(button.isPressed)
+        assertTrue(android.R.attr.state_pressed in ripple.state)
+        button.isPressed = false
         bind("replacement", Color.BLUE)
         assertNotSame(ripple, button.background)
         assertFalse(checkNotNull(oldDelegate).performAccessibilityAction(button, AccessibilityNodeInfo.ACTION_SELECT, null))
