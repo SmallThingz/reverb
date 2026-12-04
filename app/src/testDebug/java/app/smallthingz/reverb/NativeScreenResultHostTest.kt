@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,13 +10,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Bundle
 import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+import androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult
 import androidx.core.app.ActivityOptionsCompat
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.LooperMode
 import java.util.concurrent.TimeUnit
@@ -24,9 +29,15 @@ import java.util.concurrent.TimeUnit
 class NativeScreenResultHostTest {
     private class Registry : ActivityResultRegistry() {
         var lastCode = -1
+        var failNextLaunch = false
         override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
                                      input: I, options: ActivityOptionsCompat?) {
             lastCode = requestCode
+            if (input is IntentSenderRequest) assertTrue(contract is StartIntentSenderForResult)
+            if (failNextLaunch) {
+                failNextLaunch = false
+                throw ActivityNotFoundException("Synthetic consent launch failure")
+            }
         }
     }
 
@@ -35,6 +46,140 @@ class NativeScreenResultHostTest {
     private fun Bundle.mappings(): Map<String, Int> =
         getStringArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_KEYS").orEmpty()
             .zip(getIntegerArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_RCS").orEmpty()).toMap()
+
+    private fun deletionHost(registry: Registry) =
+        NativeScreenResultHost(registry, NativeRouteStack(false, null), null) { error("Consent reached a screen") }
+
+    private fun syntheticConsentRequest(): IntentSenderRequest {
+        val app = RuntimeEnvironment.getApplication()
+        val intent = Intent("test.reverb.SYNTHETIC_CONSENT").setPackage(app.packageName)
+        val pending = PendingIntent.getBroadcast(app, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        return IntentSenderRequest.Builder(pending.intentSender).build()
+    }
+
+    private fun assertConsentState(saved: Bundle, active: Map<String, Int>, parked: Set<String> = emptySet()) {
+        assertEquals(active, saved.mappings())
+        assertEquals(active.keys.toList(), saved.getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS"))
+        assertEquals(parked, requireNotNull(saved.getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).keySet())
+    }
+
+    @Test fun repeatedRawDeletionConsentResultsReturnToBaselineAtSaveAndIdle() {
+        val registry = Registry()
+        val peer = registry.register("unrelated", RequestMultiplePermissions()) {}
+        peer.launch(arrayOf("unrelated-permission"))
+        val baseline = mapOf("unrelated" to registry.lastCode)
+        val sender = syntheticConsentRequest()
+        var deliveries = 0
+        try {
+            deletionHost(registry).use { host ->
+                repeat(32) { index ->
+                    val token = "token-$index"
+                    val outcome = if (index % 2 == 0) Activity.RESULT_CANCELED else Activity.RESULT_OK
+                    host.registerDeletionConsent(token) { result ->
+                        assertEquals(outcome, result.resultCode)
+                        assertEquals(token, result.data?.getStringExtra("marker"))
+                        deliveries++
+                        if (index == 16) {
+                            host.snapshot()
+                            assertConsentState(registry.state(), baseline)
+                        }
+                    }.launch(sender)
+                    val code = registry.lastCode
+                    assertTrue(registry.dispatchResult(code, outcome, Intent().putExtra("marker", token)))
+                    assertEquals(index + 1, deliveries)
+                    if (index == 2) {
+                        // A duplicate raw result can arrive before the posted unregister runs.
+                        registry.dispatchResult(code, Activity.RESULT_OK, Intent("stale-duplicate"))
+                        assertEquals(index + 1, deliveries)
+                    }
+                    if (index % 2 == 0) host.snapshot() else shadowOf(Looper.getMainLooper()).idle()
+                    val saved = registry.state()
+                    assertConsentState(saved, baseline)
+                    assertFalse(registry.dispatchResult(code, outcome, null))
+                    if (index == 0) {
+                        assertConsentState(Registry().apply { onRestoreInstanceState(saved) }.state(), baseline)
+                    }
+                }
+            }
+        } finally {
+            peer.unregister()
+        }
+    }
+
+    @Test fun parkedDeletionConsentReplaysOnceAndCannotConsumeItsSuccessorAfterRecreation() {
+        val sender = syntheticConsentRequest()
+        val first = Registry()
+        val saved = deletionHost(first).use { host ->
+            host.registerDeletionConsent("first") { fail("Retired owner received consent") }.launch(sender)
+            host.snapshot()
+            first.state()
+        }
+        val oldCode = first.lastCode
+        val oldKey = "recording_delete_first"
+        assertConsentState(saved, mapOf(oldKey to oldCode))
+        assertFalse(first.dispatchResult(oldCode, Activity.RESULT_OK, Intent("retired")))
+
+        val restored = Registry().apply { onRestoreInstanceState(saved) }
+        assertTrue(restored.dispatchResult(oldCode, Activity.RESULT_OK, Intent("first-result")))
+        assertConsentState(restored.state(), mapOf(oldKey to oldCode), setOf(oldKey))
+        val received = mutableListOf<String>()
+        val nextKey = "recording_delete_second"
+        val secondSave = deletionHost(restored).use { host ->
+            host.registerDeletionConsent("first") { result ->
+                assertEquals(Activity.RESULT_OK, result.resultCode)
+                assertEquals("first-result", result.data?.action)
+                received += "first"
+                host.registerDeletionConsent("second") { fail("Successor completed before second restore") }.launch(sender)
+            }
+            assertEquals(listOf("first"), received)
+            host.snapshot()
+            assertFalse(restored.dispatchResult(oldCode, Activity.RESULT_CANCELED, null))
+            restored.state().also { assertConsentState(it, mapOf(nextKey to restored.lastCode)) }
+        }
+
+        val nextCode = restored.lastCode
+        val again = Registry().apply { onRestoreInstanceState(secondSave) }
+        deletionHost(again).use { host ->
+            host.registerDeletionConsent("second") { result ->
+                assertEquals(Activity.RESULT_CANCELED, result.resultCode)
+                assertEquals("second-result", result.data?.action)
+                received += "second"
+            }
+            assertFalse(again.dispatchResult(oldCode, Activity.RESULT_OK, Intent("stale-first")))
+            assertTrue(again.dispatchResult(nextCode, Activity.RESULT_CANCELED, Intent("second-result")))
+            host.snapshot()
+            assertFalse(again.dispatchResult(nextCode, Activity.RESULT_OK, null))
+            assertEquals(listOf("first", "second"), received)
+            assertConsentState(again.state(), emptyMap())
+        }
+    }
+
+    @Test fun abandoningFailedDeletionConsentLeavesAnotherTokenRoutable() {
+        val registry = Registry()
+        val sender = syntheticConsentRequest()
+        deletionHost(registry).use { host ->
+            val failed = host.registerDeletionConsent("failed") { fail("Failed launch delivered consent") }
+            registry.failNextLaunch = true
+            assertThrows(ActivityNotFoundException::class.java) { failed.launch(sender) }
+            val failedCode = registry.lastCode
+            host.abandonDeletionConsent("failed")
+            assertConsentState(registry.state(), emptyMap())
+
+            var deliveries = 0
+            host.registerDeletionConsent("live") { result ->
+                assertEquals(Activity.RESULT_OK, result.resultCode)
+                deliveries++
+            }.launch(sender)
+            val liveCode = registry.lastCode
+            host.abandonDeletionConsent("failed")
+            assertFalse(registry.dispatchResult(failedCode, Activity.RESULT_OK, null))
+            assertConsentState(registry.state(), mapOf("recording_delete_live" to liveCode))
+            assertTrue(registry.dispatchResult(liveCode, Activity.RESULT_OK, null))
+            assertEquals(1, deliveries)
+            host.snapshot()
+            assertConsentState(registry.state(), emptyMap())
+        }
+    }
 
     @Test fun completedRawPermissionAndPickerRequestsReleaseTheirRegistryMappings() {
         val registry = Registry()

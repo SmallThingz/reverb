@@ -6,8 +6,10 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import app.smallthingz.reverb.NativeScreenRequests.Caller
@@ -86,33 +88,40 @@ internal class NativeScreenResultHost(
         }
 
     private fun <I, O> register(request: Request, contract: ActivityResultContract<I, O>,
-                                receive: (NativeScreen, Int, O) -> Unit): ActivityResultLauncher<I> {
-        fun deliver(result: O) {
+                                receive: (NativeScreen, Int, O) -> Unit): ActivityResultLauncher<I> =
+        registerOnce(request.key, contract) { result ->
             if (!closed) requests.deliver(request.key, request.kind) { route, code ->
                 receive(owner(route), code, result)
             }
         }
 
+    fun registerDeletionConsent(token: String, receive: (ActivityResult) -> Unit): ActivityResultLauncher<IntentSenderRequest> =
+        registerOnce("recording_delete_$token", ActivityResultContracts.StartIntentSenderForResult(), receive)
+
+    fun abandonDeletionConsent(token: String) = abandon("recording_delete_$token")
+
+    private fun <I, O> registerOnce(key: String, contract: ActivityResultContract<I, O>,
+                                    deliver: (O) -> Unit): ActivityResultLauncher<I> {
         var registering = true
         var replay: (() -> Unit)? = null
-        val launcher = registry.register(request.key, contract) { result ->
+        val launcher = registry.register(key, contract) { result ->
             if (registering) {
                 replay = {
                     // AndroidX 1.13 removes a parked raw result during register(), but leaves
                     // its launch marker. Typed dispatch consumes that marker before callback.
-                    val finished = launchers.remove(request.key)
-                    launchedCode(request.key)?.let { registry.dispatchResult(it, result) }
+                    val finished = launchers.remove(key)
+                    launchedCode(key)?.let { registry.dispatchResult(it, result) }
                     finished?.unregister()
                     deliver(result)
                 }
             } else {
-                val finished = launchers.remove(request.key)
+                val finished = launchers.remove(key)
                 if (finished != null) {
                     // Raw dispatch removes the launch marker only after returning from here.
                     var inCallback = true
                     completed.add {
                         // A screen may synchronously save or close its host during delivery.
-                        if (inCallback) launchedCode(request.key)?.let { registry.dispatchResult(it, result) }
+                        if (inCallback) launchedCode(key)?.let { registry.dispatchResult(it, result) }
                         finished.unregister()
                     }
                     if (completed.size == 1) main.post(unregisterCompleted)
@@ -121,7 +130,7 @@ internal class NativeScreenResultHost(
                 }
             }
         }
-        launchers[request.key] = launcher
+        launchers[key] = launcher
         registering = false
         replay?.invoke()
         return launcher

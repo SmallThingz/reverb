@@ -248,19 +248,19 @@ class MainActivity : ComponentActivity() {
                         deletionConsentToken = request.token
                         try {
                             registerDeletionConsent(request.token)
-                            deletionConsentLauncher?.let { launcher ->
+                            deletionConsentLauncher?.takeIf { deletionConsentToken == request.token }?.let { launcher ->
                                 request.launchAfterStoppingPlayback { sender ->
                                     launcher.launch(IntentSenderRequest.Builder(sender).build())
                                 }
                             }
                         } catch (error: android.content.IntentSender.SendIntentException) {
-                            retireDeletionConsentLauncher()
+                            abandonDeletionConsentLauncher(request.token)
                             RecordingDeletionConsent.finish(this@MainActivity, request.token, false, launchFailed = true, launchFailure = error)
                         } catch (error: ActivityNotFoundException) {
-                            retireDeletionConsentLauncher()
+                            abandonDeletionConsentLauncher(request.token)
                             RecordingDeletionConsent.finish(this@MainActivity, request.token, false, launchFailed = true, launchFailure = error)
                         } catch (error: SecurityException) {
-                            retireDeletionConsentLauncher()
+                            abandonDeletionConsentLauncher(request.token)
                             RecordingDeletionConsent.finish(this@MainActivity, request.token, false, launchFailed = true, launchFailure = error)
                         }
                     }
@@ -440,10 +440,10 @@ class MainActivity : ComponentActivity() {
     private fun registerDeletionConsent(token: String) {
         // The registry key and callback both carry the request token. A process-death or
         // recreation result can never be attached to a newer queued recording.
-        val launcher = activityResultRegistry.register("recording_delete_$token",
-            ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val launcher = resultHost.registerDeletionConsent(token) { result ->
             if (deletionConsentToken == token) {
-                retireDeletionConsentLauncher()
+                deletionConsentToken = null
+                deletionConsentLauncher = null
             }
             @Suppress("DEPRECATION")
             val launchError = result.data?.getSerializableExtra(
@@ -451,13 +451,15 @@ class MainActivity : ComponentActivity() {
             RecordingDeletionConsent.finish(this, token, result.resultCode == RESULT_OK && !closed,
                 launchFailed = launchError != null, launchFailure = launchError)
         }
-        if (deletionConsentToken == token) deletionConsentLauncher = launcher else launcher.unregister()
+        if (deletionConsentToken == token) deletionConsentLauncher = launcher
     }
 
-    private fun retireDeletionConsentLauncher() {
-        deletionConsentToken = null
-        deletionConsentLauncher?.unregister()
-        deletionConsentLauncher = null
+    private fun abandonDeletionConsentLauncher(token: String) {
+        if (deletionConsentToken == token) {
+            deletionConsentToken = null
+            deletionConsentLauncher = null
+        }
+        resultHost.abandonDeletionConsent(token)
     }
 
     @Suppress("DEPRECATION")
@@ -614,7 +616,7 @@ class MainActivity : ComponentActivity() {
         fun release(block: () -> Unit) {
             failure = closePreservingPrimaryFailure(failure, block)
         }
-        release { deletionConsentLauncher?.unregister() }
+        deletionConsentLauncher = null
         if (!isChangingConfigurations) deletionConsentToken?.let { token ->
             release { RecordingDeletionConsent.finish(this, token, false) }
         }
