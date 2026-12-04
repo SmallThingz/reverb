@@ -1,10 +1,17 @@
 """Source-bound checks for frozen selection oracles and QA-only Theme resource aliases."""
-import importlib.util
 import hashlib
-from pathlib import Path
+import importlib.util
+import json
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+
+if __package__:
+    from .export_native_android_strings import FILENAME, export, values_directory
+else:
+    from export_native_android_strings import FILENAME, export, values_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -40,18 +47,63 @@ class SelectionOracleSourceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Frozen oracle input changed: SettingsScreenRenderer.kt"):
                 generator.generate(root, root / "generated")
 
-    def test_qa_aliases_resolve_only_to_library_owned_intrinsic_strings(self):
+    def test_qa_aliases_resolve_to_pinned_component_or_explicit_app_translations(self):
         aliases = ET.parse(ROOT / "app/src/reliability/res/values/theme_oracle_aliases.xml").getroot()
-        expected = {"theme_" + suffix: "@string/native_theme_" + suffix
-                    for suffix in ("title", "system", "light", "dark")}
-        self.assertEqual(expected, {entry.attrib["name"]: entry.text for entry in aliases})
-        self.assertTrue(all(entry.tag == "item" and entry.attrib["type"] == "string" for entry in aliases))
-        resources = list((ROOT / "native-ui/src/main/res").glob("values*/native_theme_strings.xml"))
-        self.assertEqual(15, len(resources))
-        for resource in resources:
-            with self.subTest(resource=resource.parent.name):
-                self.assertEqual({target.removeprefix("@string/") for target in expected.values()},
-                                 {entry.attrib["name"] for entry in ET.parse(resource).getroot()})
+        names = {"theme_" + suffix: "native_theme_" + suffix for suffix in ("title", "system", "light", "dark")}
+        self.assertEqual({a: "@string/" + n for a, n in names.items()},
+                         {entry.attrib["name"]: entry.text for entry in aliases})
+        self.assertTrue(all(entry.tag == "item" and entry.get("type") == "string" for entry in aliases))
+        keys = set(names.values())
+
+        def read_labels(files):
+            result = {}
+            for path in files:
+                for element in ET.parse(path).getroot():
+                    name = element.get("name")
+                    if element.tag == "string" and name in keys:
+                        self.assertNotIn(name, result, str(path))
+                        result[name] = element.text
+            return result
+
+        source = ROOT / "native-components/translations"
+        catalog = {path.parent.name: read_labels([path]) for path in source.glob("*/strings.xml")}
+        # Pin the actual label text and locale coverage, including the sparse System label.
+        encoded = json.dumps(catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual("76d7480862a7e2382d1ef1726d144765e6dd10abb25d66d041ea04a0034bdcfa",
+                         hashlib.sha256(encoded).hexdigest())
+        self.assertEqual(56, len(catalog))
+        self.assertEqual({"native_theme_title": 55, "native_theme_light": 55,
+                          "native_theme_dark": 55, "native_theme_system": 14},
+                         Counter(key for labels in catalog.values() for key in labels))
+
+        app_res = ROOT / "app/src/main/res"
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory)
+            export(ROOT, generated)
+            direct_labels = {}
+            for locale, labels in catalog.items():
+                qualifier = values_directory(locale)
+                app = read_labels((app_res / qualifier).glob("*.xml"))
+                emitted = read_labels((generated / qualifier).glob(FILENAME))
+                with self.subTest(locale=locale):
+                    self.assertEqual({k: v for k, v in labels.items() if k not in app}, emitted)
+                    direct_labels[locale] = {**app, **emitted}
+
+            # A region may inherit its language or default. Resolve all four aliases exactly as the
+            # fixture's ordinary locale lookup does, including System in locales without that entry.
+            for locale in catalog:
+                candidates = (locale, locale.split("-")[0], "en")
+                for name in keys:
+                    with self.subTest(locale=locale, name=name):
+                        source_label = next(catalog[c][name] for c in candidates if name in catalog.get(c, {}))
+                        app_label = next(direct_labels[c][name] for c in candidates if name in direct_labels.get(c, {}))
+                        self.assertEqual(source_label, app_label)
+
+            self.assertEqual("Theme", direct_labels["en"]["native_theme_title"])
+            self.assertEqual("Design", direct_labels["de"]["native_theme_title"])
+            self.assertEqual("Тема", direct_labels["uk"]["native_theme_title"])
+            self.assertNotIn("native_theme_system", direct_labels["uk"])
+            self.assertEqual("Auto", direct_labels["en"]["native_theme_system"])
 
 
 if __name__ == "__main__":

@@ -62,6 +62,10 @@ object AppFeedbackCenter {
     fun acknowledge(eventId: Long) {
         mutableEvents.update { pending -> acknowledgeFeedbackEvent(pending, eventId) }
     }
+
+    fun acknowledgeDisplayed(event: FeedbackEvent) {
+        mutableEvents.update { pending -> pending.filterNot { it === event } }
+    }
 }
 
 internal fun recommendedFeedbackTimeoutMillis(

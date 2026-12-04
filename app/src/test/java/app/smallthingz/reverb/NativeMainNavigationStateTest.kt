@@ -1,146 +1,93 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.reverb.ReverbMainFeedbackLayer
-import smallthingz.ui.reverb.ReverbMainLayout
-
 import org.junit.Assert.*
 import org.junit.Test
 
 class NativeMainNavigationStateTest {
-    @Test fun restorationKeepsOnlyReleasedSaveableFields() {
-        val saved = NativeMainSavedNavigation(true, 1, true, true, true)
-        val state = NativeMainNavigationState(saved)
-        assertEquals(saved, state.save())
-        assertFalse(state.librarySelectionActive)
-        assertFalse(state.libraryExpandedRecordingActive)
-        assertFalse(state.libraryUndoVisible)
-        assertNull(state.dragTarget)
-        assertEquals(0f, state.settingsDragProgress, 0f)
+    @Test fun restoredPanelPairsUnwindInOrderAndKeepEachCoveredCaller() {
+        val panels = listOf("library", "settings", "incidents", "about")
+        for (lower in panels) for (upper in panels.filter { it != lower }) {
+            val saved = listOf("home", lower, upper)
+            val routes = NativeRouteStack(false, saved)
+            val requests = NativeScreenRequests(routes)
+            val lowerCaller = requests.caller(lower)
+            val lowerRequest = requests.begin(lowerCaller, NativeScreenRequests.Kind.PICKER, 7)
+            val upperCaller = requests.caller(upper)
+            val upperRequest = requests.begin(upperCaller, NativeScreenRequests.Kind.PERMISSION, 7)
+
+            assertEquals(saved, routes.snapshot())
+            assertTrue(routes.back())
+            assertEquals(lower, routes.current)
+            assertEquals(listOf(upperRequest.key), requests.retireRemoved())
+            assertSame(lowerCaller, requests.caller(lower))
+            assertTrue(requests.deliver(lowerRequest.key, lowerRequest.kind) { route, code ->
+                assertEquals(lower, route)
+                assertEquals(7, code)
+            })
+            assertThrows(IllegalStateException::class.java) { requests.begin(upperCaller, upperRequest.kind, 7) }
+            assertTrue(routes.back())
+            assertEquals("home", routes.current)
+            assertFalse(routes.back())
+        }
     }
 
-    @Test fun eachRevealStartsBothProgressValuesAtZeroAndUsesActualStartBand() {
-        val state = NativeMainNavigationState()
-        assertEquals(NativeMainPanel.SETTINGS, state.beginVerticalReveal(48f, 100f))
-        state.verticalRevealDelta(30f, 100f)
-        state.cancelVerticalReveal()
-        assertEquals(NativeMainPanel.LIBRARY, state.beginVerticalReveal(52f, 100f))
-        assertEquals(0f, state.settingsDragProgress, 0f)
-        state.verticalRevealDelta(-20f, 100f)
-        state.cancelVerticalReveal()
-        assertNull(state.beginVerticalReveal(50f, 100f))
-        assertEquals(0f, state.libraryDragProgress, 0f)
+    @Test fun libraryHeaderReplacementAndAboutOverlayHaveDifferentCallerLifetimes() {
+        for (next in listOf("settings", "incidents", "about")) {
+            val routes = NativeRouteStack(false, listOf("home", "library"))
+            val requests = NativeScreenRequests(routes)
+            val library = requests.caller("library")
+            val pending = requests.begin(library, NativeScreenRequests.Kind.PICKER, 1)
+            assertTrue(routes.navigate(next))
+            val removed = requests.retireRemoved()
+            assertTrue(routes.back())
+            if (next == "about") {
+                assertEquals("library", routes.current)
+                assertSame(library, requests.caller("library"))
+                assertTrue(removed.isEmpty())
+            } else {
+                assertEquals("home", routes.current)
+                assertEquals(listOf(pending.key), removed)
+                assertTrue(routes.navigate("library"))
+                assertNotSame(library, requests.caller("library"))
+            }
+        }
     }
 
-    @Test fun exactCommitThresholdAndCancelPreserveReleasedNavigation() {
-        val state = NativeMainNavigationState()
-        state.beginVerticalReveal(0f, 100f)
-        state.verticalRevealDelta(12f, 100f)
-        state.endVerticalReveal()
-        assertTrue(state.showSettings)
-        state.closeSettings()
-        state.beginVerticalReveal(100f, 100f)
-        state.verticalRevealDelta(-50f, 100f)
-        state.cancelVerticalReveal()
-        assertFalse(state.showLibrary)
-        assertEquals(0f, state.libraryTarget(), 0f)
+    @Test fun homeRevealStartsAtItsOwnEdgeAndOnlyCommittedTravelNavigates() {
+        val routes = NativeRouteStack(false, null)
+        val drag = NativePanelDrag(slop = 4f)
+        for ((origin, direction, destination) in listOf(
+            Triple(48f, 1, "settings"), Triple(52f, -1, "library"),
+        )) {
+            drag.begin(10f, origin, 100f, true)
+            assertTrue(drag.move(10f, origin + direction * 40f))
+            drag.cancel()
+            assertNull(drag.finish())
+            drag.begin(10f, origin, 100f, true)
+            assertEquals(0f, drag.progress, 0f)
+            assertTrue(drag.move(10f, origin + direction * 15f))
+            assertNull(drag.finish())
+            assertEquals("home", routes.current)
+            drag.begin(10f, origin, 100f, true)
+            assertTrue(drag.move(10f, origin + direction * 16f))
+            assertTrue(routes.navigate(requireNotNull(drag.finish())))
+            assertEquals(destination, routes.current)
+            assertTrue(routes.back())
+        }
+        drag.begin(10f, 50f, 100f, true)
+        assertFalse(drag.move(10f, 95f))
+        assertNull(drag.finish())
     }
 
-    @Test fun hiddenPanelsRetainTheirExistingOwnersAfterFirstReveal() {
-        val state = NativeMainNavigationState()
-        assertFalse(state.retainSettings(0f))
-        state.beginVerticalReveal(0f, 100f)
-        assertTrue(state.retainSettings(0f))
-        state.cancelVerticalReveal()
-        assertTrue(state.retainSettings(0f))
-        assertFalse(state.retainLibrary(0f))
-        assertTrue(state.retainLibrary(.01f))
-        assertTrue(state.retainLibrary(0f))
-    }
-
-    @Test fun selectionAndExpansionBlockOnlyParentLibraryBack() {
-        val state = NativeMainNavigationState()
-        state.openLibrary()
-        assertTrue(state.libraryBackEnabled)
-        state.librarySelectionActive = true
-        assertFalse(state.libraryBackEnabled)
-        assertTrue(state.libraryActive)
-        state.librarySelectionActive = false
-        state.libraryExpandedRecordingActive = true
-        assertFalse(state.libraryBackEnabled)
-        assertTrue(state.libraryActive)
-    }
-
-    @Test fun closingIncidentMotionRetainsMainGatesUntilItsActualVisibilityBoundary() {
-        val state = NativeMainNavigationState()
-        state.openLibrary()
-        state.openIncidents()
-        state.bindIncidentsOverlayVisibility(true)
-        state.closeIncidents()
-        assertFalse(state.libraryBackEnabled)
-        assertFalse(state.libraryActive)
-        state.bindIncidentsOverlayVisibility(false)
-        assertTrue(state.libraryBackEnabled)
-        assertTrue(state.libraryActive)
-    }
-
-    @Test fun aboutSuppressesMainBackAndDeliveryWithoutChangingSavedPanelFlags() {
-        val state = NativeMainNavigationState()
-        state.openSettings(1)
-        state.openAbout()
-        assertFalse(state.settingsBackEnabled)
-        assertFalse(state.settingsPanelActive)
-        assertFalse(state.feedbackPlacement(0f).deliveryAllowed)
-        state.closeAbout()
-        assertTrue(state.settingsBackEnabled)
-        assertEquals(1, state.settingsBufferTargetCode)
-    }
-
-    @Test fun feedbackReturnsToHomePaddingImmediatelyOnSettingsClose() {
-        val state = NativeMainNavigationState()
-        state.openSettings()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 20, false), state.feedbackPlacement(0f))
-        state.closeSettings()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
-        assertFalse(state.saveFeedbackVisible(.5f, 0f))
-        assertTrue(state.homeVisualizerVisible)
-    }
-
-    @Test fun undoDeliveryGateUsesLibraryFlagButLibraryExitStillKeepsPanelPaddingAndZ() {
-        val state = NativeMainNavigationState()
-        state.openLibrary()
-        state.libraryUndoVisible = true
-        assertFalse(state.feedbackPlacement(1f).deliveryAllowed)
-        state.closeLibrary()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.LIBRARY, 18, 20, true), state.feedbackPlacement(.5f))
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
-    }
-
-    @Test fun shellLayerOrderRetainsEveryPresentLayerAcrossOverlayStates() {
-        fun order(settings: String?, library: String?, toolbar: String?, visible: Boolean,
-                  layer: ReverbMainFeedbackLayer) = ReverbMainLayout.drawOrder(
-            settings, "home", "feedback", library, toolbar, "incidents", visible, layer,
-        )
-        assertEquals(listOf("home", "feedback", "incidents"),
-            order(null, null, null, false, ReverbMainFeedbackLayer.SCREEN))
-        assertEquals(listOf("library", "settings", "home", "feedback", "incidents"),
-            order("settings", "library", null, false, ReverbMainFeedbackLayer.SCREEN))
-        assertEquals(listOf("settings", "home", "library", "toolbar", "feedback", "incidents"),
-            order("settings", "library", "toolbar", true, ReverbMainFeedbackLayer.LIBRARY))
-        assertEquals(listOf("settings", "home", "library", "toolbar", "incidents", "feedback"),
-            order("settings", "library", "toolbar", true, ReverbMainFeedbackLayer.INCIDENTS))
-    }
-
-    @Test fun libraryHeaderNavigationClosesLibraryWithoutResettingUnrelatedFlags() {
-        val state = NativeMainNavigationState()
-        state.openLibrary()
-        state.openSettingsFromLibrary()
-        assertFalse(state.showLibrary)
-        assertTrue(state.showSettings)
-        assertEquals(-1, state.settingsBufferTargetCode)
-        state.closeSettings()
-        state.openLibrary()
-        state.openIncidentsFromLibrary()
-        assertFalse(state.showLibrary)
-        assertTrue(state.showIncidents)
+    @Test fun coveredHomeAndConfirmationBothBlockHomeReveal() {
+        val home = NativePage("Home", listOf(NativeItem("nav:library", "Library"), NativeItem("nav:settings", "Settings")))
+        assertTrue(admitsNativeHomePull("home", home))
+        for (route in listOf("library", "settings", "incidents", "about", "onboarding")) {
+            assertFalse(admitsNativeHomePull(route, home))
+        }
+        val cancel = NativeItem("cancel", "Cancel")
+        val modal = NativeConfirmationSheet("Clear?", "", listOf(cancel), cancel.id)
+        assertFalse(admitsNativeHomePull("home", home.copy(sheet = modal)))
+        assertFalse(admitsNativeHomePull("home", home.copy(items = home.items + NativeItem("range", "", kind = "edit"))))
     }
 }

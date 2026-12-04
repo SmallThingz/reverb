@@ -152,14 +152,15 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
         }
         target.set(0, 0, width, height)
         canvas.drawBitmap(image, null, target, paint)
-        val tint = RangeLayers.line(handle, geometry, width, height, density, SystemClock.elapsedRealtime(), ink)
+        val sampledAt = SystemClock.elapsedRealtime()
+        val tint = RangeLayers.line(handle, geometry, width, height, density, sampledAt, ink)
         if (tint != 0) {
             marker.color = tint
             marker.strokeWidth = geometry.getFloat(12)
             val x = geometry.getFloat(0)
             canvas.drawLine(x, geometry.getFloat(4), x, geometry.getFloat(8), marker)
             if (isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
-                RangeLayers.advancing(handle, SystemClock.elapsedRealtime())) postInvalidateOnAnimation()
+                RangeLayers.needsFrameAfterDraw(handle, sampledAt, SystemClock.elapsedRealtime())) postInvalidateOnAnimation()
         }
     }
 
@@ -196,5 +197,5 @@ private object RangeLayers {
     external fun releaseBody(handle: Long)
     external fun line(handle: Long, geometry: ByteBuffer, width: Int, height: Int,
                       density: Float, now: Long, ink: Int): Int
-    external fun advancing(handle: Long, now: Long): Boolean
+    external fun needsFrameAfterDraw(handle: Long, sampledAt: Long, finishedAt: Long): Boolean
 }

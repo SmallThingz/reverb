@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,8 +26,8 @@ def dex_class(name, body='', parent='Ljava/lang/Object;'):
     return f"  Class descriptor  : '{name}'\n  Superclass        : '{parent}'\n{body}\n"
 
 
-def method(name, signature):
-    return f"      name : '{name}'\n      type : '{signature}'\n      access : 0x0102 (PRIVATE NATIVE)\n"
+def method(name, signature, flags="PRIVATE NATIVE"):
+    return f"      name : '{name}'\n      type : '{signature}'\n      access : 0x0102 ({flags})\n"
 
 
 def call(target, name, signature):
@@ -34,18 +35,42 @@ def call(target, name, signature):
 
 
 def callback(owner, name):
-    return f"000000: |[000000] {owner[1:-1].replace('/', '.')}.{name}:()V\n"
+    signature = gate.MANAGED.get(owner, {}).get(name, '()V')
+    return f"000000: |[000000] {owner[1:-1].replace('/', '.')}.{name}:{signature}\n"
+
+
+def managed(owner):
+    return ''.join(method(name, sig, 'PUBLIC STATIC' if
+                   (owner in gate.STATIC_OWNERS and name != '<init>') or name == 'applyRadioState'
+                   else 'PUBLIC') for name, sig in gate.MANAGED.get(owner, {}).items())
+
+
+def other_classes():
+    blocks = []
+    for owner in (gate.EXPORTED.keys() | gate.MANAGED.keys()) - {gate.WINDOW, *gate.BRIDGES}:
+        natives = ''.join(method(name, sig, 'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
+                          for name, sig in gate.EXPORTED.get(owner, {}).items())
+        interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
+        parent = gate.DIALOG if owner == gate.CONFIRM_DIALOG else 'Ljava/lang/Object;'
+        loader = ''
+        if owner == gate.SURFACE:
+            loader = (callback(owner, '<clinit>') +
+                      '000000: 1a00 0000 |0000: const-string v0, "smallthingz_ui_jni"\n'
+                      '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
+                      '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
+        blocks.append(dex_class(owner, interface + natives + managed(owner) + loader, parent))
+    return ''.join(blocks)
 
 
 def window():
     return dex_class(gate.WINDOW, ''.join(method(name, sig) + call(gate.WINDOW, name, sig)
-                                          for name, sig in gate.WINDOW_METHODS.items()))
+                                          for name, sig in gate.WINDOW_METHODS.items()) + managed(gate.WINDOW))
 
 
 def listener():
     sig = '(JLandroid/view/View;)V'
     return dex_class(gate.LISTENER, "  Interfaces -\n    #0 : 'Landroid/view/View$OnClickListener;'\n"
-                     + method('onClickWithToken', sig) + callback(gate.LISTENER, 'onClick')
+                     + managed(gate.LISTENER) + method('onClickWithToken', sig) + callback(gate.LISTENER, 'onClick')
                      + call(gate.LISTENER, 'onClickWithToken', sig))
 
 
@@ -55,7 +80,7 @@ class DexBoundaryTest(unittest.TestCase):
             primary = dex_class(gate.ACTIVITY, callback(gate.ACTIVITY, 'onCreate') + call(gate.WINDOW, '<init>', '()V'),
                                 'Landroid/app/Activity;') + window()
         interface, name, sig = gate.BRIDGES[gate.WATCHER]
-        primary += dex_class(gate.WATCHER, f"    #0 : '{interface}'\n" + method(name, sig)
+        primary += other_classes() + dex_class(gate.WATCHER, managed(gate.WATCHER) + f"    #0 : '{interface}'\n" + method(name, sig)
                              + callback(gate.WATCHER, 'afterTextChanged') + call(gate.WATCHER, name, sig))
         gate.check_dex(block for dex in (primary, *secondary)
                        for block in gate.class_blocks(io.StringIO(dex)))
@@ -97,6 +122,216 @@ class DexBoundaryTest(unittest.TestCase):
             self.check(listener(), listener())
 
 
+# These Java declarations are independent of the verifier's JVM descriptor table.
+# Compile them to classfiles, then use D8 and the same dexdump parser as the APK.
+APP_FIXTURE = """
+package app.smallthingz.reverb;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Drawable;
+import android.view.View;
+import android.widget.*;
+import androidx.activity.ComponentDialog;
+import java.nio.ByteBuffer;
+class MainActivity extends android.app.Activity {
+    void mount(FrameLayout f) {
+        NativeReverbWindow w = new NativeReverbWindow();
+        long h = w.nativeOpen(f,f,f,getClassLoader());
+        w.nativePresent(h,new byte[0],1,2,1f,false,true,1f);
+        w.nativeClose(h);
+    }
+}
+class NativeReverbWindow {
+    native long nativeOpen(FrameLayout host, FrameLayout backdrop, FrameLayout fields, ClassLoader loader);
+    native int[] nativePresent(long h, byte[] packet, int w, int ht, float density, boolean dark, boolean rtl, float scale);
+    native void nativeClose(long h);
+    private void dispatch(String id, String value) {}
+    private void bindActionKeys(View view, String action) {}
+    private void bindRecordingRow(Button button, String key, boolean selected, int rippleColor) {}
+}
+class NativeAboutScreen implements View.OnClickListener {
+    native ComponentDialog createDialog(Context c, int theme, int layout, int slot, int icon, String title, String url);
+    public void onClick(View v) {}
+}
+class NativeConfirmationDialog extends ComponentDialog {
+    NativeConfirmationDialog(Context c,int theme) {super(c,theme);}
+    public void cancel() {}
+}
+class NativeConfirmationWindow {
+    native NativeConfirmationDialog createDialog(Context c,int theme,int layout,int width,int title,String t,int message,String m);
+    native void addAction(ComponentDialog d,int host,String label,boolean enabled,boolean destructive,int icon,
+                          boolean primary,boolean dark,float density,View.OnClickListener click);
+    native void layoutActions(ComponentDialog d,int host,int width,float density,boolean rtl);
+}
+class NativeSettingsDropdownWindow {private static native long mountedRows(int count,float position,int above,int below);}
+class NativeFeedbackOverlay {native void mount(FrameLayout host,String text,String tone,boolean dark,float density);}
+class BootResumeContentView {native void render(View c,View m,FrameLayout h,View p,String msg,boolean done,float density,boolean dark);}
+class NativeLibraryRaster {
+    native long create();
+    native void release(long h);
+    native void waveform(long h,float[] coarse,float[] detail);
+    native void bind(long h,int duration,int start,int end,long transport,long epoch,int pos,long at,boolean play,int lo,int hi);
+    native boolean draw(long h,ByteBuffer buf,int w,int ht,float d,long now,int ink,int accent);
+}
+class RangeLayers {
+    native ByteBuffer body(long h,int w,int ht,float d,int ink,int accent);
+    native void retireWaveform(long h);
+    native void releaseBody(long h);
+    native int line(long h,ByteBuffer buf,int w,int ht,float d,long now,int ink);
+    native boolean needsFrameAfterDraw(long h,long sampledAt,long finishedAt);
+}
+class NativeLibraryRangeSlots {static void mount(FrameLayout f,String id,int x,int y,int w,int h) {}}
+class ReverbToolbarIcons {static void bind(Button b,String role,int dp,boolean leading,int edge) {}}
+class ReverbSwitchMark {
+    static native int sampleColor(int from,int to,long time);
+    static void bind(CheckedTextView v,float d,boolean dark,int a,int b,int c,int e) {}
+}
+class ReverbMaterialBinding extends android.graphics.drawable.LayerDrawable {
+    ReverbMaterialBinding(Drawable[] layers,int fill,int edge,int recipe,float density) {super(layers);}
+    static native Drawable nativeWindowEdge(View v,boolean dark,boolean status,float d);
+    static boolean matches(View v,int fill,int edge,int recipe,float d) {return false;}
+    static Bitmap cachedGrain() {return null;}
+    static void publishGrain(Bitmap b) {}
+    static Drawable grainLayer(Bitmap b,int a,int x,int y) {return null;}
+    static void release(View v) {}
+}
+class NoReplaceMoveNative {native int renameNoReplace(byte[] parent,byte[] src,byte[] dest);}
+"""
+
+def d8_fixture(directory, app_source, *, legacy_blob=False):
+    directory.mkdir()
+    sources = {
+        'App.java': app_source,
+        'ComponentDialog.java': """package androidx.activity;
+            public class ComponentDialog extends android.app.Dialog {
+                public ComponentDialog(android.content.Context c,int t) {super(c,t);}
+            }""",
+        'NativeMeasuredBlob.java': """package app.smallthingz.reverb.nativeui;
+            class NativeMeasuredBlob {native void shape(float s,boolean compact,boolean visuallyEnabled,float a,float[] bins,float[] points);}""",
+        'NativeSurfaceMaterial.java': """package org.smallthingz.ui;
+            public class NativeSurfaceMaterial {
+                static {
+                    try {
+                        System.loadLibrary("smallthingz_ui_jni");
+                        colorNative(false, 0);
+                    } catch (UnsatisfiedLinkError e) {
+                        System.loadLibrary("smallthingz_inspection_jni");
+                    }
+                }
+                private static native int colorNative(boolean dark,int role);
+                private static native int grainNative(int seed,int[] pixels);
+                public static native long pageInk(int background,int alpha,int preferred);
+            }""",
+        'Callbacks.java': """package io.smallthingz.nativeui;
+            import android.view.View;
+            import android.text.*;
+            class RustActionListener implements View.OnClickListener {
+                private final long token;
+                RustActionListener(long token) {this.token=token;}
+                private native void onClickWithToken(long token,View v);
+                private static void applyRadioState(android.widget.CheckedTextView v,boolean p,boolean s) {}
+                public void onClick(View v) {onClickWithToken(token,v);}
+            }
+            class RustTextWatcher implements TextWatcher {
+                private final long token;
+                RustTextWatcher(long token) {this.token=token;}
+                private native void afterTextChangedWithToken(long token,Editable e);
+                public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+                public void onTextChanged(CharSequence s,int start,int before,int count) {}
+                public void afterTextChanged(Editable e) {afterTextChangedWithToken(token,e);}
+            }""",
+    }
+    if legacy_blob:
+        sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace(
+            '"smallthingz_ui_jni"', '"smallthingz_inspection_jni"')
+        sources['NativeMeasuredBlob.java'] = sources['NativeMeasuredBlob.java'].replace('boolean visuallyEnabled,', '')
+    for name, source in sources.items():
+        (directory / name).write_text(source)
+    android = os.environ['ANDROID_JAR']
+    subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-Xlint:-options', '-classpath', android, '-d', directory,
+                    *(directory / name for name in sources)], check=True)
+    subprocess.run([os.environ['D8'], '-JXmx256M', '--thread-count', '1', '--min-api', '28', '--lib', android, '--output', directory,
+                    *sorted(directory.rglob('*.class'))], check=True)
+    dump = subprocess.check_output([os.environ.get('DEXDUMP', 'dexdump'), '-d', '-n', directory / 'classes.dex'], text=True)
+    return dict(gate.class_blocks(io.StringIO(dump)))
+
+
+@unittest.skipUnless(os.getenv('D8') and os.getenv('ANDROID_JAR'), 'set D8 and ANDROID_JAR for SDK fixtures')
+class CompiledDexBoundaryTest(unittest.TestCase):
+    def test_compiled_jni_owners_and_independently_broken_dex_definitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            good = d8_fixture(root / 'good', APP_FIXTURE)
+            gate.check_dex(good.items())
+            # Mutate one real dexdump declaration at a time; unused methods in
+            # another class or correct method references cannot mask a bad definition.
+            for owner, methods in gate.EXPORTED.items():
+                for name, sig in methods.items():
+                    header = r"(name\s*: '" + re.escape(name) + r"'\s+type\s*: ')" + re.escape(sig) + "'"
+                    wrong, substitutions = re.subn(header, r"\g<1>()D'", good[owner], count=1)
+                    self.assertEqual(substitutions, 1)
+                    with self.subTest(owner=owner, method=name), self.assertRaisesRegex(ValueError, name):
+                        gate.check_dex((good | {owner: wrong}).items())
+            overload = good[gate.BLOB] + method('shape', '(I)V')
+            with self.assertRaisesRegex(ValueError, 'ambiguous JNI export'):
+                gate.check_dex((good | {gate.BLOB: overload}).items())
+            changes = [
+                ('NativeAboutScreen', 'native ComponentDialog createDialog', 'native NativeConfirmationDialog createDialog'),
+                ('NativeConfirmationWindow', 'native NativeConfirmationDialog createDialog', 'native ComponentDialog createDialog'),
+                ('NativeConfirmationDialog', 'public void cancel()', 'public void renamedCancel()'),
+                ('RangeLayers', 'needsFrameAfterDraw(long h,long sampledAt,long finishedAt)', 'advancing(long h,long now)'),
+                ('NativeLibraryRaster', 'int pos,long at', 'long pos,long at'),
+                ('NativeFeedbackOverlay', 'String text,String tone', 'String text,int tone'),
+                ('BootResumeContentView', 'View p,String msg,boolean done', 'View p,String msg,int done'),
+                ('ReverbMaterialBinding', 'static native Drawable nativeWindowEdge', 'native Drawable nativeWindowEdge'),
+                ('ReverbSwitchMark', 'long time', 'int time'),
+                ('NativeReverbWindow', 'boolean selected, int rippleColor', 'boolean selected'),
+                ('ReverbToolbarIcons', 'boolean leading,int edge', 'int leading,boolean edge'),
+                ('NativeLibraryRangeSlots', 'static void mount(FrameLayout', 'void mount(FrameLayout'),
+                ('NativeSettingsDropdownWindow', 'static native long mountedRows', 'native long mountedRows'),
+            ]
+            replacements = {old: new for _, old, new in changes}
+            source = re.sub('|'.join(map(re.escape, replacements)), lambda m: replacements[m[0]], APP_FIXTURE)
+            source = source.replace('private void bindActionKeys(View view, String action) {}', '')
+            bad = d8_fixture(root / 'bad', source, legacy_blob=True)
+            blob = gate.APP + 'nativeui/NativeMeasuredBlob;'
+            with self.assertRaisesRegex(ValueError, 'NativeMeasuredBlob.*shape'):
+                gate.check_dex((good | {blob: bad[blob]}).items())
+            captured = good | {blob: bad[blob], gate.WINDOW: bad[gate.WINDOW], gate.RANGE: bad[gate.RANGE]}
+            del captured[gate.DROPDOWN]
+            del captured[gate.SURFACE]
+            with self.assertRaisesRegex(ValueError, 'NativeSurfaceMaterial load'):
+                gate.check_dex((good | {gate.SURFACE: bad[gate.SURFACE]}).items())
+            for method_name in ('colorNative', 'grainNative', 'pageInk'):
+                header = r"(name\s*: '" + method_name + r"'\s+type\s*: '[^']+'\s+access\s*: 0x[0-9a-fA-F]+ \()[^)]*\)"
+                for flags in ('PUBLIC STATIC', 'PUBLIC NATIVE'):
+                    broken, hits = re.subn(header, r'\g<1>' + flags + ')', good[gate.SURFACE])
+                    self.assertEqual(hits, 1)
+                    with self.subTest(method=method_name, flags=flags), self.assertRaisesRegex(ValueError, method_name):
+                        gate.check_dex((good | {gate.SURFACE: broken}).items())
+            with self.assertRaisesRegex(ValueError, 'missing DEX definition.*NativeSurfaceMaterial'):
+                gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.SURFACE))
+            gate.check_dex(captured.items(), gate.CAPTURE)
+            # Test the instance callback independently of bindRecordingRow.
+            key_sig = '(Landroid/view/View;Ljava/lang/String;)V'
+            header = r"(name\s*: 'bindActionKeys'\s+type\s*: ')" + re.escape(key_sig) + r"('\s+access\s*: 0x[0-9a-fA-F]+ \()[^)]*\)"
+            for sig, flags in [(key_sig, 'PRIVATE STATIC'), (key_sig, 'PRIVATE NATIVE'),
+                               ('(Landroid/view/View;)V', 'PRIVATE')]:
+                wrong, hits = re.subn(header, r'\g<1>' + sig + r'\g<2>' + flags + ')', good[gate.WINDOW])
+                self.assertEqual(hits, 1)
+                with self.subTest(sig=sig, flags=flags), self.assertRaisesRegex(ValueError, 'bindActionKeys'):
+                    gate.check_dex((good | {gate.WINDOW: wrong}).items())
+
+            # Each capture method must survive with its original descriptor.
+            for owner in (blob, gate.WINDOW, gate.RANGE):
+                with self.subTest(captured_owner=owner), self.assertRaisesRegex(ValueError, 'shape|bindRecordingRow|advancing'):
+                    gate.check_dex((captured | {owner: good[owner]}).items(), gate.CAPTURE)
+            for name, _, _ in changes:
+                owner = gate.APP + name + ';'
+                with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, name):
+                    gate.check_dex((good | {owner: bad[owner]}).items())
+
+
 class ManifestBoundaryTest(unittest.TestCase):
     def test_normal_launcher(self):
         gate.check_manifest(manifest())
@@ -121,7 +356,7 @@ class PackageBoundaryTest(unittest.TestCase):
         with ZipFile(apk, 'w') as out:
             out.writestr('classes.dex', b'dex')
             for abi in gate.ABIS:
-                for library in ('libreverb_file_move.so', 'libreverb_ui.so'):
+                for library in (gate.MOVE_LIB, gate.RENDERER_LIB, gate.SURFACE_LIB):
                     name = f'lib/{abi}/{library}'
                     if name != skip:
                         out.writestr(name, b'fixture')
@@ -130,7 +365,7 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_each_missing_library_in_each_abi(self):
         with patch.object(gate, 'run', return_value=manifest()), patch.object(gate, 'check_library'):
             for abi in gate.ABIS:
-                for lib in ('libreverb_ui.so', 'libreverb_file_move.so'):
+                for lib in (gate.RENDERER_LIB, gate.MOVE_LIB, gate.SURFACE_LIB):
                     missing = f'lib/{abi}/{lib}'
                     with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
                         gate.check_apk(self.apk(missing), 'apkanalyzer', 'dexdump')
@@ -147,6 +382,121 @@ class PackageBoundaryTest(unittest.TestCase):
         with patch.object(gate, 'run', return_value='FUNC GLOBAL DEFAULT UND fake'):
             with self.assertRaisesRegex(ValueError, 'missing JNI export'):
                 gate.check_library(lib, 'arm64-v8a', True)
+
+    def test_each_renderer_export_must_be_defined_and_each_lookup_present(self):
+        path = self.root / 'libreverb_ui.so'
+        header = b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\xb7\x00'
+        literals = gate.lookup_literals()
+        symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                   for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in gate.EXPORTED[owner]}
+
+        def elf(strings):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in strings) + b'\0')
+
+        def table(names):
+            return '\n'.join('FUNC GLOBAL DEFAULT 12 ' + name for name in names)
+
+        elf(literals)
+        with patch.object(gate, 'run', return_value=table(symbols)):
+            gate.check_library(path, 'arm64-v8a', True)
+        for missing in symbols:
+            with self.subTest(symbol=missing), patch.object(gate, 'run', return_value=table(symbols - {missing})), \
+                    self.assertRaisesRegex(ValueError, 'missing JNI export'):
+                gate.check_library(path, 'arm64-v8a', True)
+        # Use a lookup that is not a suffix of another modified-UTF8 string.
+        elf(literals - {'bindRecordingRow'})
+        with patch.object(gate, 'run', return_value=table(symbols)), self.assertRaisesRegex(ValueError, 'bindRecordingRow'):
+            gate.check_library(path, 'arm64-v8a', True)
+
+    def test_range_frame_export_cannot_be_substituted_between_contracts(self):
+        path = self.root / gate.RENDERER_LIB
+        prefix = 'Java_app_smallthingz_reverb_RangeLayers_'
+        for contract, expected, stale in [('current', 'needsFrameAfterDraw', 'advancing'),
+                                          (gate.CAPTURE, 'advancing', 'needsFrameAfterDraw')]:
+            exported, _ = gate.contract_tables(contract)
+            owners = gate.library_owners(path.name, contract)
+            symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                       for owner in owners for name in exported[owner]}
+            symbols.remove(prefix + expected)
+            symbols.add(prefix + stale)
+            table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols)
+            for abi, (elf_class, machine) in gate.ABIS.items():
+                path.write_bytes(b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little'))
+                with self.subTest(contract=contract, abi=abi), patch.object(gate, 'run', return_value=table), \
+                        self.assertRaisesRegex(ValueError, prefix + expected):
+                    gate.check_library(path, abi, contract=contract)
+
+    def test_dropdown_export_and_action_key_lookups_are_successor_only(self):
+        current_exports, _ = gate.contract_tables('current')
+        capture_exports, _ = gate.contract_tables(gate.CAPTURE)
+        self.assertNotIn('bindActionKeys', current_exports[gate.WINDOW])
+        self.assertEqual(current_exports[gate.DROPDOWN], {'mountedRows': '(IFII)J'})
+        self.assertNotIn(gate.DROPDOWN, capture_exports)
+        self.assertNotIn('bindActionKeys', gate.lookup_literals(gate.CAPTURE))
+        lookup = {'bindActionKeys', '(Landroid/view/View;Ljava/lang/String;)V'}
+        literals = gate.lookup_literals()
+        self.assertTrue(lookup <= literals)
+        path = self.root / 'libreverb_ui.so'
+        symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                   for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in current_exports[owner]}
+        dropdown = 'Java_app_smallthingz_reverb_NativeSettingsDropdownWindow_mountedRows'
+        self.assertIn(dropdown, symbols)
+        self.assertNotIn('Java_app_smallthingz_reverb_NativeReverbWindow_bindActionKeys', symbols)
+        for abi, (elf_class, machine) in gate.ABIS.items():
+            header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+            path.write_bytes(header + b'\0'.join(s.encode() for s in literals) + b'\0')
+            table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols - {dropdown})
+            with self.subTest(abi=abi), patch.object(gate, 'run', return_value=table), self.assertRaisesRegex(ValueError, dropdown):
+                gate.check_library(path, abi, True)
+            table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols)
+            with patch.object(gate, 'run', return_value=table):
+                for missing in lookup:
+                    path.write_bytes(header + b'\0'.join(s.encode() for s in literals - {missing}) + b'\0')
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, re.escape(missing)):
+                        gate.check_library(path, abi, True)
+
+    def test_material_exports_belong_to_the_named_shim_in_every_abi(self):
+        path = self.root / 'libsmallthingz_ui_jni.so'
+        symbols = {'Java_org_smallthingz_ui_NativeSurfaceMaterial_' + name
+                   for name in ('colorNative', 'grainNative', 'pageInk')}
+        self.assertNotIn(gate.SURFACE, gate.contract_tables(gate.CAPTURE)[0])
+        for abi, (elf_class, machine) in gate.ABIS.items():
+            path.write_bytes(b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little'))
+            for missing in (None, *sorted(symbols)):
+                defined = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + name for name in symbols if name != missing)
+                with self.subTest(abi=abi, missing=missing), patch.object(gate, 'run', return_value=defined):
+                    if missing is None:
+                        gate.check_library(path, abi)
+                    else:
+                        with self.assertRaisesRegex(ValueError, missing):
+                            gate.check_library(path, abi)
+            defined = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols | {'Java_foreign_Extra_method'})
+            with patch.object(gate, 'run', return_value=defined), self.assertRaisesRegex(ValueError, 'unexpected material JNI'):
+                gate.check_library(path, abi)
+            references = self.root / 'stripped'
+            reference = references / abi / path.name
+            reference.parent.mkdir(parents=True)
+            reference.write_bytes(path.read_bytes())
+            gate.check_reference(path, references, abi)
+            reference.write_bytes(reference.read_bytes() + b'different link output')
+            with self.assertRaisesRegex(ValueError, 'differs from the trusted native build'):
+                gate.check_reference(path, references, abi)
+
+    def test_apk_checks_material_bytes_against_the_paired_abi(self):
+        references = self.root / 'paired'
+        for abi in gate.ABIS:
+            folder = references / abi
+            folder.mkdir(parents=True)
+            for library in (gate.RENDERER_LIB, gate.MOVE_LIB, gate.SURFACE_LIB):
+                (folder / library).write_bytes(b'fixture')
+        apk = self.apk()
+        for abi in gate.ABIS:
+            material = references / abi / gate.SURFACE_LIB
+            material.write_bytes(b'other ABI or revision')
+            with self.subTest(abi=abi), patch.object(gate, 'run', return_value=manifest()), \
+                    patch.object(gate, 'check_library'), self.assertRaisesRegex(ValueError, abi + '/' + gate.SURFACE_LIB):
+                gate.check_apk(apk, 'apkanalyzer', 'dexdump', references)
+            material.write_bytes(b'fixture')
 
     def test_substituted_renderer_with_matching_symbols(self):
         abi = 'arm64-v8a'
@@ -214,7 +564,7 @@ class OfficialRunnerTest(unittest.TestCase):
         dex = os.environ['REVERB_ANDROID_BRIDGE_DEX']
         dump = subprocess.check_output([os.getenv('DEXDUMP', 'dexdump'), '-d', '-n', dex], text=True)
         primary = dex_class(gate.ACTIVITY, call(gate.WINDOW, '<init>', '()V')) + window()
-        gate.check_dex(gate.class_blocks(io.StringIO(primary + dump)))
+        gate.check_dex(gate.class_blocks(io.StringIO(primary + other_classes() + dump)))
 
 
 if __name__ == '__main__':

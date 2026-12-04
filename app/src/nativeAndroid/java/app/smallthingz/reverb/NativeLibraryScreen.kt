@@ -9,6 +9,7 @@ import android.text.format.Formatter
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -31,9 +33,12 @@ internal class NativeLibraryScreen(
     private val planDeletion: suspend (Context, List<RecordingEntity>) -> RecordingDeletionPlan = RecordingDeletionConsent::planDeletion,
     private val enqueuePrompt: (List<RecordingDeletionConsentTarget>) -> Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
     private val stopPlayback: (RecordingEntity) -> Unit = RecordingPlayback::stop,
-    private val playSaved: (Context, RecordingEntity) -> Boolean = { context, recording -> RecordingPlayback.play(context, recording) },
+    private val playSaved: (Context, RecordingEntity) -> Unit = { context, recording -> RecordingPlayback.play(context, recording) },
     private val openDetail: (Context, RecordingEntity, String, CoroutineScope, () -> Unit, (Throwable) -> Unit) -> NativeLibraryDetail = ::NativeLibraryRange,
     private val submitDeletion: (Context, List<RecordingEntity>) -> Deferred<RecordingDeletionBatchResult> = RecordingRepository::deleteInBackground,
+    private val playbackState: kotlinx.coroutines.flow.StateFlow<RecordingPlaybackState> = RecordingPlayback.state,
+    private val rowIo: CoroutineDispatcher = Dispatchers.IO,
+    private val describeLocation: (Context, RecordingEntity) -> String = ::describeRecordingLocation,
 ) : NativeScreen {
     private val activity = host.activity
     private val app = activity.applicationContext
@@ -81,6 +86,9 @@ internal class NativeLibraryScreen(
     private var shareJob: Job? = null
     private val deletion = LibraryDeletionState()
     private var undo = emptyList<Row>()
+    // A malformed/failed physical receipt cannot settle any prefix. Only a scan begun after it
+    // finished can replace this catalog. Keep the exact targets protected in the meantime.
+    private var unknownDeletion: List<Row>? = null
     private var undoRevision: Long? = null
     private var classifyingDeletion = false
     private var retiredDuringCheck = false
@@ -91,6 +99,11 @@ internal class NativeLibraryScreen(
     private var deadline: Job? = null
     private var restore: Bundle? = null
     private val playbackRoute = RecordingPlaybackRoute()
+    private var openingPlayback: RecordingPlaybackState? = null
+    private var openingReveal: RecordingPlaybackState? = null
+    private var waveformAwaitingVerification: String? = null
+    private var hydrateOnOpen = false
+    private val cancelOpening: () -> Unit = { openingPlayback = null; openingReveal = null }
     private var consumed: (() -> Unit)? = null
     private var verifiedPlayback: Pair<String, Long>? = null
     private var scanningPlayback: Pair<String, Long>? = null
@@ -119,6 +132,7 @@ internal class NativeLibraryScreen(
     private fun elapsed(ms: Long) = DateUtils.formatElapsedTime(ms.coerceAtLeast(0) / 1000)
     private fun unavailable() = message(string(R.string.recording_unavailable))
     private fun held(row: RecordingEntity) = playbackHolds.any { same(it, row) } ||
+        unknownDeletion?.any { same(it.recording, row) } == true ||
         recordingMutations.isActive(row.id) ||
         RecordingDeletionConsent.holdsPlayback(row) || DurableSaveJobs.state.value.any {
             !it.terminallyRetired && it.publishedRecordingId == row.id && row.fileIdentity.isNotBlank() &&
@@ -134,19 +148,28 @@ internal class NativeLibraryScreen(
         }
         scan?.cancel()
         catalogVerified = false
-        val request = playbackRoute.request
+        val request = playbackRoute.request?.takeUnless { pending ->
+            RecordingDeletionConsent.holdsPlayback(pending) || playbackHolds.any(pending::matches)
+        }
         val proof = playbackRoute.proofGeneration
+        val reconcile = unknownDeletion
         scanningPlayback = request?.let { it.token to proof }
         loading = true
         changed()
         scan = scope.launch {
             try {
-                if (!loaded && rows.isEmpty()) {
+                if (hydrateOnOpen) {
                     try { install(knownRecordings(app), authoritative = false) }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) { /* A successful storage reconciliation can still recover the catalog. */ }
+                    hydrateOnOpen = false
                 }
                 val refreshed = refreshRecordings(app)
+                if (reconcile != null && unknownDeletion === reconcile) {
+                    deletion.backgroundCommitRevision?.let { deletion.completeBackgroundCommit(it) {} }
+                    unknownDeletion = null
+                    undo = emptyList()
+                }
                 catalogFailure = null
                 install(refreshed, authoritative = true)
                 loaded = true
@@ -158,9 +181,15 @@ internal class NativeLibraryScreen(
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 loading = false
-                catalogFailure = actionableErrorMessage(app, string(R.string.recordings_refresh_failed), failure)
+                cancelOpening()
+                val description = actionableErrorMessage(app, string(R.string.recordings_refresh_failed), failure)
+                catalogFailure = description
+                AppFeedbackCenter.post(description, FeedbackTone.ERROR)
                 rebuildSections()
-                if (request != null && request.token == playbackRoute.request?.token && !playbackHolds.any(request::matches)) finishRequest()
+                if (request != null && request.token == playbackRoute.request?.token &&
+                    proof == playbackRoute.proofGeneration && !playbackHolds.any(request::matches)) {
+                    finishRequest()
+                }
             }
             changed()
         }
@@ -182,10 +211,13 @@ internal class NativeLibraryScreen(
             val current = rows.firstOrNull { it.key == old.key }
             if (current == null) collapse() else selected = current
         }
+        val saved = restore
+        val target = saved?.getString("id")?.let(byId::get)?.takeIf { matchesSaved(it.recording, checkNotNull(saved)) }
+        val hasDetailDraft = saved != null && (saved.getString("mode").orEmpty().isNotEmpty() ||
+            saved.getBundle("times")?.containsKey("seek") == true)
         if (authoritative) {
-            val saved = restore
-            val target = rows.firstOrNull { saved != null && matchesSaved(it.recording, saved) }
-            if (target != null && saved != null && !held(target.recording)) {
+            if (target != null && saved != null && hasDetailDraft && !held(target.recording)) {
+                cancelOpening()
                 val restoredMode = saved.getString("mode").orEmpty()
                 expand(target, saved.getString("editor_owner"), restoredMode.takeIf { it == "rename" || it == "info" }.orEmpty())
                 saved.getBundle("times")?.let { times ->
@@ -198,7 +230,34 @@ internal class NativeLibraryScreen(
                 }
             }
             restore = null
+            selected?.takeIf { waveformAwaitingVerification == it.key }?.let {
+                waveformAwaitingVerification = null
+                if (!held(it.recording)) range?.loadWaveform(it.recording)
+            }
         }
+        if (authoritative || !hasDetailDraft) restoreOpeningPlayer(target, saved, authoritative)
+        changed()
+    }
+
+    private fun stillPlaying(opening: RecordingPlaybackState, live: RecordingPlaybackState): Boolean =
+        live.playing && opening.recording?.let(live::matches) == true &&
+            opening.generation == live.generation && opening.transportIntentRevision == live.transportIntentRevision
+
+    private fun restoreOpeningPlayer(savedRow: Row?, saved: Bundle?, authoritative: Boolean) {
+        val opening = openingPlayback ?: return
+        // A metadata miss may be recovered by this activation's first storage scan.
+        if (authoritative) openingPlayback = null
+        if (!active || !host.isCurrentRoute || selected != null || marked.isNotEmpty() || menuKey != null ||
+            busy || failureSheet != null || playbackRoute.request != null || !stillPlaying(opening, playbackState.value)) return
+        val source = opening.recording ?: return
+        val target = byId[source.id] ?: return
+        if (!opening.matches(target.recording)) return
+        openingPlayback = null
+        if (held(target.recording) || catalogWindow.indexOf(target.key + ".open") == null) return
+        // This is a controls-only admission. The service already owns playback and its position.
+        expand(target, saved?.getString("editor_owner")?.takeIf { savedRow?.key == target.key },
+            loadWaveform = authoritative)
+        openingReveal = opening
         changed()
     }
 
@@ -210,7 +269,7 @@ internal class NativeLibraryScreen(
     private fun rebuildSections() {
         val jobs = DurableSaveJobs.state.value
         val outputs = pendingSaveOutputIdentities(jobs)
-        val visible = rows.filter { row -> undo.none { it.key == row.key } }.map(Row::recording)
+        val visible = rows.filter { row -> unknownDeletion != null || undo.none { it.key == row.key } }.map(Row::recording)
         val recordings = visible.filterNot { recordingOwnedByPendingSave(it, outputs) }
         sections = buildPendingSaveSection(jobs, visible.associate { it.id to it.fileIdentity }, DurableSaveJobs.readiness.value, catalogFailure) +
             buildLibraryListItems(activity, recordings)
@@ -234,10 +293,10 @@ internal class NativeLibraryScreen(
     fun openSavedRecording(request: RecordingPlaybackRequest, consumed: () -> Unit) {
         if (closed) return
         val fresh = playbackRoute.submit(request)
-        if (fresh) restore = null
+        if (fresh) { cancelOpening(); restore = null }
         this.consumed = consumed
         RecordingDeletionConsent.watchPlayback(playbackRoute)
-        if (fresh || !loading) refresh()
+        if (fresh) refresh() else retryPlayback()
     }
 
     private fun finishRequest() {
@@ -261,20 +320,22 @@ internal class NativeLibraryScreen(
 
     private fun deliverRequest() {
         val pending = playbackRoute.request ?: return
-        if (busy || mode == "rename" || playbackHolds.any(pending::matches) || undo.any { pending.matches(it.recording) }) return
+        if (busy || mode == "rename" || playbackHolds.any(pending::matches)) return
         val request = RecordingDeletionConsent.takePlaybackIfReady(playbackRoute, mayDeliverPlayback()) ?: return
-        val target = rows.firstOrNull { request.matches(it.recording) && !held(it.recording) }
+        val target = rows.firstOrNull { row ->
+            request.matches(row.recording) && !held(row.recording) && undo.none { it.key == row.key }
+        }
         if (target == null) AppFeedbackCenter.post(string(R.string.recording_unavailable), FeedbackTone.ERROR) else {
             marked.clear()
             menuKey = null
-            expand(target)
+            if (selected?.key != target.key || range == null || mode.isNotEmpty() || range?.trimming == true) expand(target)
             viewport.reveal(target.key + ".open", catalogWindow.ids)
-            if (!playSaved(app, target.recording)) AppFeedbackCenter.post(string(R.string.recording_playback_failed), FeedbackTone.ERROR)
+            playSaved(app, target.recording)
         }
         finishRequest()
     }
 
-    private fun expand(row: Row, restoredEditorOwner: String? = null, initialMode: String = "") {
+    private fun expand(row: Row, restoredEditorOwner: String? = null, initialMode: String = "", loadWaveform: Boolean = true) {
         collapse()
         menuKey = null
         selected = row
@@ -282,12 +343,16 @@ internal class NativeLibraryScreen(
         mode = initialMode
         if (initialMode.isEmpty()) range = openDetail(activity, row.recording, row.key + ".range", scope, ::changed) {
             error(R.string.audio_preview_failed, it)
-        }.also { it.playback(RecordingPlayback.state.value) }
+        }.also {
+            it.playback(playbackState.value)
+            if (loadWaveform) it.loadWaveform(row.recording) else waveformAwaitingVerification = row.key
+        }
         RecordingPlayback.observePosition(this, active)
         changed()
     }
 
     private fun collapse() {
+        waveformAwaitingVerification = null
         infoJob?.cancel()
         shareJob?.cancel()
         selected = null
@@ -304,6 +369,8 @@ internal class NativeLibraryScreen(
     override fun start() {
         if (active || closed) return
         active = true
+        hydrateOnOpen = true
+        openingPlayback = playbackState.value.takeIf { it.playing && playbackRoute.request == null }
         focusObserver = activity.window.decorView.viewTreeObserver.also { it.addOnWindowFocusChangeListener(windowFocus) }
         activity.lifecycle.addObserver(lifecycleObserver)
         clockObserver = observeNativeLibraryClock(activity) {
@@ -312,10 +379,16 @@ internal class NativeLibraryScreen(
         watch = scope.launch {
             launch {
                 var previous = Pair(false, false)
-                RecordingPlayback.state.collect { state ->
+                var playingRow: RecordingEntity? = null
+                playbackState.collect { state ->
+                    openingPlayback?.let { if (!stillPlaying(it, state)) cancelOpening() }
                     range?.playback(state)
                     val now = (state.playing || state.wantsPlayback) to (selected?.let { state.matches(it.recording) } == true)
-                    if (previous != now) { previous = now; changed() }
+                    val playing = state.recording?.takeIf { state.playing && it.fileIdentity.isNotBlank() }
+                    val sourceChanged = if (playing == null || playingRow == null) playing !== playingRow
+                        else !state.matches(checkNotNull(playingRow))
+                    playingRow = playing
+                    if (previous != now || sourceChanged) { previous = now; changed() }
                 }
             }
             launch { RecordingDeletionConsent.completions.drop(1).collect { refresh() } }
@@ -336,6 +409,7 @@ internal class NativeLibraryScreen(
 
     override fun stop() {
         if (!active) return
+        cancelOpening()
         viewport.stop()
         active = false
         focusObserver?.let { observer ->
@@ -369,11 +443,15 @@ internal class NativeLibraryScreen(
         location = string(R.string.recording_details_loading)
         infoJob?.cancel()
         infoJob = scope.launch {
-            try {
-                val value = withContext(Dispatchers.IO) { describeRecordingLocation(app, row.recording) }
-                if (selected?.key == row.key && mode == "info") { location = value; changed() }
+            val value = try {
+                withContext(rowIo) { describeLocation(app, row.recording) }
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { if (selected?.key == row.key) error(R.string.recording_unavailable, failure) }
+            catch (failure: Exception) {
+                android.util.Log.w("RecordingInfo", "Could not describe recording location", failure)
+                row.recording.id
+            }
+            ensureActive()
+            if (selected?.key == row.key && mode == "info") { location = value; changed() }
         }
         changed()
     }
@@ -382,8 +460,8 @@ internal class NativeLibraryScreen(
         shareJob?.cancel()
         shareJob = scope.launch {
             try {
-                val intent = withContext(Dispatchers.IO) { buildShareRecordingsIntent(app, targets.map(Row::recording)) }
-                if (!foreground() || !current() || targets.any { held(it.recording) }) return@launch
+                val intent = withContext(rowIo) { buildShareRecordingsIntent(app, targets.map(Row::recording)) }
+                if (!foreground() || !host.isCurrentRoute || !current() || targets.any { held(it.recording) }) return@launch
                 activity.startActivity(Intent.createChooser(intent, string(if (targets.size == 1) R.string.share_recording_title else R.string.share_recordings_title)))
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) { error(R.string.share_recording_failed, failure) }
@@ -451,7 +529,7 @@ internal class NativeLibraryScreen(
         }
     }
 
-    private fun canDelete() = deletion.acceptsDeletions && !classifyingDeletion && promptReceipt == null
+    private fun canDelete() = deletion.acceptsDeletions && unknownDeletion == null && !classifyingDeletion && promptReceipt == null
 
     private fun delete(targets: List<Row>) {
         if (busy || !foreground() || !canDelete() || targets.isEmpty() ||
@@ -549,28 +627,28 @@ internal class NativeLibraryScreen(
     }
 
     private fun handoffDeletions() {
+        if (unknownDeletion != null) return
         val targets = undo
         val revision = deletion.handoffToBackground(targets.isNotEmpty()) ?: return
         deadline?.cancel()
         undoRevision = null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try { submitAndSettle(targets) }
-            finally {
-                deletion.completeBackgroundCommit(revision) {}
-                if (active) refresh()
-            }
+            if (submitAndSettle(targets)) deletion.completeBackgroundCommit(revision) {}
+            if (active) refresh()
         }
     }
 
-    private suspend fun submitAndSettle(targets: List<Row>) = withContext(NonCancellable) {
-        try {
-            settleDeletions(targets, submitDeletion(app, targets.map(Row::recording)).await())
-        } catch (failure: Exception) {
-            error(R.string.recording_delete_failed, failure)
-        } finally {
+    private suspend fun submitAndSettle(targets: List<Row>): Boolean = withContext(NonCancellable) {
+        val result = try { submitDeletion(app, targets.map(Row::recording)).await() }
+        catch (_: Exception) { null } // The process owner reports physical failures.
+        val complete = result != null && result.outcomes.size == targets.size
+        if (complete) {
+            settleDeletions(targets, checkNotNull(result))
             undo = emptyList()
-            rebuildSections()
-        }
+        } else unknownDeletion = targets
+        rebuildSections()
+        changed()
+        complete
     }
 
     private fun settleDeletions(targets: List<Row>, result: RecordingDeletionBatchResult) {
@@ -630,12 +708,12 @@ internal class NativeLibraryScreen(
                 is LibraryListItem.Recording -> {
                     val item = byId.getValue(entry.recording.id)
                     val record = item.recording
-                    fun current(): Row? {
+                    fun current(requireMounted: Boolean = true): Row? {
                         val current = byId[record.id] ?: return null
                         if (current.key != item.key || selected?.key == item.key || busy || mode.isNotEmpty() ||
                             range?.trimming == true || held(current.recording)) return null
                         val index = catalogWindow.indexOf(id) ?: return null
-                        return current.takeIf { index in catalogWindow.first until catalogWindow.endExclusive || menuKey == item.key }
+                        return current.takeIf { !requireMounted || index in catalogWindow.first until catalogWindow.endExclusive || menuKey == item.key }
                     }
                     fun toggle() {
                         shareJob?.cancel()
@@ -645,7 +723,10 @@ internal class NativeLibraryScreen(
                         if (!marked.remove(item.key)) marked.add(item.key)
                         changed()
                     }
-                    add(id, record.displayName, nativeLibraryRowMetadata(activity, record),
+                    val metadata = nativeLibraryRowMetadata(activity, record)
+                    val caption = if (playbackState.value.let { it.playing && it.matches(record) })
+                        string(R.string.recording_playback_playing) + " · " + metadata else metadata
+                    add(id, record.displayName, caption,
                         kind = if (item.key in marked) "library-recording-selected" else "library-recording",
                         enabled = !busy && mode.isEmpty() && range?.trimming != true && !held(record)) { gesture ->
                         val live = current() ?: return@add
@@ -654,8 +735,9 @@ internal class NativeLibraryScreen(
                             LibraryRowGesture.Menu -> { menuKey = live.key; changed() }
                             LibraryRowGesture.Open -> {
                                 expand(live)
-                                if (!RecordingPlayback.state.value.let { it.matches(record) && (it.playing || it.wantsPlayback) } &&
-                                    !RecordingPlayback.play(app, live.recording)) message(string(R.string.recording_playback_failed))
+                                if (!playbackState.value.let { it.matches(record) && (it.playing || it.wantsPlayback) }) {
+                                    RecordingPlayback.play(app, live.recording)
+                                }
                             }
                             null -> Unit
                         }
@@ -673,7 +755,10 @@ internal class NativeLibraryScreen(
                         option("select", R.string.multi_select) { toggle() }
                         option("rename", R.string.rename_recording) { expand(it, initialMode = "rename"); draft = record.displayName.substringBeforeLast('.', record.displayName); mode = "rename" }
                         option("info", R.string.recording_info) { expand(it, initialMode = "info"); info(it) }
-                        option("share", R.string.share_recording) { share(listOf(it)) { current() != null } }
+                        option("share", R.string.share_recording) {
+                            // Menu admission requires a mounted row. The accepted revision can finish off-screen.
+                            share(listOf(it)) { current(requireMounted = false) != null }
+                        }
                         option("trim", R.string.trim_recording, recordingHasStableTrimIdentity(record) &&
                             canEnterInlineTrim(record.durationMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())) {
                             expand(it); range?.trim()
@@ -688,7 +773,10 @@ internal class NativeLibraryScreen(
         val editor = range
         if (row == null) {
             if (marked.isNotEmpty()) {
-                val targets = rows.filter { it.key in marked }
+                val targets = marked.mapNotNull { catalogWindow.indexOf(it + ".open") }.sorted().map { index ->
+                    val entry = sections[index] as LibraryListItem.Recording
+                    byId.getValue(entry.recording.id)
+                }
                 val keys = targets.map(Row::key).toSet()
                 fun current() = keys == marked && targets.all { byId[it.recording.id]?.key == it.key && !held(it.recording) }
                 val count = activity.resources.getQuantityString(R.plurals.recordings_selected, marked.size, marked.size)
@@ -744,14 +832,14 @@ internal class NativeLibraryScreen(
                     add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = available)
                     editor.view.isEnabled = available
                     editor.view.visibility = View.VISIBLE
-                    val state = RecordingPlayback.state.value
+                    val state = playbackState.value
                     val playing = if (editor.trimming) editor.previewPlaying else state.matches(recording) && (state.playing || state.wantsPlayback)
                     button("play", if (playing) R.string.player_pause else R.string.player_play, available && (!editor.trimming || editor.prepared)) {
                         if (editor.trimming) {
                             if (editor.previewPlaying || applyTimes(editor)) editor.togglePreview()
-                        } else if (RecordingPlayback.state.value.let { it.matches(recording) && (it.playing || it.wantsPlayback) }) RecordingPlayback.pause(recording)
-                        else if (!RecordingPlayback.play(app, recording, editor.cursor.takeIf { editor.touchedPosition })) {
-                            message(string(R.string.recording_playback_failed))
+                        } else if (playbackState.value.let { it.matches(recording) && (it.playing || it.wantsPlayback) }) RecordingPlayback.pause(recording)
+                        else {
+                            RecordingPlayback.play(app, recording, editor.cursor.takeIf { editor.touchedPosition })
                         }
                     }
                     fun edit(key: String, res: Int, current: Int) {
@@ -796,7 +884,11 @@ internal class NativeLibraryScreen(
             else section(sections[index])
             for (i in firstItem until items.size) itemRows[items[i].id] = index
         }
-        viewport.bind(catalogWindow.ids, catalogVerified)
+        val openingRowId = openingReveal?.takeIf { catalogVerified }?.let { opening ->
+            openingReveal = null
+            selected?.takeIf { opening.matches(it.recording) && stillPlaying(opening, playbackState.value) }?.key?.plus(".open")
+        }
+        viewport.bind(catalogWindow.ids, sections, catalogVerified, byId::containsKey, openingRowId)
         failureSheet?.let { (generation, description) ->
             val dismiss = NativeItem("$instance.error.$generation.close", string(R.string.close))
             handlers[dismiss.id] = { if (failureSheet?.first == generation) { failureSheet = null; changed(); retryPlayback() } }
@@ -806,11 +898,11 @@ internal class NativeLibraryScreen(
         actions = if (modal == null) handlers else handlers.filterKeys { key -> modal.actions.any { it.id == key } }
         return NativePage(string(R.string.files_tab), items, editorsReady = bindings.ready, sheet = modal,
             libraryWindow = NativeLibraryWindow(catalogWindow.revision, catalogWindow.slots, catalogWindow.first,
-                catalogWindow.endExclusive, itemRows, requestWindow))
+                catalogWindow.endExclusive, itemRows, requestWindow, cancelOpening))
     }
 
     override fun action(id: String, value: String) {
-        if (foreground()) actions[id]?.invoke(value)
+        if (foreground()) actions[id]?.let { handle -> cancelOpening(); handle(value) }
     }
 
     override val previewsRouteBack: Boolean
@@ -818,6 +910,7 @@ internal class NativeLibraryScreen(
             range?.trimming != true && marked.isEmpty() && selected == null
 
     override fun back(): Boolean {
+        cancelOpening()
         if (failureSheet != null) { failureSheet = null; changed(); retryPlayback(); return true }
         if (busy) return true
         if (menuKey != null) { menuKey = null; changed(); return true }
@@ -829,7 +922,6 @@ internal class NativeLibraryScreen(
     }
 
     override fun saveState() = Bundle().apply {
-        viewport.save(this)
         val row = selected?.recording
         if (row == null) restore?.let(::putAll) else {
             putString("editor_owner", editorOwner)
@@ -844,6 +936,7 @@ internal class NativeLibraryScreen(
             putInt("start", range?.selectedStart ?: 0)
             putInt("end", range?.selectedEnd ?: 0)
         }
+        viewport.save(this)
     }
 
     override fun restoreState(state: Bundle) {

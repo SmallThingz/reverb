@@ -2,6 +2,11 @@ package app.smallthingz.reverb
 
 import android.app.Activity
 import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.drawable.RippleDrawable
+import org.robolectric.annotation.GraphicsMode
 import android.widget.FrameLayout
 import org.robolectric.Robolectric
 import android.view.MotionEvent
@@ -27,7 +32,7 @@ class NativeLibraryRecordingRowsTest {
         activity.setContentView(button)
         assertTrue(button.isAttachedToWindow)
         val events = mutableListOf<Pair<String, String>>()
-        rows.bind(button, "row.open", true, "Deselect recording") { id, value -> events.add(id to value) }
+        rows.bind(button, "row.open", true, "Deselect recording", 0x1f000000) { id, value -> events.add(id to value) }
         val node = button.createAccessibilityNodeInfo()
         assertTrue(node.isSelected)
         assertEquals(button.text.toString(), node.text.toString())
@@ -39,6 +44,46 @@ class NativeLibraryRecordingRowsTest {
         assertFalse(button.isSelected)
         assertFalse(button.isLongClickable)
         assertFalse(button.createAccessibilityNodeInfo().actionList.any { it.label == "Deselect recording" })
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun retainedRippleRecolorsTheSameMaskWithoutRevivingRetiredActions() {
+        val rows = NativeLibraryRecordingRows()
+        val button = Button(activity)
+        activity.setContentView(button)
+        val events = mutableListOf<String>()
+        fun bind(id: String, color: Int) = rows.bind(button, id, false, "Select recording", color) { key, _ ->
+            events.add(key)
+        }
+        bind("original", Color.RED)
+        val ripple = button.background as RippleDrawable
+        val mask = ripple.findDrawableByLayerId(android.R.id.mask)
+        assertNotNull(mask)
+        fun focusedPixel(): Int {
+            ripple.setBounds(0, 0, 64, 64)
+            ripple.state = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_focused)
+            ripple.jumpToCurrentState()
+            val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            return try {
+                ripple.draw(Canvas(bitmap))
+                bitmap.getPixel(32, 32)
+            } finally { bitmap.recycle() }
+        }
+        val red = focusedPixel()
+        assertTrue("Expected red focused ripple", Color.red(red) > Color.blue(red))
+        val oldDelegate = button.accessibilityDelegate
+        bind("original", Color.BLUE)
+        assertSame(ripple, button.background)
+        assertSame(mask, ripple.findDrawableByLayerId(android.R.id.mask))
+        val blue = focusedPixel()
+        assertTrue("Expected blue focused ripple", Color.blue(blue) > Color.red(blue))
+        bind("replacement", Color.BLUE)
+        assertNotSame(ripple, button.background)
+        assertFalse(checkNotNull(oldDelegate).performAccessibilityAction(button, AccessibilityNodeInfo.ACTION_SELECT, null))
+        assertTrue(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT, null))
+        assertEquals(listOf("replacement"), events)
+        rows.clear()
     }
 
     @Test fun leadingLongPressMirrorsWithLayoutDirection() {
@@ -61,7 +106,7 @@ class NativeLibraryRecordingRowsTest {
                 assertEquals(direction, button.layoutDirection)
                 button.layout(0, 0, 600, 64)
                 val events = mutableListOf<String>()
-                rows.bind(button, "row.open", false, "Select recording") { _, value -> events.add(value) }
+                rows.bind(button, "row.open", false, "Select recording", 0x1f000000) { _, value -> events.add(value) }
                 for (x in if (rtl) listOf(599f, 1f) else listOf(1f, 599f)) {
                     fun touch(action: Int) {
                         val event = MotionEvent.obtain(0, 0, action, x, 16f, 0)

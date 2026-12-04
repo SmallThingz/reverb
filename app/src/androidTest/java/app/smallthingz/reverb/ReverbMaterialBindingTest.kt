@@ -25,7 +25,8 @@ class ReverbMaterialBindingTest {
             val base = drawable.getDrawable(0) as GradientDrawable
             assertEquals(fill, requireNotNull(base.color).defaultColor)
             val grain = drawable.getDrawable(1) as ShapeDrawable
-            assertEquals(alpha, grain.alpha)
+            assertEquals(255, grain.alpha)
+            assertEquals(alpha, grain.paint.alpha)
             val phase = Matrix()
             (grain.paint.shader as BitmapShader).getLocalMatrix(phase)
             val origin = floatArrayOf(0f, 0f)

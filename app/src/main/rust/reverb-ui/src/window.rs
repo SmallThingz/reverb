@@ -256,6 +256,7 @@ mod android {
                 }
                 if item.recording() { rows.push((index, bounds)); continue; }
                 let content = match item.kind.as_str() {
+                    "settings-curve" | "settings-calibration" | "settings-dropdown" => continue,
                     "library-range" => { ranges.push((index, bounds)); continue; }
                     "edit" => { editors.push((index, bounds)); continue; }
                     "blob" => {
@@ -295,6 +296,12 @@ mod android {
                     crate::appearance::style_control(env, &child, theme, kind, checked, enabled, density, dialog)?;
                     if let Some(item) = item {
                         crate::toolbar_icons::apply(env, &child, &self.page.route, &item.id, item.checked, theme.edge)?;
+                        if !matches!(kind, "text" | "heading") {
+                            let key = env.new_string(&item.id)?;
+                            env.call_method(self.callbacks.owner.as_obj(), jni_str!("bindActionKeys"),
+                                jni_sig!("(Landroid/view/View;Ljava/lang/String;)V"),
+                                &[JValue::Object(&child), JValue::Object(key.as_ref())])?;
+                        }
                     }
                     if readout {
                         env.call_method(&child, jni_str!("setGravity"), jni_sig!("(I)V"), &[17.into()])?;
@@ -330,11 +337,12 @@ mod android {
                     }
                 };
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
-                    crate::appearance::style_control(env, row.view(), theme, "button", item.checked, item.enabled, density, dialog)?;
+                    crate::appearance::style_control(env, row.view(), theme, "library-recording", item.checked, item.enabled, density, dialog)?;
                     let key = env.new_string(&item.id)?;
                     env.call_method(self.callbacks.owner.as_obj(), jni_str!("bindRecordingRow"),
-                        jni_sig!("(Landroid/widget/Button;Ljava/lang/String;Z)V"),
-                        &[JValue::Object(row.view()), JValue::Object(key.as_ref()), (item.kind == "library-recording-selected").into()])?;
+                        jni_sig!("(Landroid/widget/Button;Ljava/lang/String;ZI)V"),
+                        &[JValue::Object(row.view()), JValue::Object(key.as_ref()), (item.kind == "library-recording-selected").into(),
+                          theme.button_ripple_color().into()])?;
                     Ok(())
                 })?;
             }

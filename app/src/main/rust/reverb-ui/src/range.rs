@@ -160,11 +160,17 @@ pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_line<'a>(
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
+fn needs_frame_after_draw(cursor: &RangePlayhead, sampled_at: i64, finished_at: i64) -> bool {
+    // If playback ended during painting, the displayed line still precedes the endpoint.
+    cursor.needs_frame_at(finished_at, true) || cursor.needs_frame_at(sampled_at, true)
+}
+
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_advancing(
-    _: EnvUnowned, _: JObject, id: jlong, now: jlong,
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_needsFrameAfterDraw(
+    _: EnvUnowned, _: JObject, id: jlong, sampled_at: jlong, finished_at: jlong,
 ) -> jboolean {
-    MODELS.with_borrow(|models| models.get(&id).is_some_and(|model| model.cursor.needs_frame_at(now, true)))
+    MODELS.with_borrow(|models| models.get(&id).is_some_and(|model|
+        needs_frame_after_draw(&model.cursor, sampled_at, finished_at)))
 }
 
 // Compatibility entry point for NativeLibraryRaster.draw and the reference benchmark.
@@ -213,6 +219,21 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_draw<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_the_endpoint_during_draw_requests_one_final_frame() {
+        let mut cursor = RangePlayhead::default();
+        cursor.bind(1.0, true, true, Some(PlaybackAnchor {
+            transport_id: 1, epoch: 0, position_ms: 0, sampled_at_ms: 0,
+            playing: true, start_ms: 0, end_ms: 1000,
+        }));
+        let x = |now| cursor.line_at(now, 4096, 96, 2.0, 0xff123456).unwrap().x;
+        assert!(x(999) < x(1000));
+        assert!(!cursor.needs_frame_at(1000, true));
+        assert!(needs_frame_after_draw(&cursor, 999, 1000));
+        assert_eq!(x(1016), 4095.0);
+        assert!(!needs_frame_after_draw(&cursor, 1016, 1017));
+    }
 
     #[test]
     fn actual_transport_advances_over_the_rendered_recording_and_stops_at_the_selected_end() {

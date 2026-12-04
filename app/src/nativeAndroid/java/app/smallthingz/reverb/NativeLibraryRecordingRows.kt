@@ -1,6 +1,10 @@
 package app.smallthingz.reverb
 
 import android.annotation.SuppressLint
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.MotionEvent
@@ -18,14 +22,14 @@ internal class NativeLibraryRecordingRows {
         seen.clear()
     }
 
-    fun bind(button: Button, id: String, selected: Boolean, selectionLabel: String, dispatch: (String, String) -> Unit) {
+    fun bind(button: Button, id: String, selected: Boolean, selectionLabel: String, rippleColor: Int, dispatch: (String, String) -> Unit) {
         seen.add(button)
         val old = mounted[button]
         val binding = if (old != null && old.id == id) old else {
             old?.close()
-            Binding(button, id).also { mounted[button] = it }
+            Binding(button, id, rippleColor).also { mounted[button] = it }
         }
-        binding.update(selected, selectionLabel, dispatch)
+        binding.update(selected, selectionLabel, rippleColor, dispatch)
     }
 
     fun end() {
@@ -46,7 +50,14 @@ internal class NativeLibraryRecordingRows {
         seen.clear()
     }
 
-    private class Binding(private val button: Button, val id: String) {
+    private class Binding(private val button: Button, val id: String, private var rippleColor: Int) {
+        private val ripple = RippleDrawable(ColorStateList.valueOf(rippleColor), null, ColorDrawable(Color.WHITE))
+        init {
+            button.backgroundTintList = null
+            button.background = ripple
+            button.isAllCaps = false
+        }
+
         private val gravity = button.gravity
         private val alignment = button.textAlignment
         private val originalSelection = button.isSelected
@@ -59,7 +70,11 @@ internal class NativeLibraryRecordingRows {
         private var leadingPress = false
         private val action get() = if (selection == true) AccessibilityNodeInfo.ACTION_CLEAR_SELECTION else AccessibilityNodeInfo.ACTION_SELECT
 
-        fun update(selected: Boolean, selectionLabel: String, callback: (String, String) -> Unit) {
+        fun update(selected: Boolean, selectionLabel: String, color: Int, callback: (String, String) -> Unit) {
+            if (rippleColor != color) {
+                ripple.setColor(ColorStateList.valueOf(color))
+                rippleColor = color
+            }
             label = selectionLabel
             dispatch = callback
             button.gravity = Gravity.START or Gravity.CENTER_VERTICAL

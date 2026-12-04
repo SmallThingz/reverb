@@ -47,14 +47,24 @@ class NativeWindowInsetsMaterialTest {
                 expected.eraseColor(Color.MAGENTA)
                 fun stripe(top: Int, bottom: Int, base: Int, alpha: Int, seed: Int) {
                     val shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-                    shader.setLocalMatrix(Matrix().apply {
-                        setTranslate(Math.floorMod(seed * 37, tile.width).toFloat(),
-                            Math.floorMod(seed * 61, tile.height).toFloat())
-                    })
+                    if (seed != 0) {
+                        shader.setLocalMatrix(Matrix().apply {
+                            setTranslate(Math.floorMod(seed * 37, tile.width).toFloat(),
+                                Math.floorMod(seed * 61, tile.height).toFloat())
+                        })
+                    }
+                    // Match NoiseDrawable's two full-bounds rects under the edge clip.
+                    val flags = Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG
+                    val fill = Paint(flags).apply { color = base }
+                    val grain = Paint(flags).also {
+                        it.color = Color.BLACK
+                        it.shader = shader
+                        it.alpha = alpha
+                    }
                     val save = reference.save()
                     reference.clipRect(0, top, width, bottom)
-                    reference.drawColor(base)
-                    reference.drawPaint(Paint().also { it.shader = shader; it.alpha = alpha })
+                    reference.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+                    reference.drawRect(0f, 0f, width.toFloat(), height.toFloat(), grain)
                     reference.restoreToCount(save)
                 }
                 stripe(0, band, Color.BLACK, 255, 0x5A17)

@@ -3,7 +3,10 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from export_native_android_strings import export, FILENAME
+if __package__:
+    from .export_native_android_strings import export, FILENAME
+else:
+    from export_native_android_strings import export, FILENAME
 
 
 class NativeAndroidStringsTest(unittest.TestCase):

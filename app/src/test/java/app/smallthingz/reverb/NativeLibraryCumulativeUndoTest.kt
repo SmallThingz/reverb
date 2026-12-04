@@ -45,6 +45,8 @@ class NativeLibraryCumulativeUndoTest {
         val classification = CompletableDeferred<RecordingDeletionPlan>()
         var catalog = listOf(a, b, c)
         var nextScan: CompletableDeferred<List<RecordingEntity>>? = null
+        var reportedOutcomes: List<Boolean>? = null
+        var scanFailure: Exception? = null
         var currentRoute = true
         val screen = NativeLibraryScreen(object : NativeScreenHost {
             override val activity = owner.get()
@@ -55,7 +57,7 @@ class NativeLibraryCumulativeUndoTest {
             override fun launchPicker(code: Int, intent: Intent) = Unit
             override fun requestPermissions(code: Int, names: Array<String>) = Unit
         }, knownRecordings = { catalog },
-            refreshRecordings = { nextScan?.await() ?: catalog },
+            refreshRecordings = { scanFailure?.let { throw it }; nextScan?.await() ?: catalog },
             planDeletion = { _, accepted ->
                 assertTrue("All targets must stop before storage classification", stopped.containsAll(accepted))
                 planned += accepted.toList()
@@ -63,8 +65,9 @@ class NativeLibraryCumulativeUndoTest {
             }, enqueuePrompt = { targets -> prompts += targets.toList(); receipt }, stopPlayback = { stopped += it },
             submitDeletion = { _, targets ->
                 submissions += targets.toList()
-                catalog = catalog.filterNot { row -> targets.any { sameRecordingActionTarget(it, row) } }
-                CompletableDeferred(RecordingDeletionBatchResult(List(targets.size) { true }, false))
+                if (reportedOutcomes == null)
+                    catalog = catalog.filterNot { row -> targets.any { sameRecordingActionTarget(it, row) } }
+                CompletableDeferred(RecordingDeletionBatchResult(reportedOutcomes ?: List(targets.size) { true }, false))
             })
 
         init { screen.start(); main.idle() }
@@ -148,6 +151,30 @@ class NativeLibraryCumulativeUndoTest {
         f.screen.stop()
         f.screen.stop()
         assertEquals(listOf(listOf(b)), f.submissions)
+    }
+
+    @Test fun malformedReceiptsProtectTheWholeCatalogThroughFailedRefreshUntilReconciliation() {
+        for (outcomes in listOf(emptyList(), listOf(true, false))) Fixture().use { f ->
+            f.reportedOutcomes = outcomes
+            f.delete(a)
+            f.scanFailure = java.io.IOException("catalog temporarily unavailable")
+            if (outcomes.isEmpty()) f.advance(5000) else {
+                f.screen.stop()
+                f.screen.start()
+                f.main.idle()
+            }
+            assertFalse(f.row(a).enabled)
+            assertTrue(f.items().none { it.id.endsWith(".undo") })
+            f.screen.stop()
+            f.screen.start()
+            f.main.idle()
+            assertFalse(f.row(a).enabled)
+            assertEquals(listOf(listOf(a)), f.submissions)
+            f.scanFailure = null
+            f.tap("library.refresh")
+            assertTrue(f.row(a).enabled)
+            assertEquals(listOf(listOf(a)), f.submissions)
+        }
     }
 
     @Test fun rejectedSecondPlanKeepsTheOriginalDeadline() = Fixture().use { f ->

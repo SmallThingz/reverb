@@ -6,6 +6,8 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import app.smallthingz.reverb.nativeui.isReadyForHighlightedContinue
 import app.smallthingz.reverb.nativeui.OnboardingPageContentState
@@ -24,8 +26,6 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private val launchers = mutableListOf<ActivityResultLauncher<String>>()
     private var form: NativeFormEntries? = null
     private var feedbackObserver: Job? = null
-    private var failure: FeedbackEvent? = null
-    private var dismissedFailure: Long? = null
     private var error: String? = null
     private var editing: String? = null
     private var raw = ""
@@ -33,8 +33,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var point = 0
 
     override fun restoreState(state: Bundle) {
-        restored = state
-        dismissedFailure = state.getLong("dismissed_failure").takeIf { state.containsKey("dismissed_failure") }
+        // The queue and its IDs belong to the current process. Older saves stored a dismissed ID.
+        restored = Bundle(state).apply { remove("dismissed_failure") }
         step = state.getInt("step").coerceIn(0, 2)
         state.getBundle("native_onboarding_viewport")?.getIntArray("vertical")?.let { saved ->
             for (i in vertical.indices) vertical[i] = saved.getOrNull(i)?.coerceAtLeast(0) ?: 0
@@ -48,7 +48,6 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
 
     override fun saveState() = Bundle(restored ?: Bundle()).apply {
         captureScroll()
-        dismissedFailure?.let { putLong("dismissed_failure", it) }
         putInt("step", step)
         putInt("editor_scroll", editorScroll)
         putBundle("native_onboarding_viewport", Bundle().apply {
@@ -66,10 +65,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     override fun start() {
         active = true
         if (feedbackObserver == null) feedbackObserver = activity.lifecycleScope.launch {
-            AppFeedbackCenter.events.collect { queue ->
-                val operation = activity.getString(R.string.recorder_state_persist_failed)
-                val latest = queue.lastOrNull { it.tone == FeedbackTone.ERROR && it.message.startsWith(operation) }
-                if (failure != latest) { failure = latest; if (active) host.invalidate() }
+            AppFeedbackCenter.events.map(::firstFailure).distinctUntilChanged().collect {
+                if (active) host.invalidate()
             }
         }
         if (owner == null) {
@@ -116,13 +113,17 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         scrollRow = null
     }
 
+    private fun firstFailure(queue: List<FeedbackEvent>): FeedbackEvent? {
+        val operation = activity.getString(R.string.recorder_state_persist_failed)
+        return queue.firstOrNull { it.tone == FeedbackTone.ERROR && it.message.startsWith(operation) }
+    }
+
     private fun bindFailure(form: NativeFormEntries) {
-        val event = failure?.takeIf { it.id != dismissedFailure } ?: return
+        val event = firstFailure(AppFeedbackCenter.events.value) ?: return
         val dismiss = "failure.dismiss.${event.id}"
         form.confirmation(activity.getString(R.string.error), event.message,
             listOf(NativeItem(dismiss, activity.getString(android.R.string.ok)) to {
-                dismissedFailure = event.id
-                AppFeedbackCenter.acknowledge(event.id)
+                AppFeedbackCenter.acknowledgeDisplayed(event)
                 host.invalidate()
             }), dismissId = dismiss)
     }
@@ -349,7 +350,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     }
 
     override fun back(): Boolean {
-        failure?.takeIf { it.id != dismissedFailure }?.let {
+        firstFailure(AppFeedbackCenter.events.value)?.let {
             form?.action("failure.dismiss.${it.id}", "")
             return true
         }

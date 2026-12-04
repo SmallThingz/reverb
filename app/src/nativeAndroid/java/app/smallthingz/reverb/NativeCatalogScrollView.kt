@@ -3,8 +3,12 @@ package app.smallthingz.reverb
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ScrollView
 import kotlin.math.roundToInt
 
@@ -15,6 +19,9 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
     private var visibleUntil = 0L
     private var pointer = MotionEvent.INVALID_POINTER_ID
     private var grab = 0f
+    var onUserScroll: (() -> Unit)? = null
+    private var touchScrollReported = false
+    private var handlingScrollKey = false
     var darkThumb = false
     var catalogThumb = false
         set(value) {
@@ -67,6 +74,7 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            touchScrollReported = false
             endDrag()
             if (catalogThumb && maximum > 0 && travel > 0 && event.x >= width - 18 * density &&
                 event.y in (thumbTop - 6 * density)..(thumbTop + thumbHeight + 6 * density)) {
@@ -80,6 +88,7 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
                 grab = event.y - thumbTop
                 parent?.requestDisallowInterceptTouchEvent(true)
                 reveal()
+                reportTouchScroll()
                 return true
             }
         }
@@ -95,5 +104,74 @@ internal open class NativeCatalogScrollView(context: Context) : ScrollView(conte
             reveal()
         }
         return true
+    }
+
+    private fun reportTouchScroll() {
+        if (catalogThumb && !touchScrollReported) {
+            touchScrollReported = true
+            onUserScroll?.invoke()
+        }
+    }
+
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+        val intercepted = super.onInterceptTouchEvent(event)
+        if (intercepted && maximum > 0 && event.actionMasked == MotionEvent.ACTION_MOVE) reportTouchScroll()
+        return intercepted
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val previousY = scrollY
+        val handled = super.onTouchEvent(event)
+        if (handled && event.actionMasked == MotionEvent.ACTION_MOVE && scrollY != previousY) reportTouchScroll()
+        return handled
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val handled = super.onGenericMotionEvent(event)
+        if (catalogThumb && handled && event.actionMasked == MotionEvent.ACTION_SCROLL &&
+            (event.getAxisValue(MotionEvent.AXIS_VSCROLL) != 0f || event.getAxisValue(MotionEvent.AXIS_SCROLL) != 0f)) {
+            onUserScroll?.invoke()
+        }
+        return handled
+    }
+
+    override fun executeKeyEvent(event: KeyEvent): Boolean {
+        handlingScrollKey = catalogThumb && event.action == KeyEvent.ACTION_DOWN
+        try { return super.executeKeyEvent(event) } finally { handlingScrollKey = false }
+    }
+
+    override fun pageScroll(direction: Int): Boolean = super.pageScroll(direction).also {
+        if (it && handlingScrollKey) onUserScroll?.invoke()
+    }
+
+    override fun fullScroll(direction: Int): Boolean = super.fullScroll(direction).also {
+        if (it && handlingScrollKey) onUserScroll?.invoke()
+    }
+
+    override fun arrowScroll(direction: Int): Boolean {
+        val before = findFocus()
+        val oldY = scrollY
+        val handled = super.arrowScroll(direction)
+        if (handlingScrollKey && handled) {
+            val focus = findFocus()
+            // Directional keys can move focus between two fully visible rows without scrolling.
+            if (oldY != scrollY || before === focus) onUserScroll?.invoke()
+            else if (focus != null && focus !== this) {
+                val bounds = Rect()
+                focus.getDrawingRect(bounds)
+                offsetDescendantRectToMyCoords(focus, bounds)
+                if (computeScrollDeltaToGetChildRectOnScreen(bounds) != 0) onUserScroll?.invoke()
+            }
+        }
+        return handled
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        val handled = super.performAccessibilityAction(action, arguments)
+        if (catalogThumb && handled && (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
+            action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
+            action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id ||
+            action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id)) onUserScroll?.invoke()
+        return handled
     }
 }

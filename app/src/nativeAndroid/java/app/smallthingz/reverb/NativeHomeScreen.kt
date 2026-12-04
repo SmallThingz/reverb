@@ -270,7 +270,7 @@ internal class NativeHomeScreen(
         service?.let { recorder ->
             detachedClear = clearStatus?.let { DetachedClear(WeakReference(recorder), it) }
         }
-        blob.source(null, null, Long.MIN_VALUE, false)
+        blob.source(null, null, Long.MIN_VALUE, false, false, null)
         main.removeCallbacks(poll)
         pollInFlight = null
         commands.retire()
@@ -312,7 +312,9 @@ internal class NativeHomeScreen(
         if (!started || closed) return
         val next = buildPage()
         val active = state?.takeIf { it.listening && it.active == slot }?.active
-        blob.source(service, active, lastGeneration, state?.buffer(slot)?.full == true)
+        val displayed = state?.buffer(slot)
+        blob.source(service, active, lastGeneration, displayed?.full == true, displayed?.enabled == true,
+            slot.takeIf { hasAudio(state, displayed) })
         if (next != lastPage) { lastPage = next; host.invalidate() }
     }
     override fun page() = lastPage ?: buildPage().also { lastPage = it }
@@ -323,6 +325,9 @@ internal class NativeHomeScreen(
         return result.primary to result.secondary.orEmpty()
     }
     private fun busy() = state?.exporting == true || saveReceiver != null || exportPending || clearStatus != null
+    private fun hasAudio(s: State?, b: Buffer?) =
+        s?.retention != null && b?.enabled == true && b.seconds > 0f && !busy()
+
     private fun captureEnabled(s: State?, slot: BufferSlot): Boolean {
         if (s == null || commandPending || busy()) return false
         val action = captureBlobTapAction(slot, s.listening, s.active, s.one.enabled, s.one.full, s.loop.enabled)
@@ -364,7 +369,7 @@ internal class NativeHomeScreen(
         }
         val (primary, secondary) = readout(s, b)
         val canTap = captureEnabled(s, displayed)
-        val hasAudio = s?.retention != null && b?.enabled == true && b.seconds > 0f && !busy()
+        val hasAudio = hasAudio(s, b)
         return NativePage(text(R.string.app_name), buildList {
             addAll(toolbar)
             for (buffer in listOf(BufferSlot.ONE_SHOT, BufferSlot.LOOPING)) {

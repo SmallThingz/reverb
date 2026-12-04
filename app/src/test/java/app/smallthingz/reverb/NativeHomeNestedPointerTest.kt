@@ -1,126 +1,87 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.input.phase.NativeClickPhaseConsumption
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePhasePointerNode
-import smallthingz.ui.input.phase.NativePointerPass
-import smallthingz.ui.input.phase.NativePointerPhaseTree
-
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.pointer.PointerType
+import android.app.Application
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
-/** Same retained nodes and consumption are delivered through one parent/child pass tree. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeHomeNestedPointerTest {
-    @Test fun verticalRevealCancelsBlobClickAndHorizontalSlopInFinal() {
-        val harness = Harness()
-        harness.send(Offset.Zero, down = true)
-        harness.send(Offset(2f, 9f))
-        harness.send(Offset(2f, 19f))
-        harness.send(Offset(2f, 19f), up = true)
-        assertEquals(listOf("vertical:start", "vertical:5.0", "vertical:10.0", "vertical:end"), harness.calls)
-        assertEquals(0, harness.clicks)
-        assertEquals(1, harness.clickCancellations)
-    }
-
-    @Test fun horizontalChildWinsWhenBothAxesCrossSlopInSameMainPass() {
-        val harness = Harness()
-        harness.send(Offset.Zero, down = true)
-        harness.send(Offset(9f, 9f))
-        harness.send(Offset(19f, 19f))
-        harness.send(Offset(19f, 19f), up = true)
-        assertEquals(listOf("horizontal:start", "horizontal:5.0", "horizontal:10.0", "horizontal:end"), harness.calls)
-        assertEquals(0, harness.clicks)
-        assertEquals(1, harness.clickCancellations)
-    }
-
-    @Test fun childButtonTapSurvivesConsumedDownAndDoesNotRevealEitherPanel() {
-        val harness = Harness()
-        harness.send(Offset.Zero, down = true)
-        harness.send(Offset.Zero, up = true)
-        assertTrue(harness.calls.isEmpty())
-        assertEquals(1, harness.clicks)
-        assertEquals(0, harness.clickCancellations)
-    }
-
-    @Test fun actualStreamCancellationCancelsOneActiveParentDrag() {
-        val harness = Harness()
-        harness.send(Offset.Zero, down = true)
-        harness.send(Offset(0f, -9f))
-        harness.cancel()
-        assertEquals(listOf("vertical:start", "vertical:-5.0", "vertical:cancel"), harness.calls)
-        assertEquals(0, harness.clicks)
-        assertEquals(1, harness.clickCancellations)
-    }
-
-    @Test fun pointerInputKeyReplacementDoesNotInventDragCancellationCallback() {
-        val harness = Harness()
-        harness.send(Offset.Zero, down = true)
-        harness.send(Offset(0f, 9f))
-        harness.vertical.restart()
-        harness.send(Offset(0f, 9f), up = true)
-        assertEquals(listOf("vertical:start", "vertical:5.0"), harness.calls)
-        assertEquals(0, harness.clicks)
-    }
-
-    private class Harness {
-        val calls = mutableListOf<String>()
+    private class Child(val host: NativeMotionHostFixture) {
         var clicks = 0
-        var clickCancellations = 0
-        private var clicking = false
-        private val clickPhase = NativeClickPhaseConsumption()
-        val vertical = NativeHomeVerticalDrag({ 4f },
-            { calls += "vertical:start" }, { calls += "vertical:$it" },
-            { calls += "vertical:end" }, { calls += "vertical:cancel" })
-        private val horizontal = NativeHomeHorizontalDrag({ 4f },
-            { calls += "horizontal:start" }, { calls += "horizontal:$it" },
-            { calls += "horizontal:end" }, { calls += "horizontal:cancel" })
-        private val tree = NativePointerPhaseTree()
-        private var old = Offset.Zero
-        private var time = 0L
-        init {
-            val parent = node(vertical::dispatch, vertical::cancel)
-            val child = node(horizontal::dispatch, horizontal::cancel)
-            val button = node({ event, pass ->
-                when (pass) {
-                    NativePointerPass.MAIN -> clickPhase.main(event) { consumed, consume ->
-                        val change = event.changes.single()
-                        if (change.changedToDown && !consumed) { clicking = true; consume(false) }
-                        else if (change.changedToUp && clicking && !consumed) {
-                            consume(false)
-                            clicks++
-                            clicking = false
-                        }
-                        true // Android stream handling never becomes movement consumption.
-                    }
-                    NativePointerPass.FINAL -> clickPhase.final(event) {
-                        if (it && clicking) { clicking = false; clickCancellations++ }
-                    }
-                    NativePointerPass.INITIAL -> Unit
-                }
-            }, {
-                if (clicking) { clicking = false; clickCancellations++ }
-                clickPhase.cancel()
-            })
-            tree.add(1L, listOf(parent, child, button))
-        }
-
-        fun send(position: Offset, down: Boolean = false, up: Boolean = false) {
-            val event = NativeDragPointerEvent(listOf(NativeDragPointerChange(1L, time, position,
-                old, !up, !down, PointerType.Touch, position)), Offset.Zero)
-            tree.dispatch { _, _ -> event }
-            if (up) tree.release(setOf(1L))
-            old = position
-            time += 10
-        }
-        fun cancel() = tree.cancel()
-        private fun node(deliver: (NativeDragPointerEvent, NativePointerPass) -> Unit, cancelInput: () -> Unit) =
-            object : NativePhasePointerNode {
-                override val attached = true
-                override fun dispatch(event: NativeDragPointerEvent, pass: NativePointerPass) = deliver(event, pass)
-                override fun cancel() = cancelInput()
+        var cancels = 0
+        val button = View(host.activity).apply {
+            setOnClickListener { clicks++ }
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) cancels++
+                false
             }
+        }
+        init {
+            host.motion.content.addView(button, FrameLayout.LayoutParams(500, 1000))
+            button.layout(0, 0, 500, 1000)
+        }
+        fun send(action: Int, y: Float) = host.touch.one(action, 40f, y)
+    }
+
+    @Test fun acceptedVerticalRevealCancelsChildOnceAndCommitsOnePanel() = NativeMotionHostFixture().use { f ->
+        val child = Child(f)
+        child.send(MotionEvent.ACTION_DOWN, 100f); child.send(MotionEvent.ACTION_MOVE, 180f)
+        child.send(MotionEvent.ACTION_MOVE, 340f); child.send(MotionEvent.ACTION_UP, 340f)
+        assertEquals("settings", f.routes.current)
+        assertEquals(1, f.navigationCount); assertEquals(1, child.cancels); assertEquals(0, child.clicks)
+    }
+
+    @Test fun diagonalBlobDragAndVerticalBlobStreamNeverBecomePanelGestures() = NativeMotionHostFixture().use { f ->
+        val blob = NativeMeasuredBlob(f.activity).apply { setWillNotDraw(true) } // Touch-only host fixture.
+        f.motion.content.addView(blob, FrameLayout.LayoutParams(500, 1000))
+        blob.layout(0, 0, 500, 1000)
+        val commits = mutableListOf<Float>()
+        var clicks = 0
+        blob.setOnClickListener { clicks++ }
+        blob.onSeekRelease = { _, end -> commits.add(end) }
+        f.motion.admitsHome = { _, _ -> false } // MainActivity excludes the blob's visible rect on DOWN.
+        for (endX in listOf(200f, 42f)) {
+            f.touch.one(MotionEvent.ACTION_DOWN, 40f, 100f)
+            f.touch.one(MotionEvent.ACTION_MOVE, endX, 260f)
+            f.touch.one(MotionEvent.ACTION_UP, endX, 260f)
+        }
+        assertEquals(listOf(.4f), commits); assertEquals(0, clicks); assertEquals(0, f.navigationCount)
+    }
+
+    @Test fun buttonTapSurvivesParentObservationExactlyOnce() = NativeMotionHostFixture().use { f ->
+        val child = Child(f)
+        child.send(MotionEvent.ACTION_DOWN, 100f); child.send(MotionEvent.ACTION_UP, 100f)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(1, child.clicks); assertEquals(0, child.cancels); assertEquals(0, f.navigationCount)
+    }
+
+    @Test fun canceledParentStreamCannotCommitOrClick() = NativeMotionHostFixture().use { f ->
+        val child = Child(f)
+        for ((index, terminal) in listOf(MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP).withIndex()) {
+            child.send(MotionEvent.ACTION_DOWN, 800f); child.send(MotionEvent.ACTION_MOVE, 540f)
+            f.touch.event(terminal, Contact(7, 40f, 540f),
+                flags = if (terminal == MotionEvent.ACTION_UP) MotionEvent.FLAG_CANCELED else 0)
+            f.settle()
+            assertEquals(index + 1, child.cancels); assertEquals(0, child.clicks)
+            assertEquals("home", f.routes.current); assertFalse(f.motion.moving)
+        }
+    }
+
+    @Test fun retirementAfterClaimCannotProduceASecondChildCancelOrCommit() = NativeMotionHostFixture().use { f ->
+        val child = Child(f)
+        child.send(MotionEvent.ACTION_DOWN, 100f); child.send(MotionEvent.ACTION_MOVE, 350f)
+        f.motion.retire()
+        child.send(MotionEvent.ACTION_UP, 350f)
+        assertEquals(1, child.cancels); assertEquals(0, child.clicks); assertEquals(0, f.navigationCount)
     }
 }

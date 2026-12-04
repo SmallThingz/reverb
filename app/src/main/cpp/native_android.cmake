@@ -63,3 +63,14 @@ add_dependencies(reverb_ui reverb_ui_rust)
 target_link_libraries(reverb_ui PRIVATE "-Wl,--whole-archive" "${reverb_archive}" "-Wl,--no-whole-archive" dl m log)
 target_link_options(reverb_ui PRIVATE "-Wl,--version-script=${reverb_exports},--gc-sections,--no-undefined"
     "-Wl,-z,max-page-size=16384,-z,common-page-size=16384")
+
+# NativeSurfaceMaterial loads this library by name before probing colorNative.
+enable_language(CXX)
+set(surface_platform "${reverb_repo}/native-components/platform")
+add_library(smallthingz_ui_jni SHARED "${surface_platform}/android/surface_material.cpp")
+add_dependencies(smallthingz_ui_jni reverb_ui_rust)
+target_include_directories(smallthingz_ui_jni PRIVATE "${surface_platform}/common/include")
+target_compile_options(smallthingz_ui_jni PRIVATE -fno-exceptions -fno-rtti)
+target_link_libraries(smallthingz_ui_jni PRIVATE "${reverb_archive}" dl m log)
+target_link_options(smallthingz_ui_jni PRIVATE "-Wl,--exclude-libs,ALL,--gc-sections,--no-undefined"
+    "-Wl,-z,max-page-size=16384,-z,common-page-size=16384")

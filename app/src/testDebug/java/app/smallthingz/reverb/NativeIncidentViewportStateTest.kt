@@ -68,6 +68,28 @@ class NativeIncidentViewportStateTest {
         assertEquals(listOf(1 to 31, 0 to 31), host.requests)
     }
 
+    @Test fun shorterDateChooserDoesNotReplaceVisibleHistoryAnchorOnSameRoute() {
+        val host = Host()
+        val state = restored()
+        val history = List(12) { "row.$it" }
+        state.bind(history, host)
+        // The user scrolls after restoration. Chooser entry must capture the current placement.
+        host.measured = intArrayOf(6, 19)
+        state.stop(host)
+
+        // The chooser replaces history in the same window and fits without scrolling.
+        host.measured = intArrayOf(0, 0)
+        state.capture(host)
+        val duringChooser = state.saved()
+        assertArrayEquals(intArrayOf(6, 19), duringChooser.getIntArray("incidents_position"))
+        assertEquals("row.6", duringChooser.getString("incident_anchor"))
+
+        state.bind(history, host)
+        state.bind(history, host)
+        assertEquals(listOf(7 to 31, 6 to 19), host.requests)
+        assertArrayEquals(intArrayOf(6, 19), state.saved().getIntArray("incidents_position"))
+    }
+
     @Test fun emptiedListAndRetiredRouteCannotReviveOldAnchorOnReopen() {
         for (routeLeft in listOf(false, true)) {
             val host = Host()

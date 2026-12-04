@@ -42,6 +42,10 @@ impl ReverbTheme {
         }
     }
 
+    pub fn button_ripple_color(self) -> i32 {
+        (self.ink & 0xffffff | 0x1f000000) as i32
+    }
+
     /// Resolve public system color resources against this view's window configuration.
     pub fn resolve(env: &mut Env, view: &JObject, dark: bool) -> Result<Self> {
         env.with_local_frame(8, |env| {
@@ -248,7 +252,7 @@ pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &s
         if !env.is_instance_of(view, jni_str!("android/widget/TextView"))? { return Ok(()); }
         let size = match kind {
             "title" => TITLE_SP,
-            "button" | "choice" => LABEL_SP,
+            "button" | "choice" | "library-recording" => LABEL_SP,
             _ => BODY_SP,
         };
         let ink = if !enabled { theme.muted } else if dialog { theme.dialog_ink } else { theme.ink };
@@ -258,7 +262,7 @@ pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &s
         if kind == "button" {
             // The group's drawable owns the fill. Keep focus and press feedback on each row.
             let tint = env.call_static_method(jni_str!("android/content/res/ColorStateList"), jni_str!("valueOf"),
-                jni_sig!("(I)Landroid/content/res/ColorStateList;"), &[((theme.ink & 0xffffff | 0x1f000000) as i32).into()])?.l()?;
+                jni_sig!("(I)Landroid/content/res/ColorStateList;"), &[theme.button_ripple_color().into()])?.l()?;
             let mask = env.new_object(jni_str!("android/graphics/drawable/ColorDrawable"), jni_sig!("(I)V"), &[(-1).into()])?;
             let ripple = env.new_object(jni_str!("android/graphics/drawable/RippleDrawable"),
                 jni_sig!("(Landroid/content/res/ColorStateList;Landroid/graphics/drawable/Drawable;Landroid/graphics/drawable/Drawable;)V"),

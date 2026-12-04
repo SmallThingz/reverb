@@ -29,10 +29,13 @@ class NativeLibraryWindowFocusTest {
         val slots = List(10_000) { NativeLibrarySlot("recording.$it", "library-recording") }
         lateinit var renderer: NativeReverbWindow
         lateinit var editor: EditText
+        val clicks = mutableListOf<String>()
+        var enabled = true
         var mounted = 0 until 32
         fun present(first: Int, end: Int) {
             mounted = first until end
-            val items = mounted.filter { it != 1 }.map { NativeItem(slots[it].id, "Recording $it", kind = "library-recording") } +
+            val items = mounted.filter { it != 1 }.map { NativeItem(slots[it].id, "Recording $it", kind = "library-recording",
+                enabled = it != 12 || enabled) } +
                 NativeItem("focused-editor", "Name", "draft value", "edit")
             val itemRows = mounted.associateBy { slots[it].id } + ("focused-editor" to 1)
             renderer.present("library", NativePage("Library", items, libraryWindow =
@@ -53,7 +56,7 @@ class NativeLibraryWindowFocusTest {
             runOnDeviceMain {
                 val frame = FrameLayout(activity)
                 activity.setContentView(frame)
-                renderer = NativeReverbWindow(activity, frame, NativeBlobBinding(activity)) { _, _ -> false }
+                renderer = NativeReverbWindow(activity, frame, NativeBlobBinding(activity)) { id, _ -> clicks.add(id) }
                 opened = renderer
                 renderer.setStarted(true)
                 present(0, 32)
@@ -67,8 +70,29 @@ class NativeLibraryWindowFocusTest {
                 val viewport = checkNotNull(renderer.libraryViewport)
                 fun row() = descendants(viewport).filterIsInstance<Button>().single { it.text.toString() == "Recording 12" }
                 val overlapping = row()
+                val ripple = overlapping.background
+                assertTrue(ripple is android.graphics.drawable.RippleDrawable)
+                overlapping.isPressed = true
                 present(8, 40)
                 assertSame(overlapping, row())
+                assertSame(ripple, row().background)
+                assertTrue(row().isPressed)
+                overlapping.isPressed = false
+                enabled = false
+                present(8, 40)
+                assertFalse(row().isEnabled)
+                assertSame(ripple, row().background)
+                row().performClick()
+                assertTrue(clicks.isEmpty())
+                enabled = true
+                present(8, 40)
+                assertTrue(row().isEnabled)
+                assertSame(ripple, row().background)
+                row().performClick()
+                assertEquals(listOf("recording.12"), clicks)
+                present(40, 72)
+                overlapping.performClick()
+                assertEquals(listOf("recording.12"), clicks)
             }
             instrumentation.waitForIdleSync()
             runOnDeviceMain { checkNotNull(renderer.libraryViewport).scrollTo(0, Int.MAX_VALUE / 2) }

@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var root: FrameLayout
     private lateinit var insetHost: NativeWindowInsetsFrame
     private val blobBinding by lazy { NativeBlobBinding(this) }
+    private val incidentHistory by lazy(LazyThreadSafetyMode.NONE) { NativeIncidentHistory(this) }
     private lateinit var renderer: NativeReverbWindow
     private lateinit var routes: NativeRouteStack
     private lateinit var theme: ThemePresentationOwner
@@ -247,9 +248,9 @@ class MainActivity : ComponentActivity() {
         val screen = when (name) {
             "settings" -> NativeSettingsScreen(host)
             "library" -> NativeLibraryScreen(host)
-            "incidents" -> NativeIncidentsScreen(host)
+            "incidents" -> NativeIncidentsScreen(host, incidentHistory)
             "onboarding" -> NativeOnboardingScreen(host)
-            "home" -> NativeHomeScreen(host, blobBinding)
+            "home" -> NativeHomeScreen(host, blobBinding, incidentHistory)
             "about" -> NativeAboutScreen(host)
             else -> error("Unknown native screen $name")
         }

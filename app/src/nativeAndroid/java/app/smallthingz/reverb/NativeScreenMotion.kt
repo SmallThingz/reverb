@@ -6,10 +6,13 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Picture
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
+import androidx.activity.ComponentActivity
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -25,6 +28,7 @@ internal class NativePanelDrag(private val slop: Float) {
     private var originX = 0f
     private var originY = 0f
     private var height = 0f
+    private var base = 0f
     var claimed = false
         private set
     var progress = 0f
@@ -53,8 +57,13 @@ internal class NativePanelDrag(private val slop: Float) {
             if (travel <= horizontal) { cancel(); return false }
             claimed = true
         }
-        progress = panelRevealProgress(travel - slop, height)
+        progress = panelRevealProgress(base * height + travel - slop, height)
         return true
+    }
+
+    fun anchor(pose: Float, x: Float, y: Float) {
+        base = pose
+        move(x, y)
     }
 
     fun finish(): String? {
@@ -65,6 +74,7 @@ internal class NativePanelDrag(private val slop: Float) {
 
     fun cancel() {
         sign = 0
+        base = 0f
         claimed = false
         progress = 0f
     }
@@ -94,30 +104,31 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     private var destination: Picture? = null
     private var home: Picture? = null
     private var destinationPresented = false
+    private var rawStart = 0f
     private var backStart = 1f
     private var pose = 0f
     private var edgeSign = 1
     private var animator: ValueAnimator? = null
     private var ownsStream = false
     val moving get() = panel != null
+    val closingToHome get() = moving && !entering && committed
 
     init { addView(content, LayoutParams(-1, -1)) }
 
-    private fun recordContent() = Picture().apply {
-        val canvas = beginRecording(width, height)
+    internal fun recordContent() = Picture().apply {
+        val canvas = beginRecording(content.width, content.height)
         try { content.draw(canvas) } finally { endRecording() }
     }
 
     private fun begin(route: String, opening: Boolean, edge: Int = BackEventCompat.EDGE_NONE,
                       leavingHome: Boolean = opening) {
-        val interrupted = if (!opening && panel == route &&
-            ((entering && destinationPresented) || (!entering && !committed))) pose else 1f
+        val interrupted = if (panel == route) pose else if (opening) 0f else 1f
         reset()
         if (width == 0 || height == 0 || !hasWindowFocus()) return
         panel = route
         entering = opening
         backStart = interrupted
-        pose = if (opening) 0f else interrupted
+        pose = interrupted
         edgeSign = horizontalPanelSign(edge, layoutDirection == LAYOUT_DIRECTION_RTL)
         source = recordContent()
         content.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -127,8 +138,9 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         invalidate()
     }
 
-    fun startBack(route: String?, edge: Int) {
+    fun startBack(route: String?, edge: Int, progress: Float = 0f) {
         if (route != null && (!moving || (route == panel && (destinationPresented || !committed)))) {
+            rawStart = progress.coerceIn(0f, 1f)
             begin(route, false, edge)
             if (destination == null && moving) destination = preview("home")
         }
@@ -136,7 +148,12 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
 
     fun progressBack(progress: Float) {
         if (moving && !entering && !committed && animator == null) {
-            pose = backPanelPose(backStart, progress)
+            val raw = progress.coerceIn(0f, 1f)
+            pose = when {
+                raw == rawStart -> backStart
+                raw < rawStart -> 1f - (1f - backStart) * raw / rawStart
+                else -> backPanelPose(backStart, (raw - rawStart) / (1f - rawStart))
+            }
             invalidate()
         }
     }
@@ -158,6 +175,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         if (panel != target || entering != opening || committed) begin(target, opening, leavingHome = from == "home")
         if (!moving) return
         committed = true
+        importantForAccessibility = if (entryBackAvailable) IMPORTANT_FOR_ACCESSIBILITY_YES else IMPORTANT_FOR_ACCESSIBILITY_AUTO
         val previous = animator
         animator = null
         previous?.cancel()
@@ -174,7 +192,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
 
     private fun settle(end: Float) {
         animator?.let { animator = null; it.cancel() }
-        if (pose == end || !ValueAnimator.areAnimatorsEnabled()) { reset(); return }
+        if (pose == end || !ValueAnimator.areAnimatorsEnabled()) { pose = end; reset(); return }
         // ValueAnimator applies the platform duration scale, including changes while running.
         animator = ValueAnimator.ofFloat(pose, end).apply {
             duration = (220 * abs(end - pose)).roundToLong().coerceAtLeast(1)
@@ -186,6 +204,26 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
             })
         }
         animator?.start()
+    }
+
+    private val entryBackAvailable get() = panel == "incidents" && entering && committed
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (entryBackAvailable) {
+            info.isClickable = true
+            info.contentDescription = context.getString(R.string.back)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+        }
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (entryBackAvailable && action == AccessibilityNodeInfo.ACTION_CLICK) {
+            val activity = context as? ComponentActivity ?: return false
+            activity.onBackPressedDispatcher.onBackPressed()
+            return true
+        }
+        return super.performAccessibilityAction(action, arguments)
     }
 
     override fun dispatchDraw(canvas: Canvas) {
@@ -213,22 +251,28 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 ownsStream = moving
-                drag.begin(event.x, event.y, height.toFloat(), !moving && hasWindowFocus() &&
+                val canRetake = animator != null && ((entering && !committed) || (!entering && destinationPresented))
+                drag.begin(event.x, event.y, height.toFloat(), (!moving || canRetake) && hasWindowFocus() &&
                     admitsHome(event.rawX, event.rawY))
+                if (moving && drag.route != panel) drag.cancel()
             }
             MotionEvent.ACTION_MOVE -> {
                 if (drag.pending && !admitsHomeOrigin()) {
                     if (drag.claimed) settle(0f)
                     drag.cancel()
                 }
+                val wasClaimed = drag.claimed
                 if (drag.move(event.x, event.y)) {
-                    if (!ownsStream) {
+                    if (!wasClaimed) {
                         val cancel = MotionEvent.obtain(event)
                         cancel.action = MotionEvent.ACTION_CANCEL
                         try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
                         ownsStream = true
                         begin(drag.route, true)
-                        if (moving) destination = preview(drag.route)
+                        if (moving) {
+                            drag.anchor(pose, event.x, event.y)
+                            destination = preview(drag.route)
+                        }
                     }
                     pose = drag.progress
                     invalidate()
@@ -239,8 +283,12 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
                 drag.cancel()
             }
             MotionEvent.ACTION_UP -> {
-                if (drag.claimed) {
+                if (drag.claimed && event.flags and MotionEvent.FLAG_CANCELED != 0) {
+                    drag.cancel()
+                    settle(0f)
+                } else if (drag.claimed) {
                     drag.move(event.x, event.y)
+                    pose = drag.progress
                     val target = drag.finish()
                     if (target != null) navigate(target)
                     if (!committed) settle(0f)
@@ -261,6 +309,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         running?.cancel()
         if (panel != null && ((entering && !committed) || (!entering && committed))) home = null
         destinationPresented = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
         content.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
         source = null
         destination = null

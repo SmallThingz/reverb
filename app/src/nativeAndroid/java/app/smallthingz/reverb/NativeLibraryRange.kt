@@ -17,7 +17,7 @@ internal class NativeLibraryRange(
     private val context: Context,
     val row: RecordingEntity,
     override val id: String,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val changed: () -> Unit,
     private val failed: (Throwable) -> Unit,
 ) : NativeLibraryDetail {
@@ -54,7 +54,13 @@ internal class NativeLibraryRange(
     }
 
     init { NativeLibraryRangeSlots.publish(id, view) }
-    private val load: Job = scope.launch {
+    private var load: Job? = null
+    override fun loadWaveform(recording: RecordingEntity) {
+        if (closed || load != null || !sameRecordingActionTarget(row, recording)) return
+        load = scope.launch { readWaveform(recording) }
+    }
+
+    private suspend fun readWaveform(row: RecordingEntity) {
         try {
             val app = context.applicationContext
             val cached = isValidRecordingWaveformCache(row, row.waveformData, row.waveformRevision)
@@ -214,7 +220,7 @@ internal class NativeLibraryRange(
         if (closed) return
         closed = true
         generation++
-        load.cancel()
+        load?.cancel()
         try { preview.close() } finally {
             NativeLibraryRangeSlots.retire(id)
             view.close()

@@ -38,7 +38,8 @@ final class ReverbMaterialBinding extends LayerDrawable {
         layer.getPaint().setShader(shader);
         layer.getPaint().setFilterBitmap(true);
         layer.getPaint().setDither(true);
-        layer.setAlpha(alpha);
+        // Keep drawable opacity at 255 so ShapeDrawable preserves the exact paint coverage.
+        layer.getPaint().setAlpha(alpha);
         return layer;
     }
 

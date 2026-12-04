@@ -1,3 +1,6 @@
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
 // Applied to :app. Generate the DEX input with the emitter in the same
 // checkout as the Rust dependency. Use the Android project's normal identity.
 def androidBridgeSource = rootProject.file('native-ui/crates/native-ui/android')
@@ -28,4 +31,42 @@ def emitBridge = tasks.register('generateNativeAndroidBridge', Exec) {
 dependencies.add('implementation', files(bridgeJar).builtBy(emitBridge))
 android.buildTypes.configureEach {
     proguardFile new File(androidBridgeSource, 'consumer-rules.pro')
+    proguardFile rootProject.file('native-components/platform/android/consumer-rules.pro')
+}
+
+// The Android merge owns these derived files. The tracked app values take precedence in the exporter.
+@CacheableTask
+abstract class GenerateReverbComponentStrings extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.RELATIVE)
+    abstract RegularFileProperty getExporter()
+
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getCatalogs()
+
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getAppValues()
+
+    @OutputDirectory
+    abstract DirectoryProperty getGeneratedRes()
+
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void generate() {
+        def script = exporter.get().asFile
+        def output = generatedRes.get().asFile
+        output.mkdirs()
+        execOperations.exec { commandLine 'python3', script, output }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def generate = tasks.register("generate${variant.name.capitalize()}NativeComponentStrings", GenerateReverbComponentStrings) {
+        exporter.set(rootProject.layout.projectDirectory.file('scripts/export_native_android_strings.py'))
+        catalogs.from(rootProject.fileTree('native-components/translations') { include '*/strings.xml' },
+            rootProject.fileTree('native-components/app/reverb/translations') { include '*/strings.xml' })
+        appValues.from(fileTree('src/main/res') { include 'values*/*.xml' })
+    }
+    variant.sources.res.addGeneratedSourceDirectory(generate, { task -> task.generatedRes })
 }

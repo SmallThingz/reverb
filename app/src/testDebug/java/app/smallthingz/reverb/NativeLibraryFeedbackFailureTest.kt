@@ -1,0 +1,84 @@
+package app.smallthingz.reverb
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+
+private const val START_FAILURE = "Playback service denied by test policy"
+
+class RejectPlaybackStartApplication : Application() {
+    override fun startForegroundService(service: Intent): ComponentName? {
+        if (service.component?.className == RecordingPlaybackService::class.java.name) {
+            throw SecurityException(START_FAILURE)
+        }
+        return super.startForegroundService(service)
+    }
+}
+
+internal fun rejectedPlaybackMessage(context: Context) = actionableErrorMessage(
+    context, context.getString(R.string.recording_playback_failed), SecurityException(START_FAILURE),
+)
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30], application = RejectPlaybackStartApplication::class)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeLibraryFeedbackFailureTest {
+    @Test fun rowOpenAndExpandedPlayEachQueueOneServiceCauseWhileUndoIsVisible() = LibraryScreenFixture().use { f ->
+        f.catalog = List(100) { f.recording("row$it") }
+        f.start()
+        val window = checkNotNull(f.page().libraryWindow)
+        window.request(window.revision, 80, 95)
+        f.menu(f.catalog[83], "delete")
+        val open = f.row(f.catalog[84]).id
+        val expected = rejectedPlaybackMessage(f.host.activity)
+        fun checkAttempt(id: String) {
+            val before = AppFeedbackCenter.events.value
+            f.tap(id)
+            val added = AppFeedbackCenter.events.value.filterNot { it in before }
+            val event = added.single()
+            try {
+                assertEquals(expected, event.message)
+                assertEquals(FeedbackTone.ERROR, event.tone)
+                val page = f.page()
+                assertTrue(page.items.any { it.id.endsWith(".undo") })
+                assertFalse(page.items.any { it.id == "library.notice" })
+            } finally {
+                AppFeedbackCenter.acknowledge(event.id)
+            }
+        }
+        checkAttempt(open)
+        checkAttempt(f.page().items.single { it.id.endsWith(".play") }.id)
+    }
+
+    @Test fun catalogRetryAfterLoadingRowsQueuesOneErrorWithTheProviderCause() = LibraryScreenFixture().use { f ->
+        f.start()
+        val failure = IOException("Catalog read interrupted by provider")
+        val before = AppFeedbackCenter.events.value
+        val scan = CompletableDeferred<List<RecordingEntity>>()
+        f.scanGate = scan
+        f.tap("library.refresh")
+        scan.completeExceptionally(failure)
+        f.idle()
+        val event = AppFeedbackCenter.events.value.filterNot { it in before }.single()
+        try {
+            val context = f.host.activity
+            assertEquals(actionableErrorMessage(context, context.getString(R.string.recordings_refresh_failed), failure), event.message)
+            assertEquals(FeedbackTone.ERROR, event.tone)
+            assertEquals(f.a.displayName, f.row(f.a).label)
+            f.scanGate = null
+            f.tap("library.refresh")
+            assertEquals(listOf(event), AppFeedbackCenter.events.value.filterNot { it in before })
+        } finally {
+            AppFeedbackCenter.acknowledge(event.id)
+        }
+    }
+}

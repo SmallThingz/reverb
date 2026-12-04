@@ -17,6 +17,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowEnvironment
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -80,7 +81,35 @@ class NativeActivityLifecycleTest {
         assertEquals(listOf("home", "library"), state.getStringArrayList(NATIVE_ROUTES))
     }
 
+    @Test fun restoredIncidentsSelectionConsumesBackBeforeReturningToItsLibraryCaller() {
+        completeOnboarding()
+        val history = arrayListOf("home", "library", "incidents")
+        val saved = Bundle().apply {
+            putStringArrayList(NATIVE_ROUTES, history)
+            putBundle(NATIVE_SCREEN_STATES, Bundle().apply {
+                putBundle("incidents", Bundle().apply { putBoolean("selecting", true) })
+            })
+        }
+        val first = Robolectric.buildActivity(MainActivity::class.java).create(saved).start().resume()
+        first.get().onBackPressedDispatcher.onBackPressed()
+        val afterSelection = Bundle().also { first.pause().saveInstanceState(it) }
+        first.stop().destroy()
+        assertEquals(history, afterSelection.getStringArrayList(NATIVE_ROUTES))
+        val incidents = requireNotNull(afterSelection.getBundle(NATIVE_SCREEN_STATES)?.getBundle("incidents"))
+        assertFalse(incidents.getBoolean("selecting", true))
+
+        val second = Robolectric.buildActivity(MainActivity::class.java)
+            .create(afterSelection).start().restoreInstanceState(afterSelection).resume()
+        second.get().onBackPressedDispatcher.onBackPressed()
+        val afterPop = Bundle().also { second.pause().saveInstanceState(it) }
+        second.stop().destroy()
+        assertEquals(listOf("home", "library"), afterPop.getStringArrayList(NATIVE_ROUTES))
+        assertFalse(requireNotNull(afterPop.getBundle(NATIVE_SCREEN_STATES)).containsKey("incidents"))
+    }
+
     @Test fun latestTapDuringOnboardingSurvivesRecreationAndOpensAfterCompletion() {
+        // SDK 35 queries the primary external directory when onboarding samples all-files access.
+        ShadowEnvironment.addExternalDir("onboarding-notification")
         val first = Robolectric.buildActivity(MainActivity::class.java, notification("old")).create().start().resume()
         first.pause().newIntent(notification("latest"))
         val saved = Bundle().also { first.saveInstanceState(it) }

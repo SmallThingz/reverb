@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import android.content.Context
+import kotlin.math.roundToLong
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.result.ActivityResultLauncher
@@ -25,7 +27,6 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     private var pendingRetentionTarget: ReverbService.BufferSlot? = null
     private val invalidBack = SettingsBackConfirmation()
     private var invalidBackHint = false
-    private var options = ""
     private var owner: NativeSettingsOwner? = null
     private var tiles: NativeQuickSettingsTilesOwner? = null
     private var form: NativeFormEntries? = null
@@ -41,7 +42,6 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         raw = state.getBundle("rawEditors") ?: Bundle()
         canonical = state.getBundle("editorModels") ?: Bundle()
         selectedPoint = state.getInt("curvePoint", 1)
-        options = state.getString("options").orEmpty()
     }
 
     override fun saveState() = Bundle(restored ?: Bundle()).apply {
@@ -51,7 +51,6 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         putBundle("rawEditors", Bundle(raw))
         putBundle("editorModels", Bundle(canonical))
         putInt("curvePoint", selectedPoint)
-        putString("options", options)
         owner?.let {
             putSerializable("draft", ArrayList(it.saveDraft()))
             putSerializable("picker", ArrayList(it.saveDirectoryPicker()))
@@ -141,7 +140,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 // A restored tile draft owns its input before its capacity has loaded.
                 val inline = tiles?.inline
                 return result.page(editorsReady = inline != null && inline.capacityReady &&
-                    inline.capacity?.maximumSeconds != null && inline.enabled)
+                    (inline.capacity?.maximumSeconds ?: 0) >= 1 && inline.durationSubmissionAllowed && inline.enabled)
             }
             raw.remove("tile.seconds")
             canonical.remove("tile.seconds")
@@ -179,27 +178,32 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             }
             val d = o.state.displayed
             val e = o.errors
+            val estimates = o.estimates
             if (value.retentionMode == RetentionMode.TIME) {
-                edit("time.one", "${activity.getString(R.string.buffer_one_shot)} (H:MM:SS)", d.oneShotTimeText, editable) { o.oneShotTimeChanged(session, it) }
-                edit("time.loop", "${activity.getString(R.string.retention_loop_label)} (H:MM:SS)", d.loopingTimeText, editable) { o.loopingTimeChanged(session, it) }
+                edit("time.one", "${activity.getString(R.string.buffer_one_shot)} (H:MM:SS)", d.oneShotTimeText, editable, e.oneShotTime?.let { activity.getString(it) }) { o.oneShotTimeChanged(session, it) }
+                text("estimate.one", settingsRetentionEstimate(activity, value.retentionMode, estimates.oneShotSizeMb, estimates.oneShotSeconds))
+                edit("time.loop", "${activity.getString(R.string.retention_loop_label)} (H:MM:SS)", d.loopingTimeText, editable, e.loopingTime?.let { activity.getString(it) }) { o.loopingTimeChanged(session, it) }
+                text("estimate.loop", settingsRetentionEstimate(activity, value.retentionMode, estimates.loopingSizeMb, estimates.loopingSeconds))
             } else {
-                edit("size.one", "${activity.getString(R.string.buffer_one_shot)} (MiB)", d.oneShotSizeText, editable) { o.oneShotSizeChanged(session, it) }
-                edit("size.loop", "${activity.getString(R.string.retention_loop_label)} (MiB)", d.loopingSizeText, editable) { o.loopingSizeChanged(session, it) }
+                edit("size.one", "${activity.getString(R.string.buffer_one_shot)} (MiB)", d.oneShotSizeText, editable, e.oneShotSize?.let { activity.getString(it) }) { o.oneShotSizeChanged(session, it) }
+                text("estimate.one", settingsRetentionEstimate(activity, value.retentionMode, estimates.oneShotSizeMb, estimates.oneShotSeconds))
+                edit("size.loop", "${activity.getString(R.string.retention_loop_label)} (MiB)", d.loopingSizeText, editable, e.loopingSize?.let { activity.getString(it) }) { o.loopingSizeChanged(session, it) }
+                text("estimate.loop", settingsRetentionEstimate(activity, value.retentionMode, estimates.loopingSizeMb, estimates.loopingSeconds))
             }
             listOfNotNull(e.oneShotTime, e.oneShotSize, e.loopingTime, e.loopingSize)
                 .distinct().forEach { text("validation.$it", activity.getString(it)) }
             text("audio.title", activity.getString(R.string.recording_settings_title), heading = true)
             val audio = o.audioOptions
-            choices(this, "route", activity.getString(R.string.input_route_label), value.route, audio.routes,
-                { activity.getString(it.labelRes) }, editable) { o.routeChanged(session, it) }
-            choices(this, "source", activity.getString(R.string.audio_source_label), value.source, audio.sources,
-                { activity.getString(it.labelRes) }, editable) { o.sourceChanged(session, it) }
             choices(this, "channels", activity.getString(R.string.channel_mode_label), value.channelMode, audio.channels,
                 { activity.getString(it.labelRes) }, editable) { o.channelChanged(session, it) }
             choices(this, "sample", activity.getString(R.string.sample_format_label), value.sampleFormat, PcmSampleFormat.entries,
                 { activity.getString(it.labelRes) }, editable) { o.sampleFormatChanged(session, it) }
             choices(this, "rate", activity.getString(R.string.sample_rate_label), value.sampleRate, audio.rates,
                 { "$it Hz" }, editable) { o.sampleRateChanged(session, it) }
+            choices(this, "source", activity.getString(R.string.audio_source_label), value.source, audio.sources,
+                { activity.getString(it.labelRes) }, editable) { o.sourceChanged(session, it) }
+            choices(this, "route", activity.getString(R.string.input_route_label), value.route, audio.routes,
+                { activity.getString(it.labelRes) }, editable) { o.routeChanged(session, it) }
             val flac = value.format == ExportFormat.FLAC
             toggle("flac", activity.getString(R.string.output_compression), flac, editable && (flac || value.sampleFormat == PcmSampleFormat.PCM_16)) {
                 o.outputCompressionChanged(session, it)
@@ -212,42 +216,54 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                 o.silenceChanged(session, config, revision, config.copy(enabled = it))
             }
             if (config.enabled) {
+                val sampling = o.calibration
+                val allowed = editable && value.silenceCalibrationInput() == o.state.baseline.silenceCalibrationInput()
+                val histogram = decodeSilenceCalibrationHistogram(value.silenceHistogram)
+                    ?.takeIf { it.input == value.silenceCalibrationInput() }
+                val model = NativeSettingsCurveModel(config.points, selectedPoint.coerceIn(config.points.indices),
+                    histogram?.peaks, minOf(SILENCE_MAX_HZ, (histogram?.measuredSampleRate ?: value.sampleRate) / 2), revision)
+                interactive(NativeItem("curve.graph", activity.getString(R.string.silence_graph_description),
+                    kind = "settings-curve", enabled = editable && !sampling.running, curve = model)) { payload ->
+                    val edit = model.decodeEdit(payload) ?: return@interactive
+                    if (o.state.editRevision != revision || !o.featureInputReady(session)) return@interactive
+                    selectedPoint = edit.selected
+                    if (edit.changed) o.silenceChanged(session, config, revision, config.copy(points = edit.points))
+                }
+                val label = when {
+                    sampling.holding -> R.string.silence_release_to_finish
+                    sampling.running -> R.string.common_cancel
+                    else -> R.string.silence_calibrate
+                }
+                interactive(NativeItem("calibration.press", activity.getString(label),
+                    value = if (sampling.holding) "holding" else if (sampling.running) "timed" else "idle", kind = "settings-calibration",
+                    enabled = allowed || sampling.running)) { event ->
+                    when (event) {
+                        "down" -> if (allowed && !sampling.running) o.beginHeldCalibration()
+                        "tap" -> sampling.completeTap()
+                        "release" -> sampling.finishHeld()
+                        "cancel" -> if (sampling.holding) sampling.cancel()
+                        "click" -> if (sampling.running) sampling.cancel() else if (allowed) o.beginTimedCalibration()
+                    }
+                }
                 val clearanceText = editorText("clearance", config.clearanceDb.toString())
-                edit("clearance", "Clearance (dB)", clearanceText, editable && !o.calibration.running) {
+                val clearanceError = if ((clearanceText.toFloatOrNull() ?: Float.NaN) !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) {
+                    "Enter a clearance from $SILENCE_MIN_CLEARANCE_DB to $SILENCE_MAX_CLEARANCE_DB dB."
+                } else null
+                edit("clearance", "Clearance (dB)", clearanceText, editable && !o.calibration.running, clearanceError) {
                     val db = it.toFloatOrNull()
                     val valid = db != null && db in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB
                     remember("clearance", it, if (valid) db.toString() else config.clearanceDb.toString())
                     if (db != null && valid) {
-                        val histogram = decodeSilenceCalibrationHistogram(value.silenceHistogram)
-                        val peaks = histogram?.peaksFor(value.silenceCalibrationInput())
-                        val points = if (peaks != null && histogram != null) sampledSilenceCurve(peaks,
-                            minOf(SILENCE_MAX_HZ, histogram.measuredSampleRate / 2), db) else config.points
+                        val points = histogram?.let { sampledSilenceCurve(it.peaks, model.maximumHz, db) } ?: config.points
                         o.silenceChanged(session, config, revision, config.copy(clearanceDb = db, points = points))
                     }
                 }
-                if ((clearanceText.toFloatOrNull() ?: Float.NaN) !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) {
-                    text("clearance.error", "Enter a clearance from $SILENCE_MIN_CLEARANCE_DB to $SILENCE_MAX_CLEARANCE_DB dB.")
-                }
-                if (o.calibration.running) {
-                    text("calibration.elapsed", activity.getString(R.string.silence_sampling),
-                        formatSavedRecordingDuration(activity, o.calibration.elapsedMillis))
-                    if (o.calibration.holding) button("calibration.finish", activity.getString(R.string.done)) {
-                        o.calibration.finishHeld()
-                    }
-                    button("calibration.cancel", activity.getString(R.string.common_cancel)) { o.calibration.cancel() }
-                } else {
-                    val allowed = editable && value.silenceCalibrationInput() == o.state.baseline.silenceCalibrationInput()
-                    button("calibration.start", activity.getString(R.string.silence_calibrate), "4 s", allowed) {
-                        o.beginTimedCalibration()
-                    }
-                    button("calibration.manual", activity.getString(R.string.silence_calibration_heading),
-                        activity.getString(R.string.silence_sampling), allowed) { o.beginHeldCalibration() }
-                    if (!allowed && editable) text("calibration.unavailable", activity.getString(R.string.silence_apply_input_first))
-                }
+                clearanceError?.let { text("clearance.error", it) }
+                if (sampling.running) text("calibration.elapsed", activity.getString(R.string.silence_sampling),
+                    formatSavedRecordingDuration(activity, sampling.elapsedMillis))
+                else if (!allowed && editable) text("calibration.unavailable", activity.getString(R.string.silence_apply_input_first))
                 o.calibration.error?.let { text("calibration.error", it) }
-                curveControls(this, config, editable && !o.calibration.running) { points ->
-                    o.silenceChanged(session, config, revision, config.copy(points = points))
-                }
+
             }
             toggle("quick.save", activity.getString(R.string.feature_notification_save), value.quickSaveEnabled, editable) {
                 o.notificationEnabledChanged(session, it)
@@ -255,7 +271,10 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             if (value.quickSaveEnabled) {
                 val max = notificationLimit(value)
                 val durationText = editorText("quick.duration", value.quickSaveSeconds.toString())
-                edit("quick.duration", "Duration in seconds (1–$max)", durationText, editable) {
+                val durationError = if (raw.containsKey("quick.duration") && (durationText.toIntOrNull() ?: 0) !in 1..max) {
+                    "Enter a duration from 1 to $max seconds."
+                } else null
+                edit("quick.duration", "Duration in seconds (1–$max)", durationText, editable, durationError) {
                     val seconds = it.toIntOrNull()
                     remember("quick.duration", it, if (seconds != null && seconds in 1..max) seconds.toString() else value.quickSaveSeconds.toString())
                     if (seconds != null && seconds in 1..max && o.notificationEditRevision() != null) {
@@ -263,9 +282,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                         o.childInteractionChanged()
                     }
                 }
-                if (raw.containsKey("quick.duration") && (durationText.toIntOrNull() ?: 0) !in 1..max) {
-                    text("quick.duration.error", "Enter a duration from 1 to $max seconds.")
-                }
+                durationError?.let { text("quick.duration.error", it) }
             }
             val choice = o.autoStartChoice
             toggle("restart.auto", activity.getString(R.string.auto_start_title), choice.permissionPending || choice.enabled,
@@ -321,33 +338,14 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         return seconds == null || seconds !in 1..notificationLimit(value) || seconds != value.quickSaveSeconds
     }
 
-    private fun curveControls(form: NativeFormEntries, config: SilenceGateConfig, enabled: Boolean,
-                              update: (List<SilencePoint>) -> Unit) = with(form) {
-        val points = config.points
-        val index = selectedPoint.coerceIn(points.indices)
-        val point = points[index]
-        fun change(next: SilencePoint) = update(points.toMutableList().apply { set(index, next) })
-        text("curve", activity.getString(R.string.silence_curve_accessibility_value,
-            index + 1, points.size, point.hz, point.db))
-        button("curve.previous", activity.getString(R.string.silence_curve_previous_point), enabled = enabled && index > 0) { selectedPoint = index - 1 }
-        button("curve.next", activity.getString(R.string.silence_curve_next_point), enabled = enabled && index < points.lastIndex) { selectedPoint = index + 1 }
-        for (direction in listOf(-1, 1)) {
-            val lower = direction < 0
-            button("curve.db.$direction", activity.getString(if (lower) R.string.silence_curve_lower_cutoff else R.string.silence_curve_raise_cutoff),
-                enabled = enabled && point.db + direction in SILENCE_MIN_DB..0) { change(point.copy(db = point.db + direction)) }
-            val hz = if (index > 0 && index < points.lastIndex)
-                silenceFrequencyAt(silenceFrequencyFraction(point.hz.toDouble()) + direction / 100.0)
-                    .coerceIn(points[index - 1].hz + 1, points[index + 1].hz - 1) else point.hz
-            button("curve.hz.$direction", activity.getString(if (lower) R.string.silence_curve_lower_frequency else R.string.silence_curve_higher_frequency),
-                enabled = enabled && hz != point.hz) { change(point.copy(hz = hz)) }
-        }
-    }
-
     private fun <T : Any> choices(form: NativeFormEntries, id: String, label: String, current: T?,
                                    items: List<T>, display: (T) -> String, enabled: Boolean, apply: (T) -> Unit) {
-        form.button("choice.$id", label, current?.let(display).orEmpty(), enabled) { options = if (options == id) "" else id }
-        if (options == id) for (item in items) {
-            form.toggle("option.$id.$item", display(item), item == current, enabled) { options = ""; apply(item) }
+        if (items.size < 2) return
+        val keys = items.map { if (it is Enum<*>) it.name else it.toString() }
+        val dropdown = NativeSettingsDropdownModel(keys, items.map(display), items.indexOf(current))
+        form.interactive(NativeItem("choice.$id", label, current?.let(display).orEmpty(),
+            kind = "settings-dropdown", enabled = enabled && dropdown.selected >= 0, dropdown = dropdown)) { key ->
+            items.getOrNull(keys.indexOf(key))?.let(apply)
         }
     }
 
@@ -375,9 +373,20 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             inline != null -> {
                 for (slot in ReverbService.BufferSlot.entries) toggle("tile.buffer.$slot",
                     bufferLabel(slot), inline.target.buffer == slot, inline.enabled) { inline.selectBuffer(slot) }
-                val maximum = inline.capacity?.maximumSeconds
-                if (maximum != null) edit("tile.seconds", "Duration in seconds (1–$maximum)", editorText("tile.seconds", inline.target.seconds.toString()),
-                    inline.enabled && inline.capacityReady) {
+                val field = settingsTileDurationField(inline.durationSubmissionAllowed, inline.capacity?.maximumSeconds,
+                    inline.message, inline.target.seconds)
+                val maximum = field.maximum
+                field.status?.let { text("tile.capacity.status", activity.getString(it)) }
+                if (field.reduceDuration) text("tile.capacity.reduce",
+                    activity.getString(R.string.tiles_ui_reduce_duration, formatDurationInput(inline.target.seconds)))
+                val secondsText = editorText("tile.seconds", inline.target.seconds.toString())
+                val shownSeconds = secondsText.toIntOrNull()
+                val tileError = if (maximum != null && raw.containsKey("tile.seconds") && (shownSeconds == null || shownSeconds !in 1..maximum ||
+                        shownSeconds != quickTileRepresentableSeconds(shownSeconds))) {
+                    activity.getString(R.string.tile_duration_invalid)
+                } else null
+                if (maximum != null) edit("tile.seconds", "Duration in seconds (1–$maximum)", secondsText,
+                    inline.enabled && inline.capacityReady, tileError) {
                     val seconds = it.toIntOrNull()
                     val valid = seconds != null && seconds in 1..maximum && seconds == quickTileRepresentableSeconds(seconds)
                     remember("tile.seconds", it, if (valid) seconds.toString() else inline.target.seconds.toString())
@@ -386,11 +395,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                         inline.interactionChanged()
                     }
                 }
-                val shownSeconds = editorText("tile.seconds", inline.target.seconds.toString()).toIntOrNull()
-                if (maximum != null && (shownSeconds == null || shownSeconds !in 1..maximum ||
-                        shownSeconds != quickTileRepresentableSeconds(shownSeconds))) {
-                    text("tile.seconds.error", activity.getString(R.string.tile_duration_invalid))
-                }
+                tileError?.let { text("tile.seconds.error", it) }
                 inline.message?.let { text("tile.message", it) }
                 button("tile.save", activity.getString(if (inline.shortened == null) R.string.tiles_ui_save else R.string.tiles_ui_save_anyway),
                     enabled = inline.saveEnabled && shownSeconds == inline.target.seconds, click = inline::save)
@@ -432,7 +437,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     override val previewsRouteBack: Boolean
         get() {
             val o = owner ?: return false
-            return options.isEmpty() && !o.quickTileEditorState.editorOpen && !o.calibration.running &&
+            return !o.quickTileEditorState.editorOpen && !o.calibration.running &&
                 !o.settingsCommitBlocked && !o.state.hasUnsavedChanges && !invalidEditors(o) &&
                 (o.state.interactionReady || o.canUseHydrationToolbarBack())
         }
@@ -443,7 +448,6 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         handlingBack = true
         try {
             if (o.quickTileEditorState.editorOpen || o.calibration.running || o.state.persisting) o.navigateBack(o.state.activation)
-            else if (options.isNotEmpty()) options = ""
             else if (!o.state.hasUnsavedChanges && invalidEditors(o) &&
                 !invalidBack.confirm(android.os.SystemClock.uptimeMillis(), o.state.editRevision)) {
                 invalidBackHint = true
@@ -457,6 +461,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     }
 
     override fun stop() {
+        owner?.calibration?.takeIf { it.holding }?.cancel()
         invalidBack.reset()
         invalidBackHint = false
         position = host.viewportPosition(sectionRows) ?: position
@@ -490,4 +495,20 @@ internal fun settingsThemeLabel(mode: AppThemeMode) = when (mode) {
 internal fun settingsRetentionLabel(mode: RetentionMode) = when (mode) {
     RetentionMode.SIZE -> R.string.retention_size_mode_label
     RetentionMode.TIME -> R.string.retention_time_label
+}
+
+
+internal fun settingsRetentionEstimate(context: Context, mode: RetentionMode, sizeMb: Double, seconds: Long): String =
+    if (mode == RetentionMode.TIME) context.getString(R.string.retention_size_estimate,
+        sizeMb.coerceAtLeast(0.0).roundToLong().toString())
+    else context.getString(R.string.retention_time_estimate, formatRetentionMinutesEstimate(seconds))
+
+internal data class SettingsTileDurationField(val maximum: Int?, val status: Int?, val reduceDuration: Boolean)
+
+internal fun settingsTileDurationField(allowed: Boolean, capacity: Int?, error: String?, seconds: Int): SettingsTileDurationField {
+    if (!allowed) return SettingsTileDurationField(null, null, false)
+    if (capacity == null) return SettingsTileDurationField(null, R.string.tiles_ui_loading.takeIf { error == null }, false)
+    if (capacity < 1) return SettingsTileDurationField(null, R.string.tiles_ui_unavailable, false)
+    val maximum = quickTileRepresentableSeconds(capacity)
+    return SettingsTileDurationField(maximum, null, seconds > maximum)
 }

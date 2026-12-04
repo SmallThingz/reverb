@@ -35,6 +35,118 @@ WINDOW_METHODS = {
 }
 
 
+# JVM descriptors are the contract; short JNI export names alone carry no type information.
+VIEW = 'Landroid/view/View;'
+FRAME = 'Landroid/widget/FrameLayout;'
+BUTTON = 'Landroid/widget/Button;'
+STRING = 'Ljava/lang/String;'
+CONTEXT = 'Landroid/content/Context;'
+DIALOG = 'Landroidx/activity/ComponentDialog;'
+CONFIRM_DIALOG = APP + 'NativeConfirmationDialog;'
+CLICK = 'Landroid/view/View$OnClickListener;'
+BITMAP = 'Landroid/graphics/Bitmap;'
+DRAWABLE = 'Landroid/graphics/drawable/Drawable;'
+BUFFER = 'Ljava/nio/ByteBuffer;'
+MOVE = APP + 'NoReplaceMoveNative;'
+MATERIAL = APP + 'ReverbMaterialBinding;'
+SWITCH = APP + 'ReverbSwitchMark;'
+ABOUT = APP + 'NativeAboutScreen;'
+DROPDOWN = APP + 'NativeSettingsDropdownWindow;'
+RANGE = APP + 'RangeLayers;'
+SURFACE = 'Lorg/smallthingz/ui/NativeSurfaceMaterial;'
+RENDERER_LIB = 'libreverb_ui.so'
+MOVE_LIB = 'libreverb_file_move.so'
+SURFACE_LIB = 'libsmallthingz_ui_jni.so'
+
+EXPORTED = {
+    WINDOW: WINDOW_METHODS,
+    DROPDOWN: {'mountedRows': '(IFII)J'},
+    SURFACE: {'colorNative': '(ZI)I', 'grainNative': '(I[I)I', 'pageInk': '(III)J'},
+    ABOUT: {'createDialog': f'({CONTEXT}IIII{STRING}{STRING}){DIALOG}'},
+    APP + 'NativeConfirmationWindow;': {
+        'createDialog': f'({CONTEXT}IIII{STRING}I{STRING}){CONFIRM_DIALOG}',
+        'addAction': f'({DIALOG}I{STRING}ZZIZZF{CLICK})V',
+        'layoutActions': f'({DIALOG}IIFZ)V',
+    },
+    APP + 'BootResumeContentView;': {'render': f'({VIEW}{VIEW}{FRAME}{VIEW}{STRING}ZFZ)V'},
+    APP + 'NativeFeedbackOverlay;': {'mount': f'({FRAME}{STRING}{STRING}ZF)V'},
+    APP + 'nativeui/NativeMeasuredBlob;': {'shape': '(FZZF[F[F)V'},
+    APP + 'NativeLibraryRaster;': {
+        'create': '()J', 'release': '(J)V', 'waveform': '(J[F[F)V',
+        'bind': '(JIIIJJIJZII)V', 'draw': f'(J{BUFFER}IIFJII)Z',
+    },
+    RANGE: {
+        'body': f'(JIIFII){BUFFER}', 'retireWaveform': '(J)V', 'releaseBody': '(J)V',
+        'line': f'(J{BUFFER}IIFJI)I', 'needsFrameAfterDraw': '(JJJ)Z',
+    },
+    MATERIAL: {'nativeWindowEdge': f'({VIEW}ZZF){DRAWABLE}'},
+    SWITCH: {'sampleColor': '(IIJ)I'},
+    MOVE: {'renameNoReplace': '([B[B[B)I'},
+}
+
+# Rust resolves these managed constructors and members by name or passes an
+# instance to Android through a framework callback interface.
+MANAGED = {
+    WINDOW: {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}ZI)V',
+             'bindActionKeys': f'({VIEW}{STRING})V'},
+    ABOUT: {'onClick': f'({VIEW})V'},
+    DIALOG: {'<init>': f'({CONTEXT}I)V'},
+    CONFIRM_DIALOG: {'<init>': f'({CONTEXT}I)V', 'cancel': '()V'},
+    APP + 'NativeLibraryRangeSlots;': {'mount': f'({FRAME}{STRING}IIII)V'},
+    APP + 'ReverbToolbarIcons;': {'bind': f'({BUTTON}{STRING}IZI)V'},
+    MATERIAL: {
+        '<init>': f'([{DRAWABLE}IIIF)V', 'matches': f'({VIEW}IIIF)Z',
+        'release': f'({VIEW})V', 'cachedGrain': f'(){BITMAP}', 'publishGrain': f'({BITMAP})V',
+        'grainLayer': f'({BITMAP}III){DRAWABLE}',
+    },
+    SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'},
+    LISTENER: {'<init>': '(J)V', 'onClick': f'({VIEW})V',
+               'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
+    WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
+}
+STATIC_OWNERS = {MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
+
+
+# These owners are resolved with FindClass. The window instance itself is
+# passed to Rust, and the two generated listeners are loaded by dotted name.
+FIND_CLASSES = {DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
+                APP + 'ReverbToolbarIcons;'}
+
+
+CAPTURE = '55e14998'
+BLOB = APP + 'nativeui/NativeMeasuredBlob;'
+
+
+def contract_tables(contract):
+    if contract == 'current':
+        return EXPORTED, MANAGED
+    require(contract == CAPTURE, f'unknown JNI contract {contract}')
+    # Keep the capture's class set as well as its original method shapes.
+    exported = EXPORTED.copy()
+    del exported[DROPDOWN]
+    del exported[SURFACE]
+    exported[BLOB] = {'shape': '(FZF[F[F)V'}
+    exported[RANGE] = exported[RANGE].copy()
+    del exported[RANGE]['needsFrameAfterDraw']
+    exported[RANGE]['advancing'] = '(JJ)Z'
+    window = {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}Z)V'}
+    return exported, MANAGED | {WINDOW: window}
+
+
+def lookup_literals(contract='current'):
+    _, managed = contract_tables(contract)
+    literals = {owner[1:-1] for owner in FIND_CLASSES}
+    for owner in FIND_CLASSES | {WINDOW, LISTENER, WATCHER}:
+        for name, signature in managed[owner].items():
+            if name in ('cancel', 'onClick', 'afterTextChanged'):
+                continue  # Framework dispatch, not a Rust method lookup.
+            literals.update((name, signature))
+    for owner, (_, name, signature) in BRIDGES.items():
+        literals.update((owner[1:-1].replace('/', '.'), name, signature))
+    return literals
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -160,70 +272,113 @@ def class_blocks(lines):
                 yield descriptor, ''.join(body)
             descriptor = header[1]
             body = []
-        elif descriptor in (ACTIVITY, WINDOW, *BRIDGES) or ('invoke-' in line and WINDOW in line):
+        elif descriptor in DEX_OWNERS or ('invoke-' in line and WINDOW in line):
             body.append(line)
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
 
 
-def check_dex(blocks):
+def method_code(body, owner, name, signature):
+    label = owner[1:-1].replace('/', '.') + '.' + name + ':' + signature
+    block = re.search(r'\|\[[0-9a-f]+\] ' + re.escape(label) + r'\s*\n((?:[0-9a-f]+:[^\n]*\n)*)', body)
+    return block[1] if block else ''
+
+
+def check_dex(blocks, contract='current'):
+    exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
     call = re.compile(r'\|[0-9a-f]+: invoke-[^\n]+, ' + re.escape(WINDOW) + r'\.([^:]+):([^\s]+)')
     for descriptor, body in blocks:
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
-        classes[descriptor] = body if descriptor in (ACTIVITY, WINDOW, *BRIDGES) else ''
+        classes[descriptor] = body if descriptor in DEX_OWNERS else ''
         window_calls.update(call.findall(body))
     require(any(name == '<init>' for name, _ in window_calls), 'missing invocation of native window constructor')
     for name, signature in WINDOW_METHODS.items():
         require((name, signature) in window_calls, f'missing invocation of {WINDOW}.{name}')
     require(APP + 'MainActivity;' in classes, 'missing MainActivity DEX definition')
-    methods = {WINDOW: WINDOW_METHODS}
-    for descriptor, (_, name, signature) in BRIDGES.items():
-        methods[descriptor] = {name: signature}
-    for descriptor, expected in methods.items():
-        require(descriptor in classes, f'missing DEX definition {descriptor}')
-        body = classes[descriptor]
-        for name, signature in expected.items():
-            method = re.search(r"name\s*: '" + name + r"'\s+type\s*: '" + re.escape(signature)
-                               + r"'\s+access\s*: 0x[0-9a-fA-F]+ \(([^)]*)\)", body)
-            require(method and 'NATIVE' in method[1].split() and 'STATIC' not in method[1].split(),
-                    f'{descriptor} missing native instance method {name}{signature}')
+    registered = {owner: {name: sig} for owner, (_, name, sig) in BRIDGES.items()}
+    for table, native in ((exported, True), (managed, False), (registered, True)):
+        for owner, methods in table.items():
+            require(owner in classes, f'missing DEX definition {owner}')
+            for name, sig in methods.items():
+                match = re.search(r"name\s*: '" + re.escape(name) + r"'\s+type\s*: '" + re.escape(sig)
+                                  + r"'\s+access\s*: 0x[0-9a-fA-F]+ \(([^)]*)\)", classes[owner])
+                flags = match[1].split() if match else ()
+                static = (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
+                require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
+                        and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
 
+    # ART resolves a short exported JNI name before the overload-qualified name.
+    # A second native declaration with that name could call the same C function
+    # with an incompatible argument list even when the expected method survives.
+    native_header = re.compile(r"name\s*: '([^']+)'\s+type\s*: '[^']+'\s+"
+                               r"access\s*: 0x[0-9a-fA-F]+ \(([^)]*)\)")
+    for owner, methods in exported.items():
+        counts = Counter(name for name, flags in native_header.findall(classes[owner]) if 'NATIVE' in flags.split())
+        for name in methods:
+            require(counts[name] == 1, f'ambiguous JNI export for {owner}.{name}')
+    require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
+            'confirmation cancel override must extend ComponentDialog')
+    require(re.search(r"^    #\d+\s*: '" + re.escape(CLICK) + "'$", classes[ABOUT], re.M),
+            'About dialog repository callback missing OnClickListener')
     for descriptor, (interface, name, signature) in BRIDGES.items():
         body = classes[descriptor]
         require(re.search(r"^    #\d+\s*: '" + re.escape(interface) + "'$", body, re.M),
                 f'{descriptor} missing interface {interface}')
         # Check the registered native call inside the framework callback.
         callback = name.removesuffix('WithToken')
-        label = descriptor[1:-1].replace('/', '.') + '.' + callback + ':'
-        block = re.search(r'\|\[[0-9a-f]+\] ' + re.escape(label)
-                          + r'[^\n]*\n((?:[0-9a-f]+:[^\n]*\n)*)', body)
+        code = method_code(body, descriptor, callback, managed[descriptor][callback])
         target = f'{descriptor}.{name}:{signature}'
-        require(block and re.search(r'\|[0-9a-f]+: invoke-[^\n]+, ' + re.escape(target), block[1]),
+        require(re.search(r'\|[0-9a-f]+: invoke-[^\n]+, ' + re.escape(target), code),
                 f'{descriptor} missing invocation of {name} in {callback}')
 
+    if SURFACE in exported:
+        # The pinned initializer loads the aggregate first and probes colorNative.
+        # A library name in the string pool or the inspection fallback alone is insufficient.
+        code = method_code(classes[SURFACE], SURFACE, '<clinit>', '()V')
+        load = re.search(r'\|[0-9a-f]+: const-string(?:/jumbo)? (v\d+), "smallthingz_ui_jni"[^\n]*\n'
+                         r'[^\n]*\|[0-9a-f]+: invoke-static(?:/range)? \{\1(?: \.\. \1)?\}, '
+                         r'Ljava/lang/System;\.loadLibrary:\(Ljava/lang/String;\)V', code)
+        require(load and re.search(r'\|[0-9a-f]+: invoke-static[^\n]+, ' + re.escape(SURFACE + '.colorNative:(ZI)I'),
+                                   code[load.end():]), 'missing pinned NativeSurfaceMaterial load and color probe')
 
-def check_library(path, abi, ui):
+
+def library_owners(library, contract):
+    exported, _ = contract_tables(contract)
+    if library == RENDERER_LIB:
+        return exported.keys() - {MOVE, SURFACE}
+    if library == MOVE_LIB:
+        return {MOVE}
+    require(library == SURFACE_LIB and SURFACE in exported, f'unexpected JNI library {library}')
+    return {SURFACE}
+
+
+def check_library(path, abi, ui=None, contract='current'):
     data = path.read_bytes()
     elf_class, machine = ABIS[abi]
     require(data[:6] == b'\x7fELF' + bytes((elf_class, 1)) and data[16:20] ==
             b'\x03\x00' + machine.to_bytes(2, 'little'), f'{abi}/{path.name}: wrong ELF type or ABI')
     symbols = run('readelf', '--wide', '--dyn-syms', path)
     defined = set(re.findall(r'\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\w+)$', symbols, re.M))
-    if ui:
-        for name in WINDOW_METHODS:
-            symbol = 'Java_app_smallthingz_reverb_NativeReverbWindow_' + name
+    exported, _ = contract_tables(contract)
+    # Older callers passed the renderer/file-move selector. APK inspection
+    # selects by the actual filename, including the independent material shim.
+    library = path.name if ui is None else (RENDERER_LIB if ui else MOVE_LIB)
+    owners = library_owners(library, contract)
+    for owner in sorted(owners):
+        methods = exported[owner]
+        for name in methods:
+            symbol = 'Java_' + owner[1:-1].replace('/', '_') + '_' + name
             require(symbol in defined, f'{abi}: missing JNI export {symbol}')
-        for descriptor, (_, name, signature) in BRIDGES.items():
-            class_name = descriptor[1:-1].replace('/', '.')
-            for literal in (class_name, name, signature):
-                require(literal.encode() + b'\0' in data,
-                        f'{abi}: missing Rust bridge registration data {literal}')
-    else:
-        require('Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace' in defined,
-                f'{abi}: wrong file move library')
+    if library == SURFACE_LIB:
+        required = {'Java_org_smallthingz_ui_NativeSurfaceMaterial_' + name for name in exported[SURFACE]}
+        extra = {symbol for symbol in defined if symbol.startswith('Java_')} - required
+        require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
+    if library == RENDERER_LIB:
+        for literal in sorted(lookup_literals(contract)):
+            require(literal.encode() + b'\0' in data, f'{abi}: missing JNI lookup data {literal}')
 
 
 def check_reference(path, reference_libs, abi):
@@ -235,22 +390,25 @@ def check_reference(path, reference_libs, abi):
             f'{abi}/{path.name} differs from the trusted native build')
 
 
-def check_apk(apk, analyzer, dexdump, reference_libs=None):
+def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
     with ZipFile(apk) as archive, tempfile.TemporaryDirectory() as scratch:
         names = archive.namelist()
         require(all(count == 1 for count in Counter(names).values()), 'duplicate APK entries')
         check_manifest(run(analyzer, 'manifest', 'print', apk))
         libraries = {name for name in names if re.fullmatch(r'lib/[^/]+/[^/]+\.so', name)}
         require({name.split('/')[1] for name in libraries} == set(ABIS), 'unexpected or missing APK ABIs')
+        required = [RENDERER_LIB, MOVE_LIB]
+        if contract != CAPTURE:
+            required.append(SURFACE_LIB)
         for abi in ABIS:
-            for library in ('libreverb_ui.so', 'libreverb_file_move.so'):
+            for library in required:
                 name = f'lib/{abi}/{library}'
                 require(name in libraries, f'missing {name}')
                 path = Path(scratch) / library
                 path.write_bytes(archive.read(name))
                 if reference_libs is not None:
                     check_reference(path, reference_libs, abi)
-                check_library(path, abi, library == 'libreverb_ui.so')
+                check_library(path, abi, contract=contract)
         dexes = [n for n in names if re.fullmatch(r'classes(?:[2-9]|[1-9]\d+)?\.dex', n)]
         require('classes.dex' in dexes, 'missing primary DEX')
 
@@ -268,7 +426,7 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None):
                         status = process.wait()
                     errors.seek(0)
                     require(status == 0, f'{name}: {errors.read().decode(errors="replace").strip()}')
-        check_dex(dumps())
+        check_dex(dumps(), contract)
 
 
 def main():
@@ -277,6 +435,8 @@ def main():
     parser.add_argument('--source-only', action='store_true')
     parser.add_argument('--receipts', type=Path, help='qualification runner compiler and dependency receipt directory')
     parser.add_argument('--variant', choices=('debug', 'release'), default='release')
+    parser.add_argument('--jni-contract', choices=('current', CAPTURE), default='current',
+                        help='exact DEX and ELF lookup contract of the candidate (default: current sources)')
     parser.add_argument('--reference-libs', type=Path, metavar='DIR',
                         help='also compare packaged libraries byte-for-byte to trusted stripped DIR/<abi>/*.so')
     parser.add_argument('--apkanalyzer', default='apkanalyzer')
@@ -289,7 +449,7 @@ def main():
     if args.receipts is not None:
         check_sources(args.receipts, args.variant)
     if args.apk:
-        check_apk(args.apk, args.apkanalyzer, args.dexdump, args.reference_libs)
+        check_apk(args.apk, args.apkanalyzer, args.dexdump, args.reference_libs, args.jni_contract)
     print('Native boundary check passed.')
 
 

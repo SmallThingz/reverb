@@ -21,6 +21,8 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var mountedId = ""
     private var recording = false
     private var full = false
+    private var bufferEnabled = false
+    private var auditionSlot: ReverbService.BufferSlot? = null
     private var lease: Closeable? = null
 
     init {
@@ -39,7 +41,8 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         return bounds.contains(rawX.toInt(), rawY.toInt())
     }
 
-    fun source(service: ReverbService?, active: ReverbService.BufferSlot?, generation: Long, filled: Boolean) {
+    fun source(service: ReverbService?, active: ReverbService.BufferSlot?, generation: Long, filled: Boolean,
+               bufferEnabled: Boolean, auditionSlot: ReverbService.BufferSlot?) {
         if (service !== recorder || active != slot || generation != this.generation) {
             view?.cancelGesture()
             retire()
@@ -47,6 +50,9 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             slot = active
             this.generation = generation
         }
+        if (this.auditionSlot != auditionSlot) view?.cancelGesture()
+        this.auditionSlot = auditionSlot
+        this.bufferEnabled = bufferEnabled
         full = filled
         sync()
     }
@@ -87,7 +93,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             it.onPresentationChanged = ::sync
             layer.addView(it, 0)
         }
-        if (mountedId != item.id || target.isEnabled != item.enabled) target.cancelGesture()
+        if (mountedId != item.id || target.isClickable != item.enabled) target.cancelGesture()
         mountedId = item.id
         recording = item.checked
         val width = right - left
@@ -102,11 +108,10 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             target.layoutParams = params
         }
         target.contentDescription = listOf(item.label, item.value).filter(String::isNotBlank).joinToString(", ")
-        target.isEnabled = item.enabled
-        target.setOnClickListener { dispatch(item.id, item.value) }
+        target.bindCaptureAction(if (item.enabled) View.OnClickListener { dispatch(item.id, item.value) } else null)
         val displayed = if (item.id == "home.capture.one") ReverbService.BufferSlot.ONE_SHOT else ReverbService.BufferSlot.LOOPING
-        target.onAudition = { position, time ->
-            if (target.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        target.onAudition = if (auditionSlot != displayed) null else { position, time ->
+            if (auditionSlot == displayed && target.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
                 recorder?.let { audition.seek(it, displayed, position, time) }
         }
         target.onAuditionEnd = audition::cancel
@@ -115,7 +120,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
             dispatch(if (forward) "home.select.loop" else "home.select.one", "")
         }
         val colors = blobColors(dark, full)
-        target.setMaterial(colors[0], colors[1], colors[2], !recording)
+        target.setMaterial(colors[0], colors[1], colors[2], !recording, bufferEnabled || full)
         sync()
     }
 

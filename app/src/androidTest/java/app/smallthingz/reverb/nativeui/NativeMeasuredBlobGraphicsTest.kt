@@ -19,6 +19,7 @@ class NativeMeasuredBlobGraphicsTest {
     @Test fun materialAndTransparentMargins() = runOnDeviceMain { checks.testCanvasMaterialAndTransparentMarginsAtBothScales() }
     @Test fun tapAndSeekEnd() = runOnDeviceMain { checks.testHorizontalSeekKeepsTapDistinctAndClampsToEnd() }
     @Test fun mouseCancellation() = runOnDeviceMain { checks.testMouseButtonLossCancelsScrub() }
+    @Test fun fullBufferGestures() = runOnDeviceMain { checks.testFullBufferCanAuditionAndSwipeWithoutCapture() }
     @Test fun heldScrub() = runOnDeviceMain { checks.testHoldScrubsWithoutChangingBufferOrCapture() }
 }
 
@@ -46,7 +47,11 @@ internal class NativeMeasuredBlobChecks(private val context: Context) {
                     check(Color.red(primarySide) > Color.red(tertiarySide))
                     check(Color.blue(primarySide) < Color.blue(tertiarySide))
                 }
-                val outside = if (compact) size / 8 else size * 3 / 8
+                val outside = if (compact) kotlin.math.ceil(size * .1843).toInt() + 1 else size * 3 / 8
+                if (compact) {
+                    val inside = (size * .1843).toInt() - 2
+                    assertEquals(Color.GREEN, pixels.getPixel(size + inside, size / 2))
+                }
                 assertEquals(Color.TRANSPARENT, pixels.getPixel(size + outside, size / 2))
                 assertEquals(Color.TRANSPARENT, pixels.getPixel(size + outside, size / 2 + outside))
             }
@@ -116,6 +121,40 @@ internal class NativeMeasuredBlobChecks(private val context: Context) {
         mouse(MotionEvent.ACTION_UP, 250f, 0)
         assertEquals(1, commits)
         assertEquals(0, taps)
+    }
+
+    fun testFullBufferCanAuditionAndSwipeWithoutCapture() {
+        val view = NativeMeasuredBlob(context)
+        view.layout(0, 0, 400, 120)
+        var captures = 0
+        view.bindCaptureAction { captures++ }
+        view.bindCaptureAction(null)
+        var swipes = 0
+        var position = -1f
+        var ends = 0
+        view.onSeekRelease = { _, _ -> swipes++ }
+        view.onAudition = { fraction, _ -> position = fraction }
+        view.onAuditionEnd = { ends++ }
+        fun event(action: Int, time: Long, x: Float) {
+            val e = MotionEvent.obtain(0L, time, action, x, 60f, 0)
+            try { check(view.dispatchTouchEvent(e)) } finally { e.recycle() }
+        }
+        check(view.isEnabled && !view.isClickable)
+        check(!view.performClick())
+        event(MotionEvent.ACTION_DOWN, 0, 200f)
+        event(MotionEvent.ACTION_UP, 1, 200f)
+        event(MotionEvent.ACTION_DOWN, 0, 200f)
+        event(MotionEvent.ACTION_MOVE, 1, 300f)
+        event(MotionEvent.ACTION_UP, 2, 300f)
+        assertEquals(1, swipes)
+        val held = 1L + android.view.ViewConfiguration.getLongPressTimeout()
+        event(MotionEvent.ACTION_DOWN, 0, 200f)
+        event(MotionEvent.ACTION_MOVE, held, 300f)
+        event(MotionEvent.ACTION_UP, held + 1, 300f)
+        assertEquals(.75f, position, .001f)
+        assertEquals(1, ends)
+        assertEquals(1, swipes)
+        assertEquals(0, captures)
     }
 
     fun testHoldScrubsWithoutChangingBufferOrCapture() {

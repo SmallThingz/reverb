@@ -39,8 +39,14 @@ class HomeClearBindingActivity : ComponentActivity() {
 class HomeClearServiceShadow {
     val reads = mutableListOf<ReverbService.StateCallback>()
     lateinit var exportReceiver: ReverbService.AudioFileReceiver
+    val snapshotSlots = mutableListOf<ReverbService.BufferSlot>()
+    lateinit var snapshotReply: (ReverbService.TimelineSnapshot?) -> Unit
     @Implementation fun getState(callback: ReverbService.StateCallback) { reads.add(callback) }
     @Implementation fun setAppUiForeground(owner: Any, foreground: Boolean) {}
+    @Implementation fun acquireTimelineSnapshot(slot: ReverbService.BufferSlot, callback: (ReverbService.TimelineSnapshot?) -> Unit) {
+        snapshotSlots.add(slot)
+        snapshotReply = callback
+    }
     @Implementation fun dumpRecordingRange(snapshot: ReverbService.TimelineSnapshot, start: Float, end: Float,
                                           receiver: ReverbService.AudioFileReceiver, name: String) {
         exportReceiver = receiver
@@ -51,6 +57,7 @@ class HomeClearServiceShadow {
 abstract class HomeRecorderFixture {
     internal val controller = Robolectric.buildActivity(HomeClearBindingActivity::class.java).setup()
     internal val activity = controller.get()
+    internal val blob = NativeBlobBinding(activity)
     internal val screen = NativeHomeScreen(object : NativeScreenHost {
         override val activity get() = this@HomeRecorderFixture.activity
         override fun invalidate() {}
@@ -58,7 +65,7 @@ abstract class HomeRecorderFixture {
         override fun previewTheme(mode: AppThemeMode?) {}
         override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission request")
         override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
-    }, NativeBlobBinding(activity))
+    }, blob)
     internal val main = shadowOf(Looper.getMainLooper())
     private val originalEventIds = AppFeedbackCenter.events.value.map { it.id }.toSet()
     internal val newEvents get() = AppFeedbackCenter.events.value.filter { it.id !in originalEventIds }

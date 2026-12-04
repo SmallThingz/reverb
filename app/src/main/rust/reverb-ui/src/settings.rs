@@ -8,7 +8,8 @@ pub fn layout<'a>(
 ) -> (Vec<IRect>, i32) {
     let px = |dp: i32| (dp as f32 * density).round() as i32;
     let width = right - left;
-    let mut items = items.into_iter().peekable();
+    let entries: Vec<_> = items.into_iter().collect();
+    let mut items = entries.iter().copied().peekable();
     let mut bounds = Vec::new();
     let mut y = top;
     while let Some((id, kind)) = items.next() {
@@ -38,8 +39,62 @@ pub fn layout<'a>(
             y += (count + columns - 1) / columns * px(48) + px(12);
             continue;
         }
+        // Paired field group: each estimate belongs immediately below its own editor.
+        let second = match id { "time.one" => Some("time.loop"), "size.one" => Some("size.loop"), _ => None };
+        if let Some(second) = second {
+            let mut remaining = items.clone();
+            if remaining.next() == Some(("estimate.one", "text"))
+                && remaining.next() == Some((second, "edit"))
+                && remaining.next() == Some(("estimate.loop", "text"))
+            {
+                let padding = px(20).min(width / 2);
+                let inner = width - 2 * padding;
+                let gap = px(24).min(inner);
+                let split = left + padding + (inner - gap) / 2;
+                let field_top = y + padding;
+                let estimate_top = field_top + px(72);
+                let bottom = estimate_top + px(32);
+                for (start, end) in [(left + padding, split), (split + gap, right - padding)] {
+                    bounds.push(IRect::new(start, field_top, end, estimate_top));
+                    bounds.push(IRect::new(start, estimate_top, end, bottom));
+                }
+                items = remaining;
+                y = bottom + padding;
+                continue;
+            }
+        }
+        if kind == "settings-dropdown" {
+            let bottom = y + px(72);
+            let partner = match id {
+                "choice.sample" => Some("choice.rate"),
+                "choice.source" => Some("choice.route"),
+                _ => None,
+            };
+            if items.peek().is_some_and(|&(next, kind)| Some(next) == partner && kind == "settings-dropdown") {
+                let middle = left + width / 2;
+                bounds.push(IRect::new(left, y, middle, bottom));
+                bounds.push(IRect::new(middle, y, right, bottom));
+                items.next();
+            } else {
+                bounds.push(IRect::new(left, y, right, bottom));
+            }
+            y = bottom;
+            continue;
+        }
+        if kind == "settings-calibration" && items.peek().is_some_and(|(id, _)| *id == "clearance")
+        {
+            let fit_width = px(104).min(width / 3);
+            let bottom = y + px(72);
+            bounds.push(IRect::new(left, y, right - fit_width, bottom));
+            bounds.push(IRect::new(right - fit_width, y, right, bottom));
+            items.next();
+            y = bottom + px(4);
+            continue;
+        }
         let height = match (id, kind) {
             ("restart.warning" | "restart.battery" | "restart.notifications", _) => 96,
+            (_, "settings-curve") => 245,
+            ("estimate.one" | "estimate.loop", _) => 32,
             (_, "heading") => 44,
             (_, "edit") => 72,
             _ => 56,
@@ -56,6 +111,38 @@ pub fn layout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_precedes_calibration_and_fit_controls() {
+        let items = [("curve.graph", "settings-curve"), ("calibration.press", "settings-calibration"),
+            ("clearance", "edit"), ("calibration.elapsed", "text")];
+        for width in [160, 300, 480] {
+            let (rows, _) = layout(items, 16, 16 + width, 70, 1.0);
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[0].bottom - rows[0].top, 245);
+            assert!(rows[0].bottom <= rows[1].top);
+            assert_eq!(rows[1].top, rows[2].top);
+            assert_eq!(rows[1].right, rows[2].left);
+            assert_eq!(rows[2].right - rows[2].left, 104.min(width / 3));
+            assert!(rows[2].bottom <= rows[3].top);
+        }
+    }
+
+    #[test]
+    fn both_estimates_line_up_with_their_own_buffer_field() {
+        let fields = [("size.one", "edit"), ("estimate.one", "text"),
+            ("size.loop", "edit"), ("estimate.loop", "text")];
+        let (rows, _) = layout(fields, 16, 377, 0, 1.0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[0].left, rows[2].right), (36, 357));
+        assert_eq!(rows[2].left - rows[0].right, 24);
+        assert_eq!(rows[0].top, rows[2].top);
+        for field in [0, 2] {
+            assert_eq!(rows[field].bottom, rows[field + 1].top);
+            assert_eq!(rows[field].left, rows[field + 1].left);
+            assert_eq!(rows[field].right, rows[field + 1].right);
+        }
+    }
 
     #[test]
     fn toolbar_flanks_title_and_theme_wraps_on_narrow_widths() {

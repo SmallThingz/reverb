@@ -26,8 +26,9 @@ internal class NativeFormEntries(private val title: String) {
         if (enabled) handlers[id] = { select() }
     }
 
-    fun edit(id: String, label: String, value: String, enabled: Boolean = true, change: (String) -> Unit) {
-        items += NativeItem(id, label, value, "edit", enabled)
+    fun edit(id: String, label: String, value: String, enabled: Boolean = true,
+             validationError: String? = null, change: (String) -> Unit) {
+        items += NativeItem(id, label, value, "edit", enabled, validationError = validationError)
         if (enabled) handlers[id] = change
     }
 

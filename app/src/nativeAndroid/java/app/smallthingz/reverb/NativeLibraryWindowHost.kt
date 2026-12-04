@@ -63,7 +63,30 @@ internal class NativeLibraryWindowHost {
 
     fun presented() { submitted = model }
 
-    fun top(id: String): Int? = indexById[id]?.let { starts.getOrNull(it) }
+    private fun matches(rows: List<String>): Boolean {
+        val slots = model?.slots ?: return false
+        return measuredSlots === slots && slots.size == rows.size &&
+            rows.indices.all { rows[it] == slots[it].id }
+    }
+
+    // The populated saver uses the first visible logical slot and its partial pixel offset.
+    // The empty screen has a separate ScrollView offset. Its status label can sit below a toolbar.
+    fun position(rows: List<String>, scrollY: Int, hasEmptyStatus: Boolean): IntArray? {
+        if (emptyStatus(rows, hasEmptyStatus)) return intArrayOf(0, scrollY.coerceAtLeast(0))
+        if (rows.isEmpty() || !matches(rows)) return null
+        val index = slotAt(scrollY)
+        return intArrayOf(index, (scrollY - starts[index]).coerceAtLeast(0))
+    }
+
+    fun restoreY(rows: List<String>, index: Int, offset: Int, hasEmptyStatus: Boolean): Int? {
+        if (emptyStatus(rows, hasEmptyStatus)) return offset
+        if (index !in rows.indices || !matches(rows)) return null
+        if (index == 0 && offset == 0) return 0
+        return (starts[index].toLong() + offset).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    private fun emptyStatus(rows: List<String>, visible: Boolean) =
+        visible && model?.slots?.isEmpty() == true && rows.singleOrNull() == "library.status"
 
     private fun slotAt(y: Int): Int {
         val index = starts.binarySearch(y)

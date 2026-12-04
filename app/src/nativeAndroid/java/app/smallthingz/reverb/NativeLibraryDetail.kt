@@ -17,6 +17,7 @@ internal interface NativeLibraryDetail : AutoCloseable {
     val touchedPosition: Boolean
     val selectedStart: Int
     val selectedEnd: Int
+    fun loadWaveform(recording: RecordingEntity)
     fun playback(state: RecordingPlaybackState)
     fun trim()
     fun restoreTrim(from: Int, until: Int)

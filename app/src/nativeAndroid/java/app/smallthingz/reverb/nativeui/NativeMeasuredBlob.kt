@@ -12,7 +12,7 @@ import kotlin.math.abs
 
 @Keep
 internal class NativeMeasuredBlob(context: Context) : View(context) {
-    private external fun shape(size: Float, compact: Boolean, activity: Float, bins: FloatArray, points: FloatArray)
+    private external fun shape(size: Float, compact: Boolean, visuallyEnabled: Boolean, activity: Float, bins: FloatArray, points: FloatArray)
     private val bins = FloatArray(8)
     private val points = FloatArray(128)
     private val path = Path()
@@ -21,6 +21,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
     private var tertiary = Color.WHITE
     private var tint = Color.GRAY
     private var compact = true
+    private var visuallyEnabled = true
     private var activity = 0f
     private var suppressed = false
     private var shapeDirty = true
@@ -78,11 +79,13 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         if (!hasCapture) cancelGesture()
     }
 
-    fun setMaterial(primary: Int, tertiary: Int, compactTint: Int, compact: Boolean) {
-        if (this.primary == primary && this.tertiary == tertiary && tint == compactTint && this.compact == compact) return
+    fun setMaterial(primary: Int, tertiary: Int, compactTint: Int, compact: Boolean, visuallyEnabled: Boolean = true) {
+        if (this.primary == primary && this.tertiary == tertiary && tint == compactTint && this.compact == compact &&
+            this.visuallyEnabled == visuallyEnabled) return
         this.primary = primary
         this.tertiary = tertiary
         tint = compactTint
+        this.visuallyEnabled = visuallyEnabled
         this.compact = compact
         shapeDirty = true
         paintDirty = true
@@ -136,7 +139,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         if (size <= 0) return
         if (shapeDirty || size != lastSize) {
             ReverbAndroidRuntime.ensureLoaded()
-            shape(size.toFloat(), compact, activity, bins, points)
+            shape(size.toFloat(), compact, visuallyEnabled, activity, bins, points)
             path.rewind()
             path.moveTo(points[0], points[1])
             for (i in 2 until points.size step 2) path.lineTo(points[i], points[i + 1])
@@ -155,6 +158,13 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         canvas.restore()
     }
 
+    fun bindCaptureAction(action: View.OnClickListener?) {
+        setOnClickListener(action)
+        isClickable = action != null
+    }
+
+    override fun performClick(): Boolean = isEnabled && isClickable && super.performClick()
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled) {
             cancelGesture()
@@ -171,7 +181,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 if (mouse && event.buttonState != MotionEvent.BUTTON_PRIMARY) return false
                 pointer = event.getPointerId(0)
-                isPressed = true
+                isPressed = isClickable
                 downX = event.x
                 downY = event.y
                 dragging = false
@@ -203,7 +213,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
                     val tap = !dragging && dx <= slop && dy <= slop
                     cancelGesture()
                     if (commit) onSeekRelease?.invoke(fraction(downX), fraction(x))
-                    else if (tap) performClick()
+                    else if (tap && isClickable) performClick()
                 }
             }
             MotionEvent.ACTION_BUTTON_PRESS -> if (event.actionButton != MotionEvent.BUTTON_PRIMARY) cancelGesture()

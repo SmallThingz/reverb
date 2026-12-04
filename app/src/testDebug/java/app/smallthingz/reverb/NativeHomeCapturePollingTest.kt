@@ -3,6 +3,11 @@ package app.smallthingz.reverb
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.ReverbService.BufferSlot.LOOPING
 import app.smallthingz.reverb.ReverbService.BufferSlot.ONE_SHOT
@@ -29,6 +34,104 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         state(generation, listening, active, oneSeconds, 12345L, 27f, 67890L, true, false, true, retention, exporting)
     }
     private fun ReverbService.reads() = Shadow.extract<HomeClearServiceShadow>(this).reads
+
+    @Test fun fullStoppedOneShotAdmitsAuditionAndBufferSwipeWithoutCapture() {
+        screen.restoreState(Bundle().apply { putByte("buffer", ONE_SHOT.storageCode) })
+        val service = recorder()
+        connect(service)
+        val recorder = Shadow.extract<HomeClearServiceShadow>(service)
+        fun ReverbService.StateCallback.fullOneShot(exporting: Boolean) =
+            state(3, false, LOOPING, 15f, 30000L, 7f, 14000L, true, true, true, RetentionMode.TIME, exporting)
+        recorder.reads.single().fullOneShot(exporting = true)
+        assertFalse(item("home.range.one").enabled)
+        poll()
+        val afterExport = recorder.reads.last()
+
+        val motion = NativeScreenMotion(activity).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            admitsHomeOrigin = { true }
+            admitsHome = { x, y -> !blob.hit(x, y) }
+            navigate = { error("Blob gesture opened panel $it") }
+            preview = { error("Blob gesture started panel preview $it") }
+        }
+        activity.setContentView(motion)
+        val actions = mutableListOf<String>()
+        fun mount() = blob.mount(motion.content, item("home.capture.one"), 0, 0, 320, 160, false) { id, value ->
+            actions.add(id)
+            screen.action(id, value)
+        }
+        mount()
+        try {
+            fun exact(px: Int) = View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY)
+            motion.measure(exact(320), exact(240))
+            motion.layout(0, 0, 320, 240)
+            val view = motion.content.getChildAt(0)
+            assertTrue(view.isAttachedToWindow && view.hasWindowFocus())
+            assertFalse(view.createAccessibilityNodeInfo().actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_CLICK
+            })
+            assertFalse(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+
+            val origin = IntArray(2).also(motion::getLocationOnScreen)
+            assertTrue(blob.hit(origin[0] + 200f, origin[1] + 60f))
+            var down = SystemClock.uptimeMillis()
+            fun touch(action: Int, elapsed: Long, x: Float) {
+                val event = MotionEvent.obtain(down, down + elapsed, action, x + origin[0], 60f + origin[1], 0)
+                try {
+                    event.offsetLocation(-origin[0].toFloat(), -origin[1].toFloat())
+                    assertTrue(motion.dispatchTouchEvent(event))
+                } finally {
+                    event.recycle()
+                }
+            }
+
+            val held = ViewConfiguration.getLongPressTimeout() + 10L
+            touch(MotionEvent.ACTION_DOWN, 0, 200f)
+            touch(MotionEvent.ACTION_MOVE, held, 120f)
+            touch(MotionEvent.ACTION_CANCEL, held + 10, 120f)
+            assertTrue(recorder.snapshotSlots.isEmpty())
+
+            afterExport.fullOneShot(exporting = false)
+            assertFalse(item("home.capture.one").enabled)
+            assertTrue(item("home.range.one").enabled)
+            mount()
+            assertSame(view, motion.content.getChildAt(0))
+            assertFalse(view.createAccessibilityNodeInfo().actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+            down += held + 20
+            touch(MotionEvent.ACTION_DOWN, 0, 200f)
+            touch(MotionEvent.ACTION_UP, 10, 200f)
+            assertTrue(actions.isEmpty())
+            assertTrue(recorder.snapshotSlots.isEmpty())
+
+            down += 20
+            touch(MotionEvent.ACTION_DOWN, 0, 200f)
+            touch(MotionEvent.ACTION_MOVE, held, 120f)
+            touch(MotionEvent.ACTION_MOVE, held + 10, 80f)
+            assertEquals(listOf(ONE_SHOT), recorder.snapshotSlots)
+            touch(MotionEvent.ACTION_CANCEL, held + 20, 80f)
+            assertTrue(actions.isEmpty())
+            assertTrue(item("home.select.one").checked)
+
+            // A service reply arriving after cancellation must release the pinned snapshot.
+            PersistentAudioChunkStore(temp.newFolder(), overwriteOldest = false, directorySync = {}).use { store ->
+                ReverbService.TimelineSnapshot(store.RangeLease(store, emptyList(), 0, 1000, 1.0)).use { late ->
+                    assertEquals(1, late.channelCount)
+                    recorder.snapshotReply(late)
+                    assertThrows(IllegalStateException::class.java) { late.channelCount }
+                }
+            }
+
+            down += held + 30
+            touch(MotionEvent.ACTION_DOWN, 0, 200f)
+            touch(MotionEvent.ACTION_MOVE, 10, 80f)
+            touch(MotionEvent.ACTION_UP, 20, 80f)
+            assertEquals(listOf("home.select.loop"), actions)
+            assertTrue(item("home.select.loop").checked)
+            assertEquals(listOf(ONE_SHOT), recorder.snapshotSlots)
+        } finally {
+            blob.unmount()
+        }
+    }
 
     @Test fun bundleRestoredViewSurvivesFirstLiveSnapshotAndThenFollowsStartsAndSwitches() {
         screen.restoreState(Bundle().apply { putByte("buffer", ONE_SHOT.storageCode) })

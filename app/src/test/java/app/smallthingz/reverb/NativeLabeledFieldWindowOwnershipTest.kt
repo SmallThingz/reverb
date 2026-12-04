@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.text.Editable
 import android.text.TextWatcher
+import android.widget.EditText
 import android.widget.FrameLayout
 import org.junit.Assert.*
 import org.junit.Test
@@ -11,10 +12,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import smallthingz.ui.components.NativeLabeledTextField
-import smallthingz.ui.components.NativeLabeledTextFieldStyle
-import smallthingz.ui.components.NativeTextField
-import smallthingz.ui.controls.ControlPalette
 
 /** Actual host window/View lifecycle; no IME, device rendering or TalkBack claim. */
 @RunWith(RobolectricTestRunner::class)
@@ -28,9 +25,7 @@ class NativeLabeledFieldWindowOwnershipTest {
             val activity = owner.get()
             val root = FrameLayout(activity)
             activity.setContentView(root)
-            val palette = ControlPalette(-1, -1, -0x1000000, -0x777778,
-                -0xffff01, -1, -0x333334, -0x777778)
-            val editor = NativeTextField(activity, palette).apply {
+            val editor = EditText(activity).apply {
                 hint = "Native hint"
                 setText("draft")
                 setSelection(1, 4)
@@ -42,10 +37,16 @@ class NativeLabeledFieldWindowOwnershipTest {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { edits++ }
                 override fun afterTextChanged(s: Editable?) = Unit
             })
-            val field = NativeLabeledTextField(activity, palette, "Recording name",
-                NativeLabeledTextFieldStyle(errorColor = -0x10000, animationsEnabled = false), editor)
-            field.setSupportingText("Choose a name")
-            field.setError("Name unavailable")
+            fun present(error: String?): NativePage {
+                val entries = NativeFormEntries("Settings")
+                entries.edit("name", "Recording name", "draft", validationError = error) {}
+                entries.text("name.support", error ?: "Choose a name")
+                val page = entries.page()
+                val item = page.items.single { it.kind == "edit" }
+                NativeFieldValidation.bind(editor, item.label, item.validationError)
+                return page
+            }
+            present("Name unavailable")
             fun node(expectedHint: String, expectedError: String?) {
                 val info = editor.createAccessibilityNodeInfo()
                 try {
@@ -62,25 +63,31 @@ class NativeLabeledFieldWindowOwnershipTest {
                 assertEquals(0, edits)
                 assertNull(editor.error)
             }
-            root.addView(field)
-            assertTrue(field.isAttachedToWindow)
+            root.addView(editor)
+            assertTrue(editor.isAttachedToWindow)
             node("Recording name", "Name unavailable")
             draftRetained()
-            root.removeView(field)
-            assertFalse(field.isAttachedToWindow)
+            root.removeView(editor)
+            assertFalse(editor.isAttachedToWindow)
             node("Native hint", null)
             draftRetained()
-            root.addView(field)
-            assertTrue(field.isAttachedToWindow)
+            root.addView(editor)
+            assertTrue(editor.isAttachedToWindow)
             node("Recording name", "Name unavailable")
             draftRetained()
-            field.setError(null)
+            val cleared = present(null)
             node("Recording name", null)
-            assertEquals("Choose a name", field.supportingView.text.toString())
-            root.removeView(field)
+            assertEquals("Choose a name", cleared.items.single { it.id == "name.support" }.label)
+            root.removeView(editor)
             node("Native hint", null)
-            root.addView(field)
+            root.addView(editor)
             node("Recording name", null)
+            draftRetained()
+            NativeFieldValidation.release(editor)
+            node("Native hint", null)
+            root.removeView(editor)
+            root.addView(editor)
+            node("Native hint", null)
             draftRetained()
             editable.append("!")
             assertEquals("draft!", editor.text.toString())

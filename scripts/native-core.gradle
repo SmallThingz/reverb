@@ -155,6 +155,7 @@ ShuttlePcmNative
 ShuttlePhaseAlignment
 SilenceCalibration
 SilenceCalibrationHistogram
+SilenceCurveGesture
 SilenceGate
 SilenceGatePreferences
 SilenceSampleOwner
@@ -185,8 +186,16 @@ androidComponents.finalizeDsl { dsl ->
     if (!shadowed.empty) {
         throw new GradleException("Original source exclusions would hide native replacements: ${shadowed}")
     }
+    // ChoiceRow and ChoiceWheel are internal to the Kotlin module that compiles them.
+    def componentAndroid = rootProject.file('native-components/platform/android')
+    def choiceSources = ['ChoiceRow.kt', 'ChoiceStyle.kt', 'ChoiceWheel.kt', 'NativeSurfaceMaterial.kt']
+    def otherComponentSources = fileTree(componentAndroid) {
+        include '**/*.kt', '**/*.java'
+        exclude choiceSources
+    }.files.collect { componentAndroid.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }
+
     def main = dsl.sourceSets.main
     main.java.setSrcDirs(['src/nativeAndroid/java'])
-    main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java'])
-    main.kotlin.exclude(excluded as String[])
+    main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
+    main.kotlin.exclude((excluded + otherComponentSources) as String[])
 }

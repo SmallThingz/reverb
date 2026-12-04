@@ -19,14 +19,14 @@ internal class NativeIncidentSelection {
     }
 
     /** Only a successful history read can retire or enrich a selected occurrence. */
-    fun reconcile(rows: List<IncidentPresentation>) {
+    fun reconcile(rows: List<IncidentPresentation>, day: Long? = null) {
         if (selected.isEmpty()) return
         val next = linkedMapOf<String, RecordingIncident?>()
         val ambiguous = mutableSetOf<String>()
         for ((key, reference) in selected) {
             val row = if (reference == null) rows.singleOrNull { it.key == key }
                 else rows.singleOrNull { matchesSelection(it.incident, reference) }
-            if (row == null) continue
+            if (row == null || (day != null && row.epochDay != day)) continue
             val incident = row.incident
             // A less complete read can remount the row. Keep known process/session evidence
             // so a later process reusing its PID cannot inherit the selection.

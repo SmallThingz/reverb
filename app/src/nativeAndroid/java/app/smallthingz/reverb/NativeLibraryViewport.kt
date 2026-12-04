@@ -2,54 +2,113 @@ package app.smallthingz.reverb
 
 import android.os.Bundle
 
-/** The renderer resolves complete catalog slot IDs to logical rows even outside its hydrated interval. */
+/** Saved visual positions never authorize opening a recording or dispatching a row action. */
 internal class NativeLibraryViewport(private val host: NativeScreenHost) {
-    private var pending: Bundle? = null
-    private var placed: Bundle? = null
-    private var ids = emptyList<String>()
-    private var ready = false
     private val emptyRows = listOf("library.status")
+    private var position = Bundle()
+    private var listPending = false
+    private var emptyPending = false
+    private var ids = emptyList<String>()
+    private var sections = emptyList<LibraryListItem>()
+    private var ready = false
 
     fun restore(state: Bundle) {
-        pending = state.getBundle("library_position")?.let(::Bundle) ?: if (state.containsKey("page")) Bundle().apply {
-            // Early native builds persisted a 40-section page and no row coordinate.
-            val index = (state.getInt("page").coerceAtLeast(0).toLong() * 40).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            putIntArray("list", intArrayOf(index, 0))
-        } else null
+        position = state.getBundle("library_position")?.let(::Bundle) ?: Bundle().apply {
+            if (state.containsKey("page")) {
+                val index = (state.getInt("page").coerceAtLeast(0).toLong() * 40).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                putIntArray("list", intArrayOf(index, 0))
+            }
+        }
+        listPending = position.getIntArray("list")?.size == 2
+        emptyPending = position.containsKey("empty")
         ready = false
     }
 
     fun reveal(rowId: String, allIds: List<String>) {
         val index = allIds.indexOf(rowId)
-        if (index >= 0) host.restoreViewport(allIds, index, 0)
+        if (index < 0) return
+        listPending = false
+        position.remove("pending_reveal")
+        host.restoreViewport(allIds, index, 0)
     }
 
-    fun bind(allIds: List<String>, authoritative: Boolean) {
+    // The list, its revision anchor, and the independent empty branch survive in the same Bundle.
+    fun bind(allIds: List<String>, entries: List<LibraryListItem>, authoritative: Boolean,
+             recordingPresent: (String) -> Boolean, openingRowId: String?) {
+        // A refresh may leave the last verified catalog mounted and scrollable. Its measured
+        // position remains capturable, while a new restore still waits for verification.
         if (!authoritative) return
         ready = true
         ids = allIds
-        val saved = pending ?: return
-        val list = saved.getIntArray("list")
-        if (ids.isNotEmpty() && list?.size == 2) {
-            host.restoreViewport(ids, list[0].coerceIn(ids.indices), list[1].coerceAtLeast(0))
-        } else if (ids.isEmpty() && saved.containsKey("empty")) {
-            host.restoreViewport(emptyRows, 0, saved.getInt("empty").coerceAtLeast(0))
-        } else return
-        placed = pending
-        pending = null
+        sections = entries
+        val reveal = position.getString("pending_reveal")
+        if (reveal != null && !recordingPresent(reveal)) position.remove("pending_reveal")
+        if (ids.isEmpty()) {
+            if (emptyPending) {
+                host.restoreViewport(emptyRows, 0, position.getInt("empty").coerceAtLeast(0))
+                emptyPending = false
+            }
+            return
+        }
+        if (reveal != null && position.containsKey("pending_reveal")) {
+            val index = sections.indexOfFirst { it is LibraryListItem.Recording && it.recording.id == reveal }
+            if (index >= 0) {
+                saveList(index, 0)
+                listPending = false
+                position.remove("pending_reveal")
+                host.restoreViewport(ids, index, 0)
+                return
+            }
+        }
+        if (openingRowId != null) {
+            val index = ids.indexOf(openingRowId)
+            if (index >= 0) {
+                saveList(index, 0)
+                listPending = false
+                host.restoreViewport(ids, index, 0)
+                return
+            }
+        }
+        if (!listPending) return
+        val list = checkNotNull(position.getIntArray("list"))
+        val key = position.getString("anchor")
+        val index = if (key == null) -1 else sections.indexOfFirst {
+            libraryListItemKey(it) == key && revision(it) == position.getString("anchor_revision")
+        }
+        val resolved = if (index >= 0) index else list[0].coerceIn(ids.indices)
+        val offset = list[1].coerceAtLeast(0)
+        saveList(resolved, offset)
+        listPending = false
+        host.restoreViewport(ids, resolved, offset)
+    }
+
+    private fun revision(entry: LibraryListItem) = (entry as? LibraryListItem.Recording)?.recording?.let {
+        NativeLibraryEditors.verifiedRevision(it.id, it.storageType.storageCode, it.fileIdentity, it.sizeBytes, it.durationMillis)
+    }
+
+    private fun saveList(index: Int, offset: Int) {
+        val entry = sections[index]
+        val proof = revision(entry)
+        position.putIntArray("list", intArrayOf(index, offset))
+        if (entry is LibraryListItem.Recording && proof == null) position.remove("anchor")
+        else position.putString("anchor", libraryListItemKey(entry))
+        position.putString("anchor_revision", proof)
     }
 
     private fun capture() {
-        if (pending != null || !ready) return
-        val value = host.viewportPosition(ids.ifEmpty { emptyRows })?.takeIf { it.size == 2 } ?: return
-        val snapshot = Bundle(placed ?: Bundle())
-        if (ids.isEmpty()) snapshot.putInt("empty", value[1]) else snapshot.putIntArray("list", value.copyOf())
-        placed = snapshot
+        if (!ready) return
+        if (ids.isEmpty()) {
+            if (!emptyPending) host.viewportPosition(emptyRows)?.getOrNull(1)?.let { position.putInt("empty", it.coerceAtLeast(0)) }
+        } else if (!listPending) {
+            val value = host.viewportPosition(ids) ?: return
+            if (value.size == 2 && value[0] in sections.indices) saveList(value[0], value[1].coerceAtLeast(0))
+        }
     }
 
     fun stop() { capture() }
+
     fun save(into: Bundle) {
         capture()
-        (pending ?: placed)?.let { into.putBundle("library_position", Bundle(it)) }
+        if (!position.isEmpty) into.putBundle("library_position", Bundle(position))
     }
 }

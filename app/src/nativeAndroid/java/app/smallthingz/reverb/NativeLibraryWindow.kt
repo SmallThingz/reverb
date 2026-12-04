@@ -10,7 +10,12 @@ internal data class NativeLibraryWindow(
     val endExclusive: Int,
     val itemRows: Map<String, Int>,
     val request: (Long, Int, Int) -> Unit,
-)
+    val onUserScroll: () -> Unit,
+) {
+    constructor(revision: Long, slots: List<NativeLibrarySlot>, first: Int, endExclusive: Int,
+                itemRows: Map<String, Int>, request: (Long, Int, Int) -> Unit) :
+        this(revision, slots, first, endExclusive, itemRows, request, {})
+}
 
 internal class NativeLibraryWindowState {
     var slots = emptyList<NativeLibrarySlot>()

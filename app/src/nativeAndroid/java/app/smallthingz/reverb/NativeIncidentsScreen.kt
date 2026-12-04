@@ -40,7 +40,7 @@ internal class NativeIncidentsScreen(
             scope.launch {
                 incidents.states.collect { state ->
                     if (state.canMutate) {
-                        selection.reconcile(state.history.rows)
+                        selection.reconcile(state.history.rows, dayFilter)
                         if (state.history.rows.none { it.key == openedRow }) openedRow = null
                     }
                     if (active) { updateTimer(); host.invalidate() }
@@ -75,6 +75,13 @@ internal class NativeIncidentsScreen(
         selection.restore(state)
     }
 
+    private fun filterByDay(day: Long?) {
+        dayFilter = day
+        choosingDay = false
+        val state = controller.state
+        if (state.canMutate) selection.reconcile(state.history.rows, day)
+    }
+
     override fun page(): NativePage {
         val state = controller.state
         val history = state.history
@@ -92,36 +99,40 @@ internal class NativeIncidentsScreen(
             }
             val days = history.days
             val filteredDay = dayFilter
-            if (days.size > 1 || filteredDay != null) {
+            if (days.size > 1 || filteredDay != null || choosingDay) {
                 val selectedDate = days.find { it.epochDay == filteredDay }?.label
                 button("filter.day", "Date", selectedDate ?: if (filteredDay == null) "All dates" else
-                    java.time.LocalDate.ofEpochDay(filteredDay).toString()) { choosingDay = !choosingDay }
+                    java.time.LocalDate.ofEpochDay(filteredDay).toString()) {
+                    if (!choosingDay) viewport.stop(host)
+                    choosingDay = !choosingDay
+                }
                 if (choosingDay) {
-                    button("filter.all", "All dates") { dayFilter = null; choosingDay = false }
+                    button("filter.all", "All dates") { filterByDay(null) }
                     for (day in days) button("filter.day.${day.epochDay}", day.label) {
-                        dayFilter = day.epochDay
-                        choosingDay = false
+                        filterByDay(day.epochDay)
                     }
                     return result.page()
                 }
             }
             if (history.rows.isNotEmpty()) {
                 if (selecting) {
-                    text("selected.count", context.resources.getQuantityString(R.plurals.incidents_selected, selection.size, selection.size))
-                    val allSelected = selection.size == history.rows.size
+                    val visible = if (filteredDay == null) history.rows else history.rows.filter { it.epochDay == filteredDay }
+                    val count = visible.count { it.key in selection }
+                    text("selected.count", context.resources.getQuantityString(R.plurals.incidents_selected, count, count))
+                    val allSelected = count > 0 && count == visible.size
                     button("selection.all", context.getString(if (allSelected) R.string.incidents_deselect_all
-                        else R.string.incidents_select_all), enabled = ready) {
-                        if (!controller.state.canMutate) return@button
+                        else R.string.incidents_select_all), enabled = ready && visible.isNotEmpty()) {
+                        if (!controller.state.canMutate || dayFilter != filteredDay) return@button
                         if (allSelected) selection.clear()
                         else {
-                            selection.add(history.rows)
-                            if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
+                            selection.add(visible)
+                            selection.reconcile(controller.state.history.rows, filteredDay)
                         }
                     }
                     button("selection.delete", context.getString(R.string.incidents_delete_selected),
-                        enabled = ready && selection.size > 0) {
-                        if (controller.state.canMutate) {
-                            selection.reconcile(controller.state.history.rows)
+                        enabled = ready && count > 0) {
+                        if (controller.state.canMutate && dayFilter == filteredDay) {
+                            selection.reconcile(controller.state.history.rows, filteredDay)
                             controller.deleteOccurrences(selection.targets())
                             selection.clear()
                             selecting = false
@@ -145,7 +156,7 @@ internal class NativeIncidentsScreen(
                         if (command == "context.select" && controller.state.canMutate) {
                             selecting = true
                             selection.add(group.occurrences)
-                            if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
+                            selection.reconcile(controller.state.history.rows, dayFilter)
                         }
                     }
                     for (row in group.occurrences) {
@@ -160,7 +171,7 @@ internal class NativeIncidentsScreen(
                                 else -> if (controller.state.canMutate) {
                                     if (selecting) {
                                         selection.toggle(row)
-                                        if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
+                                        selection.reconcile(controller.state.history.rows, dayFilter)
                                     }
                                     else controller.toggleAcknowledged(row.incident)
                                 } else openedRow = key

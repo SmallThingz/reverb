@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContract
@@ -13,6 +15,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.LooperMode
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 class NativeScreenResultHostTest {
@@ -21,6 +26,58 @@ class NativeScreenResultHostTest {
         override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
                                      input: I, options: ActivityOptionsCompat?) {
             lastCode = requestCode
+        }
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun latePickerAfterLibraryReopensCannotConsumeItsReplacementRequest() {
+        val routes = NativeRouteStack(false, listOf("home", "library"))
+        val registry = Registry()
+        val received = mutableListOf<String?>()
+        val screen = object : NativeScreen {
+            override fun page(): NativePage = error("Result delivery rendered Library")
+            override fun action(id: String, value: String) = error("Unexpected action")
+            override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+                assertEquals(9, requestCode)
+                received += data?.dataString
+                return true
+            }
+        }
+        val host = NativeScreenResultHost(registry, routes, null) { route ->
+            assertEquals("library", route)
+            screen
+        }
+        try {
+            val old = host.caller("library")
+            host.launchPicker(old, 9, Intent(Intent.ACTION_OPEN_DOCUMENT))
+            val firstCode = registry.lastCode
+            var oldResultArrived = false
+            Handler(Looper.getMainLooper()).postDelayed({
+                oldResultArrived = true
+                registry.dispatchResult(firstCode, Activity.RESULT_OK, Intent().setData(Uri.parse("content://docs/old")))
+            }, 100)
+            assertTrue(routes.navigate("settings"))
+            host.retireRemoved()
+            assertTrue(routes.openSavedRecordingLibrary())
+            host.retireRemoved()
+            val fresh = host.caller("library")
+            assertNotSame(old, fresh)
+            host.launchPicker(fresh, 9, Intent(Intent.ACTION_OPEN_DOCUMENT))
+            val freshCode = registry.lastCode
+            assertNotEquals(firstCode, freshCode)
+            val expected = host.snapshot()
+            assertEquals(1, expected.size)
+            assertFalse(oldResultArrived)
+            shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+            assertTrue(oldResultArrived)
+            assertTrue(received.isEmpty())
+            assertEquals(expected, host.snapshot())
+            assertTrue(registry.dispatchResult(freshCode, Activity.RESULT_OK, Intent().setData(Uri.parse("content://docs/new"))))
+            assertEquals(listOf("content://docs/new"), received)
+            assertTrue(host.snapshot().isEmpty())
+        } finally {
+            host.close()
         }
     }
 

@@ -12,6 +12,7 @@ mod library;
 mod onboarding;
 mod scenes;
 mod settings;
+mod settings_dropdown;
 mod blob;
 #[cfg(target_os = "android")]
 mod feedback;

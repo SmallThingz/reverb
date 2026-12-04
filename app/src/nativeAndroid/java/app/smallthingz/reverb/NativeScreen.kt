@@ -20,6 +20,9 @@ internal data class NativeItem(
     val enabled: Boolean = true,
     val checked: Boolean = false,
     val editorRestoreKey: String? = null,
+    val curve: NativeSettingsCurveModel? = null,
+    val dropdown: NativeSettingsDropdownModel? = null,
+    val validationError: String? = null,
 )
 
 internal interface NativeScreenHost {
