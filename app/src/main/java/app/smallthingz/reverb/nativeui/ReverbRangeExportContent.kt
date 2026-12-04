@@ -36,7 +36,7 @@ internal class ReverbRangeExportContent(
     onWaveformPositioned: (View) -> Unit,
 ) : smallthingz.ui.reverb.ReverbRangeExportContent(
     context, environment, rangeActions(state, lifecycle), reverbRangeLabels,
-    scope, sourceWindow, inputRoot, onWaveformPositioned,
+    scope, sourceWindow, inputRoot, onWaveformPositioned, RustRangePlayheadView(context),
 ) {
     private var snapshot: ReverbRangeEditorSnapshot? = null
     private var onExport: () -> Unit = {}
