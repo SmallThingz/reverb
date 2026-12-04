@@ -9,7 +9,7 @@ use jni::{
 use native_ui::{
     Color, IRect, Surface,
     dsl::waveform::{
-        PlacedWaveform, PlayheadGeometry, ProgressiveWaveformBody, ProgressiveWaveformData,
+        ProgressiveWaveformBody, ProgressiveWaveformData,
         ProgressiveWaveformFrame, WaveformBodyPalette,
     },
     units::Density,
@@ -25,7 +25,7 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn render(&mut self, w: i32, h: i32, density: f32, now: i64, ink: u32, accent: u32) -> Option<&[u8]> {
+    fn render_body(&mut self, w: i32, h: i32, density: f32, ink: u32, accent: u32) -> Option<&[u8]> {
         if !valid_size(w, h) || !density.is_finite() || density <= 0.0 { return None; }
         if self.surface.as_ref().is_none_or(|surface| surface.width() != w || surface.height() != h) {
             self.surface = Surface::new_raster_n32_premul(w, h);
@@ -37,11 +37,6 @@ impl Timeline {
         self.body.draw(&mut canvas, bounds, Density::new(density), WaveformBodyPalette {
             body: Color(accent), emphasis: Color(ink), track: Color(ink).with_alpha(70),
         });
-        let line = self.cursor.line_at(now, w as u32, h as u32, density, ink);
-        PlacedWaveform { bounds, geometry: line.map(|line| PlayheadGeometry {
-            x: line.x, top: line.top, bottom: line.bottom, stroke: line.stroke_width,
-            color: Color(line.argb), visual_alpha: 1.0,
-        }) }.draw(&mut canvas);
         drop(canvas);
         Some(surface.pixels())
     }
@@ -116,6 +111,79 @@ pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_bind(
         });
         model.cursor.bind(duration_f / 1000.0, model.has_waveform, duration > 0, anchor);
     });
+}
+
+// Only the UI thread accesses a handle. The view copies this borrowed surface into
+// its bitmap synchronously and releases it in finally, before drawing any layers.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_smallthingz_reverb_RangeLayers_body(
+    env: *mut jni::sys::JNIEnv, _: jni::sys::jobject, id: jlong, w: jint, h: jint,
+    density: jfloat, ink: jint, accent: jint,
+) -> jni::sys::jobject {
+    MODELS.with_borrow_mut(|models| {
+        let Some(pixels) = models.get_mut(&id).and_then(|model|
+            model.render_body(w, h, density, ink as u32, accent as u32))
+        else { return std::ptr::null_mut() };
+        unsafe {
+            ((**env).v1_4.NewDirectByteBuffer)(env, pixels.as_ptr().cast_mut().cast(), pixels.len() as jlong)
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_retireWaveform(_: EnvUnowned, _: JObject, id: jlong) {
+    MODELS.with_borrow_mut(|models| {
+        if let Some(model) = models.get_mut(&id) { model.body.retire_waveform(); }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_releaseBody(_: EnvUnowned, _: JObject, id: jlong) {
+    MODELS.with_borrow_mut(|models| {
+        if let Some(model) = models.get_mut(&id) { model.surface = None; }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_line<'a>(
+    mut incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, buffer: JByteBuffer<'a>,
+    w: jint, h: jint, density: jfloat, now: jlong, ink: jint,
+) -> jint {
+    let line = MODELS.with_borrow(|models| models.get(&id)?.cursor.line_at(now, w as u32, h as u32, density, ink as u32));
+    let Some(line) = line else { return 0 };
+    incoming.with_env(|env| -> Result<jint, Error> {
+        if env.get_direct_buffer_capacity(&buffer)? < 16 { return Ok(0); }
+        let dst = env.get_direct_buffer_address(&buffer)?;
+        let geometry = [line.x, line.top, line.bottom, line.stroke_width];
+        unsafe { std::ptr::copy_nonoverlapping(geometry.as_ptr().cast::<u8>(), dst, 16); }
+        Ok(line.argb as jint)
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_RangeLayers_advancing(
+    _: EnvUnowned, _: JObject, id: jlong, now: jlong,
+) -> jboolean {
+    MODELS.with_borrow(|models| models.get(&id).is_some_and(|model| model.cursor.needs_frame_at(now, true)))
+}
+
+// Compatibility entry point for NativeLibraryRaster.draw and the reference benchmark.
+use native_ui::dsl::waveform::{PlacedWaveform, PlayheadGeometry};
+
+impl Timeline {
+    fn render(&mut self, w: i32, h: i32, density: f32, now: i64, ink: u32, accent: u32) -> Option<&[u8]> {
+        self.render_body(w, h, density, ink, accent)?;
+        let surface = self.surface.as_mut()?;
+        let bounds = IRect::from_xywh(0, 0, w, h);
+        let mut canvas = surface.canvas();
+        let line = self.cursor.line_at(now, w as u32, h as u32, density, ink);
+        PlacedWaveform { bounds, geometry: line.map(|line| PlayheadGeometry {
+            x: line.x, top: line.top, bottom: line.bottom, stroke: line.stroke_width,
+            color: Color(line.argb), visual_alpha: 1.0,
+        }) }.draw(&mut canvas);
+        drop(canvas);
+        Some(surface.pixels())
+    }
 }
 
 #[unsafe(no_mangle)]

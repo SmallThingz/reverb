@@ -4,6 +4,7 @@ mod about;
 #[cfg(target_os = "android")]
 mod confirm;
 mod appearance;
+mod catalog;
 mod boot_status;
 mod home;
 mod incidents;
@@ -57,7 +58,8 @@ mod android {
             let mut window = owner.try_borrow_mut().map_err(|_| WindowError::Invalid("Reentrant presentation"))?;
             if !page.is_null() {
                 let bytes = env.convert_byte_array(&page)?;
-                window.bind(window::Page::decode(&bytes)?)?;
+                let (page, catalog) = window::Page::decode(&bytes)?;
+                window.bind(page, catalog)?;
             }
             let geometry = window.present(env, width, height, density, dark, rtl, font_scale)?;
             let output = env.new_int_array(geometry.len())?;

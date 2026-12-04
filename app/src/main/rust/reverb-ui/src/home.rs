@@ -6,14 +6,14 @@ pub fn minimum_height(density: f32) -> i32 {
 }
 
 // The three actions share a 58dp native toolbar, including when capture permission is missing.
-fn toolbar(id: &str, width: i32, density: f32, rtl: bool) -> Option<IRect> {
+pub(crate) fn toolbar(id: &str, width: i32, density: f32, rtl: bool) -> Option<IRect> {
     let px = |dp: f32| (dp * density).round() as i32;
     let margin = px(14.).min(width / 8);
     let side = px(46.).min((width - margin * 2) / 3);
     let centered = id == "nav:about";
     let residual = if centered && side == px(46.) { (px(48.) - side) % 2 } else { 0 };
     let start = match id {
-        "nav:incidents" => margin,
+        "nav:incidents" | "nav:back" => margin,
         "nav:about" => (width - side + 1) / 2 + residual,
         "nav:settings" => width - margin - side,
         _ => return None,

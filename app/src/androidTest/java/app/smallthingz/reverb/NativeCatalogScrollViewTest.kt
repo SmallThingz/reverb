@@ -1,0 +1,43 @@
+package app.smallthingz.reverb
+
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class NativeCatalogScrollViewTest {
+    @Test fun physicalRightDragReachesBothEndsInLtrAndRtl() = runOnDeviceMain {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+            val view = NativeCatalogScrollView(context).apply {
+                catalogThumb = true
+                layoutDirection = direction
+                addView(View(context).apply { minimumHeight = 1_000_000 },
+                    FrameLayout.LayoutParams(-1, -2))
+            }
+            val width = 600
+            val height = 900
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, width, height)
+            val down = SystemClock.uptimeMillis()
+            fun touch(action: Int, y: Float) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, width - 1f, y, 0)
+                try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN, 1f)
+            touch(MotionEvent.ACTION_MOVE, height - 1f)
+            assertEquals(1_000_000 - height, view.scrollY)
+            touch(MotionEvent.ACTION_MOVE, 1f)
+            assertEquals(0, view.scrollY)
+            touch(MotionEvent.ACTION_UP, 1f)
+        }
+    }
+}

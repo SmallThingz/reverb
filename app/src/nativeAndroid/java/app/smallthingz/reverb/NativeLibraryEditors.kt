@@ -32,16 +32,3 @@ internal class NativeLibraryEditors private constructor(private val revision: St
         }
     }
 }
-
-internal class NativeLibraryPagePosition {
-    var current = 0
-    private var requested: Int? = null
-    val saved: Int get() = requested ?: current
-    fun restore(page: Int) { requested = page.coerceAtLeast(0) }
-    fun catalog(lastPage: Int, authoritative: Boolean, migrated: Int? = null) {
-        if (authoritative) {
-            current = (migrated ?: requested ?: current).coerceIn(0, lastPage)
-            requested = null
-        }
-    }
-}

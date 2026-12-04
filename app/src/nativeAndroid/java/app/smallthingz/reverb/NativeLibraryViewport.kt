@@ -2,53 +2,49 @@ package app.smallthingz.reverb
 
 import android.os.Bundle
 
-/** Resolve the legacy full-list index against authoritative sections, then use the window's measured row bounds. */
+/** The renderer resolves complete catalog slot IDs to logical rows even outside its hydrated interval. */
 internal class NativeLibraryViewport(private val host: NativeScreenHost) {
     private var pending: Bundle? = null
     private var placed: Bundle? = null
-    private var verified = false
     private var ids = emptyList<String>()
-    private var indices = emptyList<Int>()
+    private var ready = false
+    private val emptyRows = listOf("library.status")
 
     fun restore(state: Bundle) {
-        pending = state.getBundle("library_position")?.let(::Bundle)
-        verified = false
+        pending = state.getBundle("library_position")?.let(::Bundle) ?: if (state.containsKey("page")) Bundle().apply {
+            // Early native builds persisted a 40-section page and no row coordinate.
+            val index = (state.getInt("page").coerceAtLeast(0).toLong() * 40).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            putIntArray("list", intArrayOf(index, 0))
+        } else null
+        ready = false
     }
 
-    fun authoritativePage(count: Int, size: Int, isHeader: (Int) -> Boolean): Int? {
-        verified = true
-        val list = pending?.getIntArray("list")?.takeIf { it.size == 2 } ?: return null
-        if (count <= 0) return null
-        val index = list[0].coerceIn(0, count - 1)
-        // A date heading at a page break travels with its first recording on the next page.
-        return if ((index + 1) % size == 0 && index + 1 < count && isHeader(index)) (index + 1) / size else index / size
+    fun reveal(rowId: String, allIds: List<String>) {
+        val index = allIds.indexOf(rowId)
+        if (index >= 0) host.restoreViewport(allIds, index, 0)
     }
 
-    fun bind(renderedIds: List<String>, fullIndices: List<Int>, count: Int) {
-        if (!verified) return
-        ids = renderedIds
-        indices = fullIndices
+    fun bind(allIds: List<String>, authoritative: Boolean) {
+        if (!authoritative) return
+        ready = true
+        ids = allIds
         val saved = pending ?: return
         val list = saved.getIntArray("list")
-        if (count > 0 && list?.size == 2) {
-            val withinPage = indices.indexOf(list[0].coerceIn(0, count - 1))
-            if (withinPage < 0) return
-            host.restoreViewport(ids, withinPage, list[1].coerceAtLeast(0))
-        } else if (count == 0 && saved.containsKey("empty") && ids.isNotEmpty()) {
-            host.restoreViewport(ids, 0, saved.getInt("empty").coerceAtLeast(0))
+        if (ids.isNotEmpty() && list?.size == 2) {
+            host.restoreViewport(ids, list[0].coerceIn(ids.indices), list[1].coerceAtLeast(0))
+        } else if (ids.isEmpty() && saved.containsKey("empty")) {
+            host.restoreViewport(emptyRows, 0, saved.getInt("empty").coerceAtLeast(0))
         } else return
         placed = pending
         pending = null
     }
 
     private fun capture() {
-        if (pending != null || !verified || ids.isEmpty()) return
-        val value = host.viewportPosition(ids)?.takeIf { it.size == 2 } ?: return
-        val position = Bundle(placed ?: Bundle())
-        val index = indices.getOrNull(value[0])
-        if (index != null) position.putIntArray("list", intArrayOf(index, value[1]))
-        else position.putInt("empty", value[1])
-        placed = position
+        if (pending != null || !ready) return
+        val value = host.viewportPosition(ids.ifEmpty { emptyRows })?.takeIf { it.size == 2 } ?: return
+        val snapshot = Bundle(placed ?: Bundle())
+        if (ids.isEmpty()) snapshot.putInt("empty", value[1]) else snapshot.putIntArray("list", value.copyOf())
+        placed = snapshot
     }
 
     fun stop() { capture() }

@@ -90,8 +90,14 @@ class NativeHomeSavedNoticeTest {
     }
 
     @Test fun queueAdmissionDoesNotAnnounceCommittedRecording() {
-        submit().saveQueued("durable-job")
+        fun files() = screen.page().items.single { it.id == "nav:library" }
+        assertTrue(files().enabled)
+        val receiver = submit()
+        assertFalse(files().enabled)
+        screen.action("nav:library", "")
+        receiver.saveQueued("durable-job")
         frame()
+        assertTrue(files().enabled)
         assertFalse(saved)
         assertFalse(screen.page().items.any { it.id == "home.status" })
     }

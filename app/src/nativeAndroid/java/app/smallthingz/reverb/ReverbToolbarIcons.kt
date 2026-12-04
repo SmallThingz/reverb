@@ -22,26 +22,33 @@ import kotlin.math.roundToInt
 @Keep
 internal object ReverbToolbarIcons {
     private val resources = mapOf(
+        "incidents-alert" to R.drawable.reverb_icon_warning,
         "incidents" to R.drawable.reverb_icon_warning, "settings" to R.drawable.reverb_icon_settings,
         "library" to R.drawable.reverb_icon_format_list_bulleted, "back" to R.drawable.reverb_icon_arrow_back,
         "save" to R.drawable.reverb_icon_save, "range" to R.drawable.reverb_icon_export_range,
-        "delete" to R.drawable.reverb_icon_delete, "cancel" to R.drawable.reverb_icon_close,
+        "discard" to R.drawable.reverb_icon_delete, "delete" to R.drawable.reverb_icon_delete, "cancel" to R.drawable.reverb_icon_close,
         "check" to R.drawable.reverb_icon_check, "undo" to R.drawable.reverb_icon_undo,
         "share" to R.drawable.reverb_icon_share, "select" to R.drawable.reverb_icon_select_all,
         "info" to R.drawable.reverb_icon_info, "edit" to R.drawable.reverb_icon_edit,
         "trim" to R.drawable.reverb_icon_content_cut,
     )
 
+    private val captureActions = setOf("save", "range", "discard", "library")
+    private val errorRoles = setOf("incidents-alert", "discard", "delete")
+    private val errorAttribute = intArrayOf(android.R.attr.colorError)
     private val hiddenInk = ColorStateList.valueOf(Color.TRANSPARENT)
 
     private class Binding(
-        val role: String, val size: Int, val leading: Boolean, val configuration: Int,
+        val role: String, val size: Int, val leading: Boolean, val configuration: Int, val edge: Int,
         val art: Drawable, val display: Drawable, var ink: ColorStateList,
-        var brandBackground: Drawable? = null,
-    )
+        val errorInk: ColorStateList?,
+    ) {
+        var brandBackground: Drawable? = null
+        var tintedEnabled: Boolean? = null
+    }
 
     /** Called immediately after native appearance binds the current ink and background. */
-    @JvmStatic fun bind(button: Button, role: String?, sizeDp: Int, leading: Boolean) {
+    @JvmStatic fun bind(button: Button, role: String?, sizeDp: Int, leading: Boolean, edgeColor: Int) {
         val previous = button.getTag(R.id.reverb_toolbar_icon_binding) as? Binding
         // The renderer usually refreshes the ink and ripple before binding. Also support rebinding
         // the same Button directly without picking up our transparent text as the glyph tint.
@@ -63,20 +70,44 @@ internal object ReverbToolbarIcons {
         val size = (density * sizeDp).roundToInt().coerceAtLeast(1)
         val configuration = button.resources.configuration.hashCode()
         val binding = if (previous != null && previous.role == role && previous.size == size &&
-            previous.leading == leading && previous.configuration == configuration) previous else {
+            previous.leading == leading && previous.configuration == configuration && previous.edge == edgeColor) previous else {
             val art = if (role == "brand") brandFace(button.context) else
                 requireNotNull(button.context.getDrawable(resources.getValue(role))).mutate()
             art.setBounds(0, 0, size, size)
-            val display = if (leading) art else LayerDrawable(arrayOf(art)).apply {
-                setLayerGravity(0, Gravity.CENTER)
-                setLayerSize(0, size, size)
+            val errorInk = if (!leading && role in errorRoles) {
+                val attributes = button.context.obtainStyledAttributes(errorAttribute)
+                try { attributes.getColorStateList(0) } finally { attributes.recycle() }
+            } else null
+            val display = if (leading) art else {
+                val layers = if (role == "incidents" || role == "incidents-alert" || role == "settings") {
+                    val edge = GradientDrawable().apply {
+                        cornerRadius = 15f * density
+                        setColor(Color.TRANSPARENT)
+                        val stroke = if (role == "incidents-alert") (errorInk ?: ink).withAlpha(140)
+                                     else ColorStateList.valueOf(edgeColor)
+                        setStroke(density.roundToInt().coerceAtLeast(1), stroke)
+                    }
+                    arrayOf<Drawable>(edge, art)
+                } else arrayOf(art)
+                LayerDrawable(layers).apply {
+                    setLayerGravity(layers.lastIndex, Gravity.CENTER)
+                    setLayerSize(layers.lastIndex, size, size)
+                }
             }
-            Binding(role, size, leading, configuration, art, display, ink).also {
+            Binding(role, size, leading, configuration, edgeColor, art, display, ink, errorInk).also {
                 button.setTag(R.id.reverb_toolbar_icon_binding, it)
             }
         }
+        if (role != "brand" && (binding.ink !== ink || binding.tintedEnabled != button.isEnabled)) {
+            val glyphInk = when {
+                !button.isEnabled && !leading && role in captureActions -> ink.withAlpha(71) // 28%
+                !button.isEnabled && binding.errorInk != null -> binding.errorInk.withAlpha(97) // 38%
+                else -> binding.errorInk ?: ink
+            }
+            binding.art.setTintList(glyphInk)
+            binding.tintedEnabled = button.isEnabled
+        }
         binding.ink = ink
-        if (role != "brand") binding.art.setTintList(ink)
         if (leading) {
             button.setTextColor(ink)
             button.foreground = null
@@ -90,7 +121,7 @@ internal object ReverbToolbarIcons {
             button.setTextColor(hiddenInk)
             if (role == "brand") {
                 // The circular plate fills this Home slot. A rectangular button fill would show at its corners.
-                if (button.background != null) binding.brandBackground = button.background
+                binding.brandBackground = button.background ?: previous?.brandBackground
                 button.background = null
             }
         }

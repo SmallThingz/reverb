@@ -22,6 +22,10 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ReverbToolbarIconsTest {
     private val context = ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.Theme_Reverb_Dark)
+    private val normalEdge = Color.rgb(38, 38, 38)
+    private fun bind(button: Button, role: String?, sizeDp: Int, leading: Boolean) =
+        ReverbToolbarIcons.bind(button, role, sizeDp, leading, normalEdge)
+
     private fun render(drawable: Drawable, size: Int): Bitmap {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         drawable.setBounds(0, 0, size, size)
@@ -37,7 +41,7 @@ class ReverbToolbarIconsTest {
         button.text = "Bibliothèque"
         button.setTextColor(ink)
         button.setOnClickListener { clicks++ }
-        ReverbToolbarIcons.bind(button, "library", 25, false)
+        bind(button, "library", 25, false)
         val centered = button.foreground as LayerDrawable
         assertEquals(25, centered.getLayerWidth(0))
         assertEquals(25, centered.getLayerHeight(0))
@@ -45,21 +49,32 @@ class ReverbToolbarIconsTest {
         assertEquals("Bibliothèque", button.createAccessibilityNodeInfo().text.toString())
         assertTrue(button.performClick())
         assertEquals(1, clicks)
-        ReverbToolbarIcons.bind(button, "library", 25, false)
+        bind(button, "library", 25, false)
         assertSame(centered, button.foreground)
         val picture = render(centered, 54)
         assertTrue((0 until 54).any { y -> (0 until 54).any { x -> picture.getPixel(x, y) == ink } })
 
-        button.text = "Supprimer"
+        val attr = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorError))
+        val error = try { attr.getColor(0, 0) } finally { attr.recycle() }
+        assertNotEquals(0, error)
+        bind(button, "discard", 25, false)
+        val discard = render(requireNotNull(button.foreground), 54)
+        assertTrue((0 until 54).any { y -> (0 until 54).any { x -> discard.getPixel(x, y) == error } })
         button.isEnabled = false
+        bind(button, "discard", 25, false)
+        val unavailable = render(requireNotNull(button.foreground), 54)
+        val maxAlpha = (0 until 54).maxOf { y -> (0 until 54).maxOf { x -> Color.alpha(unavailable.getPixel(x, y)) } }
+        assertEquals(71, maxAlpha)
+
+        button.text = "Supprimer"
         button.setTextColor(freshInk)
-        ReverbToolbarIcons.bind(button, "delete", 18, true)
+        bind(button, "delete", 18, true)
         assertNull(button.foreground)
         assertEquals(18, button.compoundDrawablesRelative[0].bounds.width())
         assertEquals(freshInk, button.currentTextColor)
         assertEquals("Supprimer", button.createAccessibilityNodeInfo().text.toString())
         assertFalse(button.isEnabled)
-        ReverbToolbarIcons.bind(button, null, 0, false)
+        bind(button, null, 0, false)
         assertTrue(button.compoundDrawablesRelative.all { it == null })
         assertEquals(freshInk, button.currentTextColor)
     }
@@ -69,8 +84,12 @@ class ReverbToolbarIconsTest {
         val background = button.background
         val ink = button.textColors
         button.text = "Reverb"
-        ReverbToolbarIcons.bind(button, "brand", 46, false)
-        val picture = render(requireNotNull(button.foreground), 46)
+        bind(button, "brand", 46, false)
+        val extent = View.MeasureSpec.makeMeasureSpec(46, View.MeasureSpec.EXACTLY)
+        button.measure(extent, extent)
+        button.layout(0, 0, 46, 46)
+        val picture = Bitmap.createBitmap(46, 46, Bitmap.Config.ARGB_8888)
+        button.draw(Canvas(picture))
         assertEquals(Color.TRANSPARENT, picture.getPixel(0, 0))
         assertEquals(Color.TRANSPARENT, picture.getPixel(45, 45))
         val reference = render(LayerDrawable(arrayOf(
@@ -87,15 +106,45 @@ class ReverbToolbarIconsTest {
         val edge = picture.getPixel(23, 0)
         assertTrue(Color.alpha(edge) > 220)
         assertTrue(kotlin.math.abs(Color.red(edge) - Color.red(context.getColor(R.color.reverb_brand_outline))) < 5)
-        ReverbToolbarIcons.bind(button, null, 0, false)
+        bind(button, null, 0, false)
         assertSame(background, button.background)
         assertSame(ink, button.textColors)
+    }
+
+    @Test fun incidentHistoryChangesGlyphAndOutlineWithoutChangingButtonSemantics() {
+        val button = Button(context)
+        button.text = "Incidents"
+        button.setTextColor(Color.WHITE)
+        var clicks = 0
+        button.setOnClickListener { clicks++ }
+        val attrs = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorError))
+        val error = try { attrs.getColor(0, 0) } finally { attrs.recycle() }
+        assertNotEquals(0, error)
+        for (alert in listOf(false, true, false)) {
+            bind(button, if (alert) "incidents-alert" else "incidents", 23, false)
+            val picture = render(requireNotNull(button.foreground), 46)
+            val expectedInk = if (alert) error else Color.WHITE
+            assertTrue((12 until 34).any { y -> (12 until 34).any { x -> picture.getPixel(x, y) == expectedInk } })
+            val border = picture.getPixel(23, 0)
+            assertTrue(kotlin.math.abs(Color.alpha(border) - if (alert) 140 else 255) <= 2)
+            val expectedEdge = if (alert) error else normalEdge
+            for (shift in listOf(0, 8, 16)) {
+                assertTrue(kotlin.math.abs((border ushr shift and 255) - (expectedEdge ushr shift and 255)) <= 2)
+            }
+            val node = button.createAccessibilityNodeInfo()
+            assertEquals("Incidents", node.text.toString())
+            assertFalse(node.isCheckable)
+            assertFalse(node.isChecked)
+            assertTrue(node.isClickable)
+        }
+        button.performClick()
+        assertEquals(1, clicks)
     }
 
     @Test fun centeredBackMirrorsTheGlyphAndKeepsItsCenterInRtl() {
         val button = Button(context)
         button.setTextColor(Color.WHITE)
-        ReverbToolbarIcons.bind(button, "back", 24, false)
+        bind(button, "back", 24, false)
         val drawable = requireNotNull(button.foreground)
         drawable.layoutDirection = View.LAYOUT_DIRECTION_LTR
         val left = render(drawable, 48)

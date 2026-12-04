@@ -12,7 +12,7 @@ pub const BODY_SP: f32 = 16.0;
 pub const LABEL_SP: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Material { Page, Group, Dialog }
+pub enum Material { Page, Group, Dialog, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReverbTheme {
@@ -121,50 +121,79 @@ pub fn release_background(env: &mut Env, view: &JObject) -> Result<()> {
     Ok(())
 }
 
+impl Material {
+    fn grain_phase(self) -> (i32, i32) {
+        if self == Self::Status {
+            // Prior main NoiseDrawable.SEED_TOP_BAR selects a phase of the common tile.
+            let side = surface::TILE_SIDE as i32;
+            ((0x5a17 * 37) % side, (0x5a17 * 61) % side)
+        } else { (0, 0) }
+    }
+
+    fn geometry(self, theme: ReverbTheme) -> (u32, f32) {
+        match self {
+            Self::Page | Self::Status => (theme.page, 0.0),
+            Self::Group => (theme.group, GROUP_RADIUS),
+            Self::Dialog => (theme.page, DIALOG_RADIUS),
+        }
+    }
+
+    fn key(self, theme: ReverbTheme) -> i32 {
+        ((self as i32) << 8) | theme.grain_alpha(self)
+    }
+}
+
+fn material_drawable<'j>(env: &mut Env<'j>, theme: ReverbTheme, material: Material,
+    density: f32) -> Result<JObject<'j>> {
+    let cache = jni_str!("app/smallthingz/reverb/ReverbMaterialBinding");
+    let (fill, radius) = material.geometry(theme);
+    let base = env.new_object(jni_str!("android/graphics/drawable/GradientDrawable"), jni_sig!("()V"), &[])?;
+    env.call_method(&base, jni_str!("setColor"), jni_sig!("(I)V"), &[(fill as i32).into()])?;
+    env.call_method(&base, jni_str!("setCornerRadius"), jni_sig!("(F)V"), &[(density * radius).into()])?;
+    let bitmap = grain_bitmap(env)?;
+    let (x, y) = material.grain_phase();
+    let grain = env.call_static_method(cache, jni_str!("grainLayer"),
+        jni_sig!("(Landroid/graphics/Bitmap;III)Landroid/graphics/drawable/Drawable;"),
+        &[(&bitmap).into(), theme.grain_alpha(material).into(), x.into(), y.into()])?.l()?;
+    let grouped = material == Material::Group;
+    let layers = env.new_object_array(if grouped {3} else {2}, jni_str!("android/graphics/drawable/Drawable"), JObject::null())?;
+    env.set_object_array_element(&layers, 0, &base)?;
+    env.set_object_array_element(&layers, 1, &grain)?;
+    if grouped {
+        let border = env.new_object(jni_str!("android/graphics/drawable/GradientDrawable"), jni_sig!("()V"), &[])?;
+        env.call_method(&border, jni_str!("setColor"), jni_sig!("(I)V"), &[0.into()])?;
+        env.call_method(&border, jni_str!("setCornerRadius"), jni_sig!("(F)V"), &[(density * radius).into()])?;
+        env.call_method(&border, jni_str!("setStroke"), jni_sig!("(II)V"),
+            &[((density.round() as i32).max(1)).into(), (theme.edge as i32).into()])?;
+        env.set_object_array_element(&layers, 2, border)?;
+    }
+    env.new_object(cache, jni_sig!("([Landroid/graphics/drawable/Drawable;IIIF)V"),
+        &[JValue::Object(layers.as_ref()), (fill as i32).into(), (theme.edge as i32).into(),
+          material.key(theme).into(), density.into()])
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_ReverbMaterialBinding_nativeWindowEdge<'j>(
+    mut incoming: jni::EnvUnowned<'j>, _: jni::objects::JClass<'j>, view: JObject<'j>,
+    dark: bool, status: bool, density: f32,
+) -> JObject<'j> {
+    incoming.with_env(|env| -> Result<JObject<'j>> {
+        let theme = ReverbTheme::resolve(env, &view, status || dark)?;
+        let material = if status { Material::Status } else { Material::Page };
+        material_drawable(env, theme, material, density)
+    }).resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 pub fn background(env: &mut Env, view: &JObject, theme: ReverbTheme, material: Material, density: f32) -> Result<()> {
     env.with_local_frame(16, |env| {
-        let (fill, radius) = match material {
-            Material::Page => (theme.page, 0.0),
-            Material::Group => (theme.group, GROUP_RADIUS),
-            Material::Dialog => (theme.page, DIALOG_RADIUS),
-        };
-        let cache = jni_str!("app/smallthingz/reverb/ReverbMaterialBinding");
-        // Cache on the actual mounted view. Fold grain coverage into the material
-        // identity so a theme change also invalidates visually equal base fills.
-        let recipe = ((material as i32) << 8) | theme.grain_alpha(material);
+        let (fill, radius) = material.geometry(theme);
         let key = [JValue::Object(view), (fill as i32).into(), (theme.edge as i32).into(),
-            recipe.into(), density.into()];
-        if env.call_static_method(cache, jni_str!("matches"),
+            material.key(theme).into(), density.into()];
+        if env.call_static_method(jni_str!("app/smallthingz/reverb/ReverbMaterialBinding"), jni_str!("matches"),
             jni_sig!("(Landroid/view/View;IIIF)Z"), &key)?.z()? {
             return Ok(());
         }
-        let base = env.new_object(jni_str!("android/graphics/drawable/GradientDrawable"), jni_sig!("()V"), &[])?;
-        env.call_method(&base, jni_str!("setColor"), jni_sig!("(I)V"), &[(fill as i32).into()])?;
-        env.call_method(&base, jni_str!("setCornerRadius"), jni_sig!("(F)V"), &[(density * radius).into()])?;
-        let bitmap = grain_bitmap(env)?;
-        let resources = env.call_method(view, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
-        let grain = env.new_object(jni_str!("android/graphics/drawable/BitmapDrawable"),
-            jni_sig!("(Landroid/content/res/Resources;Landroid/graphics/Bitmap;)V"), &[(&resources).into(), JValue::Object(&bitmap)])?;
-        let repeat = env.get_static_field(jni_str!("android/graphics/Shader$TileMode"), jni_str!("REPEAT"),
-            jni_sig!("Landroid/graphics/Shader$TileMode;"))?.l()?;
-        env.call_method(&grain, jni_str!("setTileModeXY"), jni_sig!("(Landroid/graphics/Shader$TileMode;Landroid/graphics/Shader$TileMode;)V"),
-            &[(&repeat).into(), (&repeat).into()])?;
-        env.call_method(&grain, jni_str!("setAlpha"), jni_sig!("(I)V"), &[theme.grain_alpha(material).into()])?;
-        let grouped = material == Material::Group;
-        let layers = env.new_object_array(if grouped {3} else {2}, jni_str!("android/graphics/drawable/Drawable"), JObject::null())?;
-        env.set_object_array_element(&layers, 0, &base)?;
-        env.set_object_array_element(&layers, 1, &grain)?;
-        if grouped {
-            let border = env.new_object(jni_str!("android/graphics/drawable/GradientDrawable"), jni_sig!("()V"), &[])?;
-            env.call_method(&border, jni_str!("setColor"), jni_sig!("(I)V"), &[0.into()])?;
-            env.call_method(&border, jni_str!("setCornerRadius"), jni_sig!("(F)V"), &[(density * radius).into()])?;
-            env.call_method(&border, jni_str!("setStroke"), jni_sig!("(II)V"),
-                &[((density.round() as i32).max(1)).into(), (theme.edge as i32).into()])?;
-            env.set_object_array_element(&layers, 2, border)?;
-        }
-        let drawable = env.new_object(cache, jni_sig!("([Landroid/graphics/drawable/Drawable;IIIF)V"),
-            &[JValue::Object(layers.as_ref()), (fill as i32).into(), (theme.edge as i32).into(),
-              recipe.into(), density.into()])?;
+        let drawable = material_drawable(env, theme, material, density)?;
         env.call_method(view, jni_str!("setClipToOutline"), jni_sig!("(Z)V"), &[(radius > 0.0).into()])?;
         env.call_method(view, jni_str!("setBackground"), jni_sig!("(Landroid/graphics/drawable/Drawable;)V"), &[(&drawable).into()])?;
         Ok(())

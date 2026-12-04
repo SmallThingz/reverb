@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <application>
+        <!-- Isolated window host for instrumentation of the real JNI renderer. -->
+        <activity android:name="androidx.activity.ComponentActivity" android:exported="false" />
         <provider
             android:name=".DebugUiInitializer"
             android:authorities="${applicationId}.debug.ui.initializer"

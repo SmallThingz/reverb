@@ -16,28 +16,28 @@ import kotlin.math.roundToInt
 internal class NativeLibraryRange(
     private val context: Context,
     val row: RecordingEntity,
-    val id: String,
+    override val id: String,
     scope: CoroutineScope,
     private val changed: () -> Unit,
     private val failed: (Throwable) -> Unit,
-) : AutoCloseable {
-    var duration = row.durationMillis.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+) : NativeLibraryDetail {
+    override var duration = row.durationMillis.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         private set
-    var start = 0
+    override var start = 0
         private set
-    var end = duration
+    override var end = duration
         private set
-    var cursor = 0
+    override var cursor = 0
         private set
-    var trimming = false
+    override var trimming = false
         private set
-    var previewPlaying = false
+    override var previewPlaying = false
         private set
-    var loadingWaveform = true
+    override var loadingWaveform = true
         private set
-    var prepared = false
+    override var prepared = false
         private set
-    var touchedPosition = false
+    override var touchedPosition = false
         private set
     private var generation = 0L
     private val previewIdentity = Any()
@@ -45,7 +45,7 @@ internal class NativeLibraryRange(
     private var service = RecordingPlayback.state.value
     private val preview = TimelineAudioPreviewController(onTrackReleaseFailure = failed)
     private var closed = false
-    val view = NativeLibraryRangeView(context) { fraction, down ->
+    override val view = NativeLibraryRangeView(context) { fraction, down ->
         val millis = (fraction.toDouble() * duration).roundToInt()
         if (trimming) {
             val initial = down * duration
@@ -73,7 +73,7 @@ internal class NativeLibraryRange(
         finally { loadingWaveform = false; if (!closed) changed() }
     }
 
-    fun playback(state: RecordingPlaybackState) {
+    override fun playback(state: RecordingPlaybackState) {
         service = state
         if (trimming && (state.playing || state.wantsPlayback) && previewPlaying) stopPreview()
         if (!trimming && state.matches(row)) {
@@ -83,9 +83,17 @@ internal class NativeLibraryRange(
         paint()
     }
 
-    fun trim(restoredStart: Int = 0, restoredEnd: Int = duration) {
+    private var pendingInterval: Pair<Int, Int>? = null
+    override val selectedStart: Int get() = pendingInterval?.first ?: start
+    override val selectedEnd: Int get() = pendingInterval?.second ?: end
+
+    override fun trim() = enterTrim(0, duration, interactive = true)
+    override fun restoreTrim(from: Int, until: Int) = enterTrim(from, until, interactive = false)
+
+    private fun enterTrim(restoredStart: Int, restoredEnd: Int, interactive: Boolean) {
         if (trimming || !canEnterInlineTrim(duration)) return
-        RecordingPlayback.pauseCurrent()
+        if (interactive) RecordingPlayback.pauseCurrent()
+        pendingInterval = restoredStart to restoredEnd
         trimming = true
         start = 0
         end = duration
@@ -98,6 +106,7 @@ internal class NativeLibraryRange(
                 end = (if (restoredEnd == row.durationMillis.toInt() || restoredEnd <= 0) actual else restoredEnd)
                     .coerceIn(start + 1, actual)
                 cursor = start
+                pendingInterval = null
                 prepared = true
                 stoppedAnchor()
                 changed()
@@ -116,7 +125,7 @@ internal class NativeLibraryRange(
         changed()
     }
 
-    fun interval(lower: Int, upper: Int) {
+    override fun interval(lower: Int, upper: Int) {
         if (!prepared || !trimming || lower < 0 || upper > duration || lower >= upper) return
         stopPreview()
         start = lower
@@ -126,7 +135,7 @@ internal class NativeLibraryRange(
         changed()
     }
 
-    fun seek(millis: Int) {
+    override fun seek(millis: Int) {
         if (duration <= 0) return
         touchedPosition = true
         if (trimming) {
@@ -147,7 +156,7 @@ internal class NativeLibraryRange(
         paint()
     }
 
-    fun togglePreview() {
+    override fun togglePreview() {
         if (!prepared || !trimming) return
         if (previewPlaying) { stopPreview(); changed(); return }
         val token = ++generation
@@ -171,7 +180,7 @@ internal class NativeLibraryRange(
         changed()
     }
 
-    fun stopPreview() {
+    override fun stopPreview() {
         if (!previewPlaying) return
         cursor = previewAnchor?.positionAt(SystemClock.elapsedRealtime())?.coerceIn(start, end) ?: cursor
         generation++
@@ -180,12 +189,13 @@ internal class NativeLibraryRange(
         stoppedAnchor()
     }
 
-    fun leaveTrim() {
+    override fun leaveTrim() {
         stopPreview()
         generation++
         preview.stop()
         prepared = false
         trimming = false
+        pendingInterval = null
         touchedPosition = false
         start = 0
         end = duration
@@ -205,8 +215,9 @@ internal class NativeLibraryRange(
         closed = true
         generation++
         load.cancel()
-        preview.close()
-        NativeLibraryRangeSlots.retire(id)
-        view.close()
+        try { preview.close() } finally {
+            NativeLibraryRangeSlots.retire(id)
+            view.close()
+        }
     }
 }

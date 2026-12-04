@@ -12,16 +12,23 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import java.io.Closeable
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.launch
 
 /** The recorder owns capture, durable buffers and accepted exports. Home owns only a binding,
  * the displayed buffer and any unsubmitted timeline selection for this screen lifetime. */
-internal class NativeHomeScreen(private val host: NativeScreenHost, private val blob: NativeBlobBinding) : NativeScreen {
+internal class NativeHomeScreen(
+    private val host: NativeScreenHost,
+    private val blob: NativeBlobBinding,
+    private val incidents: NativeIncidentHistory = NativeIncidentHistory(host.activity),
+) : NativeScreen {
     private val activity get() = host.activity
     private val main = Handler(Looper.getMainLooper())
     private val serviceOwner = CaptureServiceUiOwner()
@@ -34,14 +41,24 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     private var selected: BufferSlot? = null
     private var lastGeneration = Long.MIN_VALUE
     private var pollInFlight: ReverbService.StateCallback? = null
+    private var nextRead = 0L
+    private var lastAppliedRead = 0L
     private val requested = mutableSetOf<String>()
     private var pendingPermission: String? = null
     private var reviewingPermission = false
     private var commandPending = false
-    private var state: State? = null
+    // Keep the comparison baseline across rebinds. Only a hydrated connection can display it.
+    private var lastSnapshot: State? = null
+    private var stateHydrated = false
+    private val state get() = if (stateHydrated) lastSnapshot else null
     private var clearDraft: BufferSlot? = null
     private var clearStatus: BufferClearStatus? = null
+    private var detachedClear: DetachedClear? = null
     private var saveReceiver: SaveResultReceiver? = null
+    private var savingHere = false
+    private val saving get() = savingHere || state?.exporting == true
+    private var incidentAlert = false
+    private var alertObserver: Job? = null
     private var saved: CaptureSaveStatus.Saved? = null
     private var savedDeadline: Job? = null
     private var savedObserver: ViewTreeObserver? = null
@@ -54,6 +71,7 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     private var draft: ExportDraft? = null
     private var lastPage: NativePage? = null
 
+    private data class DetachedClear(val owner: WeakReference<ReverbService>, val operation: BufferClearStatus)
     private data class Buffer(val seconds: Float, val bytes: Long, val enabled: Boolean, val full: Boolean = false)
     private data class State(val listening: Boolean, val active: BufferSlot?, val one: Buffer, val loop: Buffer,
         val retention: RetentionMode?, val exporting: Boolean) {
@@ -137,6 +155,17 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     override fun start() {
         if (closed || started) return
         started = true
+        activity.lifecycle.addObserver(pollLifecycle)
+        incidents.controller.refreshDisplayTimeZone()
+        incidentAlert = incidents.states.value.history.hasAlert
+        alertObserver = activity.lifecycleScope.launch {
+            incidents.states.collect { state ->
+                if (incidentAlert != state.history.hasAlert) {
+                    incidentAlert = state.history.hasAlert
+                    publish()
+                }
+            }
+        }
         bindIfPermitted()
         publish()
         observeSaved()
@@ -149,8 +178,15 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
                 override fun connected(connectedService: ReverbService) {
                     disconnect()
                     service = connectedService
+                    clearStatus = detachedClear?.takeIf { it.owner.get() === connectedService }?.operation
+                    detachedClear = null
                     foreground = serviceOwner.foregroundLease(connectedService, activity, activity.window.decorView, this@NativeHomeScreen)
-                    poll.run()
+                    publish()
+                    if (canReadFeedback(connectedService)) {
+                        main.postDelayed(poll, 500L)
+                        pollServiceFeedback(connectedService)
+                    }
+                    read(connectedService)
                 }
                 override fun unavailable(markSavingAsCancelRequested: Boolean) { disconnect(); publish() }
                 override fun stopped() { disconnect(); publish() }
@@ -161,15 +197,23 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
         override fun run() {
             val recorder = service ?: return
             main.removeCallbacks(this)
-            if (started && !closed) {
+            if (canReadFeedback(recorder)) {
                 main.postDelayed(this, 500L)
-                read(recorder)
+                pollServiceFeedback(recorder)
+                read(recorder, periodic = true)
             }
         }
     }
 
-    private fun read(recorder: ReverbService) {
-        if (pollInFlight != null) return
+    private val pollLifecycle = object : DefaultLifecycleObserver {
+        override fun onResume(owner: LifecycleOwner) = poll.run()
+        override fun onPause(owner: LifecycleOwner) = main.removeCallbacks(poll)
+    }
+
+    private fun read(recorder: ReverbService, periodic: Boolean = false) {
+        if (service !== recorder || !started || closed || (periodic && pollInFlight != null)) return
+        val connection = serviceOwner.connectionGeneration
+        val request = ++nextRead
         val callback = object : ReverbService.StateCallback {
             override fun awaitingStorage() {
                 if (pollInFlight === this) pollInFlight = null
@@ -178,30 +222,54 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
                 oneShotSeconds: Float, oneShotBytes: Long, loopingSeconds: Float, loopingBytes: Long,
                 oneShotIsEnabled: Boolean, oneShotIsFull: Boolean, loopingIsEnabled: Boolean,
                 retentionMode: RetentionMode?, exporting: Boolean) {
-                if (pollInFlight !== this || service !== recorder) return
-                pollInFlight = null
-                if (commandGeneration < lastGeneration) return
+                if (periodic && pollInFlight !== this) return
+                if (periodic) pollInFlight = null
+                if (service !== recorder || !shouldApplyRecorderStateSnapshot(connection, serviceOwner.connectionGeneration,
+                        commandGeneration, lastGeneration)) return
+                if (commandGeneration == lastGeneration && request <= lastAppliedRead) return
+                lastAppliedRead = request
                 lastGeneration = commandGeneration
-                val previous = state
+                val previous = lastSnapshot
+                val resolved = captureResolvedBufferState(retentionMode, oneShotIsEnabled, oneShotIsFull, loopingIsEnabled)
                 val next = State(listeningEnabled, activeBufferSlot,
-                    Buffer(oneShotSeconds, oneShotBytes, oneShotIsEnabled, oneShotIsFull),
-                    Buffer(loopingSeconds, loopingBytes, loopingIsEnabled), retentionMode, exporting)
-                if (selected == null) selected = activeBufferSlot ?: defaultStartupBufferSlot(oneShotIsEnabled, oneShotIsFull, loopingIsEnabled)
+                    Buffer(oneShotSeconds, oneShotBytes, resolved.oneShotEnabled, resolved.oneShotFull),
+                    Buffer(loopingSeconds, loopingBytes, resolved.loopingEnabled), retentionMode, exporting)
+                if (selected == null) selected = activeBufferSlot ?: defaultStartupBufferSlot(resolved.oneShotEnabled,
+                    resolved.oneShotFull, resolved.loopingEnabled)
                 else if (previous != null) selected = captureSelectedBufferAfterRecorderState(slot,
                     previous.listening, previous.active, listeningEnabled, activeBufferSlot)
-                state = next
-                val clear = recorder.currentBufferClearStatus()
-                if (clearStatus?.phase?.isActive == true && clear?.phase == BufferClearPhase.FAILED)
-                    notice = recorder.consumePendingError() ?: text(R.string.clear_buffer_failed)
-                clearStatus = clear?.takeIf { it.phase.isActive }
+                lastSnapshot = next
+                stateHydrated = true
                 publish()
             }
         }
-        pollInFlight = callback
+        if (periodic) pollInFlight = callback
         recorder.getState(callback)
     }
 
+    private fun canReadFeedback(recorder: ReverbService) = started && !closed && service === recorder &&
+        host.isCurrentRoute && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    private fun pollServiceFeedback(recorder: ReverbService) {
+        val status = recorder.currentBufferClearStatus()
+        val active = status?.takeIf { it.phase.isActive }
+        val terminal = status?.takeIf { it.phase.isTerminal && it.operationId == clearStatus?.operationId }
+        // The service's pending-error slot also covers failures that happened while Home was unbound.
+        // Read it independently of recorder hydration, which can wait indefinitely for storage.
+        val error = recorder.consumePendingError() ?: if (terminal?.phase == BufferClearPhase.FAILED && notice == null)
+            text(R.string.clear_buffer_failed) else null
+        val changed = active != clearStatus || error != null && error != notice
+        clearStatus = active
+        if (error != null) notice = error
+        if (terminal?.phase == BufferClearPhase.CANCELLED)
+            AppFeedbackCenter.post(text(R.string.clear_buffer_cancelled), FeedbackTone.INFO)
+        if (changed) publish()
+    }
+
     private fun disconnect() {
+        service?.let { recorder ->
+            detachedClear = clearStatus?.let { DetachedClear(WeakReference(recorder), it) }
+        }
         blob.source(null, null, Long.MIN_VALUE, false)
         main.removeCallbacks(poll)
         pollInFlight = null
@@ -212,17 +280,21 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
         service = null
         commandPending = false
         lastGeneration = Long.MIN_VALUE
-        state = null
+        stateHydrated = false
         clearDraft = null
         clearStatus = null
         abandonDraft()
         saveReceiver?.detachUi()
         saveReceiver = null
+        savingHere = false
     }
 
     override fun stop() {
         if (!started) return
         started = false
+        activity.lifecycle.removeObserver(pollLifecycle)
+        alertObserver?.cancel()
+        alertObserver = null
         stopSavedObservation()
         val old = binding
         binding = null
@@ -232,6 +304,7 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     override fun close() {
         closed = true
         stop()
+        detachedClear = null
         clearSaved()
     }
 
@@ -245,25 +318,23 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     override fun page() = lastPage ?: buildPage().also { lastPage = it }
 
     private fun readout(s: State?, buffer: Buffer?): Pair<String, String> {
-        val result = captureBufferReadout(s?.retention, s?.retention != null && buffer?.enabled == false,
+        val result = captureBufferReadout(s?.retention, buffer?.enabled == false,
             buffer?.seconds ?: 0f, buffer?.bytes ?: 0, text(R.string.buffer_disabled))
         return result.primary to result.secondary.orEmpty()
     }
     private fun busy() = state?.exporting == true || saveReceiver != null || exportPending || clearStatus != null
     private fun captureEnabled(s: State?, slot: BufferSlot): Boolean {
         if (s == null || commandPending || busy()) return false
-        val resolved = captureResolvedBufferState(s.retention, s.one.enabled, s.one.full, s.loop.enabled)
-        val action = captureBlobTapAction(slot, s.listening, s.active, resolved.oneShotEnabled,
-            resolved.oneShotFull, resolved.loopingEnabled)
+        val action = captureBlobTapAction(slot, s.listening, s.active, s.one.enabled, s.one.full, s.loop.enabled)
         return action != CaptureBlobTapAction.NONE || service?.canRetryCaptureConfiguration() == true
     }
 
     private fun buildPage(): NativePage {
         val missing = permissionMissing()
         val sheet = confirmation(missing == null)
-        val nav = NativeItem("nav:library", text(R.string.files_tab))
+        val nav = NativeItem("nav:library", text(R.string.files_tab), enabled = missing != null || !saving)
         val toolbar = listOf(
-            NativeItem("nav:incidents", text(R.string.open_incidents)),
+            NativeItem("nav:incidents", text(R.string.open_incidents), checked = incidentAlert),
             NativeItem("nav:about", text(R.string.app_name)),
             NativeItem("nav:settings", text(R.string.open_settings)),
         )
@@ -285,13 +356,14 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
         val b = s?.buffer(displayed)
         val recording = s?.listening == true && s.active == displayed
         val status = when {
-            s?.retention == null -> R.string.loading_audio_history
+            s == null -> R.string.loading_audio_history
             recording -> R.string.quick_tile_recording
             b?.enabled == false -> R.string.buffer_disabled
             b?.full == true -> R.string.buffer_filled
             else -> R.string.quick_tile_stopped
         }
         val (primary, secondary) = readout(s, b)
+        val canTap = captureEnabled(s, displayed)
         val hasAudio = s?.retention != null && b?.enabled == true && b.seconds > 0f && !busy()
         return NativePage(text(R.string.app_name), buildList {
             addAll(toolbar)
@@ -299,8 +371,8 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
                 add(NativeItem("home.select.${key(buffer)}", label(buffer), kind = "choice", checked = buffer == displayed))
             }
             add(NativeItem("home.capture.$suffix", text(status),
-                text(if (recording) R.string.tap_to_pause_buffer else R.string.tap_to_start_buffer),
-                kind = "blob", enabled = captureEnabled(s, displayed), checked = recording))
+                if (canTap) text(if (recording) R.string.tap_to_pause_buffer else R.string.tap_to_start_buffer) else "",
+                kind = "blob", enabled = canTap, checked = recording))
             add(NativeItem("home.primary", primary, kind = "text"))
             add(NativeItem("home.secondary", secondary, kind = "text"))
             add(NativeItem("home.full.$suffix", text(R.string.record_all_memory), enabled = hasAudio))
@@ -361,7 +433,8 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
                 clearDraft = null
                 val op = recorder?.startClearBuffer(target)
                 if (recorder == null || op == null) notice = text(R.string.clear_buffer_failed)
-                else clearStatus = recorder.currentBufferClearStatus() ?: BufferClearStatus(op, target, BufferClearPhase.STARTING)
+                else clearStatus = recorder.currentBufferClearStatus()?.takeIf { it.operationId == op && it.phase.isActive }
+                    ?: BufferClearStatus(op, target, BufferClearPhase.STARTING)
             }
             "clear.cancel.${clearStatus?.operationId}" -> clearStatus?.let { if (recorder?.cancelBufferClear(it.operationId) == true)
                 clearStatus = it.copy(phase = BufferClearPhase.CANCELLING) }
@@ -393,7 +466,11 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
             }
             current
         }
-        if (!accepted) { commandPending = false; notice = recorder.consumePendingError() ?: text(R.string.recording_unavailable) }
+        if (!accepted) {
+            commandPending = false
+            val error = if (canReadFeedback(recorder)) recorder.consumePendingError() else null
+            notice = error ?: text(R.string.recording_unavailable)
+        }
     }
 
     private fun prepareExport(recorder: ReverbService, target: BufferSlot, full: Boolean) {
@@ -442,11 +519,17 @@ internal class NativeHomeScreen(private val host: NativeScreenHost, private val 
     }
 
     internal fun submitPinnedExport(recorder: ReverbService?, range: ExportRange, snapshot: ReverbService.TimelineSnapshot) {
-        startExport(activity, recorder, range, snapshot, setSaving = {}, onStatus = ::exportStatus,
+        startExport(activity, recorder, range, snapshot, setSaving = ::setLocalSaving, onStatus = ::exportStatus,
             onError = { notice = it; publish() }, canDisplay = ::canDisplayExportResult,
             onReceiverCreated = { saveReceiver = it }, onReceiverTerminal = {
-                if (saveReceiver === it) { saveReceiver = null; service?.let(::read); publish() }
+                if (saveReceiver === it) { saveReceiver = null; service?.let { recorder -> read(recorder) }; publish() }
             })
+    }
+
+    private fun setLocalSaving(value: Boolean) {
+        if (value == savingHere) return
+        savingHere = value
+        publish()
     }
 
     private fun canDisplayExportResult(): Boolean {

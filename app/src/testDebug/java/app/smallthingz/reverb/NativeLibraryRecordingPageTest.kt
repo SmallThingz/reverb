@@ -15,10 +15,12 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 class NativeLibraryRecordingPageTest {
+    private var restored: Pair<String, Int>? = null
     private val host = object : NativeScreenHost {
         override val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         override fun navigate(route: String) = error(route)
         override fun invalidate() {}
+        override fun restoreViewport(rows: List<String>, index: Int, offset: Int) { restored = rows[index] to offset }
         override fun previewTheme(mode: AppThemeMode?) {}
         override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
         override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
@@ -53,32 +55,49 @@ class NativeLibraryRecordingPageTest {
             it.id.endsWith(".name") || it.id.endsWith(".rename") })
     }
 
-    @Test fun pageBoundariesRetainDateContextAndMoveAnOrphanHeader() {
-        // Header + 38 recordings place the second day's header at slot 39.
-        val dated = records.mapIndexed { index, record ->
-            if (index < 38) record else record.copy(startedAtMillis = record.startedAtMillis + 86_400_000L)
-        }
-        seed(dated)
-        val days = buildLibraryListItems(host.activity, dated).filterIsInstance<LibraryListItem.Header>()
-        fun assertDay(page: List<NativeItem>, day: LibraryListItem.Header) {
-            assertEquals(listOf(libraryListItemKey(day)), page.filter { it.kind == "heading" }.map { it.id })
-            assertTrue(page.indexOfFirst { it.kind == "heading" } < page.indexOfFirst { it.kind == "library-recording" })
-        }
-        var page = screen.page().items
-        assertDay(page, days.first())
-        val seen = mutableListOf<String>()
-        repeat(3) { index ->
-            if (index > 0) assertDay(page, days.last())
-            seen += page.filter { it.kind == "library-recording" }.map { it.label }
-            if (index < 2) {
-                screen.action(page.single { it.id.startsWith("library.next.") }.id, "")
-                page = screen.page().items
-            }
-        }
-        assertEquals(dated.map { it.displayName }, seen)
+    private fun move(first: Int, end: Int) {
+        val window = checkNotNull(screen.page().libraryWindow)
+        window.request(window.revision, first, end)
     }
 
-    @Test fun restoredTrailingHeaderUsesThePageWhereTheHeaderIsShown() {
+    @Test fun boundaryRowsCrossDayHeaderInBothDirections() {
+        val dated = records.mapIndexed { i, record ->
+            if (i < 38) record else record.copy(startedAtMillis = record.startedAtMillis + 86_400_000L)
+        }
+        seed(dated)
+        val sections = buildLibraryListItems(host.activity, dated)
+        for (start in listOf(38, 39, 40, 41, 40, 39, 38)) {
+            move(start, start + 3)
+            val page = screen.page()
+            val window = checkNotNull(page.libraryWindow)
+            val mounted = page.items.filter { it.id in window.itemRows }
+            assertEquals((start until start + 3).toList(), mounted.map { window.itemRows[it.id] })
+            for ((offset, item) in mounted.withIndex()) {
+                when (val section = sections[start + offset]) {
+                    is LibraryListItem.Header -> assertEquals(libraryListItemKey(section), item.id)
+                    is LibraryListItem.Recording -> assertEquals(section.recording.displayName, item.label)
+                    else -> fail("Unexpected section")
+                }
+            }
+            assertFalse(page.items.any { it.id.startsWith("library.next.") || it.id.startsWith("library.previous.") })
+        }
+    }
+
+    @Test fun tenThousandRecordingsHydrateOnlyRequestedRows() {
+        val rows = List(10_000) { i -> records.first().copy(id = "id-$i", fileIdentity = "asset-$i", displayName = "$i.wav") }
+        seed(rows)
+        val initial = checkNotNull(screen.page().libraryWindow)
+        assertEquals(10_001, initial.slots.size)
+        assertTrue(initial.itemRows.size < 100)
+        for (start in listOf(9_980, 4_000, 1, 9_980)) {
+            move(start, start + 20)
+            val page = screen.page()
+            val hydrated = page.items.filter { it.kind == "library-recording" }
+            assertEquals(rows.subList(start - 1, start + 19).map { it.displayName }, hydrated.map { it.label })
+        }
+    }
+
+    @Test fun restoredBoundaryHeaderKeepsItsPartialOffset() {
         val dated = records.mapIndexed { index, record ->
             if (index < 38) record else record.copy(startedAtMillis = record.startedAtMillis + 86_400_000L)
         }
@@ -86,9 +105,8 @@ class NativeLibraryRecordingPageTest {
             putBundle("library_position", Bundle().apply { putIntArray("list", intArrayOf(39, 7)) })
         })
         seed(dated)
-        val page = screen.page().items
-        assertEquals(dated[38].displayName, page.first { it.kind == "library-recording" }.label)
-        assertEquals(libraryListItemKey(buildLibraryListItems(host.activity, dated)[39]), page.single { it.kind == "heading" }.id)
+        screen.page()
+        assertEquals(libraryListItemKey(buildLibraryListItems(host.activity, dated)[39]) to 7, restored)
     }
 
     @Test fun catalogFailureHasRetryAndSuppressesPreviouslyLoadedEmptyMessage() {
@@ -104,13 +122,12 @@ class NativeLibraryRecordingPageTest {
         assertFalse(page.any { it.label == empty })
     }
 
-    @Test fun selectionFollowsOnlyExplicitlyMarkedRowsAcrossPages() {
+    @Test fun selectionFollowsOnlyExplicitlyMarkedRowsAcrossWindows() {
         seed(records)
         val first = screen.page().items
         val a = first.first { it.kind == "library-recording" }
         screen.action(a.id, "select")
-        val next = screen.page().items.single { it.id.startsWith("library.next.") }
-        screen.action(next.id, "")
+        move(40, 65)
         val second = screen.page().items
         assertTrue(second.none { it.kind == "library-recording-selected" })
         val b = second.first { it.kind == "library-recording" }
@@ -119,7 +136,7 @@ class NativeLibraryRecordingPageTest {
         assertEquals(listOf(b.id), both.filter { it.kind == "library-recording-selected" }.map { it.id })
         assertEquals(host.activity.resources.getQuantityString(R.plurals.recordings_selected, 2, 2),
             both.single { it.id == "library.selection.count" }.label)
-        screen.action(both.single { it.id.startsWith("library.previous.") }.id, "")
+        move(0, 32)
         assertEquals(listOf(a.id), screen.page().items.filter { it.kind == "library-recording-selected" }.map { it.id })
         assertTrue(screen.back())
         assertNoRecordingAction(screen.page().items)
@@ -127,13 +144,12 @@ class NativeLibraryRecordingPageTest {
 
     @Test
     @Config(qualifiers = "ar")
-    fun selectionCountIncludesTheRecordingOnThePreviousPage() {
+    fun selectionCountIncludesAnOffscreenRecording() {
         seed(records)
         var page = screen.page().items
         val first = page.first { it.kind == "library-recording" }
         screen.action(first.id, "select")
-        page = screen.page().items
-        screen.action(page.single { it.id.startsWith("library.next.") }.id, "")
+        move(40, 65)
         page = screen.page().items
         assertFalse(page.any { it.id == first.id })
         screen.action(page.first { it.kind == "library-recording" }.id, "")
@@ -142,17 +158,16 @@ class NativeLibraryRecordingPageTest {
         assertEquals("تم تحديد عنصرين", page.single { it.id == "library.selection.count" }.label)
     }
 
-    @Test fun oldRecordingActionsCannotReachReplacementOrAnotherPage() {
+    @Test fun oldRecordingActionsCannotReachReplacementOrAnotherWindow() {
         seed(records)
         val first = screen.page().items
         val old = first.first { it.kind == "library-recording" }
-        val next = first.single { it.id.startsWith("library.next.") }
-        screen.action(next.id, "")
+        move(40, 65)
         for (gesture in listOf("", "long-press", "select")) screen.action(old.id, gesture)
         val second = screen.page().items
         assertFalse(second.any { it.id == old.id })
         assertNoRecordingAction(second)
-        screen.action(second.single { it.id.startsWith("library.previous.") }.id, "")
+        move(0, 32)
         val again = screen.page().items.single { it.id == old.id }
         val replaced = records.map { if (it.displayName == again.label) it.copy(sizeBytes = it.sizeBytes + 1) else it }
         seed(replaced)

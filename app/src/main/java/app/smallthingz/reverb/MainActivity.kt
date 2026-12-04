@@ -6,8 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Bundle
-import android.graphics.Canvas
-import android.graphics.Paint
+import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -18,9 +17,7 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -37,6 +34,7 @@ import kotlinx.coroutines.android.awaitFrame
 class MainActivity : ComponentActivity() {
     private lateinit var motion: NativeScreenMotion
     private lateinit var root: FrameLayout
+    private lateinit var insetHost: NativeWindowInsetsFrame
     private val blobBinding by lazy { NativeBlobBinding(this) }
     private lateinit var renderer: NativeReverbWindow
     private lateinit var routes: NativeRouteStack
@@ -76,7 +74,9 @@ class MainActivity : ComponentActivity() {
         }
         override fun viewportPosition(rows: List<String>) = renderer.viewportPosition(destination, rows)
         override fun restoreViewport(rows: List<String>, index: Int, offset: Int) {
-            if (routes.current == destination) renderer.restoreViewport(destination, rows, index, offset)
+            if (routes.current == destination) renderer.restoreViewport(destination, rows, index, offset) {
+                !closed && routes.current == destination && resultHost.caller(destination) === caller
+            }
         }
         override fun invalidate() {
             if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -104,27 +104,11 @@ class MainActivity : ComponentActivity() {
         theme.observeCommitted(processCommittedTheme.state.value)
         setTheme(if (theme.mode.nativeIsDark(systemDark())) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light)
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        // Give the renderer the measured content viewport. On Android the IME and
-        // display cutouts can resize that viewport without resizing the outer window.
-        val statusFill = Paint().apply { color = getColor(R.color.reverb_window_dark) }
-        var statusTop = 0
-        val insetHost = object : FrameLayout(this) {
-            override fun dispatchDraw(canvas: Canvas) {
-                super.dispatchDraw(canvas)
-                if (statusTop > 0) canvas.drawRect(0f, 0f, width.toFloat(), statusTop.toFloat(), statusFill)
-            }
-        }
+        configureSystemBars()
+        insetHost = NativeWindowInsetsFrame(this)
         motion = NativeScreenMotion(this)
         root = motion.content
         insetHost.addView(motion, FrameLayout.LayoutParams(-1, -1))
-        ViewCompat.setOnApplyWindowInsetsListener(insetHost) { view, insets ->
-            val edges = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
-                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
-            statusTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            view.setPadding(edges.left, edges.top, edges.right, edges.bottom)
-            insets
-        }
         pendingState = migratedNativeScreenStates(savedStateRegistry, savedInstanceState) ?: Bundle()
         routes = NativeRouteStack(
             onboardingPendingForUi(processOnboardingFinish.state.value) { isOnboardingPending(this) },
@@ -351,6 +335,14 @@ class MainActivity : ComponentActivity() {
         deletionConsentLauncher = null
     }
 
+    @Suppress("DEPRECATION")
+    private fun configureSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Below edge-to-edge enforcement, an opaque navigation bar keeps its launch-theme color.
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+    }
+
     private fun systemDark(): Boolean = displayNightObserver?.dark?.value ?:
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
 
@@ -363,6 +355,7 @@ class MainActivity : ComponentActivity() {
         val selected = theme.mode.nativeIsDark(systemDark())
         if (closed || dark == selected) return
         dark = selected
+        if (started) insetHost.setMaterialTheme(selected)
         motion.retire()
         motion.setBackgroundColor(getColor(if (selected) R.color.reverb_window_dark else R.color.reverb_window_light))
         presented = null
@@ -384,6 +377,7 @@ class MainActivity : ComponentActivity() {
         renderer.setStarted(true)
         owner().start()
         publishTheme()
+        insetHost.setMaterialTheme(dark)
         requestRender()
     }
 
@@ -402,6 +396,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         motion.retire()
         started = false
+        insetHost.setMaterialTheme(null)
         updateFeedbackVisibility()
         root.removeCallbacks(renderFrame)
         refreshPending = false

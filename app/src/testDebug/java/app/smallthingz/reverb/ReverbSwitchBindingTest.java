@@ -2,7 +2,6 @@ package app.smallthingz.reverb;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
-import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -84,7 +83,7 @@ public class ReverbSwitchBindingTest {
         Bitmap tile = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888);
         ReverbMaterialBinding.publishGrain(tile);
         for (View host : new View[]{first, second}) {
-            Drawable bitmap = new BitmapDrawable(host.getResources(), ReverbMaterialBinding.cachedGrain());
+            Drawable bitmap = ReverbMaterialBinding.grainLayer(ReverbMaterialBinding.cachedGrain(), 255, 339, 891);
             host.setBackground(new ReverbMaterialBinding(new Drawable[]{bitmap}, 1, 2, 3, 1));
         }
         return new WeakReference<>(tile, retired);

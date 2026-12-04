@@ -2,7 +2,9 @@
 // checkout as the Rust dependency. Use the Android project's normal identity.
 def androidBridgeSource = rootProject.file('native-ui/crates/native-ui/android')
 def androidUiManifest = rootProject.file('native-ui/crates/native-ui/Cargo.toml')
-if (!androidUiManifest.isFile() || !new File(androidBridgeSource, 'build-jar.sh').isFile()) {
+def componentsManifest = rootProject.file('native-components/Cargo.toml')
+if (!androidUiManifest.isFile() || !componentsManifest.isFile() ||
+        !new File(androidBridgeSource, 'build-jar.sh').isFile()) {
     throw new GradleException('Initialize the genuine native-ui and native-components submodules before building Reverb.')
 }
 def bridgeOut = layout.buildDirectory.dir('generated/native-android/bridge')

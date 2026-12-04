@@ -16,6 +16,7 @@ pub(crate) struct Page {
     pub items: Vec<Item>,
 }
 
+#[derive(Clone, Default)]
 pub(crate) struct Item {
     pub id: String,
     pub label: String,
@@ -28,6 +29,10 @@ pub(crate) struct Item {
 impl Item {
     fn recording(&self) -> bool {
         matches!(self.kind.as_str(), "library-recording" | "library-recording-selected")
+    }
+
+    fn identity_kind(&self) -> &str {
+        if self.recording() { "library-recording" } else { &self.kind }
     }
 
     fn click_value(&self) -> String {
@@ -54,7 +59,7 @@ impl Packet<'_> {
 }
 
 impl Page {
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, Option<crate::catalog::Update>)> {
         let mut input = Packet(bytes);
         let route = input.string()?;
         let title = input.string()?;
@@ -65,8 +70,18 @@ impl Page {
             items.push(Item { id: input.string()?, label: input.string()?, value: input.string()?, kind: input.string()?,
                 enabled: input.take(1)?[0] != 0, checked: input.take(1)?[0] != 0 });
         }
+        let catalog = if input.0.is_empty() { None } else {
+            if route != "library" { return Err(WindowError::Invalid("Unexpected catalog")); }
+            let kinds = match input.take(1)?[0] {
+                1 => None,
+                2 => { let n = input.length()?; Some(input.take(n)?.to_vec()) }
+                _ => return Err(WindowError::Invalid("Invalid catalog packet")),
+            };
+            let rows = (0..count).map(|_| input.length().map(|row| row.checked_sub(1))).collect::<Result<Vec<_>>>()?;
+            Some(crate::catalog::Update { kinds, rows })
+        };
         if !input.0.is_empty() { return Err(WindowError::Invalid("Trailing page data")); }
-        Ok(Self { route, title, items })
+        Ok((Self { route, title, items }, catalog))
     }
 }
 
@@ -78,7 +93,7 @@ pub(crate) struct Scene {
     pub rtl: bool,
     pub font_scale: f32,
     title_bounds: Option<IRect>,
-    placements: Vec<(usize, IRect)>,
+    pub(crate) placements: Vec<(usize, IRect)>,
 }
 
 impl Scene {
@@ -96,12 +111,12 @@ pub(crate) use android::Window;
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{Item, Page, Scene, Result, WindowError, IRect};
+    use super::{Page, Scene, Result, WindowError, IRect};
     use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
 
     use jni::{Env, JValue, JavaVM, jni_sig, jni_str, objects::{JClassLoader, JObject, JString}, refs::Global};
     use native_ui::{
-        android::{AndroidAppWindow, AndroidEditableBridge, AndroidEditableField, bind_child_bounds},
+        android::{AndroidActionBridge, MountedAndroidActions, AndroidAppWindow, AndroidEditableBridge, AndroidEditableField, bind_child_bounds},
         app::AppHost, dsl::{ActionId, ButtonLabelLayout, Content, Node, RadioChoice, TextField, TextFieldDeclaration},
     };
     use crate::appearance::{Material, ReverbTheme};
@@ -138,9 +153,12 @@ mod android {
         bridge: AndroidEditableBridge,
         callbacks: Rc<Callbacks>,
         fields: HashMap<u32, AndroidEditableField>,
+        row_bridge: AndroidActionBridge,
+        recordings: HashMap<u32, MountedAndroidActions>,
         page: Page,
         tokens: Vec<u32>,
         next_token: u32,
+        catalog: Option<crate::catalog::Catalog>,
     }
 
     impl Window {
@@ -149,21 +167,24 @@ mod android {
             let target = Rc::clone(&callbacks);
             let sink: ActionSink = Box::new(move |id| target.send(id, None));
             Ok(Self { host: AndroidAppWindow::new(env, host, loader, sink)?, backdrop: env.new_global_ref(backdrop)?, fields_host: env.new_global_ref(fields)?,
+                row_bridge: AndroidActionBridge::new(env, loader)?, recordings: HashMap::new(),
                 bridge: AndroidEditableBridge::new(env, loader)?, callbacks, fields: HashMap::new(), page: Page::default(),
-                tokens: Vec::new(), next_token: 1 })
+                tokens: Vec::new(), next_token: 1, catalog: None })
         }
 
-        pub fn bind(&mut self, page: Page) -> Result<()> {
+        pub fn bind(&mut self, page: Page, update: Option<crate::catalog::Update>) -> Result<()> {
+            if let Some(update) = update { self.catalog.get_or_insert_with(Default::default).bind(update)?; }
+            else { self.catalog = None; }
             let mut old = HashMap::new();
             if page.route == self.page.route {
                 for (item, &token) in self.page.items.iter().zip(&self.tokens) {
-                    old.insert((&item.id, &item.kind), token);
+                    old.insert((&item.id, item.identity_kind()), token);
                 }
             }
             let mut tokens = Vec::with_capacity(page.items.len());
             let mut actions = HashMap::new();
             for item in &page.items {
-                let token = if let Some(token) = old.remove(&(&item.id, &item.kind)) { token } else {
+                let token = if let Some(token) = old.remove(&(&item.id, item.identity_kind())) { token } else {
                     let token = self.next_token;
                     self.next_token = token.checked_add(1).ok_or(WindowError::Invalid("Action IDs exhausted"))?;
                     token
@@ -183,14 +204,16 @@ mod android {
         pub fn present(&mut self, env: &mut Env<'_>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32) -> Result<Vec<i32>> {
             if width < 1 || height < 1 || !density.is_finite() || density <= 0. || !font_scale.is_finite() || font_scale <= 0. { return Err(WindowError::Invalid("Invalid window metrics")); }
             let mut scene = Scene { width, height, density, dark, rtl, font_scale, title_bounds: None, placements: Vec::new() };
-            crate::scenes::layout(&self.page, &mut scene);
+            if let Some(catalog) = &mut self.catalog { catalog.layout(&self.page, &mut scene)?; }
+            else { crate::scenes::layout(&self.page, &mut scene); }
             // Decorative frames precede controls in native-ui's declared child order.
             // A heading opens a new group of rows. Home's stationary controls float on its page.
             let mut groups: Vec<IRect> = Vec::new();
             if !self.page.items.iter().any(|item| item.kind == "blob") {
                 for &(index, bounds) in &scene.placements {
                     let item = &self.page.items[index];
-                    if groups.is_empty() || item.kind == "heading" {
+                    if groups.is_empty() || item.kind == "heading" || (self.catalog.is_some() &&
+                        groups.last().is_some_and(|g| bounds.top.saturating_sub(g.bottom) > scene.dp(16. * font_scale.max(1.)))) {
                         groups.push(bounds);
                     } else if let Some(group) = groups.last_mut() {
                         group.left = group.left.min(bounds.left);
@@ -219,14 +242,19 @@ mod android {
                 RadioChoice { selected: item.checked, enabled: item.enabled, ..RadioChoice::new(&item.id, &captions[index], ActionId(self.tokens[index])) }
             }).collect();
             let mut editors = Vec::new();
+            if let Some(catalog) = &self.catalog {
+                content_height = content_height.max(catalog.starts.last().copied().unwrap_or(0));
+            }
             let mut geometry = vec![height];
             let mut ranges = Vec::new();
+            let mut rows = Vec::new();
             for &(index, bounds) in &scene.placements {
                 let item = self.page.items.get(index).ok_or(WindowError::Invalid("Invalid screen item index"))?;
                 content_height = content_height.max(bounds.bottom);
-                if matches!(self.page.route.as_str(), "settings" | "incidents" | "onboarding") {
+                if matches!(self.page.route.as_str(), "settings" | "incidents" | "onboarding" | "library") {
                     geometry.extend([index as i32, bounds.left, bounds.top, bounds.right, bounds.bottom]);
                 }
+                if item.recording() { rows.push((index, bounds)); continue; }
                 let content = match item.kind.as_str() {
                     "library-range" => { ranges.push((index, bounds)); continue; }
                     "edit" => { editors.push((index, bounds)); continue; }
@@ -264,19 +292,49 @@ mod android {
             for (slot, (kind, checked, enabled, readout, item)) in styles.into_iter().enumerate() {
                 env.with_local_frame(4, |env| -> jni::errors::Result<()> {
                     let child = child_at(env, &controls, slot)?;
-                    crate::appearance::style_control(env, &child, theme, if item.is_some_and(Item::recording) { "button" } else { kind }, checked, enabled, density, dialog)?;
+                    crate::appearance::style_control(env, &child, theme, kind, checked, enabled, density, dialog)?;
                     if let Some(item) = item {
-                        crate::toolbar_icons::apply(env, &child, &self.page.route, &item.id)?;
-                    }
-                    if let Some(row) = item.filter(|row| row.recording()) {
-                        let key = env.new_string(&row.id)?;
-                        env.call_method(self.callbacks.owner.as_obj(), jni_str!("bindRecordingRow"),
-                            jni_sig!("(Landroid/widget/Button;Ljava/lang/String;Z)V"),
-                            &[(&child).into(), JValue::Object(key.as_ref()), (kind == "library-recording-selected").into()])?;
+                        crate::toolbar_icons::apply(env, &child, &self.page.route, &item.id, item.checked, theme.edge)?;
                     }
                     if readout {
                         env.call_method(&child, jni_str!("setGravity"), jni_sig!("(I)V"), &[17.into()])?;
                     }
+                    Ok(())
+                })?;
+            }
+            // A recording's gesture and focus belong to its identity, even as its position
+            // shifts. Never rebind a pressed Android Button to another recording.
+            let live_rows: HashSet<_> = rows.iter().map(|&(index, _)| self.tokens[index]).collect();
+            let retired: Vec<_> = self.recordings.keys().filter(|key| !live_rows.contains(key)).copied().collect();
+            for key in retired {
+                self.recordings.get_mut(&key).unwrap().unmount(env)?;
+                self.recordings.remove(&key);
+            }
+            for (index, bounds) in rows {
+                let item = &self.page.items[index];
+                let token = self.tokens[index];
+                let node = Node { bounds, background: None, content: Content::Button {
+                    label: &captions[index], label_layout: ButtonLabelLayout::Wrap,
+                    action: ActionId(token), enabled: item.enabled,
+                }};
+                let row = match self.recordings.entry(token) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let row = entry.into_mut();
+                        if !row.bind(env, &node)? { return Err(WindowError::Invalid("Recording button changed type")); }
+                        row
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let target = Rc::clone(&self.callbacks);
+                        entry.insert(self.row_bridge.mount_retained(env, self.fields_host.as_obj(), &node,
+                            move |action| target.send(action, None))?)
+                    }
+                };
+                env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                    crate::appearance::style_control(env, row.view(), theme, "button", item.checked, item.enabled, density, dialog)?;
+                    let key = env.new_string(&item.id)?;
+                    env.call_method(self.callbacks.owner.as_obj(), jni_str!("bindRecordingRow"),
+                        jni_sig!("(Landroid/widget/Button;Ljava/lang/String;Z)V"),
+                        &[JValue::Object(row.view()), JValue::Object(key.as_ref()), (item.kind == "library-recording-selected").into()])?;
                     Ok(())
                 })?;
             }
@@ -313,12 +371,21 @@ mod android {
                 self.fields[&id].unmount(env)?;
                 self.fields.remove(&id);
             }
+            if let Some(catalog) = &mut self.catalog {
+                if catalog.report {
+                    geometry.push(-1); // Absolute slot starts followed by the bottom of the final slot.
+                    geometry.extend_from_slice(&catalog.starts);
+                    catalog.report = false;
+                }
+            }
             geometry[0] = content_height;
             Ok(geometry)
         }
 
         pub fn close(&mut self, env: &mut Env<'_>) -> Result<()> {
             self.callbacks.actions.borrow_mut().clear();
+            for row in self.recordings.values_mut() { row.unmount(env)?; }
+            self.recordings.clear();
             for field in self.fields.values() { field.unmount(env)?; }
             self.fields.clear();
             self.host.unmount(env)?;
@@ -364,8 +431,72 @@ mod recording_tests {
             let item = Item { id: "row.open".into(), label: "تسجيل".into(), value: "1:24".into(),
                 kind: kind.into(), enabled: true, checked: false };
             assert_eq!(item.click_value(), "");
+            assert_eq!(item.identity_kind(), "library-recording");
             assert_eq!(item.value, "1:24");
         }
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::{Item, Page, Scene};
+    use crate::catalog::{Catalog, Update};
+
+    fn present(catalog: &mut Catalog, kinds: Option<Vec<u8>>, first: usize, rtl: bool, scale: f32) -> Scene {
+        let mut page = Page { route: "library".into(), title: "Library".into(), items: Vec::new() };
+        let mut rows = Vec::new();
+        let mut add = |id: String, kind: &str, slot| {
+            page.items.push(Item { id, kind: kind.into(), ..Item::default() });
+            rows.push(slot);
+        };
+        add("nav:about".into(), "button", None);
+        for (id, kind) in [("expanded", "library-recording"), ("expanded.edit", "edit"),
+            ("expanded.play", "button"), ("expanded.trim", "button")] {
+            add(id.into(), kind, Some(3));
+        }
+        for slot in first..first + 20 { add(format!("row.{slot}"), "library-recording", Some(slot)); }
+        let mut scene = Scene { width: 420, height: 640, density: 1., dark: false,
+            rtl, font_scale: scale, title_bounds: None, placements: Vec::new() };
+        catalog.bind(Update { kinds, rows }).unwrap();
+        catalog.layout(&page, &mut scene).unwrap();
+        scene
+    }
+
+    #[test]
+    fn shifted_window_keeps_logical_heights_and_distant_expanded_row() {
+        let mut catalog = Catalog::default();
+        let mut slots = vec![0; 10_000];
+        slots[0] = 1; // section heading
+        let first = present(&mut catalog, Some(slots), 400, false, 1.);
+        assert!(catalog.report);
+        assert_eq!(catalog.starts.len(), 10_001);
+        let origin = catalog.starts[0];
+        assert_eq!(catalog.starts[3], origin + 50 + 2 * 62);
+        assert_eq!(catalog.starts[4] - catalog.starts[3], 62 + 70 + 62);
+        assert_eq!(catalog.starts[10_000] - origin, 50 + 9_999 * 62 + 70 + 62);
+        assert_eq!(first.placements.len(), 25);
+        assert_eq!(first.placements[1].1.top, catalog.starts[3]);
+        assert_eq!(first.placements[5].1.top, catalog.starts[400]);
+        catalog.report = false;
+        let shifted = present(&mut catalog, None, 409, false, 1.);
+        assert!(!catalog.report);
+        assert_eq!(shifted.placements[5].1, first.placements[14].1);
+        assert_eq!(shifted.placements[1].1, first.placements[1].1);
+    }
+
+    #[test]
+    fn pinned_pair_mirrors_and_large_fonts_remeasure_full_catalog() {
+        let mut catalog = Catalog::default();
+        let left = present(&mut catalog, Some(vec![0; 600]), 100, false, 1.);
+        let right = present(&mut catalog, None, 100, true, 2.);
+        for index in [3, 4] {
+            let a = left.placements[index].1;
+            let b = right.placements[index].1;
+            assert_eq!((420 - a.right, 420 - a.left), (b.left, b.right));
+            assert_eq!(b.bottom - b.top, 2 * (a.bottom - a.top));
+        }
+        assert_eq!(catalog.starts[4] - catalog.starts[3], 2 * (62 + 70 + 62));
+        assert_eq!(catalog.starts[600] - catalog.starts[599], 124);
     }
 }
 
@@ -397,6 +528,40 @@ mod incident_scene_tests {
             let title = scene.title_bounds.unwrap();
             let back = scene.placements[0].1;
             assert!(if rtl { title.right <= back.left } else { back.right <= title.left });
+        }
+    }
+}
+
+#[cfg(test)]
+mod library_toolbar_tests {
+    use super::{Item, Page, Scene};
+    use native_ui::IRect;
+
+    #[test]
+    fn catalog_toolbar_mirrors_fixed_cells_above_scaled_rows() {
+        let page = Page {
+            route: "library".into(), title: "Library".into(),
+            items: ["nav:back", "nav:about", "nav:settings", "row.open"].map(|id| Item {
+                id: id.into(), label: id.into(), value: String::new(), kind: "button".into(),
+                enabled: true, checked: false,
+            }).into(),
+        };
+        for rtl in [false, true] {
+            for font_scale in [1., 2.] {
+                let mut scene = Scene {
+                    width: 400, height: 600, density: 1., dark: false, rtl, font_scale,
+                    title_bounds: None, placements: Vec::new(),
+                };
+                crate::scenes::layout(&page, &mut scene);
+                let (start, end) = if rtl { (340, 14) } else { (14, 340) };
+                assert_eq!(scene.title_bounds, None);
+                assert_eq!(scene.placements, vec![
+                    (0, IRect::from_xywh(start, 6, 46, 46)),
+                    (1, IRect::from_xywh(177, 6, 46, 46)),
+                    (2, IRect::from_xywh(end, 6, 46, 46)),
+                    (3, IRect::from_xywh(16, 66, 368, (56. * font_scale) as i32)),
+                ]);
+            }
         }
     }
 }

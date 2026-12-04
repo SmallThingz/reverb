@@ -13,20 +13,20 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-internal class NativeIncidentsScreen(private val host: NativeScreenHost) : NativeScreen {
+internal class NativeIncidentsScreen(
+    private val host: NativeScreenHost,
+    private val incidents: NativeIncidentHistory = NativeIncidentHistory(host.activity),
+) : NativeScreen {
     private val context = host.activity.applicationContext
-    private var rowOrder = emptyList<String>()
-    private var position: IntArray? = null
-    private var anchor: String? = null
-    private var restorePending = false
-    private val controller = IncidentHistoryController(host.activity)
+    private val viewport = NativeIncidentViewportState()
+    private val controller = incidents.controller
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing = false
     private var timer: Job? = null
     private var active = false
     private var form: NativeFormEntries? = null
     private var selecting = false
-    private val selection = linkedSetOf<String>()
+    private val selection = NativeIncidentSelection()
     private var dayFilter: Long? = null
     private var choosingDay = false
     private var openedRow: String? = null
@@ -38,11 +38,10 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
         if (!observing) {
             observing = true
             scope.launch {
-                controller.observeHistory { state ->
+                incidents.states.collect { state ->
                     if (state.canMutate) {
-                        val keys = state.history.rows.mapTo(hashSetOf()) { it.key }
-                        selection.retainAll(keys)
-                        if (openedRow !in keys) openedRow = null
+                        selection.reconcile(state.history.rows)
+                        if (state.history.rows.none { it.key == openedRow }) openedRow = null
                     }
                     if (active) { updateTimer(); host.invalidate() }
                 }
@@ -59,25 +58,21 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
     }
 
     override fun saveState() = Bundle().apply {
-        capturePosition()
-        position?.let { putIntArray("incidents_position", it) }
-        putString("incident_anchor", anchor)
+        if (active && !choosingDay && deleting == null) viewport.capture(host)
+        viewport.save(this)
         dayFilter?.let { putLong("day", it) }
         putString("row", openedRow)
         putBoolean("selecting", selecting)
-        putStringArrayList("selection", ArrayList(selection))
+        selection.save(this)
         // Destructive confirmations must capture fresh visible references after recreation.
     }
 
     override fun restoreState(state: Bundle) {
-        position = state.getIntArray("incidents_position")?.takeIf { it.size == 2 && it.all { value -> value >= 0 } }
-        anchor = state.getString("incident_anchor")
-        restorePending = position != null
+        viewport.restore(state)
         dayFilter = state.getLong("day").takeIf { state.containsKey("day") }
         openedRow = state.getString("row")
         selecting = state.getBoolean("selecting")
-        selection.clear()
-        state.getStringArrayList("selection")?.let(selection::addAll)
+        selection.restore(state)
     }
 
     override fun page(): NativePage {
@@ -116,13 +111,18 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
                     val allSelected = selection.size == history.rows.size
                     button("selection.all", context.getString(if (allSelected) R.string.incidents_deselect_all
                         else R.string.incidents_select_all), enabled = ready) {
+                        if (!controller.state.canMutate) return@button
                         if (allSelected) selection.clear()
-                        else history.rows.mapTo(selection) { it.key }
+                        else {
+                            selection.add(history.rows)
+                            if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
+                        }
                     }
                     button("selection.delete", context.getString(R.string.incidents_delete_selected),
-                        enabled = ready && selection.isNotEmpty()) {
+                        enabled = ready && selection.size > 0) {
                         if (controller.state.canMutate) {
-                            controller.deleteOccurrences(history.rows.filter { it.key in selection }.map { it.incident })
+                            selection.reconcile(controller.state.history.rows)
+                            controller.deleteOccurrences(selection.targets())
                             selection.clear()
                             selecting = false
                         }
@@ -144,7 +144,8 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
                     interactive(NativeItem(groupId, group.message, kind = "heading", enabled = ready)) { command ->
                         if (command == "context.select" && controller.state.canMutate) {
                             selecting = true
-                            group.occurrences.mapTo(selection) { it.key }
+                            selection.add(group.occurrences)
+                            if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
                         }
                     }
                     for (row in group.occurrences) {
@@ -157,7 +158,10 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
                                 "context.delete" -> controller.delete(row.incident)
                                 "context.details" -> openedRow = key
                                 else -> if (controller.state.canMutate) {
-                                    if (selecting) { if (!selection.remove(key)) selection.add(key) }
+                                    if (selecting) {
+                                        selection.toggle(row)
+                                        if (controller.state.history !== history) selection.reconcile(controller.state.history.rows)
+                                    }
                                     else controller.toggleAcknowledged(row.incident)
                                 } else openedRow = key
                             }
@@ -188,23 +192,11 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
             }
         }
         val page = result.page()
-        if (state.canMutate) {
-            rowOrder = page.items.map { it.id }.filter { it.startsWith("day.") || it.startsWith("group.") || it.startsWith("row.") }
-            val previous = position
-            if (restorePending && previous != null && rowOrder.isNotEmpty()) {
-                val exact = rowOrder.indexOf(anchor)
-                host.restoreViewport(rowOrder, if (exact >= 0) exact else previous[0].coerceIn(rowOrder.indices), previous[1])
-                restorePending = false
-            }
+        if (active && state.canMutate) {
+            val rows = page.items.map { it.id }.filter { it.startsWith("day.") || it.startsWith("group.") || it.startsWith("row.") }
+            viewport.bind(rows, host)
         }
         return page
-    }
-
-    private fun capturePosition() {
-        if (!active || restorePending || choosingDay || deleting != null) return
-        val latest = host.viewportPosition(rowOrder) ?: return
-        position = latest
-        anchor = rowOrder.getOrNull(latest[0])
     }
 
     private fun details(row: IncidentPresentation, elapsed: Long): String = buildList {
@@ -242,8 +234,8 @@ internal class NativeIncidentsScreen(private val host: NativeScreenHost) : Nativ
     }
 
     override fun stop() {
-        capturePosition()
-        restorePending = position != null
+        if (!active) return
+        viewport.stop(host)
         active = false
         form = null
         updateTimer()

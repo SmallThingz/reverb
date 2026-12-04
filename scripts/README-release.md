@@ -72,15 +72,13 @@ that same Android configuration instead of maintaining a second version constant
 Stable `0.1.3` uses code 10. The unpublished `0.1.3-rc5` used code 9.
 F-Droid uses app release tags only to discover released Reverb versions. The
 `0.1.4` recipe uses `submodules: true`, so Git checks out each submodule at the
-commit recorded in its gitlink. A recursive fetch can also
-request earlier pins in the update range. Before the server fetch, audit that
-each referenced child commit remains reachable from the child remote's
-preserved `main` history.
+commit recorded in its gitlink. A recursive fetch can also request earlier pins.
 
-Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` for
-historical `native-ui` pins within a single upstream repository. For ranges
-that cross a repository change, audit each pin against its corresponding upstream.
-Audit `native-components` separately. For 0.1.4, the current published F-Droid baseline is
+Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` to check
+both `native-ui` and `native-components` against the URLs recorded alongside
+their gitlinks, including revisions that change only the URL. For the early
+in-tree bundle, the checker reads the bundle from that revision.
+For 0.1.4, the current published F-Droid baseline is
 0.1.3-rc4 (version code 8). Use its Git tag for the first argument.
 
 ```sh

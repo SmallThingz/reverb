@@ -42,6 +42,7 @@ internal class NativeReverbWindow(
     private var dark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
         Configuration.UI_MODE_NIGHT_YES
     private var showingAbout = false
+    private val catalog = NativeLibraryWindowHost()
     private var sheet: NativeConfirmationSheet? = null
     private var confirmation: NativeConfirmationWindow? = null
     private var dispatchingConfirmation: String? = null
@@ -85,41 +86,63 @@ internal class NativeReverbWindow(
         feedback.bind(feedbackEvent.takeIf { canShowFeedback }, route, dark)
     }
 
-    private data class ViewportRestore(val route: String, val rows: List<String>, val index: Int, val offset: Int)
+    private data class ViewportRestore(val route: String, val rows: List<String>, val index: Int, val offset: Int,
+        val ownsRoute: () -> Boolean)
     private var pendingPosition: ViewportRestore? = null
+    private var measuredIncidentRows = emptyList<String>()
     private var rowTops = emptyMap<String, Int>()
 
+    private fun rowTop(id: String): Int? = rowTops[id] ?: catalog.top(id)
+
     internal fun viewportPosition(destination: String, rows: List<String>): IntArray? {
-        pendingPosition?.takeIf { it.route == destination && it.rows == rows }?.let {
+        if (destination == "incidents") {
+            val viewport = scroll ?: return null
+            if (!started || closed || showingAbout || awaitingPage || updating || !viewport.isLaidOut ||
+                viewport.isLayoutRequested || host.isLayoutRequested || measuredIncidentRows != rows ||
+                pendingPosition?.let { it.route == destination && it.rows == rows && it.ownsRoute() } == true) return null
+        }
+        pendingPosition?.takeIf { it.route == destination && it.rows == rows && it.ownsRoute() }?.let {
             return intArrayOf(it.index, it.offset)
         }
         if (route != destination || rows.isEmpty()) return null
-        val first = rowTops[rows.first()] ?: return null
-        val y = (scroll?.scrollY ?: scrollPosition).toLong() + first
-        val index = rows.indexOfLast { id -> rowTops[id]?.let { it <= y } == true }.coerceAtLeast(0)
-        val offset = (y - (rowTops[rows[index]] ?: first)).coerceIn(0, Int.MAX_VALUE.toLong())
+        val first = rowTop(rows.first()) ?: return null
+        val y = (scroll?.scrollY ?: scrollPosition).toLong() + if (destination == "incidents") 0 else first
+        val index = rows.indexOfLast { id -> rowTop(id)?.let { it <= y } == true }.coerceAtLeast(0)
+        val offset = (y - (rowTop(rows[index]) ?: first)).coerceIn(0, Int.MAX_VALUE.toLong())
         return intArrayOf(index, offset.toInt())
     }
 
-    internal fun restoreViewport(destination: String, rows: List<String>, index: Int, offset: Int) {
-        if (rows.isEmpty()) return
-        pendingPosition = ViewportRestore(destination, rows.toList(), index.coerceIn(rows.indices), offset.coerceAtLeast(0))
+    internal fun restoreViewport(destination: String, rows: List<String>, index: Int, offset: Int,
+                                 ownsRoute: () -> Boolean = { true }) {
+        if (rows.isEmpty() || !ownsRoute()) return
+        pendingPosition = ViewportRestore(destination, rows.toList(), index.coerceIn(rows.indices), offset.coerceAtLeast(0), ownsRoute)
         scheduleViewportRestore()
     }
 
     private fun scheduleViewportRestore() {
         val request = pendingPosition ?: return
         val viewport = scroll ?: return
-        if (route != request.route) return
-        val first = rowTops[request.rows.first()] ?: return
-        val top = rowTops[request.rows[request.index]] ?: return
+        if (route != request.route || showingAbout || !started || awaitingPage) return
         viewport.postOnAnimation {
-            if (pendingPosition !== request || scroll !== viewport || route != request.route) return@postOnAnimation
-            if (viewport.isLayoutRequested) {
-                scheduleViewportRestore()
-            } else {
-                viewport.scrollTo(0, (top.toLong() - first + request.offset).coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+            if (pendingPosition !== request || scroll !== viewport || route != request.route ||
+                closed || !started || awaitingPage || showingAbout) return@postOnAnimation
+            if (!request.ownsRoute()) {
                 pendingPosition = null
+                requestLibraryWindow(viewport)
+                return@postOnAnimation
+            }
+            if (!viewport.isLaidOut || viewport.isLayoutRequested || host.isLayoutRequested) {
+                scheduleViewportRestore()
+                return@postOnAnimation
+            }
+            if (route == "incidents" && measuredIncidentRows != request.rows) return@postOnAnimation
+            val first = rowTop(request.rows.first()) ?: return@postOnAnimation
+            val top = rowTop(request.rows[request.index]) ?: return@postOnAnimation
+            val origin = if (route == "incidents" && (request.index != 0 || request.offset != 0)) 0 else first
+            viewport.scrollTo(0, (top.toLong() - origin + request.offset).coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+            if (pendingPosition === request) {
+                pendingPosition = null
+                requestLibraryWindow(viewport)
             }
         }
     }
@@ -187,7 +210,8 @@ internal class NativeReverbWindow(
             if (firstPresentation) render(true)
             return
         }
-        if (handle != 0L && !firstPresentation && packet != null && this.route == route && title == page.title && items == page.items && editorsReady == page.editorsReady && sheet == page.sheet) return
+        val catalogChanged = catalog.publish(page.libraryWindow)
+        if (!catalogChanged && handle != 0L && !firstPresentation && packet != null && this.route == route && title == page.title && items == page.items && editorsReady == page.editorsReady && sheet == page.sheet) return
         if (pendingEditors?.getString("route") != route) pendingEditors = null
         if (this.route != route) {
             dismissConfirmation()
@@ -224,7 +248,8 @@ internal class NativeReverbWindow(
         val wasUpdating = updating
         updating = true
         try {
-            nativePresent(temporary, encodePage(route, page), width, height,
+            val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
+            nativePresent(temporary, previewCatalog.packet(encodePage(route, page), page.items), width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                 host.resources.configuration.fontScale)
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -266,7 +291,12 @@ internal class NativeReverbWindow(
         ReverbAndroidRuntime.ensureLoaded()
         val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
         val context = ContextThemeWrapper(activity, theme)
-        val viewport = object : ScrollView(context) {
+        val viewport = object : NativeCatalogScrollView(context) {
+            override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+                super.onScrollChanged(l, t, oldl, oldt)
+                requestLibraryWindow(this)
+            }
+
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
                 if (hasWindowFocus) showRestoredKeyboard()
@@ -299,11 +329,20 @@ internal class NativeReverbWindow(
         if (position > 0) viewport.post { if (scroll === viewport) viewport.scrollTo(0, position) }
     }
 
+    private fun requestLibraryWindow(viewport: ScrollView) {
+        catalog.update(viewport) { started && !closed && !awaitingPage && !showingAbout &&
+            sheet == null && route == "library" && scroll === viewport && pendingPosition == null }
+    }
+
     private fun render(changed: Boolean) {
         if (!started || awaitingPage || closed || host.width <= 0 || host.height <= 0) return
         val data = packet ?: return
         if (handle == 0L) attach()
         val viewport = checkNotNull(scroll)
+        (viewport as? NativeCatalogScrollView)?.apply {
+            darkThumb = dark
+            catalogThumb = route == "library"
+        }
         val width = viewport.width - viewport.paddingLeft - viewport.paddingRight
         val height = viewport.height - viewport.paddingTop - viewport.paddingBottom
         if (width <= 0 || height <= 0) return
@@ -314,9 +353,10 @@ internal class NativeReverbWindow(
             lastRtl == rtl && lastFontScale == fontScale) return
         updating = true
         try {
-            recordingRows.clear()
-            val geometry = nativePresent(handle, if (changed || lastWidth < 0) data else null,
+            recordingRows.begin()
+            val geometry = nativePresent(handle, if (changed || lastWidth < 0) catalog.packet(data, items) else null,
                 width, height, density, dark, rtl, fontScale)
+            recordingRows.end()
             val layers = checkNotNull(surface)
             val scene = contentHost?.getChildAt(0) as? ViewGroup
             val controls = scene?.getChildAt(1) as? ViewGroup
@@ -328,7 +368,13 @@ internal class NativeReverbWindow(
             val contentHeight = geometry[0]
             val tops = mutableMapOf<String, Int>()
             var mounted = false
-            for (offset in 1 until geometry.size step 5) {
+            var anchor: Int? = null
+            var offset = 1
+            while (offset < geometry.size) {
+                if (geometry[offset] == -1) {
+                    anchor = catalog.measured(geometry, offset + 1, viewport.scrollY)
+                    break
+                }
                 val item = items[geometry[offset]]
                 tops[item.id] = geometry[offset + 2]
                 if (item.kind == "blob") {
@@ -337,13 +383,33 @@ internal class NativeReverbWindow(
                         geometry[offset+3], geometry[offset+4], dark, ::dispatch)
                     mounted = true
                 }
+                offset += 5
             }
+            catalog.presented()
             if (!mounted) {
                 blobBinding.unmount()
             }
             if (layers.minimumHeight != contentHeight) layers.minimumHeight = contentHeight
             rowTops = tops
+            val incidentRows = if (route == "incidents") tops.keys.filter { id ->
+                id.startsWith("day.") || id.startsWith("group.") || id.startsWith("row.")
+            } else emptyList()
+            if (incidentRows != measuredIncidentRows) {
+                if (pendingPosition?.let { it.route == "incidents" && it.rows == measuredIncidentRows } == true)
+                    pendingPosition = null
+                measuredIncidentRows = incidentRows
+            }
+            val target = anchor
+            if (target != null && pendingPosition == null) {
+                val previousY = viewport.scrollY
+                val current = catalog.model
+                viewport.post {
+                    if (scroll === viewport && catalog.model === current && pendingPosition == null && viewport.scrollY == previousY)
+                        viewport.scrollTo(0, target)
+                }
+            }
             scheduleViewportRestore()
+            requestLibraryWindow(viewport)
             lastWidth = width
             lastHeight = height
             lastDensity = density
@@ -356,6 +422,7 @@ internal class NativeReverbWindow(
 
     @androidx.annotation.Keep
     private fun bindRecordingRow(button: android.widget.Button, id: String, selected: Boolean) {
+        if (!updating || button.parent !== fieldsHost) return
         val label = if (selected) R.string.recording_deselect else R.string.recording_select
         recordingRows.bind(button, id, selected, activity.getString(label), ::dispatch)
     }
@@ -512,6 +579,7 @@ internal class NativeReverbWindow(
     }
 
     private fun release() {
+        catalog.reset()
         pinnedToolbar.clear()
         recordingRows.clear()
         pendingEditors = snapshotEditors()

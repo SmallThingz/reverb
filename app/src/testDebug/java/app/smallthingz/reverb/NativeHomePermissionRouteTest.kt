@@ -8,7 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_DENIED
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.provider.Settings
+import android.os.Looper
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.time.ZoneId
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -62,6 +66,42 @@ class NativeHomePermissionRouteTest {
         screen.start()
         visit()
         assertTrue(item("home.select.one").checked)
+    }
+
+    @Test fun permissionAndCaptureToolbarsShareUnacknowledgedHistoryAcrossRouteStops() {
+        val revisionSignal = MutableStateFlow(0L)
+        var incident = RecordingIncident(occurredAtMillis = 1000, resumedAtMillis = 2000)
+        var reads = 0
+        val access = object : IncidentHistoryAccess {
+            override val revisions = revisionSignal
+            override suspend fun readHistory(zone: ZoneId): IncidentHistoryPresentation {
+                reads++
+                return prepareIncidentHistory(listOf(incident), zone = zone)
+            }
+            override fun toggleAcknowledgedInBackground(incident: RecordingIncident) = error("Unexpected mutation")
+            override fun deleteInBackground(incidents: List<RecordingIncident>) = error("Unexpected deletion")
+        }
+        screen.close()
+        val history = NativeIncidentHistory(IncidentHistoryController(access), host.activity.lifecycleScope)
+        screen = NativeHomeScreen(host, NativeBlobBinding(host.activity), history)
+        app.denyPermissions(RECORD_AUDIO)
+        screen.start()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(item("permission.allow").enabled && item("nav:library").enabled)
+        assertTrue(item("nav:incidents").checked)
+        assertEquals("button", item("nav:incidents").kind)
+        screen.stop()
+        app.grantPermissions(RECORD_AUDIO)
+        screen.start()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(item("nav:incidents").checked)
+        assertEquals(1, reads)
+        incident = incident.copy(acknowledgedAtMillis = 3000)
+        revisionSignal.value++
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(item("nav:incidents").checked)
+        assertTrue(item("nav:incidents").enabled)
+        assertEquals(2, reads)
     }
 
     @Test fun denialThenSettingsReturnRechecksActualGrantAfterOwnerRecreation() {

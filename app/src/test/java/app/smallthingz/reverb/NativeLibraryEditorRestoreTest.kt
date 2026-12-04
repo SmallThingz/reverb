@@ -36,17 +36,18 @@ class NativeLibraryEditorRestoreTest {
         assertNull(key(revision(identity = "")))
     }
 
-    @Test fun emptyFirstPaintPreservesRequestedPageUntilStorageReconciliation() {
-        val position = NativeLibraryPagePosition()
-        position.restore(2)
-        position.catalog(lastPage = 0, authoritative = false)
-        assertEquals(2, position.saved)
-        position.catalog(lastPage = 7, authoritative = true)
-        assertEquals(2, position.current)
-        position.catalog(lastPage = 1, authoritative = true)
-        assertEquals(1, position.saved)
-        position.restore(4)
-        position.catalog(lastPage = 6, authoritative = true, migrated = 3)
-        assertEquals(3, position.saved)
+    @Test fun continuousWindowsPinExpandedRowsAndRejectRequestsFromReplacedCatalogs() {
+        val window = NativeLibraryWindowState()
+        val slots = List(1000) { NativeLibrarySlot("row.$it", "library-recording") }
+        window.replace(slots)
+        val revision = window.revision
+        assertTrue(window.request(revision, 700, 720))
+        assertEquals(listOf(12, 44) + (700 until 720).toList(), window.indices(44, 12, 702))
+        window.replace(slots.toList())
+        assertEquals(revision, window.revision)
+        assertEquals(700, window.first)
+        window.replace(slots.drop(1))
+        assertEquals(699, window.first)
+        assertFalse(window.request(revision, 0, 20))
     }
 }

@@ -42,7 +42,22 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
     }
 
     let mut top = scene.dp(8.);
-    if !page.title.is_empty() {
+    let library_page = page.route == "library";
+    let normal_bar = library_page && page.items.iter().any(|item| item.id == "nav:about");
+    let selection_bar = library_page && page.items.iter().any(|item| item.id == "library.selection.count");
+    let (width, density, rtl) = (scene.width, scene.density, scene.rtl);
+    let toolbar_bounds = |id: &str| {
+        if selection_bar {
+            library::selection_toolbar(id, width, density, rtl)
+        } else if normal_bar && matches!(id, "nav:back" | "nav:about" | "nav:settings") {
+            home::toolbar(id, width, density, rtl)
+        } else {
+            None
+        }
+    };
+    if normal_bar || selection_bar {
+        top += home::minimum_height(scene.density);
+    } else if !page.title.is_empty() {
         let bottom = top + scene.dp(TOOLBAR_HEIGHT * text_scale);
         let slot = scene.dp(56.).min((right - margin) / 3);
         let (left_inset, right_inset) = match (page.route.as_str(), scene.rtl) {
@@ -54,14 +69,20 @@ pub(crate) fn layout(page: &Page, scene: &mut Scene) {
         scene.title(margin + left_inset, top, right - right_inset, bottom);
         top = bottom;
     }
-    let keys = page.items.iter().map(|i| (i.id.as_str(), i.kind.as_str()));
+    let keys = page.items.iter().filter(|i| toolbar_bounds(&i.id).is_none()).map(|i| (i.id.as_str(), i.kind.as_str()));
     let rows = match page.route.as_str() {
         "onboarding" => onboarding::layout(keys, margin, right, top, scene.density).0,
         "library" => library::layout(keys, margin, right, top, scene.density).0,
         "incidents" => incidents::layout(keys, margin, right, top, scene.density).0,
         _ => settings::layout(keys, margin, right, top, scene.density).0,
     };
-    for (index, mut row) in rows.into_iter().enumerate() {
+    let mut rows = rows.into_iter();
+    for (index, item) in page.items.iter().enumerate() {
+        if let Some(rect) = toolbar_bounds(&item.id) {
+            place(scene, index, rect);
+            continue;
+        }
+        let mut row = rows.next().expect("layout must place every body item");
         if scene.rtl { row = mirror(row, scene.width); }
         // Scale positions from the same origin so adjacent corners stay joined.
         // Touch targets retain their minimum height with smaller system fonts.

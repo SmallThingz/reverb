@@ -1,6 +1,23 @@
 use jni::{Env, errors::Error, jni_sig, jni_str, JValue, objects::JObject};
 use native_ui::IRect;
 
+pub(crate) fn selection_toolbar(id: &str, width: i32, density: f32, rtl: bool) -> Option<IRect> {
+    let px = |dp: f32| (dp * density).round() as i32;
+    let inset = px(16.).min(width / 8);
+    let end = width - inset;
+    let side = px(46.).min((end - inset) / 3);
+    let y = (px(58.) - side + 1) / 2;
+    let (left, right) = match id {
+        "library.selection.clear" => (inset, inset + side),
+        "library.selection.count" => ((inset + side + px(16.)).min(end - 2 * side), end - 2 * side),
+        "library.selection.share" => (end - 2 * side, end - side),
+        "library.selection.delete" => (end - side, end),
+        _ => return None,
+    };
+    let (left, right) = if rtl { (width - right, width - left) } else { (left, right) };
+    Some(IRect::new(left, y, right, y + side))
+}
+
 /// Library rows are full-width. Related commands share a row when each target can retain
 /// 120 dp; the exact-time editors and waveform always have their own reading-order rows.
 pub fn layout<'a>(
@@ -45,4 +62,19 @@ pub fn mount_range(env: &mut Env, fields: &JObject, id: &str, bounds: IRect) -> 
           JValue::Int(bounds.top), JValue::Int(bounds.right - bounds.left), JValue::Int(bounds.bottom - bounds.top)],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_count_uses_space_between_the_three_mirrored_actions() {
+        for (id, left, right) in [("clear", 16, 62), ("count", 78, 292),
+            ("share", 292, 338), ("delete", 338, 384)] {
+            let id = format!("library.selection.{id}");
+            assert_eq!(selection_toolbar(&id, 400, 1., false), Some(IRect::new(left, 6, right, 52)));
+            assert_eq!(selection_toolbar(&id, 400, 1., true), Some(IRect::new(400-right, 6, 400-left, 52)));
+        }
+    }
 }

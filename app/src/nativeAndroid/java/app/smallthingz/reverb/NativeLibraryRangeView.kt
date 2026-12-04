@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -9,7 +10,9 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import androidx.annotation.Keep
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /** A single owner for the samples, selected interval and transport cursor. */
 internal class NativeLibraryRangeView(context: Context, private val select: (Float, Float) -> Unit) : View(context), AutoCloseable {
@@ -19,7 +22,18 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     }
     private var closed = false
     private var bitmap: Bitmap? = null
-    private var pixels: ByteBuffer? = null
+    private val geometry = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())
+    private val marker = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val themeValue = TypedValue()
+    private var ink = 0
+    private var accent = 0
+    private var bodyDirty = true
+    private var rasterDensity = 0f
+    private var rangeStart = Float.NaN
+    private var rangeEnd = Float.NaN
+    private var samplesRetired = false
+    private var lastCoarse: FloatArray? = null
+    private var lastDetail: FloatArray? = null
     private val target = Rect()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var identity: Any? = null
@@ -34,7 +48,14 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     }
 
     fun samples(coarse: FloatArray, detail: FloatArray) {
-        if (!closed) NativeLibraryRaster.waveform(handle, coarse, detail)
+        if (closed || coarse.size !in 1..512 || detail.size !in 1..512) return
+        if (coarse.contentEquals(lastCoarse) && detail.contentEquals(lastDetail)) return
+        NativeLibraryRaster.waveform(handle, coarse, detail)
+        samplesRetired = false
+        lastCoarse = coarse.copyOf()
+        lastDetail = detail.copyOf()
+        bodyDirty = true
+        invalidate()
     }
 
     fun bind(duration: Int, start: Int, end: Int, anchor: PlaybackPositionAnchor?) {
@@ -43,6 +64,13 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
             identity = anchor.transportIdentity
             transport++
         }
+        val lower = start.coerceIn(0, duration.coerceAtLeast(0))
+        val upper = end.coerceIn(lower, duration.coerceAtLeast(0))
+        val total = duration.coerceAtLeast(1).toFloat()
+        if (rangeStart != lower / total || rangeEnd != upper / total) bodyDirty = true
+        rangeStart = lower / total
+        rangeEnd = upper / total
+        refreshPalette()
         NativeLibraryRaster.bind(handle, duration, start, end, if (anchor == null) 0 else transport,
             anchor?.epoch ?: 0, anchor?.positionMillis ?: 0, anchor?.sampledAtElapsedRealtimeMillis ?: 0,
             anchor?.playing ?: false, anchor?.startMillis ?: 0, anchor?.endMillis ?: 0)
@@ -50,15 +78,53 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     }
 
     private fun themeColor(attr: Int, fallback: Int): Int {
-        val value = TypedValue()
+        val value = themeValue
         if (!context.theme.resolveAttribute(attr, value, true)) return fallback
         return if (value.resourceId != 0) context.getColorStateList(value.resourceId).defaultColor else value.data
+    }
+
+    private fun refreshPalette() {
+        val primary = themeColor(android.R.attr.textColorPrimary, -1)
+        val highlight = themeColor(android.R.attr.colorAccent, -1)
+        if (primary != ink || highlight != accent) bodyDirty = true
+        ink = primary
+        accent = highlight
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshPalette()
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        refreshPalette()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) retireBody()
+    }
+
+    private fun retireBody() {
+        bitmap = null
+        bodyDirty = true
+        if (!closed && !samplesRetired && lastDetail != null) {
+            RangeLayers.retireWaveform(handle)
+            samplesRetired = true
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        retireBody()
+        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (closed || width <= 0 || height <= 0) return
-        val scale = minOf(1.0, 8192.0 / width, 1024.0 / height,
+        val scale = minOf(minOf(1.0, 8192.0 / width, 1024.0 / height),
             kotlin.math.sqrt(2_097_152.0 / width / height))
         val w = (width * scale).toInt().coerceAtLeast(1)
         val h = (height * scale).toInt().coerceAtLeast(1)
@@ -66,17 +132,35 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
         if (image == null || image.width != w || image.height != h) {
             image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             bitmap = image
-            pixels = ByteBuffer.allocateDirect(image.byteCount)
+            bodyDirty = true
         }
-        val buffer = checkNotNull(pixels)
-        val advance = NativeLibraryRaster.draw(handle, buffer, w, h, resources.displayMetrics.density * scale.toFloat(),
-            SystemClock.elapsedRealtime(), themeColor(android.R.attr.textColorPrimary, -1),
-            themeColor(android.R.attr.colorAccent, -1))
-        buffer.rewind()
-        image.copyPixelsFromBuffer(buffer)
+        val density = resources.displayMetrics.density
+        val scaledDensity = density * scale.toFloat()
+        if (bodyDirty || scaledDensity != rasterDensity) {
+            if (samplesRetired) {
+                NativeLibraryRaster.waveform(handle, checkNotNull(lastCoarse), checkNotNull(lastDetail))
+                samplesRetired = false
+            }
+            try {
+                val pixels = RangeLayers.body(handle, w, h, scaledDensity, ink, accent) ?: return
+                image.copyPixelsFromBuffer(pixels)
+            } finally {
+                RangeLayers.releaseBody(handle)
+            }
+            bodyDirty = false
+            rasterDensity = scaledDensity
+        }
         target.set(0, 0, width, height)
         canvas.drawBitmap(image, null, target, paint)
-        if (advance && isAttachedToWindow && isShown && windowVisibility == VISIBLE) postInvalidateOnAnimation()
+        val tint = RangeLayers.line(handle, geometry, width, height, density, SystemClock.elapsedRealtime(), ink)
+        if (tint != 0) {
+            marker.color = tint
+            marker.strokeWidth = geometry.getFloat(12)
+            val x = geometry.getFloat(0)
+            canvas.drawLine(x, geometry.getFloat(4), x, geometry.getFloat(8), marker)
+            if (isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
+                RangeLayers.advancing(handle, SystemClock.elapsedRealtime())) postInvalidateOnAnimation()
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -99,7 +183,18 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
         if (closed) return
         closed = true
         NativeLibraryRaster.release(handle)
-        pixels = null
+        lastCoarse = null
+        lastDetail = null
         bitmap = null
     }
+}
+
+@Keep
+private object RangeLayers {
+    external fun body(handle: Long, width: Int, height: Int, density: Float, ink: Int, accent: Int): ByteBuffer?
+    external fun retireWaveform(handle: Long)
+    external fun releaseBody(handle: Long)
+    external fun line(handle: Long, geometry: ByteBuffer, width: Int, height: Int,
+                      density: Float, now: Long, ink: Int): Int
+    external fun advancing(handle: Long, now: Long): Boolean
 }

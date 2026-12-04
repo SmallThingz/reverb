@@ -1,6 +1,11 @@
 package app.smallthingz.reverb;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
+import android.graphics.Matrix;
+import android.graphics.Shader;
+import android.graphics.drawable.ShapeDrawable;
+import android.graphics.drawable.shapes.RectShape;
 import android.graphics.drawable.Drawable;
 import java.lang.ref.WeakReference;
 import android.graphics.drawable.LayerDrawable;
@@ -13,6 +18,29 @@ final class ReverbMaterialBinding extends LayerDrawable {
 
     static Bitmap cachedGrain() { return grain.get(); }
     static void publishGrain(Bitmap bitmap) { grain = new WeakReference<>(bitmap); }
+
+    /** Caller owns this drawable until stop/detach. Request on the UI thread. */
+    static Drawable windowEdge(View contextHost, boolean dark, boolean status) {
+        ReverbAndroidRuntime.ensureLoaded();
+        return nativeWindowEdge(contextHost, dark, status, contextHost.getResources().getDisplayMetrics().density);
+    }
+
+    private static native Drawable nativeWindowEdge(View host, boolean dark, boolean status, float density);
+
+    static Drawable grainLayer(Bitmap bitmap, int alpha, int x, int y) {
+        BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+        if (x != 0 || y != 0) {
+            Matrix phase = new Matrix();
+            phase.setTranslate(x, y);
+            shader.setLocalMatrix(phase);
+        }
+        ShapeDrawable layer = new ShapeDrawable(new RectShape());
+        layer.getPaint().setShader(shader);
+        layer.getPaint().setFilterBitmap(true);
+        layer.getPaint().setDither(true);
+        layer.setAlpha(alpha);
+        return layer;
+    }
 
     static void release(View view) {
         if (view.getBackground() instanceof ReverbMaterialBinding) {
