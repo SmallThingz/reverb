@@ -38,6 +38,7 @@ internal data class NativeItem(
     val saveJobStatus: String? = null,
     val settingsDuration: NativeSettingsDurationModel? = null,
     val clearanceSession: Any? = null,
+    val tileBuffer: NativeTileBufferBinding? = null,
 )
 
 internal interface NativeScreenHost {

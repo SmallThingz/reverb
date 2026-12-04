@@ -1,4 +1,4 @@
-//! Fit the two measured Android selector headers into the scrolling Settings list.
+//! Fit measured Android selectors into the scrolling Settings list.
 use crate::window::{Page, Result, Scene, WindowError};
 use native_ui::IRect;
 use std::ops::Range;
@@ -7,6 +7,7 @@ use std::ops::Range;
 pub(crate) struct Selectors {
     headers: Vec<Range<usize>>,
     pub body: Option<(Range<usize>, IRect)>,
+    pub tile_editor: Option<(usize, IRect)>,
 }
 
 impl Selectors {
@@ -24,12 +25,12 @@ fn shift(rows: &mut [(usize, IRect)], dy: i32, intrinsic: &mut i32) {
 }
 
 pub(crate) fn fit(page: &Page, scene: &mut Scene, intrinsic: &mut i32,
-    mut measure: impl FnMut(&str) -> Result<Vec<i32>>,
+    mut measure: impl FnMut(&str, i32) -> Result<Vec<i32>>,
 ) -> Result<Selectors> {
     let mut fitted = Selectors::default();
     for (id, count) in [("theme", 3), ("choice.mode", 2)] {
         let Some(first) = page.items.iter().position(|item| item.id == id) else { continue };
-        let sizes = measure(id)?;
+        let sizes = measure(id, scene.width)?;
         if sizes.is_empty() { continue; } // A partial/synthetic page uses its declared single rows.
         let next = first + 1 + count;
         if sizes.len() != 4 + (count + 1) * 4 || next > scene.placements.len() {
@@ -98,6 +99,34 @@ pub(crate) fn fit(page: &Page, scene: &mut Scene, intrinsic: &mut i32,
         } else {
             *intrinsic = bottom + sizes[3];
         }
+    }
+    let Some(first) = page.items.windows(2).position(|pair|
+        pair[0].id == "tile.buffer.ONE_SHOT" && pair[1].id == "tile.buffer.LOOPING")
+    else { return Ok(fitted); };
+    let inset = scene.dp(8.);
+    let gap = scene.dp(4.);
+    let rows = &mut scene.placements;
+    let one = rows[first].1;
+    let looping = rows[first + 1].1;
+    let left = one.left.min(looping.left);
+    let right = one.right.max(looping.right);
+    let padding = inset.min((right - left) / 2);
+    let sizes = measure("tile.buffer.ONE_SHOT", right - left - padding * 2)?;
+    let Some((&height, chips)) = sizes.split_first() else { return Ok(fitted); };
+    if chips.len() != 8 { return Err(WindowError::Invalid("Invalid measured tile buffer capsule")); }
+    let x = left + padding;
+    let y = one.top;
+    let bottom = y + height;
+    for ((_, rect), chip) in rows[first..first + 2].iter_mut().zip(chips.chunks_exact(4)) {
+        *rect = IRect::new(x + chip[0], y + chip[1], x + chip[2], y + chip[3]);
+    }
+    fitted.headers.push(first..first + 2);
+    fitted.tile_editor = Some((first, IRect::new(left, y - inset, right, bottom)));
+    if let Some((_, next)) = rows.get(first + 2) {
+        let delta = bottom + gap - next.top;
+        shift(&mut rows[first + 2..], delta, intrinsic);
+    } else {
+        *intrinsic = bottom + gap;
     }
     Ok(fitted)
 }

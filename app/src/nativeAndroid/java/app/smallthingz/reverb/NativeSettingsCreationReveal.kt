@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import android.graphics.Rect
+import android.view.View
+import android.view.ViewGroup
 import android.widget.ScrollView
 import androidx.core.view.OneShotPreDrawListener
 import kotlin.math.roundToInt
@@ -26,24 +29,27 @@ internal class NativeSettingsCreationReveal(
         if (!ready() || !isCurrent()) return
         val density = viewport.resources.displayMetrics.density
         var toolbar = 0
-        var top = -1
+        val capsule = viewport.findViewWithTag<View>("tile.buffer.capsule") ?: return
         var bottom = -1
         var at = 1
         while (at < geometry.size && geometry[at] >= 0) {
             when (items[geometry[at]].id) {
                 "save" -> toolbar = geometry[at + 4]
-                "tile.buffer.ONE_SHOT" -> top = geometry[at + 2] - (8 * density).roundToInt()
                 "tile.cancel" -> bottom = geometry[at + 4] + (6 * density).roundToInt()
             }
             at += 5
         }
-        if (toolbar <= 0 || top < 0 || bottom <= top) return
+        if (toolbar <= 0 || bottom <= 0) return
         scheduled = OneShotPreDrawListener.add(viewport) {
             scheduled = null
             if (!pending || !live() || !isCurrent()) return@add
             val height = viewport.height - viewport.paddingTop - viewport.paddingBottom
             if (height <= toolbar) return@add
-            val leading = top - toolbar
+            if (!capsule.isAttachedToWindow || capsule.height <= 0) return@add
+            val content = viewport.getChildAt(0) as ViewGroup
+            val rect = Rect(0, 0, capsule.width, capsule.height)
+            content.offsetDescendantRectToMyCoords(capsule, rect)
+            val leading = rect.top - (8 * density).roundToInt() - toolbar
             // Fit the editor with the least movement. A short viewport starts at its selector.
             val destination = viewport.scrollY.coerceIn(minOf(bottom - height, leading), leading)
             cancel()

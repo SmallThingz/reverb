@@ -2,10 +2,17 @@ package app.smallthingz.reverb
 
 import android.content.res.Configuration
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Picture
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.widget.CheckedTextView
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -80,8 +87,8 @@ class SettingsVisualWindowTest {
 
     @Test fun tileEditorPlacesTheSharedCapsuleAboveTheWheelAndBothActionsAtTheBottom() {
         val items = listOf(
-            NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "toggle"),
-            NativeItem("tile.buffer.LOOPING", "Looping", kind = "toggle", checked = true),
+            NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice"),
+            NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice", checked = true),
             NativeItem("tile.seconds", "Duration", "30", kind = "settings-duration",
                 settingsDuration = NativeSettingsDurationModel(NotificationDurationInteractionState(), 30, 3600, 1,
                     { error("Measurement requested an owner") }, { error("Measurement changed duration") },
@@ -89,9 +96,28 @@ class SettingsVisualWindowTest {
             NativeItem("tile.message", "Duration warning", kind = "text"),
             NativeItem("tile.save", "Save"), NativeItem("tile.cancel", "Cancel"),
         )
-        for (height in listOf(80, 640)) withWindow(items, 360, height = height) { host, renderer ->
-            val one = host.bounds(host.label("One-shot"))
-            val looping = host.bounds(host.label("Looping"))
+        for (height in listOf(80, 640)) withWindow(items, 360, height = height, fontScale = 1f) { host, renderer ->
+            val capsule = requireNotNull(host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
+            val oneShot = host.label("One-shot") as CheckedTextView
+            val loop = host.label("Looping") as CheckedTextView
+            assertSame(capsule, oneShot.parent)
+            assertSame(capsule, loop.parent)
+            assertEquals(2, capsule.childCount)
+            assertFalse(oneShot.isChecked)
+            assertTrue(loop.isChecked)
+            val band = host.bounds(capsule)
+            val one = host.bounds(oneShot)
+            val looping = host.bounds(loop)
+            assertEquals(host.dp(42), band.height())
+            assertEquals(host.dp(34), looping.height())
+            assertEquals(host.dp(4), one.left - band.left)
+            assertEquals(host.dp(4), band.right - looping.right)
+            assertEquals(one.right, looping.left)
+            val fill = (capsule.background as LayerDrawable).getDrawable(0) as GradientDrawable
+            val selected = (loop.background as RippleDrawable).getDrawable(0) as GradientDrawable
+            assertEquals(host.dp(30).toFloat(), fill.cornerRadius, 0f)
+            assertEquals(host.dp(22).toFloat(), selected.cornerRadius, 0f)
+            assertNotEquals(requireNotNull(fill.color).defaultColor, requireNotNull(selected.color).defaultColor)
             val duration = host.bounds(host.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds"))
             val cancel = host.bounds(host.label("Cancel"))
             val save = host.bounds(host.label("Save"))
@@ -100,9 +126,13 @@ class SettingsVisualWindowTest {
             val origin = page.top + host.dp(8) // Native scene's outer page inset.
             val editorBackground = descendants(content).filterIsInstance<FrameLayout>()
                 .filter { it.childCount == 0 && it.background != null }
-                .map { host.bounds(it) }.single { it.left == one.left && it.right == looping.right && it.bottom >= save.bottom }
+                .map { host.bounds(it) }.single { it.contains(band) && it.bottom >= save.bottom }
             assertEquals(origin, editorBackground.top)
-            assertEquals(host.dp(8), one.top - editorBackground.top)
+            assertEquals(host.dp(8), band.top - editorBackground.top)
+            assertEquals(host.dp(8), band.left - editorBackground.left)
+            assertEquals(host.dp(8), editorBackground.right - band.right)
+            assertEquals(host.dp(4), one.top - band.top)
+            assertEquals(host.dp(4), duration.top - band.bottom)
             assertEquals(one.top, looping.top)
             assertTrue(maxOf(one.bottom, looping.bottom) < duration.top)
             assertTrue(duration.bottom < minOf(cancel.top, save.top))
@@ -112,6 +142,87 @@ class SettingsVisualWindowTest {
             assertEquals(intrinsic, maxOf(cancel.bottom, save.bottom) - page.top + host.dp(6))
             assertEquals(page.top + intrinsic, editorBackground.bottom)
             assertEquals(maxOf(host.height, intrinsic), content.height)
+        }
+    }
+
+    @Test fun compactTileBufferWrapsInLogicalOrderAndPlacesTheFollowingStatus() {
+        val items = listOf(
+            NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice"),
+            NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice", checked = true),
+            NativeItem("tile.capacity.status", "Loading", kind = "text"),
+        )
+        withWindow(items, 150, rtl = true, height = 480, fontScale = 1.8f) { host, _ ->
+            val capsule = requireNotNull(host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
+            val one = host.label("One-shot")
+            val loop = host.label("Looping")
+            val first = host.bounds(one)
+            val second = host.bounds(loop)
+            val group = requireNotNull(capsule.createAccessibilityNodeInfo().collectionInfo)
+            assertEquals(2, group.rowCount)
+            assertEquals(1, group.columnCount)
+            assertEquals(first.left, second.left)
+            assertEquals(first.right, second.right)
+            assertEquals(first.bottom, second.top)
+            assertTrue(first.height() >= host.dp(48))
+            assertTrue(second.height() >= host.dp(48))
+            assertEquals(host.bounds(capsule).bottom + host.dp(4), host.bounds(host.label("Loading")).top)
+            assertEquals(0, requireNotNull(one.createAccessibilityNodeInfo().collectionItemInfo).rowIndex)
+            assertEquals(1, requireNotNull(loop.createAccessibilityNodeInfo().collectionItemInfo).rowIndex)
+        }
+    }
+
+    @Test fun tileBufferPreviewPaintsTheMountedCapsuleAndItsOwnSelectionInBothDirections() {
+        val items = listOf(
+            NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice", checked = true),
+            NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice"),
+        )
+        val page = NativePage("", items)
+        for (rtl in listOf(false, true)) withWindow(items, 360, rtl, height = 160, fontScale = 1f) { host, renderer ->
+            val capsule = requireNotNull(host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
+            val one = host.label("One-shot") as CheckedTextView
+            val loop = host.label("Looping") as CheckedTextView
+            val bounds = host.bounds(capsule)
+            assertEquals(rtl, host.bounds(one).left > host.bounds(loop).left)
+            host.isFocusableInTouchMode = true
+            host.requestFocus()
+            one.jumpDrawablesToCurrentState()
+            loop.jumpDrawablesToCurrentState()
+            fun pixels(picture: Picture): IntArray {
+                val bitmap = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888)
+                return try {
+                    val canvas = Canvas(bitmap)
+                    canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+                    canvas.drawPicture(picture)
+                    IntArray(bitmap.width * bitmap.height).also {
+                        bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    }
+                } finally { bitmap.recycle() }
+            }
+            val live = pixels(Picture().apply {
+                val canvas = beginRecording(host.width, host.height)
+                try { host.draw(canvas) } finally { endRecording() }
+            })
+            assertArrayEquals(live, pixels(requireNotNull(renderer.motionPreview("settings", page))))
+            val reversed = page.copy(items = items.map { it.copy(checked = !it.checked) })
+            val other = pixels(requireNotNull(renderer.motionPreview("settings", reversed)))
+            assertSame(one, host.findViewWithTag<View>("tile.buffer.ONE_SHOT"))
+            assertTrue(one.isChecked && !loop.isChecked)
+            renderer.present("home", NativePage("", emptyList()))
+            assertFalse(one.isAttachedToWindow)
+            assertFalse(one.performClick())
+            val detached = pixels(requireNotNull(renderer.motionPreview("settings", page)))
+            assertArrayEquals(live, detached)
+            assertArrayEquals(other, pixels(requireNotNull(renderer.motionPreview("settings", reversed))))
+            val x1 = host.dp(14)
+            val x2 = bounds.width() - 1 - x1
+            val y = bounds.height() / 2
+            fun at(data: IntArray, x: Int) = data[y * bounds.width() + x]
+            val accent = requireNotNull(((one.background as RippleDrawable).getDrawable(0) as GradientDrawable).color).defaultColor
+            assertEquals(accent, at(detached, if (rtl) x2 else x1))
+            assertNotEquals(accent, at(detached, if (rtl) x1 else x2))
+            assertEquals(accent, at(other, if (rtl) x1 else x2))
+            assertNotEquals(accent, at(other, if (rtl) x2 else x1))
+            assertNull(host.findViewWithTag<View>("tile.buffer.capsule"))
         }
     }
 

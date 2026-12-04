@@ -262,7 +262,7 @@ mod android {
                     &[self.fields_host.as_obj().into(), fit_width.into(), rtl.into()])?.i()?)
             })?;
             let selectors = if let Some(bottom) = &mut intrinsic_bottom {
-                crate::settings_selectors::fit(&self.page, &mut scene, bottom, |id| {
+                crate::settings_selectors::fit(&self.page, &mut scene, bottom, |id, width| {
                     let id = env.new_string(id)?;
                     let result = env.call_static_method(jni_str!("app/smallthingz/reverb/NativeSettingsSelectorSlots"),
                         jni_str!("measure"), jni_sig!("(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I"),
@@ -304,7 +304,12 @@ mod android {
                 for &(index, bounds) in &scene.placements {
                     let item = &self.page.items[index];
                     if self.page.route == "onboarding" && item.kind == "onboarding-progress" { continue; }
-                    if selectors.owns(index) { continue; }
+                    if selectors.owns(index) {
+                        if let Some((first, editor)) = selectors.tile_editor {
+                            if index == first { groups.push(editor); }
+                        }
+                        continue;
+                    }
                     if let Some((range, body)) = &selectors.body {
                         if range.contains(&index) {
                             if range.start == index { groups.push(*body); }

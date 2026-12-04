@@ -4,13 +4,17 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.CheckedTextView
+import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.ComponentDialog
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,6 +29,8 @@ class NativeSettingsInlineCreationWindowTest {
         val root get() = activity.window.decorView
         val page get() = requireNotNull(activity.nativeScreenPage())
         fun item(id: String) = page.items.single { it.id == id }
+        fun capsule(): FrameLayout = requireNotNull(root.findViewWithTag("tile.buffer.capsule"))
+        fun radio(id: String): CheckedTextView = requireNotNull(root.findViewWithTag("tile.buffer.$id"))
         fun wheel(id: String): NativeSettingsDurationWheel = requireNotNull(root.findViewWithTag(id))
         val viewport get() = generateSequence(wheel("quick.duration").parent) { it.parent }
             .filterIsInstance<ScrollView>().first()
@@ -158,7 +164,7 @@ class NativeSettingsInlineCreationWindowTest {
             }
             await("Both real duration controls") { mounted("quick.duration") && mounted("tile.seconds") }
             fun expectedY(): Int {
-                val top = bounds(face("tile.buffer.ONE_SHOT")).top - dp(8)
+                val top = bounds(capsule()).top - dp(8)
                 val bottom = bounds(face("tile.cancel")).bottom + dp(6)
                 val leading = top - face("save").bottom
                 return before.coerceIn(minOf(bottom - viewport.height, leading), leading)
@@ -195,7 +201,7 @@ class NativeSettingsInlineCreationWindowTest {
                 assertNotNull(tileModel.readOwner())
                 assertEquals(dp(160), notification.height)
                 assertEquals(dp(160), child.height)
-                val selector = bounds(face("tile.buffer.ONE_SHOT"))
+                val selector = bounds(capsule())
                 assertEquals(creationTop, selector.top - dp(8))
                 assertTrue(bounds(delete).bottom <= creationTop)
                 assertTrue(selector.bottom < bounds(child).top)
@@ -259,6 +265,96 @@ class NativeSettingsInlineCreationWindowTest {
                 root.dispatchConfigurationChanged(original)
             }
         }
+    }
+
+    @Test fun tileBufferRadiosKeepKeyboardSelectionAndRejectCoveredAndRetiredOpenings() = withSettings { _, _ ->
+        runOnDeviceMain { assertTrue(face("tile.create").performClick()) }
+        await("Inline wheel and both buffer choices") {
+            mounted("tile.seconds") && root.findViewWithTag<View>("tile.buffer.LOOPING")?.isLaidOut == true
+        }
+        lateinit var one: CheckedTextView
+        lateinit var loop: CheckedTextView
+        lateinit var child: NativeSettingsDurationWheel
+        lateinit var host: View
+        var originalDirection = View.LAYOUT_DIRECTION_INHERIT
+        runOnDeviceMain {
+            one = radio("ONE_SHOT")
+            loop = radio("LOOPING")
+            child = wheel("tile.seconds")
+            host = viewport.parent as View
+            originalDirection = host.layoutDirection
+        }
+        fun key(code: Int) {
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                assertTrue(root.dispatchKeyEvent(KeyEvent(action, code)))
+        }
+        try {
+            for (rtl in listOf(false, true)) {
+                runOnDeviceMain { host.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR }
+                await("Logical first radio at the start edge") {
+                    one.isLaidOut && (bounds(one).left > bounds(loop).left) == rtl && !viewport.isLayoutRequested
+                }
+                runOnDeviceMain {
+                    assertSame(one, radio("ONE_SHOT"))
+                    assertSame(loop, radio("LOOPING"))
+                    assertSame(capsule(), one.parent)
+                    assertSame(capsule(), loop.parent)
+                    val group = capsule().createAccessibilityNodeInfo()
+                    assertEquals("android.widget.RadioGroup", group.className)
+                    val collection = requireNotNull(group.collectionInfo)
+                    assertEquals(AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE, collection.selectionMode)
+                    assertEquals(2, collection.columnCount)
+                    for ((index, chip) in listOf(one, loop).withIndex()) {
+                        val node = chip.createAccessibilityNodeInfo()
+                        assertEquals("android.widget.RadioButton", node.className)
+                        assertTrue(node.isCheckable)
+                        assertEquals(index, requireNotNull(node.collectionItemInfo).columnIndex)
+                        assertEquals(index == 1, node.isChecked)
+                        assertEquals(chip.text.toString(), node.text.toString())
+                    }
+                    assertTrue(loop.requestFocusFromTouch())
+                    key(KeyEvent.KEYCODE_MOVE_HOME)
+                    assertTrue(one.isFocused)
+                    key(if (rtl) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT)
+                    assertTrue(loop.isFocused)
+                    key(KeyEvent.KEYCODE_MOVE_END)
+                    key(if (rtl) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
+                    assertTrue(one.isFocused)
+                    assertTrue(loop.isChecked && !one.isChecked)
+                    assertTrue(item("tile.buffer.LOOPING").checked)
+                    key(KeyEvent.KEYCODE_DPAD_CENTER)
+                }
+                await("Keyboard commits only the focused buffer") { item("tile.buffer.ONE_SHOT").checked && one.isChecked && !loop.isChecked }
+                runOnDeviceMain {
+                    assertSame(child, wheel("tile.seconds"))
+                    assertTrue(loop.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                }
+                await("Accessibility changes the same inline owner") { item("tile.buffer.LOOPING").checked && loop.isChecked }
+            }
+            lateinit var cover: ComponentDialog
+            runOnDeviceMain { cover = ComponentDialog(activity).also { it.show() } }
+            try {
+                await("Cover owns focus") { cover.window?.decorView?.hasWindowFocus() == true }
+                runOnDeviceMain {
+                    assertFalse(one.performClick())
+                    assertFalse(one.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                    assertTrue(item("tile.buffer.LOOPING").checked)
+                }
+            } finally { runOnDeviceMain { cover.dismiss() } }
+            await("Inline editor regains focus") { loop.hasWindowFocus() }
+            runOnDeviceMain {
+                assertTrue(face("tile.cancel").performClick())
+                assertFalse(one.performClick())
+            }
+            await("Original capsule retired") { !one.isAttachedToWindow && page.items.any { it.id == "tile.create" } }
+            runOnDeviceMain { assertTrue(face("tile.create").performClick()) }
+            await("A new inline owner is mounted") { mounted("tile.seconds") }
+            runOnDeviceMain {
+                assertNotSame(one, radio("ONE_SHOT"))
+                assertFalse(one.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertTrue(radio("LOOPING").isChecked)
+            }
+        } finally { runOnDeviceMain { host.layoutDirection = originalDirection } }
     }
 
     @Test fun recreationRestoresTheInlineDraftAndScrolledFormUntilItsOpeningRetires() = withSettings { scenario, _ ->

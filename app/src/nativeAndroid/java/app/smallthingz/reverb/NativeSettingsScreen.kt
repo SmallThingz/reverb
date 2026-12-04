@@ -9,6 +9,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import java.util.UUID
 import androidx.lifecycle.lifecycleScope
 
+/** A stale mounted radio may outlive its opening until the next window traversal. */
+internal data class NativeTileBufferBinding(val tiles: NativeQuickSettingsTilesOwner, val inline: NativeQuickTileInlineOwner) {
+    fun isCurrent() = tiles.inline === inline && tiles.editorState.target === inline.target &&
+        tiles.editorState.deleting == null && inline.enabled
+}
+
 internal class NativeSettingsScreen(private val host: NativeScreenHost) : NativeScreen {
     private val activity get() = host.activity
     private var restored: Bundle? = null
@@ -529,8 +535,13 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
         }
         if (entries == null && t.failure == null) text("tile.loading", activity.getString(R.string.tiles_ui_loading))
         if (inline != null) {
-            for (slot in ReverbService.BufferSlot.entries) toggle("tile.buffer.$slot",
-                bufferLabel(slot), inline.target.buffer == slot, inline.enabled) { inline.selectBuffer(slot) }
+            val bufferBinding = NativeTileBufferBinding(t, inline)
+            for (slot in ReverbService.BufferSlot.entries) {
+                interactive(NativeItem("tile.buffer.$slot", bufferLabel(slot), kind = "choice",
+                    enabled = inline.enabled, checked = inline.target.buffer == slot, tileBuffer = bufferBinding)) {
+                    if (bufferBinding.isCurrent()) inline.selectBuffer(slot)
+                }
+            }
             val field = settingsTileDurationField(inline.durationSubmissionAllowed, inline.capacity?.maximumSeconds,
                 inline.message, inline.target.seconds)
             val maximum = field.maximum

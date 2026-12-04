@@ -15,6 +15,7 @@ import android.graphics.drawable.shapes.RoundRectShape
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -53,34 +54,61 @@ private fun rounded(color: Int, radius: Float) = GradientDrawable().apply {
     cornerRadius = radius
 }
 
-/** Geometry is measured on these same retained TextViews before Rust places subsequent sections. */
+private val tileBufferIds = listOf("tile.buffer.ONE_SHOT", "tile.buffer.LOOPING")
+
+/** Rust places subsequent rows using these same retained Android controls. */
 private class SelectorSection(
-    context: Context, sectionId: String, private val recipe: NativeSettingsSelectorRecipe,
+    context: Context, sectionId: String, optionIds: List<String>, private val recipe: NativeSettingsSelectorRecipe,
+    val tileBuffer: NativeTileBufferBinding? = null,
     private val dispatch: ((String, String) -> Unit)?,
 ) : ViewGroup(context) {
     private val theme = sectionId == "theme"
-    val title = TextView(context).apply {
+    private val tile = sectionId == "tile.buffer"
+    private val title = if (tile) null else TextView(context).apply {
         tag = sectionId
         isAccessibilityHeading = true
         textAlignment = TEXT_ALIGNMENT_VIEW_START
     }
-    private val capsule = FrameLayout(context).apply {
+    private var columns = 1
+    private var navigationKey: Int? = null
+    private val capsule = object : FrameLayout(context) {
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            if (tile) {
+                info.className = android.widget.RadioGroup::class.java.name
+                info.collectionInfo = AccessibilityNodeInfo.CollectionInfo.obtain(
+                    (childCount + columns - 1) / columns, columns, false,
+                    AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
+            }
+        }
+    }.apply {
         tag = "$sectionId.capsule"
         clipToOutline = true
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        importantForAccessibility = if (tile) IMPORTANT_FOR_ACCESSIBILITY_YES else IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private var acceptsInput = false
     private var config: Configuration? = null
     private var lastDark: Boolean? = null
-    val titleBox = Rect()
+    private val titleBox = Rect()
     private val capsuleBox = Rect()
-    private val optionIds = if (theme) AppThemeMode.entries.map { "option.theme.$it" }
-        else listOf("option.mode.TIME", "option.mode.SIZE")
     private val boxes = optionIds.map { Rect() }
-    private val choices = optionIds.map { key ->
+    val anchorX get() = if (tile) boxes.first().left else titleBox.left
+    val anchorY get() = if (tile) boxes.first().top else titleBox.top
+    private val choices: List<CheckedTextView> = optionIds.mapIndexed { index, key ->
         object : CheckedTextView(context) {
-            private val admitted get() = acceptsInput && isEnabled && isAttachedToWindow && isShown && hasWindowFocus()
+            private val admitted get() = acceptsInput && isEnabled && isAttachedToWindow && isShown && hasWindowFocus() &&
+                tileBuffer?.isCurrent() != false
             override fun getAccessibilityClassName(): CharSequence = android.widget.RadioButton::class.java.name
+
+            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                if (tile) {
+                    info.isCheckable = true
+                    info.isChecked = isChecked
+                    info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                        index / columns, 1, index % columns, 1, false, isChecked)
+                }
+            }
 
             override fun onDraw(canvas: Canvas) {
                 val icon = compoundDrawablesRelative[0]
@@ -107,30 +135,61 @@ private class SelectorSection(
             gravity = Gravity.CENTER
             isFocusable = true
             setOnClickListener { dispatch?.invoke(key, "") }
+            if (tile) setOnKeyListener { _, code, event -> navigate(index, code, event) }
             capsule.addView(this)
         }
     }
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        addView(title)
+        title?.let { addView(it) }
         addView(capsule)
     }
 
-    fun bind(heading: NativeItem, options: List<NativeItem>, dark: Boolean, interactive: Boolean) {
+    // Released capsule navigation moves focus. Activation belongs to the focused radio.
+    private fun navigate(index: Int, code: Int, event: KeyEvent): Boolean {
+        val chip = choices[index]
+        if (!acceptsInput || !chip.isEnabled || !chip.hasFocus() || !chip.hasWindowFocus() ||
+            tileBuffer?.isCurrent() == false || !event.hasNoModifiers()) return false
+        if (event.action == KeyEvent.ACTION_UP && navigationKey == code) {
+            navigationKey = null
+            return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        val eligible = choices.indices.filter { choices[it].isEnabled }
+        val current = eligible.indexOf(index)
+        if (current == -1) return false
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        val destination = when (code) {
+            KeyEvent.KEYCODE_MOVE_HOME -> eligible.first()
+            KeyEvent.KEYCODE_MOVE_END -> eligible.last()
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                val forward = (code == KeyEvent.KEYCODE_DPAD_RIGHT) != rtl
+                eligible[(current + eligible.size + if (forward) 1 else -1) % eligible.size]
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> (index - columns).takeIf { it in eligible }
+            KeyEvent.KEYCODE_DPAD_DOWN -> (index + columns).takeIf { it in eligible }
+            else -> null
+        } ?: return false
+        if (!choices[destination].requestFocus()) return false
+        navigationKey = code
+        return true
+    }
+
+    fun bind(heading: NativeItem?, options: List<NativeItem>, dark: Boolean, interactive: Boolean) {
         acceptsInput = interactive && dispatch != null
         val resized = config != resources.configuration
         val repaint = resized || lastDark != dark
         if (resized) {
             config = Configuration(resources.configuration)
-            title.type(recipe.titleSp, recipe.titleLineSp, 500)
+            title?.type(recipe.titleSp, recipe.titleLineSp, 500)
         }
-        if (title.text.toString() != heading.label) title.text = heading.label
+        if (title != null && heading != null && title.text.toString() != heading.label) title.text = heading.label
         fun color(role: Int) = NativeSurfaceMaterial.color(context, dark, role)
         val ink = color(NativeSurfaceMaterial.NEUTRAL_INK)
         if (repaint) {
             lastDark = dark
-            title.setTextColor(ink)
+            title?.setTextColor(ink)
             val radius = dp(recipe.surfaceRadiusDp).toFloat()
             val fill = rounded(recipe.fieldColor ?: color(NativeSurfaceMaterial.NEUTRAL_FILL), radius)
             val grain = ShapeDrawable(RoundRectShape(FloatArray(8) { radius }, null, null)).apply {
@@ -152,6 +211,11 @@ private class SelectorSection(
             chip.isChecked = option.checked
             chip.isSelected = option.checked
             chip.isEnabled = option.enabled
+            if (chip.isClickable && (!acceptsInput || !option.enabled)) {
+                navigationKey = null
+                chip.cancelPendingInputEvents()
+                chip.isPressed = false
+            }
             chip.isClickable = acceptsInput && option.enabled
             chip.isFocusable = chip.isClickable
             if (resized) {
@@ -184,20 +248,22 @@ private class SelectorSection(
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val width = MeasureSpec.getSize(widthSpec)
-        val gutter = dp(if (theme) 16 else recipe.retentionGutterDp).coerceAtMost(width / 2)
+        val gutter = if (tile) 0 else dp(if (theme) 16 else recipe.retentionGutterDp).coerceAtMost(width / 2)
         val available = width - 2 * gutter
-        title.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED)
+        title?.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED)
+        val titleWidth = title?.measuredWidth ?: 0
+        val titleHeight = title?.measuredHeight ?: 0
         for (chip in choices) chip.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED)
         val natural = choices.maxOf { it.measuredWidth }.coerceAtLeast(1)
         val inset = dp(recipe.insetDp)
         val preferred = natural * choices.size + 2 * inset
-        val remaining = (available - title.measuredWidth - dp(if (theme) 16 else 0)).coerceAtLeast(0)
-        val stacked = preferred > remaining && title.measuredWidth > 0
-        val widthPx = if (stacked) available else if (theme) remaining
+        val remaining = (available - titleWidth - dp(if (theme) 16 else 0)).coerceAtLeast(0)
+        val stacked = preferred > remaining && titleWidth > 0
+        val widthPx = if (stacked || tile) available else if (theme) remaining
             else maxOf(preferred, dp(recipe.retentionWidthDp)).coerceAtMost(remaining)
         val pad = minOf(inset, (widthPx - 1).coerceAtLeast(0) / 2)
         val inner = widthPx - 2 * pad
-        val columns = (inner / natural).coerceIn(1, choices.size)
+        columns = (inner / natural).coerceIn(1, choices.size)
         fun cellX(col: Int) = inner / columns * col + minOf(col, inner % columns)
         val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
         var y = inset
@@ -231,39 +297,41 @@ private class SelectorSection(
         // At fractional densities the released host rounds the full single-row band once.
         val band = dp(2 * recipe.insetDp + recipe.chipHeightDp) + y - inset - dp(recipe.chipHeightDp)
         capsule.measure(exact(widthPx), exact(band))
-        val header = if (stacked) title.measuredHeight + dp(8) + band else maxOf(title.measuredHeight, band)
+        val header = if (stacked) titleHeight + dp(8) + band else maxOf(titleHeight, band)
         val top = if (theme) dp(12) else 0
-        val titleY = top + if (stacked) 0 else ((header - title.measuredHeight) / 2f).roundToInt()
+        val titleY = top + if (stacked) 0 else ((header - titleHeight) / 2f).roundToInt()
         val capY = top + if (stacked) header - band else ((header - band) / 2f).roundToInt()
-        val titleX = if (rtl) width - gutter - title.measuredWidth else gutter
+        val titleX = if (rtl) width - gutter - titleWidth else gutter
         val capX = if (rtl) gutter else width - gutter - widthPx
-        titleBox.set(titleX, titleY, titleX + title.measuredWidth, titleY + title.measuredHeight)
+        titleBox.set(titleX, titleY, titleX + titleWidth, titleY + titleHeight)
         capsuleBox.set(capX, capY, capX + widthPx, capY + band)
         setMeasuredDimension(width, top + header + if (theme) dp(24) else 0)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        title.layout(titleBox.left, titleBox.top, titleBox.right, titleBox.bottom)
+        title?.layout(titleBox.left, titleBox.top, titleBox.right, titleBox.bottom)
         capsule.layout(capsuleBox.left, capsuleBox.top, capsuleBox.right, capsuleBox.bottom)
     }
 
     fun geometry(width: Int, rtl: Boolean): IntArray {
         layoutDirection = if (rtl) LAYOUT_DIRECTION_RTL else LAYOUT_DIRECTION_LTR
         measure(exact(width), MeasureSpec.UNSPECIFIED)
-        val data = IntArray(4 + (choices.size + 1) * 4)
+        val firstChoice = if (tile) 1 else 8
+        val data = IntArray(firstChoice + choices.size * 4)
         data[0] = measuredHeight
-        data[1] = dp(recipe.retentionGutterDp)
-        data[2] = dp(recipe.bodyGapDp)
-        data[3] = dp(recipe.trailingInsetDp)
-        fun write(i: Int, rect: Rect, x: Int, y: Int) {
-            val at = 4 + i * 4
+        fun write(at: Int, rect: Rect, x: Int, y: Int) {
             data[at] = x + rect.left
             data[at + 1] = y + rect.top
             data[at + 2] = x + rect.right
             data[at + 3] = y + rect.bottom
         }
-        write(0, titleBox, 0, 0)
-        for (i in boxes.indices) write(i + 1, boxes[i], capsuleBox.left, capsuleBox.top)
+        if (!tile) {
+            data[1] = dp(recipe.retentionGutterDp)
+            data[2] = dp(recipe.bodyGapDp)
+            data[3] = dp(recipe.trailingInsetDp)
+            write(4, titleBox, 0, 0)
+        }
+        for (i in boxes.indices) write(firstChoice + i * 4, boxes[i], capsuleBox.left, capsuleBox.top)
         return data
     }
 
@@ -272,6 +340,7 @@ private class SelectorSection(
         for (chip in choices) {
             chip.cancelPendingInputEvents()
             chip.setOnClickListener(null)
+            chip.setOnKeyListener(null)
             chip.isEnabled = false
         }
         (parent as? ViewGroup)?.removeView(this)
@@ -301,8 +370,25 @@ internal class NativeSettingsSelectorSlots(
                 sections.remove(id)?.retire()
                 continue
             }
-            val section = sections.getOrPut(id) { SelectorSection(layer.context, id, recipe, dispatch).also { layer.addView(it) } }
+            val section = sections.getOrPut(id) { SelectorSection(layer.context, id, keys, recipe, dispatch = dispatch).also { layer.addView(it) } }
             section.bind(items[first], options, dark, interactive)
+        }
+        val first = items.indexOfFirst { it.id == tileBufferIds.first() }
+        val options = if (first >= 0 && first + 1 < items.size) items.subList(first, first + 2) else emptyList()
+        val key = tileBufferIds.first()
+        val pair = options.size == 2 && options.indices.all {
+            options[it].id == tileBufferIds[it] && (options[it].kind == "choice" || options[it].kind == "toggle") &&
+                options[it].tileBuffer == options.first().tileBuffer
+        }
+        if (!pair || sections[key]?.tileBuffer != options.firstOrNull()?.tileBuffer) {
+            sections.remove(key)?.retire()
+        }
+        if (pair) {
+            val section = sections.getOrPut(key) {
+                SelectorSection(layer.context, "tile.buffer", tileBufferIds, recipe, options.first().tileBuffer,
+                    dispatch).also { layer.addView(it) }
+            }
+            section.bind(null, options, dark, interactive)
         }
     }
 
@@ -311,12 +397,14 @@ internal class NativeSettingsSelectorSlots(
         var at = 1
         while (at < geometry.size && geometry[at] >= 0) {
             sections[items[geometry[at]].id]?.let { section ->
-                val top = geometry[at + 2] - section.titleBox.top
+                val left = geometry[at + 1] - section.anchorX
+                val top = geometry[at + 2] - section.anchorY
                 val p = section.layoutParams as FrameLayout.LayoutParams
-                if (p.topMargin != top || p.width != section.measuredWidth || p.height != section.measuredHeight) {
+                if (p.leftMargin != left || p.topMargin != top || p.width != section.measuredWidth || p.height != section.measuredHeight) {
                     p.width = section.measuredWidth
                     p.height = section.measuredHeight
                     p.topMargin = top
+                    p.leftMargin = left
                     p.gravity = Gravity.LEFT or Gravity.TOP
                     section.layoutParams = p
                 }
