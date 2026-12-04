@@ -13,8 +13,10 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -232,7 +234,16 @@ class NativeLibraryAutomaticWaveformTest {
         private val waveformIo: CoroutineDispatcher = Dispatchers.IO,
     ) : AutoCloseable {
         private val app: Application = RuntimeEnvironment.getApplication()
-        private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+        private val activity = run {
+            // Legacy graphics reads ADD_FLAG_APP_VISIBLE when setup registers the decor.
+            val option = "robolectric.areWindowsMarkedVisible"
+            val previous = System.setProperty(option, "true")
+            try {
+                Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+            } finally {
+                if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+            }
+        }
         private val mount = FrameLayout(activity.get())
         private val priorScale = ValueAnimator.getDurationScale()
         private val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
@@ -315,7 +326,6 @@ class NativeLibraryAutomaticWaveformTest {
 
         private fun attach(range: NativeLibraryRange) {
             NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
-            range.view.layout(0, 0, 300, 72)
         }
 
         fun cacheWrites() = database.readableDatabase.rawQuery(
@@ -360,7 +370,10 @@ class NativeLibraryAutomaticWaveformTest {
         }
         private fun resumeActivity() {
             if (stopped) startActivity()
-            if (!resumed) { activity.resume(); resumed = true }
+            if (!resumed) {
+                activity.resume().visible().windowFocusChanged(true)
+                resumed = true
+            }
         }
 
         fun settle() {
@@ -400,20 +413,43 @@ class NativeLibraryAutomaticWaveformTest {
                 assertEquals(range.row.lastSeenAtMillis, row.lastSeenAtMillis)
                 assertTrue(checkNotNull(decodeRecordingWaveform(row.waveformData)).any { it > 0f })
             }
-            // The read must finish at STARTED. Resume only to inspect the pixels' input at the JNI boundary.
+            val view = range.view
+            val waveformMotion = checkNotNull(motion(range)) { "Loaded range has no waveform motion" }
+            if (!resumed) {
+                assertEquals(Lifecycle.State.STARTED, activity.get().lifecycle.currentState)
+                assertFalse("STARTED admits the reader while presentation is paused", view.hostResumed)
+                assertFalse(waveformMotion.framePending)
+            }
             resumeActivity()
-            range.view.draw(Canvas(Bitmap.createBitmap(300, 72, Bitmap.Config.ARGB_8888)))
+            assertEquals(Lifecycle.State.RESUMED, activity.get().lifecycle.currentState)
+            assertEquals(0f, ValueAnimator.getDurationScale(), 0f)
+            assertFalse("Zero-scale motion must settle without scheduling a frame", waveformMotion.framePending)
+            // Let the real window traverse the mounted slot on the paused main looper.
+            ShadowLooper.idleMainLooper(34L, TimeUnit.MILLISECONDS)
+            assertSame(view, range.view)
+            assertSame(mount, view.parent)
+            assertTrue("Range must be attached", view.isAttachedToWindow)
+            assertTrue("The Library screen must resume its mounted range", view.hostResumed)
+            assertTrue("Range and its ancestors must be shown", view.isShown)
+            assertEquals("Range window visibility", View.VISIBLE, view.windowVisibility)
+            assertEquals(300, view.measuredWidth)
+            assertEquals(72, view.measuredHeight)
+            assertEquals(view.measuredWidth, view.width)
+            assertEquals(view.measuredHeight, view.height)
+            mount.draw(Canvas(Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)))
             val projection = checkNotNull(AutomaticWaveformLayersShadow.samples)
             assertEquals(RANGE_WAVEFORM_COARSE_BUCKETS, projection.first)
             assertEquals(RANGE_WAVEFORM_DETAIL_BUCKETS, projection.second)
             assertTrue(coarse().any { it > 0f })
             val detail = ReflectionHelpers.getField<FloatArray>(range.view, "lastDetail")
             assertEquals(stored().waveformData, encodeRecordingWaveform(detail))
-            val frame = AutomaticWaveformLayersShadow.frames.last()
+            val frame = checkNotNull(AutomaticWaveformLayersShadow.frames.lastOrNull()) {
+                "The visible, resumed range did not publish RangeLayers.motion for the loaded waveform"
+            }
             assertEquals(1f, frame.morphProgress, 0f)
             assertEquals(1f, frame.visibleCoarseFraction, 0f)
             assertEquals(1f, frame.visibleDetailFraction, 0f)
-            assertFalse(checkNotNull(motion(range)).framePending)
+            assertFalse(waveformMotion.framePending)
         }
 
         fun assertObserversReleased() {

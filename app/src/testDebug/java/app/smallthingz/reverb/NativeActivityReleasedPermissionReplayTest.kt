@@ -26,6 +26,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 /** Reproduce the four field registrations of the released Activity, including the two
  * optional permission slots. AndroidX allocates and saves its own request codes. */
@@ -70,6 +71,29 @@ class NativeActivityReleasedPermissionReplayTest {
         .putExtra(RequestMultiplePermissions.EXTRA_PERMISSIONS, arrayOf(name))
         .putExtra(RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS, intArrayOf(PERMISSION_DENIED))
 
+    /** Android clears its in-flight flag here, before ComponentActivity forwards the result to AndroidX. */
+    private fun finishPermission(activity: Activity, code: Int, deniedName: String? = permission) {
+        assertTrue(ReflectionHelpers.getField<Boolean>(activity, "mHasCurrentPermissionsRequest"))
+        val frameworkData = deniedName?.let {
+            Intent().putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", arrayOf(it))
+                .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", intArrayOf(PERMISSION_DENIED))
+        }
+        ReflectionHelpers.callInstanceMethod<Void?>(activity, "dispatchRequestPermissionsResult",
+            ClassParameter.from(Int::class.javaPrimitiveType!!, code),
+            ClassParameter.from(Intent::class.java, frameworkData))
+        assertFalse(ReflectionHelpers.getField<Boolean>(activity, "mHasCurrentPermissionsRequest"))
+    }
+
+    private fun nativePermissionKey(activity: MainActivity, code: Int): String {
+        val registry = Bundle().also(activity.activityResultRegistry::onSaveInstanceState)
+        val keys = requireNotNull(registry.getStringArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_KEYS"))
+        val codes = requireNotNull(registry.getIntegerArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_RCS"))
+        val key = keys.zip(codes).single { (_, registeredCode) -> registeredCode == code }.first
+        assertTrue(key.startsWith("native-request-v1/home/PERMISSION/1/"))
+        assertTrue(key in registry.getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS").orEmpty())
+        return key
+    }
+
     private fun parcel(state: Bundle): Bundle {
         val parcel = Parcel.obtain()
         return try {
@@ -89,12 +113,12 @@ class NativeActivityReleasedPermissionReplayTest {
             val request = requireNotNull(shadowOf(old).lastRequestedPermission)
             assertArrayEquals(arrayOf(permission), request.requestedPermissions)
             if (historicalOnly) {
-                assertTrue(old.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK, denied()))
+                finishPermission(old, request.requestCode)
                 assertEquals(1, old.deliveries)
             }
             c.pause().stop()
             if (parkDenied) {
-                assertTrue(old.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK, denied()))
+                finishPermission(old, request.requestCode)
                 assertEquals(0, old.deliveries)
             }
             val state = Bundle().apply {
@@ -102,19 +126,26 @@ class NativeActivityReleasedPermissionReplayTest {
                 putBundle("native_main_saveable", Bundle())
                 c.saveInstanceState(this)
             }
+            assertEquals(!historicalOnly && !parkDenied, state.getBoolean("android:hasCurrentPermissionsRequest"))
             return Released(parcel(state), request.requestCode)
         } finally { c.destroy() }
     }
 
-    private fun restored(state: Bundle, check: (MainActivity) -> Unit): Bundle {
-        val c = Robolectric.buildActivity(MainActivity::class.java).create(state).start().restoreInstanceState(state).resume()
+    private fun restored(state: Bundle, beforeStart: (MainActivity) -> Unit = {}, check: (MainActivity) -> Unit): Bundle {
+        val c = Robolectric.buildActivity(MainActivity::class.java).create(state)
         val activity = c.get()
+        var started = false
         try {
+            beforeStart(activity)
+            c.start()
+            started = true
+            c.restoreInstanceState(state).resume()
             check(activity)
             return parcel(Bundle().also { c.pause().saveInstanceState(it) })
         } finally {
             if (activity.lifecycle.currentState == Lifecycle.State.RESUMED) c.pause()
-            c.stop().destroy()
+            if (started) c.stop()
+            c.destroy()
         }
     }
 
@@ -159,7 +190,7 @@ class NativeActivityReleasedPermissionReplayTest {
         }
         restored(saved) {
             assertEquals(listOf(WRITE_EXTERNAL_STORAGE), outstanding(it))
-            assertTrue(it.activityResultRegistry.dispatchResult(old.code, Activity.RESULT_OK, denied()))
+            finishPermission(it, old.code)
             assertDeniedOnce(it, old.code)
         }
     }
@@ -168,19 +199,28 @@ class NativeActivityReleasedPermissionReplayTest {
         for ((code, data) in listOf(Activity.RESULT_CANCELED to denied(), Activity.RESULT_OK to Intent(),
                 Activity.RESULT_OK to denied(WRITE_EXTERNAL_STORAGE))) {
             val old = released()
-            restored(old.state) { activity ->
+            restored(old.state, beforeStart = { activity ->
                 assertEquals(listOf(permission), outstanding(activity))
+                finishPermission(activity, old.code, deniedName = null)
+                // ComponentActivity normalizes platform cancellation to RESULT_OK with empty arrays.
+                // Exercise each exact raw legacy envelope in that parked slot before START replays it.
+                val registry = Bundle().also(activity.activityResultRegistry::onSaveInstanceState)
+                assertTrue(requireNotNull(registry.getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).containsKey("activity_rq#0"))
                 assertTrue(activity.activityResultRegistry.dispatchResult(old.code, code, data))
+                assertEquals(listOf(permission), outstanding(activity))
+            }) { activity ->
                 assertTrue(outstanding(activity).isEmpty())
                 assertNull(page(activity).sheet)
+                assertTrue(page(activity).items.single { it.id == "permission.allow" }.enabled)
                 assertTrue(activity.dispatchNativeAction("permission.allow", ""))
                 val fresh = requireNotNull(shadowOf(activity).lastRequestedPermission)
                 assertNotEquals(old.code, fresh.requestCode)
                 assertArrayEquals(arrayOf(permission), fresh.requestedPermissions)
+                nativePermissionKey(activity, fresh.requestCode)
                 activity.activityResultRegistry.dispatchResult(old.code, Activity.RESULT_OK, denied())
                 assertNull(page(activity).sheet)
                 assertEquals(permission, state(activity).getString("pendingPermission"))
-                assertTrue(activity.activityResultRegistry.dispatchResult(fresh.requestCode, Activity.RESULT_OK, denied()))
+                finishPermission(activity, fresh.requestCode)
                 assertNotNull(page(activity).sheet)
                 assertNull(state(activity).getString("pendingPermission"))
             }
@@ -192,7 +232,7 @@ class NativeActivityReleasedPermissionReplayTest {
         restored(old.state) { activity ->
             assertEquals(listOf(permission), outstanding(activity))
             shadowOf(app).grantPermissions(permission)
-            assertTrue(activity.activityResultRegistry.dispatchResult(old.code, Activity.RESULT_OK, denied()))
+            finishPermission(activity, old.code)
             assertNull(page(activity).sheet)
             assertTrue(outstanding(activity).isEmpty())
         }
@@ -201,9 +241,10 @@ class NativeActivityReleasedPermissionReplayTest {
     @Test fun staleSavedLegacyOwnershipCannotBlockRetryOrConsumeRestoredNativeRequest() {
         val old = released()
         val native = restored(old.state) { activity ->
-            assertTrue(activity.activityResultRegistry.dispatchResult(old.code, Activity.RESULT_CANCELED, null))
+            finishPermission(activity, old.code, deniedName = null)
             assertTrue(outstanding(activity).isEmpty())
         }
+        assertFalse(native.getBoolean("android:hasCurrentPermissionsRequest"))
         // Simulate only the stale Home field. The actual registry finished the old launch
         // and the remainder of this saved Activity state is its real native serialization.
         requireNotNull(native.getBundle(NATIVE_SCREEN_STATES)?.getBundle("home"))
@@ -215,18 +256,21 @@ class NativeActivityReleasedPermissionReplayTest {
             assertTrue(activity.dispatchNativeAction("permission.allow", ""))
             freshCode = requireNotNull(shadowOf(activity).lastRequestedPermission).requestCode
             assertNotEquals(old.code, freshCode)
+            assertEquals(permission, state(activity).getString("pendingPermission"))
         }
         val request = requireNotNull(retry.getStringArrayList("android_native_pending_requests")).single()
         assertTrue(request.startsWith("native-request-v1/home/PERMISSION/1/"))
+        assertTrue(retry.getBoolean("android:hasCurrentPermissionsRequest"))
         requireNotNull(retry.getBundle(NATIVE_SCREEN_STATES)?.getBundle("home"))
             .putStringArrayList("releasedOutstanding", arrayListOf(permission))
         restored(parcel(retry)) { activity ->
             assertTrue(outstanding(activity).isEmpty())
+            assertEquals(request, nativePermissionKey(activity, freshCode))
             assertEquals(permission, state(activity).getString("pendingPermission"))
             activity.activityResultRegistry.dispatchResult(old.code, Activity.RESULT_OK, denied())
             assertNull(page(activity).sheet)
             assertEquals(permission, state(activity).getString("pendingPermission"))
-            assertTrue(activity.activityResultRegistry.dispatchResult(freshCode, Activity.RESULT_OK, denied()))
+            finishPermission(activity, freshCode)
             assertNotNull(page(activity).sheet)
             assertNull(state(activity).getString("pendingPermission"))
             assertNull(shadowOf(activity).lastRequestedPermission)

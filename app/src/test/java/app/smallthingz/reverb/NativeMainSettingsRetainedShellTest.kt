@@ -8,6 +8,7 @@ import android.graphics.Picture
 import android.os.Bundle
 import androidx.activity.BackEventCompat
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
 import org.junit.Assert.*
@@ -48,7 +49,13 @@ class NativeMainSettingsRetainedShellTest {
         resume()
     }
 
-    @Test fun cleanLoadingKeepsMainPredictiveBack() {
+    @Test fun cleanLoadingKeepsMainPredictiveBack() = runBlocking {
+        // Replacement Settings must await a previously accepted save before reading its baseline.
+        // Hold that production barrier through Back and teardown, including focus-driven frames.
+        processSettingsCommitBarrier.runAcceptedSave { verifyLoadingBack() }
+    }
+
+    private fun verifyLoadingBack() {
         val controller = launchSettings()
         val activity = controller.get()
         try {
@@ -57,6 +64,8 @@ class NativeMainSettingsRetainedShellTest {
             val owner = field<NativeSettingsOwner>(screen, "owner")
             val activation = owner.state.activation
             val page = screen.page()
+            assertTrue(field<Job>(owner, "hydrationJob").isActive)
+            assertTrue(owner.saveDraft().isEmpty())
             assertTrue(owner.state.hydrationPending)
             assertTrue(page.items.single { it.id == "nav:back" }.enabled)
             assertTrue(screen.previewsRouteBack)

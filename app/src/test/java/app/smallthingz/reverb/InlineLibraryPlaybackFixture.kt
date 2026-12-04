@@ -294,7 +294,8 @@ abstract class InlineLibraryPlaybackEnvironment {
     internal fun stopLibraryEnvironment() {
         try {
             InlineTrimWriterShadow.complete()
-            if (::controller.isInitialized) controller.pause().stop().destroy()
+            // A controller can exist even when Activity.onCreate failed before installing the root.
+            if (::controller.isInitialized) controller.close()
         } finally {
             InlineRecordingPreviewShadow.reset()
             try {
