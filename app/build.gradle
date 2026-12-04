@@ -171,7 +171,6 @@ configurations.configureEach { configuration ->
 }
 
 dependencies {
-    implementation project(':native-ui')
     implementation 'androidx.core:core-ktx:1.18.0'
     implementation 'androidx.core:core-splashscreen:1.2.0'
     implementation 'androidx.activity:activity-ktx:1.13.0'
@@ -197,3 +196,6 @@ tasks.register('verifyBrandAssets', Exec) {
 tasks.named('preBuild').configure {
     dependsOn tasks.named('verifyBrandAssets')
 }
+
+apply from: rootProject.file("scripts/native-core.gradle")
+apply from: rootProject.file("scripts/native-android.gradle")

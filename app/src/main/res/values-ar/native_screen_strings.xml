@@ -1,0 +1,9 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">إلغ</string>
+  <string name="native_theme_dark">داكن</string>
+  <string name="native_theme_light">فاتح</string>
+  <string name="native_theme_system">النظام</string>
+  <string name="native_theme_title">السمة</string>
+  <string name="state_off">"غير مفعَّل"</string>
+</resources>

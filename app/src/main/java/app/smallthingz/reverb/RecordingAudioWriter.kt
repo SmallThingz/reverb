@@ -2,7 +2,6 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import java.io.Closeable
-import smallthingz.ui.util.closePreservingPrimaryFailure
 
 internal interface RecordingAudioWriter : Closeable {
     val totalSampleBytesWritten: Long

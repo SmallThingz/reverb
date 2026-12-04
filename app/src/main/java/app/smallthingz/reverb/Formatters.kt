@@ -13,8 +13,6 @@ private val sizeFormatter = object : ThreadLocal<DecimalFormat>() {
 fun formatShortTimer(seconds: Float): String =
     formatDurationInput(seconds.toInt().coerceAtLeast(0))
 
-internal fun formatRangeTimeInput(seconds: Double): String = smallthingz.ui.common.formatRangeTimeInput(seconds)
-
 fun formatShortFileSize(size: Long): String {
     val mebibytes = size.coerceAtLeast(0L) / (1024.0 * 1024.0)
     val formatter = sizeFormatter.get() ?: error("sizeFormatter not initialized")
@@ -35,4 +33,4 @@ fun formatSavedRecordingDuration(context: Context, durationMillis: Long): String
 }
 
 fun formatPlaybackTime(durationMillis: Int): String =
-    smallthingz.ui.common.formatPlaybackTime(durationMillis)
+    formatDurationInput(durationMillis.coerceAtLeast(0) / 1000)

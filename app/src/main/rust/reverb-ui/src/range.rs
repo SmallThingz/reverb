@@ -1,0 +1,178 @@
+use std::{cell::RefCell, collections::HashMap};
+
+use jni::{
+    EnvUnowned,
+    errors::{Error, ThrowRuntimeExAndDefault},
+    objects::{JByteBuffer, JFloatArray, JObject},
+    sys::{jboolean, jfloat, jint, jlong},
+};
+use native_ui::{
+    Color, IRect, Surface,
+    dsl::waveform::{
+        PlacedWaveform, PlayheadGeometry, ProgressiveWaveformBody, ProgressiveWaveformData,
+        ProgressiveWaveformFrame, WaveformBodyPalette,
+    },
+    units::Density,
+};
+use smallthingz_native_ui::reverb::{PlaybackAnchor, RangePlayhead};
+
+#[derive(Default)]
+struct Timeline {
+    body: ProgressiveWaveformBody,
+    cursor: RangePlayhead,
+    surface: Option<Surface>,
+    has_waveform: bool,
+}
+
+impl Timeline {
+    fn render(&mut self, w: i32, h: i32, density: f32, now: i64, ink: u32, accent: u32) -> Option<&[u8]> {
+        if !valid_size(w, h) || !density.is_finite() || density <= 0.0 { return None; }
+        if self.surface.as_ref().is_none_or(|surface| surface.width() != w || surface.height() != h) {
+            self.surface = Surface::new_raster_n32_premul(w, h);
+        }
+        let surface = self.surface.as_mut()?;
+        surface.pixels_mut().fill(0);
+        let bounds = IRect::from_xywh(0, 0, w, h);
+        let mut canvas = surface.canvas();
+        self.body.draw(&mut canvas, bounds, Density::new(density), WaveformBodyPalette {
+            body: Color(accent), emphasis: Color(ink), track: Color(ink).with_alpha(70),
+        });
+        let line = self.cursor.line_at(now, w as u32, h as u32, density, ink);
+        PlacedWaveform { bounds, geometry: line.map(|line| PlayheadGeometry {
+            x: line.x, top: line.top, bottom: line.bottom, stroke: line.stroke_width,
+            color: Color(line.argb), visual_alpha: 1.0,
+        }) }.draw(&mut canvas);
+        drop(canvas);
+        Some(surface.pixels())
+    }
+}
+
+fn valid_size(w: i32, h: i32) -> bool {
+    (1..=8192).contains(&w) && (1..=1024).contains(&h) && i64::from(w) * i64::from(h) <= 2_097_152
+}
+
+// All entry points run on the view's UI thread. A retired handle can never address a new view.
+thread_local! {
+    static MODELS: RefCell<HashMap<i64, Timeline>> = RefCell::new(HashMap::new());
+    static NEXT: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_create(_: EnvUnowned, _: JObject) -> jlong {
+    NEXT.with(|next| {
+        let id = next.get();
+        let Some(successor) = id.checked_add(1) else { return 0 };
+        next.set(successor);
+        MODELS.with_borrow_mut(|models| { models.insert(id, Timeline::default()); });
+        id
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_release(_: EnvUnowned, _: JObject, id: jlong) {
+    MODELS.with_borrow_mut(|models| { models.remove(&id); });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_waveform<'a>(
+    mut incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, coarse: JFloatArray<'a>, detail: JFloatArray<'a>,
+) {
+    incoming.with_env(|env| -> Result<(), Error> {
+        let n = coarse.len(env)?;
+        let m = detail.len(env)?;
+        if !(1..=512).contains(&n) || !(1..=512).contains(&m) { return Ok(()); }
+        let mut a = vec![0.0; n];
+        let mut b = vec![0.0; m];
+        coarse.get_region(env, 0, &mut a)?;
+        detail.get_region(env, 0, &mut b)?;
+        MODELS.with_borrow_mut(|models| {
+            if let Some(model) = models.get_mut(&id) {
+                model.has_waveform = true;
+                model.body.set_waveform(Some(ProgressiveWaveformData::new(a, n as i32, b, m as i32, true)));
+            }
+        });
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_bind(
+    _: EnvUnowned, _: JObject, id: jlong, duration: jint, start: jint, end: jint, transport: jlong,
+    epoch: jlong, position: jint, at: jlong, playing: jboolean, lower: jint, upper: jint,
+) {
+    MODELS.with_borrow_mut(|models| {
+        let Some(model) = models.get_mut(&id) else { return };
+        let duration_f = duration.max(1) as f32;
+        let start = start.clamp(0, duration.max(0));
+        let end = end.clamp(start, duration.max(0));
+        model.body.set_frame(ProgressiveWaveformFrame {
+            morph_progress: 1.0, visible_coarse_fraction: 1.0, visible_detail_fraction: 1.0,
+            start_fraction: start as f32 / duration_f, end_fraction: end as f32 / duration_f,
+            wobble_phase_seconds: 0.0, morph_from_blob: false,
+        });
+        let anchor = (transport > 0).then_some(PlaybackAnchor {
+            transport_id: transport as u64, epoch, position_ms: position, sampled_at_ms: at,
+            playing, start_ms: lower, end_ms: upper,
+        });
+        model.cursor.bind(duration_f / 1000.0, model.has_waveform, duration > 0, anchor);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_smallthingz_reverb_NativeLibraryRaster_draw<'a>(
+    mut incoming: EnvUnowned<'a>, _: JObject<'a>, id: jlong, buffer: JByteBuffer<'a>,
+    w: jint, h: jint, density: jfloat, now: jlong, ink: jint, accent: jint,
+) -> jboolean {
+    incoming.with_env(|env| -> Result<bool, Error> {
+        if !valid_size(w, h) { return Ok(false); }
+        let bytes = (w as usize) * (h as usize) * 4;
+        if env.get_direct_buffer_capacity(&buffer)? < bytes { return Ok(false); }
+        let dst = env.get_direct_buffer_address(&buffer)?;
+        Ok(MODELS.with_borrow_mut(|models| {
+            let Some(model) = models.get_mut(&id) else { return false };
+            if let Some(pixels) = model.render(w, h, density, now, ink as u32, accent as u32) {
+                // dst is a caller-owned direct buffer live for the synchronous call, disjoint
+                // from the Rust surface. Java consumes it only after this function returns.
+                unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, bytes); }
+                return model.cursor.needs_frame_at(now, true);
+            }
+            false
+        }))
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actual_transport_advances_over_the_rendered_recording_and_stops_at_the_selected_end() {
+        let mut timeline = Timeline::default();
+        timeline.body.set_waveform(Some(ProgressiveWaveformData::new(
+            vec![0.15, 0.75], 2, vec![0.25, 0.9, 0.6, 0.1], 4, true,
+        )));
+        timeline.body.set_frame(ProgressiveWaveformFrame {
+            morph_progress: 1.0, visible_coarse_fraction: 1.0, visible_detail_fraction: 1.0,
+            start_fraction: 0.25, end_fraction: 0.75, wobble_phase_seconds: 0.0, morph_from_blob: false,
+        });
+        let body = timeline.render(120, 48, 2.0, 1000, 0xffff_ffff, 0xff44_9944).unwrap().to_vec();
+        assert!(body.chunks_exact(4).any(|pixel| pixel[1] > pixel[0] && pixel[3] != 0));
+        let anchor = PlaybackAnchor {
+            transport_id: 7, position_ms: 250, sampled_at_ms: 1000, playing: true,
+            epoch: 3, start_ms: 250, end_ms: 750,
+        };
+        timeline.cursor.bind(1.0, true, true, Some(anchor));
+        for (now, x, advancing) in [(1000, 30, true), (1250, 60, true), (1501, 90, false)] {
+            let image = timeline.render(120, 48, 2.0, now, 0xffff_ffff, 0xff44_9944).unwrap();
+            for (index, (a, b)) in body.chunks_exact(4).zip(image.chunks_exact(4)).enumerate() {
+                if a != b { assert!((x - 2..=x + 1).contains(&((index % 120) as i32))); }
+            }
+            let offset = (24 * 120 + x as usize) * 4;
+            assert_ne!(image[offset..offset + 4], body[offset..offset + 4]);
+            assert_eq!(timeline.cursor.needs_frame_at(now, true), advancing);
+        }
+        timeline.cursor.bind(1.0, false, true, Some(anchor));
+        assert_eq!(timeline.render(120, 48, 2.0, 1600, 0xffff_ffff, 0xff44_9944).unwrap(), body);
+    }
+}

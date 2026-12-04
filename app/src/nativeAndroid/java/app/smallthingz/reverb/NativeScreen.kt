@@ -1,0 +1,53 @@
+package app.smallthingz.reverb
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+
+internal data class NativePage(
+    val title: String,
+    val items: List<NativeItem>,
+    val editorsReady: Boolean = true,
+    val sheet: NativeConfirmationSheet? = null,
+)
+
+internal data class NativeItem(
+    val id: String,
+    val label: String,
+    val value: String = "",
+    val kind: String = "button",
+    val enabled: Boolean = true,
+    val checked: Boolean = false,
+    val editorRestoreKey: String? = null,
+)
+
+internal interface NativeScreenHost {
+    val activity: ComponentActivity
+    val isCurrentRoute: Boolean get() = true
+    val effectiveDark: Boolean get() = getConfiguredThemeMode(activity).nativeIsDark(
+        activity.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    fun navigate(route: String)
+    /** Row index and pixel offset in the supplied ordered section/row IDs. */
+    fun viewportPosition(rows: List<String>): IntArray? = null
+    fun restoreViewport(rows: List<String>, index: Int, offset: Int) {}
+    fun invalidate()
+    fun previewTheme(mode: AppThemeMode?)
+    fun launchPicker(code: Int, intent: Intent)
+    fun requestPermissions(code: Int, names: Array<String>)
+}
+
+internal interface NativeScreen : AutoCloseable {
+    fun page(): NativePage
+    fun action(id: String, value: String)
+    val previewsRouteBack: Boolean get() = false
+    fun back(): Boolean = false
+    fun start() {}
+    fun themeChanged() {}
+    fun stop() {}
+    fun saveState(): Bundle? = null
+    fun restoreState(state: Bundle) {}
+    fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean = false
+    fun permissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray): Boolean = false
+    override fun close() {}
+}

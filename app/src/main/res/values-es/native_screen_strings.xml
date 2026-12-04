@@ -1,0 +1,9 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Cancelar</string>
+  <string name="native_theme_dark">Oscuro</string>
+  <string name="native_theme_light">Claro</string>
+  <string name="native_theme_system">Sistema</string>
+  <string name="native_theme_title">Tema</string>
+  <string name="state_off">"Desactivado"</string>
+</resources>

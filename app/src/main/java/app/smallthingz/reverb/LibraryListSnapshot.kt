@@ -34,3 +34,22 @@ internal class LibraryListSnapshot private constructor(
         }
     }
 }
+
+internal fun librarySnapshotWithoutWaveformTrust(
+    recordings: List<RecordingEntity>,
+): List<RecordingEntity> {
+    var sanitized: MutableList<RecordingEntity>? = null
+    recordings.forEachIndexed { index, recording ->
+        if (recording.waveformData.isNotEmpty() || recording.waveformRevision.isNotEmpty()) {
+            val result = sanitized ?: recordings.toMutableList().also { sanitized = it }
+            result[index] = recording.copy(waveformData = "", waveformRevision = "")
+        }
+    }
+    return sanitized ?: recordings
+}
+
+internal fun libraryEmptyStateVisible(
+    hasLoaded: Boolean,
+    listEmpty: Boolean,
+    isRefreshing: Boolean,
+): Boolean = hasLoaded && listEmpty && !isRefreshing

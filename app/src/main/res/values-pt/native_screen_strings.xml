@@ -1,0 +1,8 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="native_theme_dark">Escuro</string>
+  <string name="native_theme_light">Claro</string>
+  <string name="native_theme_system">Sistema</string>
+  <string name="native_theme_title">Tema</string>
+  <string name="state_off">"Desativado"</string>
+</resources>

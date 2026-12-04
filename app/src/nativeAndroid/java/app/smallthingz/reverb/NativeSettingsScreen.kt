@@ -1,0 +1,493 @@
+package app.smallthingz.reverb
+
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import java.util.UUID
+import androidx.lifecycle.lifecycleScope
+
+internal class NativeSettingsScreen(private val host: NativeScreenHost) : NativeScreen {
+    private val activity get() = host.activity
+    private var restored: Bundle? = null
+    private var active = false
+    private var closed = false
+    private var pickerKey = UUID.randomUUID().toString()
+    private var picker: ActivityResultLauncher<Uri?>? = null
+    private var readyToLeave = false
+    private var handlingBack = false
+    private var position: IntArray? = null
+    private var sectionRows = emptyList<String>()
+    private var restorePosition = false
+    private var raw = Bundle()
+    private var canonical = Bundle()
+    private var selectedPoint = 1
+    private var pendingRetentionTarget: ReverbService.BufferSlot? = null
+    private val invalidBack = SettingsBackConfirmation()
+    private var invalidBackHint = false
+    private var options = ""
+    private var owner: NativeSettingsOwner? = null
+    private var tiles: NativeQuickSettingsTilesOwner? = null
+    private var form: NativeFormEntries? = null
+
+    override fun restoreState(state: Bundle) {
+        restored = state
+        position = state.getIntArray("settings_position")?.takeIf { it.size == 2 }
+        restorePosition = position != null
+        pendingRetentionTarget = ReverbService.BufferSlot.entries.firstOrNull {
+            it.storageCode.toInt() == state.getInt("buffer_target", -1)
+        }
+        state.getString(DIRECTORY_KEY)?.let { pickerKey = it }
+        raw = state.getBundle("rawEditors") ?: Bundle()
+        canonical = state.getBundle("editorModels") ?: Bundle()
+        selectedPoint = state.getInt("curvePoint", 1)
+        options = state.getString("options").orEmpty()
+    }
+
+    override fun saveState() = Bundle(restored ?: Bundle()).apply {
+        putInt("buffer_target", pendingRetentionTarget?.storageCode?.toInt() ?: -1)
+        (host.viewportPosition(sectionRows) ?: position)?.let { putIntArray("settings_position", it) }
+        putString(DIRECTORY_KEY, pickerKey)
+        putBundle("rawEditors", Bundle(raw))
+        putBundle("editorModels", Bundle(canonical))
+        putInt("curvePoint", selectedPoint)
+        putString("options", options)
+        owner?.let {
+            putSerializable("draft", ArrayList(it.saveDraft()))
+            putSerializable("picker", ArrayList(it.saveDirectoryPicker()))
+            putSerializable("tile", ArrayList(it.saveTileEditor()))
+        }
+    }
+
+    @Suppress("DEPRECATION", "UNCHECKED_CAST")
+    private fun restoredList(key: String) = restored?.getSerializable(key) as? ArrayList<Any>
+
+    private fun tileInputs(o: NativeSettingsOwner) = NativeQuickTilesInputs(o.state.active && active,
+        o.state.interactionReady && !o.state.persisting, o.tileCapacityDraftReady(), o.state.editRevision)
+
+    override fun start() {
+        active = true
+        if (owner == null) {
+            val o = NativeSettingsOwner(activity, activity.window.decorView, activity.lifecycle, activity.lifecycleScope,
+                initiallyActive = true, savedDraft = restoredList("draft").orEmpty(),
+                savedDirectoryPicker = restoredList("picker"), savedTileEditor = restoredList("tile"),
+                isPanelActive = { !closed && host.isCurrentRoute }, onThemePreview = host::previewTheme,
+                releaseInputFocus = { activity.currentFocus?.clearFocus() },
+                launchDirectory = { initial -> checkNotNull(picker).launch(initial) },
+                onBack = {
+                    readyToLeave = true
+                    if (active && !handlingBack) activity.onBackPressedDispatcher.onBackPressed()
+                })
+            owner = o
+            picker = registerMigratedDirectoryResult(activity.activityResultRegistry, restored, o::receiveDirectoryResult)
+                ?: activity.activityResultRegistry.register(pickerKey, ActivityResultContracts.OpenDocumentTree(), o::receiveDirectoryResult)
+            restored = null
+            val t = NativeQuickSettingsTilesOwner(activity, activity.lifecycle, activity.lifecycleScope,
+                o.quickTileEditorState, tileInputs(o), o::tileActionAdmission, o::tileActionRevision,
+                o::tileDraftAdmission, o::tileDraftRevision)
+            tiles = t
+            t.start { if (active) host.invalidate() }
+            o.start { t.bind(tileInputs(o)); if (active) host.invalidate() }
+        } else {
+            owner?.let { tiles?.bind(tileInputs(it)) }
+        }
+        host.invalidate()
+    }
+
+    override fun page(): NativePage {
+        val result = NativeFormEntries(activity.getString(R.string.settings_title))
+        form = result
+        val o = owner
+        val dirty = o?.state?.hasUnsavedChanges == true
+        val ready = o != null && o.state.hydrated && o.state.interactionReady
+        val child = o?.quickTileEditorState?.editorOpen == true
+        val hasInvalid = invalidEditors(o)
+        val undo = dirty || hasInvalid
+        val toolbarEnabled = ready || o?.canUseHydrationToolbarBack() == true
+        result.button(if (undo) "undo" else "nav:back", activity.getString(if (undo) R.string.undo else R.string.back),
+            enabled = toolbarEnabled) {
+            if (undo) {
+                if (!child && o != null && !o.calibration.running && !o.state.persisting &&
+                    !o.notificationDurationInteraction.pending) {
+                    raw.clear()
+                    canonical.clear()
+                    if (dirty) o.navigationAction(o.state.activation)
+                } else o?.navigationAction(o.state.activation)
+            } else activity.onBackPressedDispatcher.onBackPressed()
+        }
+        result.button("save", activity.getString(R.string.done),
+            enabled = ready && dirty && !hasInvalid && o?.settingsCommitBlocked == false) {
+            o?.done(o.state.activation)
+        }
+        if (o?.backHint != null || invalidBackHint) {
+            result.text("back.hint", activity.getString(R.string.settings_back_discard_hint))
+        }
+        if (o == null || !ready) {
+            result.text("loading", activity.getString(R.string.tiles_ui_loading))
+            return result.page(editorsReady = false)
+        }
+        with(result) {
+            val session = o.state.activation
+            val value = o.snapshot
+            val editable = !o.state.persisting
+            if (child && o.quickTileEditorState.deleting == null) {
+                if (sectionRows.isNotEmpty()) {
+                    position = host.viewportPosition(sectionRows) ?: position
+                    sectionRows = emptyList()
+                    restorePosition = true
+                    host.restoreViewport(listOf("tile.buffer.${ReverbService.BufferSlot.ONE_SHOT}"), 0, 0)
+                }
+                tiles?.let { tilePage(this, o, it) }
+                // A restored tile draft owns its input before its capacity has loaded.
+                val inline = tiles?.inline
+                return result.page(editorsReady = inline != null && inline.capacityReady &&
+                    inline.capacity?.maximumSeconds != null && inline.enabled)
+            }
+            raw.remove("tile.seconds")
+            canonical.remove("tile.seconds")
+            val warningRow = when {
+                o.batteryOptimizationRestricted -> "restart.battery"
+                o.resumeNotificationBlocked -> "restart.notifications"
+                o.restartAccessMissing -> "restart.warning"
+                else -> null
+            }
+            sectionRows = listOfNotNull(warningRow, "theme", "choice.mode", "audio.title", "tiles.title", "storage.title")
+            if (pendingRetentionTarget != null) {
+                position = intArrayOf(sectionRows.indexOf("choice.mode"), 0)
+                restorePosition = true
+                pendingRetentionTarget = null
+            }
+            if (restorePosition) {
+                position?.let { host.restoreViewport(sectionRows, it[0], it[1]) }
+                restorePosition = false
+            }
+            if (o.batteryOptimizationRestricted) button("restart.battery", activity.getString(R.string.background_use_restricted),
+                activity.getString(R.string.background_review)) { o.reviewBattery(session) }
+            if (o.resumeNotificationBlocked) button("restart.notifications", activity.getString(R.string.settings_resume_notification_blocked),
+                activity.getString(R.string.settings_notification_access)) { o.reviewResumeNotifications(session) }
+            if (o.restartAccessMissing) {
+                text("restart.warning", activity.getString(R.string.settings_restart_access_missing))
+                button("restart.overlay", activity.getString(R.string.settings_restart_access)) { o.reviewRestartAccess(session) }
+            }
+            text("theme", activity.getString(R.string.native_theme_title), heading = true)
+            for (mode in AppThemeMode.entries) choice("option.theme.$mode", activity.getString(settingsThemeLabel(mode)),
+                mode == value.themeMode, editable) { o.themeChanged(session, mode) }
+            text("choice.mode", activity.getString(R.string.retention_mode_title), heading = true)
+            for (mode in listOf(RetentionMode.TIME, RetentionMode.SIZE)) {
+                choice("option.mode.$mode", activity.getString(settingsRetentionLabel(mode)),
+                    mode == value.retentionMode, editable) { o.retentionModeChanged(session, mode) }
+            }
+            val d = o.state.displayed
+            val e = o.errors
+            if (value.retentionMode == RetentionMode.TIME) {
+                edit("time.one", "${activity.getString(R.string.buffer_one_shot)} (H:MM:SS)", d.oneShotTimeText, editable) { o.oneShotTimeChanged(session, it) }
+                edit("time.loop", "${activity.getString(R.string.retention_loop_label)} (H:MM:SS)", d.loopingTimeText, editable) { o.loopingTimeChanged(session, it) }
+            } else {
+                edit("size.one", "${activity.getString(R.string.buffer_one_shot)} (MiB)", d.oneShotSizeText, editable) { o.oneShotSizeChanged(session, it) }
+                edit("size.loop", "${activity.getString(R.string.retention_loop_label)} (MiB)", d.loopingSizeText, editable) { o.loopingSizeChanged(session, it) }
+            }
+            listOfNotNull(e.oneShotTime, e.oneShotSize, e.loopingTime, e.loopingSize)
+                .distinct().forEach { text("validation.$it", activity.getString(it)) }
+            text("audio.title", activity.getString(R.string.recording_settings_title), heading = true)
+            val audio = o.audioOptions
+            choices(this, "route", activity.getString(R.string.input_route_label), value.route, audio.routes,
+                { activity.getString(it.labelRes) }, editable) { o.routeChanged(session, it) }
+            choices(this, "source", activity.getString(R.string.audio_source_label), value.source, audio.sources,
+                { activity.getString(it.labelRes) }, editable) { o.sourceChanged(session, it) }
+            choices(this, "channels", activity.getString(R.string.channel_mode_label), value.channelMode, audio.channels,
+                { activity.getString(it.labelRes) }, editable) { o.channelChanged(session, it) }
+            choices(this, "sample", activity.getString(R.string.sample_format_label), value.sampleFormat, PcmSampleFormat.entries,
+                { activity.getString(it.labelRes) }, editable) { o.sampleFormatChanged(session, it) }
+            choices(this, "rate", activity.getString(R.string.sample_rate_label), value.sampleRate, audio.rates,
+                { "$it Hz" }, editable) { o.sampleRateChanged(session, it) }
+            val flac = value.format == ExportFormat.FLAC
+            toggle("flac", activity.getString(R.string.output_compression), flac, editable && (flac || value.sampleFormat == PcmSampleFormat.PCM_16)) {
+                o.outputCompressionChanged(session, it)
+            }
+            if (flac) choices(this, "level", activity.getString(R.string.compression_level), value.flacCompression, (0..8).toList(),
+                Int::toString, editable) { o.compressionLevelChanged(session, it) }
+            val config = decodeSilenceGate(value.silenceGate)
+            val revision = o.state.editRevision
+            toggle("silence", activity.getString(R.string.silence_title), config.enabled, editable) {
+                o.silenceChanged(session, config, revision, config.copy(enabled = it))
+            }
+            if (config.enabled) {
+                val clearanceText = editorText("clearance", config.clearanceDb.toString())
+                edit("clearance", "Clearance (dB)", clearanceText, editable && !o.calibration.running) {
+                    val db = it.toFloatOrNull()
+                    val valid = db != null && db in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB
+                    remember("clearance", it, if (valid) db.toString() else config.clearanceDb.toString())
+                    if (db != null && valid) {
+                        val histogram = decodeSilenceCalibrationHistogram(value.silenceHistogram)
+                        val peaks = histogram?.peaksFor(value.silenceCalibrationInput())
+                        val points = if (peaks != null && histogram != null) sampledSilenceCurve(peaks,
+                            minOf(SILENCE_MAX_HZ, histogram.measuredSampleRate / 2), db) else config.points
+                        o.silenceChanged(session, config, revision, config.copy(clearanceDb = db, points = points))
+                    }
+                }
+                if ((clearanceText.toFloatOrNull() ?: Float.NaN) !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) {
+                    text("clearance.error", "Enter a clearance from $SILENCE_MIN_CLEARANCE_DB to $SILENCE_MAX_CLEARANCE_DB dB.")
+                }
+                if (o.calibration.running) {
+                    text("calibration.elapsed", activity.getString(R.string.silence_sampling),
+                        formatSavedRecordingDuration(activity, o.calibration.elapsedMillis))
+                    if (o.calibration.holding) button("calibration.finish", activity.getString(R.string.done)) {
+                        o.calibration.finishHeld()
+                    }
+                    button("calibration.cancel", activity.getString(R.string.common_cancel)) { o.calibration.cancel() }
+                } else {
+                    val allowed = editable && value.silenceCalibrationInput() == o.state.baseline.silenceCalibrationInput()
+                    button("calibration.start", activity.getString(R.string.silence_calibrate), "4 s", allowed) {
+                        o.beginTimedCalibration()
+                    }
+                    button("calibration.manual", activity.getString(R.string.silence_calibration_heading),
+                        activity.getString(R.string.silence_sampling), allowed) { o.beginHeldCalibration() }
+                    if (!allowed && editable) text("calibration.unavailable", activity.getString(R.string.silence_apply_input_first))
+                }
+                o.calibration.error?.let { text("calibration.error", it) }
+                curveControls(this, config, editable && !o.calibration.running) { points ->
+                    o.silenceChanged(session, config, revision, config.copy(points = points))
+                }
+            }
+            toggle("quick.save", activity.getString(R.string.feature_notification_save), value.quickSaveEnabled, editable) {
+                o.notificationEnabledChanged(session, it)
+            }
+            if (value.quickSaveEnabled) {
+                val max = notificationLimit(value)
+                val durationText = editorText("quick.duration", value.quickSaveSeconds.toString())
+                edit("quick.duration", "Duration in seconds (1–$max)", durationText, editable) {
+                    val seconds = it.toIntOrNull()
+                    remember("quick.duration", it, if (seconds != null && seconds in 1..max) seconds.toString() else value.quickSaveSeconds.toString())
+                    if (seconds != null && seconds in 1..max && o.notificationEditRevision() != null) {
+                        o.notificationSecondsChanged(seconds)
+                        o.childInteractionChanged()
+                    }
+                }
+                if (raw.containsKey("quick.duration") && (durationText.toIntOrNull() ?: 0) !in 1..max) {
+                    text("quick.duration.error", "Enter a duration from 1 to $max seconds.")
+                }
+            }
+            val choice = o.autoStartChoice
+            toggle("restart.auto", activity.getString(R.string.auto_start_title), choice.permissionPending || choice.enabled,
+                choice.loaded && !choice.saving && !choice.permissionPending,
+                if (choice.unavailable) activity.getString(R.string.auto_start_unavailable) else "") { o.autoStartChanged(session, it) }
+            text("tiles.title", activity.getString(R.string.tiles_ui_title), heading = true)
+            tiles?.let { tilePage(this, o, it) }
+            text("storage.title", activity.getString(R.string.storage_settings_title), heading = true)
+            text("directory", "Recording directory", o.exportPathText)
+            button("directory.choose", activity.getString(R.string.choose_folder), enabled = editable) { o.chooseDirectory(session) }
+            button("directory.default", activity.getString(R.string.default_folder), enabled = editable && value.exportDirectoryUri != null) {
+                o.useDefaultDirectory(session)
+            }
+            button("directory.move", activity.getString(R.string.move_recordings), enabled = o.canMove && !o.settingsCommitBlocked) {
+                o.moveExistingRecordings(session)
+            }
+            if (supportsAllFilesAccess()) button("access.files", activity.getString(R.string.all_files_access_settings), if (o.allFilesAllowed) activity.getString(R.string.onboarding_allowed) else activity.getString(R.string.state_off)) {
+                o.reviewAllFilesAccess(session)
+            }
+            if (!o.allFilesAllowed && recordingAudioReadPermission() != null)
+                button("access.audio", activity.getString(R.string.audio_read_access_settings), if (o.audioReadAllowed) activity.getString(R.string.onboarding_allowed) else activity.getString(R.string.state_off)) {
+                    o.reviewAudioReadAccess(session)
+                }
+        }
+        return result.page(editorsReady = !o.state.persisting && o.quickTileEditorState.deleting == null)
+    }
+
+    private fun remember(id: String, text: String, model: String) {
+        raw.putString(id, text)
+        canonical.putString(id, model)
+    }
+
+    private fun editorText(id: String, model: String): String {
+        if (canonical.getString(id) == model) return raw.getString(id) ?: model
+        raw.remove(id)
+        canonical.remove(id)
+        return model
+    }
+
+    private fun notificationLimit(value: SettingsSnapshot): Int =
+        exportDurationLimitExactSeconds(requireNotNull(value.format), ExportCodec.PCM_16,
+            value.sampleRate, requireNotNull(value.channelMode).channelCount, value.sampleFormat)
+            .toInt().coerceIn(1, 86_400)
+
+    private fun invalidEditors(o: NativeSettingsOwner?): Boolean {
+        if (o == null || !o.state.hydrated || !o.state.interactionReady) return false
+        val value = o.snapshot
+        val config = decodeSilenceGate(value.silenceGate)
+        if (config.enabled && (editorText("clearance", config.clearanceDb.toString()).toFloatOrNull() ?: Float.NaN)
+            !in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB) return true
+        if (!value.quickSaveEnabled || !raw.containsKey("quick.duration")) return false
+        val seconds = editorText("quick.duration", value.quickSaveSeconds.toString()).toIntOrNull()
+        return seconds == null || seconds !in 1..notificationLimit(value) || seconds != value.quickSaveSeconds
+    }
+
+    private fun curveControls(form: NativeFormEntries, config: SilenceGateConfig, enabled: Boolean,
+                              update: (List<SilencePoint>) -> Unit) = with(form) {
+        val points = config.points
+        val index = selectedPoint.coerceIn(points.indices)
+        val point = points[index]
+        fun change(next: SilencePoint) = update(points.toMutableList().apply { set(index, next) })
+        text("curve", activity.getString(R.string.silence_curve_accessibility_value,
+            index + 1, points.size, point.hz, point.db))
+        button("curve.previous", activity.getString(R.string.silence_curve_previous_point), enabled = enabled && index > 0) { selectedPoint = index - 1 }
+        button("curve.next", activity.getString(R.string.silence_curve_next_point), enabled = enabled && index < points.lastIndex) { selectedPoint = index + 1 }
+        for (direction in listOf(-1, 1)) {
+            val lower = direction < 0
+            button("curve.db.$direction", activity.getString(if (lower) R.string.silence_curve_lower_cutoff else R.string.silence_curve_raise_cutoff),
+                enabled = enabled && point.db + direction in SILENCE_MIN_DB..0) { change(point.copy(db = point.db + direction)) }
+            val hz = if (index > 0 && index < points.lastIndex)
+                silenceFrequencyAt(silenceFrequencyFraction(point.hz.toDouble()) + direction / 100.0)
+                    .coerceIn(points[index - 1].hz + 1, points[index + 1].hz - 1) else point.hz
+            button("curve.hz.$direction", activity.getString(if (lower) R.string.silence_curve_lower_frequency else R.string.silence_curve_higher_frequency),
+                enabled = enabled && hz != point.hz) { change(point.copy(hz = hz)) }
+        }
+    }
+
+    private fun <T : Any> choices(form: NativeFormEntries, id: String, label: String, current: T?,
+                                   items: List<T>, display: (T) -> String, enabled: Boolean, apply: (T) -> Unit) {
+        form.button("choice.$id", label, current?.let(display).orEmpty(), enabled) { options = if (options == id) "" else id }
+        if (options == id) for (item in items) {
+            form.toggle("option.$id.$item", display(item), item == current, enabled) { options = ""; apply(item) }
+        }
+    }
+
+    private fun bufferLabel(slot: ReverbService.BufferSlot) = activity.getString(when (slot) {
+        ReverbService.BufferSlot.ONE_SHOT -> R.string.buffer_one_shot
+        ReverbService.BufferSlot.LOOPING -> R.string.buffer_loop
+    })
+
+    private fun tilePage(form: NativeFormEntries, o: NativeSettingsOwner, t: NativeQuickSettingsTilesOwner) = with(form) {
+        val deleting = t.editorState.deleting
+        val inline = t.inline
+        if (deleting != null) {
+            val suffix = "${deleting.option.slot}.${deleting.option.revision}"
+            val cancel = NativeItem("tile.cancel.$suffix", activity.getString(R.string.common_cancel),
+                enabled = !t.editorState.deletingBusy)
+            val delete = NativeItem("tile.confirm.$suffix", activity.getString(R.string.tiles_ui_delete),
+                enabled = t.canConfirmDelete(deleting, sheetReady = true))
+            confirmation(activity.getString(R.string.tiles_ui_delete),
+                activity.getString(R.string.tiles_ui_delete_confirmation), listOf(
+                    cancel to { t.dismissDelete(deleting) },
+                    delete to { t.confirmDelete(deleting, sheetReady = true) },
+                ), dismissId = cancel.id, destructiveId = delete.id)
+        }
+        when {
+            inline != null -> {
+                for (slot in ReverbService.BufferSlot.entries) toggle("tile.buffer.$slot",
+                    bufferLabel(slot), inline.target.buffer == slot, inline.enabled) { inline.selectBuffer(slot) }
+                val maximum = inline.capacity?.maximumSeconds
+                if (maximum != null) edit("tile.seconds", "Duration in seconds (1–$maximum)", editorText("tile.seconds", inline.target.seconds.toString()),
+                    inline.enabled && inline.capacityReady) {
+                    val seconds = it.toIntOrNull()
+                    val valid = seconds != null && seconds in 1..maximum && seconds == quickTileRepresentableSeconds(seconds)
+                    remember("tile.seconds", it, if (valid) seconds.toString() else inline.target.seconds.toString())
+                    if (seconds != null && valid) {
+                        inline.changeSeconds(seconds, maximum)
+                        inline.interactionChanged()
+                    }
+                }
+                val shownSeconds = editorText("tile.seconds", inline.target.seconds.toString()).toIntOrNull()
+                if (maximum != null && (shownSeconds == null || shownSeconds !in 1..maximum ||
+                        shownSeconds != quickTileRepresentableSeconds(shownSeconds))) {
+                    text("tile.seconds.error", activity.getString(R.string.tile_duration_invalid))
+                }
+                inline.message?.let { text("tile.message", it) }
+                button("tile.save", activity.getString(if (inline.shortened == null) R.string.tiles_ui_save else R.string.tiles_ui_save_anyway),
+                    enabled = inline.saveEnabled && shownSeconds == inline.target.seconds, click = inline::save)
+                button("tile.cancel", activity.getString(R.string.common_cancel), enabled = !inline.target.busy, click = inline::dismiss)
+            }
+            else -> {
+                val entries = t.options
+                if (t.failure != null || t.observationFailure != null) button("tile.retry", "${activity.getString(R.string.tile_state_unavailable)} ${activity.getString(R.string.tiles_ui_retry)}", click = t::retry)
+                if (entries == null) text("tile.loading", activity.getString(R.string.tiles_ui_loading))
+                for (option in entries.orEmpty()) {
+                    val id = "${option.slot}.${option.revision}"
+                    val added = quickSaveTileAddedState(option, t.observations)
+                    val status = when (added) {
+                        QuickSaveTileAddedState.ADDED -> R.string.tiles_ui_added
+                        QuickSaveTileAddedState.NOT_ADDED -> R.string.tiles_ui_not_added
+                        QuickSaveTileAddedState.UNKNOWN -> R.string.tile_state_unavailable
+                    }
+                    val duration = activity.getString(R.string.duration_seconds, option.seconds)
+                    text("tile.$id", activity.getString(R.string.tile_slot_label, option.slot + 1),
+                        "${bufferLabel(option.buffer)} · $duration · ${activity.getString(status)}")
+                    button("tile.pin.$id", activity.getString(R.string.tiles_ui_add),
+                        enabled = t.interactive && added != QuickSaveTileAddedState.ADDED) { t.add(option) }
+                    button("tile.delete.$id", activity.getString(R.string.tiles_ui_delete), enabled = t.interactive) { t.requestDelete(option) }
+                }
+                button("tile.create", activity.getString(R.string.tiles_ui_create), enabled = entries != null && entries.size < QUICK_SAVE_TILE_COUNT &&
+                    t.interactive && o.tileCapacityDraftReady(), click = t::openCreation)
+            }
+        }
+    }
+
+    override fun action(id: String, value: String) {
+        if (!active) return
+        invalidBack.reset()
+        invalidBackHint = false
+        form?.action(id, value)
+        host.invalidate()
+    }
+
+    override val previewsRouteBack: Boolean
+        get() {
+            val o = owner ?: return false
+            return options.isEmpty() && !o.quickTileEditorState.editorOpen && !o.calibration.running &&
+                !o.settingsCommitBlocked && !o.state.hasUnsavedChanges && !invalidEditors(o) &&
+                (o.state.interactionReady || o.canUseHydrationToolbarBack())
+        }
+
+    override fun back(): Boolean {
+        if (readyToLeave) return false
+        val o = owner ?: return false
+        handlingBack = true
+        try {
+            if (o.quickTileEditorState.editorOpen || o.calibration.running || o.state.persisting) o.navigateBack(o.state.activation)
+            else if (options.isNotEmpty()) options = ""
+            else if (!o.state.hasUnsavedChanges && invalidEditors(o) &&
+                !invalidBack.confirm(android.os.SystemClock.uptimeMillis(), o.state.editRevision)) {
+                invalidBackHint = true
+                activity.window.decorView.announceForAccessibility(activity.getString(R.string.settings_back_discard_hint))
+            } else o.navigateBack(o.state.activation)
+        } finally {
+            handlingBack = false
+        }
+        host.invalidate()
+        return !readyToLeave
+    }
+
+    override fun stop() {
+        invalidBack.reset()
+        invalidBackHint = false
+        position = host.viewportPosition(sectionRows) ?: position
+        restorePosition = position != null
+        active = false
+        form = null
+        owner?.let { tiles?.bind(tileInputs(it)) }
+    }
+
+    override fun close() {
+        closed = true
+        picker?.unregister()
+        picker = null
+        active = false
+        tiles?.close()
+        owner?.close()
+        host.previewTheme(null)
+    }
+
+    private companion object {
+        const val DIRECTORY_KEY = "native_settings_directory_result_key"
+    }
+}
+
+internal fun settingsThemeLabel(mode: AppThemeMode) = when (mode) {
+    AppThemeMode.SYSTEM -> R.string.native_theme_system
+    AppThemeMode.LIGHT -> R.string.native_theme_light
+    AppThemeMode.DARK -> R.string.native_theme_dark
+}
+
+internal fun settingsRetentionLabel(mode: RetentionMode) = when (mode) {
+    RetentionMode.SIZE -> R.string.retention_size_mode_label
+    RetentionMode.TIME -> R.string.retention_time_label
+}

@@ -120,9 +120,12 @@ internal fun DebugUiResult.toJson(): JSONObject = JSONObject().apply {
     put("status", status.name)
     put("generation", snapshot.generation ?: JSONObject.NULL)
     put("readiness", snapshot.status.name)
-    put("navigation", snapshot.navigation?.let { state -> JSONObject().apply {
-        put("settings", state.showSettings); put("incidents", state.showIncidents)
-        put("library", state.showLibrary); put("about", state.showAboutDialog)
+    put("pageTitle", snapshot.pageTitle?.take(256) ?: JSONObject.NULL)
+    put("navigation", snapshot.route?.let { route -> JSONObject().apply {
+        put("settings", route == "settings")
+        put("incidents", route == "incidents")
+        put("library", route == "library")
+        put("about", route == "about")
     } } ?: JSONObject.NULL)
     put("incidentsSelecting", snapshot.incidentsSelecting ?: JSONObject.NULL)
     put("libraryScrollOffset", snapshot.libraryScrollOffset ?: JSONObject.NULL)

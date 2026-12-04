@@ -1,0 +1,12 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Cancel</string>
+  <string name="native_theme_dark">Dark</string>
+  <string name="native_theme_light">Light</string>
+  <string name="native_theme_system">Auto</string>
+  <string name="native_theme_title">Theme</string>
+  <string name="state_off">Off</string>
+  <string name="reverb_incident_checked">Checked</string>
+  <string name="reverb_incident_time_duration">%1$s · %2$s</string>
+  <string name="reverb_incident_unchecked">Unchecked</string>
+</resources>

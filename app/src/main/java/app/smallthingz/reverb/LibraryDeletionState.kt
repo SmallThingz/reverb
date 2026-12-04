@@ -1,14 +1,10 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.runtime.getValue
-import smallthingz.ui.runtime.mutableStateOf
-import smallthingz.ui.runtime.setValue
-
 /** Main-thread ownership of one cumulative Undo window and its eventual physical batch. */
 internal class LibraryDeletionState {
     private enum class Phase { IDLE, UNDO, FOREGROUND_COMMIT, BACKGROUND_COMMIT }
 
-    private var phase by mutableStateOf(Phase.IDLE)
+    private var phase = Phase.IDLE
     private var undoRevision = 0L
 
     val acceptsDeletions: Boolean
@@ -91,5 +87,38 @@ internal fun settleCompletedBackgroundDeletion(
             deleted[current.id]?.let { requested -> sameRecordingActionTarget(requested, current) } == true
         })
         releaseCompletedForegroundDeletionTargets(pending, attempted)
+    }
+}
+
+internal fun deletionBatchFailed(requestedCount: Int, deletedCount: Int, hadError: Boolean): Boolean =
+    hadError || deletedCount < requestedCount
+
+internal fun shouldHandoffPendingDeletionsToBackground(
+    hasPending: Boolean,
+    committedInBackground: Boolean,
+    foregroundCommitInFlight: Boolean,
+): Boolean = hasPending && !committedInBackground && !foregroundCommitInFlight
+
+/** A completed delete removes its selected object, never a freshly observed replacement. */
+internal fun recordingsAfterForegroundDeletion(
+    recordings: List<RecordingEntity>,
+    successfullyDeleted: Collection<RecordingEntity>,
+): List<RecordingEntity> {
+    if (successfullyDeleted.isEmpty()) return recordings
+    val deletedById = successfullyDeleted.associateBy { it.id }
+    return recordings.filterNot { current ->
+        deletedById[current.id]?.let { requested -> sameRecordingActionTarget(requested, current) } == true
+    }
+}
+
+internal fun releaseCompletedForegroundDeletionTargets(
+    pendingDeletions: MutableMap<String, RecordingEntity>,
+    attempted: Collection<RecordingEntity>,
+) {
+    attempted.forEach { requested ->
+        val current = pendingDeletions[requested.id] ?: return@forEach
+        if (sameRecordingActionTarget(requested, current)) {
+            pendingDeletions.remove(requested.id)
+        }
     }
 }

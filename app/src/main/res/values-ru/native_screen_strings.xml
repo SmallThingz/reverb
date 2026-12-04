@@ -1,0 +1,9 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Отмена</string>
+  <string name="native_theme_dark">Тёмная</string>
+  <string name="native_theme_light">Светлая</string>
+  <string name="native_theme_system">Системная</string>
+  <string name="native_theme_title">Тема</string>
+  <string name="state_off">"Отключено"</string>
+</resources>

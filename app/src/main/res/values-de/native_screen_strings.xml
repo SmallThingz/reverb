@@ -1,0 +1,9 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Abbrechen</string>
+  <string name="native_theme_dark">Dunkel</string>
+  <string name="native_theme_light">Hell</string>
+  <string name="native_theme_system">System</string>
+  <string name="native_theme_title">Design</string>
+  <string name="state_off">"Aus"</string>
+</resources>

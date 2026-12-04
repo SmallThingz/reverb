@@ -7,8 +7,6 @@ import java.io.Closeable
 import java.io.FileDescriptor
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal fun canEnterInlineTrim(durationMillis: Int): Boolean = durationMillis > 0
-
 internal typealias InlineFineSeekTarget = smallthingz.ui.reverb.InlineFineSeekTarget
 
 internal data class InlineFineSeekValues(

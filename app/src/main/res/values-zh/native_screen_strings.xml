@@ -1,0 +1,7 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="native_theme_dark">深色</string>
+  <string name="native_theme_light">浅色</string>
+  <string name="native_theme_system">跟随系统</string>
+  <string name="native_theme_title">主题</string>
+</resources>

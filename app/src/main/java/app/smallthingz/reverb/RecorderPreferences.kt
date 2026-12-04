@@ -639,9 +639,9 @@ fun parseDurationInput(value: String): Int? {
     return if (result >= 0) result else null
 }
 
-fun formatDurationInput(seconds: Int): String = smallthingz.ui.common.formatDurationInput(seconds)
+fun formatDurationInput(seconds: Int): String = recorderDurationText(seconds.toLong())
 
-fun formatDurationInput(seconds: Long): String = smallthingz.ui.common.formatDurationInput(seconds)
+fun formatDurationInput(seconds: Long): String = recorderDurationText(seconds)
 
 fun exportFileSizeLimitBytes(format: ExportFormat): Long =
     // RIFF ChunkSize is fileSize - 8, so a max unsigned-32 ChunkSize permits eight

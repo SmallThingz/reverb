@@ -1,0 +1,13 @@
+<resources>
+    <string name="native_library_refresh">Refresh recordings</string>
+    <!-- Library status labels from native-components/app/reverb/translations/en. -->
+    <string name="reverb_library_empty">No recordings</string>
+    <string name="reverb_loading_recordings">Loading recordings</string>
+    <string name="native_library_previous">Previous recordings</string>
+    <string name="native_library_next">More recordings</string>
+    <string name="native_library_seek_time">Playback position</string>
+    <string name="native_library_invalid_range">Enter a position within the recording. The end must follow the start.</string>
+    <string name="native_library_delete_question">Delete %1$s?</string>
+    <string name="native_library_pending_delete">Deleting %1$s</string>
+    <string name="native_library_name">Recording name</string>
+</resources>

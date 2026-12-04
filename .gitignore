@@ -20,6 +20,10 @@ local.properties
 lint-baseline.xml
 */lint-baseline.xml
 
+# Native and Python build caches
+/app/src/main/rust/reverb-ui/target/
+__pycache__/
+
 # Local tooling
 .codex
 .codex/

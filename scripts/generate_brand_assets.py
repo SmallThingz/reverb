@@ -92,7 +92,7 @@ mod surface;
 use std::io::{self, Write};
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    for (dark, role) in [(1, 0), (1, 1), (1, 2), (0, 6), (1, 6)] {
+    for (dark, role) in [(1, 0), (1, 1), (1, 2), (0, 6), (1, 6), (1, 4)] {
         out.write_all(&surface::stui_v1_inspection_color(dark, role).to_be_bytes())?;
     }
     let mut row = [0u32; surface::TILE_SIDE];
@@ -114,13 +114,13 @@ fn main() -> io::Result<()> {
         subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2021", "-Adead_code",
                         "export.rs", "-o", "export"], cwd=work, check=True)
         data = subprocess.check_output([work / "export"])
-    colors = [f"#{value:08X}" for value in struct.unpack(">5I", data[:20])]
+    colors = [f"#{value:08X}" for value in struct.unpack(">6I", data[:24])]
     def chunk(tag, payload):
         return (struct.pack(">I", len(payload)) + tag + payload +
                 struct.pack(">I", zlib.crc32(tag + payload)))
     header = struct.pack(">2I5B", 64, 64, 8, 6, 0, 0, 0)
     png = (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header) +
-           chunk(b"IDAT", zlib.compress(data[20:], 0)) + chunk(b"IEND", b""))
+           chunk(b"IDAT", zlib.compress(data[24:], 0)) + chunk(b"IEND", b""))
     return colors, png
 
 
@@ -188,10 +188,10 @@ def assets(android_only=False):
     for path in glyph:
         validate_path(path.attrib["d"])
     roles, tile = component_surface()
-    surface, ink, accent, light, dark = roles
+    surface, ink, accent, light, dark, outline = roles
     output = {f"{RES}/drawable-nodpi/reverb_brand_grain_tile.png": tile}
     output[f"{RES}/values/colors.xml"] = color_resources({
-        "reverb_window_light": light, "reverb_window_dark": dark,
+        "reverb_window_light": light, "reverb_window_dark": dark, "reverb_brand_outline": outline,
         "reverb_brand_background": surface, "reverb_brand_main": ink, "reverb_brand_accent": accent,
         **{"launcher_" + role: "@color/reverb_brand_" + role for role in ("background", "main", "accent")},
     })

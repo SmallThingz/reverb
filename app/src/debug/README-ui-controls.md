@@ -9,8 +9,7 @@ Cold process queries return `NO_ACTIVITY` until the app is launched normally.
 
 Implementation and manifest entry live only in `src/debug`; tests live only in
 `src/testDebug`. Normal `release` has none of these sources or manifest declarations.
-No BuildConfig-only exclusion, main-source hook, extra dependency, server, or UI
-library demo application is added.
+The receiver reads the page presented by MainActivity and invokes its native action dispatcher.
 
 ## Installation and usage
 
@@ -38,8 +37,7 @@ adb shell am broadcast --receiver-foreground \
   --es control_id navigation.settings --es generation '<exact-snapshot-generation>'
 ```
 
-The ordered broadcast result data is bounded JSON; ordinary unordered broadcasts
-perform no UI action. There is no intent filter, network listener, general evaluator,
+The ordered broadcast returns bounded JSON. The receiver ignores unordered broadcasts. There is no intent filter, network listener, general evaluator,
 provider query/mutation API, or Service forwarding. Snapshot takes no extras;
 ACTIVATE takes exactly the two string extras above. Unknown verbs/IDs/extra fields
 return `INVALID_REQUEST` without invoking UI handlers. The process UUID invalidates
@@ -47,8 +45,7 @@ prior tokens after restart. Re-query after a frame/state transition rather than
 retrying a stale token. The receiver returns immediately with the current state;
 it has no await loop, executor, posted action, or focus promotion.
 
-`DISPATCHED` means the accessible handler accepted the invocation, not that an
-asynchronous result succeeded. Query again to observe rendering/hydration/scrolling.
+`DISPATCHED` means the native dispatcher accepted the invocation. Query again to observe rendering/hydration/scrolling.
 A blocked query still reports its state. Onboarding, absent Main UI, dialogs that
 own focus, lifecycle pause and ordinary permission gates stay in place.
 
@@ -56,45 +53,31 @@ own focus, lifecycle pause and ordinary permission gates stay in place.
 
 | ID | Real action |
 | --- | --- |
-| `navigation.settings` | Currently admitted Settings gear |
+| `navigation.settings` | Presented Settings action |
 | `navigation.incidents` | Currently admitted Incidents action |
 | `navigation.library` | Currently admitted Files/Library action |
-| `navigation.back` | Currently admitted labeled Back action |
-| `library.scroll.forward` | Library viewport's advertised forward scroll action |
-| `library.scroll.backward` | Library viewport's advertised backward scroll action |
+| `navigation.back` | Presented Back action |
+| `library.scroll.forward` | Forward scroll when exposed by Library |
+| `library.scroll.backward` | Backward scroll when exposed by Library |
 | `incidents.selection.enter` | Incidents' real Multi-select action |
 | `incidents.selection.all` | Incidents' real Select all action (never Deselect all) |
 
-IDs map to an explicit allowlist of resource-backed semantic labels on real merged
-accessibility action leaves. They do not accept arbitrary labels, view paths,
-methods or code. Hidden duplicates are excluded; multiple eligible leaves return
-`AMBIGUOUS` rather than guessing. These controls do not edit text, invoke
-recording/delete actions, or control separate dialogs. Such actions require their
-own explicit supported UI binding and tests; setting internal values is not an
-extension mechanism.
+For button actions the receiver matches exact IDs on the currently presented native page. An ID must
+identify a single enabled button. Incidents Select all additionally requires the
+current localized Select all label because its native button also handles Deselect
+all. Scroll commands use the visible Library viewport’s advertised accessibility
+actions. A direction becomes unavailable at its boundary. Only the eight listed protocol IDs are accepted.
 
-Scroll dispatch uses the current viewport's accessibility delegate and its existing
-semantic scroll handler; it never calls `scrollBy` or changes offsets directly. At
-a boundary the unavailable action is reported. Incidents selection uses two real
-clicks: enter selection, then select all. An all-selected header changes its label,
-so `incidents.selection.all` becomes unavailable rather than toggling selection off.
-Snapshots include the exposed Library scroll offset and Incidents selection-mode
-flag; viewport scrolling and data loading can remain asynchronous.
+Snapshots return the presented page title in `pageTitle`. The selection controls
+indicate whether Incidents selection mode is active when that state is observable.
+The legacy `navigation` flags report the presented route. `libraryScrollOffset`
+reports the observed viewport offset in pixels when available.
 
-Observation tokens bind Activity/root/lifecycle, observed navigation, and resolved
-eligible control-leaf identities. An old Library Back observation cannot target a
-later Settings Back in the same Activity. Queries and actions require main-thread
-execution; actions additionally require RESUMED, attached/shown, window focus,
-layout readiness, every ancestor's source input admission and accessibility
-exposure (including `NO_HIDE_DESCENDANTS`), and a currently visible/enabled advertised
-action. Rejected states have distinct statuses such as `STALE_OBSERVATION`,
-`NOT_RESUMED`, `WINDOW_UNFOCUSED`, `SURFACE_BLOCKED`, `MOVING` and `NOT_PRESENT`.
-
-The motion gate checks the existing Settings/Home translation, Library reveal
-translation and Incidents presentation against their navigation endpoints. It
-rejects in-flight presentation; it cannot establish that a private predictive
-Back/drag owner has not just begun at an unchanged endpoint. Do not overlap harness
-commands with physical gestures. No private owner state is read or overridden.
+Generation tokens bind the process, Activity lifecycle, presented page instance
+and observed availability. Snapshot and activation run synchronously on the main
+thread. A paused, detached, hidden, unfocused or pending-layout window cannot
+dispatch. After navigation, query again once the next page has been presented.
+Pages over 4096 items return `TREE_LIMIT` before control discovery.
 
 ## Optional batch instrumentation
 
@@ -129,12 +112,10 @@ adb shell am instrument -w \
 ## Tests
 
 Run the host suites on `testDebugUnitTest` (package `app.smallthingz.reverb`):
-`DebugUiControlsTest`, `DebugUiCommandReceiverTransportTest`, `DebugUiBoundsTest`
-and `DebugUiInstrumentationArgumentsTest`. They cover real Main UI accessibility
-handlers, navigation and selection, scrolling, lifecycle/focus and stale-observation
-rejection, pending-layout readiness, receiver results, fixture cleanup and protocol
-bounds. Pending-layout and settled-state checks do not establish interior-animation
-coverage.
+`DebugUiControlsTest`, `DebugUiActivitiesTest`, `DebugUiCommandReceiverTransportTest`, `DebugUiBoundsTest`
+and `DebugUiInstrumentationArgumentsTest`. They cover page admission, read-only inspection, stale tokens, dispatch,
+select-all direction, the native item budget, ordered receiver results and
+instrumentation arguments.
 
 Release source exclusion is structural. Verify that the built release APK contains
 no `DebugUi*` classes or their manifest declarations before making artifact-content or

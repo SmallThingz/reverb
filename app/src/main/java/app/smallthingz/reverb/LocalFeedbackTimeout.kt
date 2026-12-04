@@ -1,6 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.platform.AccessibilityManager
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -9,7 +8,7 @@ import kotlinx.coroutines.ensureActive
 internal suspend fun runLibraryUndoDeadline(
     state: LibraryDeletionState,
     revision: Long,
-    accessibilityManager: AccessibilityManager?,
+    accessibilityManager: FeedbackTimeoutPolicy?,
     waitForDuration: suspend (Long) -> Unit = { delay(it) },
     commit: suspend () -> Unit,
 ) {
@@ -31,7 +30,7 @@ internal suspend fun runLibraryUndoDeadline(
 
 internal suspend fun dismissSavedFeedbackAfterTimeout(
     expected: CaptureSaveStatus.Saved,
-    accessibilityManager: AccessibilityManager?,
+    accessibilityManager: FeedbackTimeoutPolicy?,
     currentStatus: () -> CaptureSaveStatus?,
     dismiss: () -> Unit,
     waitForDuration: suspend (Long) -> Unit = { delay(it) },

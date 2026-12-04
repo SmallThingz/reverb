@@ -1,0 +1,543 @@
+package app.smallthingz.reverb
+
+import android.content.res.Configuration
+import android.os.Bundle
+import android.os.Looper
+import android.view.ContextThemeWrapper
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ScrollView
+import androidx.activity.ComponentActivity
+import androidx.annotation.Keep
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+
+internal object ReverbAndroidRuntime {
+    private val library by lazy { System.loadLibrary("reverb_ui") }
+
+    @JvmStatic
+    fun ensureLoaded() = library
+}
+
+/** One main-thread owner per Activity host. Call close before replacing the host. */
+@Keep
+internal class NativeReverbWindow(
+    private val activity: ComponentActivity,
+    private val host: FrameLayout,
+    private val blobBinding: NativeBlobBinding,
+    private val onAction: (String, String) -> Unit,
+) : AutoCloseable {
+    private var handle = 0L
+    private var closed = false
+    private var started = false
+    private var awaitingPage = true
+    private var dark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+        Configuration.UI_MODE_NIGHT_YES
+    private var showingAbout = false
+    private var sheet: NativeConfirmationSheet? = null
+    private var confirmation: NativeConfirmationWindow? = null
+    private var restoreKeyboard: EditText? = null
+    private var restoredBackdrop = NativeAboutBackdrop.restore(
+        activity.savedStateRegistry.consumeRestoredStateForKey(NativeAboutBackdrop.KEY))
+    private var route = ""
+    private var title = ""
+    private var items = emptyList<NativeItem>()
+    private var editorsReady = false
+    private var packet: ByteArray? = null
+    private var scroll: ScrollView? = null
+    internal val libraryViewport: ScrollView?
+        get() = scroll?.takeIf { started && !closed && route == "library" }
+    internal val incidentsViewport: ScrollView?
+        get() = scroll?.takeIf { started && !closed && !showingAbout && route == "incidents" }
+    private var contentHost: FrameLayout? = null
+    private var fieldsHost: FrameLayout? = null
+    private val pinnedToolbar = NativeSettingsPinnedToolbar()
+    private val recordingRows = NativeLibraryRecordingRows()
+    private var incidentFrame: ViewGroup? = null
+    private var pendingEditors = activity.savedStateRegistry.consumeRestoredStateForKey(EDITOR_STATE)
+    private var surface: FrameLayout? = null
+    private val feedback = NativeFeedbackOverlay(host)
+    private var feedbackEvent: FeedbackEvent? = null
+
+    private var feedbackRouteAllowed = false
+
+    val canShowFeedback: Boolean
+        get() = started && !closed && feedbackRouteAllowed && host.isShown &&
+            host.windowVisibility == View.VISIBLE && host.hasWindowFocus() && host.width > 0 && host.height > 0
+
+    fun showFeedback(event: FeedbackEvent?) {
+        checkMain()
+        if (closed) return
+        feedbackEvent = event.takeIf { canShowFeedback }
+        renderFeedback()
+    }
+
+    private fun renderFeedback() {
+        feedback.bind(feedbackEvent.takeIf { canShowFeedback }, route, dark)
+    }
+
+    private data class ViewportRestore(val route: String, val rows: List<String>, val index: Int, val offset: Int)
+    private var pendingPosition: ViewportRestore? = null
+    private var rowTops = emptyMap<String, Int>()
+
+    internal fun viewportPosition(destination: String, rows: List<String>): IntArray? {
+        pendingPosition?.takeIf { it.route == destination && it.rows == rows }?.let {
+            return intArrayOf(it.index, it.offset)
+        }
+        if (route != destination || rows.isEmpty()) return null
+        val first = rowTops[rows.first()] ?: return null
+        val y = (scroll?.scrollY ?: scrollPosition).toLong() + first
+        val index = rows.indexOfLast { id -> rowTops[id]?.let { it <= y } == true }.coerceAtLeast(0)
+        val offset = (y - (rowTops[rows[index]] ?: first)).coerceIn(0, Int.MAX_VALUE.toLong())
+        return intArrayOf(index, offset.toInt())
+    }
+
+    internal fun restoreViewport(destination: String, rows: List<String>, index: Int, offset: Int) {
+        if (rows.isEmpty()) return
+        pendingPosition = ViewportRestore(destination, rows.toList(), index.coerceIn(rows.indices), offset.coerceAtLeast(0))
+        scheduleViewportRestore()
+    }
+
+    private fun scheduleViewportRestore() {
+        val request = pendingPosition ?: return
+        val viewport = scroll ?: return
+        if (route != request.route) return
+        val first = rowTops[request.rows.first()] ?: return
+        val top = rowTops[request.rows[request.index]] ?: return
+        viewport.postOnAnimation {
+            if (pendingPosition !== request || scroll !== viewport || route != request.route) return@postOnAnimation
+            if (viewport.isLayoutRequested) {
+                scheduleViewportRestore()
+            } else {
+                viewport.scrollTo(0, (top.toLong() - first + request.offset).coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                pendingPosition = null
+            }
+        }
+    }
+
+    private var scrollPosition = 0
+    private var updating = false
+    private var lastWidth = -1
+    private var lastHeight = -1
+    private var lastRtl: Boolean? = null
+    private var lastFontScale = -1f
+    private var lastDensity = -1f
+    private val resized = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> render(false) }
+
+    init {
+        checkMain()
+        activity.savedStateRegistry.registerSavedStateProvider(EDITOR_STATE) { snapshotEditors() ?: Bundle() }
+        activity.savedStateRegistry.registerSavedStateProvider(NativeAboutBackdrop.KEY) {
+            NativeAboutBackdrop.save(packet.takeIf { showingAbout }, scroll?.scrollY ?: scrollPosition)
+        }
+        host.addOnLayoutChangeListener(resized)
+    }
+
+    fun setStarted(started: Boolean) {
+        checkMain()
+        if (closed || this.started == started) return
+        if (!started) {
+            feedbackEvent = null
+            release()
+        }
+        this.started = started
+        awaitingPage = true
+    }
+
+    fun setDark(dark: Boolean) {
+        checkMain()
+        if (closed || this.dark == dark) return
+        release()
+        this.dark = dark
+        renderFeedback()
+        render(true)
+    }
+
+    fun present(route: String, page: NativePage) {
+        checkMain()
+        check(!closed)
+        val firstPresentation = awaitingPage
+        if (started) awaitingPage = false
+        val backdrop = restoredBackdrop
+        restoredBackdrop = null
+        if (route == "about" && packet == null && backdrop != null) {
+            present(backdrop.route, backdrop.page)
+            scrollPosition = backdrop.scroll
+            scroll?.let { viewport ->
+                viewport.post { if (showingAbout && scroll === viewport) viewport.scrollTo(0, backdrop.scroll) }
+            }
+        }
+        showingAbout = route == "about"
+        feedbackRouteAllowed = page.sheet == null && route != "onboarding" && route != "about" &&
+            !(route == "library" && page.items.any { it.id.endsWith(".undo") })
+        if (!feedbackRouteAllowed) showFeedback(null)
+        // The About owner mounts a separate modal window over the last activity scene.
+        if (showingAbout) {
+            dismissConfirmation()
+            sheet = null
+            if (firstPresentation) render(true)
+            return
+        }
+        if (handle != 0L && !firstPresentation && packet != null && this.route == route && title == page.title && items == page.items && editorsReady == page.editorsReady && sheet == page.sheet) return
+        if (pendingEditors?.getString("route") != route) pendingEditors = null
+        if (this.route != route) {
+            dismissConfirmation()
+            restoreKeyboard = null
+            rowTops = emptyMap()
+            if (pendingPosition?.route != route) pendingPosition = null
+            scrollPosition = 0
+            scroll?.scrollTo(0, 0)
+        }
+        if (page.sheet != null && sheet == null && this.route == route) pendingEditors = snapshotEditors()
+        this.route = route
+        sheet = page.sheet
+        renderFeedback()
+        title = page.title
+        items = page.items.toList()
+        editorsReady = page.editorsReady
+        packet = encodePage(route, page)
+        render(true)
+    }
+
+    /** Record an inert preview using the same JNI layout and paint path as the live scene. */
+    fun motionPreview(route: String, page: NativePage): android.graphics.Picture? {
+        val width = host.width
+        val height = host.height
+        if (!started || closed || width <= 0 || height <= 0) return null
+        val layers = FrameLayout(host.context)
+        val content = FrameLayout(host.context)
+        val fields = FrameLayout(host.context)
+        layers.layoutDirection = host.layoutDirection
+        layers.addView(content)
+        layers.addView(fields)
+        ReverbAndroidRuntime.ensureLoaded()
+        val temporary = nativeOpen(content, layers, fields, activity.classLoader)
+        val wasUpdating = updating
+        updating = true
+        try {
+            nativePresent(temporary, encodePage(route, page), width, height,
+                host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
+                host.resources.configuration.fontScale)
+            layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            layers.layout(0, 0, width, height)
+            return android.graphics.Picture().apply {
+                val canvas = beginRecording(width, height)
+                try { layers.draw(canvas) } finally { endRecording() }
+            }
+        } finally {
+            try { nativeClose(temporary) } finally { updating = wasUpdating }
+        }
+    }
+
+    private fun encodePage(route: String, page: NativePage): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use { stream ->
+            fun string(s: String) {
+                val encoded = s.toByteArray(Charsets.UTF_8)
+                stream.writeInt(encoded.size)
+                stream.write(encoded)
+            }
+            string(route)
+            string(page.title)
+            stream.writeInt(page.items.size)
+            for (item in page.items) {
+                string(item.id)
+                string(item.label)
+                string(item.value)
+                string(item.kind)
+                stream.writeBoolean(item.enabled)
+                stream.writeBoolean(item.checked)
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    private fun attach() {
+        ReverbAndroidRuntime.ensureLoaded()
+        val theme = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
+        val context = ContextThemeWrapper(activity, theme)
+        val viewport = object : ScrollView(context) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) showRestoredKeyboard()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                super.onConfigurationChanged(newConfig)
+                post { if (scroll === this) render(true) }
+            }
+
+            override fun onRtlPropertiesChanged(layoutDirection: Int) {
+                super.onRtlPropertiesChanged(layoutDirection)
+                post { if (scroll === this) render(false) }
+            }
+        }.apply { isFillViewport = true }
+        val layers = FrameLayout(context)
+        val content = FrameLayout(context)
+        val inputLayer = FrameLayout(context)
+        layers.addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        layers.addView(inputLayer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        viewport.addView(layers, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        handle = nativeOpen(content, layers, inputLayer, activity.classLoader)
+        contentHost = content
+        fieldsHost = inputLayer
+        surface = layers
+        viewport.addOnLayoutChangeListener(resized)
+        scroll = viewport
+        host.addView(viewport, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        val position = scrollPosition
+        if (position > 0) viewport.post { if (scroll === viewport) viewport.scrollTo(0, position) }
+    }
+
+    private fun render(changed: Boolean) {
+        if (!started || awaitingPage || closed || host.width <= 0 || host.height <= 0) return
+        val data = packet ?: return
+        if (handle == 0L) attach()
+        val viewport = checkNotNull(scroll)
+        val width = viewport.width - viewport.paddingLeft - viewport.paddingRight
+        val height = viewport.height - viewport.paddingTop - viewport.paddingBottom
+        if (width <= 0 || height <= 0) return
+        val density = viewport.resources.displayMetrics.density
+        val rtl = host.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val fontScale = host.resources.configuration.fontScale
+        if (!changed && lastWidth == width && lastHeight == height && lastDensity == density &&
+            lastRtl == rtl && lastFontScale == fontScale) return
+        updating = true
+        try {
+            recordingRows.clear()
+            val geometry = nativePresent(handle, if (changed || lastWidth < 0) data else null,
+                width, height, density, dark, rtl, fontScale)
+            val layers = checkNotNull(surface)
+            val scene = contentHost?.getChildAt(0) as? ViewGroup
+            val controls = scene?.getChildAt(1) as? ViewGroup
+            bindIncidentGestures(controls)
+            if (route == "settings" && controls != null) pinnedToolbar.bind(controls, viewport, items, dark)
+            else pinnedToolbar.clear()
+            bindConfirmation()
+            restoreEditors()
+            val contentHeight = geometry[0]
+            val tops = mutableMapOf<String, Int>()
+            var mounted = false
+            for (offset in 1 until geometry.size step 5) {
+                val item = items[geometry[offset]]
+                tops[item.id] = geometry[offset + 2]
+                if (item.kind == "blob") {
+                    // Keep native readout children above the blob, and the page material below both.
+                    blobBinding.mount(layers, item, geometry[offset+1], geometry[offset+2],
+                        geometry[offset+3], geometry[offset+4], dark, ::dispatch)
+                    mounted = true
+                }
+            }
+            if (!mounted) {
+                blobBinding.unmount()
+            }
+            if (layers.minimumHeight != contentHeight) layers.minimumHeight = contentHeight
+            rowTops = tops
+            scheduleViewportRestore()
+            lastWidth = width
+            lastHeight = height
+            lastDensity = density
+            lastRtl = rtl
+            lastFontScale = fontScale
+        } finally {
+            updating = false
+        }
+    }
+
+    @androidx.annotation.Keep
+    private fun bindRecordingRow(button: android.widget.Button, id: String, selected: Boolean) {
+        val label = if (selected) R.string.recording_deselect else R.string.recording_select
+        recordingRows.bind(button, id, selected, activity.getString(label), ::dispatch)
+    }
+
+    private fun bindIncidentGestures(controls: ViewGroup?) {
+        if (incidentFrame !== controls || incidentsViewport == null) {
+            incidentFrame?.let(NativeIncidentGestures::clear)
+            incidentFrame = null
+        }
+        if (incidentsViewport == null || controls == null) return
+        val published = items
+        NativeIncidentGestures.bind(controls, published) { id, value ->
+            if (incidentsViewport != null && incidentFrame === controls && items === published) dispatch(id, value)
+        }
+        incidentFrame = controls
+    }
+
+    private fun dismissConfirmation() {
+        val previous = confirmation
+        confirmation = null
+        previous?.close()
+    }
+
+    private fun bindConfirmation() {
+        val model = sheet
+        if (showingAbout || model == null) {
+            dismissConfirmation()
+            return
+        }
+        val current = confirmation ?: run {
+            val destination = route
+            lateinit var window: NativeConfirmationWindow
+            window = NativeConfirmationWindow(activity) { id ->
+                if (confirmation === window && route == destination && started && !closed && !showingAbout &&
+                    activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    sheet?.actions?.firstOrNull { it.id == id && it.enabled }?.let { onAction(id, it.value) }
+                }
+            }
+            // The dialog owns focus and Back. Keep the caller's draft and IME visibility for its return.
+            if (pendingEditors == null) pendingEditors = snapshotEditors()
+            confirmation = window
+            fieldsHost?.findFocus()?.let { focused ->
+                WindowCompat.getInsetsController(activity.window, focused).hide(WindowInsetsCompat.Type.ime())
+                focused.clearFocus()
+            }
+            window
+        }
+        current.bind(model, dark)
+    }
+
+    private fun showRestoredKeyboard() {
+        val editor = restoreKeyboard ?: return
+        if (!editor.isAttachedToWindow || !editor.isFocused || sheet != null || showingAbout || !started || closed) {
+            restoreKeyboard = null
+            return
+        }
+        if (editor.hasWindowFocus()) {
+            restoreKeyboard = null
+            WindowCompat.getInsetsController(activity.window, editor).show(WindowInsetsCompat.Type.ime())
+        }
+    }
+
+    /** The screen owns raw text, including incomplete numbers. Only restore selection for
+     * the same field and published draft. A revised model always takes precedence. */
+    private fun editorKeys(): Map<String, String> = items.asSequence()
+        .filter { it.kind == "edit" }
+        .associate { it.id to (it.editorRestoreKey?.let { key -> "verified/$key" } ?: "field/${it.id}") }
+
+    private fun snapshotEditors(): Bundle? {
+        val layer = fieldsHost ?: return pendingEditors
+        if (!editorsReady || confirmation != null) return pendingEditors
+        val keys = editorKeys()
+        val entries = Bundle()
+        for (index in 0 until layer.childCount) {
+            val editor = layer.getChildAt(index) as? EditText ?: continue
+            val id = editor.tag as? String ?: continue
+            val key = keys[id] ?: continue
+            val deferred = pendingEditors?.getBundle("fields")?.getBundle(key)
+            if (!editor.isEnabled && deferred?.getString("text") == editor.text.toString()) {
+                entries.putBundle(key, deferred)
+                continue
+            }
+            entries.putBundle(key, Bundle().apply {
+                putString("text", editor.text.toString())
+                putInt("start", editor.selectionStart)
+                putInt("end", editor.selectionEnd)
+                putBoolean("focused", editor.isFocused)
+                putBoolean("ime", editor.isFocused && (restoreKeyboard === editor ||
+                    ViewCompat.getRootWindowInsets(editor)?.isVisible(WindowInsetsCompat.Type.ime()) == true))
+            })
+        }
+        if (entries.isEmpty) return pendingEditors
+        return Bundle().apply {
+            putString("route", route)
+            putBundle("fields", entries)
+        }
+    }
+
+    private fun restoreEditors() {
+        val saved = pendingEditors ?: return
+        if (saved.getString("route") != route || showingAbout || sheet != null) return
+        val layer = fieldsHost ?: return
+        if (!editorsReady) return
+        val keys = editorKeys()
+        val entries = saved.getBundle("fields") ?: return
+        val waiting = Bundle()
+        // A definitive page can publish a field before it can accept focus.
+        val models = items.filter { it.kind == "edit" }.associateBy { keys[it.id] }
+        for (key in entries.keySet()) {
+            val entry = entries.getBundle(key) ?: continue
+            val item = models[key] ?: continue
+            if (entry.getString("text") != item.value) continue
+            val editor = layer.findViewWithTag<EditText>(item.id)
+            if (editor == null || !editor.isEnabled) {
+                waiting.putBundle(key, entry)
+                continue
+            }
+            val text = editor.text
+            if (entry.getString("text") != text.toString()) continue
+            if (entry.getBoolean("focused") && editor.requestFocus() && entry.getBoolean("ime")) {
+                restoreKeyboard = editor
+                editor.post { if (restoreKeyboard === editor) showRestoredKeyboard() }
+            }
+            val start = entry.getInt("start", -1)
+            val end = entry.getInt("end", -1)
+            if (start in 0..text.length && end in 0..text.length) editor.setSelection(start, end)
+        }
+        pendingEditors = if (waiting.isEmpty) null else Bundle(saved).apply { putBundle("fields", waiting) }
+    }
+
+    @Keep
+    private fun dispatch(id: String, value: String) {
+        if (started && !closed && !updating && !showingAbout && sheet == null) {
+            restoreKeyboard = null
+            // Fresh input takes precedence over a deferred selection from before stop.
+            pendingEditors = null
+            onAction(id, value)
+        }
+    }
+
+    private fun release() {
+        pinnedToolbar.clear()
+        recordingRows.clear()
+        pendingEditors = snapshotEditors()
+        restoreKeyboard = null
+        dismissConfirmation()
+        incidentFrame?.let(NativeIncidentGestures::clear)
+        incidentFrame = null
+        blobBinding.unmount()
+        feedback.bind(null, route, dark)
+        if (handle != 0L) nativeClose(handle)
+        handle = 0
+        scroll?.let { viewport ->
+            scrollPosition = viewport.scrollY
+            viewport.removeOnLayoutChangeListener(resized)
+            host.removeView(viewport)
+        }
+        scroll = null
+        contentHost = null
+        fieldsHost = null
+        surface = null
+        lastWidth = -1
+    }
+
+    override fun close() {
+        checkMain()
+        if (closed) return
+        release()
+        closed = true
+        activity.savedStateRegistry.unregisterSavedStateProvider(EDITOR_STATE)
+        pendingEditors = null
+        activity.savedStateRegistry.unregisterSavedStateProvider(NativeAboutBackdrop.KEY)
+        host.removeOnLayoutChangeListener(resized)
+        packet = null
+        items = emptyList()
+    }
+
+    private external fun nativeOpen(host: FrameLayout, backdrop: FrameLayout, fields: FrameLayout, loader: ClassLoader): Long
+    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float): IntArray
+    private external fun nativeClose(handle: Long)
+
+    private companion object {
+        const val EDITOR_STATE = "reverb.native.window.editors"
+        fun checkMain() = check(Looper.myLooper() === Looper.getMainLooper()) { "NativeReverbWindow requires the main thread" }
+    }
+}

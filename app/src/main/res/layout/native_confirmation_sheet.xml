@@ -1,0 +1,22 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:background="@drawable/native_confirmation_surface" android:clipToOutline="true">
+    <LinearLayout android:orientation="vertical" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:paddingLeft="24dp" android:paddingRight="24dp"
+        android:paddingBottom="0dp">
+        <FrameLayout android:id="@+id/confirm_handle" android:layout_width="48dp" android:layout_height="48dp"
+            android:layout_gravity="center_horizontal" android:contentDescription="@string/close"
+            android:focusable="true" android:clickable="true">
+            <View android:layout_width="32dp" android:layout_height="2dp" android:layout_gravity="center"
+                android:background="@drawable/native_about_handle" android:importantForAccessibility="no"/>
+        </FrameLayout>
+        <TextView android:id="@+id/confirm_title" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="22sp" android:accessibilityHeading="true"
+            android:textColor="?android:attr/textColorPrimary"/>
+        <TextView android:id="@+id/confirm_message" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="12dp" android:textSize="14sp"
+            android:textColor="?android:attr/textColorSecondary"/>
+        <FrameLayout android:id="@+id/confirm_actions" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="6dp"/>
+    </LinearLayout>
+</ScrollView>

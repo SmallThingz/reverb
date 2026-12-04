@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only
+     Reverb's ExportRange mark, from AppIcons.kt at Reverb 142bae7419055ffc219f0336822dc866c1435549. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:pathData="M5,5V19 M19,5V19 M8.5,8H15.5 M12,11V17 M9.25,14.5L12,17.25L14.75,14.5"
+        android:strokeColor="@android:color/white" android:strokeWidth="2.2"
+        android:strokeLineCap="round" android:strokeLineJoin="round" />
+</vector>

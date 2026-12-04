@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 
 private const val TRIM_TAG = "RecordingTrim"
 
+internal fun canEnterInlineTrim(durationMillis: Int): Boolean = durationMillis > 0
+
 internal fun recordingHasStableTrimIdentity(recording: RecordingEntity): Boolean =
     recording.fileIdentity.isNotBlank()
 

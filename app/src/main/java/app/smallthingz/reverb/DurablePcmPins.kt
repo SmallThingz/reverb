@@ -4,7 +4,6 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
-import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import java.io.File
 import java.io.FileDescriptor

@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.util.closePreservingPrimaryFailure
-
 import java.io.Closeable
 
 internal inline fun <Owner : Closeable, Child> openChildOrCloseOwner(

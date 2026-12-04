@@ -15,3 +15,5 @@ if(CMAKE_ANDROID_NDK AND IS_DIRECTORY "${CMAKE_ANDROID_NDK}")
 endif()
 target_link_options(reverb_file_move PRIVATE
     "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--no-undefined")
+
+include(native_android.cmake)

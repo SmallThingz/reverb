@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.util.closePreservingPrimaryFailure
-
 import android.database.Cursor
 import android.content.ClipData
 import android.content.ContentUris

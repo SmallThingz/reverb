@@ -22,7 +22,7 @@ class DebugUiInitializer : ContentProvider() {
     private fun unsupported(): Nothing = throw UnsupportedOperationException("Debug UI initializer has no data API")
 }
 
-/** One process-lifetime registry; its Activity and control-leaf references are weak. */
+/** One process-lifetime registry; its Activity and presented page references are weak. */
 internal object DebugUiRuntime {
     private var application: Application? = null
     private var activities: DebugUiActivities? = null

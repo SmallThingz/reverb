@@ -2,6 +2,7 @@
 <resources>
     <color name="reverb_window_light">#FFF6F6F6</color>
     <color name="reverb_window_dark">#FF000000</color>
+    <color name="reverb_brand_outline">#FF262626</color>
     <color name="reverb_brand_background">#FF0E0E0E</color>
     <color name="reverb_brand_main">#FFE6E0E9</color>
     <color name="reverb_brand_accent">#FFD0BCFF</color>
