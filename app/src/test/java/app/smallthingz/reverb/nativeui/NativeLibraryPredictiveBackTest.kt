@@ -320,15 +320,18 @@ class NativeLibraryPredictiveBackTest {
         assertEquals(listOf("home"), routes.snapshot())
     }
 
-    // Exercise MainActivity's registered AndroidX callback and its lifecycle-bound dispatch.
-    // Disable only JNI rendering, leaving route admission, screen ownership and motion live.
+    // Restore Library cold, so its Home destination must come from the Activity's renderer.
     @Config(application = ReverbApplication::class)
     @Test fun activityAdmitsOnlyLibraryOverHomeAndRetiresOpenStreamsOnStop() {
         val app: Application = RuntimeEnvironment.getApplication()
         val prefs = getRecorderPreferences(app)
         val previous = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
+        val oldScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
         try {
             assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
+            setScale.invoke(null, 1f)
             for (parent in listOf("home", "settings")) {
                 val history = if (parent == "home") arrayListOf("home", "library")
                     else arrayListOf("home", parent, "library")
@@ -340,28 +343,73 @@ class NativeLibraryPredictiveBackTest {
                         isAccessible = true
                         get(activity)
                     }
-                    (field("renderer") as NativeReverbWindow).setStarted(false)
-                    (field("insetHost") as NativeWindowInsetsFrame).setMaterialTheme(null)
-                    controller.visible().windowFocusChanged(true)
-                    (field("renderFrame") as Runnable).run()
                     val routes = field("routes") as NativeRouteStack
                     val motion = field("motion") as NativeScreenMotion
+                    val renderer = field("renderer") as NativeReverbWindow
                     val back = activity.onBackPressedDispatcher
+                    val main = shadowOf(Looper.getMainLooper())
+                    val destination = NativeScreenMotion::class.java.getDeclaredField("destination").apply { isAccessible = true }
+                    fun owner() = (field("owners") as Map<*, *>)["library"] as? NativeLibraryScreen
+                    fun state(stage: String): String {
+                        val viewport = renderer.libraryViewport
+                        val picture = destination.get(motion) as? android.graphics.Picture
+                        return "$stage parent=$parent routes=${routes.snapshot()} ownerAllowsBack=${owner()?.previewsRouteBack} " +
+                            "focused=${motion.hasWindowFocus()} library=${viewport?.width}x${viewport?.height} " +
+                            "moving=${motion.moving} destination=${picture?.width}x${picture?.height}"
+                    }
+                    fun await(stage: String, ready: () -> Boolean) {
+                        repeat(90) {
+                            if (ready()) return
+                            main.idleFor(Duration.ofMillis(16))
+                        }
+                        assertTrue(state(stage), ready())
+                    }
+                    fun mount(stage: String): View {
+                        controller.visible()
+                        await("$stage attached window") { motion.isAttachedToWindow }
+                        controller.windowFocusChanged(true)
+                        await("$stage focused Library") {
+                            val viewport = activity.nativeLibraryViewport()
+                            val toolbarBack = viewport?.findViewWithTag<View>("nav:back")
+                            viewport != null && viewport.isAttachedToWindow && viewport.hasWindowFocus() &&
+                                viewport.width > 0 && viewport.height > 0 && toolbarBack != null &&
+                                toolbarBack.isShown && toolbarBack.width > 0 && toolbarBack.height > 0 &&
+                                owner()?.previewsRouteBack == true
+                        }
+                        await("$stage measured Home preview") {
+                            motion.preview("home")?.let {
+                                it.width > 0 && it.height > 0 && it.width == motion.content.width && it.height == motion.content.height
+                            } == true
+                        }
+                        return requireNotNull(activity.nativeLibraryViewport())
+                    }
+                    fun checkAdmission(stage: String) {
+                        val message = state(stage)
+                        val picture = destination.get(motion) as? android.graphics.Picture
+                        assertTrue(message, owner()?.previewsRouteBack == true)
+                        assertEquals(message, parent == "home", motion.moving)
+                        if (parent == "home") {
+                            assertNotNull(message, picture)
+                            assertEquals(message, motion.content.width, requireNotNull(picture).width)
+                            assertEquals(message, motion.content.height, picture.height)
+                        } else assertNull(message, picture)
+                    }
+
+                    val firstViewport = mount("initial")
                     assertEquals(history, routes.snapshot())
                     fun progress(value: Float) = BackEventCompat(0f, 0f, value, BackEventCompat.EDGE_RIGHT)
                     back.dispatchOnBackStarted(progress(0f))
                     back.dispatchOnBackProgressed(progress(.6f))
-                    assertEquals(parent == "home", motion.moving)
+                    checkAdmission("after .6 progress")
                     controller.pause().stop()
                     assertFalse(motion.moving)
+                    assertFalse(firstViewport.isAttachedToWindow)
                     back.dispatchOnBackCancelled()
                     assertEquals(history, routes.snapshot())
                     controller.restart().start().resume()
-                    (field("renderer") as NativeReverbWindow).setStarted(false)
-                    controller.windowFocusChanged(true)
-                    (field("renderFrame") as Runnable).run()
+                    assertNotSame(firstViewport, mount("restart"))
                     back.dispatchOnBackStarted(progress(0f))
-                    assertEquals(parent == "home", motion.moving)
+                    checkAdmission("restarted Back")
                     back.onBackPressed()
                     if (parent == "home") {
                         assertEquals(history, routes.snapshot())
@@ -381,7 +429,9 @@ class NativeLibraryPredictiveBackTest {
                 }
             }
         } finally {
-            assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
+            try { setScale.invoke(null, oldScale) } finally {
+                assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, previous).commit())
+            }
         }
     }
 
