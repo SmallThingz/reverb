@@ -70,6 +70,7 @@ internal class NativeHomeScreen(
     private var exportEpoch = 0L
     private var draft: ExportDraft? = null
     private var lastPage: NativePage? = null
+    private val readouts = NativeHomeReadouts()
 
     private data class DetachedClear(val owner: WeakReference<ReverbService>, val operation: BufferClearStatus)
     private data class Buffer(val seconds: Float, val bytes: Long, val enabled: Boolean, val full: Boolean = false)
@@ -319,12 +320,12 @@ internal class NativeHomeScreen(
     }
     override fun page() = lastPage ?: buildPage().also { lastPage = it }
 
-    private fun readout(s: State?, buffer: Buffer?): Pair<String, String> {
-        val result = captureBufferReadout(s?.retention, buffer?.enabled == false,
-            buffer?.seconds ?: 0f, buffer?.bytes ?: 0, text(R.string.buffer_disabled))
-        return result.primary to result.secondary.orEmpty()
+    override fun themeChanged() {
+        readouts.invalidate()
+        lastPage = null
+        publish()
     }
-    private fun busy() = state?.exporting == true || saveReceiver != null || exportPending || clearStatus != null
+    private fun busy() = saving || saveReceiver != null || exportPending || clearStatus != null
     private fun hasAudio(s: State?, b: Buffer?) =
         s?.retention != null && b?.enabled == true && b.seconds > 0f && !busy()
 
@@ -367,7 +368,6 @@ internal class NativeHomeScreen(
             b?.full == true -> R.string.buffer_filled
             else -> R.string.quick_tile_stopped
         }
-        val (primary, secondary) = readout(s, b)
         val canTap = captureEnabled(s, displayed)
         val hasAudio = hasAudio(s, b)
         return NativePage(text(R.string.app_name), buildList {
@@ -378,8 +378,8 @@ internal class NativeHomeScreen(
             add(NativeItem("home.capture.$suffix", text(status),
                 if (canTap) text(if (recording) R.string.tap_to_pause_buffer else R.string.tap_to_start_buffer) else "",
                 kind = "blob", enabled = canTap, checked = recording))
-            add(NativeItem("home.primary", primary, kind = "text"))
-            add(NativeItem("home.secondary", secondary, kind = "text"))
+            addAll(readouts.items(s?.retention, b?.enabled == false, b?.seconds ?: 0f,
+                b?.bytes ?: 0L, text(R.string.buffer_disabled)))
             add(NativeItem("home.full.$suffix", text(R.string.record_all_memory), enabled = hasAudio))
             add(NativeItem("home.range.$suffix", text(R.string.export_range_title), enabled = hasAudio))
             add(NativeItem("home.clear.$suffix", text(R.string.clear_buffer), enabled = hasAudio && !recording))
@@ -392,7 +392,7 @@ internal class NativeHomeScreen(
                     enabled = operation.phase != BufferClearPhase.CANCELLING))
             } else if (saved != null) {
                 add(NativeItem("home.status", text(R.string.recording_saved), kind = "text"))
-            } else if (s?.exporting == true || saveReceiver != null) {
+            } else if (saving || saveReceiver != null) {
                 add(NativeItem("home.status", text(R.string.saving), kind = "text"))
                 add(NativeItem("export.cancel", text(R.string.common_cancel), enabled = service?.currentExportCancellable() == true))
             }

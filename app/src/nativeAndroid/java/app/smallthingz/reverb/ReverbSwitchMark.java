@@ -2,6 +2,9 @@ package app.smallthingz.reverb;
 
 import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
+import android.graphics.Shader;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
@@ -10,6 +13,8 @@ import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Bundle;
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import android.view.Choreographer;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
@@ -19,14 +24,16 @@ import android.widget.CheckedTextView;
 /** Decorative check mark. The mounted row owns input, focus and the checked state. */
 final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCallback, View.OnAttachStateChangeListener {
     private static final long COLOR_NS = 160_000_000;
-    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint grain = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private Bitmap tile;
     private final Choreographer frames = Choreographer.getInstance();
     private final int[] current = new int[3], from = new int[3], to = new int[3];
     private final ReverbSwitchSpring spring = new ReverbSwitchSpring(0);
     private final RippleDrawable ripple;
     private float density;
     private int width, height, thumb, ink;
-    private boolean rtl, initialized, posted;
+    private boolean rtl, initialized, posted, modelEnabled;
     private double colorTime = COLOR_NS;
     private long lastTime;
 
@@ -39,12 +46,33 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
         return ColorStateList.valueOf(0x1f000000 | (ink & 0xffffff));
     }
 
+    private static boolean enabledForInput(CheckedTextView row) {
+        return row.isEnabled() && row.getCheckMarkDrawable() instanceof ReverbSwitchMark
+                && ((ReverbSwitchMark) row.getCheckMarkDrawable()).modelEnabled;
+    }
+
     private static final View.AccessibilityDelegate SWITCH_ROLE = new View.AccessibilityDelegate() {
         @Override public void onInitializeAccessibilityNodeInfo(View view, AccessibilityNodeInfo info) {
             super.onInitializeAccessibilityNodeInfo(view, info);
             info.setClassName("android.widget.Switch");
             info.setCheckable(true);
-            info.setChecked(((CheckedTextView) view).isChecked());
+            boolean checked = ((CheckedTextView) view).isChecked();
+            info.setChecked(checked);
+            if (!enabledForInput((CheckedTextView) view)) {
+                info.setEnabled(false);
+                info.setClickable(false);
+                info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            }
+            AccessibilityNodeInfoCompat node = AccessibilityNodeInfoCompat.wrap(info);
+            node.setRoleDescription(view.getResources().getString(R.string.switch_role));
+            node.setStateDescription(view.getResources().getString(checked ? R.string.state_on : R.string.state_off));
+        }
+
+        @Override public boolean performAccessibilityAction(View view, int action, Bundle args) {
+            if (action == AccessibilityNodeInfo.ACTION_CLICK && (!view.isAttachedToWindow() || !enabledForInput((CheckedTextView) view))) {
+                return false;
+            }
+            return super.performAccessibilityAction(view, action, args);
         }
 
         @Override public void onInitializeAccessibilityEvent(View view, AccessibilityEvent event) {
@@ -54,8 +82,8 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
         }
     };
 
-    static void bind(CheckedTextView row, float density, boolean checked, int track, int thumb,
-                     int border, int ink) {
+    static void bind(CheckedTextView row, float density, boolean checked, boolean enabled, int track, int thumb,
+                     int border, int ink, Bitmap tile, int grainAlpha) {
         Drawable installed = row.getCheckMarkDrawable();
         ReverbSwitchMark mark;
         if (installed instanceof ReverbSwitchMark) {
@@ -67,6 +95,16 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
             row.setBackground(mark.ripple);
             row.setAccessibilityDelegate(SWITCH_ROLE);
             row.addOnAttachStateChangeListener(mark);
+        }
+        if (mark.tile != tile) {
+            mark.tile = tile;
+            mark.grain.setShader(new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+        }
+        mark.grain.setAlpha(grainAlpha);
+        mark.modelEnabled = enabled;
+        if (!mark.modelEnabled) {
+            row.cancelPendingInputEvents();
+            row.setPressed(false);
         }
         boolean resized = mark.density != density;
         mark.update(row, density, checked, track, thumb, border, ink);
@@ -150,7 +188,11 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
     boolean hasPendingFrame() { return posted; }
     int thumbDiameter() { return thumb; }
 
-    @Override public void onViewDetachedFromWindow(View view) { finish(); }
+    @Override public void onViewDetachedFromWindow(View view) {
+        view.cancelPendingInputEvents();
+        view.setPressed(false);
+        finish();
+    }
     @Override public void onViewAttachedToWindow(View view) {}
     @Override public boolean onLayoutDirectionChanged(int direction) {
         rtl = direction == View.LAYOUT_DIRECTION_RTL;
@@ -161,22 +203,33 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
     @Override public int getIntrinsicHeight() { return height; }
     @Override public void draw(Canvas canvas) {
         Rect bounds = getBounds();
-        float x = bounds.left, y = bounds.top;
-        paint.setColor(current[0]);
-        canvas.drawRoundRect(x, y, x + width, y + height, height / 2f, height / 2f, paint);
-        float stroke = Math.min(density, height / 2f), inset = stroke / 2;
-        if ((current[2] >>> 24) != 0) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(stroke);
-            paint.setColor(current[2]);
-            canvas.drawRoundRect(x + inset, y + inset, x + width - inset, y + height - inset,
-                    height / 2f - inset, height / 2f - inset, paint);
-            paint.setStyle(Paint.Style.FILL);
+        int save = canvas.save();
+        try {
+            canvas.translate(bounds.left, bounds.top);
+            float radius = height / 2f;
+            paint.setColor(current[0]);
+            canvas.drawRoundRect(0, 0, width, height, radius, radius, paint);
+            canvas.drawRoundRect(0, 0, width, height, radius, radius, grain);
+
+            int left = ReverbSwitchSpring.thumbLeft(width - thumb, spring.position, rtl);
+            int top = Math.round((height - thumb) / 2f);
+            float r = thumb / 2f;
+            paint.setColor(current[1]);
+            canvas.drawRoundRect(left, top, left + thumb, top + thumb, r, r, paint);
+            canvas.drawRoundRect(left, top, left + thumb, top + thumb, r, r, grain);
+
+            if ((current[2] >>> 24) != 0) {
+                float stroke = Math.min(density, radius), inset = stroke / 2;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(stroke);
+                paint.setColor(current[2]);
+                canvas.drawRoundRect(inset, inset, width - inset, height - inset,
+                        radius - inset, radius - inset, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
+        } finally {
+            canvas.restoreToCount(save);
         }
-        paint.setColor(current[1]);
-        int left = ReverbSwitchSpring.thumbLeft(width - thumb, spring.position, rtl);
-        canvas.drawCircle(x + left + thumb / 2f, y + Math.round((height - thumb) / 2f) + thumb / 2f,
-                thumb / 2f, paint);
     }
     @Override public void setAlpha(int alpha) {}
     @Override public void setColorFilter(ColorFilter filter) {}

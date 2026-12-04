@@ -2,273 +2,171 @@ package app.smallthingz.reverb
 
 import android.app.Activity
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Rect
+import android.graphics.Paint
+import android.graphics.BitmapShader
+import android.graphics.Shader
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.CheckedTextView
 import android.widget.FrameLayout
-import android.widget.Button
-import android.widget.TextView
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import smallthingz.ui.components.NativeMaterialSwitchPalette
-import smallthingz.ui.components.NativeMaterialSwitchView
-import smallthingz.ui.components.NativeToggleRow
-import smallthingz.ui.text.view.NativePlainTextViewGeometry
-import smallthingz.ui.text.view.NativeTextSemanticsClip
-import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
+import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "fr")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeToggleRowTest {
-    private val palette = NativeMaterialSwitchPalette(Color.WHITE, Color.BLACK, Color.BLUE,
-        Color.WHITE, Color.GRAY, Color.LTGRAY)
+    private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+    private val parent = FrameLayout(activity)
+    private val row = CheckedTextView(activity)
+    private val tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(0x11000000)
+    }
+    private val changes = mutableListOf<Boolean>()
+
+    init {
+        activity.setContentView(parent)
+        parent.addView(row, FrameLayout.LayoutParams(360, 64))
+        row.isFocusable = true
+        row.setOnClickListener { changes += !row.isChecked }
+        bind(false)
+        layout()
+    }
+
+    private fun layout() {
+        val decor = activity.window.decorView
+        decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+        decor.layout(0, 0, 360, 800)
+    }
+
+    // native-ui owns these CheckedTextView properties before the Reverb appearance bind.
+    private fun bind(checked: Boolean, enabled: Boolean = true, density: Float = 1f,
+                     track: Int = Color.BLUE, thumb: Int = Color.WHITE, grainAlpha: Int = 51) {
+        row.isChecked = checked
+        row.isEnabled = enabled
+        row.isSelected = checked
+        ReverbSwitchMark.bind(row, density, checked, enabled, track, thumb, Color.GRAY, Color.BLACK, tile, grainAlpha)
+    }
+
+    private val mark get() = row.checkMarkDrawable as ReverbSwitchMark
+    private fun key(action: Int) = row.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER))
+    private fun touch(action: Int) {
+        val event = MotionEvent.obtain(1L, 2L, action, 16f, 16f, 0)
+        try { row.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+    private fun activate() = row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
 
     @Test
-    @Config(qualifiers = "fr")
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun standaloneRowNamesVisibleTextAndLocalizedStateUntilExplicitGeometryOwnsIt() {
-        val owner = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        val activity = owner.get()
-        val root = FrameLayout(activity)
-        activity.setContentView(root)
-        val title = TextView(activity).apply { text = "Mode automatique" }
-        val summary = TextView(activity).apply { text = "Permission requise" }
-        val calls = mutableListOf<Boolean>()
-        val row = NativeToggleRow(activity, title, summary, NativeMaterialSwitchView(activity, palette),
-            onChanged = { calls += it })
-        val platformControl = Button(activity).apply { text = "Native visibility control" }
-        root.addView(platformControl, FrameLayout.LayoutParams(-1, -2))
-        root.addView(row, FrameLayout.LayoutParams(-1, -2))
-        var lease: AutoCloseable? = null
-        try {
-            row.bindToggle(true, true, activity.resources.displayMetrics.density, Color.BLACK, palette)
-            root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
-            root.layout(0, 0, 360, 800)
-            val originalPlatformBounds = Rect()
-            val originalRowBounds = Rect()
-            val decor = activity.window.decorView
-            println("TOGGLE_ORIGINAL_VIEWPORT decor=${decor.width}x${decor.height} " +
-                "platformVisible=${platformControl.getGlobalVisibleRect(originalPlatformBounds)} " +
-                "rowVisible=${row.getGlobalVisibleRect(originalRowBounds)}")
-            platformControl.layoutParams = FrameLayout.LayoutParams(row.width, row.height)
-            decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
-            decor.layout(0, 0, 360, 800)
-            assertTrue("real window decor has a viewport", decor.width > 0 && decor.height > 0)
-            val platformBounds = Rect()
-            val rowBounds = Rect()
-            assertTrue("ordinary native Button must be visible through real ancestors", platformControl.getGlobalVisibleRect(platformBounds))
-            assertFalse(platformBounds.isEmpty)
-            assertEquals("ordinary native Button has an admitted visible window", View.VISIBLE, platformControl.windowVisibility)
-            assertTrue("toggle must be visible through the same real ancestors", row.getGlobalVisibleRect(rowBounds))
-            assertFalse(rowBounds.isEmpty)
-            assertEquals(View.VISIBLE, row.windowVisibility)
-            val initial = requireNotNull(row.createAccessibilityNodeInfo())
-            assertTrue(initial.isVisibleToUser)
-            assertTrue(initial.isCheckable)
-            assertTrue(initial.isChecked)
-            assertEquals("Changer", androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(initial).roleDescription.toString())
-            assertEquals("Mode automatique\nPermission requise", initial.contentDescription.toString())
-            assertEquals("Activ\u00e9", initial.stateDescription.toString())
-            assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            assertEquals(listOf(false), calls)
-            val standaloneChildren = arrayListOf<View>()
-            row.addChildrenForAccessibility(standaloneChildren)
-            assertTrue("standalone Switch owns one node without fake children", standaloneChildren.isEmpty())
-            summary.text = "Permission accordee"
-            row.bindToggle(false, true, activity.resources.displayMetrics.density, Color.BLACK, palette)
-            val updated = requireNotNull(row.createAccessibilityNodeInfo())
-            assertFalse(updated.isChecked)
-            assertEquals("D\u00e9sactiv\u00e9", updated.stateDescription.toString())
-            assertEquals("Mode automatique\nPermission accordee", updated.contentDescription.toString())
-            summary.visibility = View.GONE
-            assertEquals("Mode automatique", requireNotNull(row.createAccessibilityNodeInfo()).contentDescription.toString())
-            assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            assertEquals(listOf(false, true), calls)
-
-            lease = row.mergedRowAccessibility.bindGeometry(NativePlainTextViewGeometry(root,
-                NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped })) { true }
-            assertNotNull("first explicit geometry is positively admitted", row.createAccessibilityNodeInfo())
-            lease.close()
-            lease = null
-            assertNull("retired explicit owner must not resurrect standalone semantics", row.createAccessibilityNodeInfo())
-            assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            assertEquals(listOf(false, true), calls)
-        } finally {
-            lease?.close()
-            row.close()
-            owner.pause().stop().destroy()
-        }
+    fun oneVisibleSwitchNodeReadsBoundLabelSummaryStateAndRequestsOppositeValue() {
+        row.text = "Mode automatique\nPermission requise"
+        bind(true)
+        val node = row.createAccessibilityNodeInfo()
+        assertTrue(node.isVisibleToUser)
+        assertEquals("android.widget.Switch", node.className)
+        assertTrue(node.isChecked && node.isCheckable && node.isEnabled)
+        assertEquals(0, node.childCount)
+        assertEquals(row.text.toString(), node.text.toString())
+        assertEquals("Activé", node.stateDescription.toString())
+        assertEquals("Changer", androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(node).roleDescription.toString())
+        assertTrue(activate())
+        assertTrue(row.isChecked)
+        row.text = "Mode automatique"
+        bind(false)
+        val next = row.createAccessibilityNodeInfo()
+        assertEquals("Mode automatique", next.text.toString())
+        assertEquals("Désactivé", next.stateDescription.toString())
+        assertFalse(next.isChecked)
+        assertTrue(activate())
+        assertEquals(listOf(false, true), changes)
     }
 
-    private fun fixture(body: (NativeToggleRow, TextView, TextView, NativeMaterialSwitchView,
-        MutableList<Boolean>, FrameLayout) -> Unit) {
-        val owner = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        val activity = owner.get()
-        val root = FrameLayout(activity)
-        val title = TextView(activity).apply { text = "Automatic start" }
-        val summary = TextView(activity).apply { text = "Permission required" }
-        val visual = NativeMaterialSwitchView(activity, palette)
-        val calls = mutableListOf<Boolean>()
-        val row = NativeToggleRow(activity, title, summary, visual, { root }, { calls += it })
-        activity.setContentView(root)
-        root.addView(row, FrameLayout.LayoutParams(-1, -2))
-        row.bindToggle(false, true, activity.resources.displayMetrics.density, Color.BLACK, palette)
-        val geometry = row.mergedRowAccessibility.bindGeometry(NativePlainTextViewGeometry(root,
-            NativeTextSemanticsClipPolicy { NativeTextSemanticsClip.Unclipped })) { true }
-        root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
-        root.layout(0, 0, 360, 800)
-        try {
-            assertTrue("positive mounted geometry", row.isAttachedToWindow)
-            assertNotNull("positive semantic node", row.createAccessibilityNodeInfo())
-            body(row, title, summary, visual, calls, root)
-        } finally {
-            row.close()
-            geometry.close()
-            owner.pause().stop().destroy()
-        }
-    }
-
-    @Test fun accessibilityHasOneCheckedAuthorityAndReadsCurrentBoundStateAndText() = fixture {
-        row, title, summary, visual, calls, _ ->
-        val children = arrayListOf<View>()
-        row.addChildrenForAccessibility(children)
-        assertEquals(listOf(title, summary, row.mergedRowAccessibility.roleView), children)
-        assertFalse(visual.isClickable)
-        assertFalse(visual.isFocusable)
-        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, visual.importantForAccessibility)
-        val initial = requireNotNull(row.createAccessibilityNodeInfo())
-        assertTrue(initial.isCheckable)
-        assertFalse(initial.isChecked)
-        assertTrue(initial.isEnabled)
-        assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertEquals(listOf(true), calls)
-        assertFalse("controlled state waits for bind", requireNotNull(row.createAccessibilityNodeInfo()).isChecked)
-        summary.text = "Permission granted"
-        row.bindToggle(true, true, row.resources.displayMetrics.density, Color.BLACK, palette)
-        assertTrue(requireNotNull(row.createAccessibilityNodeInfo()).isChecked)
-        children.clear()
-        row.addChildrenForAccessibility(children)
-        assertEquals("Permission granted", (children[1] as TextView).createAccessibilityNodeInfo().text.toString())
-        assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertEquals(listOf(true, false), calls)
-        assertEquals(1, (listOf(row) + children).count { requireNotNull(it.createAccessibilityNodeInfo()).isCheckable })
-    }
-
-    @Test fun disableCancelsHeldKeyAndFreshEnabledInputStillActivatesOnce() = fixture {
-        row, _, _, _, calls, _ ->
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        row.bindToggle(false, false, row.resources.displayMetrics.density, Color.BLACK, palette)
-        row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertFalse(requireNotNull(row.createAccessibilityNodeInfo()).isEnabled)
-        row.bindToggle(false, true, row.resources.displayMetrics.density, Color.BLACK, palette)
-        row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        assertTrue(calls.isEmpty())
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        assertTrue(row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
-        assertEquals(listOf(true), calls)
-    }
-
-    @Test fun equalBindingDoesNotRequestLayoutButDensityCheckedAndTextChangesDo() = fixture {
-        row, _, summary, _, calls, root ->
-        fun layout() {
-            root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
-            root.layout(0, 0, 360, 800)
-            assertFalse(row.isLayoutRequested)
-        }
-        val density = row.resources.displayMetrics.density
-        layout()
-        row.bindToggle(false, true, density, Color.BLACK, palette)
-        assertFalse(row.isLayoutRequested)
-        row.bindToggle(true, true, density, Color.BLACK, palette)
-        assertTrue(row.isLayoutRequested)
-        layout()
-        row.bindToggle(true, true, density * 2, Color.BLACK, palette)
-        assertTrue(row.isLayoutRequested)
-        layout()
-        summary.text = "A different, substantially longer description that wraps onto additional lines"
-        assertTrue(row.isLayoutRequested)
-        assertTrue(calls.isEmpty())
-    }
-
-    @Test fun platformDisableRejectsClickAndAccessibilityUntilReenabled() = fixture {
-        row, _, _, visual, calls, _ ->
-        val originalBounds = Rect(visual.left, visual.top, visual.right, visual.bottom)
-        assertTrue(visual.isEnabled)
-        assertTrue(requireNotNull(row.createAccessibilityNodeInfo()).isEnabled)
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        row.isEnabled = false
-        assertFalse(visual.isEnabled)
-        assertFalse(row.performClick())
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        val disabled = requireNotNull(row.createAccessibilityNodeInfo())
-        assertFalse(disabled.isEnabled)
-        assertFalse(disabled.isChecked)
-        assertFalse(disabled.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
-        assertTrue(calls.isEmpty())
-        row.isEnabled = true
-        assertTrue(visual.isEnabled)
-        assertEquals(originalBounds, Rect(visual.left, visual.top, visual.right, visual.bottom))
-        row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        assertTrue("platform disable retires the held key", calls.isEmpty())
-        assertTrue(requireNotNull(row.createAccessibilityNodeInfo()).isEnabled)
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        assertTrue(row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
-        assertEquals(listOf(true), calls)
-        assertTrue(row.performClick())
-        assertEquals(listOf(true, true), calls)
-        assertTrue(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertEquals(listOf(true, true, true), calls)
-
-        row.bindToggle(true, false, row.resources.displayMetrics.density, Color.BLACK, palette)
-        row.isEnabled = true
-        assertFalse("Platform enable must not override the model for the mark", visual.isEnabled)
-        val modelDisabled = requireNotNull(row.createAccessibilityNodeInfo())
-        assertTrue(modelDisabled.isChecked)
-        assertFalse(modelDisabled.isEnabled)
-        assertFalse(row.performClick())
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-
-        row.close()
-        row.isEnabled = true
-        assertFalse(visual.isEnabled)
-        assertFalse(row.performClick())
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertEquals(listOf(true, true, true), calls)
-    }
-
-    @Test fun pointerCancelAndDetachedKeyCannotDeliverButReattachedFreshKeyCan() = fixture {
-        row, _, _, _, calls, root ->
-        fun touch(action: Int) = MotionEvent.obtain(1, 2, action, row.width / 2f, row.height / 2f, 0).let {
-            try { row.onTouchEvent(it) } finally { it.recycle() }
-        }
-        assertTrue("pointer down admitted before cancellation", touch(MotionEvent.ACTION_DOWN))
+    @Test fun cancelDisableDetachAndReattachAdmitOnlyFreshInput() {
+        touch(MotionEvent.ACTION_DOWN)
         touch(MotionEvent.ACTION_CANCEL)
         touch(MotionEvent.ACTION_UP)
-        assertTrue(calls.isEmpty())
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        root.removeView(row)
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        assertTrue(calls.isEmpty())
-        root.addView(row)
-        assertTrue(row.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-        assertTrue(row.onKeyUp(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
-        assertEquals(listOf(true), calls)
-        row.close()
-        assertFalse(row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        assertEquals(listOf(true), calls)
+        assertTrue(key(KeyEvent.ACTION_DOWN))
+        bind(false, enabled = false)
+        key(KeyEvent.ACTION_UP)
+        assertFalse(activate())
+        row.isEnabled = true
+        val disabled = row.createAccessibilityNodeInfo()
+        assertFalse(disabled.isEnabled)
+        assertFalse(disabled.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+        assertFalse(activate())
+        bind(false)
+        key(KeyEvent.ACTION_UP)
+        assertTrue(key(KeyEvent.ACTION_DOWN))
+        parent.removeView(row)
+        assertFalse(activate())
+        key(KeyEvent.ACTION_UP)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(changes.isEmpty())
+        parent.addView(row)
+        layout()
+        assertTrue(key(KeyEvent.ACTION_DOWN))
+        assertTrue(key(KeyEvent.ACTION_UP))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(true), changes)
+    }
+
+    @Test
+    fun detachSettlesNewPaletteAndReattachKeepsSizedMarkUntilNextBind() {
+        val initial = mark
+        val ripple = row.background
+        bind(false)
+        assertFalse(row.isLayoutRequested)
+        bind(true, track = Color.RED, thumb = Color.YELLOW, grainAlpha = 128)
+        assertTrue(mark.hasPendingFrame())
+        parent.removeView(row)
+        assertFalse(mark.hasPendingFrame())
+        val image = Bitmap.createBitmap(52, 32, Bitmap.Config.ARGB_8888)
+        try {
+            mark.setBounds(0, 0, 52, 32)
+            mark.draw(Canvas(image))
+            val reference = Bitmap.createBitmap(52, 32, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(reference)
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
+                val grain = Paint(fill).apply {
+                    shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+                    alpha = 128
+                }
+                fun rounded(left: Float, top: Float, right: Float, bottom: Float, radius: Float, color: Int) {
+                    fill.color = color
+                    canvas.drawRoundRect(left, top, right, bottom, radius, radius, fill)
+                    canvas.drawRoundRect(left, top, right, bottom, radius, radius, grain)
+                }
+                rounded(0f, 0f, 52f, 32f, 16f, Color.RED)
+                rounded(24f, 4f, 48f, 28f, 12f, Color.YELLOW)
+                // Compare the same local coordinates so dithering has the same phase.
+                assertEquals(reference.getPixel(7, 16), image.getPixel(7, 16))
+                assertEquals(reference.getPixel(36, 16), image.getPixel(36, 16))
+            } finally { reference.recycle() }
+            parent.addView(row)
+            bind(true, track = Color.RED, thumb = Color.YELLOW, grainAlpha = 128)
+            assertFalse(mark.hasPendingFrame())
+            assertSame(initial, mark)
+            assertSame(ripple, row.background)
+            bind(false, density = 2f)
+            assertEquals(104, mark.intrinsicWidth)
+            assertEquals(64, mark.intrinsicHeight)
+            assertEquals(48, mark.thumbDiameter())
+            assertTrue(changes.isEmpty())
+        } finally { image.recycle() }
     }
 }

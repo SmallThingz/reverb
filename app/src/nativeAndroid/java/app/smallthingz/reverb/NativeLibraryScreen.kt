@@ -54,6 +54,8 @@ internal class NativeLibraryScreen(
     private var rows = emptyList<Row>()
     private var byId = emptyMap<String, Row>()
     private var sections = emptyList<LibraryListItem>()
+    private var sectionJobs = emptyList<PendingSave>()
+    private var pendingPercent = emptyMap<String, Int>()
     private val catalogWindow = NativeLibraryWindowState()
     private val requestWindow: (Long, Int, Int) -> Unit = { revision, first, end ->
         if (active && !closed && host.isCurrentRoute && catalogWindow.request(revision, first, end)) {
@@ -266,8 +268,24 @@ internal class NativeLibraryScreen(
         else -> libraryListItemKey(section)
     }
 
-    private fun rebuildSections() {
-        val jobs = DurableSaveJobs.state.value
+    private fun updatePendingPercent(jobs: List<PendingSave>): Boolean {
+        val next = buildMap<String, Int> {
+            for (job in jobs) {
+                if (job.phase == SavePhase.FAILED) continue
+                val sample = job.progress?.takeIf { it.isFinite() && it >= 0f }
+                val prior = pendingPercent[job.id]
+                if (sample != null) put(job.id, maxOf(prior ?: 0, (sample.coerceAtMost(.99f) * 100).toInt()))
+                else if (prior != null) put(job.id, prior)
+            }
+        }
+        if (next == pendingPercent) return false
+        pendingPercent = next
+        return true
+    }
+
+    private fun rebuildSections(jobs: List<PendingSave> = DurableSaveJobs.state.value) {
+        sectionJobs = jobs
+        updatePendingPercent(jobs)
         val outputs = pendingSaveOutputIdentities(jobs)
         val visible = rows.filter { row -> unknownDeletion != null || undo.none { it.key == row.key } }.map(Row::recording)
         val recordings = visible.filterNot { recordingOwnedByPendingSave(it, outputs) }
@@ -393,7 +411,15 @@ internal class NativeLibraryScreen(
             }
             launch { RecordingDeletionConsent.completions.drop(1).collect { refresh() } }
             launch {
-                DurableSaveJobs.state.drop(1).collect { rebuildSections(); changed() }
+                DurableSaveJobs.state.collect { jobs ->
+                    // A percentage changes the pending row caption, not the catalog's slots.
+                    val sameRows = jobs.size == sectionJobs.size && jobs.indices.all { i ->
+                        val job = jobs[i]
+                        sectionJobs[i] === job || sectionJobs[i].copy(progress = job.progress) == job
+                    }
+                    if (!sameRows) { rebuildSections(jobs); changed() }
+                    else if (updatePendingPercent(jobs)) changed()
+                }
             }
             launch { DurableSaveJobs.readiness.drop(1).collect { rebuildSections(); changed() } }
             launch { recordingMutations.activeIds.drop(1).collect { changed() } }
@@ -412,6 +438,7 @@ internal class NativeLibraryScreen(
         cancelOpening()
         viewport.stop()
         active = false
+        pendingPercent = emptyMap()
         focusObserver?.let { observer ->
             (if (observer.isAlive) observer else activity.window.decorView.viewTreeObserver)
                 .removeOnWindowFocusChangeListener(windowFocus)
@@ -703,7 +730,11 @@ internal class NativeLibraryScreen(
                         SavePhase.RECOVERING -> R.string.save_job_recovering
                         SavePhase.FAILED -> R.string.save_job_failed
                     })
-                    text(id, job.displayName, job.error ?: state)
+                    val status = job.error ?: state
+                    val value = pendingPercent[job.id]?.let { percent ->
+                        activity.getString(R.string.save_job_progress, status, percent)
+                    } ?: status
+                    text(id, job.displayName, value)
                 }
                 is LibraryListItem.Recording -> {
                     val item = byId.getValue(entry.recording.id)

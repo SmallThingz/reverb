@@ -59,11 +59,15 @@ internal class NativeCalibrationPressButton(context: Context, private val action
     private var downY = 0f
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var timed = false
+    private var cancelButtonPress = false
+    private var holding = false
 
     init { isAllCaps = false }
 
     fun bind(item: NativeItem) {
         timed = item.value == "timed"
+        holding = item.value == "holding"
+        if (cancelButtonPress && !timed) cancelSample()
         isEnabled = item.enabled
         if (!isEnabled) cancelSample()
         if (text != item.label) text = item.label
@@ -79,16 +83,17 @@ internal class NativeCalibrationPressButton(context: Context, private val action
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            if (timed || !isEnabled) return super.onTouchEvent(event)
+            if (!isEnabled || holding) return true
+            cancelButtonPress = timed
             sampledPointer = event.getPointerId(0)
             startedAt = event.eventTime
             downX = event.x
             downY = event.y
             isPressed = true
-            action("down")
+            if (!cancelButtonPress) action("down")
             return true
         }
-        if (sampledPointer == -1) return if (timed) super.onTouchEvent(event) else true
+        if (sampledPointer == -1) return true
         val dx = event.x - downX
         val dy = event.y - downY
         if (event.actionMasked == MotionEvent.ACTION_CANCEL || event.pointerCount != 1 ||
@@ -98,7 +103,10 @@ internal class NativeCalibrationPressButton(context: Context, private val action
         } else if (event.actionMasked == MotionEvent.ACTION_UP) {
             sampledPointer = -1
             isPressed = false
-            action(if (event.eventTime - startedAt >= ViewConfiguration.getLongPressTimeout()) "release" else "tap")
+            if (cancelButtonPress) {
+                cancelButtonPress = false
+                if (timed) performClick()
+            } else action(if (event.eventTime - startedAt >= ViewConfiguration.getLongPressTimeout()) "release" else "tap")
         }
         return true
     }
@@ -107,7 +115,9 @@ internal class NativeCalibrationPressButton(context: Context, private val action
         if (sampledPointer == -1) return
         sampledPointer = -1
         isPressed = false
-        action("cancel")
+        val ownedStart = !cancelButtonPress
+        cancelButtonPress = false
+        if (ownedStart) action("cancel")
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)

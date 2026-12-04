@@ -15,10 +15,38 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowEnvironment
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NativeOnboardingStartupActivityTest {
+    @Test fun backFromRestoredFinalStepKeepsOnboardingAndItsPreviousStepAcrossRecreation() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        assertTrue(isOnboardingPending(app))
+        ShadowEnvironment.addExternalDir("onboarding-back")
+        var saved = Bundle().apply {
+            putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "settings"))
+            putBundle(NATIVE_SCREEN_STATES, Bundle().apply {
+                putBundle("onboarding", Bundle().apply { putInt("step", 2) })
+            })
+        }
+        for (expected in listOf(1, 0)) {
+            val activity = Robolectric.buildActivity(MainActivity::class.java)
+                .create(saved).start().restoreInstanceState(saved).resume()
+            try {
+                activity.get().onBackPressedDispatcher.onBackPressed()
+                assertFalse(activity.get().isFinishing)
+                saved = Bundle().also { activity.pause().saveInstanceState(it) }
+            } finally {
+                activity.stop().destroy()
+            }
+            assertEquals(listOf("onboarding"), saved.getStringArrayList(NATIVE_ROUTES))
+            val state = requireNotNull(saved.getBundle(NATIVE_SCREEN_STATES)?.getBundle("onboarding"))
+            assertEquals(expected, state.getInt("step", -1))
+            assertTrue(isOnboardingPending(app))
+        }
+    }
+
     @Test fun recreationIgnoresShownPreferenceUntilTheProcessOwnedFinishSettles() = runBlocking {
         val app: Application = RuntimeEnvironment.getApplication()
         val prefs = getRecorderPreferences(app)

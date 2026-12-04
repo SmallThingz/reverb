@@ -23,6 +23,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
     private var restorePosition = false
     private var raw = Bundle()
     private var canonical = Bundle()
+    private var pressedSampleId: Long? = null
     private var selectedPoint = 1
     private var pendingRetentionTarget: ReverbService.BufferSlot? = null
     private val invalidBack = SettingsBackConfirmation()
@@ -238,10 +239,18 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                     value = if (sampling.holding) "holding" else if (sampling.running) "timed" else "idle", kind = "settings-calibration",
                     enabled = allowed || sampling.running)) { event ->
                     when (event) {
-                        "down" -> if (allowed && !sampling.running) o.beginHeldCalibration()
-                        "tap" -> sampling.completeTap()
-                        "release" -> sampling.finishHeld()
-                        "cancel" -> if (sampling.holding) sampling.cancel()
+                        "down" -> pressedSampleId = if (allowed && o.beginHeldCalibration()) sampling.heldSampleId else null
+                        "tap", "release", "cancel" -> {
+                            val owned = pressedSampleId
+                            pressedSampleId = null
+                            if (owned != null && owned == sampling.heldSampleId) {
+                                when (event) {
+                                    "tap" -> sampling.completeTap()
+                                    "release" -> sampling.finishHeld()
+                                    else -> sampling.cancel()
+                                }
+                            }
+                        }
                         "click" -> if (sampling.running) sampling.cancel() else if (allowed) o.beginTimedCalibration()
                     }
                 }

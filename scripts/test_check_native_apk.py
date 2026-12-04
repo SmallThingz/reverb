@@ -261,7 +261,15 @@ class CompiledDexBoundaryTest(unittest.TestCase):
     def test_compiled_jni_owners_and_independently_broken_dex_definitions(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            good = d8_fixture(root / 'good', APP_FIXTURE)
+            static = d8_fixture(root / 'static', APP_FIXTURE)
+            gate.check_dex(static.items(), gate.STATIC_SHIM_CAPTURE)
+            successor_source = APP_FIXTURE.replace(
+                'float d,boolean dark,int a,int b,int c,int e)',
+                'float d,boolean checked,boolean enabled,int a,int b,int c,int e,Bitmap tile,int alpha)')
+            good = d8_fixture(root / 'good', successor_source)
+            for candidate, contract in ((static, 'current'), (good, gate.STATIC_SHIM_CAPTURE)):
+                with self.assertRaisesRegex(ValueError, 'ReverbSwitchMark.*bind'):
+                    gate.check_dex(candidate.items(), contract)
             gate.check_dex(good.items())
             # Mutate one real dexdump declaration at a time; unused methods in
             # another class or correct method references cannot mask a bad definition.
@@ -297,7 +305,7 @@ class CompiledDexBoundaryTest(unittest.TestCase):
             blob = gate.APP + 'nativeui/NativeMeasuredBlob;'
             with self.assertRaisesRegex(ValueError, 'NativeMeasuredBlob.*shape'):
                 gate.check_dex((good | {blob: bad[blob]}).items())
-            captured = good | {blob: bad[blob], gate.WINDOW: bad[gate.WINDOW], gate.RANGE: bad[gate.RANGE]}
+            captured = static | {blob: bad[blob], gate.WINDOW: bad[gate.WINDOW], gate.RANGE: bad[gate.RANGE]}
             del captured[gate.DROPDOWN]
             del captured[gate.SURFACE]
             with self.assertRaisesRegex(ValueError, 'NativeSurfaceMaterial load'):
@@ -549,6 +557,144 @@ class PackageBoundaryTest(unittest.TestCase):
             [{'component': 'renamed artifact', 'file': str(path)}]))
         with self.assertRaisesRegex(ValueError, 'obsolete Kotlin UI class'):
             gate.check_sources(self.root)
+
+
+class DynamicMaterialLinkTest(unittest.TestCase):
+    """Tiny, independently linked host DSOs exercise the real readelf format and DT_NEEDED graph."""
+    renderer = 'libreverb_ui.so'
+    shim = 'libsmallthingz_ui_jni.so'
+    helper = 'libfixture_helper.so'
+    move = 'libreverb_file_move.so'
+    api = ('stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink')
+    material = ('Java_org_smallthingz_ui_NativeSurfaceMaterial_colorNative',
+                'Java_org_smallthingz_ui_NativeSurfaceMaterial_grainNative',
+                'Java_org_smallthingz_ui_NativeSurfaceMaterial_pageInk')
+
+    def link(self, name, source, deps=()):
+        subprocess.run(['cc', '-x', 'c', '-', '-fPIC', '-shared', '-nostdlib', '-o', self.root / name,
+                        '-Wl,-soname,' + name, '-L' + str(self.root), '-Wl,--no-as-needed',
+                        *('-l:' + lib for lib in deps)], input=source, text=True, check=True)
+
+    def api_source(self, names):
+        return ''.join(f'int {name}(void) {{ return 42; }}\n' for name in names)
+
+    def shim_source(self, imports):
+        return (''.join(f'extern int {name}(void);\n' for name in imports)
+                + ''.join(f'int {export}(void) {{ return {func}(); }}\n' if func in imports
+                          else f'int {export}(void) {{ return 0; }}\n'
+                          for export, func in zip(self.material, self.api)))
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.link(self.renderer, self.api_source(self.api))
+        self.link(self.shim, self.shim_source(self.api), (self.renderer,))
+        self.link(self.move, 'void move_fixture(void) {}')
+        self.link(self.helper, 'void helper(void) {}')
+
+    def reports(self):
+        return {p.name: gate.run('readelf', '--wide', '--dynamic', '--dyn-syms', p)
+                for p in self.root.glob('*.so')}
+
+    def test_actual_linked_pair_and_missing_definitions_or_imports(self):
+        gate.check_surface_linkage('fixture', self.reports())
+        for name in self.api:
+            others = [symbol for symbol in self.api if symbol != name]
+            self.link(self.renderer, self.api_source(others))
+            with self.subTest(missing_def=name), self.assertRaisesRegex(ValueError, 'missing material definitions'):
+                gate.check_surface_linkage('fixture', self.reports())
+            self.link(self.renderer, self.api_source(self.api))
+            self.link(self.shim, self.shim_source(others), (self.renderer,))
+            with self.subTest(missing_import=name), self.assertRaisesRegex(ValueError, 'missing material imports'):
+                gate.check_surface_linkage('fixture', self.reports())
+            self.link(self.shim, self.shim_source(self.api), (self.renderer,))
+
+    def test_wrong_owner_duplicate_definitions_and_extra_export(self):
+        for lib, symbol in [(self.helper, self.api[0]), (self.move, self.material[1]), (self.shim, self.api[2])]:
+            with self.subTest(library=lib):
+                reports = self.reports()
+                source = self.shim_source(self.api) if lib == self.shim else ''
+                self.link(lib, source + self.api_source([symbol]), (self.renderer,))
+                with self.assertRaisesRegex(ValueError, 'must be defined solely'):
+                    gate.check_surface_linkage('fixture', reports | {lib: self.reports()[lib]})
+                if lib == self.shim:
+                    self.link(lib, self.shim_source(self.api), (self.renderer,))
+                else:
+                    self.link(lib, '')
+        self.link(self.renderer, self.api_source(self.api + ('stui_v1_extra',)))
+        with self.assertRaisesRegex(ValueError, 'unexpected export stui_v1_extra'):
+            gate.check_surface_linkage('fixture', self.reports())
+
+    def test_only_definition_in_helper_does_not_supply_renderer_contract(self):
+        symbol = self.api[1]
+        self.link(self.helper, self.api_source([symbol]))
+        self.link(self.renderer, self.api_source([name for name in self.api if name != symbol]), (self.helper,))
+        self.link(self.shim, self.shim_source(self.api), (self.renderer, self.helper))
+        with self.assertRaisesRegex(ValueError, 'missing material definitions|must be defined solely'):
+            gate.check_surface_linkage('fixture', self.reports())
+
+    def test_weak_definition_and_weak_undefined_are_not_the_contract(self):
+        symbol = self.api[0]
+        self.link(self.renderer, self.api_source(self.api).replace('int ' + symbol, '__attribute__((weak)) int ' + symbol))
+        with self.assertRaisesRegex(ValueError, 'invalid export ' + symbol):
+            gate.check_surface_linkage('fixture', self.reports())
+        self.link(self.renderer, self.api_source(self.api))
+        self.link(self.shim, self.shim_source(self.api).replace('extern int ' + symbol, 'extern __attribute__((weak)) int ' + symbol),
+                  (self.renderer,))
+        with self.assertRaisesRegex(ValueError, 'incompatible import ' + symbol):
+            gate.check_surface_linkage('fixture', self.reports())
+
+    def test_missing_needed_direct_and_transitive_reverse_edges(self):
+        self.link(self.shim, self.shim_source(self.api))
+        with self.assertRaisesRegex(ValueError, 'missing DT_NEEDED'):
+            gate.check_surface_linkage('fixture', self.reports())
+        self.link(self.shim, self.shim_source(self.api), (self.renderer,))
+        self.link(self.helper, 'void helper(void) {}', (self.shim,))
+        for dependency in (self.shim, self.helper):
+            self.link(self.renderer, self.api_source(self.api), (dependency,))
+            with self.subTest(reverse=dependency), self.assertRaisesRegex(ValueError, 'dependency cycle'):
+                gate.check_surface_linkage('fixture', self.reports())
+
+    def test_apk_checks_auxiliary_dso_and_requires_its_paired_bytes(self):
+        # Isolate APK inventory/graph handling from the independently tested Android
+        # entry points. All library bytes, headers and dynamic linker data here are real.
+        abi = 'x86_64'
+        if self.root.joinpath(self.renderer).read_bytes()[18:20] != b'\x3e\x00':
+            self.skipTest('host fixture APK uses x86_64 ELF')
+        paired = self.root / 'paired'
+        refs = paired / abi
+        refs.mkdir(parents=True)
+        apk = self.root / 'fixture.apk'
+
+        def pack():
+            with ZipFile(apk, 'w') as out:
+                out.writestr('classes.dex', b'fixture')
+                for path in self.root.glob('*.so'):
+                    out.writestr('lib/' + abi + '/' + path.name, path.read_bytes())
+                    (refs / path.name).write_bytes(path.read_bytes())
+
+        pack()
+        with (patch.dict(gate.ABIS, {abi: (2, 62)}, clear=True),
+              patch.object(gate, 'check_manifest'), patch.object(gate, 'check_library'), patch.object(gate, 'check_dex')):
+            def check(ref=paired, contract='current'):
+                gate.check_apk(apk, 'true', 'unused', ref, contract)
+            check()
+            with self.assertRaisesRegex(ValueError, 'requires --reference-libs'):
+                check(None)
+            (refs / self.helper).unlink()
+            with self.assertRaisesRegex(ValueError, 'missing reference library'):
+                check()
+            (refs / self.helper).write_bytes(b'other output')
+            with self.assertRaisesRegex(ValueError, 'differs from the trusted native build'):
+                check()
+            self.link(self.helper, self.api_source([self.api[1]]))
+            pack()
+            with self.assertRaisesRegex(ValueError, 'libfixture_helper.*must be defined solely'):
+                check()
+            # Captured APKs keep their historical rules, including optional references.
+            check(None, gate.STATIC_SHIM_CAPTURE)
+            check(None, gate.CAPTURE)
 
 
 class OfficialRunnerTest(unittest.TestCase):

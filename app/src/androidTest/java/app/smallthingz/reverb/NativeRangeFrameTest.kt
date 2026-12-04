@@ -21,7 +21,7 @@ class NativeRangeFrameTest {
     @Test
     fun sixtyTransportFramesReuseTheBodyAndMatchComposition() = runOnDeviceMain {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val view = NativeLibraryRangeView(context) { _, _ -> }
+        val view = NativeLibraryRangeView(context, { _, _ -> }, {}, {})
         val baseline = NativeLibraryRaster.create()
         try {
             val w = 640

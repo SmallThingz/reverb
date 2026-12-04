@@ -15,7 +15,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** A single owner for the samples, selected interval and transport cursor. */
-internal class NativeLibraryRangeView(context: Context, private val select: (Float, Float) -> Unit) : View(context), AutoCloseable {
+internal class NativeLibraryRangeView(
+    context: Context,
+    private val beginGesture: (Float, Int) -> Unit,
+    private val cancelGesture: () -> Unit,
+    private val finishGesture: (Float) -> Unit,
+) : View(context), AutoCloseable {
     private val handle = run {
         ReverbAndroidRuntime.ensureLoaded()
         NativeLibraryRaster.create()
@@ -38,7 +43,6 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var identity: Any? = null
     private var transport = 0L
-    private var downAt = 0f
 
     init {
         contentDescription = context.getString(R.string.range_export_duration)
@@ -108,6 +112,7 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     }
 
     private fun retireBody() {
+        cancelGesture()
         bitmap = null
         bodyDirty = true
         if (!closed && !samplesRetired && lastDetail != null) {
@@ -165,15 +170,18 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!isEnabled || closed || width <= 0) return false
+        if (!isEnabled || closed || width <= 0) {
+            cancelGesture()
+            return false
+        }
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> downAt = event.x
+            MotionEvent.ACTION_DOWN -> beginGesture((event.x / width).coerceIn(0f, 1f), width)
             MotionEvent.ACTION_UP -> {
                 performClick()
                 // Commit on release. A scrolling parent can cancel without changing playback.
-                select((event.x / width).coerceIn(0f, 1f), (downAt / width).coerceIn(0f, 1f))
+                finishGesture((event.x / width).coerceIn(0f, 1f))
             }
-            MotionEvent.ACTION_CANCEL -> return true
+            MotionEvent.ACTION_CANCEL -> cancelGesture()
         }
         return true
     }
@@ -183,6 +191,7 @@ internal class NativeLibraryRangeView(context: Context, private val select: (Flo
     override fun close() {
         if (closed) return
         closed = true
+        cancelGesture()
         NativeLibraryRaster.release(handle)
         lastCoarse = null
         lastDetail = null

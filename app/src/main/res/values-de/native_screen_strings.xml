@@ -6,4 +6,6 @@
   <string name="native_theme_system">System</string>
   <string name="native_theme_title">Design</string>
   <string name="state_off">"Aus"</string>
+  <string name="state_on">"An"</string>
+  <string name="switch_role">"Wechseln"</string>
 </resources>

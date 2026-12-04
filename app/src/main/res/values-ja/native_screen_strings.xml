@@ -6,4 +6,6 @@
   <string name="native_theme_system">システム</string>
   <string name="native_theme_title">テーマ</string>
   <string name="state_off">"OFF"</string>
+  <string name="state_on">"ON"</string>
+  <string name="switch_role">"切り替える"</string>
 </resources>

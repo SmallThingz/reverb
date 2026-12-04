@@ -6,4 +6,6 @@
   <string name="native_theme_system">Sistema</string>
   <string name="native_theme_title">Tema</string>
   <string name="state_off">"Desactivado"</string>
+  <string name="state_on">"Activado"</string>
+  <string name="switch_role">"Interruptor"</string>
 </resources>

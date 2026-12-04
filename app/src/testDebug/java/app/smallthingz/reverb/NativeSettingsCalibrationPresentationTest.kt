@@ -80,16 +80,7 @@ class NativeSettingsCalibrationPresentationTest {
         val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
         view.bind(item, false)
         view.layout(0, 0, 360, 245)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val density = context.resources.displayMetrics.density
-        fun textHeight(sp: Float): Float {
-            paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, context.resources.displayMetrics)
-            return paint.fontMetrics.let { it.bottom - it.top }
-        }
-        val header = textHeight(12f)
-        val tick = textHeight(11f)
-        val plot = SilenceCurvePlot(paint.measureText("-96") + 8*density, header + 8*density + tick/2,
-            360 - 16*density, 245 - tick - 8*density)
+        val plot = renderedPlot()
         val grab = model.points[1]
         fun drag() {
             touch(view, MotionEvent.ACTION_DOWN, plot.x(grab.hz), plot.y(grab.db))
@@ -111,5 +102,62 @@ class NativeSettingsCalibrationPresentationTest {
         assertEquals(1, commits.size)
         assertNull(model.copy(revision = 10).decodeEdit(commits.single()))
         assertNull(model.decodeEdit("9:0:300:-36"))
+    }
+    private fun renderedPlot(): SilenceCurvePlot {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val density = context.resources.displayMetrics.density
+        fun textHeight(sp: Float): Float {
+            paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, context.resources.displayMetrics)
+            return paint.fontMetrics.let { it.bottom - it.top }
+        }
+        val header = textHeight(12f)
+        val tick = textHeight(11f)
+        return SilenceCurvePlot(paint.measureText("-96") + 8*density, header + 8*density + tick/2,
+            360 - 16*density, 245 - tick - 8*density)
+    }
+
+    @Test fun accessibilityEditTakesOverDragAndLateUpCannotOverwriteIt() {
+        val commits = mutableListOf<String>()
+        val view = NativeSettingsCurve(context) { commits.add(it) }
+        val model = NativeSettingsCurveModel(SilenceGateConfig().points, 2, null, 20000, 7L)
+        val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
+        view.bind(item, false)
+        view.layout(0, 0, 360, 245)
+        val plot = renderedPlot()
+        val grabbed = model.points[1]
+        touch(view, MotionEvent.ACTION_DOWN, plot.x(grabbed.hz), plot.y(grabbed.db))
+        touch(view, MotionEvent.ACTION_MOVE, plot.x(900), plot.y(-20), 20)
+        assertTrue(view.performAccessibilityAction(R.id.silence_curve_higher_frequency_action, null))
+        touch(view, MotionEvent.ACTION_UP, plot.x(900), plot.y(-20), 30)
+        val edit = requireNotNull(model.decodeEdit(commits.single()))
+        assertEquals(1, edit.selected)
+        assertEquals(model.points.toMutableList().apply { set(1, SilencePoint(214, grabbed.db)) }, edit.points)
+    }
+
+    @Test fun cancelAndDisabledRebindDiscardPreviewThenEndpointDragClamps() {
+        val commits = mutableListOf<String>()
+        val view = NativeSettingsCurve(context) { commits.add(it) }
+        val model = NativeSettingsCurveModel(SilenceGateConfig().points, 1, null, 20000, 7L)
+        val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
+        view.bind(item, false)
+        view.layout(0, 0, 360, 245)
+        val plot = renderedPlot()
+        val point = model.points.first()
+        fun dragEndpoint() {
+            touch(view, MotionEvent.ACTION_DOWN, plot.x(point.hz), plot.y(point.db))
+            touch(view, MotionEvent.ACTION_MOVE, plot.right, plot.top - 40, 20)
+        }
+        dragEndpoint()
+        touch(view, MotionEvent.ACTION_CANCEL, plot.right, plot.top, 25)
+        dragEndpoint()
+        view.bind(item.copy(enabled = false), false)
+        view.bind(item, false)
+        touch(view, MotionEvent.ACTION_UP, plot.right, plot.top, 30)
+        assertTrue(commits.isEmpty())
+        dragEndpoint()
+        touch(view, MotionEvent.ACTION_UP, plot.right, plot.top - 40, 30)
+        val edit = requireNotNull(model.decodeEdit(commits.single()))
+        assertEquals(0, edit.selected)
+        assertEquals(model.points.toMutableList().apply { set(0, point.copy(db = 0)) }, edit.points)
     }
 }

@@ -5,4 +5,6 @@
   <string name="native_theme_system">Sistema</string>
   <string name="native_theme_title">Tema</string>
   <string name="state_off">"Desativado"</string>
+  <string name="state_on">"Ativado"</string>
+  <string name="switch_role">"Chave"</string>
 </resources>

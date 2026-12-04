@@ -140,6 +140,7 @@ class MainActivity : ComponentActivity() {
             }
             override fun handleOnBackCancelled() = motion.cancelBack()
             override fun handleOnBackPressed() {
+                if (motion.closingToHome) return
                 if (owner().back()) {
                     motion.cancelBack()
                     requestRender()

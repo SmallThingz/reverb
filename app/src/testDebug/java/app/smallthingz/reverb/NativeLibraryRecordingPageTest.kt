@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.app.Application
 import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
@@ -13,6 +14,9 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+// Catalog fixtures control their own metadata and refresh result. The production
+// Application also hydrates the durable-save journal on a separate thread.
+@Config(application = Application::class)
 @RunWith(RobolectricTestRunner::class)
 class NativeLibraryRecordingPageTest {
     private var restored: Pair<String, Int>? = null
@@ -66,6 +70,31 @@ class NativeLibraryRecordingPageTest {
         }
         seed(dated)
         val sections = buildLibraryListItems(host.activity, dated)
+        assertBoundaryWindows(sections)
+    }
+
+    @Test fun inlineRecoveryAndRetryCountTowardBoundaryIndices() {
+        val dated = records.mapIndexed { i, record ->
+            if (i < 36) record else record.copy(startedAtMillis = record.startedAtMillis + 86_400_000L)
+        }
+        seed(dated)
+        screen.page()
+        failure = IllegalStateException("catalog offline")
+        seed(dated)
+        val prefix = listOf(
+            LibraryListItem.SaveRecoveryStatus("catalog offline", catalog = true),
+            LibraryListItem.RetryFailedSaves,
+        )
+        val slots = checkNotNull(screen.page().libraryWindow).slots
+        assertEquals(prefix.map(::libraryListItemKey), slots.take(2).map { it.id })
+        assertBoundaryWindows(prefix + buildLibraryListItems(host.activity, dated))
+    }
+
+    private fun assertBoundaryWindows(sections: List<LibraryListItem>) {
+        val slots = checkNotNull(screen.page().libraryWindow).slots
+        assertEquals(sections.size, slots.size)
+        val heading = sections[39] as LibraryListItem.Header
+        assertEquals(libraryListItemKey(heading), slots[39].id)
         for (start in listOf(38, 39, 40, 41, 40, 39, 38)) {
             move(start, start + 3)
             val page = screen.page()

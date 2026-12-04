@@ -6,4 +6,6 @@
   <string name="native_theme_system">Системная</string>
   <string name="native_theme_title">Тема</string>
   <string name="state_off">"Отключено"</string>
+  <string name="state_on">"Включено"</string>
+  <string name="switch_role">"Переключатель"</string>
 </resources>

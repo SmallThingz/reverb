@@ -4,4 +4,7 @@
   <string name="native_theme_light">浅色</string>
   <string name="native_theme_system">跟随系统</string>
   <string name="native_theme_title">主题</string>
+  <string name="state_off">"已关闭"</string>
+  <string name="state_on">"已开启"</string>
+  <string name="switch_role">"开关"</string>
 </resources>

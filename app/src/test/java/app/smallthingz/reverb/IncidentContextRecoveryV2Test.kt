@@ -1120,7 +1120,7 @@ class IncidentContextRecoveryV2Test {
                             val state = states.receive()
                             if (state.status == IncidentHistoryLoadStatus.READY && state.history.rows.any {
                                     it.incident.occurredAtMillis == afterMidnight.occurredAtMillis &&
-                                        it.acknowledged == acknowledged
+                                        it.incident.acknowledged == acknowledged
                                 }
                             ) return state.history
                         }

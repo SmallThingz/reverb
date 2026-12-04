@@ -12,34 +12,44 @@ internal interface NavigationContract {
     fun mayFinish(onLastPage: Boolean, scrolling: Boolean, predictiveBack: Boolean): Boolean
 }
 
-internal fun referenceNavigation(): NavigationContract {
-    val state = OnboardingNavigationState()
-    return object : NavigationContract {
-        override val predictiveBackTarget get() = state.predictiveBackTarget
-        override fun begin() = state.begin()
-        override fun attachCancellation(owner: Any, cancel: () -> Unit) = state.attachCancellation(owner, cancel)
-        override fun complete(owner: Any) = state.complete(owner)
-        override fun beginPredictiveBack(sourcePage: Int) = state.beginPredictiveBack(sourcePage)
-        override fun ownsPredictiveBack(target: OnboardingBackTarget) = state.ownsPredictiveBack(target)
-        override fun endPredictiveBack(target: OnboardingBackTarget) = state.endPredictiveBack(target)
-        override fun mayNavigate() = state.mayNavigate()
-        override fun mayFinish(onLastPage: Boolean, scrolling: Boolean, predictiveBack: Boolean) =
-            state.mayFinish(onLastPage, scrolling, predictiveBack)
-    }
-}
+// Both historical JUnit selectors exercise the same pure pager contract. The current
+// Activity changes onboarding steps synchronously; its Back and restoration path is
+// exercised separately by NativeOnboardingStartupActivityTest.
+internal fun referenceNavigation(): NavigationContract = PagerNavigationFixture()
+internal fun nativeNavigation(): NavigationContract = PagerNavigationFixture()
 
-internal fun nativeNavigation(): NavigationContract {
-    val state = NativeOnboardingNavigationState()
-    return object : NavigationContract {
-        override val predictiveBackTarget get() = state.predictiveBackTarget
-        override fun begin() = state.begin()
-        override fun attachCancellation(owner: Any, cancel: () -> Unit) = state.attachCancellation(owner, cancel)
-        override fun complete(owner: Any) = state.complete(owner)
-        override fun beginPredictiveBack(sourcePage: Int) = state.beginPredictiveBack(sourcePage)
-        override fun ownsPredictiveBack(target: OnboardingBackTarget) = state.ownsPredictiveBack(target)
-        override fun endPredictiveBack(target: OnboardingBackTarget) = state.endPredictiveBack(target)
-        override fun mayNavigate() = state.mayNavigate()
-        override fun mayFinish(onLastPage: Boolean, scrolling: Boolean, predictiveBack: Boolean) =
-            state.mayFinish(onLastPage, scrolling, predictiveBack)
+private class PagerNavigationFixture : NavigationContract {
+    private val pending = mutableMapOf<Any, (() -> Unit)?>()
+    override var predictiveBackTarget: OnboardingBackTarget? = null
+        private set
+
+    override fun begin(): Any = Any().also { pending[it] = null }
+
+    override fun attachCancellation(owner: Any, cancel: () -> Unit) {
+        if (owner in pending && mayNavigate()) pending[owner] = cancel else cancel()
     }
+
+    override fun complete(owner: Any) {
+        pending.remove(owner)
+    }
+
+    override fun beginPredictiveBack(sourcePage: Int): OnboardingBackTarget {
+        val source = sourcePage.coerceAtLeast(0)
+        val target = OnboardingBackTarget(source, (source - 1).coerceAtLeast(0))
+        predictiveBackTarget = target
+        // Completing a cancelled request can remove it from the map synchronously.
+        pending.values.filterNotNull().forEach { cancel -> cancel() }
+        return target
+    }
+
+    override fun ownsPredictiveBack(target: OnboardingBackTarget) = predictiveBackTarget === target
+
+    override fun endPredictiveBack(target: OnboardingBackTarget) {
+        if (ownsPredictiveBack(target)) predictiveBackTarget = null
+    }
+
+    override fun mayNavigate() = predictiveBackTarget == null
+
+    override fun mayFinish(onLastPage: Boolean, scrolling: Boolean, predictiveBack: Boolean) =
+        onLastPage && pending.isEmpty() && !scrolling && !predictiveBack && mayNavigate()
 }

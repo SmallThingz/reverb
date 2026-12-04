@@ -32,6 +32,7 @@ internal class SettingsSilenceCalibration(
         private set
     var error: String? = null
         private set
+    internal val heldSampleId: Long? get() = generation.takeIf { running && holding }
     private var generation = 0L
     private var job: Job? = null
     private var activeRequest: SilenceSampleRequest? = null

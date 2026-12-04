@@ -1,127 +1,119 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.geometry.Offset
-import smallthingz.ui.input.pointer.PointerType
-import smallthingz.ui.input.phase.NativeDragPointerChange
-import smallthingz.ui.input.phase.NativeDragPointerEvent
-import smallthingz.ui.input.phase.NativePointerPass
+import android.app.Activity
+import android.app.Application
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import app.smallthingz.reverb.NativeCalibrationPressButton
+import app.smallthingz.reverb.NativeItem
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class SettingsCalibrationGestureTest {
-    @Test fun startsOnDownAndShortReleaseConvertsSameSampleToTimed() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        assertEquals(listOf("down","begin"),fixture.events)
-        val up=fixture.change(100,false,true)
-        fixture.initial(up)
-        assertTrue(up.consumed)
-        assertEquals(listOf("down","begin","tap","up"),fixture.events)
-    }
+    private val events = mutableListOf<String>()
+    private val item = NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration")
+    private val button: NativeCalibrationPressButton = NativeCalibrationPressButton(RuntimeEnvironment.getApplication()) { action ->
+        events += action
+        if (action == "tap") bind("timed")
+    }.apply { layout(0, 0, 300, 100); bind(item) }
 
-    @Test fun longReleaseFinishesHeldWithoutStartingTimedSample() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        fixture.initial(fixture.change(500,false,true))
-        assertEquals(listOf("down","begin","finish","up"),fixture.events)
-    }
+    private fun bind(state: String) { button.bind(item.copy(value = state)) }
 
-    @Test fun parentScrollConsumptionCancelsOnceAndStillConsumesRelease() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        val move=fixture.change(20,true,true,x=12f,previousX=10f)
-        fixture.initial(move)
-        move.consume()
-        fixture.dispatchFinal(move)
-        val up=fixture.change(40,false,true,x=12f,previousX=12f)
-        fixture.initial(up)
-        assertTrue(up.consumed)
-        assertEquals(listOf("down","begin","cancel","up"),fixture.events)
-    }
-
-    @Test fun secondPointerCancelsAndCannotBeginAnotherBeforeAllPointersRelease() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        val first=fixture.change(10,true,true)
-        val second=fixture.change(10,true,false,id=2)
-        fixture.initial(first,second)
-        fixture.initial(fixture.change(20,false,true),fixture.change(20,true,true,id=2))
-        fixture.initial(fixture.change(30,true,false,id=3),fixture.change(30,true,true,id=2))
-        assertEquals(listOf("down","begin","cancel","up"),fixture.events)
-        fixture.initial(fixture.change(40,false,true,id=2),fixture.change(40,false,true,id=3))
-        fixture.initial(fixture.change(50,true,false,id=4))
-        assertEquals(2,fixture.events.count {it=="begin"})
-    }
-
-    @Test fun declinedBeginStillSuppressesButtonClickButDoesNotCancelUnownedSample() {
-        val fixture=Fixture().apply {accepted=false}
-        fixture.initial(fixture.change(0,true,false))
-        val up=fixture.change(100,false,true)
-        fixture.initial(up)
-        assertTrue(up.consumed)
-        assertEquals(listOf("down","begin","up"),fixture.events)
-    }
-
-    @Test fun detachCancellationRetiresOwnedSampleAndPointerStateExactlyOnce() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        fixture.gesture.cancel();fixture.gesture.cancel()
-        assertFalse(fixture.gesture.pointerDown)
-        assertEquals(listOf("down","begin","cancel","up"),fixture.events)
-    }
-
-    @Test fun startReleaseIsConsumedBeforeTimedStatePublishes() {
-        val fixture=Fixture()
-        fixture.initial(fixture.change(0,true,false))
-        val up=fixture.change(100,false,true)
-        fixture.onTap={
-            assertTrue("The newly rendered Cancel button must see an already-consumed UP",up.consumed)
-            fixture.canBegin=false
+    private fun send(action: Int, elapsed: Long = 0, vararg ids: Int) {
+        val pointers = if (ids.isEmpty()) intArrayOf(0) else ids
+        val properties = Array(pointers.size) { i ->
+            MotionEvent.PointerProperties().apply { id = pointers[i]; toolType = MotionEvent.TOOL_TYPE_FINGER }
         }
-        fixture.initial(up)
-        fixture.dispatchFinal(up)
-        assertFalse(fixture.gesture.pointerDown)
-        assertEquals(listOf("down","begin","tap","up"),fixture.events)
+        val coords = Array(pointers.size) { MotionEvent.PointerCoords().apply { x = 20f; y = 20f } }
+        val event = MotionEvent.obtain(100, 100 + elapsed, action, pointers.size, properties,
+            coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        try { assertTrue(button.dispatchTouchEvent(event)) } finally { event.recycle() }
     }
 
-    @Test fun timedRunningLeavesLaterCancelPressUnconsumedWithoutStartingSample() {
-        val fixture=Fixture().apply {canBegin=false}
-        val down=fixture.change(0,true,false)
-        val up=fixture.change(100,false,true)
-        fixture.initial(down);fixture.dispatchFinal(down)
-        fixture.initial(up);fixture.dispatchFinal(up)
-        assertFalse(down.consumed)
-        assertFalse(up.consumed)
-        assertFalse(fixture.gesture.pointerDown)
-        assertTrue(fixture.events.isEmpty())
+
+    @Test fun releaseBoundaryAndSynchronousTimedPublication() {
+        val timeout = ViewConfiguration.getLongPressTimeout().toLong()
+        send(MotionEvent.ACTION_DOWN)
+        bind("holding")
+        send(MotionEvent.ACTION_UP, timeout - 1)
+        assertEquals(listOf("down", "tap"), events)
+        send(MotionEvent.ACTION_DOWN)
+        send(MotionEvent.ACTION_UP, 50)
+        assertEquals(listOf("down", "tap", "click"), events)
+        bind("idle")
+        send(MotionEvent.ACTION_DOWN)
+        bind("holding")
+        send(MotionEvent.ACTION_UP, timeout)
+        assertEquals(listOf("down", "tap", "click", "down", "release"), events)
     }
 
-    @Test fun cancelPressCannotBecomeNewSampleWhenAdmissionReturnsBeforeRelease() {
-        val fixture=Fixture().apply {canBegin=false}
-        fixture.initial(fixture.change(0,true,false))
-        fixture.canBegin=true
-        val up=fixture.change(100,false,true)
-        fixture.initial(up)
-        assertFalse(up.consumed)
-        assertTrue(fixture.events.isEmpty())
-        fixture.initial(fixture.change(200,true,false))
-        assertEquals(listOf("down","begin"),fixture.events)
+    @Test fun parentInterceptionAndFocusLossCancelOnlyOnce() {
+        send(MotionEvent.ACTION_DOWN)
+        send(MotionEvent.ACTION_CANCEL)
+        button.onWindowFocusChanged(false)
+        send(MotionEvent.ACTION_UP)
+        send(MotionEvent.ACTION_DOWN)
+        button.onWindowFocusChanged(false)
+        send(MotionEvent.ACTION_CANCEL)
+        assertEquals(listOf("down", "cancel", "down", "cancel"), events)
     }
 
-    private class Fixture {
-        val events=mutableListOf<String>()
-        var accepted=true
-        var canBegin=true
-        var onTap:()->Unit={}
-        val gesture=SettingsCalibrationGesture({canBegin},{events.add("begin");accepted},
-            {events.add("tap");onTap()},{events.add("finish")},{events.add("cancel")},
-            {events.add(if(it)"down"else"up")},{100},{48},{8f},{500L})
-        fun change(time:Long,pressed:Boolean,previous:Boolean,x:Float=10f,previousX:Float=x,id:Long=1)=
-            NativeDragPointerChange(id,time,Offset(x,10f),Offset(previousX,10f),pressed,previous,
-                PointerType.Touch,Offset(x,10f))
-        fun initial(vararg changes:NativeDragPointerChange)=gesture.dispatch(
-            NativeDragPointerEvent(changes.toList(),Offset.Zero),NativePointerPass.INITIAL)
-        fun dispatchFinal(vararg changes:NativeDragPointerChange)=gesture.dispatch(
-            NativeDragPointerEvent(changes.toList(),Offset.Zero),NativePointerPass.FINAL)
+    @Test fun removingThePressedButtonCancelsOnceAndAllowsFreshInputAfterReattach() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val layer = android.widget.FrameLayout(controller.get())
+            controller.get().setContentView(layer)
+            layer.addView(button)
+            send(MotionEvent.ACTION_DOWN)
+            layer.removeView(button)
+            button.onWindowFocusChanged(false)
+            assertEquals(listOf("down", "cancel"), events)
+            layer.addView(button)
+            button.layout(0, 0, 300, 100)
+            send(MotionEvent.ACTION_DOWN)
+            send(MotionEvent.ACTION_UP, 50)
+            assertEquals(listOf("down", "cancel", "down", "tap"), events)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun extraPointersCannotRestartSampleUntilFreshDown() {
+        send(MotionEvent.ACTION_DOWN)
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 10, 0, 1)
+        send(MotionEvent.ACTION_POINTER_UP, 20, 0, 1)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 30, 1, 2)
+        send(MotionEvent.ACTION_POINTER_UP or second, 40, 1, 2)
+        send(MotionEvent.ACTION_UP, 50, 1)
+        send(MotionEvent.ACTION_DOWN)
+        assertEquals(listOf("down", "cancel", "down"), events)
+    }
+
+    @Test fun timedCancelCannotTakeOwnershipOfNewIdleOrTimedBinding() {
+        bind("timed")
+        send(MotionEvent.ACTION_DOWN)
+        bind("idle")
+        bind("timed")
+        send(MotionEvent.ACTION_UP, 50)
+        assertTrue(events.isEmpty())
+        bind("idle")
+        send(MotionEvent.ACTION_DOWN)
+        assertEquals(listOf("down"), events)
+    }
+
+    @Test fun alreadyHeldSampleIsNeverAcquiredByAnotherPress() {
+        bind("holding")
+        send(MotionEvent.ACTION_DOWN)
+        send(MotionEvent.ACTION_UP, 50)
+        send(MotionEvent.ACTION_CANCEL)
+        assertTrue(events.isEmpty())
     }
 }

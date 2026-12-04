@@ -15,7 +15,15 @@ import android.provider.Settings
 internal fun supportsAllFilesAccess(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
 /** Special access is an app-op, not a runtime-permission callback or a persisted preference. */
-internal fun hasAllFilesAccess(): Boolean = supportsAllFilesAccess() && Environment.isExternalStorageManager()
+internal fun hasAllFilesAccess(): Boolean {
+    if (!supportsAllFilesAccess()) return false
+    return try {
+        Environment.isExternalStorageManager()
+    } catch (_: ArrayIndexOutOfBoundsException) {
+        // Android indexes the first external directory before checking the app-op.
+        false
+    }
+}
 
 /** Some devices expose only the list of apps with special storage access. */
 internal fun openAllFilesAccessReview(context: Context): Boolean {

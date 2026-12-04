@@ -6,4 +6,6 @@
   <string name="native_theme_system">Sistem</string>
   <string name="native_theme_title">Tema</string>
   <string name="state_off">"Kapalı"</string>
+  <string name="state_on">"Açık"</string>
+  <string name="switch_role">"Anahtar"</string>
 </resources>

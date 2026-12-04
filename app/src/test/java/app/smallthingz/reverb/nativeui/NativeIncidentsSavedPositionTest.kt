@@ -1,56 +1,107 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.reverb.NativeIncidentsSavedPosition
-import smallthingz.ui.reverb.ReverbIncidentListPosition
-
+import android.app.Application
+import android.os.Bundle
+import app.smallthingz.reverb.NativeIncidentsOwnerFixture
+import app.smallthingz.reverb.RecordingIncident
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeIncidentsSavedPositionTest {
-    @Test fun unconsumedRestoreSurvivesLoadingAndSaveBeforeFirstLayout() {
-        val restored = ReverbIncidentListPosition(7, 31)
-        val owner = NativeIncidentsSavedPosition(restored)
-        owner.leaveList() // Loading/empty branch does not create a LazyListState.
-        assertEquals(restored, owner.save())
-        assertEquals(restored, owner.enterList())
-        assertEquals(restored, owner.save(ReverbIncidentListPosition(0, 0)))
-        assertNull(owner.enterList()) // Metadata binds must not reapply the saved anchor.
-        owner.placed(ReverbIncidentListPosition(7, 31))
-        assertEquals(ReverbIncidentListPosition(8, 9), owner.save(ReverbIncidentListPosition(8, 9)))
+    private val history = List(12) { RecordingIncident(10_000L + it * 1_000L) }
+    private val restored get() = Bundle().apply { putIntArray("incidents_position", intArrayOf(7, 31)) }
+    private fun NativeIncidentsOwnerFixture.savedPosition() = screen.saveState().getIntArray("incidents_position")
+
+    @Test fun unconsumedRestoreSurvivesLoadingAndSaveBeforeFirstLayout() = NativeIncidentsOwnerFixture().use { f ->
+        val read = CompletableDeferred<Unit>()
+        f.store.pending = read
+        f.store.records = history
+        f.open(restored)
+        assertTrue(f.screen.page().items.any { it.id == "status" })
+        assertTrue(f.placements.isEmpty())
+        assertArrayEquals(intArrayOf(7, 31), f.savedPosition())
+
+        read.complete(Unit)
+        f.idle()
+        f.screen.page()
+        assertEquals(listOf(7 to 31), f.placements)
+        assertArrayEquals(intArrayOf(7, 31), f.savedPosition())
+        f.measured = intArrayOf(7, 31)
+        f.publish(history.map { it.copy(acknowledgedAtMillis = 40_000L) })
+        assertEquals(listOf(7 to 31), f.placements)
+        f.measured = intArrayOf(8, 9)
+        val saved = f.screen.saveState()
+        assertArrayEquals(intArrayOf(8, 9), saved.getIntArray("incidents_position"))
+        assertEquals(f.boundRows[8], saved.getString("incident_anchor"))
     }
 
-    @Test fun emptyOrUnmountRetiresConsumedPositionEvenBeforeFirstPlacement() {
-        val owner = NativeIncidentsSavedPosition(ReverbIncidentListPosition(7, 31))
-        owner.enterList()
-        owner.leaveList()
-        assertNull(owner.save())
-        assertEquals(ReverbIncidentListPosition(0, 0), owner.enterList())
-        assertEquals(ReverbIncidentListPosition(0, 0), owner.save())
+    @Test fun emptyOrUnmountRetiresConsumedPositionEvenBeforeFirstPlacement() = NativeIncidentsOwnerFixture().use { f ->
+        f.store.records = history
+        f.open(restored)
+        assertEquals(listOf(7 to 31), f.placements)
+        f.publish(emptyList())
+        assertTrue(f.screen.page().items.any { it.id == "empty" })
+        assertNull(f.savedPosition())
+        f.publish(history)
+        assertEquals(listOf(7 to 31, 0 to 0), f.placements)
+        assertArrayEquals(intArrayOf(0, 0), f.savedPosition())
     }
 
-    @Test fun shorterRestoredHistoryClampsOnlyForActualPlacement() {
-        val restored = ReverbIncidentListPosition(7, 31)
-        val owner = NativeIncidentsSavedPosition(restored)
-        owner.enterList()
-        assertNull(owner.pendingForPlacement(0))
-        assertEquals(restored, owner.save())
-        assertEquals(ReverbIncidentListPosition(2, 0), owner.pendingForPlacement(3))
-        assertEquals(restored, owner.save()) // A save before completed layout still has source input.
-        owner.placed(ReverbIncidentListPosition(1, 17)) // Short content may back-fill preceding rows.
-        assertEquals(ReverbIncidentListPosition(1, 17), owner.save())
-        assertNull(owner.pendingForPlacement(3))
+    @Test fun shorterRestoredHistoryClampsOnlyForActualPlacement() = NativeIncidentsOwnerFixture().use { f ->
+        f.store.records = emptyList()
+        f.open(restored)
+        assertTrue(f.placements.isEmpty())
+        assertArrayEquals(intArrayOf(7, 31), f.savedPosition())
+        f.publish(history.take(1))
+        assertEquals(3, f.boundRows.size) // Day, group and occurrence.
+        assertEquals(listOf(2 to 0), f.placements)
+        assertArrayEquals(intArrayOf(7, 31), f.savedPosition())
+        f.measured = intArrayOf(1, 17) // Short content backfills the preceding row.
+        assertArrayEquals(intArrayOf(1, 17), f.savedPosition())
+        f.screen.page()
+        assertEquals(listOf(2 to 0), f.placements)
     }
 
-    @Test fun ordinaryReopenDoesNotReuseEarlierLiveAnchor() {
-        val owner = NativeIncidentsSavedPosition()
-        assertNull(owner.save())
-        owner.enterList()
-        owner.placed(ReverbIncidentListPosition(4, 12))
-        assertEquals(ReverbIncidentListPosition(4, 12), owner.save())
-        owner.leaveList()
-        owner.placed(ReverbIncidentListPosition(9, 90)) // Retired layout callback cannot revive it.
-        assertNull(owner.save())
-        assertEquals(ReverbIncidentListPosition(0, 0), owner.enterList())
+    @Test fun ordinaryReopenDoesNotReuseEarlierLiveAnchor() = NativeIncidentsOwnerFixture().use { f ->
+        f.store.records = history + RecordingIncident(90_000_000L)
+        f.open()
+        f.window.settle()
+        assertEquals(listOf(0 to 0), f.placements)
+        f.measured = intArrayOf(4, 12)
+        f.tap("filter.day")
+        assertTrue(f.screen.page().items.any { it.id == "filter.all" })
+        f.measured = intArrayOf(0, 0) // The shorter chooser can have its own physical scroll.
+        assertArrayEquals(intArrayOf(4, 12), f.savedPosition())
+        assertTrue(f.screen.back())
+        f.screen.page()
+        assertEquals(listOf(0 to 0, 4 to 12), f.placements)
+
+        f.measured = intArrayOf(4, 12)
+        f.screen.stop() // Activity background, same route.
+        assertArrayEquals(intArrayOf(4, 12), f.savedPosition())
+        f.screen.start()
+        f.screen.page()
+        assertEquals(listOf(0 to 0, 4 to 12, 4 to 12), f.placements)
+        val retired = f.screen
+        f.leave()
+        f.measured = intArrayOf(9, 90)
+        assertNull(retired.saveState().getIntArray("incidents_position"))
+        f.window.settle()
+        f.open()
+        assertEquals(0 to 0, f.placements.last())
+        assertArrayEquals(intArrayOf(0, 0), f.savedPosition())
     }
 }

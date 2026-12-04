@@ -45,12 +45,49 @@ internal class NativeLibraryRange(
     private var service = RecordingPlayback.state.value
     private val preview = TimelineAudioPreviewController(onTrackReleaseFailure = failed)
     private var closed = false
-    override val view = NativeLibraryRangeView(context) { fraction, down ->
-        val millis = (fraction.toDouble() * duration).roundToInt()
-        if (trimming) {
-            val initial = down * duration
-            boundary(abs(initial - start) <= abs(initial - end), millis)
-        } else seek(millis)
+    private var ordinaryGesture: RecordingScrubAuthority? = null
+    private var activeStart = true
+    private var gestureStart: Boolean? = null
+    override val view = NativeLibraryRangeView(context, ::beginGesture, ::cancelGesture, ::finishGesture)
+
+    private fun beginGesture(fraction: Float, width: Int) {
+        cancelGesture()
+        if (!trimming) {
+            ordinaryGesture = RecordingPlayback.acquireScrub(row)
+            return
+        }
+        if (!prepared) return
+        val down = (duration * fraction).toInt()
+        val threshold = (duration * (24f * context.resources.displayMetrics.density) / width)
+            .roundToInt().coerceAtLeast(1)
+        val fromStart = abs(down - start)
+        val fromEnd = abs(down - end)
+        gestureStart = when {
+            fromStart <= threshold && fromStart <= fromEnd -> true
+            fromEnd <= threshold -> false
+            else -> activeStart
+        }
+    }
+
+    private fun cancelGesture() {
+        ordinaryGesture?.let(RecordingPlayback::finishScrub)
+        ordinaryGesture = null
+        gestureStart = null
+    }
+
+    private fun finishGesture(fraction: Float) {
+        try {
+            if (trimming) {
+                gestureStart?.let { boundary(it, (fraction * duration).toInt()) }
+            } else {
+                val owner = ordinaryGesture ?: return
+                if (RecordingPlayback.isScrubCurrent(row, owner)) {
+                    seek((fraction.toDouble() * duration).roundToInt())
+                }
+            }
+        } finally {
+            cancelGesture()
+        }
     }
 
     init { NativeLibraryRangeSlots.publish(id, view) }
@@ -98,6 +135,8 @@ internal class NativeLibraryRange(
 
     private fun enterTrim(restoredStart: Int, restoredEnd: Int, interactive: Boolean) {
         if (trimming || !canEnterInlineTrim(duration)) return
+        cancelGesture()
+        activeStart = true
         if (interactive) RecordingPlayback.pauseCurrent()
         pendingInterval = restoredStart to restoredEnd
         trimming = true
@@ -108,9 +147,8 @@ internal class NativeLibraryRange(
         preview.prepareRecording(context, row, onPrepared = { actual ->
             if (!closed && trimming) {
                 duration = actual
-                start = restoredStart.coerceIn(0, actual - 1)
-                end = (if (restoredEnd == row.durationMillis.toInt() || restoredEnd <= 0) actual else restoredEnd)
-                    .coerceIn(start + 1, actual)
+                val upper = if (restoredEnd.toLong() == row.durationMillis || restoredEnd <= 0) actual else restoredEnd
+                setBounds(restoredStart, upper)
                 cursor = start
                 pendingInterval = null
                 prepared = true
@@ -125,7 +163,8 @@ internal class NativeLibraryRange(
     fun boundary(isStart: Boolean, millis: Int) {
         if (!prepared || !trimming) return
         stopPreview()
-        if (isStart) start = millis.coerceIn(0, end - 1) else end = millis.coerceIn(start + 1, duration)
+        activeStart = isStart
+        if (isStart) setBounds(millis, end) else setBounds(start, millis)
         cursor = if (isStart) start else end
         stoppedAnchor()
         changed()
@@ -134,11 +173,24 @@ internal class NativeLibraryRange(
     override fun interval(lower: Int, upper: Int) {
         if (!prepared || !trimming || lower < 0 || upper > duration || lower >= upper) return
         stopPreview()
-        start = lower
-        end = upper
-        cursor = cursor.coerceIn(lower, upper)
+        if (lower == start && upper != end) activeStart = false
+        if (upper == end && lower != start) activeStart = true
+        setBounds(lower, upper)
+        cursor = cursor.coerceIn(start, end)
         stoppedAnchor()
         changed()
+    }
+
+    // Keep the active handle at its requested time, pushing its partner when necessary.
+    private fun setBounds(lower: Int, upper: Int) {
+        val gap = minOf(50, duration)
+        if (activeStart) {
+            start = lower.coerceIn(0, duration - gap)
+            end = upper.coerceIn(start + gap, duration)
+        } else {
+            end = upper.coerceIn(gap, duration)
+            start = lower.coerceIn(0, end - gap)
+        }
     }
 
     override fun seek(millis: Int) {
@@ -196,6 +248,7 @@ internal class NativeLibraryRange(
     }
 
     override fun leaveTrim() {
+        cancelGesture()
         stopPreview()
         generation++
         preview.stop()

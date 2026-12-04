@@ -99,7 +99,7 @@ MANAGED = {
         'release': f'({VIEW})V', 'cachedGrain': f'(){BITMAP}', 'publishGrain': f'({BITMAP})V',
         'grainLayer': f'({BITMAP}III){DRAWABLE}',
     },
-    SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'},
+    SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZZIIIILandroid/graphics/Bitmap;I)V'},
     LISTENER: {'<init>': '(J)V', 'onClick': f'({VIEW})V',
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
@@ -115,12 +115,18 @@ FIND_CLASSES = {DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRa
 
 
 CAPTURE = '55e14998'
+STATIC_SHIM_CAPTURE = '65db9dcc'
+SURFACE_C_API = {'stui_v1_inspection_color', 'stui_v1_grain_strip', 'stui_v1_reader_page_ink'}
+SURFACE_JNI_PREFIX = 'Java_org_smallthingz_ui_NativeSurfaceMaterial_'
 BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 
 
 def contract_tables(contract):
     if contract == 'current':
         return EXPORTED, MANAGED
+    captured_managed = MANAGED | {SWITCH: {'bind': '(Landroid/widget/CheckedTextView;FZIIII)V'}}
+    if contract == STATIC_SHIM_CAPTURE:
+        return EXPORTED, captured_managed
     require(contract == CAPTURE, f'unknown JNI contract {contract}')
     # Keep the capture's class set as well as its original method shapes.
     exported = EXPORTED.copy()
@@ -131,7 +137,7 @@ def contract_tables(contract):
     del exported[RANGE]['needsFrameAfterDraw']
     exported[RANGE]['advancing'] = '(JJ)Z'
     window = {'dispatch': f'({STRING}{STRING})V', 'bindRecordingRow': f'({BUTTON}{STRING}Z)V'}
-    return exported, MANAGED | {WINDOW: window}
+    return exported, captured_managed | {WINDOW: window}
 
 
 def lookup_literals(contract='current'):
@@ -355,12 +361,16 @@ def library_owners(library, contract):
     return {SURFACE}
 
 
-def check_library(path, abi, ui=None, contract='current'):
-    data = path.read_bytes()
+def check_elf_header(data, abi, library):
     elf_class, machine = ABIS[abi]
     require(data[:6] == b'\x7fELF' + bytes((elf_class, 1)) and data[16:20] ==
-            b'\x03\x00' + machine.to_bytes(2, 'little'), f'{abi}/{path.name}: wrong ELF type or ABI')
-    symbols = run('readelf', '--wide', '--dyn-syms', path)
+            b'\x03\x00' + machine.to_bytes(2, 'little'), f'{abi}/{library}: wrong ELF type or ABI')
+
+
+def check_library(path, abi, ui=None, contract='current', *, report=None):
+    data = path.read_bytes()
+    check_elf_header(data, abi, path.name)
+    symbols = report if report is not None else run('readelf', '--wide', '--dyn-syms', path)
     defined = set(re.findall(r'\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\w+)$', symbols, re.M))
     exported, _ = contract_tables(contract)
     # Older callers passed the renderer/file-move selector. APK inspection
@@ -379,6 +389,67 @@ def check_library(path, abi, ui=None, contract='current'):
     if library == RENDERER_LIB:
         for literal in sorted(lookup_literals(contract)):
             require(literal.encode() + b'\0' in data, f'{abi}: missing JNI lookup data {literal}')
+
+
+def check_surface_linkage(abi, reports):
+    """Inspect the dynamic linker namespace across every packaged library for one ABI."""
+    functions = SURFACE_C_API
+    jni = {SURFACE_JNI_PREFIX + name for name in EXPORTED[SURFACE]}
+    # readelf --wide --dyn-syms: index, value, size, type, binding, visibility, section, name.
+    row = re.compile(r'^[ \t]*\d+:[ \t]+\S+[ \t]+\S+[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)', re.M)
+    edges = {}
+    aliases = {lib: lib for lib in reports}
+    for lib, report in reports.items():
+        origin = f'{abi}/{lib}'
+        require("Symbol table '.dynsym'" in report and 'Dynamic section at offset' in report,
+                f'{origin}: missing dynamic symbol table or dynamic section')
+        soname = re.search(r'\(SONAME\)[^\n]*\[([^\]]+)\]', report)
+        if soname:
+            name = soname[1]
+            require(aliases.setdefault(name, lib) == lib, f'{origin}: conflicting SONAME {name}')
+        edges[lib] = set(re.findall(r'\(NEEDED\)[^\n]*\[([^\]]+)\]', report))
+        exports = set()
+        imports = set()
+        for kind, binding, visibility, section, symbol in row.findall(report):
+            # Count version aliases as potential competing definitions. The new
+            # anonymous export script supplies the three unversioned functions.
+            base = symbol.partition('@')[0]
+            if not (base.startswith('stui_') or base.startswith(SURFACE_JNI_PREFIX)):
+                continue
+            if section == 'UND':
+                if lib == SURFACE_LIB and base in functions:
+                    require(symbol == base and binding == 'GLOBAL' and visibility == 'DEFAULT'
+                            and kind in ('FUNC', 'NOTYPE'), f'{origin}: incompatible import {symbol}')
+                    imports.add(base)
+                continue
+            if base in functions or base in jni:
+                owner = RENDERER_LIB if base in functions else SURFACE_LIB
+                require(lib == owner, f'{origin}: {symbol} must be defined solely in {owner}')
+                require(symbol == base and kind == 'FUNC' and binding == 'GLOBAL' and visibility == 'DEFAULT'
+                        and section.isdecimal(), f'{origin}: invalid export {symbol}')
+                require(base not in exports, f'{origin}: duplicate definition {symbol}')
+                exports.add(base)
+            elif binding != 'LOCAL' and visibility in ('DEFAULT', 'PROTECTED'):
+                raise ValueError(f'{origin}: unexpected export {symbol}')
+        if lib == RENDERER_LIB:
+            require(exports == functions, f'{origin}: missing material definitions {sorted(functions - exports)}')
+        if lib == SURFACE_LIB:
+            require(exports == jni, f'{origin}: missing material JNI definitions {sorted(jni - exports)}')
+            require(imports == functions, f'{origin}: missing material imports {sorted(functions - imports)}')
+    require(RENDERER_LIB in edges[SURFACE_LIB], f'{abi}/{SURFACE_LIB}: missing DT_NEEDED {RENDERER_LIB}')
+    # A packaged helper can introduce the reverse dependency indirectly.
+    pending = [RENDERER_LIB]
+    seen = set()
+    while pending:
+        lib = pending.pop()
+        if lib in seen:
+            continue
+        require(lib != SURFACE_LIB, f'{abi}: renderer-to-shim dependency cycle')
+        seen.add(lib)
+        for dependency in edges[lib]:
+            name = dependency.rsplit('/', 1)[-1]
+            if name in aliases:
+                pending.append(aliases[name])
 
 
 def check_reference(path, reference_libs, abi):
@@ -402,13 +473,34 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current'):
             required.append(SURFACE_LIB)
         for abi in ABIS:
             for library in required:
-                name = f'lib/{abi}/{library}'
-                require(name in libraries, f'missing {name}')
+                require(f'lib/{abi}/{library}' in libraries, f'missing lib/{abi}/{library}')
+        paired = contract == 'current'
+        if paired:
+            require(reference_libs is not None, 'paired successor requires --reference-libs for every packaged library')
+            require(all(not name.endswith('.so') or name in libraries for name in names),
+                    'shared library outside an ABI directory cannot be paired')
+        reports = {}
+        for abi in ABIS:
+            reports[abi] = {}
+            prefix = f'lib/{abi}/'
+            selected = sorted(name[len(prefix):] for name in libraries if name.startswith(prefix)) if paired else required
+            for library in selected:
                 path = Path(scratch) / library
-                path.write_bytes(archive.read(name))
+                path.write_bytes(archive.read(prefix + library))
                 if reference_libs is not None:
                     check_reference(path, reference_libs, abi)
-                check_library(path, abi, contract=contract)
+                report = None
+                if paired:
+                    report = run('readelf', '--wide', '--dynamic', '--dyn-syms', path)
+                    reports[abi][library] = report
+                if library in required:
+                    check_library(path, abi, contract=contract, report=report)
+                else:
+                    with path.open('rb') as stream:
+                        check_elf_header(stream.read(20), abi, library)
+        if paired:
+            for abi, report in reports.items():
+                check_surface_linkage(abi, report)
         dexes = [n for n in names if re.fullmatch(r'classes(?:[2-9]|[1-9]\d+)?\.dex', n)]
         require('classes.dex' in dexes, 'missing primary DEX')
 
@@ -435,10 +527,10 @@ def main():
     parser.add_argument('--source-only', action='store_true')
     parser.add_argument('--receipts', type=Path, help='qualification runner compiler and dependency receipt directory')
     parser.add_argument('--variant', choices=('debug', 'release'), default='release')
-    parser.add_argument('--jni-contract', choices=('current', CAPTURE), default='current',
+    parser.add_argument('--jni-contract', choices=('current', STATIC_SHIM_CAPTURE, CAPTURE), default='current',
                         help='exact DEX and ELF lookup contract of the candidate (default: current sources)')
     parser.add_argument('--reference-libs', type=Path, metavar='DIR',
-                        help='also compare packaged libraries byte-for-byte to trusted stripped DIR/<abi>/*.so')
+                        help='trusted stripped DIR/<abi>/*.so; required for the paired successor')
     parser.add_argument('--apkanalyzer', default='apkanalyzer')
     parser.add_argument('--dexdump', default='dexdump')
     args = parser.parse_args()

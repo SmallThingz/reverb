@@ -6,4 +6,6 @@
   <string name="native_theme_system">سیستم</string>
   <string name="native_theme_title">پوسته</string>
   <string name="state_off">"خاموش"</string>
+  <string name="state_on">"روشن"</string>
+  <string name="switch_role">"کلید"</string>
 </resources>

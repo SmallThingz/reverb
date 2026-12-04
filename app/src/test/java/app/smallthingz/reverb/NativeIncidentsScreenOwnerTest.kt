@@ -1,258 +1,275 @@
 package app.smallthingz.reverb
 
 import android.app.Application
-import androidx.activity.BackEventCompat
-import androidx.activity.OnBackPressedDispatcher
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
+import android.content.Intent
+import android.os.Bundle
+import android.os.Looper
+import androidx.lifecycle.lifecycleScope
 import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.suspendCancellableCoroutine
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import smallthingz.ui.runtime.MonotonicFrameClock
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
 
-/** Exercises the shipping owner's private motion through renderer/navigation/back seams. */
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
-class NativeIncidentsScreenOwnerTest {
-    @Test fun closeDuringEntryAndReopenDuringExitPreserveTheDeliveredPose() = Fixture().use { f ->
-        assertEquals(Pose(false, 0f), f.renderer.poses.last())
-        f.navigate(true)
-        f.clock.frames(6)
-        val opening = f.renderer.poses.last().progress
-        assertTrue(opening > 0f && opening < 1f)
+/** The route owns its screen; the Activity owns the upstream history and window motion. */
+internal class NativeIncidentsOwnerFixture(
+    val store: Store = Store(),
+    controller: IncidentHistoryController = IncidentHistoryController(store, displayTimeZone = { ZoneOffset.UTC }),
+) : AutoCloseable {
+    val window = NativeMotionHostFixture()
+    val history = NativeIncidentHistory(controller, window.activity.lifecycleScope)
+    private var mounted: NativeIncidentsScreen? = null
+    val screen get() = checkNotNull(mounted)
+    var invalidations = 0
+    var measured: IntArray? = null
+    val placements = mutableListOf<Pair<Int, Int>>()
+    var boundRows = emptyList<String>()
+    private var closed = false
 
-        f.navigate(false)
-        assertEquals(Pose(true, opening), f.renderer.poses.last())
-        f.clock.frames(4)
-        val closing = f.renderer.poses.last().progress
-        assertTrue(closing > 0f && closing < opening)
-        f.navigate(true)
-        assertEquals(Pose(true, closing), f.renderer.poses.last())
-        f.clock.frames(40)
-        assertEquals(Pose(true, 1f), f.renderer.poses.last())
-        f.assertSettled()
-
-        f.navigate(false)
-        f.clock.frames(40)
-        assertEquals(Pose(false, 0f), f.renderer.poses.last())
-        f.assertSettled()
-        // Hidden overlay still has exactly one main-screen history observer.
-        assertEquals(1, f.access.revisions.subscriptionCount.value)
-        f.navigate(true)
-        f.clock.frames(40)
-        assertEquals(Pose(true, 1f), f.renderer.poses.last())
-        f.assertSettled()
-    }
-
-    @Test fun cancelledBackDuringEntryAndInterruptedReturnUseTheActualDeliveredPose() = Fixture().use { f ->
-        f.navigate(true)
-        f.clock.frames(6)
-        val opening = f.renderer.poses.last().progress
-        f.startBack()
-        assertEquals(opening, f.renderer.poses.last().progress, 0f)
-        f.progressBack(0.6f)
-        val dragged = f.renderer.poses.last().progress
-        assertTrue(dragged > 0f && dragged < opening)
-        f.clock.frames(8)
-        assertEquals("Entry must no longer advance behind Back", dragged, f.renderer.poses.last().progress, 0f)
-
-        f.dispatcher.dispatchOnBackCancelled()
-        assertEquals(dragged, f.renderer.poses.last().progress, 0f)
-        f.clock.frames(4)
-        val returning = f.renderer.poses.last().progress
-        assertTrue(returning > dragged && returning < opening)
-        f.startBack()
-        assertEquals("New Back starts at interrupted return", returning, f.renderer.poses.last().progress, 0f)
-        f.progressBack(0.5f)
-        val interrupted = f.renderer.poses.last().progress
-        f.clock.frames(12)
-        assertEquals(interrupted, f.renderer.poses.last().progress, 0f)
-        f.dispatcher.dispatchOnBackCancelled()
-        f.clock.frames(60)
-        assertEquals(Pose(true, 1f), f.renderer.poses.last())
-        assertEquals(0, f.backRequests)
-        f.assertSettled()
-    }
-
-    @Test fun committedBackDeliversOneTerminalNavigationAndAllowsReopening() = Fixture(true).use { f ->
-        f.startBack()
-        f.progressBack(0.4f)
-        f.dispatcher.onBackPressed()
-        assertEquals("Navigation waits for visual completion", 0, f.backRequests)
-        f.clock.frames(40)
-        assertEquals(1, f.backRequests)
-        assertEquals(Pose(false, 0f), f.renderer.poses.last())
-        assertFalse(f.dispatcher.hasEnabledCallbacks())
-        f.assertSettled()
-        f.navigate(true)
-        f.clock.frames(40)
-        assertEquals(Pose(true, 1f), f.renderer.poses.last())
-        assertTrue(f.dispatcher.hasEnabledCallbacks())
-        assertEquals(1, f.backRequests)
-        f.assertSettled()
-    }
-
-    @Test fun closeCancelsReadReturnFramesAndBackRegistrationWithoutLateDelivery() = Fixture(true).use { f ->
-        val pendingRead = CompletableDeferred<IncidentHistoryPresentation>()
-        f.access.pending = pendingRead
-        f.access.revisions.value++
-        assertEquals(1, f.access.activeReads)
-        f.startBack()
-        f.progressBack(0.7f)
-        f.dispatcher.dispatchOnBackCancelled()
-        f.clock.frames(3)
-        assertTrue(f.clock.waiting > 0)
-        val poses = f.renderer.poses.toList()
-        val histories = f.renderer.histories.toList()
-        val alerts = f.alerts.toList()
-        val reads = f.access.reads
-
-        f.owner.close()
-        f.owner.close()
-        assertEquals(0, f.clock.waiting)
-        assertEquals(0, f.access.activeReads)
-        assertEquals(0, f.access.revisions.subscriptionCount.value)
-        assertFalse(f.dispatcher.hasEnabledCallbacks())
-        assertFalse("Owner's child job must retire", f.parent.children.any())
-        assertTrue("Closing the UI must not cancel its parent", f.parent.isActive)
-
-        pendingRead.complete(prepareIncidentHistory(listOf(RecordingIncident(1_000L))))
-        f.access.revisions.value++
-        f.clock.frames(60)
-        f.owner.bindNavigation(true, true)
-        f.owner.requestBack()
-        f.dispatcher.onBackPressed()
-        assertEquals(poses, f.renderer.poses)
-        assertEquals(histories, f.renderer.histories)
-        assertEquals(alerts, f.alerts)
-        assertEquals(reads, f.access.reads)
-        assertEquals(0, f.backRequests)
-        assertEquals(1, f.fallbackRequests)
-    }
-
-    @Test fun retiredRendererLeaseCannotDisconnectReplacementAndClosedControllerCanBeReowned() = Fixture().use { f ->
-        val retired = f.renderer
-        val retiredHistory = retired.histories.toList()
-        val retiredPoses = retired.poses.toList()
-        f.connection.close()
-        val replacement = Renderer()
-        f.owner.connect(replacement).use {
-            f.connection.close() // Stale lease must not detach the replacement renderer.
-            val replacementHistories = replacement.histories.size
-            f.access.revisions.value++
-            assertTrue(replacement.histories.size > replacementHistories)
-            f.navigate(true)
-            f.clock.frames(40)
-            assertEquals(Pose(true, 1f), replacement.poses.last())
-            assertEquals(retiredHistory, retired.histories)
-            assertEquals(retiredPoses, retired.poses)
-            assertEquals(1, f.access.revisions.subscriptionCount.value)
-        }
-        val replacementCount = replacement.poses.size
-        f.navigate(false)
-        f.clock.frames(40)
-        assertEquals(replacementCount, replacement.poses.size)
-        f.owner.close()
-        assertEquals(0, f.access.revisions.subscriptionCount.value)
-
-        // Reuse the real controller: close must release its single-observer admission too.
-        val next = NativeIncidentsScreenOwner(RuntimeEnvironment.getApplication(), f.scope,
-            false, {}, {}, f.owner.history)
-        try {
-            assertEquals(1, f.access.revisions.subscriptionCount.value)
-            assertEquals(IncidentHistoryLoadStatus.READY, next.state.status)
-        } finally { next.close() }
-        assertEquals(0, f.access.revisions.subscriptionCount.value)
-    }
-
-    private data class Pose(val visible: Boolean, val progress: Float)
-
-    private class Renderer : NativeIncidentsRenderer {
-        val poses = mutableListOf<Pose>()
-        val histories = mutableListOf<IncidentHistoryUiState>()
-        override fun historyChanged(state: IncidentHistoryUiState) { histories += state }
-        override fun panelChanged(visible: Boolean, openProgress: Float) {
-            assertTrue(openProgress.isFinite() && openProgress in 0f..1f)
-            poses += Pose(visible, openProgress)
-        }
-    }
-
-    private class Access : IncidentHistoryAccess {
+    class Store : IncidentHistoryAccess {
         override val revisions = MutableStateFlow(0L)
-        var pending: CompletableDeferred<IncidentHistoryPresentation>? = null
-        var reads = 0
+        var records = listOf(RecordingIncident(10_000L))
+        var pending: CompletableDeferred<Unit>? = null
         var activeReads = 0
+        var reads = 0
+        val deletions = mutableListOf<List<RecordingIncident>>()
         override suspend fun readHistory(zone: ZoneId): IncidentHistoryPresentation {
             reads++
             activeReads++
-            try { return pending?.await() ?: prepareIncidentHistory(emptyList(), zone = zone) }
-            finally { activeReads-- }
-        }
-        override fun toggleAcknowledgedInBackground(incident: RecordingIncident) = error("Unexpected mutation")
-        override fun deleteInBackground(incidents: List<RecordingIncident>) = error("Unexpected mutation")
-    }
-
-    private class Fixture(initiallyOpen: Boolean = false) : LifecycleOwner, AutoCloseable {
-        override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
-        val parent = SupervisorJob()
-        val clock = FrameClock()
-        val scope = CoroutineScope(parent + Dispatchers.Unconfined + clock)
-        val access = Access()
-        val alerts = mutableListOf<Boolean>()
-        var backRequests = 0
-        var fallbackRequests = 0
-        val dispatcher = OnBackPressedDispatcher { fallbackRequests++ }
-        val owner = NativeIncidentsScreenOwner(RuntimeEnvironment.getApplication(), scope,
-            initiallyOpen, ::backRequested, { alerts += it }, IncidentHistoryController(access))
-        val renderer = Renderer()
-        val connection = owner.connect(renderer)
-        private val registration = owner.registerBack(dispatcher, this)
-        private fun backRequested() { backRequests++; navigate(false) }
-        fun navigate(open: Boolean) = owner.bindNavigation(open, open)
-        fun startBack() = dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
-        fun progressBack(progress: Float) = dispatcher.dispatchOnBackProgressed(
-            BackEventCompat(0f, 0f, progress, BackEventCompat.EDGE_LEFT))
-        fun assertSettled() {
-            assertEquals("No animation frame waiter after terminal", 0, clock.waiting)
-            val count = renderer.poses.size
-            clock.frames(20)
-            assertEquals("No redundant terminal publications", count, renderer.poses.size)
-        }
-        override fun close() {
-            try { owner.close(); registration.close(); connection.close() }
-            finally { scope.cancel(); lifecycle.currentState = Lifecycle.State.DESTROYED }
-        }
-    }
-
-    /** Broadcast only to current waiters, with cancellation removing the actual queued lease. */
-    private class FrameClock : MonotonicFrameClock {
-        private val callbacks = linkedSetOf<(Long) -> Unit>()
-        private var time = 0L
-        val waiting get() = callbacks.size
-        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = suspendCancellableCoroutine { continuation ->
-            val callback: (Long) -> Unit = { timestamp ->
-                if (continuation.isActive) continuation.resumeWith(runCatching { onFrame(timestamp) })
+            try {
+                pending?.await()
+                return prepareIncidentHistory(records, zone = zone)
+            } finally {
+                activeReads--
             }
-            callbacks += callback
-            continuation.invokeOnCancellation { callbacks -= callback }
         }
-        fun frames(count: Int) = repeat(count) {
-            time += 16_000_000L
-            val current = callbacks.toList()
-            callbacks.clear()
-            current.forEach { it(time) }
+        override fun toggleAcknowledgedInBackground(incident: RecordingIncident) = error("Unexpected acknowledgement")
+        override fun deleteInBackground(incidents: List<RecordingIncident>) { deletions.add(incidents.toList()) }
+    }
+
+    private val host = object : NativeScreenHost {
+        override val activity = window.activity
+        override val isCurrentRoute get() = window.routes.current == "incidents"
+        override fun invalidate() { invalidations++ }
+        override fun viewportPosition(rows: List<String>) = measured?.takeIf { rows == boundRows && isCurrentRoute }
+        override fun restoreViewport(rows: List<String>, index: Int, offset: Int) {
+            boundRows = rows.toList()
+            placements.add(index to offset)
+            measured = null
         }
+        override fun navigate(route: String) = error("Unexpected screen navigation")
+        override fun previewTheme(mode: AppThemeMode?) {}
+        override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+        override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission")
+    }
+
+    fun open(saved: Bundle? = null) {
+        check(!closed && mounted == null)
+        window.open("incidents")
+        mounted = NativeIncidentsScreen(host, history)
+        saved?.let(screen::restoreState)
+        screen.start()
+        idle()
+        screen.page()
+    }
+
+    fun publish(records: List<RecordingIncident>) {
+        store.records = records
+        store.revisions.value++
+        idle()
+        mounted?.page()
+    }
+
+    fun tap(id: String) {
+        val page = screen.page()
+        assertTrue(id, (page.sheet?.actions ?: page.items).any { it.id == id && it.enabled })
+        screen.action(id, "")
+    }
+
+    fun leave() {
+        check(!screen.back()) { "A screen-local Back must be handled before popping the route" }
+        window.hardwareBack()
+        mounted?.close()
+        mounted = null
+    }
+
+    fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        mounted?.close()
+        mounted = null
+        window.close()
+        idle()
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeIncidentsScreenOwnerTest {
+    @Test fun closeDuringEntryAndReopenDuringExitPreserveTheDeliveredPose() = NativeIncidentsOwnerFixture().use { f ->
+        val motion = f.window
+        f.open()
+        motion.frame(.5f)
+        val opening = motion.pose
+        assertTrue(opening > 0f && opening < 1f)
+        f.leave()
+        assertEquals(opening, motion.pose, .0001f)
+        motion.frame(.4f)
+        val closing = motion.pose
+        assertTrue(closing > 0f && closing < opening)
+        f.open()
+        assertEquals(closing, motion.pose, .0001f)
+        motion.settle()
+        assertEquals("incidents", motion.routes.current)
+        assertEquals(1f, motion.pose, .0001f)
+        assertFalse(motion.motion.moving)
+        assertNull(motion.animator)
+        f.leave()
+        motion.settle()
+        assertEquals("home", motion.routes.current)
+        assertEquals(0f, motion.pose, .0001f)
+        assertEquals(1, f.store.revisions.subscriptionCount.value)
+    }
+
+    @Test fun cancelledBackDuringEntryAndInterruptedReturnUseTheDeliveredPose() = NativeIncidentsOwnerFixture().use { f ->
+        val host = f.window
+        f.open()
+        assertTrue(f.screen.previewsRouteBack)
+        host.frame(.6f)
+        val opening = host.pose
+        val entering = checkNotNull(host.animator)
+        host.startBack()
+        assertEquals(opening, host.pose, .0001f)
+        host.motion.progressBack(.6f)
+        val dragged = host.pose
+        assertEquals(opening * .4f, dragged, .0001f)
+        assertFalse(entering.isRunning)
+        assertNull(host.animator)
+        host.motion.cancelBack()
+        assertEquals(dragged, host.pose, .0001f)
+        host.frame(.25f)
+        val returning = host.pose
+        assertTrue(returning > dragged && returning < 1f)
+        host.startBack()
+        assertEquals(returning, host.pose, .0001f)
+        host.motion.progressBack(.5f)
+        assertEquals(returning * .5f, host.pose, .0001f)
+        assertNull(host.animator)
+        host.motion.cancelBack()
+        host.settle()
+        assertEquals("incidents", host.routes.current)
+        assertFalse(host.motion.moving)
+        assertEquals(1, host.navigationCount)
+        assertTrue(f.store.deletions.isEmpty())
+    }
+
+    @Test fun committedBackDeliversOneTerminalExitAndAllowsReopening() = NativeIncidentsOwnerFixture().use { f ->
+        val host = f.window
+        f.open()
+        host.settle()
+        host.startBack()
+        host.motion.progressBack(.4f)
+        f.leave()
+        assertTrue(host.motion.closingToHome)
+        assertEquals(listOf("home"), host.routes.snapshot())
+        val exit = checkNotNull(host.animator)
+        host.motion.presented() // A repeat render during the accepted exit cannot restart it.
+        assertSame(exit, host.animator)
+        host.settle()
+        assertFalse(host.motion.moving)
+        assertNull(host.animator)
+        f.open()
+        host.settle()
+        assertEquals(listOf("home", "incidents"), host.routes.snapshot())
+        assertTrue(f.screen.previewsRouteBack)
+    }
+
+    @Test fun destructionCancelsPendingReadReturnAnimationAndLateScreenEffects() = NativeIncidentsOwnerFixture().use { f ->
+        f.open()
+        f.window.settle()
+        f.tap("clear.all")
+        val stale = f.screen
+        val delete = requireNotNull(stale.page().sheet).actions.single { it.id == "confirm.delete" }
+        val pending = CompletableDeferred<Unit>()
+        f.store.pending = pending
+        f.publish(f.store.records)
+        assertEquals(1, f.store.activeReads)
+        assertFalse(requireNotNull(stale.page().sheet).admits(delete.id))
+        f.tap("cancel")
+        assertNull(stale.page().sheet)
+        assertTrue(stale.previewsRouteBack)
+        f.window.startBack()
+        f.window.motion.progressBack(.7f)
+        f.window.motion.cancelBack()
+        val returning = checkNotNull(f.window.animator)
+        f.close()
+        val updates = f.invalidations
+        val reads = f.store.reads
+        assertFalse(returning.isRunning)
+        assertNull(f.window.animator)
+        assertEquals(0, f.store.activeReads)
+        assertEquals(0, f.store.revisions.subscriptionCount.value)
+        pending.complete(Unit)
+        f.store.revisions.value++
+        stale.action(delete.id, "")
+        f.idle()
+        assertEquals(updates, f.invalidations)
+        assertEquals(reads, f.store.reads)
+        assertTrue(f.store.deletions.isEmpty())
+        NativeIncidentsOwnerFixture(f.store, f.history.controller).use { next ->
+            next.open()
+            assertEquals(1, f.store.revisions.subscriptionCount.value)
+            assertTrue(next.screen.page().items.any { it.id.startsWith("row.") })
+        }
+        assertEquals(0, f.store.revisions.subscriptionCount.value)
+    }
+
+    @Test fun retiredScreenCannotDisconnectReplacementOrDeleteNewArrivals() = NativeIncidentsOwnerFixture().use { f ->
+        val selected = RecordingIncident(10_000L)
+        val anotherDay = RecordingIncident(90_000_000L)
+        f.store.records = listOf(selected, anotherDay)
+        f.open()
+        f.window.settle()
+        val retired = f.screen
+        f.tap("filter.day")
+        f.tap("filter.day.0")
+        f.tap("clear.all")
+        assertTrue(requireNotNull(retired.page().sheet).admits("confirm.delete"))
+        val saved = retired.saveState()
+        assertTrue(retired.back()) // Dismiss the sheet.
+        assertTrue(retired.back()) // Leave the date filter.
+        f.leave()
+        f.window.settle()
+        f.open(saved)
+        val replacement = f.screen
+        assertNull(replacement.page().sheet)
+        retired.close()
+        retired.action("confirm.delete", "")
+        assertNotSame(retired, replacement)
+        assertTrue(f.store.deletions.isEmpty())
+        assertEquals(1, f.store.revisions.subscriptionCount.value)
+        val days = replacement.page().items.map { it.id }.filter { it.startsWith("day.") }
+        assertEquals(listOf("day.0"), days)
+        f.tap("selection.start")
+        f.tap("selection.all")
+        f.tap("selection.delete")
+        assertEquals(listOf(listOf(selected)), f.store.deletions)
+        f.tap("clear.all")
+        val newcomer = RecordingIncident(130_000_000L)
+        f.publish(f.store.records + newcomer)
+        replacement.action("confirm.delete", "")
+        assertEquals(setOf(selected, anotherDay), f.store.deletions.last().toSet())
+        assertFalse(f.store.deletions.flatten().contains(newcomer))
     }
 }

@@ -15,6 +15,8 @@ import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import androidx.activity.ComponentActivity
+import android.os.Looper
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -47,6 +49,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -599,45 +602,49 @@ class ProviderPublicationBoundaryTest {
     @Test
     @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
     fun restoredNotificationWaitsForProcessPromptAndPostSettlementCatalog() = runBlocking {
-        for (granted in listOf(false, true)) fixture(expectedDeletes = if (granted) 1 else 0) {
+        for (granted in listOf(false, true)) fixture(expectedDeletes = if (granted) 1 else 0, cachedSentinel = true) {
                 app, provider, target, fingerprint, bytes, dao ->
-            val selected = registerPublishedSelection(app, provider, target, fingerprint, bytes)
+            val selected = withCachedWaveform(registerPublishedSelection(app, provider, target, fingerprint, bytes), provider.payload)
+            dao.upsert(selected)
             val proof = checkNotNull(RecordingRepository.snapshotDeletionConsentTarget(app, selected))
             val rows = dao.listAll()
             val other = rows.single { it.id.endsWith("/730032") }
             val request = RecordingPlaybackRequest("saved-request", selected.id, selected.storageType, selected.fileIdentity)
             provider.removeOnDelete = true
             lateinit var receipt: kotlinx.coroutines.Deferred<Unit>
-            NativeLibraryPlaybackStateTest.NotificationFixture(rows, selected,
-                plan = { _, _ -> RecordingDeletionPlan(emptyList(), listOf(proof)) },
-                prompt = { RecordingDeletionConsent.enqueueImmediate(it).also { result -> receipt = result } },
-                ownsCatalog = false).use { first ->
-                first.library.controller.deleteRecordings(listOf(selected))
+            PublicationLibrary(dao, selected,
+                plan = { _, targets ->
+                    assertEquals(listOf(selected), targets)
+                    RecordingDeletionPlan(emptyList(), listOf(proof))
+                },
+                prompt = { RecordingDeletionConsent.enqueueImmediate(it).also { result -> receipt = result } }).use { first ->
+                first.deleteSelected()
                 first.request(request)
                 first.completeRefresh(rows)
+                assertTrue(first.completed.isEmpty())
                 first.assertNoStart()
             }
             val launch = withTimeout(5_000L) {
                 RecordingDeletionConsent.changes.mapNotNull { RecordingDeletionConsent.claim(app) }.first()
             }
             try {
-                NativeLibraryPlaybackStateTest.NotificationFixture(rows, selected, ownsCatalog = false).use { next ->
+                PublicationLibrary(dao, selected).use { next ->
                     next.request("other", other)
                     next.completeRefresh(rows)
                     assertEquals(other, next.takeStart().recording)
                     RecordingPlayback.stop(other)
-                    next.library.controller.info(other)
+                    next.openInfo()
                     next.request(checkNotNull(RecordingPlaybackRequest.fromBundle(request.toBundle())))
                     next.completeRefresh(rows)
                     assertEquals(listOf(other), next.completed)
-                    assertEquals(other, next.library.latest.infoRecording)
+                    next.assertInfo(other)
                     next.assertNoStart()
 
-                    next.holdRefresh()
                     RecordingDeletionConsent.finish(app, launch.token, granted)
                     withTimeout(5_000L) { receipt.await() }
-                    next.library.controller.dateFormattingChanged()
-                    next.library.settle()
+                    next.awaitNewScan()
+                    assertEquals(selected.takeUnless { granted }, dao.findById(selected.id))
+                    if (granted) assertFalse(provider.payload.exists()) else assertArrayEquals(bytes, provider.payload.readBytes())
                     assertEquals(listOf(other), next.completed)
                     next.assertNoStart()
                     next.completeRefresh(dao.listAll())
@@ -660,7 +667,7 @@ class ProviderPublicationBoundaryTest {
             val proof = checkNotNull(RecordingRepository.snapshotDeletionConsentTarget(app, selected))
             val rows = dao.listAll()
             provider.removeOnDelete = true
-            NativeLibraryPlaybackStateTest.NotificationFixture(rows, selected, ownsCatalog = false).use { next ->
+            PublicationLibrary(dao, selected).use { next ->
                 next.request("scan-before-enqueue")
                 val receipt = RecordingDeletionConsent.enqueueImmediate(listOf(proof))
                 val launch = withTimeout(5_000L) {
@@ -669,12 +676,10 @@ class ProviderPublicationBoundaryTest {
                 try {
                     next.completeRefresh(rows)
                     next.assertNoStart()
-                    next.holdRefresh()
                     RecordingDeletionConsent.finish(app, launch.token, true)
                     withTimeout(5_000L) { receipt.await() }
                     assertNull(dao.findById(selected.id))
-                    next.library.controller.dateFormattingChanged()
-                    next.library.settle()
+                    next.awaitNewScan()
                     assertTrue(next.completed.isEmpty())
                     next.assertNoStart()
                     next.completeRefresh(dao.listAll())
@@ -684,6 +689,115 @@ class ProviderPublicationBoundaryTest {
                     RecordingDeletionConsent.finish(app, launch.token, false)
                     withTimeout(5_000L) { receipt.await() }
                 }
+            }
+        }
+    }
+
+    private class PublicationLibrary(
+        dao: RecordingDao,
+        private val target: RecordingEntity,
+        plan: suspend (Context, List<RecordingEntity>) -> RecordingDeletionPlan = RecordingDeletionConsent::planDeletion,
+        prompt: (List<RecordingDeletionConsentTarget>) -> Deferred<Unit> = RecordingDeletionConsent::enqueueImmediate,
+    ) : AutoCloseable {
+        private val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        private val host = object : NativeScreenHost {
+            override val activity = controller.get()
+            override fun invalidate() {}
+            override fun navigate(route: String) = error(route)
+            override fun previewTheme(mode: AppThemeMode?) {}
+            override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+            override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permissions")
+        }
+        private val main = shadowOf(Looper.getMainLooper())
+        private val app = host.activity.application
+        private class Scan(val rows: List<RecordingEntity>, val release: CompletableDeferred<Unit> = CompletableDeferred())
+        private var scan: Scan? = null
+        private var started: RecordingEntity? = null
+        val completed = mutableListOf<RecordingEntity?>()
+        private val screen = NativeLibraryScreen(host, knownRecordings = { dao.listAll() }, refreshRecordings = {
+            // Capture the DAO result before suspension so later deletion cannot change an in-flight read.
+            val read = Scan(dao.listAll())
+            scan = read
+            read.release.await()
+            read.rows
+        }, planDeletion = plan, enqueuePrompt = prompt, playSaved = { context, row ->
+            assertTrue(RecordingPlayback.play(context, row))
+            started = row
+        })
+
+        init {
+            controller.windowFocusChanged(true)
+            assertTrue(host.activity.window.decorView.hasWindowFocus())
+            screen.start()
+            main.idle()
+            assertTrue(checkNotNull(scan).release.complete(Unit))
+            main.idle()
+        }
+
+        fun deleteSelected() {
+            val row = screen.page().items.single { it.kind == "library-recording" && it.label == target.displayName }
+            screen.action(row.id, "long-press")
+            val delete = screen.page().items.single { it.id == row.id + ".delete" && it.enabled }
+            screen.action(delete.id, "")
+            main.idle()
+        }
+
+        fun openInfo() {
+            val info = screen.page().items.single { it.id.endsWith(".info") && it.enabled }
+            screen.action(info.id, "")
+        }
+
+        fun assertInfo(row: RecordingEntity) {
+            val saved = screen.saveState()
+            assertEquals("info", saved.getString("mode"))
+            assertEquals(row.id, saved.getString("id"))
+            assertEquals(row.fileIdentity, saved.getString("identity"))
+        }
+
+        fun request(token: String, row: RecordingEntity = target) =
+            request(RecordingPlaybackRequest(token, row.id, row.storageType, row.fileIdentity))
+
+        fun request(request: RecordingPlaybackRequest) {
+            val previous = scan
+            screen.openSavedRecording(request) {
+                completed.add(started)
+                started = null
+            }
+            main.idle()
+            assertNotSame(previous, scan)
+        }
+
+        fun completeRefresh(expected: List<RecordingEntity>) {
+            val current = checkNotNull(scan)
+            assertEquals(expected, current.rows)
+            assertTrue(current.release.complete(Unit))
+            main.idle()
+        }
+
+        suspend fun awaitNewScan() = withTimeout(5_000L) {
+            while (checkNotNull(scan).release.isCompleted) {
+                main.idle()
+                kotlinx.coroutines.delay(1)
+            }
+        }
+
+        fun takeStart(): RecordingPlayback.Start {
+            val intent = checkNotNull(shadowOf(app).nextStartedService)
+            assertEquals(RecordingPlaybackService::class.java.name, intent.component?.className)
+            return checkNotNull(RecordingPlayback.takeStart(intent.getLongExtra(RecordingPlaybackService.EXTRA_REQUEST, -1)))
+        }
+
+        fun assertNoStart() {
+            assertNull(shadowOf(app).nextStartedService)
+            assertFalse(RecordingPlayback.hasPendingStart())
+        }
+
+        override fun close() {
+            try {
+                screen.close()
+            } finally {
+                RecordingPlayback.stop(target)
+                controller.pause().stop().destroy()
             }
         }
     }
@@ -1176,8 +1290,15 @@ class ProviderPublicationBoundaryTest {
         "provider:3:" + Base64.getUrlEncoder().withoutPadding()
             .encodeToString(uri.toString().toByteArray(Charsets.UTF_8)) + ":$size:$generation"
 
+    private fun withCachedWaveform(row: RecordingEntity, wav: File): RecordingEntity {
+        val samples = wav.inputStream().channel.use { channel ->
+            sampleWavWaveformEnvelopeProgressive(channel, readWavPcmLayout(channel), RangeWaveformPass.DETAIL) { _, _ -> true }
+        }
+        return row.copy(waveformData = encodeRecordingWaveform(samples), waveformRevision = recordingWaveformRevision(row))
+    }
+
     private suspend fun fixture(expectedDeletes: Int = 0, initialReportedSize: Long? = null,
-        trackedListing: Boolean = false,
+        trackedListing: Boolean = false, cachedSentinel: Boolean = false,
         body: suspend (Application, PublicationMediaProvider, RecordingOutputTarget,
         StableOutputFingerprint, ByteArray, RecordingDao) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
@@ -1217,7 +1338,10 @@ class ProviderPublicationBoundaryTest {
             val sentinelSize = 48L
             val sentinelRow = RecordingEntity(sentinelId, "sentinel.wav", "audio/wav", 1L, 1L, sentinelSize, "sentinel",
                 RecordingStorageType.MEDIASTORE, MEDIA_STORE_DIRECTORY_ID,
-                providerIdentity(Uri.parse(sentinelId), sentinelSize, provider.generation))
+                providerIdentity(Uri.parse(sentinelId), sentinelSize, provider.generation)).let { row ->
+                // The unrelated catalog entry can open from its existing waveform cache while consent is pending.
+                if (cachedSentinel) withCachedWaveform(row, payload) else row
+            }
             dao.upsert(sentinelRow)
             provider.attachInfo(app, ProviderInfo().apply { authority = "media" })
             ShadowContentResolver.registerProviderInternal("media", provider)

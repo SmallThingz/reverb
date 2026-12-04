@@ -22,10 +22,11 @@ public class ReverbSwitchBindingTest {
     @Test public void rowOwnsRippleAndRoleWhileThumbSizeSurvivesStateAndThemeChanges() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         CheckedTextView row = new CheckedTextView(activity);
+        Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
         for (boolean dark : new boolean[]{false, true}) {
             for (boolean checked : new boolean[]{false, true}) {
                 row.setChecked(checked);
-                ReverbSwitchMark.bind(row, 1.375f, checked, dark ? 1 : 2, checked ? 3 : 4, 5, 6);
+                ReverbSwitchMark.bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
                 ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
                 assertEquals(33, mark.thumbDiameter());
                 assertEquals(72, mark.getIntrinsicWidth());
@@ -41,7 +42,7 @@ public class ReverbSwitchBindingTest {
         root.addView(row);
         ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
         Object ripple = row.getBackground();
-        ReverbSwitchMark.bind(row, 1.375f, false, 1, 3, 5, 6);
+        ReverbSwitchMark.bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
         assertSame(mark, row.getCheckMarkDrawable());
         assertSame(ripple, row.getBackground());
         root.removeView(row);
@@ -61,9 +62,10 @@ public class ReverbSwitchBindingTest {
             ReferenceQueue<CheckedTextView> retired, ReverbSwitchMark[] keepMark) {
         CheckedTextView row = new CheckedTextView(parent.getContext());
         parent.addView(row);
-        ReverbSwitchMark.bind(row, 1, false, 1, 2, 3, 4);
+        Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        ReverbSwitchMark.bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
         keepMark[0] = (ReverbSwitchMark) row.getCheckMarkDrawable();
-        ReverbSwitchMark.bind(row, 1, true, 1, 2, 3, 4);
+        ReverbSwitchMark.bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
         parent.removeView(row);
         return new WeakReference<>(row, retired);
     }

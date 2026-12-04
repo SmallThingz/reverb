@@ -214,20 +214,27 @@ fn composite(ink: u32, page: u32, alpha: u32) -> u32 {
     0xff000000 | channel(16) | channel(8) | channel(0)
 }
 
-fn switch_drawable(env: &mut Env, view: &JObject, theme: ReverbTheme, density: f32, checked: bool, enabled: bool) -> Result<()> {
+fn switch_colors(theme: ReverbTheme, checked: bool, enabled: bool) -> (u32, u32, u32) {
     let (track_fill, thumb_fill) = match (enabled, checked) {
         (true, true) => (theme.accent, theme.on_accent),
         (true, false) => (theme.group, theme.outline),
         (false, true) => (composite(theme.ink, theme.page, 31), theme.page),
         (false, false) => (composite(theme.group, theme.page, 31), composite(theme.ink, theme.page, 97)),
     };
-    let outline = if theme.dark { theme.edge } else if checked { 0 } else if enabled {
+    let outline = if checked { 0 } else if theme.dark { theme.edge } else if enabled {
         theme.outline
     } else { composite(theme.ink, theme.page, 31) };
+    (track_fill, thumb_fill, outline)
+}
+
+fn switch_drawable(env: &mut Env, view: &JObject, theme: ReverbTheme, density: f32, checked: bool, enabled: bool) -> Result<()> {
+    let (track_fill, thumb_fill, outline) = switch_colors(theme, checked, enabled);
+    let tile = grain_bitmap(env)?;
     env.call_static_method(jni_str!("app/smallthingz/reverb/ReverbSwitchMark"), jni_str!("bind"),
-        jni_sig!("(Landroid/widget/CheckedTextView;FZIIII)V"),
-        &[JValue::Object(view), density.into(), checked.into(), (track_fill as i32).into(),
-          (thumb_fill as i32).into(), (outline as i32).into(), (theme.ink as i32).into()])?;
+        jni_sig!("(Landroid/widget/CheckedTextView;FZZIIIILandroid/graphics/Bitmap;I)V"),
+        &[JValue::Object(view), density.into(), checked.into(), enabled.into(), (track_fill as i32).into(),
+          (thumb_fill as i32).into(), (outline as i32).into(), (theme.ink as i32).into(),
+          (&tile).into(), theme.grain_alpha(Material::Group).into()])?;
     Ok(())
 }
 
@@ -282,6 +289,21 @@ pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_mark_paints_follow_bound_state_and_window_palette() {
+        for (dark, disabled_track, disabled_group, disabled_thumb) in [
+            (false, 0xffdcdbdc, 0xfff7f7f7, 0xffa3a3a5),
+            (true, 0xff1c1b1c, 0xff020202, 0xff575559),
+        ] {
+            let theme = ReverbTheme::new(dark);
+            let edge = |light| if dark { theme.edge } else { light };
+            assert_eq!(switch_colors(theme, true, true), (theme.accent, theme.on_accent, 0));
+            assert_eq!(switch_colors(theme, false, true), (theme.group, theme.outline, edge(theme.outline)));
+            assert_eq!(switch_colors(theme, true, false), (disabled_track, theme.page, 0));
+            assert_eq!(switch_colors(theme, false, false), (disabled_group, disabled_thumb, edge(disabled_track)));
+        }
+    }
 
     #[test]
     fn sheets_use_backdrop_contrast_even_at_grain_extremes() {
