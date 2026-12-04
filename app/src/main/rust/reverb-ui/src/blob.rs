@@ -8,23 +8,37 @@ fn response(input: f32) -> f32 {
     if input.is_finite() { input.clamp(0.0, 1.0).sqrt() } else { 0.0 }
 }
 
+struct Direction {
+    x: f32,
+    y: f32,
+    band_weight: f32,
+}
+
+// Compute with this target's math implementation, just as in the scalar contour.
+static DIRECTIONS: std::sync::LazyLock<[Direction; POINTS]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let angle = TAU * i as f32 / POINTS as f32;
+        let (y, x) = angle.sin_cos();
+        Direction { x, y, band_weight: 0.65 + 0.35 * (3.0 * angle).cos() }
+    })
+});
+
 fn contour(size: f32, compact: bool, visually_enabled: bool, activity: f32, bins: &[f32; BANDS], xy: &mut [f32; POINTS * 2]) {
     let energy = response(activity);
+    let levels = bins.map(response);
     // The resting life values and base-radius equation come from the reference renderer.
     let resting_life = if visually_enabled { 0.38 } else { 0.36 };
     let resting_radius = 0.095 + resting_life * 0.235;
-    for (i, point) in xy.chunks_exact_mut(2).enumerate() {
+    for (i, (point, direction)) in xy.chunks_exact_mut(2).zip(DIRECTIONS.iter()).enumerate() {
         let position = i as f32 * BANDS as f32 / POINTS as f32;
         let index = position as usize;
         let t = position.fract();
         let blend = t * t * (3.0 - 2.0 * t);
-        let level = response(bins[index]) * (1.0 - blend) + response(bins[(index + 1) % BANDS]) * blend;
-        let angle = TAU * i as f32 / POINTS as f32;
+        let level = levels[index] * (1.0 - blend) + levels[(index + 1) % BANDS] * blend;
         let fraction = if compact { resting_radius } else {
-            0.33 + 0.018 * energy + 0.064 * level * (0.65 + 0.35 * (3.0 * angle).cos())
+            0.33 + 0.018 * energy + 0.064 * level * direction.band_weight
         };
-        let (y, x) = angle.sin_cos();
-        point.copy_from_slice(&[x * size * fraction, y * size * fraction]);
+        point.copy_from_slice(&[direction.x * size * fraction, direction.y * size * fraction]);
     }
 }
 
@@ -51,6 +65,55 @@ mod android {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Preserve the original operation order as an independent numerical reference.
+    fn scalar_contour(size: f32, compact: bool, visually_enabled: bool, activity: f32, bins: &[f32; BANDS], xy: &mut [f32; POINTS * 2]) {
+        let energy = response(activity);
+        // The resting life values and base-radius equation come from the reference renderer.
+        let resting_life = if visually_enabled { 0.38 } else { 0.36 };
+        let resting_radius = 0.095 + resting_life * 0.235;
+        for (i, point) in xy.chunks_exact_mut(2).enumerate() {
+            let position = i as f32 * BANDS as f32 / POINTS as f32;
+            let index = position as usize;
+            let t = position.fract();
+            let blend = t * t * (3.0 - 2.0 * t);
+            let level = response(bins[index]) * (1.0 - blend) + response(bins[(index + 1) % BANDS]) * blend;
+            let angle = TAU * i as f32 / POINTS as f32;
+            let fraction = if compact { resting_radius } else {
+                0.33 + 0.018 * energy + 0.064 * level * (0.65 + 0.35 * (3.0 * angle).cos())
+            };
+            let (y, x) = angle.sin_cos();
+            point.copy_from_slice(&[x * size * fraction, y * size * fraction]);
+        }
+    }
+
+    #[test]
+    fn cached_contour_matches_every_scalar_coordinate_bit() {
+        let mut seed = 7_u32;
+        for frame in 0..128 {
+            let bins = std::array::from_fn(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if frame == 0 {
+                    [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -0.0, -0.5, 0.0, 1.0, 2.0][i]
+                } else {
+                    (seed >> 8) as f32 / 8388608.0 - 0.25
+                }
+            });
+            for size in [0.0, 1.0, 63.5, 512.0] {
+                for compact in [false, true] {
+                    for enabled in [false, true] {
+                        let mut expected = [0.0; POINTS * 2];
+                        let mut actual = expected;
+                        let activity = bins[frame % BANDS];
+                        scalar_contour(size, compact, enabled, activity, &bins, &mut expected);
+                        contour(size, compact, enabled, activity, &bins, &mut actual);
+                        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits),
+                            "frame {frame}, size {size}, compact {compact}, enabled {enabled}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn downscale_preserves_contour_and_transparent_margin() {
