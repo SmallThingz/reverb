@@ -187,7 +187,7 @@ class FineSeekPositionTest : HomeDurationFixture() {
         }
     }
 
-    private class LibraryPrecision : InlineLibraryPlaybackFixture() {
+    private class LibraryPrecision : InlineLibraryPlaybackEnvironment() {
         fun pauseAndResume() {
             controller.pause()
             controller.resume().windowFocusChanged(true)
@@ -200,14 +200,23 @@ class FineSeekPositionTest : HomeDurationFixture() {
 
     private fun libraryPrecision(block: LibraryPrecision.() -> Unit) {
         val fixture = LibraryPrecision()
+        val cleanup = PreviewFixtureCleanup()
         try {
-            fixture.openLibrary()
+            fixture.startLibraryEnvironment()
             fixture.block()
-        } finally { fixture.closeLibrary() }
+        } catch (primary: Throwable) {
+            cleanup.record(primary)
+        } finally {
+            cleanup.attempt { fixture.stopLibraryEnvironment() }
+        }
+        cleanup.throwIfFailed()
     }
 
-    @org.robolectric.annotation.Config(shadows = [PlaybackSessionOsShadow::class,
-        InlineRecordingPreviewShadow::class])
+    @org.robolectric.annotation.Config(application = ReverbApplication::class,
+        shadows = [PlaybackSessionOsShadow::class, RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
+            InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class],
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+            "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
     @Test fun ordinarySharedFramesAccumulateSubMillisecondLibraryPlaybackAndTrimMotion() = libraryPrecision {
         withPlayer { _, range, _, _ ->
             // Released 30s timeline, 0.01 horizontal pull, zero vertical pull, 60Hz.
@@ -237,8 +246,11 @@ class FineSeekPositionTest : HomeDurationFixture() {
         }
     }
 
-    @org.robolectric.annotation.Config(shadows = [PlaybackSessionOsShadow::class,
-        InlineRecordingPreviewShadow::class])
+    @org.robolectric.annotation.Config(application = ReverbApplication::class,
+        shadows = [PlaybackSessionOsShadow::class, RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
+            InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class],
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+            "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
     @Test fun inlineRoundingReversalBoundsAndProductionPauseRevokeResidual() = libraryPrecision {
         withPlayer { _, range, _, _ ->
             var gesture = begin(range)

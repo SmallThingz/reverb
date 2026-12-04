@@ -47,7 +47,13 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
     "app.smallthingz.reverb.RecordingTrimKt",
 ])
 @LooperMode(LooperMode.Mode.PAUSED)
-abstract class InlineLibraryPlaybackFixture {
+abstract class InlineLibraryPlaybackFixture : InlineLibraryPlaybackEnvironment() {
+    @Before fun openLibrary() = startLibraryEnvironment()
+    @After fun closeLibrary() = stopLibraryEnvironment()
+}
+
+/** Shared Library setup for fixtures that supply their own JUnit runner and lifecycle. */
+abstract class InlineLibraryPlaybackEnvironment {
     private val app: Application get() = RuntimeEnvironment.getApplication()
     protected lateinit var controller: ActivityController<MainActivity>
         private set
@@ -69,7 +75,7 @@ abstract class InlineLibraryPlaybackFixture {
     private fun row(name: String) = RecordingEntity("/fixture/$name.wav", "$name.wav", "audio/wav",
         1, 2000, 32044, "PCM", RecordingStorageType.FILE, "/fixture", "inode-$name")
 
-    @Before fun openLibrary() {
+    internal fun startLibraryEnvironment() {
         val prefs = getRecorderPreferences(app)
         val prior = prefs.snapshotDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN)
         restorePreference = { assertTrue(prefs.edit().restoreDurablePreferenceValue(PrefKey.ONBOARDING_SHOWN, prior).commit()) }
@@ -273,7 +279,7 @@ abstract class InlineLibraryPlaybackFixture {
         }
     }
 
-    @After fun closeLibrary() {
+    internal fun stopLibraryEnvironment() {
         try {
             InlineTrimWriterShadow.complete()
             if (::controller.isInitialized) controller.pause().stop().destroy()
