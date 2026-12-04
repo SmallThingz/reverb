@@ -12,20 +12,38 @@ import org.robolectric.shadows.ShadowMediaPlayer
 import org.robolectric.util.ReflectionHelpers
 
 class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
+    private fun assertAdmittedDown(range: NativeLibraryRange, input: NativeMotionEvents, x: Float) {
+        val view = range.view
+        val current = detail === range
+        val canScrub = RecordingPlayback.canScrub(range.row)
+        val state = "current=$current attached=${view.isAttachedToWindow} shown=${view.isShown} " +
+            "windowVisibility=${view.windowVisibility} focused=${view.hasWindowFocus()} enabled=${view.isEnabled} " +
+            "hostResumed=${view.hostResumed} size=${view.width}x${view.height} trimming=${range.trimming} " +
+            "duration=${range.duration} matches=${live.matches(range.row)} canScrub=$canScrub " +
+            "prepared=${live.prepared} playing=${live.playing} generation=${live.generation}"
+        assertTrue(state, current && canScrub && view.isAttachedToWindow && view.isShown &&
+            view.windowVisibility == View.VISIBLE && view.hasWindowFocus() && view.isEnabled &&
+            view.hostResumed && view.width == 1000 && view.height > 0 && !range.trimming)
+        assertTrue("DOWN rejected: $state", input.one(MotionEvent.ACTION_DOWN, x, 20f))
+        assertTrue("DOWN did not acquire the range gesture: $state", range.gestureActive)
+    }
+
     @Config(shadows = [PlaybackSessionOsShadow::class])
     @Test fun sameRevisionReopenedCannotBeResumedByAnOlderGesture() = withPlayer { row, range, media, queue ->
         val generation = live.generation
+        val input = NativeMotionEvents(range.view::dispatchTouchEvent)
         // Establish that an admitted DOWN/UP on this view reaches the service and resumes.
-        touch(range, MotionEvent.ACTION_DOWN, 100f)
-        touch(range, MotionEvent.ACTION_UP, 600f)
+        assertAdmittedDown(range, input, 100f)
+        assertTrue(input.one(MotionEvent.ACTION_UP, 600f, 20f))
         idle()
-        assertTrue(queue.pending && queue.resume)
+        assertTrue("pending=${queue.pending} resume=${queue.resume} playerSeek=${media.pendingSeek}",
+            queue.pending && queue.resume)
         assertEquals(1200, media.pendingSeek)
         media.invokeSeekCompleteListener()
         idle()
         assertTrue(live.playing)
 
-        touch(range, MotionEvent.ACTION_DOWN, 300f)
+        assertAdmittedDown(range, input, 300f)
         val service = ReflectionHelpers.getField<RecordingPlaybackService>(RecordingPlayback, "service")
         RecordingPlayback.stop(row)
         assertTrue(RecordingPlayback.play(activity, row))
@@ -44,7 +62,7 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
         val paused = live
         assertTrue(paused.prepared && !paused.playing && !paused.wantsPlayback)
         assertSame(range, detail)
-        touch(range, MotionEvent.ACTION_UP, 900f)
+        input.one(MotionEvent.ACTION_UP, 900f, 20f)
         idle()
         assertEquals(paused, live)
         assertFalse(queue.pending || queue.resume || reopened.isReallyPlaying)
@@ -54,6 +72,7 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
 
     @Test fun anotherRecordingCannotReceiveTheOldRowsSeekOrResume() {
         val range = open(a)
+        val input = NativeMotionEvents(range.view::dispatchTouchEvent)
         expectStart(a)
         val owner = RecordingPlaybackService()
         RecordingPlayback.attach(owner)
@@ -61,11 +80,11 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
             val first = retained(a, 250, generation = 14)
             RecordingPlayback.publish(owner, first)
             assertTrue(RecordingPlayback.canScrub(a))
-            touch(range, MotionEvent.ACTION_DOWN, 200f)
+            assertAdmittedDown(range, input, 200f)
             // Preserve the numeric generation and intent revision, change only the recording.
             val other = first.copy(recording = b, positionMillis = 500)
             RecordingPlayback.publish(owner, other)
-            touch(range, MotionEvent.ACTION_UP, 900f)
+            input.one(MotionEvent.ACTION_UP, 900f, 20f)
             assertFalse(range.touchedPosition)
             assertEquals(other, live)
             noStart()
@@ -79,34 +98,34 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
         RecordingPlayback.pause(row)
         idle()
         val paused = live
+        val input = NativeMotionEvents(range.view::dispatchTouchEvent)
         assertTrue(RecordingPlayback.canScrub(row))
         assertTrue(range.view.isAttachedToWindow)
-        touch(range, MotionEvent.ACTION_UP, 700f)
+        input.one(MotionEvent.ACTION_UP, 700f, 20f)
         assertFalse(range.touchedPosition)
-        touch(range, MotionEvent.ACTION_DOWN, 400f)
+        assertAdmittedDown(range, input, 400f)
         reattach(range)
-        touch(range, MotionEvent.ACTION_UP, 900f)
+        input.one(MotionEvent.ACTION_UP, 900f, 20f)
         assertFalse(range.touchedPosition)
 
-        touch(range, MotionEvent.ACTION_DOWN, 400f)
+        assertAdmittedDown(range, input, 400f)
         (range.view.parent as ViewGroup).removeView(range.view)
         assertFalse(range.view.isAttachedToWindow)
-        touch(range, MotionEvent.ACTION_UP, 900f)
+        input.one(MotionEvent.ACTION_UP, 900f, 20f)
         // A retained reference to this measured view cannot begin another service gesture.
-        touch(range, MotionEvent.ACTION_DOWN, 300f)
-        touch(range, MotionEvent.ACTION_UP, 800f)
+        input.one(MotionEvent.ACTION_DOWN, 300f, 20f)
+        input.one(MotionEvent.ACTION_UP, 800f, 20f)
         assertFalse(range.touchedPosition)
-        touch(range, MotionEvent.ACTION_DOWN, 300f)
+        input.one(MotionEvent.ACTION_DOWN, 300f, 20f)
         mount(range)
         assertTrue(range.view.isAttachedToWindow)
-        touch(range, MotionEvent.ACTION_UP, 800f)
+        input.one(MotionEvent.ACTION_UP, 800f, 20f)
         assertFalse(range.touchedPosition)
 
         // Android can deliver the final UP for a different pointer after the first finger lifts.
-        val input = NativeMotionEvents(range.view::dispatchTouchEvent)
         val first = Contact(7, 120f, 20f)
         val second = Contact(11, 950f, 20f)
-        assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+        assertAdmittedDown(range, input, first.x)
         input.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
         input.event(MotionEvent.ACTION_POINTER_UP, first, second)
         input.event(MotionEvent.ACTION_UP, second)
@@ -117,7 +136,7 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
         assertEquals(-1, media.pendingSeek)
 
         fun assertStaleReleaseAfter(interrupt: () -> Unit) {
-            assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+            assertAdmittedDown(range, input, first.x)
             interrupt()
             assertTrue(range.view.isAttachedToWindow && range.view.isShown && range.view.isEnabled)
             input.event(MotionEvent.ACTION_UP, first.copy(x = 900f))
@@ -142,7 +161,7 @@ class InlineOrdinaryGestureOwnershipTest : InlineLibraryPlaybackFixture() {
         }
 
         // A fresh single-finger sequence on the same reattached view owns one paused seek.
-        assertTrue(input.event(MotionEvent.ACTION_DOWN, first))
+        assertAdmittedDown(range, input, first.x)
         assertTrue(input.event(MotionEvent.ACTION_UP, first.copy(x = 750f)))
         idle()
         assertTrue(range.touchedPosition)

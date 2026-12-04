@@ -82,6 +82,23 @@ abstract class InlineLibraryPlaybackEnvironment {
         assertTrue(prefs.edit().putBoolean(PrefKey.ONBOARDING_SHOWN, true).commit())
         previousScale = ValueAnimator.getDurationScale()
         setAnimatorScale.invoke(null, 1f)
+        // Legacy graphics reads ADD_FLAG_APP_VISIBLE when the decor is registered.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        try {
+            openLibraryWindow()
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
+        mount = FrameLayout(activity)
+        ReflectionHelpers.getField<FrameLayout>(activity, "root").addView(mount)
+        idle()
+        frame()
+        assertEquals("library", activity.nativeScreenRoute())
+        assertEquals("Library Activity window visibility", android.view.View.VISIBLE, mount.windowVisibility)
+    }
+
+    private fun openLibraryWindow() {
         controller = Robolectric.buildActivity(MainActivity::class.java)
         controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "library")) })
         library = ReflectionHelpers.callInstanceMethod(activity, "owner", ClassParameter.from(String::class.java, "library"))
@@ -99,11 +116,6 @@ abstract class InlineLibraryPlaybackEnvironment {
         ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer").setStarted(false)
         ReflectionHelpers.getField<NativeWindowInsetsFrame>(activity, "insetHost").setMaterialTheme(null)
         controller.visible().windowFocusChanged(true)
-        mount = FrameLayout(activity)
-        ReflectionHelpers.getField<FrameLayout>(activity, "root").addView(mount)
-        idle()
-        frame()
-        assertEquals("library", activity.nativeScreenRoute())
     }
 
     internal fun idle() { shadowOf(Looper.getMainLooper()).idle() }
@@ -160,10 +172,10 @@ abstract class InlineLibraryPlaybackEnvironment {
         assertSame(range, detail)
     }
 
-    internal fun touch(range: NativeLibraryRange, action: Int, x: Float) {
+    internal fun touch(range: NativeLibraryRange, action: Int, x: Float): Boolean {
         val now = SystemClock.uptimeMillis()
         val e = MotionEvent.obtain(now, now, action, x, 20f, 0)
-        try { range.view.dispatchTouchEvent(e) } finally { e.recycle() }
+        return try { range.view.dispatchTouchEvent(e) } finally { e.recycle() }
     }
 
     internal fun publish(state: RecordingPlaybackState) {

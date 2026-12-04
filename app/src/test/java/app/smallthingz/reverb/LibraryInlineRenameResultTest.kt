@@ -2,6 +2,8 @@ package app.smallthingz.reverb
 
 import android.app.Application
 import android.os.Bundle
+import android.view.View
+import android.widget.TextView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
@@ -81,10 +83,18 @@ class LibraryInlineRenameResultTest {
         // distinguishes reuse of the same document id while the accepted transaction is in flight.
         val original = RecordingEntity("A", "A.wav", "audio/wav", 1L, 2L, 3L,
             "PCM", RecordingStorageType.DOCUMENT, "directory")
-        LibraryScreenFixture(Dispatchers.Main.immediate) { _, row ->
-            observed += row
-            row.id
-        }.use { test(it, original, observed) }
+        // The legacy Robolectric window session decides physical visibility when the Activity is added.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        val fixture = try {
+            LibraryScreenFixture(Dispatchers.Main.immediate) { _, row ->
+                observed += row
+                row.id
+            }
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
+        fixture.use { test(it, original, observed) }
     }
 
     private fun LibraryScreenFixture.nameField() = page().items.single { it.id.endsWith(".name-edit") }
@@ -112,6 +122,17 @@ class LibraryInlineRenameResultTest {
     private fun LibraryScreenFixture.assertInfoTarget(record: RecordingEntity, observed: List<RecordingEntity>) {
         val before = observed.size
         menu(record, "info")
+        val shown = page()
+        val location = shown.items.single { it.id.endsWith(".location") }
+        val window = requireNotNull(shown.libraryWindow)
+        assertTrue(window.itemRows.getValue(location.id) in window.first until window.endExclusive)
+        assertEquals(before, observed.size)
+        assertEquals(host.activity.getString(R.string.recording_details_loading), location.value)
+        val label = TextView(host.activity).apply { tag = location.id; text = location.value }
+        host.activity.setContentView(label)
+        assertTrue(label.isAttachedToWindow && label.isShown && label.windowVisibility == View.VISIBLE)
+        requireNotNull(shown.libraryInfo).mount(label)
+        idle()
         assertEquals(before + 1, observed.size)
         assertSame(record, observed.last())
         assertEquals(record.id, page().items.single { it.id.endsWith(".location") }.value)

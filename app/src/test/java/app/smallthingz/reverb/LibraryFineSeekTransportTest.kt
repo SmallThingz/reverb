@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import android.os.SystemClock
 import org.junit.Assert.*
 import org.junit.Test
 import org.robolectric.annotation.Config
@@ -40,14 +41,23 @@ class LibraryFineSeekTransportTest : InlineLibraryPlaybackFixture() {
         assertTrue(queue.pending)
         assertEquals(resume, queue.resume)
         assertEquals(millis, media.pendingSeek)
+        val beforeCompletion = SystemClock.uptimeMillis()
         media.invokeSeekCompleteListener()
         idle()
         // A second queued seek would be issued only after this first completion.
         assertFalse(queue.pending)
         assertEquals(-1, media.pendingSeek)
-        assertEquals(millis, media.currentPositionRaw)
         assertEquals(resume, live.playing)
         assertEquals(resume, media.isReallyPlaying)
+        // The pinned ShadowMediaPlayer advances from its seek offset using uptime after start().
+        val elapsed = if (resume) {
+            val startedAt = ReflectionHelpers.getField<Long>(media, "startTime")
+            val now = SystemClock.uptimeMillis()
+            assertTrue("Playback started at $startedAt, completion at $beforeCompletion, now $now",
+                startedAt in beforeCompletion..now)
+            now - startedAt
+        } else 0L
+        assertEquals(millis.toLong() + elapsed, media.currentPositionRaw.toLong())
     }
 
     @Test fun firstGrainSuspendsAndReleaseSeeksOnceWithCapturedIntent() = withPlayer { _, range, media, queue ->
@@ -78,6 +88,7 @@ class LibraryFineSeekTransportTest : InlineLibraryPlaybackFixture() {
     }
 
     @Test fun failureAfterSuspensionRecoversOnceWhileTheGestureIsCurrent() = withPlayer { _, range, media, queue ->
+        val generation = live.generation
         val (gesture, audio) = begin(range)
         audio.started()
         idle()
@@ -88,6 +99,7 @@ class LibraryFineSeekTransportTest : InlineLibraryPlaybackFixture() {
         audio.failedAfterStart()
         assertFalse(gesture.finish())
         completeSingleSeek(media, queue, target, resume = true)
+        assertEquals(generation, live.generation)
         noStart()
     }
 
