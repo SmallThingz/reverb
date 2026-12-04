@@ -1,7 +1,9 @@
 package app.smallthingz.reverb
 
+import android.Manifest
 import android.net.Uri
 import android.os.Bundle
+import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +15,47 @@ private const val VIEWPORT = "native_onboarding_viewport"
 private const val DIRECTORY = "native_settings_directory_result_key"
 internal const val NATIVE_SCREEN_STATES = "android_native_screen_states"
 internal const val NATIVE_ROUTES = "android_native_routes"
+
+/** The released Activity registered microphone and storage before its other launchers.
+ * Recover only a launch or an undelivered raw result. A registered key outlives its request.
+ */
+internal fun restoreReleasedHomePermissions(
+    activity: ComponentActivity,
+    saved: Bundle,
+    savedHome: Bundle?,
+    homeOwner: () -> NativeHomeScreen,
+) {
+    val nativeState = saved.containsKey(NATIVE_SCREEN_STATES)
+    val savedOutstanding = savedHome?.getStringArrayList("releasedOutstanding").orEmpty()
+    if (nativeState && savedOutstanding.isEmpty()) return
+
+    val permissions = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        if (requiresLegacyPublicStoragePermission()) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+    val requested = mutableSetOf<String>()
+    if (!nativeState) {
+        if (saved.getBoolean("microphone_permission_requested")) requested.add(Manifest.permission.RECORD_AUDIO)
+        if (saved.getBoolean("storage_permission_requested")) requested.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+    val registry = activity.activityResultRegistry
+    val registryState = Bundle().also(registry::onSaveInstanceState)
+    val launched = registryState.getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS").orEmpty()
+    val pending = registryState.getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")
+    val outstanding = permissions.mapIndexedNotNull { index, permission ->
+        val key = "activity_rq#$index"
+        if ((!nativeState || permission in savedOutstanding) && (key in launched || pending?.containsKey(key) == true))
+            key to permission else null
+    }
+    if (requested.isEmpty() && outstanding.isEmpty() && savedOutstanding.isEmpty()) return
+    val home = homeOwner()
+    home.restoreReleasedPermissionRequests(requested, outstanding.mapTo(mutableSetOf()) { it.second })
+    for ((key, permission) in outstanding) {
+        registry.register(key, activity, ActivityResultContracts.StartActivityForResult()) { result ->
+            home.receiveReleasedPermissionResult(permission, result.resultCode, result.data)
+        }
+    }
+}
 
 private fun Bundle?.fields(vararg keys: String): Bundle = this?.let { source ->
     Bundle(source).apply { keySet().toList().filterNot { it in keys }.forEach(::remove) }

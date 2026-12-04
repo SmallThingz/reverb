@@ -135,6 +135,11 @@ class MainActivity : ComponentActivity() {
         motion.movementChanged = ::updateFeedbackVisibility
         setContentView(insetHost)
         publishTheme()
+        if (savedInstanceState != null && routes.current != "onboarding") {
+            restoreReleasedHomePermissions(this, savedInstanceState, pendingState.getBundle("home")) {
+                owner("home") as NativeHomeScreen
+            }
+        }
         resultHost.restoreRegistrations()
         val backCallback = object : OnBackPressedCallback(true) {
             private var target = BackTarget.PANEL

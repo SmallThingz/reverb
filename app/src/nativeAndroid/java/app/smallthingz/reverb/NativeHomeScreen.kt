@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,6 +12,7 @@ import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewTreeObserver
+import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -46,6 +48,7 @@ internal class NativeHomeScreen(
     private var lastAppliedRead = 0L
     private var retiredThroughRead = 0L
     private val requested = mutableSetOf<String>()
+    private val releasedOutstanding = mutableSetOf<String>()
     private var pendingPermission: String? = null
     private var deniedPermission: String? = null
     private var reviewingPermission = false
@@ -139,6 +142,7 @@ internal class NativeHomeScreen(
     override fun saveState() = Bundle().apply {
         selected?.let { putByte("buffer", it.storageCode) }
         putStringArrayList("requested", ArrayList(requested))
+        if (releasedOutstanding.isNotEmpty()) putStringArrayList("releasedOutstanding", ArrayList(releasedOutstanding))
         putString("pendingPermission", pendingPermission)
         putString("deniedPermission", deniedPermission)
         putBoolean("reviewingPermission", reviewingPermission)
@@ -147,6 +151,8 @@ internal class NativeHomeScreen(
         if (state.containsKey("buffer")) selected = BufferSlot.entries.firstOrNull { it.storageCode == state.getByte("buffer") }
         requested.clear()
         state.getStringArrayList("requested")?.let(requested::addAll)
+        releasedOutstanding.clear()
+        state.getStringArrayList("releasedOutstanding")?.filterTo(releasedOutstanding, ::isRequiredPermission)
         pendingPermission = state.getString("pendingPermission")
         deniedPermission = state.getString("deniedPermission")
         reviewingPermission = state.getBoolean("reviewingPermission")
@@ -156,9 +162,44 @@ internal class NativeHomeScreen(
     private fun needsSettings(permission: String) =
         permission in requested && !activity.shouldShowRequestPermissionRationale(permission)
 
+    private fun isRequiredPermission(permission: String) = permission == Manifest.permission.RECORD_AUDIO ||
+        permission == Manifest.permission.WRITE_EXTERNAL_STORAGE && requiresLegacyPublicStoragePermission()
+
+    /** The Activity identifies launched or undelivered released keys before installing the replay callbacks. */
+    internal fun restoreReleasedPermissionRequests(requested: Set<String>, outstanding: Set<String>) {
+        if (closed) return
+        releasedOutstanding.clear()
+        outstanding.filterTo(releasedOutstanding, ::isRequiredPermission)
+        // A released launcher sets its requested flag before the OS answers. An interrupted first
+        // request must still be retryable, so only completed launches become denial history here.
+        requested.filterTo(this.requested) { isRequiredPermission(it) && it !in releasedOutstanding }
+        publish()
+    }
+
+    internal fun receiveReleasedPermissionResult(permission: String, resultCode: Int, data: Intent?): Boolean {
+        if (closed || !releasedOutstanding.remove(permission)) return false
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            val index = data.getStringArrayExtra(RequestMultiplePermissions.EXTRA_PERMISSIONS)?.indexOf(permission) ?: -1
+            recordPermissionDecision(permission,
+                data.getIntArrayExtra(RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS)?.getOrNull(index))
+        }
+        bindIfPermitted()
+        publish()
+        return true
+    }
+
+    private fun recordPermissionDecision(permission: String, decision: Int?) {
+        if (decision != PackageManager.PERMISSION_GRANTED && decision != PackageManager.PERMISSION_DENIED) return
+        requested.add(permission)
+        if (decision == PackageManager.PERMISSION_DENIED &&
+            activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) deniedPermission = permission
+    }
+
+    private fun permissionRequestPending() = pendingPermission != null || releasedOutstanding.isNotEmpty() || reviewingPermission
+
     private fun requestMissingPermission() {
         val permission = permissionMissing() ?: return bindIfPermitted()
-        if (pendingPermission != null || reviewingPermission) return
+        if (permissionRequestPending()) return
         if (needsSettings(permission)) reviewPermissionInSettings() else {
             pendingPermission = permission
             try {
@@ -171,7 +212,7 @@ internal class NativeHomeScreen(
     }
 
     private fun reviewPermissionInSettings() {
-        if (reviewingPermission || pendingPermission != null) return
+        if (permissionRequestPending()) return
         deniedPermission = null
         if (permissionMissing() == null) return bindIfPermitted()
         reviewingPermission = true
@@ -190,12 +231,7 @@ internal class NativeHomeScreen(
         val index = permissions.indexOf(pending)
         if (permissions.isNotEmpty() && index < 0) return false
         pendingPermission = null
-        val decision = results.getOrNull(index)
-        if (decision == PackageManager.PERMISSION_GRANTED || decision == PackageManager.PERMISSION_DENIED) {
-            requested.add(pending)
-            if (decision == PackageManager.PERMISSION_DENIED &&
-                activity.checkSelfPermission(pending) != PackageManager.PERMISSION_GRANTED) deniedPermission = pending
-        }
+        recordPermissionDecision(pending, results.getOrNull(index))
         bindIfPermitted()
         publish()
         return true
@@ -469,7 +505,7 @@ internal class NativeHomeScreen(
         if (missing != null) return NativePage(text(R.string.permission_required), toolbar + listOf(
             NativeItem("permission.detail", permissionMessage(missing), kind = "text"),
             NativeItem("permission.allow", text(if (needsSettings(missing)) R.string.open_settings else R.string.allow),
-                enabled = pendingPermission == null && !reviewingPermission), nav), sheet = sheet)
+                enabled = !permissionRequestPending()), nav), sheet = sheet)
         if (preparingRange != null) return NativePage(text(R.string.export_range_title), listOf(
             NativeItem("range.heading", text(R.string.export_range_title), kind = "heading"),
             NativeItem("range.preparing", text(R.string.preparing_audio_selection), kind = "text"),
