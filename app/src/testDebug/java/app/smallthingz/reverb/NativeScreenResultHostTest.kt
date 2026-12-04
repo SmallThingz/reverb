@@ -20,6 +20,7 @@ import org.robolectric.annotation.LooperMode
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
+@LooperMode(LooperMode.Mode.PAUSED)
 class NativeScreenResultHostTest {
     private class Registry : ActivityResultRegistry() {
         var lastCode = -1
@@ -29,8 +30,91 @@ class NativeScreenResultHostTest {
         }
     }
 
+    private fun Registry.state() = Bundle().also(this::onSaveInstanceState)
+
+    private fun Bundle.mappings(): Map<String, Int> =
+        getStringArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_KEYS").orEmpty()
+            .zip(getIntegerArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_RCS").orEmpty()).toMap()
+
+    @Test fun completedRawPermissionAndPickerRequestsReleaseTheirRegistryMappings() {
+        val registry = Registry()
+        val peer = registry.register("unrelated", RequestMultiplePermissions()) {}
+        peer.launch(arrayOf("unrelated-permission"))
+        val baseline = registry.state()
+        val received = mutableListOf<Int>()
+        val screen = object : NativeScreen {
+            override fun page(): NativePage = error("Unexpected render")
+            override fun action(id: String, value: String) = error("Unexpected action")
+            override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
+                received.add(requestCode)
+            override fun permissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray): Boolean =
+                received.add(requestCode)
+        }
+        val host = NativeScreenResultHost(registry, NativeRouteStack(false, null), null) { screen }
+        try {
+            val caller = host.caller("home")
+            repeat(32) { i ->
+                if (i % 2 == 0) host.requestPermissions(caller, i, arrayOf("microphone"))
+                else host.launchPicker(caller, i, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+                assertTrue(registry.dispatchResult(registry.lastCode, Activity.RESULT_CANCELED, null))
+                assertEquals((0..i).toList(), received)
+                if (i == 15) {
+                    // MainActivity snapshots requests immediately before ComponentActivity saves its registry.
+                    assertTrue(host.snapshot().isEmpty())
+                    val saved = registry.state()
+                    assertEquals(baseline.mappings(), saved.mappings())
+                    assertEquals(baseline.mappings(), Registry().apply { onRestoreInstanceState(saved) }.state().mappings())
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(baseline.mappings(), registry.state().mappings())
+            assertEquals(listOf("unrelated"), registry.state().getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS"))
+            assertTrue(host.snapshot().isEmpty())
+            host.requestPermissions(caller, 32, arrayOf("microphone"))
+            host.close()
+            assertFalse(registry.dispatchResult(registry.lastCode, Activity.RESULT_OK, Intent()))
+            assertTrue(requireNotNull(registry.state().getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).isEmpty)
+            assertEquals(baseline.mappings(), registry.state().mappings())
+            assertEquals(32, received.size)
+        } finally {
+            host.close()
+            peer.unregister()
+        }
+    }
+
+    @Test fun reentrantSaveKeepsOnlyTheReplacementAndCloseDropsItsLateResult() {
+        val registry = Registry()
+        val delivered = mutableListOf<Int>()
+        lateinit var host: NativeScreenResultHost
+        val screen = object : NativeScreen {
+            override fun page(): NativePage = error("Unexpected render")
+            override fun action(id: String, value: String) = error("Unexpected action")
+            override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+                delivered += requestCode
+                val oldCode = registry.lastCode
+                host.launchPicker(host.caller("home"), 2, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+                val survivor = host.snapshot().single()
+                val saved = registry.state()
+                assertEquals(mapOf(survivor to registry.lastCode), saved.mappings())
+                assertEquals(listOf(survivor), saved.getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS"))
+                assertFalse(registry.dispatchResult(oldCode, Activity.RESULT_OK, Intent()))
+                return true
+            }
+        }
+        host = NativeScreenResultHost(registry, NativeRouteStack(false, null), null) { screen }
+        try {
+            host.launchPicker(host.caller("home"), 1, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+            assertTrue(registry.dispatchResult(registry.lastCode, Activity.RESULT_OK, Intent()))
+            assertEquals(listOf(1), delivered)
+            host.close()
+            assertFalse(registry.dispatchResult(registry.lastCode, Activity.RESULT_OK, Intent()))
+            assertTrue(registry.state().mappings().isEmpty())
+        } finally {
+            host.close()
+        }
+    }
+
     @Test
-    @LooperMode(LooperMode.Mode.PAUSED)
     fun latePickerAfterLibraryReopensCannotConsumeItsReplacementRequest() {
         val routes = NativeRouteStack(false, listOf("home", "library"))
         val registry = Registry()
@@ -55,7 +139,8 @@ class NativeScreenResultHostTest {
             var oldResultArrived = false
             Handler(Looper.getMainLooper()).postDelayed({
                 oldResultArrived = true
-                registry.dispatchResult(firstCode, Activity.RESULT_OK, Intent().setData(Uri.parse("content://docs/old")))
+                assertFalse(registry.dispatchResult(firstCode, Activity.RESULT_OK,
+                    Intent().setData(Uri.parse("content://docs/old"))))
             }, 100)
             assertTrue(routes.navigate("settings"))
             host.retireRemoved()
@@ -76,6 +161,9 @@ class NativeScreenResultHostTest {
             assertTrue(registry.dispatchResult(freshCode, Activity.RESULT_OK, Intent().setData(Uri.parse("content://docs/new"))))
             assertEquals(listOf("content://docs/new"), received)
             assertTrue(host.snapshot().isEmpty())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(registry.state().mappings().isEmpty())
+            assertTrue(requireNotNull(registry.state().getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).isEmpty)
         } finally {
             host.close()
         }
@@ -120,6 +208,7 @@ class NativeScreenResultHostTest {
         }
         after.restoreRegistrations()
         assertEquals(listOf("settings:picker:7"), received)
+        assertEquals(listOf(permission), restored.state().mappings().values.toList())
         val granted = Intent().putExtra(RequestMultiplePermissions.EXTRA_PERMISSIONS, arrayOf("microphone"))
             .putExtra(RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS, intArrayOf(PackageManager.PERMISSION_GRANTED))
         assertTrue(restored.dispatchResult(permission, Activity.RESULT_OK, granted))
@@ -127,6 +216,9 @@ class NativeScreenResultHostTest {
         restored.dispatchResult(permission, Activity.RESULT_OK, granted)
         assertEquals(listOf("settings:picker:7", "library:permission:7"), received)
         assertTrue(after.snapshot().isEmpty())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(restored.state().mappings().isEmpty())
+        assertTrue(requireNotNull(restored.state().getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).isEmpty)
         after.close()
     }
 }

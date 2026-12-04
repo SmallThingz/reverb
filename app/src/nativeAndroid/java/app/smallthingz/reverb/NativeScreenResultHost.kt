@@ -1,7 +1,11 @@
 package app.smallthingz.reverb
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContract
@@ -19,10 +23,24 @@ internal class NativeScreenResultHost(
 ) : AutoCloseable {
     private val requests = NativeScreenRequests(routes, restored)
     private val launchers = mutableMapOf<String, ActivityResultLauncher<*>>()
+    private val main = Handler(Looper.getMainLooper())
+    private val completed = mutableListOf<() -> Unit>()
+    private val unregisterCompleted = Runnable {
+        completed.forEach { it() }
+        completed.clear()
+    }
     private var closed = false
 
     fun caller(route: String) = requests.caller(route)
-    fun snapshot() = requests.snapshot()
+    fun snapshot(): ArrayList<String> {
+        flushCompleted()
+        return requests.snapshot()
+    }
+
+    private fun flushCompleted() {
+        main.removeCallbacks(unregisterCompleted)
+        unregisterCompleted.run()
+    }
 
     fun restoreRegistrations() {
         for (request in requests.registrations()) {
@@ -69,24 +87,68 @@ internal class NativeScreenResultHost(
 
     private fun <I, O> register(request: Request, contract: ActivityResultContract<I, O>,
                                 receive: (NativeScreen, Int, O) -> Unit): ActivityResultLauncher<I> {
-        val launcher = registry.register(request.key, contract) { result ->
+        fun deliver(result: O) {
             if (!closed) requests.deliver(request.key, request.kind) { route, code ->
-                launchers.remove(request.key)?.unregister()
                 receive(owner(route), code, result)
             }
         }
-        if (!closed && requests.isPending(request.key)) launchers[request.key] = launcher
-        else launcher.unregister()
+
+        var registering = true
+        var replay: (() -> Unit)? = null
+        val launcher = registry.register(request.key, contract) { result ->
+            if (registering) {
+                replay = {
+                    // AndroidX 1.13 removes a parked raw result during register(), but leaves
+                    // its launch marker. Typed dispatch consumes that marker before callback.
+                    val finished = launchers.remove(request.key)
+                    launchedCode(request.key)?.let { registry.dispatchResult(it, result) }
+                    finished?.unregister()
+                    deliver(result)
+                }
+            } else {
+                val finished = launchers.remove(request.key)
+                if (finished != null) {
+                    // Raw dispatch removes the launch marker only after returning from here.
+                    var inCallback = true
+                    completed.add {
+                        // A screen may synchronously save or close its host during delivery.
+                        if (inCallback) launchedCode(request.key)?.let { registry.dispatchResult(it, result) }
+                        finished.unregister()
+                    }
+                    if (completed.size == 1) main.post(unregisterCompleted)
+                    deliver(result)
+                    inCallback = false
+                }
+            }
+        }
+        launchers[request.key] = launcher
+        registering = false
+        replay?.invoke()
         return launcher
     }
 
+    private fun launchedCode(key: String): Int? {
+        val state = Bundle().also(registry::onSaveInstanceState)
+        if (key !in state.getStringArrayList("KEY_COMPONENT_ACTIVITY_LAUNCHED_KEYS").orEmpty()) return null
+        val index = state.getStringArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_KEYS")?.indexOf(key) ?: return null
+        return state.getIntegerArrayList("KEY_COMPONENT_ACTIVITY_REGISTERED_RCS")?.getOrNull(index)
+    }
+
+    private fun abandon(key: String) {
+        val launcher = launchers.remove(key) ?: return
+        // Unregister alone preserves an in-flight request code. A late result would then
+        // be parked for a caller that no longer exists, including across recreation.
+        launchedCode(key)?.let { registry.dispatchResult(it, Activity.RESULT_CANCELED, null) }
+        launcher.unregister()
+    }
+
     fun retireRemoved() {
-        requests.retireRemoved().forEach { launchers.remove(it)?.unregister() }
+        requests.retireRemoved().forEach(::abandon)
     }
 
     override fun close() {
         closed = true
-        launchers.values.forEach { it.unregister() }
-        launchers.clear()
+        flushCompleted()
+        launchers.keys.toList().forEach(::abandon)
     }
 }
