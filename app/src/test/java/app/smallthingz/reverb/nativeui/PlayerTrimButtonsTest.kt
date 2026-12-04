@@ -65,7 +65,15 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
 
     private fun openMounted(row: RecordingEntity): NativeLibraryRange {
         val id = rowId(row)
-        val recording = requireNotNull(fields.findViewWithTag<Button>(id)) { "No mounted recording $id" }
+        val host = fields
+        val rows = ReflectionHelpers.getField<NativeLibraryRecordingRows>(window, "recordingRows")
+        val buttons = (0 until host.childCount).map(host::getChildAt).filterIsInstance<Button>()
+        val matches = buttons.filter { rows.owns(it, id) }
+        assertEquals("Mounted recording $id in ${host.width}x${host.height} fields with buttons ${buttons.map { it.text }}",
+            1, matches.size)
+        val recording = matches.single()
+        assertTrue("Recording $id must accept a click on screen",
+            recording.isAttachedToWindow && recording.isShown && recording.isEnabled && recording.isClickable)
         assertTrue(id, recording.performClick())
         render()
         return requireNotNull(detail).also { assertEquals(row, it.row) }
