@@ -21,11 +21,8 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
 import org.smallthingz.ui.NativeReaderPalette
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /** Four platform accessibility/focus targets share native-ui's duration, profile and choice rules. */
 internal open class NativeHomeDurationWheel(context: Context, private val settingsInput: Boolean) : ViewGroup(context) {
@@ -162,105 +159,11 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         for (i in cols.indices) cols[i].layout(startX(i, width), 0, endX(i, width), height)
     }
 
-    // Keep fractional draw positions independent of the four integer child hit rectangles.
     override fun onDraw(canvas: Canvas) {
         if (model == null) return
-        val density = dp
-        val cy = height * .5f - .75f * density
-        val profileWidth = width * .19f
-        val profileStart = width - profileWidth
-        val gap = 14f * density
-        val timeWidth = (profileStart - gap).coerceAtLeast(1f) / 3f
-        val radius = 52f * density
-        val perspective = 320f * density
-        val profileCenter = profileStart + profileWidth * .5f
-        linePaint.color = border
-        for (i in cols.indices) {
-            val cx = if (i == 3) profileCenter else timeWidth * (i + .5f)
-            val halfWidth = if (i == 3) profileWidth * .34f else timeWidth * .38f
-            drawGrid(canvas, fraction(i), cx, cy, halfWidth, radius, perspective)
-        }
-        val divider = profileStart - gap * .5f
-        linePaint.alpha = 153
-        canvas.drawLine(divider, 0f, divider, height.toFloat(), linePaint)
-        val overflow = faces[1]
-        colonPaint.color = if (overflow and 1 != 0) error else muted
-        canvas.drawText(":", timeWidth, cy + colonBaseline, colonPaint)
-        colonPaint.color = if (overflow and 3 != 0) error else muted
-        canvas.drawText(":", timeWidth * 2f, cy + colonBaseline, colonPaint)
-        for (i in cols.indices) {
-            val cx = if (i == 3) profileCenter else timeWidth * (i + .5f)
-            drawValues(canvas, i, cx, cy, radius, perspective)
-        }
-    }
-
-    private fun fraction(index: Int) = if (column == index) position - rounded else 0f
-
-    private fun drawGrid(canvas: Canvas, fraction: Float, cx: Float, cy: Float, halfWidth: Float,
-                         radius: Float, perspective: Float) {
-        var previousY = Float.NaN
-        var previousWidth = 0f
-        var previousAlpha = 0f
-        for (offset in -3..3) {
-            val relative = offset + .5f - fraction
-            val distance = abs(relative)
-            if (distance >= 2.12f) continue
-            val angle = relative * 42f * PI.toFloat() / 180f
-            val cosine = cos(angle)
-            if (cosine <= 0f) continue
-            val y = cy + sin(angle) * radius
-            val z = cosine * radius - radius
-            val projection = perspective / (perspective - z)
-            val width = halfWidth * (projection * (1f - minOf(distance, 1.8f) * .035f))
-            val fade = ((2.12f - distance) / .75f).coerceIn(0f, 1f)
-            val alpha = .36f * cosine * (.35f + fade * .65f)
-            linePaint.alpha = (alpha * 255f).toInt()
-            canvas.drawLine(cx - width, y, cx + width, y, linePaint)
-            if (!previousY.isNaN()) {
-                linePaint.alpha = (minOf(previousAlpha, alpha) * 255f).toInt()
-                canvas.drawLine(cx - previousWidth, previousY, cx - width, y, linePaint)
-                canvas.drawLine(cx + previousWidth, previousY, cx + width, y, linePaint)
-            }
-            previousY = y
-            previousWidth = width
-            previousAlpha = alpha
-        }
-    }
-
-    private fun drawValues(canvas: Canvas, index: Int, cx: Float, cy: Float, radius: Float, perspective: Float) {
-        val fraction = fraction(index)
-        val paint = if (index == 3) profilePaint else valuePaint
-        val baseline = if (index == 3) profileBaseline else valueBaseline
-        // Low four bits color dividers. Each column then has seven bits, from -3 to +3.
-        val errors = faces[1] ushr (4 + 7 * index)
-        for (offset in -3..3) {
-            val relative = offset - fraction
-            val distance = abs(relative)
-            if (distance >= 2.34f) continue
-            val angle = relative * 42f * PI.toFloat() / 180f
-            val cosine = cos(angle)
-            if (cosine <= 0f) continue
-            val over = errors and (1 shl (offset + 3)) != 0
-            val mix = (1f - distance / .85f).coerceIn(0f, 1f)
-            paint.color = if (over) error else faceInk(mix)
-            val fade = ((2.34f - distance) / .42f).coerceIn(0f, 1f)
-            paint.alpha = (cosine.coerceAtLeast(.18f) * (.55f + fade * .45f) * 255f).toInt()
-            val z = cosine * radius - radius
-            val scale = perspective / (perspective - z) * (1f - minOf(distance, 1.5f) * .05f)
-            canvas.save()
-            canvas.translate(cx, cy + sin(angle) * radius)
-            canvas.scale(scale, scale * cosine)
-            canvas.drawText(names[index][offset + 3], 0f, baseline, paint)
-            canvas.restore()
-        }
-    }
-
-    private fun faceInk(mix: Float): Int {
-        if (mix == 0f) return muted
-        if (mix == 1f) return ink
-        fun channel(from: Int, to: Int) = (from + (to - from) * mix).toInt()
-        return Color.rgb(channel(Color.red(muted), Color.red(ink)),
-            channel(Color.green(muted), Color.green(ink)), channel(Color.blue(muted), Color.blue(ink)))
+        HomeDurationBridge.draw(canvas, linePaint, colonPaint, valuePaint, profilePaint, names, ":",
+            width, height, dp, column, position - rounded, faces[1], border, muted, ink, error,
+            colonBaseline, valueBaseline, profileBaseline)
     }
 
     private fun begin(i: Int): Boolean {

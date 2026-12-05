@@ -210,6 +210,7 @@ REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
 CANVAS = 'Landroid/graphics/Canvas;'
 PAINT = 'Landroid/graphics/Paint;'
+CURRENT_EXPORTS[MIGRATED[DURATION_WHEEL]]['draw'] = '(' + CANVAS + PAINT * 4 + '[[' + STRING + STRING + 'IIFIFIIIIIFFF)V'
 PATH = 'Landroid/graphics/Path;'
 REFRESH_SURFACE = SUPPLIER + 'LibraryRefreshSurface;'
 REFRESH_MOUNT = SUPPLIER + 'LibraryRefreshMount;'
@@ -726,8 +727,12 @@ def check_manifest(xml):
             and launcher.get(ANDROID + 'enabled', 'true') == 'true', 'expected exported MainActivity launcher')
 
 
+WHEEL_PARENT = 'Landroid/view/ViewGroup;'
+
+
 def class_blocks(lines):
     descriptor = None
+    wheel_parent = False
     body = []
     for line in lines:
         header = line.startswith("  Class descriptor") and re.fullmatch(r"  Class descriptor\s*: '([^']+)'\s*", line)
@@ -735,8 +740,13 @@ def class_blocks(lines):
             if descriptor:
                 yield descriptor, ''.join(body)
             descriptor = header[1]
+            wheel_parent = False
             body = []
-        elif descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
+        elif line.startswith('  Superclass'):
+            wheel_parent = line.rstrip().endswith("'" + WHEEL_PARENT + "'")
+            if wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)):
+                body.append(line)
+        elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
                                           (SUPPLIER in line or any(owner in line for owner in (WINDOW, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
     require(descriptor, 'empty DEX class table')
@@ -776,6 +786,21 @@ def check_refresh_source(source):
             and re.search(r'\bindicator\s*\?\.\s*sample\s*\(', sample)
             and not re.search(r'\boverride\s+fun\s+(?:draw|onDraw)\s*\(', viewport),
             'missing mounted LibraryRefreshMount sampling or obsolete viewport draw')
+
+
+def wheel_paints(owner, body):
+    bridge = MIGRATED[DURATION_WHEEL]
+    if owner == bridge or bridge + '.draw:' not in body:
+        return False
+    sig = '(' + CANVAS + ')V'
+    flags = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(sig)
+                      + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+    access = set(flags[1].split()) if flags else set()
+    return (bool(access & {'PROTECTED', 'PUBLIC'}) and not access & {'STATIC', 'ABSTRACT', 'NATIVE'}
+            and re.search(r"^  Superclass\s*: '" + re.escape(WHEEL_PARENT) + "'", body, re.M)
+            and re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, '
+                          + re.escape(bridge + '.draw:' + CURRENT_EXPORTS[bridge]['draw']) + r'(?=\s|$)',
+                          method_code(body, owner, 'onDraw', sig)))
 
 
 def check_refresh_draw(classes):
@@ -868,6 +893,7 @@ def check_dex(blocks, contract='current'):
     window_calls = set()
     plate_curve_calls = set()
     pcm_caller = False
+    wheel_painters = set()
     control_calls = set()
     projection_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
@@ -895,6 +921,8 @@ def check_dex(blocks, contract='current'):
         if contract == 'current' and (descriptor in MIGRATED or descriptor.startswith(SUPPLIER) and descriptor not in SUPPLIER_OWNERS):
             stale = re.search(r"name\s*: '([^']+)'\s+type\s*: '[^']+'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b", body)
             require(not stale, f'obsolete native DEX provider {descriptor}.{stale[1] if stale else ""}')
+        if contract == 'current' and wheel_paints(descriptor, body):
+            wheel_painters.add(descriptor)
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
         for opcode, owner, name, sig in call.findall(body):
             if contract != 'current' and owner != WINDOW:
@@ -989,6 +1017,9 @@ def check_dex(blocks, contract='current'):
         callback = method_code(classes[TYPOGRAPHY], TYPOGRAPHY, 'measureTimestamp', managed[TYPOGRAPHY]['measureTimestamp'])
         require(('static', TIMESTAMP, 'measure', exported[TIMESTAMP]['measure']) in control_call.findall(callback),
                 'missing PlayerTimestampMeasure.measure call in measureTimestamp')
+        # Prefer the original owner; after R8 renaming identify its Android virtual callback.
+        require(DURATION_WHEEL in wheel_painters if DURATION_WHEEL in classes else bool(wheel_painters),
+                'missing HomeDurationBridge.draw in wheel onDraw(Canvas)')
         check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
         require(re.search(r"name\s*: '<init>'\s+type\s*: '\(\)V'\s+access\s*: 0x[0-9a-fA-F]+ \([^)]*\bPRIVATE\b", route),

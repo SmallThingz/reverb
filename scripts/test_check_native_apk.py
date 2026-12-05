@@ -126,8 +126,18 @@ def refresh_fixture(owner):
     return ''
 
 
+def wheel_fixture():
+    owner = gate.DURATION_WHEEL
+    sig = '(' + gate.CANVAS + ')V'
+    bridge = gate.MIGRATED[owner]
+    return dex_class(owner, method('onDraw', sig, 'PROTECTED') +
+                     callback(owner, 'onDraw').replace(':()V', ':' + sig) +
+                     call(bridge, 'draw', gate.CURRENT_EXPORTS[bridge]['draw']).replace('invoke-direct', 'invoke-static/range'),
+                     gate.WHEEL_PARENT)
+
+
 def other_classes():
-    blocks = [dex_class(gate.REFRESH_VIEWPORT)]
+    blocks = [dex_class(gate.REFRESH_VIEWPORT), wheel_fixture()]
     blocks.extend(dex_class(leaf, refresh_fixture(leaf), gate.VIEW) for leaf in REFRESH_LEAVES)
     load_core = '000000: 7100 0000 0000 |0000: invoke-static {}, ' + HOME_LOADER + '.loadCore:()V\n'
     blocks.extend((
@@ -251,6 +261,27 @@ class DexBoundaryTest(unittest.TestCase):
     def test_retired_library_attach_owner(self):
         with self.assertRaisesRegex(ValueError, 'obsolete app-owned Library attachment grant'):
             self.check(listener(), dex_class(gate.APP + 'NativeLibraryAttachPlayback;'))
+
+    def test_wheel_draw_is_an_external_view_callback(self):
+        good = dict(fixture_blocks(listener()))
+        owner = gate.DURATION_WHEEL
+        bridge = gate.MIGRATED[owner]
+        wheel = good[owner]
+        wrong = wheel.replace(bridge + '.draw:', 'Ldecoy;.draw:')
+        for bad in (wrong, wheel.replace('.onDraw:', '.helper:'), wheel.replace('PROTECTED', 'STATIC'),
+                    wheel.replace(gate.WHEEL_PARENT, 'Ljava/lang/Object;'), wheel.replace('invoke-static', 'invoke-virtual'),
+                    wheel.replace('(Landroid/graphics/Canvas;)V', '()V')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.check_dex((good | {owner: bad}).items())
+        # A bridge self-call or unrelated callback cannot repair an inert named wheel.
+        for decoy in (bridge, 'Lfixture/Other;'):
+            with self.subTest(decoy=decoy), self.assertRaisesRegex(ValueError, 'wheel onDraw'):
+                gate.check_dex((good | {owner: wrong, decoy: good.get(decoy, '') + wheel.replace(
+                    owner[1:-1].replace('/', '.'), decoy[1:-1].replace('/', '.'))}).items())
+        # Feed renamed, visibility-widened bytecode through the real streaming parser.
+        renamed = wheel_fixture().replace(owner, 'La/b;').replace(owner[1:-1].replace('/', '.'), 'a.b')
+        del good[owner]
+        gate.check_dex((good | dict(gate.class_blocks(io.StringIO(renamed.replace('PROTECTED', 'PUBLIC'))))).items())
 
     def test_range_view_mount_declaration(self):
         owner = gate.RANGE_VIEW_SLOTS
@@ -656,6 +687,14 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             + pkg + 'NativeHomeBufferProjection projection = new ' + pkg + 'NativeHomeBufferProjection(); '
             + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
         src = src.replace('class ReverbToolbarIcons {', 'class ReverbToolbarIcons { Object glyph() { return new ' + pkg + 'NativeHomeGlyphDrawable(null,1f,160); } ')
+        # The current wheel paints in an Android callback, not the generic supplier caller.
+        src = src.replace('class NativeHomeDurationWheel {', """class NativeHomeDurationWheel extends android.view.ViewGroup {
+            NativeHomeDurationWheel(android.content.Context c) { super(c); }
+            protected void onLayout(boolean changed,int l,int t,int r,int b) {}
+            protected void onDraw(android.graphics.Canvas c) {
+                app.smallthingz.nativecomponents.reverb.HomeDurationBridge.draw(c,null,null,null,null,null,":",
+                    0,0,1f,0,0f,0,0,0,0,0,0f,0f,0f);
+            }""")
         sources['App.java'] = src
         sources['HomeRangeCaller.java'] = HOME_CALLER_JAVA
         sources.pop('NativeMeasuredBlob.java')
@@ -725,6 +764,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner not in gate.SUPPLIER_STATIC:
                 target += '.INSTANCE'
             for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                if owner == gate.MIGRATED[gate.DURATION_WHEEL] and name == 'draw':
+                    continue  # Must come from the wheel callback itself.
                 args = re.findall(r'\[*(?:L[^;]+;|[BIJFDZ])', sig[1:sig.index(')')])
                 calls.append(f"{target}.{name}({', '.join(defaults.get(t, 'null') for t in args)});")
         sources['SupplierCaller.java'] = 'package fixture; class SupplierCaller { void call() {' + '\n'.join(calls) + '} }'
@@ -1882,6 +1923,19 @@ class DynamicMaterialLinkTest(unittest.TestCase):
 
 
 class OfficialRunnerTest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('REVERB_HOME_WHEEL_DEX'), 'supply D8 output from the selected Kotlin wheel and bridge')
+    def test_selected_wheel_draw(self):
+        dump = subprocess.check_output([os.getenv('DEXDUMP', 'dexdump'), '-d', '-n', os.environ['REVERB_HOME_WHEEL_DEX']], text=True)
+        real = dict(gate.class_blocks(io.StringIO(dump)))
+        owner = gate.DURATION_WHEEL
+        bridge = gate.MIGRATED[owner]
+        self.assertIn(owner, real)
+        self.assertIn(bridge, real)
+        good = dict(fixture_blocks(listener())) | real
+        gate.check_dex(good.items())
+        with self.assertRaisesRegex(ValueError, 'wheel onDraw'):
+            gate.check_dex((good | {owner: real[owner].replace(bridge + '.draw:', 'Ldecoy;.draw:')}).items())
+
     @unittest.skipUnless(os.getenv('REVERB_COMPILER_RECEIPT'), 'supply a qualification runner compiler receipt')
     def test_official_executed_compiler_manifest(self):
         path = Path(os.environ['REVERB_COMPILER_RECEIPT'])
