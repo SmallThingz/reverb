@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryToolbarMotion
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
@@ -16,8 +17,7 @@ internal data class NativeToolbarGlyphArt(val drawable: Drawable, val size: Int,
 internal class NativeLibraryToolbarGlyph(context: Context) {
     private data class Face(val bounds: Rect, val ink: Int, val rtl: Boolean)
     private val path by lazy { NativeBackIncidentPath(context) }
-    private var closeMotion = LibraryTopBarCloseMotion()
-    private var libraryOpen = false
+    private val closeMotion = LibraryToolbarMotion()
     private var home: Face? = null
     private var back: Face? = null
     private var selection = false
@@ -26,17 +26,15 @@ internal class NativeLibraryToolbarGlyph(context: Context) {
     private var heldAlpha = 255
 
     fun navigation(from: String, to: String) {
-        closeMotion.onNavigation(from == "library", to == "library")
-        libraryOpen = to == "library"
+        closeMotion.navigation(from == "library", to == "library")
     }
 
-    fun predictiveBack() { libraryOpen = true }
+    fun predictiveBack() = closeMotion.predictiveBack()
 
     fun sample(pose: Float, preview: Boolean, terminal: Boolean) {
         // The navigation stack stays on Library until a committed Back reaches zero.
         // Its visual close starts at acceptance and retires at that same terminal frame.
-        if (terminal && libraryOpen) navigation("library", "home")
-        progress = closeMotion.progress(pose, libraryOpen, preview)
+        progress = closeMotion.sample(pose, preview, terminal)
     }
 
     fun releaseArt() {
@@ -53,8 +51,7 @@ internal class NativeLibraryToolbarGlyph(context: Context) {
     fun clear() {
         releaseArt()
         clearFaces()
-        closeMotion = LibraryTopBarCloseMotion()
-        libraryOpen = false
+        closeMotion.clear()
         progress = 0f
     }
 

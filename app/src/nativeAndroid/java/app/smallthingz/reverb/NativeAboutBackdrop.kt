@@ -1,8 +1,7 @@
 package app.smallthingz.reverb
 
 import android.os.Bundle
-import java.io.ByteArrayInputStream
-import java.io.DataInputStream
+import app.smallthingz.nativecomponents.reverb.AboutBackdrop
 
 /** The renderer normally keeps Home mounted under About. A recreated Activity needs its
  * last presentation until Back resumes the live caller. Keep this transient Android saved
@@ -12,36 +11,31 @@ internal class NativeAboutBackdrop(val route: String, val page: NativePage, val 
         const val KEY = "reverb.native.about.backdrop"
 
         fun save(packet: ByteArray?, scroll: Int): Bundle = Bundle().apply {
-            if (packet != null && packet.size <= 64 * 1024) {
-                putByteArray("packet", packet)
+            packet?.let { AboutBackdrop.retain(it) }?.let {
+                putByteArray("packet", it)
                 putInt("scroll", scroll)
             }
         }
 
         fun restore(state: Bundle?): NativeAboutBackdrop? {
             val bytes = state?.getByteArray("packet") ?: return null
-            if (bytes.size > 64 * 1024) return null
-            val input = DataInputStream(ByteArrayInputStream(bytes))
-            fun string(): String {
-                val length = input.readInt()
-                require(length in 0..input.available())
-                return ByteArray(length).also(input::readFully).toString(Charsets.UTF_8)
+            val plan = AboutBackdrop.replay(bytes, state.getInt("scroll")) ?: return null
+            // Materialize Java UTF-8 exactly as before, including replacement of malformed input.
+            fun text(start: Int, end: Int) = String(bytes, start, end - start, Charsets.UTF_8)
+            val route = text(4, plan[1])
+            val title = text(plan[1] + 4, plan[2])
+            var start = plan[2] + 8 // row count and first length
+            val items = List((plan.size - 3) / 4) { row ->
+                val i = 3 + 4 * row
+                val flags = plan[i + 3]
+                val end = flags and 0x1ffff
+                val item = NativeItem(text(start, plan[i]), text(plan[i] + 4, plan[i + 1]),
+                    text(plan[i + 1] + 4, plan[i + 2]), text(plan[i + 2] + 4, end),
+                    (flags and 0x20000) != 0, (flags and 0x40000) != 0)
+                start = end + 6 // previous flags and next length
+                item
             }
-            return try {
-                val route = string()
-                val title = string()
-                val count = input.readInt()
-                require(count in 0..input.available() / 18)
-                val items = List(count) {
-                    NativeItem(string(), string(), string(), string(), input.readBoolean(), input.readBoolean())
-                }
-                require(input.available() == 0 && route != "about")
-                NativeAboutBackdrop(route, NativePage(title, items), state.getInt("scroll").coerceAtLeast(0))
-            } catch (_: java.io.IOException) {
-                null
-            } catch (_: IllegalArgumentException) {
-                null
-            }
+            return NativeAboutBackdrop(route, NativePage(title, items), plan[0])
         }
     }
 }

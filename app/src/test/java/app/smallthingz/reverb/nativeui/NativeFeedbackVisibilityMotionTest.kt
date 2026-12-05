@@ -1,6 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
-import app.smallthingz.reverb.NativeFeedbackVisibilityMotion
+import app.smallthingz.nativecomponents.reverb.FeedbackVisibilityMotion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,10 +8,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeFeedbackVisibilityMotionTest {
-    private val NativeFeedbackVisibilityMotion.offset get() = offsetX to offsetY
+    private val FeedbackVisibilityMotion.offset get() = offsetX to offsetY
 
     @Test fun firstEntryUsesIntegerHalfHeightAndSourceZeroAlpha() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 101)
         assertEquals((0 to 50), motion.offset)
         assertEquals(0f, motion.alpha, 0f)
@@ -21,7 +21,7 @@ class NativeFeedbackVisibilityMotionTest {
     }
 
     @Test fun idleHeadReplacementDoesNotReplayEntry() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 100)
         motion.frame(1L, 0f)
         assertFalse(motion.running)
@@ -32,7 +32,7 @@ class NativeFeedbackVisibilityMotionTest {
     }
 
     @Test fun replacementDuringEntryKeepsItsCurrentPose() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 101)
         motion.frame(0L, 1f)
         motion.frame(60_000_000L, 1f)
@@ -45,7 +45,7 @@ class NativeFeedbackVisibilityMotionTest {
     }
 
     @Test fun contentFreeExitRemainsAReversibleTransitionUntilComplete() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 100)
         motion.frame(0L, 0f)
         motion.target(false, 0)
@@ -62,7 +62,7 @@ class NativeFeedbackVisibilityMotionTest {
     }
 
     @Test fun completedEmptyExitDisposesAndNextEventStartsFresh() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 100)
         motion.frame(0L, 0f)
         motion.target(false, 0)
@@ -74,7 +74,7 @@ class NativeFeedbackVisibilityMotionTest {
     }
 
     @Test fun UndoOrFocusSuppressionDisposesWithoutAnExit() {
-        val motion = NativeFeedbackVisibilityMotion()
+        val motion = FeedbackVisibilityMotion()
         motion.target(true, 100)
         motion.frame(0L, 1f)
         motion.frame(50_000_000L, 1f)

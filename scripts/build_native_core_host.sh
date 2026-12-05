@@ -21,6 +21,8 @@ units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch
 sources=("$java/ReverbNativeLibraries.java")
 classes+=(FeedbackTimeout HomeBufferMotion)
 units+=(cpp/feedback_timeout.cpp cpp/home_buffer_motion.cpp)
+classes+=(FeedbackVisibilityMotion LibraryToolbarMotion SettingsSavePolicy AboutBackdrop)
+units+=(cpp/feedback_visibility_motion.cpp cpp/library_toolbar_motion.cpp cpp/settings_save_policy.cpp cpp/about_backdrop.cpp)
 projection=(HomeProjectionIds NativeHomeBufferProjection NativeHomeGlyphDrawable)
 for cls in "${classes[@]}" "${projection[@]}"; do sources+=("$java/$cls.java"); done
 : "${ANDROID_JAR:?set ANDROID_JAR to the compile SDK platform android.jar}"

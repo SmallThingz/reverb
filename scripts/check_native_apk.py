@@ -223,7 +223,10 @@ CURRENT_MANAGED = MANAGED | {
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
 HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
-PRIVATE_NATIVES = {(ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
+FEEDBACK_VISIBILITY = SUPPLIER + 'FeedbackVisibilityMotion;'
+LIBRARY_TOOLBAR = SUPPLIER + 'LibraryToolbarMotion;'
+PRIVATE_NATIVES = {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
+                   (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
 GLYPH = SUPPLIER + 'NativeHomeGlyphDrawable;'
@@ -258,6 +261,11 @@ PROJECTION_CALLS = {
 }
 FILE_EXPORTS = {
     **PROJECTION_EXPORTS,
+    FEEDBACK_VISIBILITY: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'retarget': '(JZI)J',
+                          'sample': '(JJF)J', 'clear': '(J)V'},
+    LIBRARY_TOOLBAR: {'change': '(Ljava/nio/ByteBuffer;IFZZ)F'},
+    SUPPLIER + 'SettingsSavePolicy;': {'validate': '(' + SUPPLIER + 'SettingsSavePolicy$Input;ZZZIJJJ)J'},
+    SUPPLIER + 'AboutBackdrop;': {'retain': '([B)[B', 'replay': '([BI)[I'},
     HOME_BUFFER: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'change': '(JIIFJ)J', 'drag': '(JFF)J'},
     FEEDBACK_TIMEOUT: {'recommend': '(Landroid/view/accessibility/AccessibilityManager;IJZZZ)J'},
     HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
@@ -295,7 +303,7 @@ DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
 CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | {DETAIL_REVEAL}
-SUPPLIER_STATIC = SUPPLIER_OWNERS - {GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.update((REFRESH_VIEWPORT, READOUT))
@@ -303,7 +311,7 @@ CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_R
 
 
 def supplier_static(owner, name):
-    return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (GLYPH, 'configure')}
+    return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (FEEDBACK_VISIBILITY, 'bufferAddress'), (GLYPH, 'configure')}
 
 
 def contract_tables(contract):
@@ -543,7 +551,8 @@ def check_supplier_source(source, owner):
         if t.endswith('[]'):
             return '[' + descriptor(t[:-2])
         first, *nested = t.split('.')
-        path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else imports.get(first, 'java/lang/' + first))
+        path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else
+                owner[1:-1] if first == name else imports.get(first, 'java/lang/' + first))
         return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
 
     declarations = re.findall(r'\b(public|private)\s+(static\s+)?native\s+(?:@Nullable\s+)?([\w.\[\]<>]+)\s+'

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsSavePolicy
+
 internal data class NativeSettingsRetentionErrors(
     val oneShotTime:Int?=null,
     val oneShotSize:Int?=null,
@@ -21,47 +23,38 @@ internal fun validateNativeSettingsSave(
     val value=draft.snapshot
     val format=requireNotNull(value.format)
     val channelMode=requireNotNull(value.channelMode)
-    val sampleFormat=value.sampleFormat
-    if(format!=previous.format&&format==ExportFormat.FLAC&&sampleFormat!=PcmSampleFormat.PCM_16)
-        return NativeSettingsSaveValidation(feedback=R.string.flac_pcm_required)
-    val oneShotTime=if(value.retentionMode==RetentionMode.TIME)
-        parseRetentionTimeSeconds(draft.oneShotTimeText.trim())else value.oneShotRetentionTime
-    if(oneShotTime==null||oneShotTime<0)return NativeSettingsSaveValidation(
-        errors=NativeSettingsRetentionErrors(oneShotTime=R.string.retention_time_invalid))
-    val loopingTime=if(value.retentionMode==RetentionMode.TIME)
-        parseRetentionTimeSeconds(draft.loopingTimeText.trim())else value.loopingRetentionTime
-    if(loopingTime==null||loopingTime<0)return NativeSettingsSaveValidation(
-        errors=NativeSettingsRetentionErrors(loopingTime=R.string.retention_time_invalid))
-    if(value.retentionMode==RetentionMode.SIZE) {
-        val first=parseRetentionSizeMib(draft.oneShotSizeText.trim())
-        if(first==null||first<0.0)return NativeSettingsSaveValidation(
-            errors=NativeSettingsRetentionErrors(oneShotSize=R.string.custom_memory_size_invalid))
-        val second=parseRetentionSizeMib(draft.loopingSizeText.trim())
-        if(second==null||second<0.0)return NativeSettingsSaveValidation(
-            errors=NativeSettingsRetentionErrors(loopingSize=R.string.custom_memory_size_invalid))
-        // Source checks visible rounded validity but preserves exact accepted backing byte counts.
+    val sizeMode = value.retentionMode == RetentionMode.SIZE
+    val input = object : SettingsSavePolicy.Input {
+        override fun seconds(looping: Boolean): Int = if (sizeMode) {
+            if (looping) value.loopingRetentionTime else value.oneShotRetentionTime
+        } else {
+            parseRetentionTimeSeconds(if (looping) draft.loopingTimeText else draft.oneShotTimeText) ?: -1
+        }
+        override fun visibleMib(looping: Boolean): Double =
+            parseRetentionSizeMib(if (looping) draft.loopingSizeText else draft.oneShotSizeText) ?: Double.NaN
+        override fun codecSupported(): Boolean =
+            codecSupported(format, ExportCodec.PCM_16, value.sampleRate, channelMode)
     }
-    if(value.sampleRate<=0||!codecSupported(format,ExportCodec.PCM_16,value.sampleRate,channelMode))
-        return NativeSettingsSaveValidation()
-    if(value.retentionMode==RetentionMode.SIZE) {
-        val frameBytes=channelMode.channelCount.toLong()*sampleFormat.bytesPerSample
-        if(value.oneShotRetentionSizeBytes!=0L&&value.oneShotRetentionSizeBytes<frameBytes)
-            return NativeSettingsSaveValidation(errors=NativeSettingsRetentionErrors(oneShotSize=R.string.custom_memory_size_invalid))
-        if(value.loopingRetentionSizeBytes!=0L&&value.loopingRetentionSizeBytes<frameBytes)
-            return NativeSettingsSaveValidation(errors=NativeSettingsRetentionErrors(loopingSize=R.string.custom_memory_size_invalid))
+    val result = SettingsSavePolicy.validate(input, format != previous.format && format == ExportFormat.FLAC,
+        value.sampleFormat == PcmSampleFormat.PCM_16, sizeMode, value.sampleRate,
+        channelMode.channelCount.toLong() * value.sampleFormat.bytesPerSample,
+        value.oneShotRetentionSizeBytes, value.loopingRetentionSizeBytes)
+    val errors = when (result) {
+        SettingsSavePolicy.SILENT -> return NativeSettingsSaveValidation()
+        SettingsSavePolicy.FLAC_PCM -> return NativeSettingsSaveValidation(feedback = R.string.flac_pcm_required)
+        SettingsSavePolicy.FIRST_TIME -> NativeSettingsRetentionErrors(oneShotTime = R.string.retention_time_invalid)
+        SettingsSavePolicy.LOOP_TIME -> NativeSettingsRetentionErrors(loopingTime = R.string.retention_time_invalid)
+        SettingsSavePolicy.FIRST_SIZE -> NativeSettingsRetentionErrors(oneShotSize = R.string.custom_memory_size_invalid)
+        SettingsSavePolicy.LOOP_SIZE -> NativeSettingsRetentionErrors(loopingSize = R.string.custom_memory_size_invalid)
+        SettingsSavePolicy.BOTH_TIME -> NativeSettingsRetentionErrors(
+            oneShotTime = R.string.buffer_required, loopingTime = R.string.buffer_required)
+        SettingsSavePolicy.BOTH_SIZE -> NativeSettingsRetentionErrors(
+            oneShotSize = R.string.buffer_required, loopingSize = R.string.buffer_required)
+        else -> {
+            check(result >= 0)
+            return NativeSettingsSaveValidation(draft = draft.copy(snapshot = value.copy(
+                oneShotRetentionTime = (result ushr 32).toInt(), loopingRetentionTime = result.toInt())))
+        }
     }
-    val firstEnabled=when(value.retentionMode) {
-        RetentionMode.TIME->oneShotTime>0
-        RetentionMode.SIZE->value.oneShotRetentionSizeBytes>0L
-    }
-    val secondEnabled=when(value.retentionMode) {
-        RetentionMode.TIME->loopingTime>0
-        RetentionMode.SIZE->value.loopingRetentionSizeBytes>0L
-    }
-    if(!firstEnabled&&!secondEnabled)return NativeSettingsSaveValidation(errors=
-        if(value.retentionMode==RetentionMode.TIME)NativeSettingsRetentionErrors(
-            oneShotTime=R.string.buffer_required,loopingTime=R.string.buffer_required)
-        else NativeSettingsRetentionErrors(oneShotSize=R.string.buffer_required,loopingSize=R.string.buffer_required))
-    return NativeSettingsSaveValidation(draft=draft.copy(snapshot=value.copy(
-        oneShotRetentionTime=oneShotTime,loopingRetentionTime=loopingTime)))
+    return NativeSettingsSaveValidation(errors = errors)
 }

@@ -55,4 +55,44 @@ class NativeSettingsSaveValidationTest {
         assertNull(result.feedback)
         assertEquals(NativeSettingsRetentionErrors(),result.errors)
     }
+
+    @Test fun sizeDraftStillRejectsInvalidBackingTimesBeforeVisibleSizeOrCodec() {
+        val value = baseline.copy(retentionMode = RetentionMode.SIZE, oneShotRetentionTime = -2,
+            loopingRetentionTime = -1, oneShotRetentionSizeBytes = 1L)
+        val raw = SettingsUiDraft.normalized(value).copy(oneShotSizeText = "bad", loopingSizeText = "bad")
+        fun reject(draft: SettingsUiDraft) = validateNativeSettingsSave(baseline, draft) { _, _, _, _ ->
+            fail("codec queried before fields were valid"); false
+        }.errors
+        assertEquals(NativeSettingsRetentionErrors(oneShotTime = R.string.retention_time_invalid), reject(raw))
+        assertEquals(NativeSettingsRetentionErrors(loopingTime = R.string.retention_time_invalid),
+            reject(raw.copy(snapshot = value.copy(oneShotRetentionTime = 0))))
+    }
+
+    @Test fun codecSeesExactDraftAndPrecedesFrameAndBothDisabledErrors() {
+        val value = baseline.copy(format = ExportFormat.FLAC, retentionMode = RetentionMode.SIZE,
+            channelMode = ChannelMode.STEREO, oneShotRetentionSizeBytes = 3, sampleRate = 44100)
+        val draft = SettingsUiDraft.normalized(value)
+        var calls = 0
+        fun run(accept: Boolean) = validateNativeSettingsSave(baseline, draft) { f, c, r, m ->
+            calls++
+            assertEquals(ExportFormat.FLAC, f)
+            assertEquals(ExportCodec.PCM_16, c)
+            assertEquals(44100, r)
+            assertEquals(ChannelMode.STEREO, m)
+            accept
+        }
+        assertEquals(NativeSettingsSaveValidation(), run(false))
+        assertEquals(NativeSettingsRetentionErrors(oneShotSize = R.string.custom_memory_size_invalid), run(true).errors)
+        assertEquals(2, calls)
+        assertEquals(NativeSettingsSaveValidation(), validateNativeSettingsSave(baseline,
+            draft.copy(snapshot = value.copy(oneShotRetentionSizeBytes = 0))) { _, _, _, _ -> false })
+    }
+
+    @Test fun callbackExceptionIsNotTranslatedIntoValidationFailure() {
+        val expected = IllegalStateException("codec probe")
+        val failure = runCatching { validateNativeSettingsSave(baseline, SettingsUiDraft.normalized(baseline)) {
+            _, _, _, _ -> throw expected
+        } }.exceptionOrNull()
+        assertSame(expected, failure)
+    }
 }

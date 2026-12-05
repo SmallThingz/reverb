@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
+import app.smallthingz.nativecomponents.reverb.FeedbackVisibilityMotion
 import android.animation.ValueAnimator
 import android.view.Choreographer
 import android.view.Gravity
@@ -20,7 +21,7 @@ internal class NativeFeedbackOverlay(private val host: FrameLayout) {
     private var placementRoute = "home"
     private var navigationBottom = 0
 
-    private val motion = NativeFeedbackVisibilityMotion()
+    private val motion = FeedbackVisibilityMotion()
     private val clock = Choreographer.getInstance()
     private val frame = object : Choreographer.FrameCallback {
         override fun doFrame(timeNanos: Long) {

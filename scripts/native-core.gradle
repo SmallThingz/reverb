@@ -54,7 +54,6 @@ nativeui/NativeLibrarySavedScrollPosition
 LibraryListItems
 LibraryListSnapshot
 LibraryRefreshQueue
-LibraryTopBarCloseMotion
 MainActivity
 MainPanelPolicy
 NativeDirectoryPickerRegistration

@@ -561,6 +561,12 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             target = owner[1:-1].replace('/', '.')
             if owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
+            if owner == gate.FEEDBACK_VISIBILITY:
+                calls.append(f'{target} feedback = new {target}(); feedback.target(true,101); feedback.frame(1L,1f); feedback.reset();')
+                continue
+            if owner == gate.LIBRARY_TOOLBAR:
+                calls.append(f'new {target}().sample(.5f, true, false);')
+                continue
             if owner == gate.HOME_BUFFER:
                 calls.append(f'{target} motion = {target}.create(0); {target}.dragStarted(motion); {target}.dragged(motion,1f,2f);')
                 continue
