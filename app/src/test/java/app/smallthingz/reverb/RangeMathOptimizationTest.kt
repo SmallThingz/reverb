@@ -21,10 +21,10 @@ import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [
-    RangeMathLoaderShadow::class, RangeMathRasterShadow::class, RangeMathMediaShadow::class,
+    RangeMathLoaderShadow::class, RangeMathRasterShadow::class, InlineRangeLayersShadow::class, RangeMathMediaShadow::class,
 ], instrumentedPackages = [
     "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
-    "app.smallthingz.reverb.TimelineAudioPreviewController",
+    "app.smallthingz.reverb.TimelineAudioPreviewController", "app.smallthingz.nativecomponents.reverb.RangeLayers",
 ])
 class RangeMathOptimizationTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
@@ -197,7 +197,9 @@ class RangeMathRasterShadow {
     var binds = 0
         private set
 
-    @Implementation fun create(): Long = 1
+    // Give independent physical ranges independent, non-sentinel handles.
+    private var nextHandle = 256L
+    @Implementation fun create(): Long = ++nextHandle
     @Implementation fun release(handle: Long) {}
     @Implementation fun bind(handle: Long, duration: Int, start: Int, end: Int, transport: Long, epoch: Long,
         position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int) { binds++ }

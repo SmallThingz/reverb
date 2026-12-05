@@ -331,6 +331,20 @@ abstract class InlineLibraryPlaybackEnvironment {
 @Implements(className = "app.smallthingz.nativecomponents.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 internal class InlineRangeLayersShadow {
+    data class DisplayBind(val handle: Long, val duration: Int, val start: Int, val end: Int,
+        val owner: Long, val epoch: Long, val position: Int, val sampledAt: Long, val playing: Boolean,
+        val lower: Int, val upper: Int, val active: Boolean, val now: Long)
+    var observeBind: ((DisplayBind) -> Unit)? = null
+    var binds = 0
+        private set
+    @Implementation fun bindDisplay(handle: Long, duration: Int, start: Int, end: Int, owner: Long, epoch: Long,
+        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int, active: Boolean, now: Long) {
+        binds++
+        observeBind?.invoke(DisplayBind(handle, duration, start, end, owner, epoch, position,
+            sampledAt, playing, lower, upper, active, now))
+    }
+    @Implementation fun displayActive(handle: Long, active: Boolean, now: Long) {}
+
     @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {}
     @Implementation fun motion(handle: Long, morph: Float, coarse: Float, detail: Float, phase: Float) {}
     @Implementation fun retireWaveform(handle: Long) {}

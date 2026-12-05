@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
+import app.smallthingz.nativecomponents.reverb.RangeLayers
 
 import android.os.Handler
 import android.os.Looper
@@ -156,13 +156,64 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
 
     @Config(shadows = [PlaybackSessionOsShadow::class])
     @Test fun anotherVisibleObserverAdvancesTheServiceWithoutRebindingThePausedWindow() =
-        withPlayer { row, original, media, _ ->
-            val raster = Shadow.extract<RangeMathRasterShadow>(NativeLibraryRaster.INSTANCE)
+        withPlayer(10_000) { row, original, media, _ ->
+            val raster = Shadow.extract<InlineRangeLayersShadow>(RangeLayers.INSTANCE)
+            val handle = ReflectionHelpers.getField<Long>(original.view, "handle")
+            assertTrue(handle > 0L)
+            val frames = mutableListOf<Pair<InlineRangeLayersShadow.DisplayBind, RecordingPlaybackState>>()
+            var wireOwner: Long? = null
+            var identity: Any? = null
+            fun checkBindingsSince(mark: Int, cleared: Boolean) {
+                assertTrue("No physical Library bind", frames.size > mark)
+                assertSame(original, detail)
+                assertEquals(handle, ReflectionHelpers.getField<Long>(original.view, "handle"))
+                for ((bind, atCall) in frames.subList(mark, frames.size)) {
+                    assertEquals(handle, bind.handle)
+                    assertTrue("Presented while inactive", bind.active)
+                    assertEquals(original.duration, bind.duration)
+                    assertEquals(0, bind.start)
+                    assertEquals(original.duration, bind.end)
+                    if (cleared) {
+                        assertFalse(atCall.matches(row))
+                        assertEquals(0L, bind.owner)
+                        assertEquals(0L, bind.epoch)
+                        assertEquals(0, bind.position)
+                        assertEquals(0L, bind.sampledAt)
+                        assertFalse(bind.playing)
+                        assertEquals(0, bind.lower)
+                        assertEquals(0, bind.upper)
+                    } else {
+                        assertTrue(atCall.matches(row) && atCall.prepared)
+                        val anchor = checkNotNull(atCall.playbackAnchor)
+                        assertTrue(bind.owner > 0)
+                        if (wireOwner == null) {
+                            wireOwner = bind.owner
+                            identity = anchor.transportIdentity
+                        }
+                        assertEquals(identity, anchor.transportIdentity)
+                        assertEquals(checkNotNull(wireOwner), bind.owner)
+                        assertEquals(anchor.epoch, bind.epoch)
+                        assertEquals(anchor.positionMillis, bind.position)
+                        assertEquals(anchor.sampledAtElapsedRealtimeMillis, bind.sampledAt)
+                        assertEquals(anchor.playing, bind.playing)
+                        assertEquals(anchor.startMillis, bind.lower)
+                        assertEquals(anchor.endMillis, bind.upper)
+                    }
+                }
+                assertEquals(live, frames.last().second)
+            }
+            val previousProbe = raster.observeBind
             val visibleOwner = Any()
             RecordingPlayback.observePosition(visibleOwner, true)
             try {
-                idle()
+                raster.observeBind = {
+                    assertEquals(android.os.SystemClock.elapsedRealtime(), it.now)
+                    frames += it to live
+                }
+                advancePastTwoTicks()
+                checkBindingsSince(0, cleared = false)
                 assertTrue(raster.binds > 0)
+                val resumeMark = frames.size
                 controller.pause()
                 val beforeResume = try {
                     idle()
@@ -172,15 +223,26 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
                     advancePastTwoTicks()
                     assertTrue(live.playing && live.positionMillis > position)
                     assertEquals(pausedBinds, raster.binds)
+                    // Same service identity, DIFFERENT epoch: replay of the pre-pause
+                    // anchor must not pass merely because its timing happened to match.
+                    val priorEpoch = checkNotNull(live.playbackAnchor).epoch
+                    RecordingPlayback.seek(row, 4000, resume = true)
+                    assertEquals(4000, media.pendingSeek)
+                    media.invokeSeekCompleteListener()
+                    idle()
+                    assertTrue(live.playing && checkNotNull(live.playbackAnchor).epoch > priorEpoch)
+                    assertEquals(pausedBinds, raster.binds)
                     pausedBinds
                 } finally { controller.resume() }
                 idle()
                 assertTrue(raster.binds > beforeResume)
+                checkBindingsSince(resumeMark, cleared = false)
                 assertSame(original, detail)
                 assertTrue(live.matches(row) && media.isReallyPlaying)
                 assertEquals(live.positionMillis, original.cursor)
                 (original.view.parent as ViewGroup).removeView(original.view)
                 idle()
+                val remountMark = frames.size
                 val detachedBinds = raster.binds
                 val detachedAt = live.positionMillis
                 advancePastTwoTicks()
@@ -189,9 +251,28 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
                 mount(original)
                 idle()
                 assertTrue(raster.binds > detachedBinds)
+                checkBindingsSince(remountMark, cleared = false)
                 assertEquals(live.positionMillis, original.cursor)
+
+                // No transport is bound to this recording after a stop, even if the
+                // service publishes a final sample. Neither stale owner nor epoch may
+                // survive reattachment. Stop the real fixture service while detached.
+                (original.view.parent as ViewGroup).removeView(original.view)
+                idle()
+                val beforeStop = raster.binds
+                val clearMark = frames.size
+                RecordingPlayback.stop(row)
+                idle()
+                assertFalse(live.matches(row))
+                assertEquals(beforeStop, raster.binds)
+                mount(original)
+                idle()
+                checkBindingsSince(clearMark, cleared = true)
                 noStart()
-            } finally { RecordingPlayback.observePosition(visibleOwner, false) }
+            } finally {
+                raster.observeBind = previousProbe
+                RecordingPlayback.observePosition(visibleOwner, false)
+            }
         }
 
     private fun checkTextDetail(action: String) = withPlayer { row, original, media, _ ->

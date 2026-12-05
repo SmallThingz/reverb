@@ -1759,6 +1759,38 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Rust'):
                     gate.check_rust_signatures(core.replace(old, new), owner, expected)
 
+    def test_display_range_current_only(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        owner = gate.MIGRATED[gate.RANGE]
+        self.assertIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        self.assertNotIn(owner, gate.library_owners(gate.MOVE_LIB, 'current'))
+        for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exports, _ = gate.contract_tables(contract)
+            self.assertNotIn(owner, exports)
+            self.assertTrue(gate.DISPLAY_BINDINGS.keys().isdisjoint(exports.get(gate.RANGE, {})))
+        lib = self.root / gate.RENDERER_LIB
+        lib.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        symbols = {'Java_' + cls[1:-1].replace('/', '_') + '_' + name
+                   for cls in gate.library_owners(lib.name, 'current') for name in gate.CURRENT_EXPORTS[cls]}
+        for method in gate.DISPLAY_BINDINGS:
+            missing = 'Java_app_smallthingz_nativecomponents_reverb_RangeLayers_' + method
+            with self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
+                gate.check_library(lib, 'x86_64', report='\n'.join('FUNC GLOBAL DEFAULT 1 ' + n for n in symbols - {missing}))
+        rust = (root / gate.RENDERER_SRC / 'range.rs').read_text()
+        for old, new in [('displayActive(', 'obsolete('), ('active: jboolean, now: jlong', 'active: jint, now: jlong')]:
+            with self.assertRaisesRegex(ValueError, 'Rust signatures'):
+                gate.check_rust_signatures(rust.replace(old, new), owner, gate.DISPLAY_BINDINGS, 'bindDisplay|displayActive')
+        src = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        view, library, home = [(src / (name + '.kt')).read_text() for name in
+                              ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
+        gate.check_display_sources(view, library, home)
+        for changed in ((view.replace('if (libraryDisplayBound)', 'if (true)'), library, home),
+                        (view, library.replace('view.bindLibrary(', 'view.bind('), home),
+                        (view, library, home.replace('view.bind(', 'view.bindLibrary(')),
+                        (view.replace('super.onDraw(canvas)', 'super.onDraw(canvas); layers.bindDisplay(handle)'), library, home)):
+            with self.assertRaises(ValueError):
+                gate.check_display_sources(*changed)
+
     def test_readout_refresh_edges(self):
         root = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         label = (root / 'NativeLibraryTimeReadout.kt').read_text()
@@ -1945,15 +1977,17 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
-                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt')]
+                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',
+                                                       'NativeLibraryRangeView.kt', 'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        panel = str(java.parent / 'panel/java' / (gate.SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java'))
         parcel = java.parent / 'legacy-parcel'
         readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
-        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings, *readers, unwrap]),
+        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel]),
                               ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'),
-                                                *map(str, java.rglob('*.java')), *readers])]:
+                                                *map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -1966,6 +2000,20 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
+
+    def test_current_menu_panel_requires_its_supplier_source_in_both_compilers(self):
+        self.receipts()
+        for suffix in ('Kotlin', 'JavaWithJavac'):
+            receipt = self.root / f'executed-compileRelease{suffix}.json'
+            original = receipt.read_text()
+            data = json.loads(original)
+            inputs = data['inputFiles']
+            panel, = [p for p in inputs if Path(p).name == 'NativeAnchoredMenuPanel.java']
+            for wrong in ([p for p in inputs if p != panel], inputs + [str(self.root / Path(panel).name)]):
+                receipt.write_text(json.dumps(data | {'inputFiles': wrong}))
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed supplier menu panel'):
+                    gate.check_sources(self.root)
+            receipt.write_text(original)
 
     def test_current_parcel_task_inputs_each_required_even_with_complete_configured_receipt(self):
         self.receipts()

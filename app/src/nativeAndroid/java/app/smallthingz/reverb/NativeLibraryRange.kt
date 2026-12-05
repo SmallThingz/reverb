@@ -570,15 +570,24 @@ internal class NativeLibraryRange(
         end = duration
         previewAnchor = null
         playback(RecordingPlayback.state.value)
+        if (!view.hostResumed) bindTimeline()
         changed()
     }
 
     private fun paint() {
-        if (!view.hostResumed) return
-        view.timeReadout?.update(this)
-        val anchor = if (trimming || fineSeek != null || ordinaryGesture != null) previewAnchor else service.takeIf { it.matches(row) }?.playbackAnchor
-            ?: previewAnchor.takeIf { touchedPosition }
-        view.bind(duration, start, end, anchor)
+        if (closed) return
+        if (view.hostResumed) view.timeReadout?.update(this)
+        bindTimeline()
+    }
+
+    private fun bindTimeline() {
+        val anchor = when {
+            trimming -> previewAnchor.takeIf { prepared }
+            fineSeek != null || ordinaryGesture != null -> previewAnchor
+            service.matches(row) -> if (service.prepared) service.playbackAnchor ?: previewAnchor.takeIf { touchedPosition } else null
+            else -> previewAnchor.takeIf { touchedPosition }
+        }
+        view.bindLibrary(duration, start, end, anchor, trimming)
     }
 
     override fun close() {

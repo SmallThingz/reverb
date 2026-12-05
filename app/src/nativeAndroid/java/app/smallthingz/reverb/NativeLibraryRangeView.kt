@@ -59,6 +59,8 @@ internal class NativeLibraryRangeView(
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var identity: Any? = null
     private var transport = 0L
+    private var libraryDisplayBound = false
+    private var lastOwnerMode = 0
 
     init {
         contentDescription = context.getString(R.string.range_export_duration)
@@ -128,9 +130,19 @@ internal class NativeLibraryRangeView(
         waveformMotion?.setPresentationActive(!closed && hostResumed && isAttachedToWindow && isShown && windowVisibility == VISIBLE)
     }
 
-    fun bind(duration: Int, start: Int, end: Int, anchor: PlaybackPositionAnchor?) {
+    // Home and the legacy raster-composition control do not have a Library screen owner.
+    fun bind(duration: Int, start: Int, end: Int, anchor: PlaybackPositionAnchor?) =
+        bindRange(duration, start, end, anchor, 0)
+
+    fun bindLibrary(duration: Int, start: Int, end: Int, anchor: PlaybackPositionAnchor?, trim: Boolean) =
+        bindRange(duration, start, end, anchor, if (trim) 2 else 1)
+
+    private fun bindRange(duration: Int, start: Int, end: Int, anchor: PlaybackPositionAnchor?, mode: Int) {
         if (closed) return
-        if (anchor != null && identity != anchor.transportIdentity) {
+        // Each range owns a single immutable recording revision and renderer handle. Null
+        // removes the visible anchor but must not reset the preceding non-null owner/order.
+        if (anchor != null && (identity != anchor.transportIdentity || lastOwnerMode != mode)) {
+            lastOwnerMode = mode
             identity = anchor.transportIdentity
             transport++
         }
@@ -140,8 +152,14 @@ internal class NativeLibraryRangeView(
         if (rangeStart != lower / total || rangeEnd != upper / total) bodyDirty = true
         rangeStart = lower / total
         rangeEnd = upper / total
-        refreshPalette()
-        raster.bind(handle, duration, start, end, if (anchor == null) 0 else transport,
+        if (mode == 0 || hostResumed) refreshPalette()
+        if (mode != 0) {
+            libraryDisplayBound = true
+            layers.bindDisplay(handle, duration, start, end, if (anchor == null) 0 else transport,
+                anchor?.epoch ?: 0, anchor?.positionMillis ?: 0, anchor?.sampledAtElapsedRealtimeMillis ?: 0,
+                anchor?.playing ?: false, anchor?.startMillis ?: 0, anchor?.endMillis ?: 0,
+                hostResumed, SystemClock.elapsedRealtime())
+        } else raster.bind(handle, duration, start, end, if (anchor == null) 0 else transport,
             anchor?.epoch ?: 0, anchor?.positionMillis ?: 0, anchor?.sampledAtElapsedRealtimeMillis ?: 0,
             anchor?.playing ?: false, anchor?.startMillis ?: 0, anchor?.endMillis ?: 0)
         if (hostResumed) invalidate()
@@ -214,6 +232,7 @@ internal class NativeLibraryRangeView(
     fun setResumed(resumed: Boolean) {
         if (closed || hostResumed == resumed) return
         hostResumed = resumed
+        if (libraryDisplayBound) layers.displayActive(handle, resumed, SystemClock.elapsedRealtime())
         syncWaveformMotion()
         if (resumed) invalidate() else cancelInput()
     }

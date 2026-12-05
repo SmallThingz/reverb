@@ -605,6 +605,10 @@ class NativeLibraryAutomaticWaveformTest {
 @Implements(className = "app.smallthingz.nativecomponents.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 internal class AutomaticWaveformLayersShadow {
+    @Implementation fun bindDisplay(handle: Long, duration: Int, start: Int, end: Int, owner: Long, epoch: Long,
+        position: Int, sampledAt: Long, playing: Boolean, lower: Int, upper: Int, active: Boolean, now: Long) {}
+    @Implementation fun displayActive(handle: Long, active: Boolean, now: Long) {}
+
     @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {
         assertTrue(coarseBuilt in 0..coarse.size && detailBuilt in 0..detail.size)
         samples = coarseBuilt to detailBuilt

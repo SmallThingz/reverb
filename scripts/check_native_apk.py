@@ -192,6 +192,7 @@ MIGRATED = {WINDOW: 'RendererBridge', ABOUT: 'DialogFeedbackJni', ANCHORED_MENU:
             APP + 'NativeLibraryRaster;': 'NativeLibraryRaster', SWITCH: 'ReverbSwitchNative',
             TYPOGRAPHY: 'TypographyJni', MATERIAL: 'MaterialEdgeJni', DROPDOWN: 'SettingsDropdownBridge', DURATION_WHEEL: 'HomeDurationBridge'}
 MIGRATED = {old: SUPPLIER + name + ';' for old, name in MIGRATED.items()}
+DISPLAY_BINDINGS = {'bindDisplay': '(JIIIJJIJZIIZJ)V', 'displayActive': '(JZJ)V'}
 for old, new in MIGRATED.items():
     if old == WINDOW:
         continue
@@ -207,6 +208,8 @@ for old, new in MIGRATED.items():
         methods = {'render': '(' + VIEW + methods['render'][1:]}
     elif old == TYPOGRAPHY:
         methods = methods | {'resolve': '(ILjava/lang/String;FFI[I)I'}
+    elif old == RANGE:
+        methods = methods | DISPLAY_BINDINGS
     elif old == SWITCH:
         methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J'}
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
@@ -629,6 +632,35 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
     require(descriptors == expected, f'incompatible Rust signatures for {owner}: {descriptors}')
 
 
+def check_display_sources(view, library, home):
+    # Inspect the selected Kotlin methods, not a synthetic DEX caller or shrinker-private names.
+    def method(source, name):
+        source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+        block = re.search(r'^    (?:override |private )?fun ' + name +
+                          r'\(.*?(?=^    (?:private |override )?fun |^})', source, re.M | re.S)
+        require(block, f'missing range method {name}')
+        return re.sub(r'\s+', '', block[0])
+
+    for name, alias in (('RangeLayers', 'layers'), ('NativeLibraryRaster', 'raster')):
+        require(re.search(r'^import\s+app\.smallthingz\.nativecomponents\.reverb\.' + name +
+                          r'\.INSTANCE\s+as\s+' + alias + r'\s*$', view, re.M), f'wrong range supplier {name}')
+    require('view.bind(' in method(home, 'paintRange') and
+            'bindRange(duration,start,end,anchor,0)' in method(view, 'bind'), 'missing legacy Home range bind')
+    require('bindTimeline()' in method(library, 'paint') and 'view.bindLibrary(' in method(library, 'bindTimeline')
+            and 'bindRange(duration,start,end,anchor,if(trim)2else1)' in method(view, 'bindLibrary'),
+            'missing Library display binding')
+    bind = method(view, 'bindRange')
+    require('if(mode!=0){libraryDisplayBound=truelayers.bindDisplay(handle,' in bind and
+            'hostResumed,SystemClock.elapsedRealtime())' in bind and '}elseraster.bind(handle,' in bind,
+            'wrong Library/Home range branch')
+    active = method(view, 'setResumed')
+    require('if(closed||hostResumed==resumed)return' in active and
+            'if(libraryDisplayBound)layers.displayActive(handle,resumed,SystemClock.elapsedRealtime())' in active,
+            'unguarded display lifecycle')
+    require(not re.search(r'\b(?:bind|bindRange|bindLibrary|bindDisplay|displayActive)\(', method(view, 'onDraw')),
+            'draw-time range bind')
+
+
 def check_control_sources(inputs):
     for owner, (kt, rs) in CONTROL_SOURCES.items():
         paths = [path for path in inputs if path.name == kt]
@@ -787,6 +819,12 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_parcel_selection(inputs, app_src.parents[1], kotlin=True)
                     require(not any(p.name in ('NativeLibraryRecordingRows.kt', 'ReferenceRecordingRows.kt')
                                     for p in inputs), 'recording-row oracle or withdrawn binder in production inputs')
+                    ranges = [window.with_name(name + '.kt') for name in
+                              ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
+                    require(set(ranges) <= inputs, 'missing selected range display sources')
+                    check_display_sources(*(path.read_text() for path in ranges))
+                    check_rust_signatures((rust_src / 'range.rs').read_text(), MIGRATED[RANGE], DISPLAY_BINDINGS,
+                                          'bindDisplay|displayActive')
                     screen = window.with_name('NativeLibraryScreen.kt')
                     require(screen in inputs and window.with_name('NativeLibraryAttachPlayback.kt') not in inputs,
                             'wrong selected Library attachment grant owner')
@@ -855,6 +893,13 @@ def check_sources(receipts, variant='release', contract='current'):
                 bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')
                 require(bridge in selected, f'missing selected supplier {bridge.name}')
                 check_supplier_source(bridge.read_text(), owner)
+        if contract == 'current':
+            panel = app_src.parents[1] / SUPPLIER_ROOT / 'panel/java' / (SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java')
+            task_inputs = inputs if suffix == 'Kotlin' else selected
+            require({p for p in task_inputs if p.name == panel.name} == {panel},
+                    'missing or shadowed supplier menu panel')
+            if suffix == 'Kotlin':
+                require(window.with_name('NativeAnchoredMenu.kt') in inputs, 'missing selected menu host')
         count, compiler_archives = check_compile_inputs(receipt, task)
         sources += count
         artifacts.update(compiler_archives)
@@ -1154,6 +1199,7 @@ def check_dex(blocks, contract='current'):
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            require(descriptor != APP + 'NativeAnchoredMenuPanel;', 'obsolete app-owned menu panel')
             require(descriptor != MATERIAL, 'obsolete app-owned ReverbMaterialBinding')
             require(descriptor != APP + 'NativeLibraryAttachPlayback;', 'obsolete app-owned Library attachment grant')
             if descriptor == LEGACY_RANGE_SLOTS:
