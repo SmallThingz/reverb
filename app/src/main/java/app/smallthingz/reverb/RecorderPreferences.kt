@@ -15,7 +15,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
-import android.os.PowerManager
 import androidx.annotation.StringRes
 import androidx.core.content.edit
 import java.util.Collections
@@ -337,11 +336,6 @@ internal fun readCaptureBufferSlotPreference(prefs: SharedPreferences): ReverbSe
     }
     val legacy = prefs.safeString(PrefKey.CAPTURE_BUFFER_SLOT) ?: return null
     return ReverbService.BufferSlot.fromLegacyName(legacy)
-}
-
-fun isIgnoringBatteryOptimizations(context: Context): Boolean {
-    val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-    return powerManager.isIgnoringBatteryOptimizations(context.packageName)
 }
 
 fun getConfiguredThemeMode(context: Context): AppThemeMode = readByteBackedPreference(

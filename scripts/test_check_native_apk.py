@@ -1981,11 +1981,12 @@ class PackageBoundaryTest(unittest.TestCase):
                                                        'NativeLibraryRangeView.kt', 'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         panel = str(java.parent / 'panel/java' / (gate.SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java'))
+        access = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'AndroidAccessSettings.kt'))
         parcel = java.parent / 'legacy-parcel'
         readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
-        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel]),
+        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access]),
                               ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'),
                                                 *map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
@@ -2000,6 +2001,19 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
+
+    def test_current_access_settings_never_uses_the_oracle_or_retired_helpers(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        data = json.loads(receipt.read_text())
+        inputs = data['inputFiles']
+        access, = [p for p in inputs if Path(p).name == 'AndroidAccessSettings.kt']
+        for wrong in ([p for p in inputs if p != access],
+                      inputs + [str(self.root / 'AllFilesAccess.kt')],
+                      inputs + [str(self.root / 'ReleasedAccessSettingsLink.kt')]):
+            receipt.write_text(json.dumps(data | {'inputFiles': wrong}))
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed Android access settings input'):
+                gate.check_sources(self.root)
 
     def test_current_menu_panel_requires_its_supplier_source_in_both_compilers(self):
         self.receipts()

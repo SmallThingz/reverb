@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.recordingAudioReadPermission
+import app.smallthingz.nativecomponents.reverb.supportsAllFilesAccess
 import smallthingz.ui.common.ToggleState
 import smallthingz.ui.common.DropdownContent
 import smallthingz.ui.input.phase.NativeDragPointerChange

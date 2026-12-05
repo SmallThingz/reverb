@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.recordingAudioReadPermission
+import app.smallthingz.nativecomponents.reverb.supportsAllFilesAccess
 import app.smallthingz.nativecomponents.reverb.PlayerTime
 import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
 import android.content.Context

@@ -817,6 +817,10 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
                     check_parcel_selection(inputs, app_src.parents[1], kotlin=True)
+                    access = app_src.parents[1] / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'AndroidAccessSettings.kt')
+                    access_names = {access.name, 'AllFilesAccess.kt', 'BatteryOptimization.kt', 'ReleasedAccessSettingsLink.kt'}
+                    require({p for p in inputs if p.name in access_names} == {access},
+                            'missing or shadowed Android access settings input')
                     require(not any(p.name in ('NativeLibraryRecordingRows.kt', 'ReferenceRecordingRows.kt')
                                     for p in inputs), 'recording-row oracle or withdrawn binder in production inputs')
                     ranges = [window.with_name(name + '.kt') for name in

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.hasAllFilesAccess
+import app.smallthingz.nativecomponents.reverb.isIgnoringBatteryOptimizations
+import app.smallthingz.nativecomponents.reverb.supportsAllFilesAccess
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager

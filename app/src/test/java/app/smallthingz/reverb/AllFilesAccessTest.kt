@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.hasAllFilesAccess
 import android.Manifest
 import android.app.AppOpsManager
 import android.app.Application

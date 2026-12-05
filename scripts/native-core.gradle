@@ -1,11 +1,9 @@
 // Production Kotlin only. Apply from the application module.
 def retained = '''
-AllFilesAccess
 AudioInputCleanup
 AudioStoreDirectoryOwnership
 AudioVisualizationAnalyzer
 AutoStartAfterRestart
-BatteryOptimization
 BootCaptureConfirmation
 BootCompletedReceiver
 BootResumeNotification
@@ -194,7 +192,8 @@ androidComponents.finalizeDsl { dsl ->
     def main = dsl.sourceSets.main
     main.java.setSrcDirs(['src/nativeAndroid/java', rootProject.file('native-components/app/reverb/android/java'),
         rootProject.file('native-components/app/reverb/android/panel/java')])
-    main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
+    main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid,
+        rootProject.file('native-components/app/reverb/android/kotlin')])
     main.kotlin.exclude((excluded + otherComponentSources) as String[])
 }
 
