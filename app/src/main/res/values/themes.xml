@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Reverb" parent="@style/Theme.Reverb.Light" />
+    <style name="Theme.Reverb" parent="@style/ReverbLightBase" />
+    <style name="Theme.Reverb.Light" parent="@style/ReverbLightBase" />
+    <style name="Theme.Reverb.Dark" parent="@style/ReverbDarkBase" />
 
-    <style name="Theme.Reverb.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <style name="ReverbLightBase" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:colorBackground">@color/reverb_window_light</item>
         <item name="android:windowBackground">@color/reverb_window_light</item>
         <item name="android:forceDarkAllowed">false</item>
@@ -12,7 +14,7 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
 
-    <style name="Theme.Reverb.Dark" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="ReverbDarkBase" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:colorBackground">@color/reverb_window_dark</item>
         <item name="android:windowBackground">@color/reverb_window_dark</item>
         <item name="android:forceDarkAllowed">false</item>
