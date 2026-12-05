@@ -7,11 +7,11 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.icu.text.MeasureFormat
 import android.icu.util.Measure
 import android.icu.util.MeasureUnit
 import android.os.Bundle
-import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -20,6 +20,8 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
 import androidx.annotation.Keep
+import org.smallthingz.ui.NativeReaderPalette
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -38,16 +40,26 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
     }
 
     private val dp get() = resources.displayMetrics.density
-    private val sp get() = resources.displayMetrics.scaledDensity
     private val faces = IntArray(2 + 4 * STRIDE)
     private val names = Array(4) { Array(7) { "" } }
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private fun textPaint(weight: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create("sans-serif", weight)
+    }
+    private val valuePaint = textPaint(Typeface.NORMAL)
+    private val profilePaint = textPaint(Typeface.BOLD)
+    private val colonPaint = textPaint(Typeface.BOLD)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var valueBaseline = 0f
+    private var profileBaseline = 0f
+    private var colonBaseline = 0f
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var model: NativeHomeDurationModel? = null
     private var label = ""
     private var boundDark: Boolean? = null
     private var ink = Color.BLACK
     private var muted = Color.GRAY
+    private var border = Color.GRAY
     private var error = Color.RED
     private var profile = 0
     private var edit: NativeHomeDurationEdit? = null
@@ -75,15 +87,27 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         if (changed || (!enabled && !settingsInput)) end(false)
         this.model = model
         this.label = label
-        boundDark = dark
-        isEnabled = enabled
-        ink = color(android.R.attr.textColorPrimary, if (dark) Color.WHITE else Color.BLACK)
-        muted = color(android.R.attr.textColorSecondary, ink)
-        error = color(android.R.attr.colorError, ink)
-        for (child in cols) child.isEnabled = enabled
         if (changed) load()
+        if (boundDark != dark) {
+            val palette = NativeReaderPalette.resolve(context, dark)
+            ink = palette.onSurface
+            muted = palette.onSurfaceVariant
+            border = palette.outlineVariant
+            error = if (dark) 0xfff2b8b5.toInt() else 0xffb3261e.toInt()
+            val textScale = dp * resources.configuration.fontScale
+            valuePaint.textSize = 25f * textScale
+            profilePaint.textSize = 14f * textScale
+            colonPaint.textSize = valuePaint.textSize
+            valueBaseline = -(valuePaint.ascent() + valuePaint.descent()) * .5f
+            profileBaseline = -(profilePaint.ascent() + profilePaint.descent()) * .5f
+            colonBaseline = -(colonPaint.ascent() + colonPaint.descent()) * .5f
+            linePaint.strokeWidth = dp
+            boundDark = dark
+        }
+        isEnabled = enabled
+        for (child in cols) child.isEnabled = enabled
         descriptions()
-        invalidateColumns()
+        invalidate()
     }
 
     override fun onConfigurationChanged(config: android.content.res.Configuration) {
@@ -99,12 +123,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         model = null
         isEnabled = false
         for (child in cols) child.isEnabled = false
-    }
-
-    private fun color(attr: Int, fallback: Int): Int {
-        val value = TypedValue()
-        if (!context.theme.resolveAttribute(attr, value, true)) return fallback
-        return if (value.resourceId == 0) value.data else context.getColorStateList(value.resourceId).defaultColor
+        invalidate()
     }
 
     private fun base(col: Int) = 2 + col * STRIDE
@@ -130,11 +149,9 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         else "$label ${names[0][3]}:${names[1][3]}:${names[2][3]} ${profiles[profile]}"
     }
 
-    private fun invalidateColumns() { invalidate(); cols.forEach { it.invalidate() } }
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = resolveSize((280 * dp).roundToInt(), widthMeasureSpec)
-        val h = resolveSize((160 * dp).roundToInt(), heightMeasureSpec)
+        val w = resolveSize((280 * dp).toInt(), widthMeasureSpec)
+        val h = resolveSize((160 * dp).toInt(), heightMeasureSpec)
         setMeasuredDimension(w, h)
         for (i in cols.indices) cols[i].measure(
             MeasureSpec.makeMeasureSpec(endX(i, w) - startX(i, w), MeasureSpec.EXACTLY),
@@ -147,15 +164,107 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         for (i in cols.indices) cols[i].layout(startX(i, width), 0, endX(i, width), height)
     }
 
+    // Keep fractional draw positions independent of the four integer child hit rectangles.
     override fun onDraw(canvas: Canvas) {
         if (model == null) return
-        paint.color = muted
-        paint.textSize = 25 * sp
-        val baseline = height * .5f - .75f * dp - (paint.ascent() + paint.descent()) * .5f
-        for (i in 1..2) canvas.drawText(":", startX(i, width).toFloat(), baseline, paint)
-        val divider = (endX(2, width) + startX(3, width)) * .5f
-        paint.alpha = 150
-        canvas.drawLine(divider, 0f, divider, height.toFloat(), paint)
+        val density = dp
+        val cy = height * .5f - .75f * density
+        val profileWidth = width * .19f
+        val profileStart = width - profileWidth
+        val gap = 14f * density
+        val timeWidth = (profileStart - gap).coerceAtLeast(1f) / 3f
+        val radius = 52f * density
+        val perspective = 320f * density
+        val profileCenter = profileStart + profileWidth * .5f
+        linePaint.color = border
+        for (i in cols.indices) {
+            val cx = if (i == 3) profileCenter else timeWidth * (i + .5f)
+            val halfWidth = if (i == 3) profileWidth * .34f else timeWidth * .38f
+            drawGrid(canvas, fraction(i), cx, cy, halfWidth, radius, perspective)
+        }
+        val divider = profileStart - gap * .5f
+        linePaint.alpha = 153
+        canvas.drawLine(divider, 0f, divider, height.toFloat(), linePaint)
+        val overflow = faces[1]
+        colonPaint.color = if (overflow and 1 != 0) error else muted
+        canvas.drawText(":", timeWidth, cy + colonBaseline, colonPaint)
+        colonPaint.color = if (overflow and 3 != 0) error else muted
+        canvas.drawText(":", timeWidth * 2f, cy + colonBaseline, colonPaint)
+        for (i in cols.indices) {
+            val cx = if (i == 3) profileCenter else timeWidth * (i + .5f)
+            drawValues(canvas, i, cx, cy, radius, perspective)
+        }
+    }
+
+    private fun fraction(index: Int) = if (column == index) position - rounded else 0f
+
+    private fun drawGrid(canvas: Canvas, fraction: Float, cx: Float, cy: Float, halfWidth: Float,
+                         radius: Float, perspective: Float) {
+        var previousY = Float.NaN
+        var previousWidth = 0f
+        var previousAlpha = 0f
+        for (offset in -3..3) {
+            val relative = offset + .5f - fraction
+            val distance = abs(relative)
+            if (distance >= 2.12f) continue
+            val angle = relative * 42f * PI.toFloat() / 180f
+            val cosine = cos(angle)
+            if (cosine <= 0f) continue
+            val y = cy + sin(angle) * radius
+            val z = cosine * radius - radius
+            val projection = perspective / (perspective - z)
+            val width = halfWidth * (projection * (1f - minOf(distance, 1.8f) * .035f))
+            val fade = ((2.12f - distance) / .75f).coerceIn(0f, 1f)
+            val alpha = .36f * cosine * (.35f + fade * .65f)
+            linePaint.alpha = (alpha * 255f).toInt()
+            canvas.drawLine(cx - width, y, cx + width, y, linePaint)
+            if (!previousY.isNaN()) {
+                linePaint.alpha = (minOf(previousAlpha, alpha) * 255f).toInt()
+                canvas.drawLine(cx - previousWidth, previousY, cx - width, y, linePaint)
+                canvas.drawLine(cx + previousWidth, previousY, cx + width, y, linePaint)
+            }
+            previousY = y
+            previousWidth = width
+            previousAlpha = alpha
+        }
+    }
+
+    private fun drawValues(canvas: Canvas, index: Int, cx: Float, cy: Float, radius: Float, perspective: Float) {
+        val fraction = fraction(index)
+        val paint = if (index == 3) profilePaint else valuePaint
+        val baseline = if (index == 3) profileBaseline else valueBaseline
+        for (offset in -3..3) {
+            val relative = offset - fraction
+            val distance = abs(relative)
+            if (distance >= 2.34f) continue
+            val angle = relative * 42f * PI.toFloat() / 180f
+            val cosine = cos(angle)
+            if (cosine <= 0f) continue
+            val value = faces[base(index) + offset + 5]
+            val over = if (offset == 0) faces[1] and (1 shl index) != 0 else index < 3 &&
+                (if (index == 0) value else current(0)) * 3600.0 +
+                (if (index == 1) value else current(1)) * 60.0 + (if (index == 2) value else current(2)) >
+                (model?.maximum ?: 0.0)
+            val mix = (1f - distance / .85f).coerceIn(0f, 1f)
+            paint.color = if (over) error else faceInk(mix)
+            val fade = ((2.34f - distance) / .42f).coerceIn(0f, 1f)
+            paint.alpha = (cosine.coerceAtLeast(.18f) * (.55f + fade * .45f) * 255f).toInt()
+            val z = cosine * radius - radius
+            val scale = perspective / (perspective - z) * (1f - minOf(distance, 1.5f) * .05f)
+            canvas.save()
+            canvas.translate(cx, cy + sin(angle) * radius)
+            canvas.scale(scale, scale * cosine)
+            canvas.drawText(names[index][offset + 3], 0f, baseline, paint)
+            canvas.restore()
+        }
+    }
+
+    private fun faceInk(mix: Float): Int {
+        if (mix == 0f) return muted
+        if (mix == 1f) return ink
+        fun channel(from: Int, to: Int) = (from + (to - from) * mix).toInt()
+        return Color.rgb(channel(Color.red(muted), Color.red(ink)),
+            channel(Color.green(muted), Color.green(ink)), channel(Color.blue(muted), Color.blue(ink)))
     }
 
     private fun begin(i: Int): Boolean {
@@ -184,7 +293,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
             rounded = slot
             load()
         }
-        cols[column].invalidate()
+        invalidate()
     }
 
     private fun end(commit: Boolean) {
@@ -206,7 +315,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         } finally {
             load()
             descriptions()
-            invalidateColumns()
+            invalidate()
         }
     }
 
@@ -265,55 +374,6 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
             isClickable = true
             importantForAccessibility = if (settingsInput) IMPORTANT_FOR_ACCESSIBILITY_NO else IMPORTANT_FOR_ACCESSIBILITY_YES
         }
-        override fun onDraw(canvas: Canvas) {
-            if (model == null) return
-            val fraction = if (column == index) position - rounded else 0f
-            val cy = height * .5f - .75f * dp
-            val radius = minOf(52 * dp, height * .48f)
-            val cx = width * .5f
-            paint.textSize = (if (index == 3) 14 else 25) * sp
-            val baseline = -(paint.ascent() + paint.descent()) * .5f
-            val halfWidth = width * (if (index == 3) .34f else .38f)
-            var prevY = Float.NaN
-            var prevHalfWidth = 0f
-            for (i in -3..2) {
-                val relative = i + .5f - fraction
-                val angle = relative * Math.PI * 42.0 / 180.0
-                if (abs(relative) > 2.12) continue
-                val facing = cos(angle).toFloat().coerceAtLeast(0f)
-                val y = cy + radius * sin(angle).toFloat()
-                val hw = halfWidth * (1f - minOf(abs(relative), 1.8f) * .035f)
-                paint.color = muted
-                paint.alpha = (90 * facing).roundToInt()
-                canvas.drawLine(cx - hw, y, cx + hw, y, paint)
-                if (!prevY.isNaN()) {
-                    canvas.drawLine(cx - prevHalfWidth, prevY, cx - hw, y, paint)
-                    canvas.drawLine(cx + prevHalfWidth, prevY, cx + hw, y, paint)
-                }
-                prevY = y
-                prevHalfWidth = hw
-            }
-            for (i in -3..3) {
-                val relative = i - fraction
-                val angle = relative * Math.PI * 42.0 / 180.0
-                val facing = cos(angle).toFloat()
-                if (abs(relative) >= 2.34f || facing <= 0f) continue
-                val value = faces[base(index) + i + 5]
-                val over = if (i == 0) (faces[1] and (1 shl index)) != 0 else index < 3 &&
-                    (if (index == 0) value else current(0)) * 3600.0 +
-                    (if (index == 1) value else current(1)) * 60.0 + (if (index == 2) value else current(2)) >
-                    (model?.maximum ?: 0.0)
-                paint.color = if (over) error else if (abs(relative) < .5f) ink else muted
-                paint.alpha = (255 * facing.coerceAtLeast(.18f) * if (isEnabled) 1f else .45f).toInt()
-                val scale = 320 * dp / (320 * dp + radius * (1 - facing)) * (1 - .05f * minOf(abs(relative), 1.5f))
-                canvas.save()
-                canvas.translate(cx, cy + radius * sin(angle).toFloat())
-                canvas.scale(scale, scale * facing)
-                canvas.drawText(names[index][i + 3], 0f, baseline, paint)
-                canvas.restore()
-            }
-        }
-
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked != MotionEvent.ACTION_DOWN &&
                 (column != index || streamStart != event.downTime || pointer < 0)) return false

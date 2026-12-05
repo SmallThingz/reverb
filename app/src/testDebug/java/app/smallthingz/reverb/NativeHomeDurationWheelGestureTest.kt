@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.app.Application
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -10,6 +14,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -64,5 +69,52 @@ class NativeHomeDurationWheelGestureTest : HomeDurationFixture() {
         assertTrue(touch(seconds, MotionEvent.ACTION_UP, next, 15, 68f))
         main.idleFor(200, TimeUnit.MILLISECONDS)
         assertEquals(11.0, endpoint(true), 0.0)
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun settledWheelPaintsReleasedDetails() {
+        // c337da02, 283 × 160 mdpi. The 3599.9s selection rounds to 1:00:00
+        // against a 3599.8s limit, so the first separator uses the light error role.
+        val wheel = NativeHomeDurationWheel(activity)
+        val actual = Bitmap.createBitmap(283, 160, Bitmap.Config.ARGB_8888)
+        val expected = Bitmap.createBitmap(283, 160, Bitmap.Config.ARGB_8888)
+        try {
+            wheel.bind(NativeHomeDurationModel(3599.9, 3599.8) { null }, "Duration", false, false)
+            fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+            wheel.measure(exact(283), exact(160))
+            wheel.layout(0, 0, 283, 160)
+            wheel.draw(Canvas(actual))
+
+            val canvas = Canvas(expected)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            fun label(text: String, x: Float, sp: Float, color: Int) {
+                paint.textSize = sp
+                paint.color = color
+                canvas.drawText(text, x, 79.25f - (paint.ascent() + paint.descent()) / 2, paint)
+            }
+            label(":", 71.74333f, 25f, 0xffb3261e.toInt())
+            label("1x", 256.115f, 14f, activity.getColor(android.R.color.system_on_surface_light))
+            paint.color = activity.getColor(android.R.color.system_outline_variant_light)
+            paint.alpha = 153
+            paint.strokeWidth = 1f
+            canvas.drawLine(222.23f, 0f, 222.23f, 160f, paint)
+
+            fun crop(name: String, x: Int, y: Int, w: Int, h: Int) {
+                fun read(b: Bitmap) = IntArray(w * h).also { b.getPixels(it, 0, w, x, y, w, h) }
+                val pixels = read(expected)
+                assertTrue("$name has ink", pixels.any { it != 0 })
+                assertArrayEquals(name, pixels, read(actual))
+            }
+            crop("hour overflow separator", 66, 65, 12, 28)
+            crop("bold profile", 243, 68, 26, 23)
+            crop("fractional divider", 219, 6, 7, 18)
+        } finally {
+            wheel.release()
+            actual.recycle()
+            expected.recycle()
+        }
     }
 }
