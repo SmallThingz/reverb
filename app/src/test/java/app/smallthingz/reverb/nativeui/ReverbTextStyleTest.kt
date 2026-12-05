@@ -10,6 +10,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import app.smallthingz.nativecomponents.reverb.RendererBridge
+import app.smallthingz.nativecomponents.reverb.SwitchBinding
 import app.smallthingz.nativecomponents.reverb.TextViewTypography
 import app.smallthingz.nativecomponents.reverb.TypographyJni
 import app.smallthingz.reverb.ReverbAndroidRuntime
@@ -144,9 +145,15 @@ class ReverbTextStyleTest {
         assertNull(b.getTag(binding))
         val frame = FrameLayout(context)
         val rejected = assertThrows(RuntimeException::class.java) {
-            RendererBridge.openWithTypography(Any(), frame, frame, frame, javaClass.classLoader, null)
+            RendererBridge.openWithSwitchBinding(Any(), frame, frame, frame, javaClass.classLoader, null,
+                SwitchBinding(R.string.switch_role, R.string.state_on, R.string.state_off))
         }
         assertTrue(rejected.message.orEmpty().contains("configured typography port is required"))
+        assertEquals(0, frame.childCount)
+        val missingSwitch = assertThrows(RuntimeException::class.java) {
+            RendererBridge.openWithSwitchBinding(Any(), frame, frame, frame, javaClass.classLoader, first, null)
+        }
+        assertTrue(missingSwitch.message.orEmpty().contains("configured switch binding is required"))
         assertEquals(0, frame.childCount)
     }
 

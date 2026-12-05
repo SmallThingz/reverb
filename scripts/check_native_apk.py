@@ -179,8 +179,9 @@ SUPPLIER_ROOT = Path('native-components/app/reverb/android')
 RENDERER_SRC = SUPPLIER_ROOT / 'renderer/src'
 RENDERER = SUPPLIER + 'RendererBridge;'
 TEXT_PORT = SUPPLIER + 'TextViewTypography;'
-OPEN_PORT = '(Ljava/lang/Object;' + FRAME * 3 + 'Ljava/lang/ClassLoader;' + TEXT_PORT + ')J'
-CURRENT_METHODS = {k: v for k, v in WINDOW_METHODS.items() if k != 'nativeOpen'} | {'openWithTypography': OPEN_PORT}
+SWITCH_PORT = SUPPLIER + 'SwitchBinding;'
+OPEN_PORT = '(Ljava/lang/Object;' + FRAME * 3 + 'Ljava/lang/ClassLoader;' + TEXT_PORT + SWITCH_PORT + ')J'
+CURRENT_METHODS = {k: v for k, v in WINDOW_METHODS.items() if k != 'nativeOpen'} | {'openWithSwitchBinding': OPEN_PORT}
 CURRENT_EXPORTS = EXPORTED.copy()
 del CURRENT_EXPORTS[WINDOW]
 CURRENT_EXPORTS[RENDERER] = CURRENT_METHODS
@@ -211,7 +212,8 @@ for old, new in MIGRATED.items():
     elif old == RANGE:
         methods = methods | DISPLAY_BINDINGS
     elif old == SWITCH:
-        methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J'}
+        methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J',
+                             'advance': '([JJF)V', 'bindActive': '([JDIIIZ)V'}
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
 ROUTE_STACK = SUPPLIER + 'NativeRouteStack;'
 ENTRY_POLICY = SUPPLIER + 'EntryPolicy;'
@@ -248,6 +250,7 @@ CURRENT_MANAGED = MANAGED | {
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
 CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
+CURRENT_MANAGED[SWITCH_PORT] = CURRENT_MANAGED.pop(SWITCH)
 del CURRENT_MANAGED[TYPOGRAPHY]
 CURRENT_MANAGED[WHEEL_BRIDGE] = {'draw': WHEEL_DRAW}
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
@@ -468,7 +471,7 @@ def lookup_literals(contract='current'):
     for owner, (_, name, signature) in BRIDGES.items():
         literals.update((owner[1:-1].replace('/', '.'), name, signature))
     if contract == 'current':
-        for name, sig in CURRENT_MANAGED[TEXT_PORT].items():
+        for name, sig in (CURRENT_MANAGED[TEXT_PORT] | CURRENT_MANAGED[SWITCH_PORT]).items():
             literals.update((name, sig))  # Virtual lookup on supplied object, no FindClass.
         literals.update((ROW_SAMPLER[1:-1].replace('/', '.'), ROW_PORT[1:-1].replace('/', '.'),
                          'deliver', ROW_DELIVER, '(' + ROW_PORT + ')V'))
@@ -593,9 +596,9 @@ def check_readout_refresh(label, facade):
             in code(facade), 'missing timestamp refresh facade delegation')
 
 
-def check_port_lookup(source, receiver, name):
+def check_port_lookup(source, receiver, name, port=TEXT_PORT):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
-    sig = CURRENT_MANAGED[TEXT_PORT][name]
+    sig = CURRENT_MANAGED[port][name]
     require(re.search(r'env\.call_method\s*\(\s*' + re.escape(receiver) + r'\s*,\s*'
                       + re.escape(f'jni_str!("{name}")') + r'\s*,\s*' + re.escape(f'jni_sig!("{sig}")'),
                       source), f'missing virtual typography {name}')
@@ -615,7 +618,7 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
                        + prefix + '(' + method_pattern + r")(?:<'\w+>)?\s*\(([^)]*)\)\s*(?:->\s*(\w+))?\s*\{")
     types = {'jni::objects::JCharArray': '[C', 'jni::objects::JIntArray': '[I', 'jlong': 'J', 'jint': 'I', 'jfloat': 'F', 'jboolean': 'Z', 'jintArray': '[I',
              'i64': 'J', 'i32': 'I', 'f32': 'F', 'bool': 'Z', 'JFloatArray': '[F', 'JByteArray': '[B',
-             'JByteBuffer': BUFFER, 'JString': 'Ljava/lang/String;', 'JIntArray': '[I', '': 'V'}
+             'JLongArray': '[J', 'f64': 'D', 'JByteBuffer': BUFFER, 'JString': 'Ljava/lang/String;', 'JIntArray': '[I', '': 'V'}
     descriptors = {}
     for name, params, result in entry.findall(rust):
         args = [re.sub(r"<'\w+>", '', param.split(':', 1)[-1].strip())
@@ -624,8 +627,8 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
             args[:2] = ['EnvUnowned', 'JClass']
         require(args[:2] == ['EnvUnowned', 'JClass' if supplier_static(owner, name) else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
         require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
-        if owner == RENDERER and name == 'openWithTypography':
-            require(args[2:] == ['JObject'] * 4 + ['JClassLoader', 'JObject'], 'incompatible Rust openWithTypography arguments')
+        if owner == RENDERER and name == 'openWithSwitchBinding':
+            require(args[2:] == ['JObject'] * 4 + ['JClassLoader', 'JObject', 'JObject'], 'incompatible Rust openWithSwitchBinding arguments')
             descriptors[name] = CURRENT_METHODS[name].split(')')[0] + ')' + types.get(result, '?')
             continue
         descriptors[name] = '(' + ''.join(types.get(arg, '?') for arg in args[2:]) + ')' + types.get(result, '?')
@@ -679,15 +682,23 @@ def check_route_lookups(source):
     require(actual == expected, f'incompatible route field lookups: missing {expected - actual}, extra {actual - expected}')
 
 
+def check_switch_factory(source):
+    code = re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source))
+    require(declared_package(source) == 'app.smallthingz.reverb' and
+            'importapp.smallthingz.nativecomponents.reverb.SwitchBinding;' in code and
+            'privatestaticfinalSwitchBindingPORT=newSwitchBinding(R.string.switch_role,R.string.state_on,R.string.state_off);'
+            in code and 'staticSwitchBindingbinding(){returnPORT;}' in code, 'wrong switch resource factory')
+
+
 def check_window_owner(source):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
-    calls = re.findall(r'\bRendererBridge\.openWithTypography\s*\(([^\n]+?)\.port\(\)\)', source)
+    calls = re.findall(r'\bRendererBridge\.openWithSwitchBinding\s*\(([^\n]+?)\.binding\(\)\)', source)
     expected = ('controls,backdrop,fields', 'content,backdrop,fields', 'content,layers,fields',
                 'content,layers,inputLayer', 'content,layers,fields')
     require([re.sub(r'\s+', '', args) for args in calls] ==
-            ['this@NativeReverbWindow,' + triple + ',activity.classLoader,ReverbAndroidTypography' for triple in expected]
-            and len(re.findall(r'\bRendererBridge\.openWithTypography\b', source)) == len(expected)
-            and not re.search(r'\bRendererBridge\.nativeOpen\b', source), 'wrong renderer opens or typography port')
+            ['this@NativeReverbWindow,' + triple + ',activity.classLoader,ReverbAndroidTypography.port(),ReverbSwitchPorts' for triple in expected]
+            and len(re.findall(r'\bRendererBridge\.openWithSwitchBinding\b', source)) == len(expected)
+            and not re.search(r'\bRendererBridge\.(?:nativeOpen|openWithTypography)\b', source), 'wrong renderer opens or typography port')
     for name in CURRENT_MANAGED[WINDOW]:
         require(re.search(r'@(?:androidx\.annotation\.)?Keep\s+private\s+fun\s+' + name + r'\s*\(', source),
                 f'missing kept window callback {name}')
@@ -755,8 +766,8 @@ def check_supplier_source(source, owner):
         first, *nested = t.split('.')
         path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else
                 owner[1:-1] if first == name else imports.get(first, 'java/lang/' + first))
-        if owner == RENDERER and t == 'TextViewTypography':
-            return TEXT_PORT
+        if owner == RENDERER and t in ('TextViewTypography', 'SwitchBinding'):
+            return SUPPLIER + t + ';'
         if owner == ENTRY_POLICY and t == 'NativeRouteStack':
             return 'L' + imports.get(t, ROUTE_STACK[1:-1]) + ';'
         return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
@@ -871,6 +882,10 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
                     appearance = (rust_src / 'appearance.rs').read_text()
                     check_port_lookup(appearance, 'typography', 'bindRole')
+                    check_port_lookup(appearance, 'switch_binding', 'bind', SWITCH_PORT)
+                    require(SWITCH[1:-1] not in appearance, 'obsolete app switch lookup')
+                    motion = (rust_src / 'switch_motion.rs').read_text()
+                    check_rust_signatures(appearance + '\n' + motion, MIGRATED[SWITCH], CURRENT_EXPORTS[MIGRATED[SWITCH]])
                     type_owner = MIGRATED[TYPOGRAPHY]
                     check_rust_signatures(appearance + '\n' + (rust_src / 'typography.rs').read_text(),
                                           type_owner, CURRENT_EXPORTS[type_owner])
@@ -885,6 +900,9 @@ def check_sources(receipts, variant='release', contract='current'):
             check_parcel_selection(selected, app_src.parents[1], kotlin=False)
             port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
             require({facade, port} <= selected, 'missing selected timestamp facade/port')
+            factory = window.with_name('ReverbSwitchPorts.java')
+            require(factory in selected, 'missing selected switch resource factory')
+            check_switch_factory(factory.read_text())
             check_readout_refresh(label.read_text(), facade.read_text())
             sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
             require(sampler in selected, 'missing selected supplier RecordingRowSampler.java')
@@ -1185,6 +1203,7 @@ def check_dex(blocks, contract='current'):
     window_calls = set()
     plate_curve_calls = set()
     catalog_calls = set()
+    switch_calls = set()
     pcm_caller = False
     control_calls = set()
     projection_calls = set()
@@ -1202,6 +1221,7 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
+            require(descriptor != SWITCH, 'obsolete app switch mark')
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
             require(descriptor != APP + 'NativeAnchoredMenuPanel;', 'obsolete app-owned menu panel')
             require(descriptor != MATERIAL, 'obsolete app-owned ReverbMaterialBinding')
@@ -1221,7 +1241,7 @@ def check_dex(blocks, contract='current'):
             if contract != 'current' and owner != WINDOW:
                 continue
             if contract == 'current':
-                require(name != 'nativeOpen', f'incompatible obsolete nativeOpen invocation in {descriptor}')
+                require(name not in ('nativeOpen', 'openWithTypography'), f'incompatible obsolete {name} invocation in {descriptor}')
             if contract == 'current' and name in CURRENT_METHODS:
                 require(owner == RENDERER and opcode == 'static' and sig == CURRENT_METHODS[name],
                         f'incompatible {name} invocation in {descriptor}: {opcode} {sig}')
@@ -1252,6 +1272,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
+                if owner == MIGRATED[SWITCH] and name in ('advance', 'bindActive'):
+                    switch_calls.add(name)  # Caller may be renamed/inlined by R8.
                 if owner == LIBRARY_WINDOW and descriptor != owner:
                     catalog_calls.add(name)
                 if owner == SUPPLIER + 'ExportPcmTile;' and descriptor == APP + 'PcmNormalizer;':
@@ -1268,6 +1290,7 @@ def check_dex(blocks, contract='current'):
                 control_calls.add((owner, name, sig))
     require(any(owner == WINDOW and name == '<init>' for owner, name, _ in window_calls), 'missing invocation of native window constructor')
     if contract == 'current':
+        require(switch_calls == {'advance', 'bindActive'}, 'missing switch motion invocation')
         require(catalog_calls == CURRENT_EXPORTS[LIBRARY_WINDOW].keys(), 'unused Library window JNI method')
     window_bridge = RENDERER if contract == 'current' else WINDOW
     for name, signature in exported[window_bridge].items():
@@ -1298,7 +1321,7 @@ def check_dex(blocks, contract='current'):
                 static = supplier_static(owner, name) or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and ('ABSTRACT' in flags) == (owner == BINDER)
-                        and (owner not in (BINDER, RANGE_VIEW_SLOTS, TEXT_PORT) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
+                        and (owner not in (BINDER, RANGE_VIEW_SLOTS, TEXT_PORT, SWITCH_PORT) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
         delivery = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, ' +
@@ -1441,6 +1464,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         if contract == 'current':
             require(MATERIAL[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete ReverbMaterialBinding renderer lookup')
+            require(SWITCH[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app switch renderer lookup')
             require(TYPOGRAPHY[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app typography renderer lookup')
             require(LEGACY_RANGE_SLOTS[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete NativeLibraryRangeSlots renderer lookup')

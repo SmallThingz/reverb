@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SwitchMarkInspection
 import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
@@ -60,10 +61,10 @@ class NativeToggleRowTest {
         row.isChecked = checked
         row.isEnabled = enabled
         row.isSelected = checked
-        ReverbSwitchMark.bind(row, density, checked, enabled, track, thumb, Color.GRAY, Color.BLACK, tile, grainAlpha)
+        ReverbSwitchPorts.binding().bind(row, density, checked, enabled, track, thumb, Color.GRAY, Color.BLACK, tile, grainAlpha)
     }
 
-    private val mark get() = row.checkMarkDrawable as ReverbSwitchMark
+    private val mark get() = requireNotNull(row.checkMarkDrawable)
     private fun key(action: Int) = row.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER))
     private fun touch(action: Int) {
         val event = MotionEvent.obtain(1L, 2L, action, 16f, 16f, 0)
@@ -93,6 +94,24 @@ class NativeToggleRowTest {
         assertFalse(next.isChecked)
         assertTrue(activate())
         assertEquals(listOf(false, true), changes)
+    }
+
+    @Test fun samePhysicalMarkRebindsLocalizedDelegateWithoutReplacingRippleOrLeaf() {
+        bind(true)
+        val installed = row.checkMarkDrawable
+        val ripple = row.background
+        val alternate = app.smallthingz.nativecomponents.reverb.SwitchBinding(
+            R.string.state_on, R.string.state_off, R.string.switch_role)
+        alternate.bind(row, 1f, true, true, Color.BLUE, Color.WHITE, Color.GRAY, Color.BLACK, tile, 51)
+        assertSame(installed, row.checkMarkDrawable)
+        assertSame(ripple, row.background)
+        val node = row.createAccessibilityNodeInfo()
+        assertEquals(row.resources.getString(R.string.state_off), node.stateDescription.toString())
+        assertEquals(row.resources.getString(R.string.state_on),
+            androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(node).roleDescription.toString())
+        bind(true)
+        assertSame(installed, row.checkMarkDrawable)
+        assertEquals(row.resources.getString(R.string.state_on), row.createAccessibilityNodeInfo().stateDescription.toString())
     }
 
     @Test fun cancelDisableDetachAndReattachAdmitOnlyFreshInput() {
@@ -131,9 +150,9 @@ class NativeToggleRowTest {
         bind(false)
         assertFalse(row.isLayoutRequested)
         bind(true, track = Color.RED, thumb = Color.YELLOW, grainAlpha = 128)
-        assertTrue(mark.hasPendingFrame())
+        assertTrue(SwitchMarkInspection.pending(mark))
         parent.removeView(row)
-        assertFalse(mark.hasPendingFrame())
+        assertFalse(SwitchMarkInspection.pending(mark))
         val image = Bitmap.createBitmap(52, 32, Bitmap.Config.ARGB_8888)
         try {
             mark.setBounds(0, 0, 52, 32)
@@ -159,13 +178,13 @@ class NativeToggleRowTest {
             } finally { reference.recycle() }
             parent.addView(row)
             bind(true, track = Color.RED, thumb = Color.YELLOW, grainAlpha = 128)
-            assertFalse(mark.hasPendingFrame())
+            assertFalse(SwitchMarkInspection.pending(mark))
             assertSame(initial, mark)
             assertSame(ripple, row.background)
             bind(false, density = 2f)
             assertEquals(104, mark.intrinsicWidth)
             assertEquals(64, mark.intrinsicHeight)
-            assertEquals(48, mark.thumbDiameter())
+            assertEquals(48, SwitchMarkInspection.diameter(mark))
             assertTrue(changes.isEmpty())
         } finally { image.recycle() }
     }

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SwitchMarkInspection
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Intent
 import android.graphics.Bitmap
@@ -67,13 +68,13 @@ class NativeToggleWindowTest {
                     assertEquals("android.widget.Switch", node.className)
                     assertEquals("Automatic start\nRecording", node.text.toString())
                     assertTrue(node.isCheckable && node.isChecked)
-                    val mark = row.checkMarkDrawable as ReverbSwitchMark
+                    val mark = requireNotNull(row.checkMarkDrawable)
                     val density = row.resources.displayMetrics.density
                     val width = mark.intrinsicWidth
                     val height = mark.intrinsicHeight
                     assertEquals((52 * density).roundToInt(), width)
                     assertEquals((32 * density).roundToInt(), height)
-                    assertEquals((24 * density).toInt(), mark.thumbDiameter())
+                    assertEquals((24 * density).toInt(), SwitchMarkInspection.diameter(mark))
                     val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     try {
                         mark.setBounds(0, 0, width, height)

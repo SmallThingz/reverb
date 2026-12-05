@@ -1,5 +1,6 @@
 package app.smallthingz.reverb;
 
+import app.smallthingz.nativecomponents.reverb.SwitchMarkInspection;
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding;
 import android.app.Activity;
 import android.graphics.Bitmap;
@@ -28,27 +29,27 @@ public class ReverbSwitchBindingTest {
         for (boolean dark : new boolean[]{false, true}) {
             for (boolean checked : new boolean[]{false, true}) {
                 row.setChecked(checked);
-                ReverbSwitchMark.bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
-                ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
-                assertEquals(33, mark.thumbDiameter());
+                ReverbSwitchPorts.binding().bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
+                Drawable mark = row.getCheckMarkDrawable();
+                assertEquals(33, SwitchMarkInspection.diameter(mark));
                 assertEquals(72, mark.getIntrinsicWidth());
                 assertEquals(44, mark.getIntrinsicHeight());
                 assertTrue(row.getBackground() instanceof RippleDrawable);
                 assertEquals("android.widget.Switch", row.createAccessibilityNodeInfo().getClassName());
                 assertEquals(checked, row.createAccessibilityNodeInfo().isChecked());
-                assertFalse(mark.hasPendingFrame());
+                assertFalse(SwitchMarkInspection.pending(mark));
             }
         }
         FrameLayout root = new FrameLayout(activity);
         activity.setContentView(root);
         root.addView(row);
-        ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
+        Drawable mark = row.getCheckMarkDrawable();
         Object ripple = row.getBackground();
-        ReverbSwitchMark.bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
+        ReverbSwitchPorts.binding().bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
         assertSame(mark, row.getCheckMarkDrawable());
         assertSame(ripple, row.getBackground());
         root.removeView(row);
-        assertFalse(mark.hasPendingFrame());
+        assertFalse(SwitchMarkInspection.pending(mark));
     }
 
     private static <T> void assertCollected(WeakReference<T> weak, ReferenceQueue<T> retired)
@@ -61,13 +62,13 @@ public class ReverbSwitchBindingTest {
     }
 
     private static WeakReference<CheckedTextView> removeSwitch(FrameLayout parent,
-            ReferenceQueue<CheckedTextView> retired, ReverbSwitchMark[] keepMark) {
+            ReferenceQueue<CheckedTextView> retired, Drawable[] keepMark) {
         CheckedTextView row = new CheckedTextView(parent.getContext());
         parent.addView(row);
         Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
-        ReverbSwitchMark.bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
-        keepMark[0] = (ReverbSwitchMark) row.getCheckMarkDrawable();
-        ReverbSwitchMark.bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
+        ReverbSwitchPorts.binding().bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
+        keepMark[0] = row.getCheckMarkDrawable();
+        ReverbSwitchPorts.binding().bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
         parent.removeView(row);
         return new WeakReference<>(row, retired);
     }
@@ -77,10 +78,10 @@ public class ReverbSwitchBindingTest {
         FrameLayout root = new FrameLayout(activity);
         activity.setContentView(root);
         ReferenceQueue<CheckedTextView> retired = new ReferenceQueue<>();
-        ReverbSwitchMark[] mark = new ReverbSwitchMark[1];
+        Drawable[] mark = new Drawable[1];
         WeakReference<CheckedTextView> row = removeSwitch(root, retired, mark);
         assertCollected(row, retired);
-        assertFalse(mark[0].hasPendingFrame());
+        assertFalse(SwitchMarkInspection.pending(mark[0]));
     }
 
     private static WeakReference<Bitmap> mountGrain(View first, View second, ReferenceQueue<Bitmap> retired) {

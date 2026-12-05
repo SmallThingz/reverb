@@ -1,4 +1,5 @@
 """Regression tests for the final APK and production-source boundary."""
+import hashlib
 import io
 import json
 import os
@@ -178,6 +179,9 @@ def other_classes():
         gate.VIS_ANALYZE, 'PUBLIC FINAL', [('static/range', gate.VIS_FFT, 'spectrum256', gate.VIS_SPECTRUM)])))
     blocks.append(dex_class(gate.APP + 'PcmNormalizer;', call(gate.SUPPLIER + 'ExportPcmTile;', 'convert',
                                                                '([BIIZII[BIII)V').replace('invoke-direct', 'invoke-static/range')))
+    native = gate.MIGRATED[gate.SWITCH]
+    blocks.append(dex_class('Lfixture/SwitchLeaf;', ''.join(call(native, m, gate.CURRENT_EXPORTS[native][m])
+                  .replace('invoke-direct', 'invoke-static/range') for m in ('advance', 'bindActive'))))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
@@ -752,6 +756,39 @@ class ReverbMaterialBinding extends android.graphics.drawable.LayerDrawable {
 class NoReplaceMoveNative {native int renameNoReplace(byte[] parent,byte[] src,byte[] dest);}
 """
 
+def switch_core_classpath(directory):
+    # androidx.core:core:1.18.0 resolved by the ordinary app. Never add this jar as D8 program input.
+    api = os.environ.get('REVERB_ANDROIDX_CORE_API')
+    if api:
+        path = Path(api)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != 'e40dc80e32472b7b615052e79a5372c8e553d2d76edadab64f36c03ea8ffd7dc':
+            raise ValueError('unexpected androidx.core:core:1.18.0 compile API')
+        return path
+    cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home() / '.gradle')) / 'caches/modules-2/files-2.1'
+    aar = cache / 'androidx.core/core/1.18.0/ff046a9f2725d94c2eaaa82e08674bb761c17792/core-1.18.0.aar'
+    if not aar.is_file() or hashlib.sha256(aar.read_bytes()).hexdigest() != '311d83ac67d394076ec21d12ed2d10a44b59cb2929b7dce00e5a90a93842e37d':
+        raise ValueError('need resolved androidx.core:core:1.18.0 in GRADLE_USER_HOME or REVERB_ANDROIDX_CORE_API')
+    path = directory / 'androidx-core-classpath.jar'
+    with ZipFile(aar) as archive:
+        path.write_bytes(archive.read('classes.jar'))
+    return path
+
+
+def check_compiled_switch_factory(dump):
+    # Plain javac fixture only: release R8 may inline the factory and its singleton field.
+    owner = 'app/smallthingz/nativecomponents/reverb/SwitchBinding'
+    def instructions(header):
+        body = re.search(header + r'\s*Code:\n((?:[ \t]+\d+:[^\n]+\n)+)', dump)
+        return re.findall(r'^\s*\d+: (\w+).*?(?:// (.*))?$', body[1], re.M) if body else []
+    expected = [('getstatic', 'Field PORT:L' + owner + ';'), ('areturn', '')]
+    init = [('new', 'class ' + owner), ('dup', '')] + [
+        ('getstatic', 'Field app/smallthingz/reverb/R$string.' + name + ':I')
+        for name in ('switch_role', 'state_on', 'state_off')] + [
+        ('invokespecial', 'Method ' + owner + '."<init>":(III)V'), ('putstatic', expected[0][1]), ('return', '')]
+    if instructions(r'SwitchBinding binding\(\);') != expected or instructions(r'static \{\};') != init:
+        raise ValueError('wrong compiled switch factory')
+
+
 def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, supplier=False):
     directory.mkdir()
     sources = {
@@ -796,6 +833,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             }""",
     }
     if typography:
+        sources['ReverbSwitchPorts.java'] = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
         sources['ReverbAndroidTypography.java'] = """package app.smallthingz.reverb.nativeui;
             class ReverbAndroidTypography {
                 private static native float convert(float v,float d,float scale,boolean inverse);
@@ -827,11 +865,12 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                 public native int deliver(android.view.View view,int op,long a,long b,long c); }"""
 
         # Current builds compile the drawable from the supplier Java source set below.
+        src = re.sub(r'^class ReverbSwitchMark\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
-        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openWithTypography(w,f,f,f,getClassLoader(),'
-                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port())')
+        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openWithSwitchBinding(w,f,f,f,getClassLoader(),'
+                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding())')
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
@@ -852,11 +891,13 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         sources.pop('NativeMeasuredBlob.java')
         root = Path(gate.__file__).resolve().parents[1]
         java = root / gate.SUPPLIER_ROOT / 'java'
+        sources['ReverbSwitchPorts.java'] = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
         sources['ReverbAndroidTypography.java'] = (root / 'app/src/nativeAndroid/java' /
             (gate.TYPOGRAPHY[1:-1] + '.java')).read_text()
         sources['R.java'] = '''package app.smallthingz.reverb;
             public final class R {
-                public static final class string { public static final int template_percent=3, in_progress=4; }
+                public static final class string { public static final int template_percent=3, in_progress=4;
+                    public static int switch_role=5, state_on=6, state_off=7; }
                 public static final class id {
                 public static final int native_text_binding=1, native_timestamp_measure=2;
             }}'''
@@ -935,6 +976,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner not in gate.SUPPLIER_STATIC:
                 target += '.INSTANCE'
             for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                if owner == gate.MIGRATED[gate.SWITCH] and name in ('advance', 'bindActive'):
+                    continue  # Actual supplier mark invokes both; no synthetic substitute.
                 if owner == gate.WHEEL_BRIDGE and name == 'project':
                     continue  # Only the production replay calls the private projection.
                 args = re.findall(r'\[*(?:L[^;]+;|[BIJFDZ])', sig[1:sig.index(')')])
@@ -958,12 +1001,18 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
     for name, source in sources.items():
         (directory / name).write_text(source)
     android = os.environ['ANDROID_JAR']
-    subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-Xlint:-options', '-classpath', android, '-d', directory,
+    core = switch_core_classpath(directory) if supplier else None
+    compile_cp = os.pathsep.join([android, str(core)]) if core else android
+    subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-Xlint:-options', '-classpath', compile_cp, '-d', directory,
                     *(directory / name for name in sources)], check=True)
-    d8_classpath = []
+    d8_classpath = ['--classpath', str(core)] if core else []
+    if supplier:
+        dump = subprocess.check_output([os.environ.get('JAVAP', 'javap'), '-p', '-c', '-classpath', directory,
+                                        'app.smallthingz.reverb.ReverbSwitchPorts'], text=True)
+        check_compiled_switch_factory(dump)
     if compiler_cp:
         stdlib = os.environ['REVERB_KOTLIN_STDLIB']
-        d8_classpath = ['--classpath', stdlib]
+        d8_classpath += ['--classpath', stdlib]
         stubs = directory / 'CatalogDependencies.kt'
         stubs.write_text('''package app.smallthingz.reverb
             internal open class NativeCatalogScrollView(c: android.content.Context): android.widget.ScrollView(c) {
@@ -1725,13 +1774,35 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
             self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
 
+    def test_current_switch_port(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        factory = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
+        gate.check_switch_factory(factory)
+        for wrong in (factory.replace('R.string.state_on', 'R.string.state_off'),
+                      factory.replace('return PORT;', 'return null;')):
+            with self.assertRaisesRegex(ValueError, 'switch resource factory'):
+                gate.check_switch_factory(wrong)
+        self.assertNotIn('openWithTypography', gate.CURRENT_METHODS)
+        self.assertNotIn(gate.SWITCH, gate.CURRENT_MANAGED)
+        batched = ('advance', 'bindActive')
+        self.assertTrue(set(batched) <= gate.CURRENT_EXPORTS[gate.MIGRATED[gate.SWITCH]].keys())
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exports, managed = gate.contract_tables(profile)
+            self.assertNotIn(gate.SWITCH_PORT, managed)
+            self.assertTrue(set(batched).isdisjoint(exports.get(gate.SWITCH, {})))
+        good = dict(fixture_blocks(listener()))
+        port = good[gate.SWITCH_PORT].replace("'bind'", "'retired'")
+        with self.assertRaisesRegex(ValueError, 'bind'):
+            gate.check_dex((good | {gate.SWITCH_PORT: port}).items())
+
     def test_current_renderer_open_port(self):
         root = Path(gate.__file__).resolve().parents[1]
         window = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt').read_text()
         gate.check_window_owner(window)
         for wrong in (window.replace('ReverbAndroidTypography.port()', 'null', 1),
-                      window.replace('RendererBridge.openWithTypography', 'RendererBridge.nativeOpen', 1),
-                      window + '\n' + next(line for line in window.splitlines() if 'RendererBridge.openWithTypography' in line)):
+                      window.replace('ReverbSwitchPorts.binding()', 'null', 1),
+                      window.replace('RendererBridge.openWithSwitchBinding', 'RendererBridge.openWithTypography', 1),
+                      window + '\n' + next(line for line in window.splitlines() if 'RendererBridge.openWithSwitchBinding' in line)):
             with self.assertRaisesRegex(ValueError, 'renderer opens'):
                 gate.check_window_owner(wrong)
         self.assertNotIn('nativeOpen', gate.CURRENT_METHODS)
@@ -1987,7 +2058,7 @@ class PackageBoundaryTest(unittest.TestCase):
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
         for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access]),
-                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'),
+                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), str(directory / 'ReverbSwitchPorts.java'),
                                                 *map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
