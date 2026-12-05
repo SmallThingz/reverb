@@ -37,17 +37,18 @@ class NativeLibraryEditorRestoreTest {
     }
 
     @Test fun continuousWindowsPinExpandedRowsAndRejectRequestsFromReplacedCatalogs() {
-        val window = NativeLibraryWindowState()
-        val slots = List(1000) { NativeLibrarySlot("row.$it", "library-recording") }
-        window.replace(slots)
-        val revision = window.revision
-        assertTrue(window.request(revision, 700, 720))
-        assertEquals(listOf(12, 44) + (700 until 720).toList(), window.indices(44, 12, 702))
-        window.replace(slots.toList())
-        assertEquals(revision, window.revision)
-        assertEquals(700, window.first)
-        window.replace(slots.drop(1))
-        assertEquals(699, window.first)
-        assertFalse(window.request(revision, 0, 20))
+        NativeLibraryWindowState().use { window ->
+            val slots = List(1000) { NativeLibrarySlot("row.$it", "library-recording") }
+            window.replace(slots)
+            val revision = window.revision
+            assertTrue(window.request(revision, 700, 720))
+            assertEquals(listOf(12, 44) + (700 until 720).toList(), window.project(listOf("row.44", "row.12", "row.702"), 3).drop(8))
+            window.replace(slots.toList())
+            assertEquals(revision, window.revision)
+            assertEquals(700, window.first)
+            window.replace(slots.drop(1))
+            assertEquals(699, window.first)
+            assertFalse(window.request(revision, 0, 20))
+        }
     }
 }

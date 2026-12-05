@@ -1,228 +1,164 @@
 package app.smallthingz.reverb
 
 import android.widget.ScrollView
+import app.smallthingz.nativecomponents.reverb.LibraryWindowBridge
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 
-/** The catalog owner supplies row identities. Rust supplies physical positions, including
- * the measured size of an expanded row. Scrolling itself does not cross JNI. */
+/** Platform endpoint. Native leases belong to a physical presenter, not to every transient NativePage. */
 internal class NativeLibraryWindowHost {
     var model: NativeLibraryWindow? = null
         private set
-    private var submitted: NativeLibraryWindow? = null
-    private var measuredSlots: List<NativeLibrarySlot>? = null
-    private var measuredIds = emptyList<String>()
-    private class SlotIndex(val slots: List<NativeLibrarySlot>) {
-        val ids = slots.map { it.id }
-        val relative = ids.withIndex().associate { it.value to it.index }
+    private class Lease(val model: NativeLibraryWindow, val source: NativeLibraryWindowState,
+                        val token: Long, val temporary: Boolean) {
+        fun matches(m: NativeLibraryWindow) = !source.closed && model.source === m.source && model.slots === m.slots &&
+            model.revision == m.revision && model.first == m.first && model.endExclusive == m.endExclusive
+        fun close() { try { source.release(token) } finally { if (temporary) source.close() } }
     }
-    private var measuredPrefix: SlotIndex? = null
-    private var measuredFinished: SlotIndex? = null
-    private var confirmedFinishedIds: List<String>? = null
-    private var starts = IntArray(0)
-    private class Anchor(val before: Int, val after: Int)
-    private var pendingAnchor: Anchor? = null
-    private data class Request(val revision: Long, val first: Int, val end: Int)
-    private var requested: Request? = null
+    private var lease: Lease? = null
+    // Detached saver: one validated row/offset at the released scroll Y, never a copy of starts.
+    private var savedIndex = -1
+    private var savedOffset = 0
+    private var savedY = 0
+    private var admitted = 0L
+    private var nativeWindow = 0L
+    private val band = IntArray(4)
+    private val probe = IntArray(5)
+    private var bandHeight = -1
+    private var warm = false
+    private var clearOnMiss = true
+    private var pendingPlacement = 0L
     private var scheduled: Runnable? = null
     private var scheduledViewport: ScrollView? = null
 
     fun publish(next: NativeLibraryWindow?): Boolean {
-        val prior = model
+        val old = model
+        if (old?.slots !== next?.slots || old?.source !== next?.source || old?.revision != next?.revision) savedIndex = -1
         model = next
-        if (next == null) {
-            reset()
-            measuredSlots = null
-            measuredIds = emptyList()
-            measuredPrefix = null
-            measuredFinished = null
-            confirmedFinishedIds = null
-            starts = IntArray(0)
-            return prior != null
-        }
-        return prior == null || prior.revision != next.revision || prior.slots !== next.slots ||
-            prior.first != next.first || prior.endExclusive != next.endExclusive || prior.itemRows != next.itemRows
+        if (next == null) { reset(); return old != null }
+        return old == null || old.source !== next.source || old.revision != next.revision || old.slots !== next.slots ||
+            old.first != next.first || old.endExclusive != next.endExclusive || old.itemRows != next.itemRows
     }
-
+    fun suspendAt(y: Int) {
+        val m = model
+        if (m != null && m.slots.isNotEmpty() && read(null,y,-1,0,null,false) && probe[0] >= 0) {
+            savedIndex = probe[0]; savedOffset = probe[1]; savedY = y
+        }
+        reset()
+    }
     fun reset() {
-        cancelAnchor()
-        submitted = null
-        requested = null
         scheduled?.let { scheduledViewport?.removeCallbacks(it) }
-        scheduled = null
-        scheduledViewport = null
-    }
-
-    fun packet(base: ByteArray, items: List<NativeItem>): ByteArray {
-        val window = model ?: return base
-        val prior = submitted
-        val oldSegments = prior?.slots as? NativeLibrarySegments<NativeLibrarySlot>
-        val segments = window.slots as? NativeLibrarySegments<NativeLibrarySlot>
-        val output = ByteArrayOutputStream()
-        output.write(base)
-        DataOutputStream(output).use { stream ->
-            when {
-                prior != null && prior.slots === window.slots && prior.revision == window.revision ->
-                    stream.writeByte(1)
-                oldSegments != null && segments != null && oldSegments.finished === segments.finished -> {
-                    stream.writeByte(3)
-                    stream.writeInt(oldSegments.prefix.size)
-                    stream.writeKinds(segments.prefix)
-                }
-                else -> {
-                    stream.writeByte(2)
-                    stream.writeKinds(window.slots)
-                }
-            }
-            for (item in items) stream.writeInt(window.itemRows[item.id]?.plus(1) ?: 0)
-        }
-        return output.toByteArray()
-    }
-
-    private fun DataOutputStream.writeKinds(slots: List<NativeLibrarySlot>) {
-        writeInt(slots.size)
-        for (slot in slots) writeByte(when (slot.kind) {
-            "heading" -> 1
-            "edit", "text" -> 2
-            "library-range" -> 3
-            else -> 0
-        })
-    }
-
-    // After a failed presentation the native catalog may have consumed the delta already.
-    fun invalidateSubmission() { submitted = null }
-
-    fun presented() { submitted = model }
-
-    /** Null until the current catalog is measured, -1 when that measurement excludes the row. */
-    fun measuredIndex(rowId: String): Int? {
-        val slots = model?.slots ?: return null
-        if (measuredSlots !== slots) return null
-        return indexOfMeasured(rowId) ?: -1
-    }
-
-    fun revealY(rowId: String): Int? = measuredIndex(rowId)?.takeIf { it >= 0 }?.let { starts[it] }
-
-    private fun indexOfMeasured(id: String?): Int? {
-        if (id == null) return null
-        val offset = measuredPrefix?.ids?.size ?: 0
-        return measuredFinished?.relative?.get(id)?.let { offset + it } ?: measuredPrefix?.relative?.get(id)
-    }
-
-    private fun indexSlots(slots: List<NativeLibrarySlot>) {
-        val segments = slots as? NativeLibrarySegments<NativeLibrarySlot>
-        val finished = segments?.finished ?: slots
-        if (measuredFinished?.slots !== finished) {
-            measuredFinished = SlotIndex(finished)
-            confirmedFinishedIds = null
-        }
-        val prefix = segments?.prefix
-        if (measuredPrefix?.slots !== prefix) measuredPrefix = prefix?.let(::SlotIndex)
-        val tail = checkNotNull(measuredFinished).ids
-        measuredIds = measuredPrefix?.let { NativeLibrarySegments(it.ids, tail) } ?: tail
-        measuredSlots = slots
-    }
-
-    private fun matches(rows: List<String>): Boolean {
-        val slots = model?.slots ?: return false
-        // Arbitrary callers can pass stale, reordered or mutable ID lists. Compare their order
-        // without visiting the finished catalog's slot descriptors on every position sample.
-        if (measuredSlots !== slots) return false
-        if (measuredPrefix == null || rows !is NativeLibrarySegments<String>) return measuredIds == rows
-        if (measuredPrefix?.ids != rows.prefix) return false
-        if (rows.finished !== confirmedFinishedIds) {
-            if (measuredFinished?.ids != rows.finished) return false
-            confirmedFinishedIds = rows.finished
-        }
-        return true
-    }
-
-    // The populated saver uses the first visible logical slot and its partial pixel offset.
-    // The empty screen has a separate ScrollView offset. Its status label can sit below a toolbar.
-    fun position(rows: List<String>, scrollY: Int, hasEmptyStatus: Boolean): IntArray? {
-        if (emptyStatus(rows, hasEmptyStatus)) return intArrayOf(0, scrollY.coerceAtLeast(0))
-        if (rows.isEmpty() || !matches(rows)) return null
-        val y = anchoredY(scrollY)
-        val index = slotAt(y)
-        return intArrayOf(index, (y - starts[index]).coerceAtLeast(0))
-    }
-
-    fun restoreY(rows: List<String>, index: Int, offset: Int, hasEmptyStatus: Boolean): Int? {
-        if (emptyStatus(rows, hasEmptyStatus)) return offset
-        if (index !in rows.indices || !matches(rows)) return null
-        if (index == 0 && offset == 0) return 0
-        return (starts[index].toLong() + offset).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    }
-
-    private fun emptyStatus(rows: List<String>, visible: Boolean) =
-        visible && model?.slots?.isEmpty() == true && rows.singleOrNull() == "library.status"
-
-    private fun slotAt(y: Int): Int {
-        val index = starts.binarySearch(y)
-        return (if (index >= 0) index else -index - 2).coerceIn(0, starts.size - 2)
-    }
-
-    fun cancelAnchor() { pendingAnchor = null }
-
-    private fun anchoredY(y: Int): Int = pendingAnchor?.takeIf { it.before == y }?.after ?: y
-
-    fun placeAnchor(viewport: ScrollView, target: Int, canPlace: () -> Boolean) {
-        val anchor = Anchor(viewport.scrollY, target)
-        pendingAnchor = anchor
-        viewport.post {
-            if (pendingAnchor === anchor) {
-                pendingAnchor = null
-                if (canPlace() && viewport.scrollY == anchor.before) viewport.scrollTo(0, anchor.after)
-            }
-        }
-    }
-
-    /** Return the scroll offset that keeps the previous logical anchor under the same pixel. */
-    fun measured(geometry: IntArray, from: Int, scrollY: Int): Int? {
-        val window = checkNotNull(model)
-        check(geometry.size - from == window.slots.size + 1)
-        // A second measure can arrive before the framework delivers the first posted scroll.
-        // Its old starts already describe the first correction, not the still-visible scrollY.
-        val oldY = anchoredY(scrollY)
+        scheduled = null; scheduledViewport = null
         cancelAnchor()
-        val oldIndex = if (oldY > 0 && starts.size > 1 && oldY >= starts[0]) slotAt(oldY) else null
-        val oldId = oldIndex?.let { measuredIds.getOrNull(it) }
-        val offset = oldIndex?.let { oldY - starts[it] } ?: 0
-        if (measuredSlots !== window.slots) indexSlots(window.slots)
-        starts = geometry.copyOfRange(from, geometry.size)
-        if (oldIndex == null || starts.size <= 1) return null
-        val newIndex = indexOfMeasured(oldId) ?: oldIndex.coerceAtMost(starts.size - 2)
-        return (starts[newIndex] + offset.coerceAtMost(starts[newIndex + 1] - starts[newIndex] - 1))
-            .coerceAtLeast(0).takeIf { it != scrollY }
+        lease?.close(); lease = null
+        admitted = 0; nativeWindow = 0; bandHeight = -1; warm = false; clearOnMiss = true
     }
 
+    private fun page(m: NativeLibraryWindow): Lease {
+        lease?.let { if (it.matches(m)) return it }
+        val source = m.source
+        val live = source?.retain(m)
+        val next = if (source != null && live != null) Lease(m, source, live, false) else {
+            // Cold historical preview or independent caller. Reconstruct ONLY this immutable input,
+            // never republish it into the live screen owner's range or index.
+            val isolated = NativeLibraryWindowState()
+            try {
+                val parts = m.slots as? NativeLibrarySegments<NativeLibrarySlot>
+                if (parts == null) isolated.replace(m.slots) else isolated.replace(parts.prefix, parts.finished)
+                if (m.first != isolated.first || m.endExclusive != isolated.endExclusive)
+                    check(isolated.request(isolated.revision, m.first, m.endExclusive))
+                val frozen = m.copy(revision = isolated.revision, slots = isolated.slots)
+                Lease(m, isolated, checkNotNull(isolated.retain(frozen)), true)
+            } catch (e: Throwable) { isolated.close(); throw e }
+        }
+        // A range-only replacement can retain a posted physical anchor across the next present.
+        lease?.close(); lease = next; admitted = 0; bandHeight = -1
+        return next
+    }
+    fun packet(base: ByteArray, items: List<NativeItem>): ByteArray {
+        val m = model ?: return base
+        val bytes = ByteArrayOutputStream(base.size + 9 + 4 * items.size)
+        DataOutputStream(bytes).use { out ->
+            out.write(base); out.writeByte(4); out.writeLong(page(m).token)
+            for (item in items) out.writeInt(m.itemRows[item.id]?.plus(1) ?: 0)
+        }
+        return bytes.toByteArray()
+    }
+
+    fun failed() { savedIndex = -1; admitted = 0; bandHeight = -1; warm = false }
+    fun receipt(window: Long, geometry: IntArray, at: Int, h: Int): Int? {
+        val l = checkNotNull(lease)
+        val target = geometry[at + 1]
+        check(geometry.size - at == if (target < 0) 4 else 6)
+        savedIndex = -1; nativeWindow = window; admitted = l.token
+        band[0] = geometry[at + 2]; band[1] = geometry[at + 3]; bandHeight = h; warm = true
+        if (target < 0) return null
+        pendingPlacement = (geometry[at + 4].toLong() shl 32) or (geometry[at + 5].toLong() and 0xffffffffL)
+        return target
+    }
+    private fun current(m: NativeLibraryWindow) = m.source?.let { !it.closed && it.revision == m.revision && it.slots === m.slots } != false
+    private fun read(rows: List<String>?, y: Int, index: Int, offset: Int, id: String?, empty: Boolean): Boolean {
+        val m = model ?: return false
+        val l = lease ?: return false
+        if (!current(m) || l.model.source !== m.source || l.model.revision != m.revision || l.model.slots !== m.slots || nativeWindow == 0L || admitted != l.token) return false
+        val foreign = if (rows == null || rows === m.orderedIds) null else LibraryWindowWire.keys(rows)
+        return LibraryWindowBridge.inspect(nativeWindow, l.token, y, index, offset, id?.toCharArray(), foreign, empty, probe)
+    }
+    fun measuredIndex(rowId: String): Int? = if (read(null,0,-1,0,rowId,false)) probe[3] else null
+    fun measuredTop(rowId: String): Int? = if (read(null,0,-1,0,rowId,false)) probe[4] else null
+    fun revealY(rowId: String): Int? = if (read(null,0,-1,0,rowId,false)) probe[4].takeIf { it >= 0 } else null
+    private fun status(rows: List<String>, visible: Boolean) =
+        visible && model?.let { current(it) && it.slots.isEmpty() } == true && rows.singleOrNull() == "library.status"
+    fun position(rows: List<String>, scrollY: Int, hasEmptyStatus: Boolean): IntArray? {
+        if (status(rows,hasEmptyStatus)) return intArrayOf(0,scrollY.coerceAtLeast(0))
+        if (rows.isEmpty()) return null
+        if (read(rows,scrollY,-1,0,null,false) && probe[0] >= 0) return intArrayOf(probe[0],probe[1])
+        if (savedIndex < 0 || scrollY != savedY) return null
+        val m = model ?: return null
+        if (!current(m)) return null
+        val matches = m.orderedIds?.let { it === rows || it == rows }
+            ?: (m.slots.size == rows.size && rows.indices.all { m.slots[it].id == rows[it] })
+        return if (matches) intArrayOf(savedIndex,savedOffset) else null
+    }
+    fun restoreY(rows: List<String>, index: Int, offset: Int, hasEmptyStatus: Boolean): Int? =
+        if (status(rows,hasEmptyStatus)) offset
+        else if (read(rows,0,index,offset,null,false)) probe[2].takeIf { it >= 0 } else null
+
+    fun cancelAnchor() {
+        val token = pendingPlacement
+        pendingPlacement = 0
+        if (token != 0L) LibraryWindowBridge.completePlacement(nativeWindow,token,0,false)
+    }
+    fun placeAnchor(viewport: ScrollView, canPlace: () -> Boolean) {
+        val token = pendingPlacement
+        val window = nativeWindow
+        if (token == 0L) return
+        viewport.post {
+            if (pendingPlacement == token && nativeWindow == window) {
+                pendingPlacement = 0
+                val y = LibraryWindowBridge.completePlacement(window,token,viewport.scrollY,canPlace())
+                if (y >= 0) viewport.scrollTo(0,y)
+            }
+        }
+    }
     fun update(viewport: ScrollView, active: () -> Boolean) {
         if (model == null || scheduled != null) return
         val run = Runnable {
-            scheduled = null
-            scheduledViewport = null
-            val current = model ?: return@Runnable
-            if (!active() || measuredSlots !== current.slots || starts.size < 2 || viewport.height < 1) return@Runnable
-            if (viewport.isLayoutRequested) {
-                update(viewport, active)
-                return@Runnable
-            }
+            scheduled = null; scheduledViewport = null
+            val m = model ?: return@Runnable
+            val l = lease ?: return@Runnable
+            if (!active() || !current(m) || admitted != l.token || !l.matches(m) || viewport.height < 1 || m.slots.isEmpty()) return@Runnable
+            if (viewport.isLayoutRequested) { update(viewport,active); return@Runnable }
             val y = viewport.scrollY
             val h = viewport.height
-            val near = slotAt((y - h / 3).coerceAtLeast(0))
-            val far = slotAt(y + h + h / 3) + 1
-            if (current.first <= near && current.endExclusive >= far) {
-                requested = null
+            if (h == bandHeight && y >= band[0] && y <= band[1]) {
+                if (warm) clearOnMiss = true
                 return@Runnable
             }
-            val next = Request(current.revision, slotAt((y - h).coerceAtLeast(0)), slotAt(y + 2 * h) + 1)
-            if (requested != next) {
-                requested = next
-                current.request(next.revision, next.first, next.end)
-            }
+            if (!LibraryWindowBridge.poll(nativeWindow,l.token,y,h,clearOnMiss,band)) { bandHeight = -1; return@Runnable }
+            clearOnMiss = false; warm = false; bandHeight = h
+            if (band[2] >= 0) m.request(m.revision,band[2],band[3])
         }
-        scheduled = run
-        scheduledViewport = viewport
-        viewport.postOnAnimation(run)
+        scheduled = run; scheduledViewport = viewport; viewport.postOnAnimation(run)
     }
 }

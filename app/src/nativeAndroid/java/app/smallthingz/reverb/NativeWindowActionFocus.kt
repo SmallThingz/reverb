@@ -60,6 +60,9 @@ internal class NativeWindowActionFocus {
     private val seen = mutableSetOf<Button>()
     private var focused: Action? = null
 
+    fun owns(view: View, route: String, id: String): Boolean =
+        view is Button && bindings[view]?.action?.let { it.route == route && it.id == id } == true
+
     fun begin(currentFocus: View?) {
         focused = (currentFocus as? Button)?.let { bindings[it]?.action }
         seen.clear()

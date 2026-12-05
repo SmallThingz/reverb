@@ -1,11 +1,6 @@
 package app.smallthingz.reverb
 
 import android.app.Application
-import android.graphics.Color
-import android.graphics.drawable.RippleDrawable
-import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
-import android.widget.FrameLayout
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -16,7 +11,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 class StateRowAllocationRegressionTest {
@@ -132,83 +126,6 @@ class MountedStateRowAllocationRegressionTest {
             } finally {
                 locks.forEach(recordingMutations::finish)
             }
-        }
-    }
-
-    @Test
-    fun equalMembershipRetainsRowResourcesAndOnlyChangedButtonsRebind() {
-        val rows = NativeLibraryRecordingRows()
-        val parent = FrameLayout(RuntimeEnvironment.getApplication())
-        val buttons = listOf("A", "B", "C", "D", "E", "F").associateWith {
-            Button(parent.context).also { parent.addView(it) }
-        }
-        val selected = mutableSetOf("A", "B", "C")
-        val blocked = mutableSetOf("D", "E")
-        val calls = mutableListOf<String>()
-        fun bind(selection: Set<String>, unavailable: Set<String>, revision: Int) {
-            rows.begin()
-            for ((id, button) in buttons) {
-                button.isEnabled = id !in unavailable
-                rows.bind(button, id, id in selection, "select $revision", Color.BLUE + revision) { key, action ->
-                    calls += "$revision/$key/$action"
-                }
-            }
-            rows.end()
-        }
-        fun selectedIds() = buttons.filterValues { it.isSelected }.keys
-        fun blockedIds() = buttons.filterValues { !it.isEnabled }.keys
-
-        try {
-            bind(selected, blocked, 0)
-            val backgrounds = buttons.mapValues { it.value.background as RippleDrawable }
-            val markers = buttons.mapValues { requireNotNull(it.value.compoundDrawablesRelative[0]) }
-            val delegates = buttons.mapValues { it.value.accessibilityDelegate }
-            for ((id, delegate) in delegates) assertEquals(id, id !in blocked, delegate != null)
-            val equalSelected = selected.toMutableSet()
-            val equalBlocked = blocked.toMutableSet()
-            bind(equalSelected, equalBlocked, 1)
-            equalSelected.remove("B")
-            equalBlocked.add("F")
-            selected.clear()
-            blocked.clear()
-            assertEquals(setOf("A", "B", "C"), selectedIds())
-            assertEquals(setOf("D", "E"), blockedIds())
-            for ((id, button) in buttons) {
-                assertSame(id, backgrounds.getValue(id), button.background)
-                assertSame(id, markers.getValue(id), button.compoundDrawablesRelative[0])
-                assertSame(id, delegates.getValue(id), button.accessibilityDelegate)
-            }
-            assertTrue(buttons.getValue("A").performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_SELECTION, null))
-            assertEquals(listOf("1/A/select"), calls)
-
-            bind(equalSelected, equalBlocked, 2)
-            equalSelected.clear()
-            equalBlocked.clear()
-            assertEquals(setOf("A", "C"), selectedIds())
-            assertEquals(setOf("D", "E", "F"), blockedIds())
-            for ((id, button) in buttons) {
-                assertSame(id, backgrounds.getValue(id), button.background)
-                assertEquals(id, id == "B", markers.getValue(id) !== button.compoundDrawablesRelative[0])
-                assertEquals(id, id == "F", delegates.getValue(id) !== button.accessibilityDelegate)
-            }
-            val f = buttons.getValue("F")
-            assertFalse(f.isLongClickable)
-            assertFalse(f.performLongClick())
-            assertTrue(buttons.getValue("B").performAccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT, null))
-            assertEquals(listOf("1/A/select", "2/B/select"), calls)
-
-            // The same Button can occupy a different catalog slot on the next page.
-            val a = buttons.getValue("A")
-            rows.begin()
-            rows.bind(a, "replacement", false, "select", Color.BLUE) { id, action -> calls += "$id/$action" }
-            rows.end()
-            assertNotSame(backgrounds.getValue("A"), a.background)
-            assertNotSame(delegates.getValue("A"), a.accessibilityDelegate)
-            assertTrue(a.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT, null))
-            assertEquals("replacement/select", calls.last())
-            assertFalse(buttons.getValue("B").performLongClick())
-        } finally {
-            rows.clear()
         }
     }
 }

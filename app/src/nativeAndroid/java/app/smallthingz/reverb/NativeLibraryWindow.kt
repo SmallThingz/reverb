@@ -1,6 +1,9 @@
 package app.smallthingz.reverb
 
-internal data class NativeLibrarySlot(val id: String, val kind: String)
+import app.smallthingz.nativecomponents.reverb.LibraryWindowBridge
+import app.smallthingz.nativecomponents.reverb.CatalogWire
+
+internal data class NativeLibrarySlot(val id: String, val kind: String) : CatalogWire.Row
 
 /** Both lists are immutable snapshots. A prefix replacement retains the exact finished list. */
 internal class NativeLibrarySegments<T>(val prefix: List<T>, val finished: List<T>) :
@@ -19,66 +22,77 @@ internal data class NativeLibraryWindow(
     val itemRows: Map<String, Int>,
     val request: (Long, Int, Int) -> Unit,
     val onUserScroll: () -> Unit,
+    val source: NativeLibraryWindowState? = null,
+    val orderedIds: List<String>? = null,
 ) {
     constructor(revision: Long, slots: List<NativeLibrarySlot>, first: Int, endExclusive: Int,
                 itemRows: Map<String, Int>, request: (Long, Int, Int) -> Unit) :
         this(revision, slots, first, endExclusive, itemRows, request, {})
 }
 
-internal class NativeLibraryWindowState {
+// Only the immutable input descriptors and the last native projection cross the app boundary.
+// There is no managed ID index, pin union, range clamp, or measured-coordinate policy.
+internal object LibraryWindowWire {
+    val noKeys = ByteArray(4)
+    fun keys(keys: List<String>): ByteArray = if (keys.isEmpty()) noKeys else CatalogWire.keys(keys)
+    fun slots(rows: List<NativeLibrarySlot>): ByteArray = CatalogWire.slots(rows)
+}
+
+internal class NativeLibraryWindowState : AutoCloseable {
+    var closed = false
+        private set
+    private var handle = 0L
+    private fun owner(): Long {
+        check(!closed)
+        if (handle == 0L) handle = LibraryWindowBridge.open()
+        return handle
+    }
+    private var receipt = IntArray(5)
+    val revision get() = (receipt[0].toLong() shl 32) or (receipt[1].toLong() and 0xffffffffL)
+    val first get() = receipt[2]
+    val endExclusive get() = receipt[3]
+    private var prefix = emptyList<NativeLibrarySlot>()
+    var finishedSlots = emptyList<NativeLibrarySlot>()
+        private set
     var slots = emptyList<NativeLibrarySlot>()
         private set
-    var revision = 0L
+    var ids = emptyList<String>()
         private set
-    var first = 0
-        private set
-    var endExclusive = 0
-        private set
-    private var finished = emptyList<NativeLibrarySlot>()
-    val finishedSlots: List<NativeLibrarySlot> get() = finished
-    private var finishedIds = emptyList<String>()
-    private var finishedIndex = emptyMap<String, Int>()
-    private var prefix = emptyList<NativeLibrarySlot>()
-    private var prefixIndex = emptyMap<String, Int>()
-    val ids: List<String> get() = orderedIds
-    private var orderedIds = emptyList<String>()
-
-    fun replace(next: List<NativeLibrarySlot>) {
-        replace(emptyList(), next)
+    private class Ids(val input: List<NativeLibrarySlot>) : AbstractList<String>(), java.util.RandomAccess {
+        override val size get() = input.size
+        override fun get(index: Int) = input[index].id
     }
-
-    fun replace(nextPrefix: List<NativeLibrarySlot>, nextFinished: List<NativeLibrarySlot>) {
-        val sameFinished = finished === nextFinished || finished == nextFinished
-        if (sameFinished && prefix == nextPrefix) return
-        val anchor = slots.getOrNull(first)?.id
-        val count = (endExclusive - first).takeIf { it > 0 } ?: 32
-        if (!sameFinished) {
-            finished = nextFinished
-            finishedIds = finished.map { it.id }
-            finishedIndex = finishedIds.withIndex().associate { it.value to it.index }
-        }
-        prefix = nextPrefix
-        val prefixIds = prefix.map { it.id }
-        prefixIndex = prefixIds.withIndex().associate { it.value to it.index }
-        slots = NativeLibrarySegments(prefix, finished)
-        orderedIds = NativeLibrarySegments(prefixIds, finishedIds)
-        revision++
-        first = (anchor?.let(::indexOf) ?: first).coerceIn(0, (slots.size - count).coerceAtLeast(0))
-        endExclusive = (first.toLong() + count).coerceAtMost(slots.size.toLong()).toInt()
+    private var tailIds: List<String> = emptyList()
+    fun replace(next: List<NativeLibrarySlot>) = replace(emptyList(), next)
+    fun replace(head: List<NativeLibrarySlot>, finished: List<NativeLibrarySlot>) {
+        // Reference or structural equality admits reuse of immutable caller buffers, not a range decision.
+        val sameTail = finishedSlots === finished || finishedSlots == finished
+        if (sameTail && (prefix === head || prefix == head)) return
+        val h = if (prefix === head) null else LibraryWindowWire.slots(head)
+        val t = if (sameTail) null else LibraryWindowWire.slots(finished)
+        val result = LibraryWindowBridge.publish(owner(), h, t, LibraryWindowWire.noKeys, 0)
+        if (!sameTail) { finishedSlots = finished; tailIds = Ids(finished) }
+        prefix = head
+        slots = NativeLibrarySegments(prefix, finishedSlots)
+        ids = NativeLibrarySegments(Ids(prefix), tailIds)
+        receipt = result
     }
-
-    fun indexOf(id: String) = prefixIndex[id] ?: finishedIndex[id]?.let { prefix.size + it }
     fun request(expected: Long, start: Int, end: Int): Boolean {
-        if (expected != revision || start < 0 || start >= end || end > slots.size ||
-            (first == start && endExclusive == end)) return false
-        first = start
-        endExclusive = end
+        receipt = LibraryWindowBridge.request(owner(), expected, start, end, LibraryWindowWire.noKeys, 0) ?: return false
         return true
     }
+    fun project(keys: List<String>, pins: Int): IntArray =
+        if (keys.isEmpty()) receipt else LibraryWindowBridge.publish(owner(), null, null, LibraryWindowWire.keys(keys), pins)
+    fun indexOf(key: String): Int? = project(listOf(key), 0)[5].takeIf { it >= 0 }
 
-    fun indices(vararg pins: Int?): List<Int> {
-        val outside = pins.filterNotNull().distinct().filter { it in slots.indices && it !in first until endExclusive }
-        return if (outside.isEmpty()) (first until endExclusive).toList()
-        else (outside + (first until endExclusive)).sorted()
+    fun retain(model: NativeLibraryWindow): Long? =
+        if (!closed && model.slots === slots && model.revision == revision && model.first == first && model.endExclusive == endExclusive)
+            LibraryWindowBridge.retainPage(owner(), revision, first, endExclusive) else null
+    fun release(token: Long) { if (!closed) LibraryWindowBridge.releasePage(token) }
+    override fun close() {
+        if (closed) return
+        closed = true
+        if (handle != 0L) LibraryWindowBridge.close(handle)
+        handle = 0
     }
 }

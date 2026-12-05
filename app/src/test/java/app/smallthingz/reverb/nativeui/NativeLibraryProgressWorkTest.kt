@@ -14,10 +14,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w400dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.LEGACY)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryProgressWorkTest {
     private val job = PendingSave("progress-work", "Saving", 1000, 2000, SavePhase.SAVING, 0f)
@@ -43,7 +45,7 @@ class NativeLibraryProgressWorkTest {
                     val size = it.page().window.slots.size
                     if (size > 0) it.show(0, minOf(32, size))
                 }
-                it.test()
+                try { it.test() } finally { releasePackets() }
             }
         } finally {
             for (owned in listOf(job, second)) {
@@ -102,8 +104,19 @@ class NativeLibraryProgressWorkTest {
 
     // Pass through the real screen's descriptors, preserving reference changes between frames.
     // This also exposes descriptor traversal by the measured position/restore path.
-    private class Packets {
-        val host = NativeLibraryWindowHost()
+    private val openPackets = mutableListOf<Packets>()
+    private fun releasePackets() {
+        openPackets.forEach { it.close() }
+        openPackets.clear()
+    }
+    private inner class Packets(private val countDescriptors: Boolean = true) : AutoCloseable {
+        init { openPackets += this }
+        private val state = NativeLibraryWindowState()
+        private val frame = MountedLibraryWindow()
+        override fun close() { try { frame.close() } finally { state.close() } }
+        val host get() = frame.host
+        val scrollY get() = frame.scrollY
+        fun scrollTo(y: Int) = frame.scrollTo(y)
         var reads = 0
         var replacements = 0
         private var submitted: List<NativeLibrarySlot>? = null
@@ -120,50 +133,60 @@ class NativeLibraryProgressWorkTest {
             }
         }
 
-        private fun DataInputStream.checkKinds(slots: List<NativeLibrarySlot>) {
-            assertEquals(slots.size, readInt())
-            for (slot in slots) {
-                val kind = when (slot.kind) {
-                    "heading" -> 1
-                    "text", "edit" -> 2
-                    "library-range" -> 3
-                    else -> 0
+        // Mode 4 moves kinds out of the per-frame suffix and into the state publication.
+        private fun checkKinds(slots: List<NativeLibrarySlot>) {
+            DataInputStream(LibraryWindowWire.slots(slots).inputStream()).use { input ->
+                fun key() = buildString { repeat(input.readInt()) { append(input.readChar()) } }
+                assertEquals(slots.size, input.readInt())
+                val kinds = listOf("library-recording", "heading", "edit", "text", "library-range", "button")
+                for (slot in slots) {
+                    val code = input.readUnsignedByte()
+                    assertEquals(slot.kind, if (code == 255) key() else kinds[code])
+                    assertEquals(slot.id, key())
                 }
-                assertEquals(slot.id, kind, readUnsignedByte())
+                assertEquals(-1, input.read())
             }
         }
 
-        fun send(page: NativePage): Int {
-            val window = checkNotNull(page.libraryWindow)
-            val slots = window.slots
-            host.publish(window.copy(slots = observe(slots)))
-            val bytes = host.packet(byteArrayOf(), page.items)
-            val mode = DataInputStream(bytes.inputStream()).use { input ->
-                val mode = input.readUnsignedByte()
-                when (mode) {
-                    1 -> assertSame(submitted, slots)
-                    2 -> {
-                        replacements++
-                        input.checkKinds(slots)
-                    }
-                    3 -> {
-                        val previous = submitted as NativeLibrarySegments<NativeLibrarySlot>
-                        val next = slots as NativeLibrarySegments<NativeLibrarySlot>
-                        assertSame(previous.finished, next.finished)
-                        assertEquals(previous.prefix.size, input.readInt())
-                        input.checkKinds(next.prefix)
-                    }
-                    else -> fail("Unexpected catalog packet mode $mode")
+        fun first(page: NativePage) {
+            assertNull(submitted)
+            send(page)
+        }
+
+        fun retained(page: NativePage) {
+            assertSame(submitted, checkNotNull(page.libraryWindow).slots)
+            send(page)
+        }
+
+        fun prefix(page: NativePage) {
+            val before = submitted as NativeLibrarySegments<NativeLibrarySlot>
+            val next = checkNotNull(page.libraryWindow).slots as NativeLibrarySegments<NativeLibrarySlot>
+            assertNotSame(before, next)
+            assertSame(before.finished, next.finished)
+            send(page)
+        }
+
+        fun send(page: NativePage, y: Int? = null): Int {
+            val w = checkNotNull(page.libraryWindow)
+            val parts = w.slots as NativeLibrarySegments<NativeLibrarySlot>
+            if (submitted !== parts) {
+                val prior = submitted as? NativeLibrarySegments<NativeLibrarySlot>
+                if (prior?.finished !== parts.finished) {
+                    replacements++
+                    checkKinds(parts.finished)
                 }
-                for (item in page.items) {
-                    assertEquals(item.id, window.itemRows[item.id]?.plus(1) ?: 0, input.readInt())
-                }
-                assertEquals(-1, input.read())
-                mode
+                checkKinds(parts.prefix)
             }
-            host.presented()
-            submitted = slots
-            return mode
+            submitted = parts
+            assertNotNull(w.source)
+            if (!countDescriptors) return frame.present(w, page.items, y)
+            // Instrument immutable inputs before native publication. Keep that SAME owner through
+            // the real presenter and checkpoint reads; wrapping w.slots afterwards forces cold replay.
+            state.replace(observe(parts.prefix), observe(parts.finished))
+            if (state.first != w.first || state.endExclusive != w.endExclusive)
+                assertTrue(state.request(state.revision, w.first, w.endExclusive))
+            return frame.present(w.copy(source = state, revision = state.revision,
+                slots = state.slots, orderedIds = state.ids), page.items, y)
         }
     }
 
@@ -171,8 +194,8 @@ class NativeLibraryProgressWorkTest {
         val target = catalog.first()
         val id = row(target).id
         val initial = page()
-        val packets = Packets()
-        assertEquals(2, packets.send(initial))
+        val packets = Packets(countDescriptors = false)
+        packets.first(initial)
         val initialJob = initial.item(jobId)
         val saving = host.activity.getString(R.string.save_job_materializing)
         assertEquals(SavePhase.SAVING, initialJob.saveJobPhase)
@@ -182,7 +205,7 @@ class NativeLibraryProgressWorkTest {
         val progress = page()
         assertEquals(initialJob.copy(value = percent(.1f)), progress.item(jobId))
         assertEquals(initial.items.filterNot { it.id == jobId }, progress.items.filterNot { it.id == jobId })
-        assertEquals(1, packets.send(progress))
+        packets.retained(progress)
         assertEquals(posted + 1, invalidations)
         publish(job.copy(progress = .101f))
         assertEquals(progress, page())
@@ -316,7 +339,7 @@ class NativeLibraryProgressWorkTest {
                 idle()
                 val initial = page()
                 val packets = Packets()
-                assertEquals(2, packets.send(initial))
+                packets.first(initial)
                 val slotCount = count + (if (count > 0) 1 else 0) + 1
                 assertEquals(slotCount, packets.reads)
                 assertEquals(slotCount, initial.window.slots.size)
@@ -340,7 +363,7 @@ class NativeLibraryProgressWorkTest {
                     assertSame(index, screen.stored("byId"))
                     assertSame(initial.window.slots, next.window.slots)
                     assertEquals(initial.window, next.window)
-                    assertEquals(1, packets.send(next))
+                    packets.retained(next)
                 }
                 if (index.reads != 0) repeatedWork += "$count recordings, visible=$visible: ${index.reads} finished-row lookups"
                 assertEquals(1, packets.replacements)
@@ -368,24 +391,22 @@ class NativeLibraryProgressWorkTest {
         val scansBefore = scans
         val rows = away.window.slots.map { it.id }
         packets.send(away)
-        // Known mixed row extents stand in for the renderer's measured packet.
-        val starts = IntArray(rows.size + 1) { 120 + it * 62 + (if (it > 0) 8 else 0) }
-        packets.host.measured(starts, 0, 0)
-        val y = checkNotNull(packets.host.restoreY(rows, 20, 11, false))
+        val y = packets.scrollTo(checkNotNull(packets.host.restoreY(rows, 20, 11, false)))
+        assertArrayEquals(intArrayOf(20, 11), packets.host.position(rows, y, false))
         val afterMeasurement = packets.reads
         repeat(30) { n ->
             publish(job.copy(progress = (n + 1) / 31f))
             val current = page()
             assertEquals(away, current)
-            assertEquals(1, packets.send(current))
-            assertArrayEquals(intArrayOf(20, 11), packets.host.position(rows, y, false))
+            packets.retained(current)
+            assertArrayEquals(intArrayOf(20, 11), packets.host.position(rows, packets.scrollY, false))
             assertSame(entries, sections())
             assertSame(index, screen.stored("byId"))
         }
         val returned = show(0, 10)
         assertEquals(percent(30 / 31f), returned.item(jobId).value)
         assertEquals(0, returned.window.itemRows.getValue(jobId))
-        assertEquals(1, packets.send(returned))
+        packets.retained(returned)
         assertEquals(scansBefore, scans)
         assertEquals("Scrolled progress traversed a previously measured catalog", afterMeasurement, packets.reads)
     }
@@ -414,19 +435,16 @@ class NativeLibraryProgressWorkTest {
         packets.send(expanded)
         val slots = expanded.window.slots
         val ids = slots.map { it.id }
-        fun geometry(size: Int, detailIndex: Int) = IntArray(size + 1) {
-            100 + 60 * it + if (it > detailIndex) 240 else 0
-        }
-        packets.host.measured(geometry(slots.size, at), 0, 0)
-        val y = checkNotNull(packets.host.restoreY(ids, at, 17, false))
+        val y = packets.scrollTo(checkNotNull(packets.host.restoreY(ids, at, 17, false)))
+        assertArrayEquals(intArrayOf(at, 17), packets.host.position(ids, y, false))
         val afterMeasurement = packets.reads
         val scansBefore = scans
         repeat(30) { n ->
             publish(job.copy(progress = (n + 1) / 31f))
             val current = page()
             assertEquals(expanded, current)
-            assertEquals(1, packets.send(current))
-            assertArrayEquals(intArrayOf(at, 17), packets.host.position(ids, y, false))
+            packets.retained(current)
+            assertArrayEquals(intArrayOf(at, 17), packets.host.position(ids, packets.scrollY, false))
             val live = checkNotNull(current.libraryInfo)
             assertSame(info, live)
             live.mount(anchor)
@@ -472,9 +490,7 @@ class NativeLibraryProgressWorkTest {
         val newIds = handoff.window.slots.map { it.id }
         val index = newIds.indexOf(id)
         assertTrue(index >= 0)
-        packets.send(handoff)
-        val nextStarts = geometry(newIds.size, newIds.size)
-        val correctedY = packets.host.measured(nextStarts, 0, y) ?: y
+        val correctedY = packets.send(handoff)
         assertArrayEquals(intArrayOf(index, 17), packets.host.position(newIds, correctedY, false))
         assertEquals("Progress revisited finished descriptors for an unchanged measured anchor", 0, repeatedDescriptorReads)
     }
@@ -487,7 +503,7 @@ class NativeLibraryProgressWorkTest {
         assertEquals("heading", slots.first().kind)
         val index = screen.stored("byId")
         val packets = Packets()
-        assertEquals(2, packets.send(initial))
+        packets.first(initial)
         assertEquals(slots.size, packets.reads)
         val scansBefore = scans
         val gaps = mutableListOf<String>()
@@ -505,8 +521,8 @@ class NativeLibraryProgressWorkTest {
             if (rebuilt != 0 || recreated != 0) gaps += "$stage rebuilt $rebuilt finished entries and $recreated descriptors"
             if (screen.stored("byId") !== index) gaps += "$stage replaced the recording lookup table"
             val priorReads = packets.reads
-            val mode = packets.send(shown)
-            if (mode != 3) gaps += "$stage sent packet mode $mode for a prefix replacement"
+            packets.prefix(shown)
+            assertEquals("$stage replaced the finished segment", 1, packets.replacements)
             val read = packets.reads - priorReads
             if (read != actual.size) gaps += "$stage read $read descriptors for a prefix of ${actual.size}"
         }
@@ -547,7 +563,7 @@ class NativeLibraryProgressWorkTest {
         var prior = initial
         for ((playing, affected) in listOf(0 to setOf(ids[0]), 1 to setOf(ids[0], ids[1]), -1 to setOf(ids[1]))) {
             val cached = show(40, 43)
-            assertEquals(1, packets.send(cached))
+            packets.retained(cached)
             play(targets.getOrNull(playing))
             assertEquals(cached.items, page().items)
             val next = show(1, 4)
@@ -560,7 +576,7 @@ class NativeLibraryProgressWorkTest {
                 assertEquals(caption, next.item(id).value)
             }
             assertSame(initial.window.slots, next.window.slots)
-            assertEquals(1, packets.send(next))
+            packets.retained(next)
             prior = next
         }
         assertEquals(1, packets.replacements)
@@ -610,13 +626,13 @@ class NativeLibraryProgressWorkTest {
             assertTrue(verified.editorsReady)
             assertEquals(waiting.summaries(), verified.summaries())
             assertSame(waiting.window.slots, verified.window.slots)
-            assertEquals(1, packets.send(verified))
+            packets.retained(verified)
             for (first in listOf(1, 70, 1)) {
                 val current = show(first, first + 3)
                 assertSame(owner, details.single())
                 assertEquals(1, current.window.itemRows[owner.id])
                 assertEquals(listOf(target), owner.waveformReads)
-                assertEquals(1, packets.send(current))
+                packets.retained(current)
             }
             assertEquals(waiting.window.slots.size, packets.reads)
             tap(page().field("collapse").id)

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from collections import Counter
+from contextlib import contextmanager
 from io import BytesIO
 import json
 from pathlib import Path
@@ -69,7 +70,8 @@ CONTROL_SOURCES = {
     COMPRESSION_SLIDER: ('NativeCompressionSlider.kt', 'compression_slider.rs'),
 }
 FINE_SEEK = APP + 'NativeFineSeekRust;'
-HOST_PROBES = {APP + 'NativeFineSeekProbe;', APP + 'NativeFineSeekPhaseProbe;'}
+HOST_PROBES = {APP + 'NativeFineSeekProbe;', APP + 'NativeFineSeekPhaseProbe;',
+               APP + 'NativeViewportProof;', APP + 'Mode4Fixture;'}
 HOST_PROBE_EXPORT = re.compile(r'Java_app_smallthingz_reverb_NativeFineSeek(?:'
                                r'(?:Phase)?Probe_\w+|Rust_(?:geometry|sampleHorizontal)(?:__\w*)?)$')
 DURATION_WHEEL = APP + 'NativeHomeDurationWheel;'
@@ -343,16 +345,39 @@ FILE_EXPORTS = {
 }
 DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
 CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
+LIBRARY_WINDOW = SUPPLIER + 'LibraryWindowBridge;'
+CURRENT_EXPORTS[LIBRARY_WINDOW] = {
+    'open': '()J', 'close': '(J)V', 'retainPage': '(JJII)J', 'releasePage': '(J)V',
+    'publish': '(J[B[B[BI)[I', 'request': '(JJII[BI)[I', 'present': '(J[BIIFZZFIIIII)[I',
+    'poll': '(JJIIZ[I)Z', 'inspect': '(JJIII[C[BZ[I)Z', 'completePlacement': '(JJIZ)I',
+}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
 CURRENT_EXPORTS.update(REFRESH_RENDERER)
 PRIVATE_NATIVES.update((owner, name) for owner, methods in REFRESH_RENDERER.items() for name in methods)
-SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | REFRESH_RENDERER.keys() | {DETAIL_REVEAL}
+SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | REFRESH_RENDERER.keys() | {DETAIL_REVEAL, LIBRARY_WINDOW}
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {LIBRARY_ATTACH, REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.update((REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL, ENTRY_POLICY}
 
+
+ROW_SAMPLER = SUPPLIER + 'RecordingRowSampler;'
+ROW_PORT = 'Lio/smallthingz/nativeui/RootAdjunct;'
+ROW_DELIVER = '(' + VIEW + 'IJJJ)I'
+ROW_OS = {
+    'onTouch': '(' + VIEW + 'Landroid/view/MotionEvent;)Z',
+    'onLongClick': '(' + VIEW + ')Z',
+    'onInitializeAccessibilityNodeInfo': '(' + VIEW + 'Landroid/view/accessibility/AccessibilityNodeInfo;)V',
+    'performAccessibilityAction': '(' + VIEW + 'ILandroid/os/Bundle;)Z',
+}
+CURRENT_MANAGED[ROW_SAMPLER] = {'<init>': '(' + ROW_PORT + ')V'} | ROW_OS
+CURRENT_MANAGED[ROW_PORT] = {'<init>': '(J)V'}
+DEX_OWNERS.update((ROW_SAMPLER, ROW_PORT))
+CURRENT_MANAGED[WINDOW] = CURRENT_MANAGED[WINDOW] | {
+    'bindRecordingRow': f'({BUTTON}{STRING}Z){STRING}',
+    'dispatchRecordingMenu': f'({VIEW}{STRING}Landroid/graphics/PointF;)V',
+}
 
 def supplier_static(owner, name):
     if owner == ABOUT_ROUTE:
@@ -422,6 +447,9 @@ def lookup_literals(contract='current'):
             literals.update((name, signature))
     for owner, (_, name, signature) in BRIDGES.items():
         literals.update((owner[1:-1].replace('/', '.'), name, signature))
+    if contract == 'current':
+        literals.update((ROW_SAMPLER[1:-1].replace('/', '.'), ROW_PORT[1:-1].replace('/', '.'),
+                         'deliver', ROW_DELIVER, '(' + ROW_PORT + ')V'))
     return literals
 
 
@@ -539,7 +567,7 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
     prefix = 'Java_' + owner[1:-1].replace('/', '_') + '_'
     entry = re.compile(r'#\[unsafe\(no_mangle\)\]\s*pub\s+extern\s+"system"\s+fn\s+'
                        + prefix + '(' + method_pattern + r")(?:<'\w+>)?\s*\(([^)]*)\)\s*(?:->\s*(\w+))?\s*\{")
-    types = {'jlong': 'J', 'jint': 'I', 'jfloat': 'F', 'jboolean': 'Z', 'jintArray': '[I',
+    types = {'jni::objects::JCharArray': '[C', 'jni::objects::JIntArray': '[I', 'jlong': 'J', 'jint': 'I', 'jfloat': 'F', 'jboolean': 'Z', 'jintArray': '[I',
              'i64': 'J', 'i32': 'I', 'f32': 'F', 'bool': 'Z', 'JFloatArray': '[F', 'JByteArray': '[B',
              'JByteBuffer': BUFFER, '': 'V'}
     descriptors = {}
@@ -579,7 +607,7 @@ def check_window_owner(source):
     owners = re.findall(r'\bRendererBridge\.nativeOpen\s*\(\s*([^,]+),', source)
     require(owners and all(arg.strip() == 'this@NativeReverbWindow' for arg in owners),
             'nativeOpen must receive the callback window')
-    for name in MANAGED[WINDOW]:
+    for name in CURRENT_MANAGED[WINDOW]:
         require(re.search(r'@(?:androidx\.annotation\.)?Keep\s+private\s+fun\s+' + name + r'\s*\(', source),
                 f'missing kept window callback {name}')
 
@@ -592,7 +620,7 @@ def check_supplier_source(source, owner):
             decl[1] == (None if owner == IDS else 'public'), f'wrong supplier class {owner}')
     imports = {path.rsplit('.', 1)[1]: path.replace('.', '/') for path in
                re.findall(r'\bimport\s+([\w.]+);', source)}
-    primitives = dict(zip('byte int long float double boolean void'.split(), 'BIJFDZV'))
+    primitives = dict(zip('byte int long float double boolean void char'.split(), 'BIJFDZVC'))
 
     def descriptor(t):
         if owner == PROJECTION and t == 'Class<?>':
@@ -646,9 +674,21 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    require(not any(p.name in ('NativeLibraryRecordingRows.kt', 'ReferenceRecordingRows.kt')
+                                    for p in inputs), 'recording-row oracle or withdrawn binder in production inputs')
                     screen = window.with_name('NativeLibraryScreen.kt')
                     require(screen in inputs and window.with_name('NativeLibraryAttachPlayback.kt') not in inputs,
                             'wrong selected Library attachment grant owner')
+                    model = window.with_name('NativeLibraryWindow.kt')
+                    host = window.with_name('NativeLibraryWindowHost.kt')
+                    require({model, host} <= inputs, 'missing selected Library window model/host')
+                    for path, calls in ((model, ('open','close','publish','request','retainPage','releasePage')),
+                                        (host, ('poll','inspect','completePlacement')), (window, ('present',))):
+                        code = path.read_text()
+                        require(all('LibraryWindowBridge.' + m + '(' in code for m in calls),
+                                f'missing selected Library window calls in {path.name}')
+                    check_rust_signatures((rust_src / 'catalog_state/bridge.rs').read_text() +
+                                          (rust_src / 'lib.rs').read_text(), LIBRARY_WINDOW, CURRENT_EXPORTS[LIBRARY_WINDOW])
                     playback = screen.read_text()
                     require('import ' + LIBRARY_ATTACH[1:-1].replace('/', '.') in playback and
                             'attachPlayback = LibraryAttachPlayback()' in playback and
@@ -680,6 +720,8 @@ def check_sources(receipts, variant='release', contract='current'):
                                           CURRENT_EXPORTS[DETAIL_REVEAL])
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
+            require(sampler in selected, 'missing selected supplier RecordingRowSampler.java')
             for owner in SUPPLIER_OWNERS | {RANGE_VIEW_SLOTS}:
                 bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')
                 require(bridge in selected, f'missing selected supplier {bridge.name}')
@@ -934,6 +976,7 @@ def check_dex(blocks, contract='current'):
     classes = {}
     window_calls = set()
     plate_curve_calls = set()
+    catalog_calls = set()
     pcm_caller = False
     control_calls = set()
     projection_calls = set()
@@ -995,6 +1038,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
+                if owner == LIBRARY_WINDOW and descriptor != owner:
+                    catalog_calls.add(name)
                 if owner == SUPPLIER + 'ExportPcmTile;' and descriptor == APP + 'PcmNormalizer;':
                     pcm_caller = True
                 if (owner, name) in PRIVATE_NATIVES:
@@ -1008,11 +1053,16 @@ def check_dex(blocks, contract='current'):
             if owner in control_owners and opcode == ('static' if contract == 'current' else 'virtual'):
                 control_calls.add((owner, name, sig))
     require(any(owner == WINDOW and name == '<init>' for owner, name, _ in window_calls), 'missing invocation of native window constructor')
+    if contract == 'current':
+        require(catalog_calls == CURRENT_EXPORTS[LIBRARY_WINDOW].keys(), 'unused Library window JNI method')
     window_bridge = RENDERER if contract == 'current' else WINDOW
     for name, signature in exported[window_bridge].items():
         require((window_bridge, name, signature) in window_calls, f'missing invocation of {window_bridge}.{name}')
     require(APP + 'MainActivity;' in classes, 'missing MainActivity DEX definition')
     registered = {owner: {name: sig} for owner, (_, name, sig) in BRIDGES.items()}
+    if contract == 'current':
+        registered[ROW_PORT] = {'deliver': ROW_DELIVER}
+        require(APP + 'NativeLibraryRecordingRows;' not in classes, 'obsolete managed recording row binder')
     for table, native in ((exported, True), (managed, False), (registered, True)):
         for owner, methods in table.items():
             require(owner in classes, f'missing DEX definition {owner}')
@@ -1037,6 +1087,12 @@ def check_dex(blocks, contract='current'):
                         and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        delivery = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, ' +
+                              re.escape(ROW_PORT + '.deliver:' + ROW_DELIVER) + r'(?=\s|$)')
+        for name, sig in ROW_OS.items():
+            code = method_code(classes[ROW_SAMPLER], ROW_SAMPLER, name, sig)
+            require(code and len(delivery.findall(code)) == (0 if name == 'onTouch' else 1),
+                    f'wrong recording-row terminal delivery in {name}')
         for wrapper, descriptor in (('arm', '(' + VIEW + 'Ljava/lang/Runnable;)V'), ('retire', '()V')):
             body = method_code(classes[LIBRARY_ATTACH], LIBRARY_ATTACH, wrapper, descriptor)
             require(('direct', LIBRARY_ATTACH, 'transition', exported[LIBRARY_ATTACH]['transition'])
@@ -1262,6 +1318,23 @@ def check_apk_variant(xml, variant):
     require(debuggable == (variant == 'debug'), f'APK debuggable flag does not match {variant}')
 
 
+@contextmanager
+def apk_input(archive, name, scratch, *, fingerprint=False):
+    # Only one uncompressed tool input is needed at a time, even for a universal APK.
+    path = Path(scratch) / Path(name).name
+    digest = hashlib.sha256() if fingerprint else None
+    dest = path.open('xb')
+    try:
+        with dest, archive.open(name) as src:
+            while block := src.read(256 * 1024):
+                dest.write(block)
+                if digest is not None:
+                    digest.update(block)
+        yield path, digest.hexdigest() if digest is not None else None
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current', *, variant=None):
     with ZipFile(apk) as archive, tempfile.TemporaryDirectory() as scratch:
         names = archive.namelist()
@@ -1291,22 +1364,20 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current', *
             prefix = f'lib/{abi}/'
             selected = sorted(name[len(prefix):] for name in libraries if name.startswith(prefix)) if paired else required
             for library in selected:
-                path = Path(scratch) / library
-                data = archive.read(prefix + library)
-                path.write_bytes(data)
-                if reference_libs is not None:
-                    check_reference(path, reference_libs, abi)
-                if named_capture:
-                    fingerprints.setdefault(abi, {})[library] = hashlib.sha256(data).hexdigest()
-                report = None
-                if paired:
-                    report = run('readelf', '--wide', '--dynamic', '--dyn-syms', path)
-                    reports[abi][library] = report
-                if library in required:
-                    check_library(path, abi, contract=contract, report=report)
-                else:
-                    with path.open('rb') as stream:
-                        check_elf_header(stream.read(20), abi, library)
+                with apk_input(archive, prefix + library, scratch, fingerprint=named_capture) as (path, sha):
+                    if reference_libs is not None:
+                        check_reference(path, reference_libs, abi)
+                    if named_capture:
+                        fingerprints.setdefault(abi, {})[library] = sha
+                    report = None
+                    if paired:
+                        report = run('readelf', '--wide', '--dynamic', '--dyn-syms', path)
+                        reports[abi][library] = report
+                    if library in required:
+                        check_library(path, abi, contract=contract, report=report)
+                    else:
+                        with path.open('rb') as stream:
+                            check_elf_header(stream.read(20), abi, library)
         if paired:
             for abi, report in reports.items():
                 check_surface_linkage(abi, report, contract)
@@ -1315,18 +1386,17 @@ def check_apk(apk, analyzer, dexdump, reference_libs=None, contract='current', *
 
         def dumps():
             for name in dexes:
-                path = Path(scratch) / name
-                path.write_bytes(archive.read(name))
-                with tempfile.TemporaryFile() as errors:
-                    with subprocess.Popen([dexdump, '-d', '-n', path], stdout=subprocess.PIPE,
-                                          stderr=errors, text=True, errors='replace') as process:
-                        try:
-                            yield from class_blocks(process.stdout)
-                        finally:
-                            process.stdout.close()
-                        status = process.wait()
-                    errors.seek(0)
-                    require(status == 0, f'{name}: {errors.read().decode(errors="replace").strip()}')
+                with apk_input(archive, name, scratch) as (path, _):
+                    with tempfile.TemporaryFile() as errors:
+                        with subprocess.Popen([dexdump, '-d', '-n', path], stdout=subprocess.PIPE,
+                                              stderr=errors, text=True, errors='replace') as process:
+                            try:
+                                yield from class_blocks(process.stdout)
+                            finally:
+                                process.stdout.close()
+                            status = process.wait()
+                        errors.seek(0)
+                        require(status == 0, f'{name}: {errors.read().decode(errors="replace").strip()}')
         check_dex(dumps(), contract)
         if named_capture:
             sha, tree = CAPTURE_IDENTITIES[contract]

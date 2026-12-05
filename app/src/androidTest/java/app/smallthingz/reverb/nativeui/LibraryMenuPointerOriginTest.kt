@@ -18,8 +18,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.smallthingz.reverb.NativeAnchoredMenu
 import app.smallthingz.reverb.NativeAnchoredMenuModel
 import app.smallthingz.reverb.NativeItem
-import app.smallthingz.reverb.NativeLibraryRecordingRows
-import app.smallthingz.reverb.NativeWindowActionFocus
+import app.smallthingz.reverb.NativeBlobBinding
+import app.smallthingz.reverb.NativePage
+import app.smallthingz.reverb.NativeReverbWindow
 import app.smallthingz.reverb.runOnDeviceMain
 import kotlin.math.roundToInt
 import org.junit.Assert.*
@@ -67,12 +68,12 @@ class LibraryMenuPointerOriginTest {
             f.touch(MotionEvent.ACTION_DOWN, x, y)
             f.touch(MotionEvent.ACTION_CANCEL, x, y)
             f.waitForLongPress()
-            runOnDeviceMain { assertTrue(f.anchors.isEmpty()); assertTrue(f.actions.isEmpty()) }
+            runOnDeviceMain { f.assertNoTrigger(); assertTrue(f.anchors.isEmpty()); assertTrue(f.actions.isEmpty()) }
 
             f.touch(MotionEvent.ACTION_DOWN, x, y)
             runOnDeviceMain { f.bind("replacement") }
             f.waitForLongPress()
-            runOnDeviceMain { assertTrue(f.anchors.isEmpty()); assertTrue(f.actions.isEmpty()) }
+            runOnDeviceMain { f.assertNoTrigger(); assertTrue(f.anchors.isEmpty()); assertTrue(f.actions.isEmpty()) }
 
             val freshX = x + f.dp(12)
             f.touch(MotionEvent.ACTION_DOWN, freshX, y)
@@ -93,45 +94,77 @@ class LibraryMenuPointerOriginTest {
             Intent(instrumentation.targetContext, ComponentActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
         lateinit var row: Button
-        private lateinit var menu: NativeAnchoredMenu
+        private lateinit var window: NativeReverbWindow
+        private lateinit var frame: FrameLayout
+        private var recording = "recording"
+        private val option = NativeItem("edit", "Edit")
+        private var staleLink: View? = null
         val anchors = mutableListOf<Pair<String, PointF?>>()
         val actions = mutableListOf<Pair<String, String>>()
-        var activations = 0
-        private val rows = NativeLibraryRecordingRows { view, id, origin ->
-            assertSame(row, view)
-            anchors.add(id to origin)
-        }
-        private val keys = NativeWindowActionFocus()
+        val activations get() = actions.count { it.second == "" }
         private var checkedAnchors = 0
         private var downTime = 0L
 
+        private fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).run {
+            isAccessible = true
+            get(owner)
+        }
+        private val controller get() = checkNotNull(field(window, "anchoredMenu"))
+        private val menu get() = field(controller, "menu") as NativeAnchoredMenu?
+        private fun page(model: NativeAnchoredMenuModel? = null) = NativePage("Library",
+            listOf(NativeItem(recording, "Recording", kind = "library-recording")), anchoredMenu = model)
+
         init {
             runOnDeviceMain {
-                menu = NativeAnchoredMenu(activity)
                 val root = FrameLayout(activity).apply { layoutDirection = View.LAYOUT_DIRECTION_LTR }
-                row = Button(activity).apply {
-                    text = "Recording"
-                    pivotX = 0f
-                    pivotY = 0f
-                    scaleX = 1.25f
-                    translationX = 9f
-                    translationY = 7f
-                    setOnClickListener { activations++ }
-                }
-                root.addView(row, FrameLayout.LayoutParams(dp(160), dp(56), Gravity.LEFT or Gravity.CENTER_VERTICAL))
+                frame = FrameLayout(activity)
+                root.addView(frame, FrameLayout.LayoutParams(dp(192), dp(112), Gravity.LEFT or Gravity.CENTER_VERTICAL))
                 activity.setContentView(root)
-                bind("recording")
+                window = NativeReverbWindow(activity, frame, NativeBlobBinding(activity)) { id, action ->
+                    actions.add(id to action)
+                    if (action == "long-press") {
+                        val trigger = checkNotNull(field(controller, "trigger"))
+                        assertSame(row, field(trigger, "view"))
+                        assertEquals(id, field(trigger, "id"))
+                        anchors.add(id to (field(trigger, "origin") as PointF?))
+                    }
+                    true
+                }
+                window.setStarted(true)
+                window.present("library", page())
             }
             instrumentation.waitForIdleSync()
+            runOnDeviceMain { locate() }
         }
 
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density).roundToInt()
 
+        private fun locate() {
+            row = ArrayList<View>().also {
+                frame.findViewsWithText(it, "Recording", View.FIND_VIEWS_WITH_TEXT)
+            }.filterIsInstance<Button>().single()
+            assertTrue(row.isAttachedToWindow)
+            row.pivotX = 0f
+            row.pivotY = 0f
+            row.scaleX = 1.25f
+            row.translationX = 9f
+            row.translationY = 7f
+        }
+
+        fun assertNoTrigger() = assertNull(field(controller, "trigger"))
+
         fun bind(id: String) {
-            keys.bind(row, "library", id)
-            rows.bind(row, id, false, "Select", 0x33000000) { target, action ->
-                actions.add(target to action)
-            }
+            val old = row
+            val before = actions.toList()
+            recording = id
+            window.present("library", page())
+            locate()
+            assertNotSame(old, row)
+            assertFalse(old.isAttachedToWindow)
+            old.performAccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, null)
+            old.performClick()
+            assertEquals(before, actions)
+            assertNoTrigger()
         }
 
         fun touch(action: Int, x: Float, y: Float) = runOnDeviceMain {
@@ -148,7 +181,7 @@ class LibraryMenuPointerOriginTest {
         }
 
         fun waitForLongPress() {
-            SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 100)
+            SystemClock.sleep(ViewConfiguration.getTapTimeout().toLong() + ViewConfiguration.getLongPressTimeout() + 100)
             instrumentation.waitForIdleSync()
         }
 
@@ -159,19 +192,28 @@ class LibraryMenuPointerOriginTest {
                 val (actualId, origin) = anchors[checkedAnchors++]
                 assertEquals(id, actualId)
                 assertEquals(expected, origin)
-                val model = NativeAnchoredMenuModel(id, listOf(NativeItem("edit", "Edit")))
-                assertTrue(menu.show(row, origin, model, false, { rows.owns(row, id) }, {}))
+                val model = NativeAnchoredMenuModel(id, listOf(option))
+                window.present("library", page(model))
+                assertNull(field(controller, "trigger"))
+                val before = actions.toList()
+                staleLink?.performClick()
+                assertEquals(before, actions)
             }
             instrumentation.waitForIdleSync()
             runOnDeviceMain {
-                val panel = requireNotNull(menu.panel)
+                val panel = requireNotNull(menu?.panel)
                 assertTrue(panel.isLaidOut)
                 val xy = IntArray(2).also(row::getLocationOnScreen)
                 val x = xy[0] + ((expected?.x ?: 0f) * row.scaleX).roundToInt()
                 val y = xy[1] + (expected?.y?.roundToInt() ?: row.height)
                 val safe = Rect().also(row::getWindowVisibleDisplayFrame)
                 assertTrue("Fixture must fit popup below the anchor", y + panel.height <= safe.bottom - dp(48))
+                assertTrue("Fixture must clear the top placement margin", y >= safe.top + dp(48))
                 val maxX = safe.right - panel.width
+                if (expected != null) {
+                    assertTrue("Scaled origin must fit without edge clamping", x in safe.left..maxX)
+                    assertNotEquals(x, xy[0] + expected.x.roundToInt())
+                }
                 val end = if (expected == null) xy[0] + row.width - panel.width else x - panel.width
                 val placedX = when {
                     x in safe.left..maxX -> x
@@ -181,15 +223,15 @@ class LibraryMenuPointerOriginTest {
                 }
                 val actual = IntArray(2).also(panel::getLocationOnScreen)
                 assertArrayEquals(intArrayOf(placedX, y), actual)
-                menu.close()
+                staleLink = requireNotNull(panel.findViewWithTag<View>(option.id))
+                window.present("library", page())
+                assertNull(menu?.panel)
             }
             instrumentation.waitForIdleSync()
         }
 
         override fun close() = runOnDeviceMain {
-            menu.close()
-            rows.clear()
-            keys.clear()
+            window.close()
             activity.finish()
         }
     }

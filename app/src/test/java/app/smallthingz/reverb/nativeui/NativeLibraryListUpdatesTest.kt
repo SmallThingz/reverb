@@ -1,6 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
+import app.smallthingz.reverb.MountedLibraryWindow
+import app.smallthingz.reverb.NativeLibraryWindowState
 import android.view.View
 import app.smallthingz.reverb.LibraryScreenFixture
 import app.smallthingz.reverb.NativeItem
@@ -19,10 +21,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w400dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.LEGACY)
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryListUpdatesTest {
     private fun fixture(test: LibraryScreenFixture.() -> Unit) =
@@ -334,23 +338,37 @@ class NativeLibraryListUpdatesTest {
 
     @Test fun transientPublicationsNeverReadTheCatalogEvenAtLargeSize() {
         var reads = 0
+        var indexedReads = 0
         val slots = object : AbstractList<NativeLibrarySlot>() {
             override val size get() = 100_000.also { reads++ }
-            override fun get(index: Int) = NativeLibrarySlot("row.$index", "library-recording").also { reads++ }
+            override fun get(index: Int) = NativeLibrarySlot("row.$index", "library-recording").also {
+                reads++; indexedReads++
+            }
         }
-        val host = NativeLibraryWindowHost()
-        val initial = NativeLibraryWindow(1, slots, 0, 1, mapOf("row.0" to 0)) { _, _, _ -> }
-        host.publish(initial)
-        host.packet(byteArrayOf(), emptyList())
-        host.presented()
-        reads = 0
-        repeat(100) { i ->
-            val item = NativeItem("row.$i", "Selected $i", kind = "library-recording-selected")
-            host.publish(initial.copy(first = i, endExclusive = i + 1, itemRows = mapOf(item.id to i)))
-            assertArrayEquals(byteArrayOf(1, 0, 0, 0, (i + 1).toByte()), host.packet(byteArrayOf(), listOf(item)))
-            host.presented()
-        }
-        assertEquals(0, reads)
+        NativeLibraryWindowState().use { state -> MountedLibraryWindow().use { frame ->
+            state.replace(slots)
+            val encoder = NativeLibraryWindowHost()
+            try {
+                fun send(i: Int, checkBudget: Boolean) {
+                    val before = reads
+                    if (i != state.first || i + 1 != state.endExclusive)
+                        assertTrue(state.request(state.revision, i, i + 1))
+                    val item = NativeItem("row.$i", "Selected $i", kind = "library-recording-selected")
+                    val model = NativeLibraryWindow(state.revision, state.slots, i, i + 1,
+                        mapOf(item.id to i), { _, _, _ -> }, {}, state, state.ids)
+                    encoder.publish(model)
+                    encoder.packet(byteArrayOf(), listOf(item))
+                    // Preserve the original packet boundary: not even a size query.
+                    if (checkBudget) assertEquals(before, reads)
+                    val indexed = indexedReads
+                    frame.present(model, listOf(item))
+                    // A physical viewport can ask isEmpty(); mounting must not traverse rows.
+                    if (checkBudget) assertEquals(indexed, indexedReads)
+                }
+                send(0, false)
+                repeat(100) { send(it, true) }
+            } finally { encoder.reset() }
+        } }
     }
 
     @Test fun playbackStartSwitchAndStopInvalidateOnlyOldAndNewRecordingIds() = fixture {
@@ -406,19 +424,35 @@ class NativeLibraryListUpdatesTest {
     }
 
     @Test fun playbackPayloadNeverTraversesCatalogAndNoOpKeepsCachedRevision() = fixture {
-        val host = NativeLibraryWindowHost()
-        val slots = object : AbstractList<NativeLibrarySlot>() {
-            override val size: Int get() = error("Unexpected full catalog size")
-            override fun get(index: Int): NativeLibrarySlot = error("Unexpected catalog traversal")
-            override fun equals(other: Any?): Boolean = error("Unexpected catalog comparison")
-        }
         val old = page()
-        host.publish(old.window.copy(slots = slots))
-        host.presented()
-        play(a)
-        val playing = page()
-        assertFalse(host.publish(playing.window.copy(slots = slots)))
-        assertEquals(1.toByte(), host.packet(byteArrayOf(), playing.items).first())
+        val playing = NativeLibraryWindowState().use { state -> MountedLibraryWindow().use { frame ->
+            var sealed = false
+            var inPacket = false
+            val original = old.window.slots
+            val guarded = object : AbstractList<NativeLibrarySlot>() {
+                override val size get() = original.size.also { check(!sealed || !inPacket) }
+                override fun get(index: Int) = original[index].also { check(!sealed) }
+                override fun equals(other: Any?): Boolean { check(!sealed); return super.equals(other) }
+            }
+            state.replace(guarded)
+            if (old.window.first != state.first || old.window.endExclusive != state.endExclusive)
+                assertTrue(state.request(state.revision, old.window.first, old.window.endExclusive))
+            fun bound(page: NativePage) = page.window.copy(source = state, revision = state.revision,
+                slots = state.slots, orderedIds = state.ids)
+            frame.present(bound(old), old.items)
+            sealed = true
+            play(a)
+            val playing = page()
+            sameCatalog(old, playing)
+            inPacket = true
+            try {
+                assertFalse(frame.host.publish(bound(playing)))
+                assertEquals(4, frame.host.packet(byteArrayOf(), playing.items).first().toInt())
+            } finally { inPacket = false }
+            frame.present(bound(playing), playing.items)
+            sealed = false // Teardown is outside the playback publication budget.
+            playing
+        } }
         val before = invalidations
         play(a.copy())
         transport.value = transport.value.copy(positionMillis = 500)

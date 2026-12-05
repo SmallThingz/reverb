@@ -154,6 +154,9 @@ def other_classes():
         dex_class(HOME_CALLER, ''.join(call(HOME_RANGE, n, s).replace('invoke-direct', 'invoke-static/range')
                                        for n, s in HOME_ABI.items())),
     ))
+    blocks.append(dex_class('Lfixture/CatalogCaller;', ''.join(
+        call(gate.LIBRARY_WINDOW, name, sig).replace('invoke-direct', 'invoke-static/range')
+        for name, sig in gate.CURRENT_EXPORTS[gate.LIBRARY_WINDOW].items())))
     blocks.append(dex_class('Lfixture/EntryCaller;', ''.join(
         call(gate.ENTRY_POLICY, name, sig).replace('invoke-direct', 'invoke-static')
         for name, sig in gate.CURRENT_EXPORTS[gate.ENTRY_POLICY].items())))
@@ -178,6 +181,13 @@ def other_classes():
                 ('static/range', owner, 'project', gate.WHEEL_PROJECT)])
             natives += refresh_method(owner, 'draw', gate.WHEEL_DRAW, 'PUBLIC STATIC', [
                 ('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)])
+        if owner == gate.ROW_SAMPLER:
+            for name in gate.ROW_OS:
+                natives += method(name, gate.ROW_OS[name], 'PUBLIC') + callback(owner, name)
+                natives += ('000000: |0000: return v0\n' if name == 'onTouch' else
+                            call(gate.ROW_PORT, 'deliver', gate.ROW_DELIVER).replace('invoke-direct', 'invoke-virtual/range'))
+        if owner == gate.ROW_PORT:
+            natives += method('deliver', '(Landroid/view/View;IJJJ)I', 'PUBLIC NATIVE')
         if owner == gate.BRAND_PLATE:
             fields = ''.join(method(n, sig, 'PRIVATE') for n, sig in gate.BRAND_FIELDS.items())
             natives = '  Instance fields   -\n' + fields + '  Direct methods    -\n' + natives
@@ -251,6 +261,19 @@ class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
         gate.check_dex(fixture_blocks(*secondary, primary=primary))
 
+    def test_host_catalog_extent_injector_must_not_ship(self):
+        good = dict(fixture_blocks(listener()))
+        for descriptor in (gate.SUPPLIER + 'NativeViewportProof;', gate.APP + 'Mode4Fixture;'):
+            with self.subTest(descriptor=descriptor), self.assertRaisesRegex(ValueError, 'host-only class'):
+                gate.check_dex([*good.items(), (descriptor, '')])
+
+    def test_unused_catalog_poll_is_not_a_boundary(self):
+        good = dict(fixture_blocks(listener()))
+        caller = 'Lfixture/CatalogCaller;'
+        good[caller] = good[caller].replace(gate.LIBRARY_WINDOW + '.poll:', gate.LIBRARY_WINDOW + '.unused:')
+        with self.assertRaisesRegex(ValueError, 'unused Library window JNI'):
+            gate.check_dex(good.items())
+
     def test_pcm_probe_alone_is_not_an_export_caller(self):
         good = dict(fixture_blocks(listener()))
         with self.assertRaisesRegex(ValueError, 'missing PcmNormalizer'):
@@ -267,6 +290,26 @@ class DexBoundaryTest(unittest.TestCase):
             gate.check_dex(bad.items())
         self.assertIn('onClick', gate.MANAGED[gate.ABOUT])
         self.assertNotIn(gate.ABOUT, gate.CURRENT_MANAGED)
+
+    def test_recording_port_epoch_is_a_real_current_registration(self):
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for owner, old, replacement in (
+            (gate.ROW_PORT, '(Landroid/view/View;IJJJ)I', '(Landroid/view/View;IJJ)I'),
+            (gate.ROW_SAMPLER, '(Lio/smallthingz/nativeui/RootAdjunct;)V', '(J)V'),
+            (gate.WINDOW, 'dispatchRecordingMenu', 'retiredMenu')):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, 'missing|incompatible'):
+                gate.check_dex((good | {owner: good[owner].replace(old, replacement)}).items())
+        sampler = good[gate.ROW_SAMPLER]
+        for name in ('onLongClick', 'onTouch'):
+            key = callback(gate.ROW_SAMPLER, name)
+            bad = (sampler.replace(key, key + call(gate.ROW_PORT, 'deliver', gate.ROW_DELIVER).replace(
+                'invoke-direct', 'invoke-virtual/range')) if name == 'onTouch' else
+                sampler.replace(key, key.replace('onLongClick', 'retiredLongClick')))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'terminal delivery'):
+                gate.check_dex((good | {gate.ROW_SAMPLER: bad}).items())
+        with self.assertRaisesRegex(ValueError, 'obsolete managed recording row binder'):
+            gate.check_dex((good | {gate.APP + 'NativeLibraryRecordingRows;': ''}).items())
 
     def test_retired_library_attach_owner(self):
         with self.assertRaisesRegex(ValueError, 'obsolete app-owned Library attachment grant'):
@@ -710,6 +753,13 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         # Compile the selected production declarations, not Java generated from the checker.
         pkg = 'app.smallthingz.nativecomponents.reverb.'
         src = sources['App.java']
+        src = src.replace('private void bindRecordingRow(Button button, String key, boolean selected, int rippleColor) {}',
+            'private String bindRecordingRow(Button button, String key, boolean selected) {return "";} '
+            'private void dispatchRecordingMenu(View button, String key, android.graphics.PointF origin) {}')
+        sources['RootAdjunct.java'] = """package io.smallthingz.nativeui;
+            public final class RootAdjunct { private RootAdjunct(long id) {}
+                public native int deliver(android.view.View view,int op,long a,long b,long c); }"""
+
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
         src = src.replace('w.nativeOpen(f,', pkg + 'RendererBridge.nativeOpen(w,f,')
@@ -1379,6 +1429,32 @@ class PackageBoundaryTest(unittest.TestCase):
                         out.writestr(name, b'fixture')
         return apk
 
+    def test_apk_inputs_are_retired_before_the_next_tool(self):
+        import hashlib
+        scratch = self.root / 'unpacked'
+        scratch.mkdir()
+        apk = self.apk()
+        payload = bytes(range(256)) * 2049
+        with ZipFile(apk, 'a') as archive:
+            archive.writestr('classes2.dex', payload)
+        with ZipFile(apk) as archive:
+            for name in ('classes.dex', 'classes2.dex', 'lib/arm64-v8a/' + gate.MOVE_LIB):
+                with gate.apk_input(archive, name, scratch, fingerprint=True) as (path, sha):
+                    self.assertEqual(list(scratch.iterdir()), [path])
+                    self.assertEqual(path.read_bytes(), archive.read(name))
+                    self.assertEqual(sha, hashlib.sha256(archive.read(name)).hexdigest())
+                self.assertEqual(list(scratch.iterdir()), [])
+            with self.assertRaisesRegex(ValueError, 'tool failure'):
+                with gate.apk_input(archive, 'classes2.dex', scratch):
+                    raise ValueError('tool failure')
+            self.assertEqual(list(scratch.iterdir()), [])
+            prior = scratch / 'classes.dex'
+            prior.write_bytes(b'already owned')
+            with self.assertRaises(FileExistsError):
+                with gate.apk_input(archive, 'classes.dex', scratch):
+                    self.fail('unpacked over an existing member')
+            self.assertEqual(prior.read_bytes(), b'already owned')
+
     def test_each_missing_library_in_each_abi(self):
         with patch.object(gate, 'run', return_value=manifest()), patch.object(gate, 'check_library'):
             for abi in gate.ABIS:
@@ -1710,7 +1786,8 @@ class PackageBoundaryTest(unittest.TestCase):
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
-                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt')]
+                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
+                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
                               ('JavaWithJavac', list(map(str, java.rglob('*.java'))))]:
@@ -1727,11 +1804,21 @@ class PackageBoundaryTest(unittest.TestCase):
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
 
+    def test_missing_library_window_host_input(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        original = json.loads(receipt.read_text())
+        for name in ('NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt'):
+            receipt.write_text(json.dumps(original | {'inputFiles': [p for p in original['inputFiles']
+                                                                      if not p.endswith('/' + name)]}))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing selected Library window model/host'):
+                gate.check_sources(self.root)
+
     def test_missing_supplier_compiler_input(self):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseJavaWithJavac.json'
         data = json.loads(receipt.read_text())
-        for filename in ('RendererBridge.java', 'RangeViewSlots.java'):
+        for filename in ('RendererBridge.java', 'RangeViewSlots.java', 'RecordingRowSampler.java', 'LibraryWindowBridge.java'):
             selected = [p for p in data['inputFiles'] if not p.endswith('/' + filename)]
             receipt.write_text(json.dumps(data | {'inputFiles': selected}))
             with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, 'missing selected supplier ' + filename):

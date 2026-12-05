@@ -1284,9 +1284,17 @@ internal class NativeLibraryScreen(
         }
         val row = selected
         val editor = range
+        val expandedKey = row?.key?.plus(".open")
+        val menuId = menuKey?.plus(".open")
+        val queryKeys = buildList {
+            expandedKey?.let(::add); menuId?.let(::add)
+            if (row == null) for (id in marked) add("$id.open")
+        }
+        val pinCount = (if (expandedKey == null) 0 else 1) + (if (menuId == null) 0 else 1)
+        val projected = catalogWindow.project(queryKeys, pinCount)
         if (row == null) {
             if (marked.isNotEmpty()) {
-                val targets = marked.mapNotNull { catalogWindow.indexOf(it + ".open") }.sorted().map { index ->
+                val targets = (pinCount until queryKeys.size).mapNotNull { projected[5 + it].takeIf { n -> n >= 0 } }.sorted().map { index ->
                     val entry = sections[index] as LibraryListItem.Recording
                     byId.getValue(entry.recording.id)
                 }
@@ -1465,10 +1473,10 @@ internal class NativeLibraryScreen(
                 }
             }
         }
-        val expandedIndex = row?.let { catalogWindow.indexOf(it.key + ".open") }
-        val menuIndex = menuKey?.let { catalogWindow.indexOf(it + ".open") }
+        val expandedIndex = if (expandedKey == null) -1 else projected[5]
         val itemRows = mutableMapOf<String, Int>()
-        for (index in catalogWindow.indices(expandedIndex, menuIndex)) {
+        for (at in 5 + queryKeys.size until projected.size) {
+            val index = projected[at]
             val firstItem = items.size
             if (index == expandedIndex && row != null) expanded(row, editor)
             else section(sections[index])
@@ -1498,7 +1506,7 @@ internal class NativeLibraryScreen(
                 "info" -> LibraryDetailMode.INFO
                 else -> LibraryDetailMode.PLAYBACK
             }) }, libraryWindow = NativeLibraryWindow(catalogWindow.revision, catalogWindow.slots, catalogWindow.first,
-                catalogWindow.endExclusive, itemRows, requestWindow, cancelOpening)).also { page ->
+                catalogWindow.endExclusive, itemRows, requestWindow, cancelOpening, catalogWindow, catalogWindow.ids)).also { page ->
             publishedPage = page
             pendingItemIndices = items.indices.filter { items[it].saveJobPhase != null }
         }
@@ -1648,6 +1656,7 @@ internal class NativeLibraryScreen(
             failure = closePreservingPrimaryFailure(failure) { RecordingDeletionConsent.retirePlayback(playbackRoute) }
             consumed = null
         }
+        failure = closePreservingPrimaryFailure(failure, catalogWindow::close)
         failure = closePreservingPrimaryFailure(failure) { scope.cancel() }
         failure?.let { throw it }
     }

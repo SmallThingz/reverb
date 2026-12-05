@@ -76,10 +76,10 @@ class LibraryExpandedBackTest : InlineLibraryPlaybackFixture() {
 
     private fun awaitRecordingButton(id: String): Button {
         val window = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
-        val rows = ReflectionHelpers.getField<NativeLibraryRecordingRows>(window, "recordingRows")
+        val focus = ReflectionHelpers.getField<NativeWindowActionFocus>(window, "actionFocus")
         return awaitMount("visible, enabled recording Button for $id") {
             val viewport = activity.nativeLibraryViewport() as? ScrollView ?: return@awaitMount null
-            viewport.descendants.filterIsInstance<Button>().singleOrNull { rows.owns(it, id) }?.takeIf {
+            viewport.descendants.filterIsInstance<Button>().singleOrNull { focus.owns(it, "library", id) }?.takeIf {
                 it.isAttachedToWindow && it.isShown && it.isEnabled && it.isClickable && it.getGlobalVisibleRect(Rect())
             }
         }

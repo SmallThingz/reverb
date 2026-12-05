@@ -6,6 +6,7 @@ import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 
 import app.smallthingz.nativecomponents.reverb.RendererBridge
 import app.smallthingz.nativecomponents.reverb.NativeHomeBufferProjection
+import app.smallthingz.nativecomponents.reverb.LibraryWindowBridge
 import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.os.Bundle
@@ -254,7 +255,6 @@ internal class NativeReverbWindow(
     )
     private val actionFocus = NativeWindowActionFocus()
     private val validatedEditors = mutableSetOf<EditText>()
-    private val recordingRows = NativeLibraryRecordingRows(::rememberMenuAnchor)
     private val anchoredMenu = NativeWindowAnchoredMenu(activity, ::menuRouteLive, ::ownsMenuRow, onAction)
     private var mountedContextDark = dark
     private var incidentFrame: ViewGroup? = null
@@ -410,7 +410,7 @@ internal class NativeReverbWindow(
         }
         if (destination == "library") catalog.cancelAnchor()
         if (pendingPosition?.reveal !== reveal) pendingPosition?.reveal?.finish()
-        pendingPosition = ViewportRestore(destination, if (reveal == null) rows.toList() else emptyList(),
+        pendingPosition = ViewportRestore(destination, if (reveal != null) emptyList() else if (rows === catalog.model?.orderedIds) rows else rows.toList(),
             index.coerceIn(rows.indices), offset.coerceAtLeast(0), reveal, ownsRoute)
         scheduleViewportRestore()
     }
@@ -434,14 +434,14 @@ internal class NativeReverbWindow(
             }
             if (route == "incidents" && measuredIncidentRows != request.rows) return@postOnAnimation
             val target = if (request.reveal != null) {
-                val slot = catalog.measuredIndex(request.reveal.rowId) ?: return@postOnAnimation
-                if (slot < 0) {
+                val top = catalog.measuredTop(request.reveal.rowId) ?: return@postOnAnimation
+                if (top < 0) {
                     request.reveal.finish()
                     pendingPosition = null
                     requestLibraryWindow(viewport)
                     return@postOnAnimation
                 }
-                catalog.revealY(request.reveal.rowId) ?: return@postOnAnimation
+                top
             } else if (route == "library") {
                 catalog.restoreY(request.rows, request.index, request.offset, "library.status" in rowTops)
                     ?: return@postOnAnimation
@@ -853,22 +853,27 @@ internal class NativeReverbWindow(
         val previewTrim = if (route == "library") NativeLibraryTrimButtons(null) else null
         val previewHeading = if (previewTrim != null) NativeLibraryTrimHeading() else null
         val previousHeading = measuringTrimHeading
+        val previewCatalog = NativeLibraryWindowHost()
         val wasUpdating = updating
         updating = true
         drawingPreview = true
         try {
             if (previewHeading != null) measuringTrimHeading = previewHeading
             previewSelectors?.prepare(fields, visual.items, dark, interactive = false)
-            val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
+            previewCatalog.publish(page.libraryWindow)
             previewTrim?.prepare(fields, visual.items, dark, true)
             val rename = NativeLibraryRenameField.prepare(fields, visual.items, previewCatalog.model != null, dark, null)
             val naturalHeight = if (route == "settings" || route == "onboarding") {
                 compressionMeasure.height(previewContext, visual.items, width, layers.layoutDirection, dark)
             } else 0
             val compressionHeightPx = if (useLiveExpansion) compressionExpansion.previewHeight(naturalHeight) else naturalHeight
-            fun presentPreview(bytes: ByteArray?) = RendererBridge.nativePresent(temporary, bytes, width, height,
-                host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
-                host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
+            val rtl = host.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            val fontScale = host.resources.configuration.fontScale
+            fun presentPreview(bytes: ByteArray?) = if (previewCatalog.model == null)
+                RendererBridge.nativePresent(temporary, bytes, width, height, host.resources.displayMetrics.density,
+                    dark, rtl, fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
+            else LibraryWindowBridge.present(temporary, bytes, width, height, host.resources.displayMetrics.density,
+                dark, rtl, fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx, 0, height)
             var geometry = presentPreview(previewCatalog.packet(encodePage(route, visual), visual.items))
             if (route == "incidents") geometry = fitIncidentDetails(visual.items, content, geometry) { presentPreview(null) }
             if (previewHeading != null) geometry = previewHeading.place(content, visual.items, geometry,
@@ -897,7 +902,7 @@ internal class NativeReverbWindow(
             }
         } finally {
             measuringTrimHeading = previousHeading
-            try { RendererBridge.nativeClose(temporary) } finally {
+            try { try { previewCatalog.reset() } finally { RendererBridge.nativeClose(temporary) } } finally {
                 drawingPreview = false
                 updating = wasUpdating
                 previewSelectors?.clear()
@@ -1223,7 +1228,6 @@ internal class NativeReverbWindow(
             detailBackVisuals.beforeLayout()
             bufferProjection.unbind()
             actionFocus.begin(host.findFocus())
-            recordingRows.begin()
             val rename = NativeLibraryRenameField.prepare(checkNotNull(fieldsHost), items, catalog.model != null, dark, ::dispatch)
             if (route == "library") {
                 trimButtons.prepare(checkNotNull(fieldsHost), items, dark, !showingAbout && sheet == null && !anchoredMenu.active)
@@ -1248,8 +1252,12 @@ internal class NativeReverbWindow(
             val naturalHeight = if (slider != null)
                 compressionMeasure.height(viewport.context, placedItems, width, host.layoutDirection, dark) else 0
             val compressionHeightPx = if (animated) compressionExpansion.height(naturalHeight) else naturalHeight
-            fun presentScene(bytes: ByteArray?) = RendererBridge.nativePresent(handle, bytes, width, height, density, dark, rtl, fontScale,
-                settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
+            fun presentScene(bytes: ByteArray?) = if (catalog.model == null)
+                RendererBridge.nativePresent(handle, bytes, width, height, density, dark, rtl, fontScale,
+                    settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
+            else LibraryWindowBridge.present(handle, bytes, width, height, density, dark, rtl, fontScale,
+                settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx,
+                viewport.scrollY, viewport.height)
             var geometry = try {
                 val payload = when {
                     visual != null && (submitPage || submittedCompressionItem != slider) ->
@@ -1266,12 +1274,11 @@ internal class NativeReverbWindow(
                     trimAppearance, dark, rtl, catalog.model) { presentScene(null) }
                 else packet
             } catch (failure: Throwable) {
-                catalog.invalidateSubmission()
+                catalog.failed()
                 progressPacketPending = true
                 throw failure
             }
             submittedCompressionItem = slider
-            catalog.presented()
             progressPacketPending = false
             if (route == "home" && items.any { it.id.startsWith("home.capture.") }) {
                 captureMeasure.accept(geometry)
@@ -1290,7 +1297,6 @@ internal class NativeReverbWindow(
             rename?.place(placedItems, geometry)
             trimButtons.place(placedItems, geometry)
             bindTrimGeometry(geometry)
-            recordingRows.end()
             footer?.bind(items, actionFocus)
             if (route == "library" && NativeLibraryPinnedToolbar.hasHeader(items)) {
                 libraryHeader.bind(host, viewport as NativeCatalogScrollView, items, width)
@@ -1337,8 +1343,8 @@ internal class NativeReverbWindow(
                     settingsIntrinsicBottom = geometry[offset + 1]
                     break
                 }
-                if (geometry[offset] == -1) {
-                    anchor = catalog.measured(geometry, offset + 1, viewport.scrollY)
+                if (geometry[offset] == -6) {
+                    anchor = catalog.receipt(handle, geometry, offset, viewport.height)
                     break
                 }
                 val item = placedItems[geometry[offset]]
@@ -1435,8 +1441,9 @@ internal class NativeReverbWindow(
                 measuredIncidentRows = incidentRows
             }
             val target = anchor
+            if (target != null && pendingPosition != null) catalog.cancelAnchor()
             if (target != null && pendingPosition == null) {
-                catalog.placeAnchor(viewport, target) { scroll === viewport && pendingPosition == null &&
+                catalog.placeAnchor(viewport) { scroll === viewport && pendingPosition == null &&
                     started && !closed && route == "library" && !showingAbout && !awaitingPage }
             }
             val detail = libraryDetail
@@ -1570,11 +1577,16 @@ internal class NativeReverbWindow(
     }
 
     @androidx.annotation.Keep
-    private fun bindRecordingRow(button: android.widget.Button, id: String, selected: Boolean, rippleColor: Int) {
-        if (!updating || button.parent !== fieldsHost) return
+    private fun bindRecordingRow(button: android.widget.Button, id: String, selected: Boolean): String? {
+        if (!updating || button.parent !== fieldsHost) return null
         actionFocus.bind(button, route, id)
-        val label = if (selected) R.string.recording_deselect else R.string.recording_select
-        recordingRows.bind(button, id, selected, activity.getString(label), rippleColor, ::dispatch)
+        return activity.getString(if (selected) R.string.recording_deselect else R.string.recording_select)
+    }
+
+    @androidx.annotation.Keep
+    private fun dispatchRecordingMenu(view: View, id: String, origin: android.graphics.PointF?) {
+        rememberMenuAnchor(view, id, origin)
+        dispatch(id, "long-press")
     }
 
     private fun bindIncidentGestures(controls: ViewGroup?) {
@@ -1598,7 +1610,7 @@ internal class NativeReverbWindow(
     }
 
     private fun ownsMenuRow(view: View, id: String): Boolean {
-        if (route == "library") return view.parent === fieldsHost && recordingRows.owns(view, id)
+        if (route == "library") return view.parent === fieldsHost && actionFocus.owns(view, route, id)
         val frame = incidentFrame ?: return false
         if (route != "incidents" || view.parent !== frame) return false
         val index = items.indexOfFirst { it.id == id }
@@ -1865,10 +1877,9 @@ internal class NativeReverbWindow(
         trimHeading.bind(null, trimAppearance, dark)
         calibrationSlots.clear()
         dropdownSlots.clear()
-        catalog.reset()
+        if (!closed && route == "library") catalog.suspendAt(scroll?.scrollY ?: scrollPosition) else catalog.reset()
         pinnedToolbar.clear()
         actionFocus.clear()
-        recordingRows.clear()
         validatedEditors.forEach(ValidatedEditText::release)
         validatedEditors.clear()
         restoreKeyboard = null
