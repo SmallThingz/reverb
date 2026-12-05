@@ -1744,6 +1744,21 @@ class PackageBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'TextViewTypography.resolve'):
             gate.check_dex((good | {gate.TEXT_PORT: wrong}).items())
 
+    def test_rust_typography_parameters_and_receivers_match_the_java_descriptors(self):
+        root = Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC
+        core = (root / 'appearance.rs').read_text() + '\n' + (root / 'typography.rs').read_text()
+        owner = gate.MIGRATED[gate.TYPOGRAPHY]
+        expected = gate.CURRENT_EXPORTS[owner]
+        gate.check_rust_signatures(core, owner, expected)
+        for old, new in (("kind: JString<'a>", "kind: JObject<'a>"),
+                         ("out: JIntArray<'a>", "out: JFloatArray<'a>"),
+                         ("_: JClass<'a>, token:", "_: JObject<'a>, token:"),
+                         ('inverse: bool,', 'inverse: f32,')):
+            with self.subTest(change=new):
+                self.assertIn(old, core)
+                with self.assertRaisesRegex(ValueError, 'Rust'):
+                    gate.check_rust_signatures(core.replace(old, new), owner, expected)
+
     def test_readout_refresh_edges(self):
         root = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         label = (root / 'NativeLibraryTimeReadout.kt').read_text()
@@ -1951,10 +1966,13 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseKotlin.json'
         original = json.loads(receipt.read_text())
-        for name in ('NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt'):
+        for name, expected in (
+                ('NativeLibraryWindow.kt', 'missing selected Library window model/host'),
+                ('NativeLibraryWindowHost.kt', 'missing selected Library window model/host'),
+                ('NativeLibraryTimeReadout.kt', 'missing selected timestamp label')):
             receipt.write_text(json.dumps(original | {'inputFiles': [p for p in original['inputFiles']
                                                                       if not p.endswith('/' + name)]}))
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing selected Library window model/host'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
                 gate.check_sources(self.root)
 
     def test_missing_supplier_compiler_input(self):

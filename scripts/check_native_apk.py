@@ -612,11 +612,13 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
                        + prefix + '(' + method_pattern + r")(?:<'\w+>)?\s*\(([^)]*)\)\s*(?:->\s*(\w+))?\s*\{")
     types = {'jni::objects::JCharArray': '[C', 'jni::objects::JIntArray': '[I', 'jlong': 'J', 'jint': 'I', 'jfloat': 'F', 'jboolean': 'Z', 'jintArray': '[I',
              'i64': 'J', 'i32': 'I', 'f32': 'F', 'bool': 'Z', 'JFloatArray': '[F', 'JByteArray': '[B',
-             'JByteBuffer': BUFFER, '': 'V'}
+             'JByteBuffer': BUFFER, 'JString': 'Ljava/lang/String;', 'JIntArray': '[I', '': 'V'}
     descriptors = {}
     for name, params, result in entry.findall(rust):
         args = [re.sub(r"<'\w+>", '', param.split(':', 1)[-1].strip())
                 for param in params.split(',') if param.strip()]
+        if args[:2] == ['jni::EnvUnowned', 'jni::objects::JClass']:
+            args[:2] = ['EnvUnowned', 'JClass']
         require(args[:2] == ['EnvUnowned', 'JClass' if supplier_static(owner, name) else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
         require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
         if owner == RENDERER and name == 'openWithTypography':
@@ -808,7 +810,11 @@ def check_sources(receipts, variant='release', contract='current'):
                     facade = window.parent / 'nativeui/ReverbAndroidTypography.java'
                     require(label in inputs, 'missing selected timestamp label')
                     check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
-                    check_port_lookup((rust_src / 'appearance.rs').read_text(), 'typography', 'bindRole')
+                    appearance = (rust_src / 'appearance.rs').read_text()
+                    check_port_lookup(appearance, 'typography', 'bindRole')
+                    type_owner = MIGRATED[TYPOGRAPHY]
+                    check_rust_signatures(appearance + '\n' + (rust_src / 'typography.rs').read_text(),
+                                          type_owner, CURRENT_EXPORTS[type_owner])
                     check_static_lookups(renderer)
                     check_range_mount_lookup((rust_src / 'library.rs').read_text())
                     bridge = (rust_src / 'lib.rs').read_text()
