@@ -36,6 +36,16 @@ string(ASCII 31 reverb_separator)
 string(JOIN "${reverb_separator}" reverb_rustflags
     "--remap-path-prefix=${reverb_repo}=/reverb"
     "-Clink-arg=--target=${CMAKE_C_COMPILER_TARGET}")
+# Keep the crate version, source file and line in Rust diagnostics across build hosts.
+set(reverb_cargo_home "$ENV{CARGO_HOME}")
+if(NOT reverb_cargo_home AND DEFINED ENV{HOME})
+    set(reverb_cargo_home "$ENV{HOME}/.cargo")
+endif()
+if(reverb_cargo_home)
+    get_filename_component(reverb_registry "${reverb_cargo_home}/registry/src" ABSOLUTE
+        BASE_DIR "${reverb_crate}")
+    string(APPEND reverb_rustflags "${reverb_separator}--remap-path-prefix=${reverb_registry}=/cargo")
+endif()
 add_custom_command(OUTPUT "${reverb_archive}"
     COMMAND "${CMAKE_COMMAND}" -E env
         "CARGO_TARGET_${reverb_cargo_suffix}_LINKER=${CMAKE_C_COMPILER}"
