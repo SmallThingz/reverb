@@ -43,7 +43,13 @@ internal class MountedLibraryWindow : AutoCloseable {
         assertBoardFocus()
     }
 
-    fun assertBoardFocus() = assertSame(board, activity.currentFocus)
+    private fun assertMountedFocus(view: android.view.View) {
+        assertTrue(board.isAttachedToWindow && viewport.isAttachedToWindow)
+        assertTrue(view.isFocused)
+        assertSame(view, board.findFocus())
+    }
+
+    fun assertBoardFocus() = assertMountedFocus(board)
 
     val viewportHeight get() = viewport.height
     val pendingAnchor get() = ReflectionHelpers.getField<Long>(host, "pendingPlacement")
@@ -51,7 +57,7 @@ internal class MountedLibraryWindow : AutoCloseable {
 
     fun focusedButtonBounds(): android.graphics.Rect {
         val button = viewport.findFocus() as android.widget.Button
-        assertSame(button, activity.currentFocus)
+        assertMountedFocus(button)
         return android.graphics.Rect().also { bounds ->
             button.getDrawingRect(bounds)
             viewport.offsetDescendantRectToMyCoords(button, bounds)
