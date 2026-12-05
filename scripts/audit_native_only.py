@@ -12,6 +12,7 @@ import collections
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -153,18 +154,25 @@ def dex_classes(apk, dexdump):
             raise ValueError('missing or duplicate APK DEX')
         for n in sorted(dex):
             p = Path(scratch) / 'input.dex'
-            p.write_bytes(z.read(n))
-            with tempfile.TemporaryFile(mode='w+t') as output:
-                subprocess.run([dexdump, str(p)], stdout=output, check=True)
-                output.seek(0)
-                names = [m[1] for line in output if
-                         (m := re.fullmatch(r"  Class descriptor\s*: '(L[^']+;)'\s*", line))]
-            if not names:
+            with z.open(n) as src, p.open('wb') as dst:
+                shutil.copyfileobj(src, dst, 128 * 1024)
+            # dexdump text can dwarf the entire APK. Read definitions as they arrive;
+            # a failed process must still invalidate even plausible partial output.
+            count = len(classes)
+            with subprocess.Popen([dexdump, str(p)], stdout=subprocess.PIPE) as proc, proc.stdout as lines:
+                for line in lines:
+                    m = re.fullmatch(rb"  Class descriptor\s*: '(L[^']+;)'\s*", line)
+                    if not m:
+                        continue
+                    name = m[1].decode('utf-8')
+                    if name in classes:
+                        raise ValueError('duplicate class: ' + name)
+                    classes[name] = n
+                status = proc.wait()
+                if status:
+                    raise subprocess.CalledProcessError(status, proc.args)
+            if len(classes) == count:
                 raise ValueError(f'{n}: no class definitions')
-            for name in names:
-                if name in classes:
-                    raise ValueError('duplicate class: ' + name)
-                classes[name] = n
     return classes
 
 

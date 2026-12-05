@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 import zipfile
 
 import audit_native_only as audit
@@ -100,13 +99,20 @@ main.kotlin.exclude((excluded + otherComponentSources) as String[])""")
         with zipfile.ZipFile(apk, 'w') as z:
             for i, name in enumerate(('classes.dex', 'classes2.dex')):
                 z.writestr(name, str(i))
-        def dump(cmd, stdout, check):
-            i = Path(cmd[1]).read_text()
-            stdout.write("  Class descriptor  : 'Lapp/smallthingz/reverb/C" + i + ";'\n"
-                         "  Superclass        : 'Lapp/smallthingz/reverb/NotDefined;'\n")
-        with patch.object(audit.subprocess, 'run', side_effect=dump):
-            self.assertEqual(audit.dex_classes(apk, 'fixture'), {
-                'Lapp/smallthingz/reverb/C0;': 'classes.dex', 'Lapp/smallthingz/reverb/C1;': 'classes2.dex'})
+        dump = self.root / 'dump'
+        dump.write_text("""#!/bin/sh
+i=$(cat "$1")
+echo "  Class descriptor  : 'Lapp/smallthingz/reverb/C${i};'"
+echo "  Superclass        : 'Lapp/smallthingz/reverb/NotDefined;'"
+""")
+        dump.chmod(0o700)
+        self.assertEqual(audit.dex_classes(apk, dump), {
+            'Lapp/smallthingz/reverb/C0;': 'classes.dex', 'Lapp/smallthingz/reverb/C1;': 'classes2.dex'})
+        with dump.open('a') as f:
+            f.write('exit 7\n')
+        with self.assertRaises(audit.subprocess.CalledProcessError) as failed:
+            audit.dex_classes(apk, dump)
+        self.assertEqual(failed.exception.returncode, 7)
 
     def test_missing_dex_is_not_zero_classes(self):
         apk = self.root / 'empty.apk'
