@@ -16,6 +16,10 @@ import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
 import android.view.ViewTreeObserver
+import android.widget.ScrollView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import app.smallthingz.nativecomponents.reverb.BootStatusBridge
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
@@ -32,7 +36,7 @@ import kotlinx.coroutines.withContext
 
 /** An ordinary opaque Activity, admitted only after a real drawn, focused foreground window. */
 class BootResumeActivity : ComponentActivity() {
-    private lateinit var root: BootResumeContentView
+    private lateinit var root: ScrollView
     private var launch: BootResumeLaunch? = null
     private var admission = BootResumeActivityAdmission()
     private val serviceUiOwner = CaptureServiceUiOwner()
@@ -75,10 +79,23 @@ class BootResumeActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { finishSession() }
         })
-        root = BootResumeContentView(this, dark)
+        root = inflateStatus(dark)
         setContentView(root)
         root.viewTreeObserver.addOnDrawListener(drawListener)
         root.postDelayed(timeout, admission.remainingMillis(SystemClock.elapsedRealtime()))
+    }
+
+    private fun inflateStatus(dark: Boolean): ScrollView {
+        val status = layoutInflater.inflate(R.layout.native_boot_status, null) as ScrollView
+        ViewCompat.setOnApplyWindowInsetsListener(status) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        BootStatusBridge.bind(status, status.findViewById(R.id.boot_column), status.findViewById(R.id.boot_mark),
+            status.findViewById(R.id.boot_heading_host), status.findViewById(R.id.boot_progress),
+            R.string.boot_resume_in_progress, dark)
+        return status
     }
 
     override fun onResume() {

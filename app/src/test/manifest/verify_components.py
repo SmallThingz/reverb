@@ -133,6 +133,8 @@ def check():
     native = 'app/src/nativeAndroid/java/app/smallthingz/reverb/'
     supplier = 'native-components/app/reverb/android/java/app/smallthingz/nativecomponents/reverb/'
     boundary = {
+        supplier + 'BootStatusBridge.java': '5a63333d1b4c2c29ebef6d3751099d7a39956792de53a4e337ec31495dbf3fbc',
+        native + 'BootCaptureResumeHost.kt': '6faa7f26aea23ff6a1b6399d9af6d40651eb92fd9f560501fe52e2132e0e6029',
         main + 'MainActivity.kt': '3e861e508ec7c15fb72c1e8d14683d706e301911a56812f51e4a3cf2e0256e34',
         supplier + 'ReverbEntryWindow.java': '11396eb87372adccdfce493d0498dc9d805b3bdf5c08a70ffefbd4f8cea77cff',
         supplier + 'EntryPolicy.java': '80d49b3e38060bb99299d662df972ff1aa38389a316d8b35f3ef741a1419cf9e',
@@ -142,6 +144,8 @@ def check():
     # reviewed component boundary, not managed behavior hidden behind the supplier name.
     compare('c8d470a01253da408e1c1f6b039ac09c273f845ed020cc26994dc9e258936565', sha256((ROOT /
             'native-components/app/reverb/android/route_policy.c').read_bytes()).hexdigest(), 'entry JNI policy')
+    compare('859181511cf957e42ee564c327258f19bdf133ff7979d75b75c75e366cd3164c', sha256((ROOT /
+            'app/src/main/res/layout/native_boot_status.xml').read_bytes()).hexdigest(), 'admitted boot status layout')
     producers = {main + name + '.kt' for name in (
         'BootResumeNotification', 'DurableSaveNotifications', 'RecordingOpenActivity',
         'RecordingPlaybackRequest', 'RecordingPlaybackService', 'ReverbService',
