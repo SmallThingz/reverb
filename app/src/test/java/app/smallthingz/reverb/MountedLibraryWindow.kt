@@ -37,6 +37,27 @@ internal class MountedLibraryWindow : AutoCloseable {
         board.layout(0, 0, 400, 100)
     }
 
+    fun focusOutsideViewport() {
+        board.isFocusableInTouchMode = true
+        assertTrue(board.requestFocus())
+        assertBoardFocus()
+    }
+
+    fun assertBoardFocus() = assertSame(board, activity.currentFocus)
+
+    val viewportHeight get() = viewport.height
+    val pendingAnchor get() = ReflectionHelpers.getField<Long>(host, "pendingPlacement")
+    var beforeNextLayout: (() -> Unit)? = null
+
+    fun focusedButtonBounds(): android.graphics.Rect {
+        val button = viewport.findFocus() as android.widget.Button
+        assertSame(button, activity.currentFocus)
+        return android.graphics.Rect().also { bounds ->
+            button.getDrawingRect(bounds)
+            viewport.offsetDescendantRectToMyCoords(button, bounds)
+        }
+    }
+
     fun scrollTo(y: Int): Int {
         viewport.scrollTo(0, y)
         return scrollY
@@ -46,6 +67,7 @@ internal class MountedLibraryWindow : AutoCloseable {
         if (y != null && window.libraryViewport != null) scrollTo(y)
         val first = previous == null
         window.present("library", NativePage("", items, libraryWindow = model.copy(request = { _, _, _ -> })))
+        beforeNextLayout?.let { beforeNextLayout = null; it() }
         layout()
         // A cold attach can set the content minimum during its parent's layout.
         if (viewport.getChildAt(0).height < viewport.getChildAt(0).minimumHeight) {

@@ -114,7 +114,7 @@ class NativeLibraryProgressWorkTest {
     private inner class Packets(private val countDescriptors: Boolean = true) : AutoCloseable {
         init { openPackets += this }
         private val state = NativeLibraryWindowState()
-        private val frame = MountedLibraryWindow()
+        val frame = MountedLibraryWindow()
         override fun close() { try { frame.close() } finally { state.close() } }
         val host get() = frame.host
         val scrollY get() = frame.scrollY
@@ -413,7 +413,11 @@ class NativeLibraryProgressWorkTest {
         assertEquals("Scrolled progress traversed a previously measured catalog", afterMeasurement, packets.reads)
     }
 
-    @Test fun progressPreservesScrolledAnchorAndInlineLeaseButRealChangesStillDiff() = fixture(100) {
+    @Test fun progressPreservesScrolledAnchorAndInlineLeaseButRealChangesStillDiff() = anchorHandoff(focusOutside = true)
+
+    @Test fun focusedButtonRevealWinsOverClippingLibraryAnchor() = anchorHandoff(focusOutside = false)
+
+    private fun anchorHandoff(focusOutside: Boolean) = fixture(100) {
         val before = page()
         val target = catalog[10]
         val id = row(target).id
@@ -435,6 +439,7 @@ class NativeLibraryProgressWorkTest {
         assertEquals(target.id, expanded.field("location").value)
         val packets = Packets()
         packets.send(expanded)
+        if (focusOutside) packets.frame.focusOutsideViewport()
         val slots = expanded.window.slots
         val ids = slots.map { it.id }
         val y = packets.scrollTo(checkNotNull(packets.host.restoreY(ids, at, 17, false)))
@@ -492,8 +497,31 @@ class NativeLibraryProgressWorkTest {
         val newIds = handoff.window.slots.map { it.id }
         val index = newIds.indexOf(id)
         assertTrue(index >= 0)
+        val frame = packets.frame
+        var pendingY = -1
+        frame.beforeNextLayout = {
+            assertEquals(y, frame.scrollY)
+            assertNotEquals(0L, frame.pendingAnchor)
+            // Read the effective checkpoint at the captured physical Y before layout.
+            assertArrayEquals(intArrayOf(index, 17), packets.host.position(newIds, y, false))
+            pendingY = checkNotNull(packets.host.restoreY(newIds, index, 17, false))
+            assertNotEquals(y, pendingY)
+        }
         val correctedY = packets.send(handoff)
-        assertArrayEquals(intArrayOf(index, 17), packets.host.position(newIds, correctedY, false))
+        assertTrue(pendingY >= 0)
+        assertEquals(0L, frame.pendingAnchor)
+        if (focusOutside) {
+            frame.assertBoardFocus()
+            assertEquals(pendingY, correctedY)
+            assertArrayEquals(intArrayOf(index, 17), packets.host.position(newIds, correctedY, false))
+        } else {
+            val bounds = frame.focusedButtonBounds()
+            // The proposed placement clips exactly the last pixel of the focused button.
+            assertEquals(1, bounds.bottom - (pendingY + frame.viewportHeight))
+            assertEquals(bounds.bottom - frame.viewportHeight, correctedY)
+            assertTrue(bounds.top >= correctedY)
+            assertArrayEquals(intArrayOf(index, 18), packets.host.position(newIds, correctedY, false))
+        }
         assertEquals("Progress revisited finished descriptors for an unchanged measured anchor", 0, repeatedDescriptorReads)
     }
 
