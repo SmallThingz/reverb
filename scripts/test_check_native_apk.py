@@ -2099,11 +2099,12 @@ class PackageBoundaryTest(unittest.TestCase):
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         panel = str(java.parent / 'panel/java' / (gate.SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java'))
         access = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'AndroidAccessSettings.kt'))
+        face = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'CompressionSliderFace.kt'))
         parcel = java.parent / 'legacy-parcel'
         readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
-        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access]),
+        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access, face]),
                               ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), str(directory / 'ReverbSwitchPorts.java'),
                                                 *map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
@@ -2181,6 +2182,18 @@ class PackageBoundaryTest(unittest.TestCase):
         gate.check_sources(self.root, contract=gate.INCIDENT_CAPTURE)
         with self.assertRaisesRegex(ValueError, 'missing executed compiler receipt'):
             gate.check_sources(self.root)
+
+    def test_selected_compression_slider_face(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        inputs = {Path(p) for p in json.loads(receipt.read_text())['inputFiles']}
+        face, = (p for p in inputs if p.name == 'CompressionSliderFace.kt')
+        slider, = (p for p in inputs if p.name == 'NativeCompressionSlider.kt')
+        shadow = slider.with_name(face.name)
+        gate.check_control_sources(inputs)
+        for changed in (inputs - {face}, (inputs - {face}) | {shadow}, inputs | {shadow}):
+            with self.assertRaisesRegex(ValueError, 'wrong selected CompressionSliderFace'):
+                gate.check_control_sources(changed)
 
     def test_missing_library_window_host_input(self):
         self.receipts()

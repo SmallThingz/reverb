@@ -670,6 +670,9 @@ def check_control_sources(inputs):
         require(len(paths) == 1, f'expected one selected {kt}')
         native = next((p for p in paths[0].parents if p.name == 'nativeAndroid'), None)
         require(native, f'{kt} outside nativeAndroid sources')
+        if owner == COMPRESSION_SLIDER:
+            face = native.parents[2] / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'CompressionSliderFace.kt')
+            require({p for p in inputs if p.name == face.name} == {face}, 'wrong selected CompressionSliderFace.kt')
         rust = native.parents[2] / RENDERER_SRC / rs
         check_rust_signatures(rust.read_text(), MIGRATED[owner], EXPORTED[owner])
 
