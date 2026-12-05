@@ -216,7 +216,8 @@ def other_classes():
         if owner == gate.LIBRARY_ATTACH:
             for wrapper, sig in (('arm', '(' + gate.VIEW + 'Ljava/lang/Runnable;)V'), ('retire', '()V')):
                 natives += callback(owner, wrapper).replace(':()V', ':' + sig) + call(owner, 'transition', gate.CURRENT_EXPORTS[owner]['transition'])
-        if owner == gate.TYPOGRAPHY:
+        if owner == gate.TEXT_PORT:
+            natives += call(gate.MIGRATED[gate.TYPOGRAPHY], 'resolve', gate.CURRENT_EXPORTS[gate.MIGRATED[gate.TYPOGRAPHY]]['resolve']).replace('invoke-direct', 'invoke-static/range')
             natives += callback(owner, 'measureTimestamp') + call(gate.TIMESTAMP, 'measure',
                 gate.CURRENT_EXPORTS[gate.TIMESTAMP]['measure']).replace('invoke-direct', 'invoke-static/range')
         if owner == gate.ROUTE_STACK:
@@ -829,7 +830,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
-        src = src.replace('w.nativeOpen(f,', pkg + 'RendererBridge.nativeOpen(w,f,')
+        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openWithTypography(w,f,f,f,getClassLoader(),'
+                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port())')
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
@@ -881,6 +883,9 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             target = owner[1:-1].replace('/', '.')
             if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
+            if owner == gate.MIGRATED[gate.TYPOGRAPHY]:
+                calls.append(f'{target}.convert(1f,1f,1f,false);')  # Retained ABI; resolve uses the real port.
+                continue
             if owner == gate.VIS_FFT:
                 sources['AudioVisualizationAnalyzer.java'] = (
                     'package app.smallthingz.reverb; class PcmSampleFormat {} '
@@ -1172,10 +1177,10 @@ class NativeFineSeekPuck {
                 self.assertNotRegex(good.get(owner, ''), r'access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b')
             with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
                 gate.check_dex((good | {gate.MOVE: static[gate.MOVE]}).items())
-            wrapper = good[gate.TYPOGRAPHY]
+            wrapper = good[gate.TEXT_PORT]
             decoy = wrapper.replace(gate.TIMESTAMP + '.measure:', 'Lother/Decoy;.measure:')
             with self.assertRaisesRegex(ValueError, 'measureTimestamp'):
-                gate.check_dex((good | {gate.TYPOGRAPHY: decoy}).items())
+                gate.check_dex((good | {gate.TEXT_PORT: decoy}).items())
             # A correct invocation in a helper or the other leaf does not satisfy either Android callback.
             for leaf in REFRESH_LEAVES:
                 body = good[leaf]
@@ -1360,14 +1365,14 @@ class NativeFineSeekPuck {
                 (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'surface', '(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V'),
-                (gate.TYPOGRAPHY, 'measureTimestamp', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)J'),
-                (gate.TYPOGRAPHY, 'bind', '(Landroid/widget/TextView;Ljava/lang/String;)V'),
+                (gate.TEXT_PORT, 'measureTimestamp', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)J'),
+                (gate.TEXT_PORT, 'bindRole', '(Landroid/widget/TextView;I)V'),
                 (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
             ):
-                self.assertTrue({owner[1:-1], name, signature} <= gate.lookup_literals())
+                self.assertTrue(({name, signature} if owner == gate.TEXT_PORT else {owner[1:-1], name, signature}) <= gate.lookup_literals())
                 header = r"(type\s*: '" + re.escape(signature) + r"'\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
                 for wrong in (good[owner].replace(signature, '()I'),
-                              re.sub(header, r'\g<1>PUBLIC)', good[owner]),
+                              re.sub(header, r'\g<1>PUBLIC STATIC)' if owner == gate.TEXT_PORT else r'\g<1>PUBLIC)', good[owner]),
                               re.sub(header, r'\g<1>STATIC NATIVE)', good[owner])):
                     self.assertNotEqual(good[owner], wrong)
                     broken = good | {owner: wrong}
@@ -1394,8 +1399,8 @@ class NativeFineSeekPuck {
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
                 with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding'):
                     gate.check_dex(fixture.items(), profile)
-            with self.assertRaisesRegex(ValueError, 'ReverbAndroidTypography'):
-                gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TYPOGRAPHY))
+            with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
+                gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
 
             for candidate, contract in ((static, gate.LINKED_SHIM_CAPTURE), (linked, gate.STATIC_SHIM_CAPTURE)):
                 with self.assertRaisesRegex(ValueError, 'ReverbSwitchMark.*bind'):
@@ -1720,13 +1725,45 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
             self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
 
+    def test_current_renderer_open_port(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        window = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt').read_text()
+        gate.check_window_owner(window)
+        for wrong in (window.replace('ReverbAndroidTypography.port()', 'null', 1),
+                      window.replace('RendererBridge.openWithTypography', 'RendererBridge.nativeOpen', 1),
+                      window + '\n' + next(line for line in window.splitlines() if 'RendererBridge.openWithTypography' in line)):
+            with self.assertRaisesRegex(ValueError, 'renderer opens'):
+                gate.check_window_owner(wrong)
+        self.assertNotIn('nativeOpen', gate.CURRENT_METHODS)
+        for profile in gate.CAPTURE_IDENTITIES:
+            exports, _ = gate.contract_tables(profile)
+            self.assertEqual(exports[gate.WINDOW]['nativeOpen'], gate.WINDOW_METHODS['nativeOpen'])
+            self.assertNotIn(gate.RENDERER, exports)
+        good = dict(fixture_blocks(listener()))
+        wrong = good[gate.TEXT_PORT].replace('.resolve:', '.unused:')
+        with self.assertRaisesRegex(ValueError, 'TextViewTypography.resolve'):
+            gate.check_dex((good | {gate.TEXT_PORT: wrong}).items())
+
+    def test_readout_refresh_edges(self):
+        root = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        label = (root / 'NativeLibraryTimeReadout.kt').read_text()
+        facade = (root / 'nativeui/ReverbAndroidTypography.java').read_text()
+        gate.check_readout_refresh(label, facade)
+        for wrong in (label.replace('!TextUtils.equals(target.text, text)', 'true'),
+                      label.replace('target.text = text', '// target.text = text'),
+                      label.replace('.refreshPlayerTimestamp(target)', '.refreshPlayerTimestamp(view)')):
+            with self.assertRaisesRegex(ValueError, 'Label.write'):
+                gate.check_readout_refresh(wrong, facade)
+        with self.assertRaisesRegex(ValueError, 'facade'):
+            gate.check_readout_refresh(label, facade.replace('PORT.refreshPlayerTimestamp(view);', ''))
+
     def test_timestamp_lookup_and_nullable_result(self):
         root = Path(gate.__file__).resolve().parents[1]
         renderer = (root / gate.RENDERER_SRC / 'window.rs').read_text()
-        for old, new in ((gate.TYPOGRAPHY[1:-1], gate.TIMESTAMP[1:-1]), ('measureTimestamp', 'measure'),
-                         (gate.CURRENT_MANAGED[gate.TYPOGRAPHY]['measureTimestamp'], '()J')):
+        for old, new in (('self.typography.as_obj()', 'self.callbacks.owner.as_obj()'), ('measureTimestamp', 'measure'),
+                         (gate.CURRENT_MANAGED[gate.TEXT_PORT]['measureTimestamp'], '()J')):
             with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'measureTimestamp'):
-                gate.check_static_lookups(renderer.replace(old, new))
+                gate.check_port_lookup(renderer.replace(old, new), 'self.typography.as_obj()', 'measureTimestamp')
         java = root / gate.SUPPLIER_ROOT / 'java'
         time = (java / (gate.PLAYER_TIME[1:-1] + '.java')).read_text()
         with self.assertRaisesRegex(ValueError, 'parseNativeLibraryTimeInput'):
@@ -1893,10 +1930,10 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
-                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt')]
+                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
-                              ('JavaWithJavac', list(map(str, java.rglob('*.java'))))]:
+                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), *map(str, java.rglob('*.java'))])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -1914,7 +1951,7 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseKotlin.json'
         original = json.loads(receipt.read_text())
-        for name in ('NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt'):
+        for name in ('NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt'):
             receipt.write_text(json.dumps(original | {'inputFiles': [p for p in original['inputFiles']
                                                                       if not p.endswith('/' + name)]}))
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing selected Library window model/host'):

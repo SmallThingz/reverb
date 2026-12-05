@@ -20,7 +20,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import kotlin.math.roundToInt
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -32,9 +34,11 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], shadows = [AboutPageMaterialShadow::class, AboutFontUnitsShadow::class],
-    instrumentedPackages = ["app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding", "app.smallthingz.nativecomponents.reverb.TypographyJni"])
+@Config(sdk = [35], shadows = [AboutPageMaterialShadow::class],
+    instrumentedPackages = ["app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding"])
 class NativeAboutScreenTest {
+    @Before fun loadRenderer() = ReverbNativeLibraries.loadRenderer()
+
     private var mode = AppThemeMode.SYSTEM
     private var systemDark = false
     private val host = object : NativeScreenHost {
@@ -316,29 +320,5 @@ class AboutPageMaterialShadow {
         @Suppress("UNUSED_PARAMETER")
         @JvmStatic @Implementation fun windowEdge(host: View, dark: Boolean, status: Boolean): Drawable =
             ColorDrawable(android.graphics.Color.TRANSPARENT)
-    }
-}
-
-// Replace only the unit-conversion JNI crossing. Production role binding and Leading stay active.
-// Native-ui's 1.30 table maps the About roles' 14sp and 24sp to 18.8dp and 26.4dp.
-@Implements(className = "app.smallthingz.nativecomponents.reverb.TypographyJni", isInAndroidSdk = false)
-class AboutFontUnitsShadow {
-    companion object {
-        @JvmStatic @Implementation fun convert(value: Float, density: Float, fontScale: Float, inverse: Boolean): Float {
-            if (fontScale == 1f) return if (inverse) value / density else value * density
-            require(fontScale == 1.3f)
-            val sp = floatArrayOf(0f, 8f, 10f, 12f, 14f, 18f, 20f, 24f, 30f, 100f)
-            val dp = floatArrayOf(0f, 10.4f, 13f, 15.6f, 18.8f, 21.6f, 23.6f, 26.4f, 30f, 100f)
-            val from = if (inverse) dp else sp
-            val to = if (inverse) sp else dp
-            val input = if (inverse) value / density else value
-            require(input in 0f..100f)
-            val hi = from.indexOfFirst { it >= input }
-            val converted = if (hi == 0 || from[hi] == input) to[hi] else {
-                val fraction = (input - from[hi - 1]) / (from[hi] - from[hi - 1])
-                to[hi - 1] + fraction * (to[hi] - to[hi - 1])
-            }
-            return if (inverse) converted else converted * density
-        }
     }
 }

@@ -6,6 +6,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import app.smallthingz.nativecomponents.reverb.PlayerTimestampMeasure
 import app.smallthingz.reverb.R
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -23,6 +24,7 @@ import org.robolectric.annotation.SQLiteMode
 @SQLiteMode(SQLiteMode.Mode.LEGACY)
 class TimestampProbeTest {
     @Test fun failedFirstBindRetainsDetachedProbeForChangedMeasuredText() {
+        ReverbNativeLibraries.loadRenderer()
         val plane = FrameLayout(RuntimeEnvironment.getApplication())
         val tag = R.id.native_timestamp_measure
         val failure = IllegalStateException("first bind")

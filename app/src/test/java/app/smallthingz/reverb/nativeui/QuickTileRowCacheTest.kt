@@ -9,7 +9,9 @@ import android.widget.TextView
 import app.smallthingz.reverb.QUICK_SAVE_TILE_COUNT
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.QuickSaveTileOption
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -19,9 +21,11 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class, shadows = [TileSurfaceShadow::class, TileTypeScaleShadow::class],
-    instrumentedPackages = ["app.smallthingz.nativecomponents.reverb.TypographyJni", "org.smallthingz.ui.NativeSurfaceMaterial"])
+@Config(sdk = [35], application = Application::class, shadows = [TileSurfaceShadow::class],
+    instrumentedPackages = ["org.smallthingz.ui.NativeSurfaceMaterial"])
 class QuickTileRowCacheTest {
+    @Before fun loadRenderer() = ReverbNativeLibraries.loadRenderer()
+
     private fun option(slot: Int, revision: Char) = QuickSaveTileOption(slot, revision.toString().repeat(32))
 
     @Test
@@ -148,18 +152,10 @@ class QuickTileRowCacheTest {
     }
 }
 
-// SDK 35 resolves real system color resources. Skip the Android ELF probe and supply font unit conversion.
+// SDK 35 resolves real system color resources. Skip only the Android surface-material ELF probe.
 @Implements(className = "org.smallthingz.ui.NativeSurfaceMaterial", isInAndroidSdk = false)
 class TileSurfaceShadow {
     companion object {
         @JvmStatic @Implementation fun __staticInitializer__() = Unit
-    }
-}
-
-@Implements(className = "app.smallthingz.nativecomponents.reverb.TypographyJni", isInAndroidSdk = false)
-class TileTypeScaleShadow {
-    companion object {
-        @JvmStatic @Implementation fun convert(value: Float, density: Float, fontScale: Float, inverse: Boolean) =
-            if (inverse) value / (density * fontScale) else value * density * fontScale
     }
 }

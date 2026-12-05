@@ -178,7 +178,9 @@ BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 SUPPLIER_ROOT = Path('native-components/app/reverb/android')
 RENDERER_SRC = SUPPLIER_ROOT / 'renderer/src'
 RENDERER = SUPPLIER + 'RendererBridge;'
-CURRENT_METHODS = WINDOW_METHODS | {'nativeOpen': '(Ljava/lang/Object;' + WINDOW_METHODS['nativeOpen'][1:]}
+TEXT_PORT = SUPPLIER + 'TextViewTypography;'
+OPEN_PORT = '(Ljava/lang/Object;' + FRAME * 3 + 'Ljava/lang/ClassLoader;' + TEXT_PORT + ')J'
+CURRENT_METHODS = {k: v for k, v in WINDOW_METHODS.items() if k != 'nativeOpen'} | {'openWithTypography': OPEN_PORT}
 CURRENT_EXPORTS = EXPORTED.copy()
 del CURRENT_EXPORTS[WINDOW]
 CURRENT_EXPORTS[RENDERER] = CURRENT_METHODS
@@ -203,6 +205,8 @@ for old, new in MIGRATED.items():
         methods = {'mountFeedback': methods['mount']}
     elif old == APP + 'BootResumeContentView;':
         methods = {'render': '(' + VIEW + methods['render'][1:]}
+    elif old == TYPOGRAPHY:
+        methods = methods | {'resolve': '(ILjava/lang/String;FFI[I)I'}
     elif old == SWITCH:
         methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J'}
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
@@ -237,10 +241,11 @@ BINDER = TIMESTAMP[:-1] + '$Binder;'
 INTEGER = 'Ljava/lang/Integer;'
 TIMESTAMP_ARGS = FRAME + STRING + 'IZ'
 CURRENT_MANAGED = MANAGED | {
-    TYPOGRAPHY: MANAGED[TYPOGRAPHY] | {'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
+    TEXT_PORT: {'bindRole': '(Landroid/widget/TextView;I)V', 'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
 CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
+del CURRENT_MANAGED[TYPOGRAPHY]
 CURRENT_MANAGED[WHEEL_BRIDGE] = {'draw': WHEEL_DRAW}
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
@@ -460,6 +465,8 @@ def lookup_literals(contract='current'):
     for owner, (_, name, signature) in BRIDGES.items():
         literals.update((owner[1:-1].replace('/', '.'), name, signature))
     if contract == 'current':
+        for name, sig in CURRENT_MANAGED[TEXT_PORT].items():
+            literals.update((name, sig))  # Virtual lookup on supplied object, no FindClass.
         literals.update((ROW_SAMPLER[1:-1].replace('/', '.'), ROW_PORT[1:-1].replace('/', '.'),
                          'deliver', ROW_DELIVER, '(' + ROW_PORT + ')V'))
     return literals
@@ -565,10 +572,34 @@ def check_range_mount_lookup(library):
             'missing or obsolete RangeViewSlots.mount lookup in mount_range')
 
 
+def check_readout_refresh(label, facade):
+    # Private Kotlin label / resource facade may be inlined by R8: check selected
+    # sources, not preserved private names or a synthetic SupplierCaller.
+    def code(source):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source))
+
+    label = label.partition('private class Label(')[2]
+    write = re.search(r'^        fun write\(trim: Boolean, preparing: Boolean\) \{(.*?)^        \}', label, re.M | re.S)
+    label = code(write[1]) if write else ''
+    edge = ('if(!TextUtils.equals(target.text,text)){target.text=text'
+            'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.refreshPlayerTimestamp(target)}')
+    require(edge in label and label.count('.refreshPlayerTimestamp(') == 1, 'missing changed-text Label.write refresh')
+    require('privatestaticfinalTextViewTypographyPORT=newTextViewTypography(R.id.native_text_binding,R.id.native_timestamp_measure);'
+            in code(facade) and 'publicstaticTextViewTypographyport(){returnPORT;}' in code(facade), 'missing immutable typography port')
+    require('publicstaticvoidrefreshPlayerTimestamp(TextViewview){PORT.refreshPlayerTimestamp(view);}'
+            in code(facade), 'missing timestamp refresh facade delegation')
+
+
+def check_port_lookup(source, receiver, name):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    sig = CURRENT_MANAGED[TEXT_PORT][name]
+    require(re.search(r'env\.call_method\s*\(\s*' + re.escape(receiver) + r'\s*,\s*'
+                      + re.escape(f'jni_str!("{name}")') + r'\s*,\s*' + re.escape(f'jni_sig!("{sig}")'),
+                      source), f'missing virtual typography {name}')
+
+
 def check_static_lookups(renderer):
     calls = rust_static_lookups(re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', renderer))
-    require((TYPOGRAPHY[1:-1], 'measureTimestamp', CURRENT_MANAGED[TYPOGRAPHY]['measureTimestamp']) in calls,
-            'missing Rust static lookup measureTimestamp')
     for owner in (SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_DIAL):
         for name, sig in MANAGED[owner].items():
             require((owner[1:-1], name, sig) in calls, f'missing Rust static lookup {owner}.{name}{sig}')
@@ -588,8 +619,8 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
                 for param in params.split(',') if param.strip()]
         require(args[:2] == ['EnvUnowned', 'JClass' if supplier_static(owner, name) else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
         require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
-        if owner == RENDERER and name == 'nativeOpen':
-            require(args[2:] == ['JObject'] * 4 + ['JClassLoader'], 'incompatible Rust nativeOpen arguments')
+        if owner == RENDERER and name == 'openWithTypography':
+            require(args[2:] == ['JObject'] * 4 + ['JClassLoader', 'JObject'], 'incompatible Rust openWithTypography arguments')
             descriptors[name] = CURRENT_METHODS[name].split(')')[0] + ')' + types.get(result, '?')
             continue
         descriptors[name] = '(' + ''.join(types.get(arg, '?') for arg in args[2:]) + ')' + types.get(result, '?')
@@ -616,9 +647,13 @@ def check_route_lookups(source):
 
 def check_window_owner(source):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
-    owners = re.findall(r'\bRendererBridge\.nativeOpen\s*\(\s*([^,]+),', source)
-    require(owners and all(arg.strip() == 'this@NativeReverbWindow' for arg in owners),
-            'nativeOpen must receive the callback window')
+    calls = re.findall(r'\bRendererBridge\.openWithTypography\s*\(([^\n]+?)\.port\(\)\)', source)
+    expected = ('controls,backdrop,fields', 'content,backdrop,fields', 'content,layers,fields',
+                'content,layers,inputLayer', 'content,layers,fields')
+    require([re.sub(r'\s+', '', args) for args in calls] ==
+            ['this@NativeReverbWindow,' + triple + ',activity.classLoader,ReverbAndroidTypography' for triple in expected]
+            and len(re.findall(r'\bRendererBridge\.openWithTypography\b', source)) == len(expected)
+            and not re.search(r'\bRendererBridge\.nativeOpen\b', source), 'wrong renderer opens or typography port')
     for name in CURRENT_MANAGED[WINDOW]:
         require(re.search(r'@(?:androidx\.annotation\.)?Keep\s+private\s+fun\s+' + name + r'\s*\(', source),
                 f'missing kept window callback {name}')
@@ -686,6 +721,8 @@ def check_supplier_source(source, owner):
         first, *nested = t.split('.')
         path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else
                 owner[1:-1] if first == name else imports.get(first, 'java/lang/' + first))
+        if owner == RENDERER and t == 'TextViewTypography':
+            return TEXT_PORT
         if owner == ENTRY_POLICY and t == 'NativeRouteStack':
             return 'L' + imports.get(t, ROUTE_STACK[1:-1]) + ';'
         return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
@@ -767,6 +804,11 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_route_lookups((app_src.parents[1] / SUPPLIER_ROOT / 'route_policy.c').read_text())
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
+                    label = window.with_name('NativeLibraryTimeReadout.kt')
+                    facade = window.parent / 'nativeui/ReverbAndroidTypography.java'
+                    require(label in inputs, 'missing selected timestamp label')
+                    check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
+                    check_port_lookup((rust_src / 'appearance.rs').read_text(), 'typography', 'bindRole')
                     check_static_lookups(renderer)
                     check_range_mount_lookup((rust_src / 'library.rs').read_text())
                     bridge = (rust_src / 'lib.rs').read_text()
@@ -775,6 +817,9 @@ def check_sources(receipts, variant='release', contract='current'):
                                           CURRENT_EXPORTS[DETAIL_REVEAL])
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
+            require({facade, port} <= selected, 'missing selected timestamp facade/port')
+            check_readout_refresh(label.read_text(), facade.read_text())
             sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
             require(sampler in selected, 'missing selected supplier RecordingRowSampler.java')
             drawable = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (SUPPLIER_MATERIAL[1:-1] + '.java')
@@ -1101,6 +1146,8 @@ def check_dex(blocks, contract='current'):
         for opcode, owner, name, sig in call.findall(body):
             if contract != 'current' and owner != WINDOW:
                 continue
+            if contract == 'current':
+                require(name != 'nativeOpen', f'incompatible obsolete nativeOpen invocation in {descriptor}')
             if contract == 'current' and name in CURRENT_METHODS:
                 require(owner == RENDERER and opcode == 'static' and sig == CURRENT_METHODS[name],
                         f'incompatible {name} invocation in {descriptor}: {opcode} {sig}')
@@ -1177,7 +1224,7 @@ def check_dex(blocks, contract='current'):
                 static = supplier_static(owner, name) or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and ('ABSTRACT' in flags) == (owner == BINDER)
-                        and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
+                        and (owner not in (BINDER, RANGE_VIEW_SLOTS, TEXT_PORT) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
         delivery = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, ' +
@@ -1203,9 +1250,11 @@ def check_dex(blocks, contract='current'):
         require(re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? \{\}, '
                           + re.escape(SUPPLIER + 'ReverbNativeLibraries;.loadCore:()V') + r'(?=\s|$)', initializer),
                 'missing ReverbNativeLibraries.loadCore in HomeRangeMath initializer')
-        callback = method_code(classes[TYPOGRAPHY], TYPOGRAPHY, 'measureTimestamp', managed[TYPOGRAPHY]['measureTimestamp'])
+        callback = method_code(classes[TEXT_PORT], TEXT_PORT, 'measureTimestamp', managed[TEXT_PORT]['measureTimestamp'])
         require(('static', TIMESTAMP, 'measure', exported[TIMESTAMP]['measure']) in control_call.findall(callback),
                 'missing PlayerTimestampMeasure.measure call in measureTimestamp')
+        resolve = ('static', MIGRATED[TYPOGRAPHY], 'resolve', exported[MIGRATED[TYPOGRAPHY]]['resolve'])
+        require(resolve in control_call.findall(classes[TEXT_PORT]), 'missing TextViewTypography.resolve invocation')
         check_wheel_draw(classes)
         check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
@@ -1318,6 +1367,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         if contract == 'current':
             require(MATERIAL[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete ReverbMaterialBinding renderer lookup')
+            require(TYPOGRAPHY[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app typography renderer lookup')
             require(LEGACY_RANGE_SLOTS[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete NativeLibraryRangeSlots renderer lookup')
         for literal in sorted(lookup_literals(contract)):
