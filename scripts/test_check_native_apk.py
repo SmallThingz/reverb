@@ -808,6 +808,28 @@ def check_unshrunk_switch_edges(classes):
                      f'missing pre-R8 {owner}.{method} -> {target}.{name}')
 
 
+def fixture_arguments(signature):
+    # Consume each complete field descriptor; a skipped token changes the Java overload.
+    field = r'\[*(?:[BCDFIJSZ]|L[^.;\[()/\s]+(?:/[^.;\[()/\s]+)*;)'
+    method = re.fullmatch(r'\(((?:' + field + r')*)\)(?:V|' + field + ')', signature)
+    if not method:
+        raise ValueError(f'invalid fixture method descriptor: {signature}')
+    scalars = {'B': '(byte)0', 'C': '(char)0', 'S': '(short)0', 'I': '0', 'J': '0L',
+               'F': '0f', 'D': '0d', 'Z': 'false'}
+    return ', '.join(scalars.get(t, 'null') for t in re.findall(field, method[1]))
+
+
+class FixtureArgumentsTest(unittest.TestCase):
+    def test_all_parameter_forms(self):
+        self.assertEqual(fixture_arguments('(BCSIJFDZ[[C[S[[Ljava/lang/String;Ljava/lang/Object;)[B'),
+                         '(byte)0, (char)0, (short)0, 0, 0L, 0f, 0d, false, null, null, null, null')
+        self.assertEqual(fixture_arguments('()V'), '')
+        self.assertEqual(fixture_arguments('(JJIII[C[BZ[I)I'), '0L, 0L, 0, 0, 0, null, null, false, null')
+        for bad in ('(I?J)V', '(V)V', '([V)V', '(Ljava/lang/String)V', '()I!', '(I)', '()VV'):
+            with self.subTest(signature=bad), self.assertRaises(ValueError):
+                fixture_arguments(bad)
+
+
 def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, supplier=False):
     directory.mkdir()
     sources = {
@@ -937,7 +959,6 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                  'app.smallthingz.nativecomponents.reverb.DetailRevealGeometry.creation(0,1,0,1);']
         calls.extend(pkg + 'EntryPolicy.' + call for call in (
             'orientation(600);', 'launchIntent(null);', 'restoreRoutes(false, null, null);'))
-        defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
             if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
@@ -998,8 +1019,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                     continue  # Actual supplier mark invokes both; no synthetic substitute.
                 if owner == gate.WHEEL_BRIDGE and name == 'project':
                     continue  # Only the production replay calls the private projection.
-                args = re.findall(r'\[*(?:L[^;]+;|[BIJFDZ])', sig[1:sig.index(')')])
-                calls.append(f"{target}.{name}({', '.join(defaults.get(t, 'null') for t in args)});")
+                calls.append(f"{target}.{name}({fixture_arguments(sig)});")
         sources['SupplierCaller.java'] = 'package fixture; class SupplierCaller { void call() {' + '\n'.join(calls) + '} }'
         for annotation in ('Keep', 'Nullable'):
             sources[annotation + '.java'] = 'package androidx.annotation; public @interface ' + annotation + ' {}'
