@@ -67,10 +67,13 @@ internal class NativeLibraryWindowState : AutoCloseable {
     fun replace(head: List<NativeLibrarySlot>, finished: List<NativeLibrarySlot>) {
         // Reference or structural equality admits reuse of immutable caller buffers, not a range decision.
         val sameTail = finishedSlots === finished || finishedSlots == finished
-        if (sameTail && (prefix === head || prefix == head)) return
+        if (sameTail && (prefix === head || (head.isEmpty() && prefix.isEmpty()))) return
         val h = if (prefix === head) null else LibraryWindowWire.slots(head)
         val t = if (sameTail) null else LibraryWindowWire.slots(finished)
         val result = LibraryWindowBridge.publish(owner(), h, t, LibraryWindowWire.noKeys, 0)
+        // Native publication compares a serialized prefix exactly. An equal replacement
+        // must retain the prior Kotlin snapshot, IDs, range, and projection.
+        if (result[0] == receipt[0] && result[1] == receipt[1]) return
         if (!sameTail) { finishedSlots = finished; tailIds = Ids(finished) }
         prefix = head
         slots = NativeLibrarySegments(prefix, finishedSlots)

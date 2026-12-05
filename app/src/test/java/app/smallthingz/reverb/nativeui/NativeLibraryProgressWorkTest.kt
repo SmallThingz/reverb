@@ -16,11 +16,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.annotation.SQLiteMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w400dp-h800dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @LooperMode(LooperMode.Mode.PAUSED)
+@SQLiteMode(SQLiteMode.Mode.LEGACY)
 class NativeLibraryProgressWorkTest {
     private val job = PendingSave("progress-work", "Saving", 1000, 2000, SavePhase.SAVING, 0f)
     private val second = job.copy(id = "progress-work-second", displayName = "Second", startedAtMillis = 999)
