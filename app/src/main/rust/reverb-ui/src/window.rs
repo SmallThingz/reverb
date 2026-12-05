@@ -446,7 +446,14 @@ mod android {
                     let storage_id = item.filter(|_| storage.is_some()).map(|i| i.id.as_str());
                     let path = storage_id == Some("directory");
                     let storage_button = matches!(storage_id, Some("directory.choose" | "directory.default" | "directory.move"));
-                    crate::appearance::style_control(env, &child, theme, if path { "storage-path" } else { kind },
+                    let style = if path {
+                        "storage-path"
+                    } else if self.page.route == "library" && kind == "heading" && item.is_some_and(|i| i.id.ends_with(".trim-heading")) {
+                        "library-trim-heading"
+                    } else {
+                        kind
+                    };
+                    crate::appearance::style_control(env, &child, theme, style,
                         checked, enabled, density, dialog)?;
                     if matches!(kind, "title" | "heading" | "text") {
                         env.call_method(&child, jni_str!("setPaddingRelative"), jni_sig!("(IIII)V"),

@@ -70,6 +70,7 @@ public final class ReverbAndroidTypography {
             case "heading": return Role.TITLE_MEDIUM;
             case "choice": return Role.TITLE_SMALL;
             case "onboarding-footer": return Role.ONBOARDING_FOOTER_LABEL;
+            case "library-trim-heading":
             case "button":
             case "library-recording": return Role.LABEL_LARGE;
             case "text": return Role.BODY_MEDIUM;

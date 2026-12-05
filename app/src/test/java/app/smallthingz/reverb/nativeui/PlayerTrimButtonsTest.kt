@@ -1,6 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -151,6 +154,52 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         assertNull(range.view.trimCardInsetPx)
     }
 
+    private fun assertTrimHeadingRoles(dark: Boolean) {
+        val heading = requireNotNull(content.findViewWithTag<TextView>(actionId("trim-heading")))
+        val ink = activity.getColor(if (dark) android.R.color.system_on_surface_dark else android.R.color.system_on_surface_light)
+        val primary = activity.getColor(if (dark) android.R.color.system_primary_dark else android.R.color.system_primary_light)
+        assertNotEquals("The SDK35 fixture must distinguish the two inks", ink, primary)
+        assertEquals(ink, heading.currentTextColor)
+        assertEquals(14f, heading.textSize, .001f) // mdpi, font scale 1
+        assertEquals(600, heading.typeface.weight)
+        assertEquals(.1f / 14f, heading.letterSpacing, .0001f)
+        assertTrue(heading.isAccessibilityHeading)
+        assertFalse(heading.isClickable)
+
+        val mark = requireNotNull(heading.compoundDrawablesRelative[0])
+        val physicalStart = if (heading.layoutDirection == View.LAYOUT_DIRECTION_RTL) 2 else 0
+        assertSame(mark, heading.compoundDrawables[physicalStart])
+        val width = mark.bounds.width()
+        val height = mark.bounds.height()
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            mark.draw(Canvas(bitmap))
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            val opaque = pixels.filter { Color.alpha(it) == 255 }
+            assertTrue("The mounted mark must actually paint", opaque.isNotEmpty())
+            assertTrue("The scissors use primary even when nearby buttons are disabled", opaque.all { it == primary })
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test fun trimHeadingRetainsDistinctMarkAndLabelRolesAcrossPaletteAndDirection() {
+        startRenderer()
+        openMounted(a)
+        enterTrim()
+        for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+            root.layoutDirection = direction
+            render()
+            for (dark in listOf(false, true, false)) {
+                window.setDark(dark)
+                val heading = requireNotNull(content.findViewWithTag<TextView>(actionId("trim-heading")))
+                assertEquals(direction, heading.layoutDirection)
+                assertTrimHeadingRoles(dark)
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     @Config(qualifiers = "en-w200dp-h800dp-mdpi")
     @Test fun narrowLargeTextKeepsBothActionsReadableAndMirrorsTheirPlacement() {
@@ -243,6 +292,7 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         }
         assertEquals(activity.getString(R.string.trim_saving), button("save").text.toString())
         assertSame(first, InlineTrimWriterShadow.held)
+        assertTrimHeadingRoles(dark = ReflectionHelpers.getField(window, "dark"))
 
         // A real provider failure keeps the trim editable and presents the live Close footer.
         first.fail(IOException("provider could not publish the copy"))

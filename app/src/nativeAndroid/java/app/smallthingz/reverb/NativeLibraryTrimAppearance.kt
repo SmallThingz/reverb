@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import android.graphics.drawable.Drawable
 import android.widget.TextView
 import kotlin.math.roundToInt
+import org.smallthingz.ui.NativeSurfaceMaterial
 
 internal data class NativeLibraryTrimAppearance(
     val sideInsetDp: Float = 14f,
@@ -27,7 +28,7 @@ internal class NativeLibraryTrimHeading {
     private var glyph: Drawable? = null
     private var priorGap = 0
 
-    fun bind(heading: TextView?, appearance: NativeLibraryTrimAppearance) {
+    fun bind(heading: TextView?, appearance: NativeLibraryTrimAppearance, dark: Boolean) {
         if (heading !== view) {
             view?.let { old ->
                 val icons = old.compoundDrawablesRelative
@@ -45,7 +46,7 @@ internal class NativeLibraryTrimHeading {
         val density = title.resources.displayMetrics.density
         val size = (appearance.headingGlyphDp * density).roundToInt().coerceAtLeast(1)
         art.setBounds(0, 0, size, size)
-        art.setTintList(title.textColors)
+        art.setTint(NativeSurfaceMaterial.color(title.context, dark, NativeSurfaceMaterial.FILLED_FILL))
         title.compoundDrawablePadding = (appearance.headingGlyphGapDp * density).roundToInt()
         val icons = title.compoundDrawablesRelative
         title.setCompoundDrawablesRelative(art, icons[1], icons[2], icons[3])

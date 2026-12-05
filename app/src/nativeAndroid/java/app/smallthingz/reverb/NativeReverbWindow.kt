@@ -161,7 +161,7 @@ internal class NativeReverbWindow(
 
     private fun bindTrimGeometry(geometry: IntArray) {
         val heading = items.firstOrNull { it.id.endsWith(".trim-heading") }
-        trimHeading.bind(heading?.let { contentHost?.findViewWithTag<android.widget.TextView>(it.id) }, trimAppearance)
+        trimHeading.bind(heading?.let { contentHost?.findViewWithTag<android.widget.TextView>(it.id) }, trimAppearance, dark)
         if (route != "library") return
         val waveIndex = items.indexOfFirst { it.kind == "library-range" }
         if (waveIndex < 0) return
@@ -843,7 +843,7 @@ internal class NativeReverbWindow(
             rename?.place(visual.items, geometry)
             previewTrim?.place(visual.items, geometry)
             visual.items.firstOrNull { it.id.endsWith(".trim-heading") }?.let {
-                NativeLibraryTrimHeading().bind(content.findViewWithTag<android.widget.TextView>(it.id), trimAppearance)
+                NativeLibraryTrimHeading().bind(content.findViewWithTag<android.widget.TextView>(it.id), trimAppearance, dark)
             }
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
@@ -1809,7 +1809,7 @@ internal class NativeReverbWindow(
         settingsSelectorSlots.clear()
         settingsDurationSlots.clear()
         trimButtons.clear()
-        trimHeading.bind(null, trimAppearance)
+        trimHeading.bind(null, trimAppearance, dark)
         calibrationSlots.clear()
         dropdownSlots.clear()
         catalog.reset()
