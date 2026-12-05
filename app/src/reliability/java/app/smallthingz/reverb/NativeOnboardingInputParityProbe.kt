@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.OnboardingViewport
 import smallthingz.ui.text.view.NativeMergedRowAccessibilityHost
 import smallthingz.ui.text.view.ParagraphView
 import android.app.Application
@@ -414,7 +415,7 @@ private class OnboardingInputRoute(
         // Pinned PagerState uses min(56dp, pageWidth / 2) as its positional threshold. The
         // short flow ends at half that source threshold; it does not guess a universal fraction.
         val shortDistance = nativeParityOnMain(instrumentation) {
-            nativePagerPositionThresholdFraction(pagerBounds().width.roundToInt(), view.resources.displayMetrics.density) / 2f
+            OnboardingViewport.positionThresholdFraction(pagerBounds().width.roundToInt(), view.resources.displayMetrics.density) / 2f
         }
         horizontalDrag(true,shortDistance);check(nativeParityOnMain(instrumentation){fraction()}==0f);checkpoint("short-return0")
         horizontalDrag(true,.30f,cancel=true);checkpoint("cancelled")

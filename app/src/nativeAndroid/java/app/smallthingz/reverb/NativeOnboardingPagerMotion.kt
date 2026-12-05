@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.OnboardingViewport
 import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import kotlin.math.exp
@@ -48,7 +49,7 @@ internal class NativeOnboardingPagerMotion(
             sampledVelocity = if (settled) 0f else
                 ((initialVelocity - 20.0 * b * seconds) * exp(-20.0 * seconds)).toFloat()
         }
-        val bounded = nativePagerCoerceAnimationValue(value, distancePx)
+        val bounded = OnboardingViewport.coerceAnimationValue(value, distancePx)
         val delta = bounded - consumedPx
         val used = try {
             consumeLogicalDelta(delta)
@@ -62,7 +63,7 @@ internal class NativeOnboardingPagerMotion(
     }
 
     private fun finish(consumed: Boolean): Float {
-        val velocity = if (consumed) 0f else sign * nativePagerCoerceAnimationValue(sampledVelocity, initialVelocity)
+        val velocity = if (consumed) 0f else sign * OnboardingViewport.coerceAnimationValue(sampledVelocity, initialVelocity)
         residual = velocity
         return velocity
     }

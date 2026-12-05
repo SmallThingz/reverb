@@ -1042,6 +1042,23 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing JNI export'):
                 gate.check_library(lib, 'arm64-v8a', True)
 
+    def test_motion_jni_checks_real_clock_and_offset_widths(self):
+        root = Path(__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java/app/smallthingz/nativecomponents/reverb'
+        for cls, arg in [('CatalogScrollMotionJni', 'long durationMillis'),
+                         ('OnboardingViewport', 'long offset')]:
+            with self.subTest(cls=cls):
+                owner = gate.SUPPLIER + cls + ';'
+                self.assertIn(owner, gate.library_owners(gate.MOVE_LIB, 'current'))
+                self.assertNotIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+                source = (root / (cls + '.java')).read_text()
+                gate.check_supplier_source(source, owner)
+                # JVM native linkage does not encode arg widths in a short JNI symbol.
+                # The same ELF symbol list must not excuse a stale 32-bit declaration.
+                bad = source.replace(arg, arg.replace('long', 'int'), 1)
+                self.assertNotEqual(source, bad)
+                with self.assertRaisesRegex(ValueError, 'incompatible Java native declarations'):
+                    gate.check_supplier_source(bad, owner)
+
     def test_refresh_core_export_required_only_in_current(self):
         core = gate.library_owners(gate.MOVE_LIB, 'current')
         self.assertIn(gate.REFRESH, core)

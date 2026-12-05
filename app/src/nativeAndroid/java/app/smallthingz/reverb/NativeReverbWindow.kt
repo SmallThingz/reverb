@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ValidatedEditText
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 
@@ -1676,16 +1677,24 @@ internal class NativeReverbWindow(
 
     private fun bindFieldValidation() {
         val layer = fieldsHost ?: return
-        val mounted = mutableSetOf<EditText>()
-        for (item in items) {
+        // Catalog frames normally have no editor. Do not allocate a set just to clear it.
+        var mounted: LinkedHashSet<EditText>? = null
+        val publication = items
+        for (i in publication.indices) {
+            val item = publication[i]
             if (item.kind != "edit") continue
             val editor = layer.findViewWithTag<View>(item.id) as? EditText ?: continue
+            if (mounted == null) mounted = LinkedHashSet()
             mounted.add(editor)
-            NativeFieldValidation.bind(editor, item.label, item.validationError, item.trimBoundaryProgress)
+            ValidatedEditText.bind(editor, item.label, item.validationError, item.trimBoundaryProgress)
         }
-        (validatedEditors - mounted).forEach(NativeFieldValidation::release)
+        if (mounted == null && validatedEditors.isEmpty()) return
+        if (validatedEditors.isNotEmpty()) {
+            // Work on a snapshot: clearing a platform delegate can synchronously notify accessibility.
+            (validatedEditors - mounted.orEmpty()).forEach(ValidatedEditText::release)
+        }
         validatedEditors.clear()
-        validatedEditors.addAll(mounted)
+        if (mounted != null) validatedEditors.addAll(mounted)
     }
 
     private fun snapshotEditors(): Bundle? {
@@ -1842,7 +1851,7 @@ internal class NativeReverbWindow(
         pinnedToolbar.clear()
         actionFocus.clear()
         recordingRows.clear()
-        validatedEditors.forEach(NativeFieldValidation::release)
+        validatedEditors.forEach(ValidatedEditText::release)
         validatedEditors.clear()
         restoreKeyboard = null
         // A confirmation owns a separate window and remains usable above a zero-size caller.

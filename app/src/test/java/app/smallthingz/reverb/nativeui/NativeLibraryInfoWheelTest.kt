@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.OverScroller
 import android.widget.ScrollView
 import android.widget.TextView
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollMotion
 import app.smallthingz.reverb.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers

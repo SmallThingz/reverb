@@ -6,6 +6,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.widget.EditText
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.ValidatedEditText
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,6 +18,31 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class NativeLabeledFieldWindowOwnershipTest {
+    @Test fun foreignDelegateSurvivesValidationReleaseAndWindowChanges() {
+        val activityOwner = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            val activity = activityOwner.get()
+            val root = FrameLayout(activity)
+            activity.setContentView(root)
+            val field = EditText(activity)
+            val foreign = android.view.View.AccessibilityDelegate()
+            field.accessibilityDelegate = foreign
+            ValidatedEditText.bind(field, "Field", null, null)
+            root.addView(field)
+            assertSame(foreign, field.accessibilityDelegate)
+            root.removeView(field)
+            assertSame(foreign, field.accessibilityDelegate)
+            field.accessibilityDelegate = null
+            root.addView(field)
+            assertNotNull(field.accessibilityDelegate)
+            field.accessibilityDelegate = foreign
+            ValidatedEditText.release(field)
+            assertSame(foreign, field.accessibilityDelegate)
+        } finally {
+            activityOwner.pause().stop().destroy()
+        }
+    }
+
     @Test fun retainedFieldReacquiresValidationAcrossRealWindowDetachAndResetsWithoutEditing() {
         val owner = Robolectric.buildActivity(Activity::class.java)
         var primary: Throwable? = null
@@ -43,7 +69,7 @@ class NativeLabeledFieldWindowOwnershipTest {
                 entries.text("name.support", error ?: "Choose a name")
                 val page = entries.page()
                 val item = page.items.single { it.kind == "edit" }
-                NativeFieldValidation.bind(editor, item.label, item.validationError)
+                ValidatedEditText.bind(editor, item.label, item.validationError, null)
                 return page
             }
             present("Name unavailable")
@@ -83,7 +109,7 @@ class NativeLabeledFieldWindowOwnershipTest {
             root.addView(editor)
             node("Recording name", null)
             draftRetained()
-            NativeFieldValidation.release(editor)
+            ValidatedEditText.release(editor)
             node("Native hint", null)
             root.removeView(editor)
             root.addView(editor)

@@ -236,7 +236,13 @@ FILE_EXPORTS = {
     SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
-    SUPPLIER + 'OnboardingViewport;': {'geometry': '(JI)J', 'requestedPosition': '(IFII)F'},
+    SUPPLIER + 'CatalogScrollMotionJni;': {
+        'friction': '(FF)F', 'duration': '(FI)J', 'distance': '(FI)F',
+        'sample': '(FJDF)F', 'edgeVelocity': '(FJF)I'},
+    SUPPLIER + 'OnboardingViewport;': {
+        'geometry': '(JI)J', 'requestedPosition': '(IFII)F', 'positionThresholdFraction': '(IF)F',
+        'snapBounds': '(JIZZZ)J',
+        'snapDistance': '(JIZZFFFFZ)F', 'coerceAnimationValue': '(FF)F', 'beyondBoundsIndices': '(IIZZI)J'},
     ROUTE_STACK: {'restore': '(ZLjava/util/List;)V', 'snapshot': '()Ljava/util/ArrayList;',
                   'navigate': '(' + STRING + ')Z', 'openSavedRecordingLibrary': '()Z', 'back': '()Z'},
     SUPPLIER + 'ShuttlePcmJni;': {'coarsePhaseNative': '([B[BIZIIIIIII)I',

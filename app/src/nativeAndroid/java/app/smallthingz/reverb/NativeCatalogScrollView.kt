@@ -16,6 +16,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ScrollView
 import androidx.core.view.NestedScrollingChildHelper
 import androidx.core.view.ViewCompat
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollMotion
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -33,11 +34,11 @@ internal open class NativeCatalogScrollView @JvmOverloads constructor(
     private var residual = 0f
     private val nested = NestedScrollingChildHelper(this).apply { isNestedScrollingEnabled = true }
     private val parentPixels = IntArray(2)
-    private val motion = NativeCatalogScrollMotion(density, clock, durationScale,
-        beginNestedScroll = { nested.startNestedScroll(ViewCompat.SCROLL_AXIS_VERTICAL, ViewCompat.TYPE_NON_TOUCH) },
-        endNestedScroll = { nested.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH) },
-        consumePhysical = ::dispatchPhysicalScroll,
-        flingAtEdge = ::flingAtEdge)
+    private val motion = NativeCatalogScrollMotion(density, clock::post, clock::remove, { durationScale() },
+        { nested.startNestedScroll(ViewCompat.SCROLL_AXIS_VERTICAL, ViewCompat.TYPE_NON_TOUCH) },
+        { nested.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH) },
+        ::dispatchPhysicalScroll,
+        ::flingAtEdge)
 
     private var interruptingMotion = false
     private var pendingThumbY: Float? = null
