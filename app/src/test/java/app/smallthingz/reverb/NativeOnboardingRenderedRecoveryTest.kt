@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -60,9 +61,12 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.util.ReflectionHelpers
 
 /** Current onboarding and Home owners mounted in the production native window.
  * One Robolectric sandbox owns the real process Finish coordinator through its terminal success;
@@ -579,22 +583,62 @@ class NativeOnboardingRenderedRecoveryTest {
         }
         suspend fun awaitError(marker: String) {
             await("mounted error: $marker") {
-                ShadowDialog.getLatestDialog()?.findViewById<TextView>(R.id.confirm_message)?.let {
-                    it.isShown && it.text.contains(marker) && it.createAccessibilityNodeInfo().isVisibleToUser
-                } == true
+                val dialog = ShadowDialog.getLatestDialog()
+                val text = dialog?.findViewById<TextView>(R.id.confirm_message)
+                if (dialog?.isShowing != true || text == null || !text.isShown || !text.text.contains(marker)) {
+                    return@await false
+                }
+                val node = text.createAccessibilityNodeInfo()
+                try { node.isVisibleToUser } finally { node.recycle() }
             }
             val dialog = checkNotNull(ShadowDialog.getLatestDialog())
             val text = checkNotNull(dialog.findViewById<TextView>(R.id.confirm_message))
-            val event = AppFeedbackCenter.events.value.single { it.message.contains(marker) }
-            assertEquals(event.message, text.createAccessibilityNodeInfo().text.toString())
-            assertEquals(FeedbackTone.ERROR, event.tone)
-            val ok = descendants(checkNotNull(dialog.window).decorView).filterIsInstance<TextView>().single {
-                it.text == activity.getString(android.R.string.ok) && it.isClickable
+            val events = AppFeedbackCenter.events.value.filter { it.message.contains(marker) }
+            assertEquals("$marker queued error count", 1, events.size)
+            val event = events.single()
+            assertEquals(marker, FeedbackTone.ERROR, event.tone)
+            val messageNode = text.createAccessibilityNodeInfo()
+            try {
+                assertEquals(marker, event.message, text.text.toString())
+                assertEquals(marker, event.message, messageNode.text.toString())
+                assertTrue(marker, messageNode.isVisibleToUser)
+            } finally { messageNode.recycle() }
+
+            val footer = requireNotNull(dialog.findViewById<ViewGroup>(R.id.confirm_actions)) { "$marker action footer" }
+            assertEquals("$marker confirmation action count", 1, footer.childCount)
+            val ok = requireNotNull(footer.getChildAt(0) as? Button) { "$marker confirmation action" }
+            val label = activity.getString(android.R.string.ok)
+            assertEquals(marker, label, ok.text.toString())
+            val decor = checkNotNull(dialog.window).decorView
+            await("$marker attached and measured OK") {
+                dialog.isShowing && ok.isAttachedToWindow && ok.isShown && ok.width > 0 && ok.height > 0
             }
-            assertTrue(ok.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-            await("acknowledged dialog retired") {
+            assertSame(marker, decor, ok.rootView)
+            // The mounted sheet enables its actions when its own window receives focus.
+            if (!decor.hasWindowFocus()) {
+                val root = ReflectionHelpers.callInstanceMethod<Any>(decor, "getViewRootImpl")
+                Shadow.extract<ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+            }
+            ok.requestRectangleOnScreen(Rect(0, 0, ok.width, ok.height), true)
+            await("$marker focused, enabled and visible OK") {
+                dialog.isShowing && ok.hasWindowFocus() && ok.isEnabled && ok.isClickable && ok.getGlobalVisibleRect(Rect())
+            }
+            val matching = descendants(decor).filterIsInstance<TextView>().filter {
+                it.isClickable && it.text.toString() == label
+            }.toList()
+            assertEquals("$marker clickable OK count in dialog", 1, matching.size)
+            assertSame(marker, ok, matching.single())
+            val actionNode = ok.createAccessibilityNodeInfo()
+            try {
+                assertEquals(marker, label, actionNode.text.toString())
+                assertTrue(marker, actionNode.isVisibleToUser && actionNode.isEnabled && actionNode.isClickable)
+                assertTrue(marker, AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in actionNode.actionList)
+            } finally { actionNode.recycle() }
+            assertTrue(marker, ok.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            await("acknowledged dialog retired: $marker") {
                 !dialog.isShowing && AppFeedbackCenter.events.value.none { it.id == event.id }
             }
+            if (!activity.window.decorView.hasWindowFocus()) controller.windowFocusChanged(true)
         }
         suspend fun await(message: String, ready: () -> Boolean) {
             try { withTimeout(10_000) { while (!ready()) frame() } }

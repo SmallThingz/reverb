@@ -18,6 +18,7 @@ internal interface NativeOnboardingBackOwner {
 }
 
 internal interface NativeOnboardingBackViewport {
+    fun prepareBack(source: Int): Boolean
     fun showBackPhase(phase: NativeOnboardingBackPhase, progress: Float): Boolean
     fun endBackPhase(phase: NativeOnboardingBackPhase, page: Int)
 }
@@ -46,6 +47,9 @@ internal class NativeOnboardingBack(
         // Sample the settled source before either owner can cancel an ordinary page animation.
         val source = screen.backSource()?.takeIf { it > 0 } ?: return false
         val viewport = mounted() ?: return false
+        val ready = viewport.prepareBack(source)
+        if (active != null || ending) return true
+        if (!ready || mounted() !== viewport || screen.backSource() != source) return false
         val gesture = Gesture(NativeOnboardingBackPhase(source, source - 1, edge), viewport)
         active = gesture
         if (screen.beginBackPhase(gesture.phase)) {

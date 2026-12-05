@@ -50,6 +50,8 @@ class NativeOnboardingBackTest {
     }
 
     private class Viewport : NativeOnboardingBackViewport {
+        var ready = true
+        override fun prepareBack(source: Int) = ready
         var accepts = true
         val frames = mutableListOf<Pair<NativeOnboardingBackPhase, Float>>()
         val ends = mutableListOf<Pair<NativeOnboardingBackPhase, Int>>()
@@ -235,6 +237,79 @@ class NativeOnboardingBackTest {
         assertEquals(false, screen.results.single().second)
         assertEquals(2, screen.step)
         assertEquals(2, viewport.ends.single().second)
+    }
+
+    @Test fun synchronousBodyReplacementAndRetirementKeepTheLatestFooterAndCloseAfterPaint() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        fun page(title: String) = NativePage(title, emptyList())
+        val initial = NativeOnboardingPagerModel(List(3) { page("Initial $it") },
+            listOf(NativeItem("initial", "Initial")), 1, 0f, 1, null, false, true,
+            listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
+        val latest = initial.copy(pages = List(3) { page("Latest $it") }, footer = listOf(NativeItem("latest", "Latest")))
+        var nextHandle = 0L
+        val painting = mutableSetOf<Long>()
+        val closed = mutableSetOf<Long>()
+        val painted = mutableListOf<String>()
+        lateinit var host: NativeOnboardingPagerHost
+        host = NativeOnboardingPagerHost(activity, isCurrentMount = { it === host },
+            open = { _, _, _ -> ++nextHandle },
+            paint = { handle, body, _, height, _, _ ->
+                assertTrue(painting.add(handle))
+                try {
+                    painted += body.title
+                    when (body.title) {
+                        "replace last" -> host.bind(latest)
+                        "retire first" -> host.retire()
+                    }
+                    intArrayOf(height)
+                } finally {
+                    painting.remove(handle)
+                }
+            }, closeScene = { handle ->
+                assertFalse("A borrowed scene cannot close from its own paint", handle in painting)
+                assertTrue("Each scene closes exactly once", closed.add(handle))
+            }, action = { _, _ -> })
+        fun place() {
+            fun exact(px: Int) = View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY)
+            host.measure(exact(400), exact(500))
+            host.layout(0, 0, 400, 500)
+        }
+        try {
+            activity.setContentView(host)
+            host.bind(initial)
+            place()
+            host.bind(initial.copy(pages = initial.pages.take(2) + page("replace last"),
+                footer = listOf(NativeItem("stale", "Stale"))))
+            assertNotNull(host.findViewWithTag<View>("latest"))
+            assertNull(host.findViewWithTag<View>("stale"))
+            host.requestLayout()
+            host.pager.getChildAt(2).requestLayout()
+            place()
+            assertTrue("Latest body must finish placement", "Latest 2" in painted)
+            painted.clear()
+            host.bind(initial.copy(pages = listOf(page("retire first"), page("unused"), page("unused")),
+                footer = listOf(NativeItem("retired", "Retired"))))
+            assertEquals(listOf("retire first"), painted)
+            assertNull(host.findViewWithTag<View>("retired"))
+            assertEquals(setOf(1L, 2L, 3L), closed)
+        } finally {
+            host.retire()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun unplacedBodiesLeaveLogicalBackAvailableBeforeAnyPhaseIsClaimed() = with(Scene()) {
+        viewport.ready = false
+        assertFalse(back.start(event(.4f)))
+        assertFalse(back.pressed())
+        assertNull(screen.phase)
+        assertTrue(screen.results.isEmpty())
+        assertTrue(viewport.frames.isEmpty())
+        viewport.ready = true
+        assertTrue(back.start(event(.4f)))
+        assertEquals(requireNotNull(screen.phase) to .4f, viewport.frames.single())
+        back.cancel()
     }
 
     @Test fun firstPageYieldsSystemBackAndHardwareInvocationTakesOnlyOnePage() = with(Scene()) {
