@@ -67,6 +67,8 @@ pub(crate) struct TrimGeometry {
     pub inset: i32,
     pub wave_height: i32,
     pub control_gap: i32,
+    pub heading_height: i32,
+    pub heading_gap: i32,
 }
 
 impl TrimGeometry {

@@ -239,10 +239,10 @@ mod android {
                     let array = env.call_method(self.callbacks.owner.as_obj(), jni_str!("libraryTrimMetrics"),
                         jni_sig!("()[I"), &[])?.l()?;
                     let array = env.cast_local::<jni::objects::JIntArray>(array)?;
-                    let mut values = [0; 3];
+                    let mut values = [0; 5];
                     env.get_int_array_region(&array, 0, &mut values)?;
-                    let [inset, wave_height, control_gap] = values;
-                    Some(crate::library::TrimGeometry { inset, wave_height, control_gap })
+                    let [inset, wave_height, control_gap, heading_height, heading_gap] = values;
+                    Some(crate::library::TrimGeometry { inset, wave_height, control_gap, heading_height, heading_gap })
                 } else { None };
                 catalog.layout(&self.page, &mut scene, trim, |kind, width| {
                     let class = match kind {

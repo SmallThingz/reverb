@@ -130,6 +130,26 @@ impl Catalog {
                 let heading = children.iter().position(|&i| page.items[i].id.ends_with(".trim-heading"));
                 if let Some(heading) = heading {
                     let wave = children.iter().position(|&i| page.items[i].kind == "library-range");
+                    // The physical heading height and gap belong only to this exact
+                    // title/timestamp/wave group. Footer availability does not size the heading.
+                    let title = &page.items[children[heading]];
+                    let has_interval = children.get(heading + 1).is_some_and(|&next| {
+                        let stamp = &page.items[next];
+                        stamp.kind == "text" && stamp.id.strip_suffix(".interval") == Some(title.id.as_str())
+                    });
+                    if title.kind == "heading" && has_interval && wave == Some(heading + 2) {
+                        if trim.heading_height >= 0 {
+                            rects[heading].bottom = rects[heading].top + trim.heading_height;
+                        }
+                        rects[heading + 1] = rects[heading];
+                        let next = heading + 2;
+                        let shift = rects[heading].bottom + trim.heading_gap - rects[next].top;
+                        for rect in &mut rects[next..] {
+                            rect.top += shift;
+                            rect.bottom += shift;
+                        }
+                        delta += shift;
+                    }
                     let footer = |suffix: &str| children.iter().position(|&i|
                         page.items[i].kind == "library-trim-button" && page.items[i].id.ends_with(suffix));
                     if let (Some(wave), Some(cancel), Some(save)) = (wave, footer(".cancel"), footer(".save")) {
@@ -138,13 +158,7 @@ impl Catalog {
                         let inset = trim.inset_for(width);
                         rects[heading].left += inset;
                         rects[heading].right -= inset;
-                        if let Some(&next) = children.get(heading + 1) {
-                            let interval = &page.items[next];
-                            if interval.kind == "text" && interval.id.strip_suffix(".interval")
-                                == Some(page.items[children[heading]].id.as_str()) {
-                                rects[heading + 1] = rects[heading];
-                            }
-                        }
+                        if has_interval { rects[heading + 1] = rects[heading]; }
                         let parts = measure(MeasuredParts::TrimFooter, width - 2 * inset)?;
                         if parts.0 == 0 || parts.0 == i32::MIN || parts.1 <= 0 {
                             return Err(WindowError::Invalid("Unmeasured trim actions"));

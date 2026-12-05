@@ -143,6 +143,8 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
             assertEquals(if (appearance === alternate) 6 else 2, bounds(time).top - wave.bottom)
             val heading = requireNotNull(content.findViewWithTag<TextView>(actionId("trim-heading")))
             assertEquals(activity.getString(R.string.trim_recording), heading.text.toString())
+            val stamp = requireNotNull(content.findViewWithTag<TextView>(actionId("trim-heading") + ".interval"))
+            assertEquals(5, wave.top - maxOf(bounds(heading).bottom, bounds(stamp).bottom))
             val glyph = requireNotNull(heading.compoundDrawablesRelative.first())
             assertEquals(if (appearance === alternate) 22 else 17, glyph.bounds.width())
             assertEquals(if (appearance === alternate) 10 else 7, heading.compoundDrawablePadding)
@@ -199,6 +201,83 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
                 assertTrimHeadingRoles(dark)
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @Config(qualifiers = "en-w200dp-h800dp-mdpi")
+    @Test fun measuredTrimHeadingReflowsWaveAndNextRecordingWithOnePhysicalGap() {
+        val res = activity.resources
+        val original = Configuration(res.configuration)
+        try {
+            res.updateConfiguration(Configuration(original).apply { fontScale = 2f }, res.displayMetrics)
+            startRenderer()
+            val first = library.page().items.first { it.kind == "library-recording" }
+            val range = openMounted(listOf(a, b).single { it.displayName == first.label })
+            enterTrim()
+            val titleId = actionId("trim-heading")
+            val title = requireNotNull(content.findViewWithTag<TextView>(titleId))
+            val stamp = requireNotNull(content.findViewWithTag<TextView>("$titleId.interval"))
+            val parent = range.view.parent
+            val catalog = ReflectionHelpers.getField<NativeLibraryWindowHost>(window, "catalog")
+            val model = requireNotNull(library.page().libraryWindow)
+            val nextId = model.slots[model.itemRows.getValue(range.id) + 1].id
+            val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            for (dir in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+                root.layoutDirection = dir
+                var previousExtent = 0
+                var previousWave = 0
+                var previousNext = 0
+                for (style in listOf(NativeLibraryTrimAppearance(),
+                    NativeLibraryTrimAppearance(headingGlyphDp = 76f, headingBottomGapDp = 11f),
+                    NativeLibraryTrimAppearance(headingGlyphDp = 220f, headingBottomGapDp = 17f),
+                    NativeLibraryTrimAppearance())) {
+                    window.trimAppearance = style
+                    render()
+                    assertSame(title, content.findViewWithTag<TextView>(titleId))
+                    assertSame(stamp, content.findViewWithTag<TextView>("$titleId.interval"))
+                    assertSame(parent, range.view.parent)
+                    assertSame(range.view, fields.findViewWithTag<NativeLibraryRangeView>(range.id))
+                    val width = range.view.width
+                    fun paragraph(sourceLabel: TextView, kind: String, available: Int): TextView =
+                        TextView(activity).apply {
+                            layoutDirection = dir
+                            text = sourceLabel.text.toString()
+                            ReverbAndroidTypography.bind(this, kind)
+                            measure(View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST), unspecified)
+                        }
+                    // The released three-child row measures the icon, plain title, then timestamp.
+                    val glyph = style.headingGlyphDp.toInt() // mdpi, independent of the enlarged font
+                    val available = (width - minOf(width, glyph) - style.headingGlyphGapDp.toInt()).coerceAtLeast(0)
+                    val mark = requireNotNull(title.compoundDrawablesRelative[0]).bounds
+                    assertEquals(minOf(width, glyph), mark.width())
+                    assertEquals(glyph, mark.height())
+                    val bareTitle = paragraph(title, "library-trim-heading", available)
+                    val bareStamp = paragraph(stamp, "library-trim-interval", available - bareTitle.measuredWidth)
+                    if (glyph == 76) assertTrue("Narrow enlarged title must wrap", bareTitle.lineCount > 1)
+                    val natural = maxOf(glyph, bareTitle.measuredHeight, bareStamp.measuredHeight)
+                    val gap = style.headingBottomGapDp.toInt()
+                    val t = bounds(title)
+                    val s = bounds(stamp)
+                    val wave = bounds(range.view)
+                    assertEquals(maxOf(glyph, bareTitle.measuredHeight), t.height())
+                    assertEquals(bareStamp.measuredHeight, s.height())
+                    assertEquals(bareStamp.measuredWidth, s.width())
+                    assertEquals(if (dir == View.LAYOUT_DIRECTION_RTL) wave.left else wave.right,
+                        if (dir == View.LAYOUT_DIRECTION_RTL) s.left else s.right)
+                    assertEquals(natural + gap, wave.top - minOf(t.top, s.top))
+                    val next = requireNotNull(catalog.revealY(nextId))
+                    if (previousExtent != 0) {
+                        val delta = natural + gap - previousExtent
+                        assertNotEquals(0, delta)
+                        assertEquals(delta, range.view.top - previousWave)
+                        assertEquals(delta, next - previousNext)
+                    }
+                    previousExtent = natural + gap
+                    previousWave = range.view.top
+                    previousNext = next
+                }
+            }
+        } finally { res.updateConfiguration(original, res.displayMetrics) }
     }
 
     @Test fun selectedIntervalFollowsAcceptedBoundsAtTheTrailingEdgeUntilTrimCloses() {

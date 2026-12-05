@@ -149,6 +149,7 @@ internal class NativeReverbWindow(
     private val tileRows = NativeSettingsTileRows(::dispatch)
     private val trimButtons = NativeLibraryTrimButtons(::dispatch)
     private val trimHeading = NativeLibraryTrimHeading()
+    private var measuringTrimHeading = trimHeading
     internal var trimAppearance = NativeLibraryTrimAppearance()
         set(value) {
             checkMain()
@@ -157,7 +158,7 @@ internal class NativeReverbWindow(
             if (route == "library" && items.any { it.id.endsWith(".trim-heading") }) render(true)
         }
 
-    @Keep private fun libraryTrimMetrics() = trimAppearance.metrics(host.resources.displayMetrics.density)
+    @Keep private fun libraryTrimMetrics() = trimAppearance.metrics(host.resources.displayMetrics.density, measuringTrimHeading.measuredHeight)
 
     private fun bindTrimGeometry(geometry: IntArray) {
         val heading = items.firstOrNull { it.id.endsWith(".trim-heading") }
@@ -165,8 +166,6 @@ internal class NativeReverbWindow(
             trimHeading.bind(null, trimAppearance, dark)
             return
         }
-        trimHeading.place(checkNotNull(contentHost), items, geometry, trimAppearance, dark,
-            host.layoutDirection == View.LAYOUT_DIRECTION_RTL)
         val waveIndex = items.indexOfFirst { it.kind == "library-range" }
         if (waveIndex < 0) return
         val wave = fieldsHost?.findViewWithTag<NativeLibraryRangeView>(items[waveIndex].id) ?: return
@@ -825,10 +824,13 @@ internal class NativeReverbWindow(
         ReverbAndroidRuntime.ensureLoaded()
         val temporary = nativeOpen(content, layers, fields, activity.classLoader)
         val previewTrim = if (route == "library") NativeLibraryTrimButtons(null) else null
+        val previewHeading = if (previewTrim != null) NativeLibraryTrimHeading() else null
+        val previousHeading = measuringTrimHeading
         val wasUpdating = updating
         updating = true
         drawingPreview = true
         try {
+            if (previewHeading != null) measuringTrimHeading = previewHeading
             previewSelectors?.prepare(fields, visual.items, dark, interactive = false)
             val previewCatalog = NativeLibraryWindowHost().apply { publish(page.libraryWindow) }
             previewTrim?.prepare(fields, visual.items, dark, true)
@@ -842,12 +844,12 @@ internal class NativeReverbWindow(
                 host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
             var geometry = presentPreview(previewCatalog.packet(encodePage(route, visual), visual.items))
             if (route == "incidents") geometry = fitIncidentDetails(visual.items, content, geometry) { presentPreview(null) }
+            if (previewHeading != null) geometry = previewHeading.place(content, visual.items, geometry,
+                trimAppearance, dark, layers.layoutDirection == View.LAYOUT_DIRECTION_RTL, previewCatalog.model) { presentPreview(null) }
             previewSelectors?.place(visual.items, geometry)
             settingsPreview?.place(visual.items, geometry, dark, if (useLiveExpansion) compressionExpansion.alpha else 1f)
             rename?.place(visual.items, geometry)
             previewTrim?.place(visual.items, geometry)
-            if (route == "library") NativeLibraryTrimHeading().place(content, visual.items, geometry,
-                trimAppearance, dark, layers.layoutDirection == View.LAYOUT_DIRECTION_RTL)
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             layers.layout(0, 0, width, height)
@@ -867,6 +869,7 @@ internal class NativeReverbWindow(
                 } finally { endRecording() }
             }
         } finally {
+            measuringTrimHeading = previousHeading
             try { nativeClose(temporary) } finally {
                 drawingPreview = false
                 updating = wasUpdating
@@ -1216,7 +1219,10 @@ internal class NativeReverbWindow(
                         catalog.packet(checkNotNull(currentPacket()), items)
                     else -> null
                 }
-                presentScene(payload)
+                val packet = presentScene(payload)
+                if (route == "library") trimHeading.place(checkNotNull(contentHost), placedItems, packet,
+                    trimAppearance, dark, rtl, catalog.model) { presentScene(null) }
+                else packet
             } catch (failure: Throwable) {
                 catalog.invalidateSubmission()
                 progressPacketPending = true
