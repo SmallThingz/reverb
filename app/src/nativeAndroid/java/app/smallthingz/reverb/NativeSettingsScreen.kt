@@ -380,7 +380,8 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
             text("storage.title", activity.getString(R.string.storage_settings_title), heading = true)
             storageDirectory(activity, o.exportPathText, value.exportDirectoryUri != null, editable,
                 canMove = o.canMove && !o.settingsCommitBlocked,
-                onDefault = { o.useDefaultDirectory(session) }, onChoose = { o.chooseDirectory(session) },
+                onDefault = { if (o.snapshot.exportDirectoryUri != null) o.useDefaultDirectory(session) },
+                onChoose = { o.chooseDirectory(session) },
                 onMove = { o.moveExistingRecordings(session) })
             if (supportsAllFilesAccess()) button("access.files", activity.getString(R.string.all_files_access_settings), if (o.allFilesAllowed) activity.getString(R.string.onboarding_allowed) else activity.getString(R.string.state_off)) {
                 o.reviewAllFilesAccess(session)
@@ -734,7 +735,7 @@ internal fun NativeFormEntries.storageDirectory(
     onDefault: () -> Unit, onChoose: () -> Unit, onMove: () -> Unit,
 ) {
     text("directory", path)
-    if (custom) button("directory.default", context.getString(R.string.default_folder), enabled = editable, click = onDefault)
+    if (custom) button("directory.default", context.getString(R.string.default_folder), click = onDefault)
     button("directory.choose", context.getString(R.string.choose_folder), enabled = editable, click = onChoose)
     button("directory.move", context.getString(R.string.move_recordings), enabled = canMove, click = onMove)
 }

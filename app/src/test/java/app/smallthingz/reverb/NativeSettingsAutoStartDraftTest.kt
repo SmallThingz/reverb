@@ -286,6 +286,54 @@ class NativeSettingsAutoStartDraftTest {
         }
     }
 
+    @Test fun defaultFolderDuringSavePreservesTheSubmittedDirectoryAndTheNewerReset() = runBlocking {
+        Fixture(this).use { f ->
+            f.open()
+            val custom = "content://reverb.settings.fixture/tree/submitted"
+            val key = PrefKey.EXPORT_DIRECTORY_URI.name
+            val picker = f.owner.draft.directoryPicker
+            assertNull(f.owner.state.baseline.exportDirectoryUri)
+            // Seed the draft at the canonical result boundary without launching a provider.
+            assertTrue(picker.beginRequest())
+            f.owner.draft.receiveDirectoryResult(custom)
+            assertEquals(custom, f.owner.snapshot.exportDirectoryUri)
+            assertTrue(picker.beginRequest()) // A later picker response is still outstanding.
+
+            f.holdSettingsCommit(succeeds = true).use { write ->
+                f.clickDone()
+                f.awaitAttemptedValue(write)
+                assertEquals(custom, f.preferences.getString(key, null))
+                assertFalse(f.item("directory.choose").enabled)
+                assertFalse(f.item("directory.move").enabled)
+                val revision = f.owner.state.editRevision
+                assertTrue(f.item("directory.default").enabled)
+                f.screen.action("directory.default", "")
+                assertNull(f.owner.snapshot.exportDirectoryUri)
+                assertEquals(revision + 1, f.owner.state.editRevision)
+                // The same published button can dispatch again before the next frame removes it.
+                f.screen.action("directory.default", "")
+                assertEquals(revision + 1, f.owner.state.editRevision)
+                assertTrue(f.owner.state.persisting)
+                assertFalse(picker.acceptsResult)
+                f.owner.receiveDirectoryResult(android.net.Uri.parse("content://reverb.settings.fixture/tree/late"))
+                assertFalse(f.screen.page().items.any { it.id == "directory.default" })
+                f.screen.action("directory.default", "")
+                assertEquals(revision + 1, f.owner.state.editRevision)
+            }
+            f.awaitSave()
+            assertEquals(0, f.navigations)
+            assertEquals(custom, f.owner.state.baseline.exportDirectoryUri)
+            assertEquals(custom, f.preferences.getString(key, null))
+            assertNull(f.owner.snapshot.exportDirectoryUri)
+            assertTrue(f.owner.state.hasUnsavedChanges)
+
+            f.clickDoneAndAwaitSuccess("the newer default directory")
+            assertNull(f.owner.state.baseline.exportDirectoryUri)
+            assertFalse(f.preferences.contains(key))
+            assertFalse(f.owner.state.hasUnsavedChanges)
+        }
+    }
+
     @Test fun unrelatedEditDuringSaveKeepsThatEditAndAdoptsCommittedAutoStart() = runBlocking {
         Fixture(this).use { f ->
             f.open()
