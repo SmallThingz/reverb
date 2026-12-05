@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -33,7 +34,7 @@ internal data class NativeItem(
     val fineSeek: NativeFineSeekModel? = null,
     val calibrationProgress: Float? = null,
     val calibrationSampleId: Long? = null,
-    val trimBoundaryProgress: NativeTrimBoundaryProgress? = null,
+    val trimBoundaryProgress: TrimAccessibility? = null,
     val saveJobPhase: SavePhase? = null,
     val saveJobStatus: String? = null,
     val settingsDuration: NativeSettingsDurationModel? = null,

@@ -128,6 +128,20 @@ class InlineTrimBoundaryActionTest : InlineLibraryPlaybackFixture() {
         assertEquals(0 to 2000, replacement.start to replacement.end)
     }
 
+    @Test fun trimApplyDoesNotConsumeASeekOnlyDraft() {
+        val editor = prepare(20_000)
+        // A saved "times" bundle can carry a playback key, not a trim endpoint.
+        val times = ReflectionHelpers.getField<MutableMap<String, String>>(library, "timeDrafts")
+        assertTrue(times.isEmpty())
+        times["seek"] = "0:03.500"
+        val before = Triple(editor.start, editor.end, editor.previewPlaying)
+        action("apply")
+        assertEquals(before, Triple(editor.start, editor.end, editor.previewPlaying))
+        assertEquals("0:03.500", library.saveState().getBundle("times")?.getString("seek"))
+        apply("start", "1500")
+        assertEquals(1500, editor.start)
+    }
+
     @Test fun invalidRequestsHaveNoPlaybackOrRangeSideEffects() {
         val editor = prepare(10_000)
         action("play")

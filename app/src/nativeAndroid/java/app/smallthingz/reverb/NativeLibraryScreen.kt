@@ -1,10 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.parseNativeLibraryTimeInput
+import app.smallthingz.nativecomponents.reverb.PlayerTime.parseTrimBoundaryEdit
 
 import android.content.Context
 import android.content.Intent
@@ -119,7 +121,7 @@ internal class NativeLibraryScreen(
     private var renameValidation: String? = null
     private var draft = ""
     private val timeDrafts = mutableMapOf<String, String>()
-    private val boundaryActions = mutableMapOf<String, (Int) -> Boolean>()
+    private val boundaryActions = mutableMapOf<String, TrimAccessibility.Apply>()
     private var infoPresentation: NativeLibraryInfoPresentation? = null
     private var notice = ""
     private var failureSheet: Pair<Long, String>? = null
@@ -882,16 +884,28 @@ internal class NativeLibraryScreen(
         }
     }
 
-    private fun trimDraftValid(editor: NativeLibraryDetail): Boolean {
+    private fun processTrimDraft(editor: NativeLibraryDetail, commit: Boolean = false): Boolean {
         val from = timeDrafts["start"]
         val until = timeDrafts["end"]
-        if (from == null && until == null) return editor.end > editor.start
+        if (from == null && until == null) return !commit && timeDrafts.isEmpty() && editor.end > editor.start
         if (from == null || until == null) {
-            return nativeTrimBoundaryEdit((from ?: until)!!, editor.duration, from != null) != null
+            val start = from != null
+            val millis = parseTrimBoundaryEdit((from ?: until)!!, editor.duration, start)
+            if (millis < 0) return false
+            if (commit) {
+                timeDrafts.clear()
+                editor.boundary(start, millis)
+            }
+        } else {
+            val start = parseNativeLibraryTimeInput(from) ?: return false
+            val end = parseNativeLibraryTimeInput(until) ?: return false
+            if (start < 0 || end > editor.duration || start >= end) return false
+            if (commit) {
+                timeDrafts.clear()
+                editor.interval(start, end)
+            }
         }
-        val start = parseNativeLibraryTimeInput(from) ?: return false
-        val end = parseNativeLibraryTimeInput(until) ?: return false
-        return start >= 0 && end <= editor.duration && start < end
+        return true
     }
 
     private fun trimBoundaryInputAvailable(editor: NativeLibraryDetail) = editor.trimming && editor.prepared &&
@@ -903,18 +917,7 @@ internal class NativeLibraryScreen(
         if (timeDrafts.isEmpty()) return true
         if (editor.trimming) {
             if (!trimBoundaryInputAvailable(editor)) return false
-            if (trimDraftValid(editor)) {
-                val from = timeDrafts["start"]
-                val until = timeDrafts["end"]
-                timeDrafts.clear()
-                if (from != null && until != null)
-                    editor.interval(checkNotNull(parseNativeLibraryTimeInput(from)), checkNotNull(parseNativeLibraryTimeInput(until)))
-                else {
-                    val start = from != null
-                    editor.boundary(start, checkNotNull(nativeTrimBoundaryEdit((from ?: until)!!, editor.duration, start)))
-                }
-                return true
-            }
+            if (processTrimDraft(editor, commit = true)) return true
         } else {
             val position = timeDrafts["seek"]?.let(::parseNativeLibraryTimeInput)
             if (position != null && position in 0..editor.duration) {
@@ -1150,7 +1153,7 @@ internal class NativeLibraryScreen(
         val bindings = NativeLibraryEditors.forPage(selected?.editorRevision, editorOwner, catalogVerified && restore == null,
             range?.let { it.loadingWaveform || (it.trimming && !it.prepared) } == true)
         fun add(id: String, label: String, value: String = "", kind: String = "button", enabled: Boolean = true,
-                editorField: String? = null, trimProgress: NativeTrimBoundaryProgress? = null, run: ((String) -> Unit)? = null) {
+                editorField: String? = null, trimProgress: TrimAccessibility? = null, run: ((String) -> Unit)? = null) {
             val restoreKey = editorField?.let(bindings::key)
             items += NativeItem(id, label, value, kind, enabled, editorRestoreKey = restoreKey,
                 validationError = renameValidation.takeIf { editorField == "rename" }, trimBoundaryProgress = trimProgress)
@@ -1396,7 +1399,7 @@ internal class NativeLibraryScreen(
                         val progress = if (trimming) {
                             val start = key == "start"
                             val apply = boundaryActions.getOrPut(key) {
-                                { at ->
+                                TrimAccessibility.Apply { at ->
                                     if (current() && ready() && trimBoundaryInputAvailable(editor)) {
                                         timeDrafts.remove(key)
                                         editor.boundary(start, at)
@@ -1404,15 +1407,15 @@ internal class NativeLibraryScreen(
                                     } else false
                                 }
                             }
-                            NativeTrimBoundaryProgress(editor.duration, start, millis, apply)
+                            TrimAccessibility(editor.duration, start, millis, apply)
                         } else null
                         add(row.key + "." + key, string(res), timeDrafts[key] ?: nativeLibraryTimeInput(millis), "edit",
                             ready(), editorField = key, trimProgress = progress) { value ->
                             val acceptsEdit = if (trimming) trimBoundaryInputAvailable(editor) else !editor.gestureActive
                             if (current() && ready() && acceptsEdit) {
-                                val wasValid = !trimming || trimDraftValid(editor)
+                                val wasValid = !trimming || processTrimDraft(editor)
                                 timeDrafts[key] = value.take(16)
-                                if (trimming && wasValid != trimDraftValid(editor)) changed()
+                                if (trimming && wasValid != processTrimDraft(editor)) changed()
                             }
                         }
                     }
@@ -1426,7 +1429,7 @@ internal class NativeLibraryScreen(
                             editor.leaveTrim()
                         }
                         button("save", if (trimSave.active != null) R.string.trim_saving else R.string.trim_save_copy,
-                            { ready() && !editor.gestureActive && trimDraftValid(editor) }) {
+                            { ready() && !editor.gestureActive && processTrimDraft(editor) }) {
                             if (applyTimes(editor)) saveTrim(row, editor)
                         }
                     } else {

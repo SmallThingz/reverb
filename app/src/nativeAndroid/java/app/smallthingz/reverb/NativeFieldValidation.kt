@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import android.os.Bundle
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
@@ -12,7 +13,7 @@ import java.util.WeakHashMap
 internal class NativeFieldValidation private constructor(
     private var label: String,
     private var error: String?,
-    progress: NativeTrimBoundaryProgress?,
+    progress: TrimAccessibility?,
 ) : View.AccessibilityDelegate(), View.OnAttachStateChangeListener {
     private var boundary = WeakReference(progress)
 
@@ -43,7 +44,7 @@ internal class NativeFieldValidation private constructor(
     companion object {
         private val owners = WeakHashMap<EditText, NativeFieldValidation>()
 
-        fun bind(editor: EditText, label: String, error: String?, trimBoundaryProgress: NativeTrimBoundaryProgress? = null) {
+        fun bind(editor: EditText, label: String, error: String?, trimBoundaryProgress: TrimAccessibility? = null) {
             val owner = owners[editor]
             if (owner == null) {
                 val binding = NativeFieldValidation(label, error, trimBoundaryProgress)
