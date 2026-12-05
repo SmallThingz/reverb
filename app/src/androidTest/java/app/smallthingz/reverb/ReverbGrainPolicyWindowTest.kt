@@ -184,6 +184,46 @@ class ReverbGrainPolicyWindowTest {
         assertEquals(setOf(fill), materialStrip(plain.background).toSet())
     }
 
+    @Test fun dropdownGrainIsFaceLocalAndRestoresTheCallerCanvasOnFailure() = runOnDeviceMain {
+        val themed = ContextThemeWrapper(context, android.R.style.Theme_Material_Light)
+        val style = ChoiceStyle(themed, android.R.attr.isLightTheme)
+        val sentinel = 0xffd01371.toInt()
+        for (popup in listOf(false, true)) {
+            val face = settingsDropdownRow(themed, style, first = true, last = false, popup = popup)
+            val drawable = face.background
+            val translated = Bitmap.createBitmap(215, 85, Bitmap.Config.ARGB_8888)
+            try {
+                translated.eraseColor(sentinel)
+                drawable.setBounds(11, 9, 203, 73)
+                val canvas = Canvas(translated)
+                val count = canvas.saveCount
+                drawable.draw(canvas)
+                assertEquals(count, canvas.saveCount)
+                assertEquals(sentinel, translated.getPixel(10, 9))
+                assertEquals(sentinel, translated.getPixel(203, 72))
+                val strip = IntArray(128 * 6)
+                translated.getPixels(strip, 0, 128, 11 + 32, 9 + 24, 128, 6)
+                assertArrayEquals(releasedMaterialStrip(style.field, style.grainAlpha), strip)
+                val failure = IllegalStateException("grain paint")
+                var passes = 0
+                val fault = object : Canvas(translated) {
+                    override fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
+                        assertTrue(paint.isAntiAlias && paint.isDither && paint.isFilterBitmap)
+                        if (++passes == 2) {
+                            assertSame(ReverbMaterialBinding.foregroundGrain(face), paint.shader)
+                            throw failure
+                        }
+                        super.drawRect(left, top, right, bottom, paint)
+                    }
+                }
+                val before = fault.saveCount
+                assertSame(failure, runCatching { drawable.draw(fault) }.exceptionOrNull())
+                assertEquals(2, passes)
+                assertEquals(before, fault.saveCount)
+            } finally { translated.recycle() }
+        }
+    }
+
     @Test fun settingsChoicePopupKeepsFieldFillAcrossThemeChanges() = runOnDeviceMain {
         val themed = ContextThemeWrapper(context, android.R.style.Theme_Material_Light)
         val style = ChoiceStyle(themed, android.R.attr.isLightTheme)

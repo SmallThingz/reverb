@@ -5,10 +5,8 @@ import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Context
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
-import android.widget.TextView
 import org.smallthingz.ui.ChoiceRow
 import org.smallthingz.ui.ChoiceStyle
 
@@ -19,17 +17,9 @@ internal data class NativeSettingsDropdownModel(val keys: List<String>, val labe
 internal fun settingsDropdownRow(
     context: Context, style: ChoiceStyle, first: Boolean = false, last: Boolean = false, popup: Boolean = false,
 ): ChoiceRow {
-    fun clipLabels(view: View) {
-        if (view is TextView) {
-            view.maxLines = 1
-            view.ellipsize = null
-        } else if (view is ViewGroup) {
-            for (i in 0 until view.childCount) clipLabels(view.getChildAt(i))
-        }
-    }
     return ChoiceRow(context, style).also { row ->
-        clipLabels(row)
-        row.background = ReverbChoiceSurface(style, ReverbMaterialBinding.foregroundGrain(row), first, last, popup)
+        row.clipLabelsToOneLine()
+        row.surface(first, last, popup, ReverbMaterialBinding.foregroundGrain(row))
     }
 }
 
