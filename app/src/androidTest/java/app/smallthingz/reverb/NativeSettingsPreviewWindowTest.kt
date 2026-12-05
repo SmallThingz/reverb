@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Picture
@@ -116,7 +117,7 @@ class NativeSettingsPreviewWindowTest {
                 calibrationProgress = .375f, calibrationSampleId = 7L) to NativeCalibrationPressButton::class.java,
             NativeItem("choice.rate", "Sample rate", "48 kHz", "settings-dropdown",
                 dropdown = NativeSettingsDropdownModel(listOf("44", "48"), listOf("44.1 kHz", "48 kHz"), 1)) to ChoiceRow::class.java,
-            NativeItem("clearance.fit", "Fit", "8.0", "settings-clearance") to NativeSettingsClearanceDial::class.java,
+            NativeItem("clearance.fit", "Fit", "8.0", "settings-clearance") to ClearanceDial::class.java,
             NativeItem("compression.level.preview-owner", "Compression level", "3", "compression-slider") to
                 NativeCompressionSlider::class.java,
             NativeItem("quick.duration", "Duration", "31", "settings-duration", settingsDuration = wheel) to

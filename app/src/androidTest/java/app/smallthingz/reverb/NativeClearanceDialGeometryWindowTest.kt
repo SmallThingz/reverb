@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -85,7 +86,7 @@ class NativeClearanceDialGeometryWindowTest {
             do {
                 instrumentation.waitForIdleSync()
                 runOnDeviceMain {
-                    ready = host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit")?.let {
+                    ready = host.findViewWithTag<ClearanceDial>("clearance.fit")?.let {
                         it.isLaidOut && it.height > 0 && it.getGlobalVisibleRect(Rect()) && it.hasWindowFocus()
                     } == true
                 }
@@ -93,7 +94,7 @@ class NativeClearanceDialGeometryWindowTest {
             } while (!ready && SystemClock.uptimeMillis() < deadline)
             assertTrue("Mounted $route fit", ready)
             runOnDeviceMain {
-                val dial = host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit")
+                val dial = host.findViewWithTag<ClearanceDial>("clearance.fit")
                 val label = dial.getChildAt(0) as TextView
                 val press = descendants(host).filterIsInstance<TextView>().single { it.text.toString() == "Calibrate" }
                 val after = descendants(host).filterIsInstance<TextView>().single { it.text.toString() == "Following control" }

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
@@ -19,10 +20,10 @@ class NativeOnboardingClearanceDialTest {
     private fun View.setFit(value: Float) = performAccessibilityAction(android.R.id.accessibilityActionSetProgress,
         Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value) })
 
-    private fun OnboardingPagerDeviceFixture.revealDial(): NativeSettingsClearanceDial {
-        fun dial() = views().filterIsInstance<NativeSettingsClearanceDial>().singleOrNull()
+    private fun OnboardingPagerDeviceFixture.revealDial(): ClearanceDial {
+        fun dial() = views().filterIsInstance<ClearanceDial>().singleOrNull()
         await("Active fit dial laid out") { dial()?.let { it.isFocusable && it.width > 0 && it.height > 0 } == true }
-        lateinit var face: NativeSettingsClearanceDial
+        lateinit var face: ClearanceDial
         runOnDeviceMain {
             face = requireNotNull(dial())
             val page = pageScroll()
@@ -175,7 +176,7 @@ class NativeOnboardingClearanceDialTest {
 
     @Test fun audioPageFitsDraftAndRejectsPreviewOffPageAndRetiredActions() =
         withOnboardingPager(1, 360, 540, false) {
-            fun dial() = views().filterIsInstance<NativeSettingsClearanceDial>().singleOrNull()
+            fun dial() = views().filterIsInstance<ClearanceDial>().singleOrNull()
             fun footer(id: String) = requireNotNull(host.findViewWithTag<View>(id))
             fun toggle() = views().filterIsInstance<TextView>().single {
                 it.isClickable && it.text.toString().substringBefore('\n') == activity.getString(R.string.silence_title)

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.content.Context
 import android.view.Gravity
 import android.view.View
@@ -14,7 +15,7 @@ internal interface NativeOnboardingBodySlot : AutoCloseable {
 }
 
 private class OnboardingClearanceSlot(context: Context) : NativeOnboardingBodySlot {
-    override val view = NativeSettingsClearanceDial(context)
+    override val view = ClearanceDial(context, clearanceDialResources)
     override fun bind(item: NativeItem, dark: Boolean, dispatch: ((String) -> Unit)?) {
         view.bind(item, dark, dispatch?.let { accept -> { value -> accept(value.toString()) } })
     }

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.FocusFinder
@@ -86,15 +87,15 @@ class NativeScreenFocusBoundaryTest {
             putBundle("native_onboarding_draft", Bundle().apply { putBoolean("silence", true) })
         }
         withOnboardingPager(2, 360, 540, false, saved = saved) {
-            lateinit var retired: NativeSettingsClearanceDial
+            lateinit var retired: ClearanceDial
             val title = activity.getString(R.string.silence_title)
             await("Audio fit dial is laid out and enabled") {
-                host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit")?.let {
+                host.findViewWithTag<ClearanceDial>("clearance.fit")?.let {
                     it.isFocusable && it.isLaidOut && it.width > 0 && it.height > 0
                 } == true
             }
             runOnDeviceMain {
-                retired = requireNotNull(host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit"))
+                retired = requireNotNull(host.findViewWithTag<ClearanceDial>("clearance.fit"))
                 assertTrue(retired.requestFocusFromTouch())
                 assertSame(retired, activity.window.currentFocus)
                 val toggle = views().filterIsInstance<TextView>().single {

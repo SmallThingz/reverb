@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -8,7 +9,7 @@ import org.smallthingz.ui.ChoiceStyle
 /** A detached Settings plane used only while recording a Picture. No screen owner or popup is installed. */
 internal class NativeSettingsPreviewFaces(private val layer: FrameLayout) {
     private val calibration = NativeSettingsCalibrationSlots { _, _ -> }
-    private var dial: NativeSettingsClearanceDial? = null
+    private var dial: ClearanceDial? = null
     private var compression: NativeCompressionSlider? = null
 
     fun place(items: List<NativeItem>, geometry: IntArray, dark: Boolean, compressionAlpha: Float) {
@@ -35,7 +36,7 @@ internal class NativeSettingsPreviewFaces(private val layer: FrameLayout) {
                     slider.bind(item, dark, null)
                     addView(slider, FrameLayout.LayoutParams(-1, -2))
                 }
-                "settings-clearance" -> NativeSettingsClearanceDial(layer.context).also {
+                "settings-clearance" -> ClearanceDial(layer.context, clearanceDialResources).also {
                     dial = it
                     it.bind(item, dark, null)
                 }

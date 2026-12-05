@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 
 import android.animation.ValueAnimator
@@ -39,7 +40,7 @@ internal class NativeSettingsCalibrationSlots(
 
     private var curve: NativeSettingsCurve? = null
     private var button: NativeCalibrationPressButton? = null
-    private var dial: NativeSettingsClearanceDial? = null
+    private var dial: ClearanceDial? = null
     private var hostInputAllowed = true
 
     fun setDialInputAllowed(allowed: Boolean) {
@@ -57,7 +58,7 @@ internal class NativeSettingsCalibrationSlots(
                 graph
             }
             "settings-clearance" -> {
-                val fit = dial ?: NativeSettingsClearanceDial(layer.context).also { dial = it }
+                val fit = dial ?: ClearanceDial(layer.context, clearanceDialResources).also { dial = it }
                 fit.setHostInputAllowed(hostInputAllowed)
                 fit.bind(item, dark) { value ->
                     if (dial === fit && fit.parent === layer) dispatch(item.id, value.toString())

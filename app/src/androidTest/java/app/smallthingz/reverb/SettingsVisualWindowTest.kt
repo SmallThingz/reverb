@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import app.smallthingz.nativecomponents.reverb.PlayerTime
 import android.content.res.Configuration
 import android.content.Intent
@@ -382,7 +383,7 @@ class SettingsVisualWindowTest {
             val graph = descendants(host).filterIsInstance<NativeSettingsCurve>().single()
             val content = descendants(host).filterIsInstance<ScrollView>().single().getChildAt(0)
             assertEquals(host.bounds(content).top + host.dp(8), host.bounds(graph).top)
-            val field = host.findViewWithTag<NativeSettingsClearanceDial>("clearance.fit")
+            val field = host.findViewWithTag<ClearanceDial>("clearance.fit")
             assertTrue(host.bounds(graph).bottom < host.bounds(field).top)
             assertEquals(host.dp(recipe.clearanceWidthDp), field.width)
             assertEquals(field.width, field.measuredWidth)

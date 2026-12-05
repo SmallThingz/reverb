@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -40,7 +41,7 @@ class NativeSettingsClearanceDialTest {
     @Test fun tangentDragRetainsFractionAcrossPublicationAndRevokesOnCancelOrRemoval() = withNativeDropdownDevice {
         openFit()
         runOnDeviceMain {
-            val face = anchor("clearance.fit") as NativeSettingsClearanceDial
+            val face = anchor("clearance.fit") as ClearanceDial
             assertNull(surface.findViewWithTag<View>("clearance"))
             assertEquals(6f, face.createAccessibilityNodeInfo().rangeInfo.current, 0f)
             val density = face.resources.displayMetrics.density
@@ -87,7 +88,7 @@ class NativeSettingsClearanceDialTest {
     @Test fun replacedDraftAtSameClearanceRevokesHeldPointerButOwnEditsRetainIt() = withNativeDropdownDevice {
         openFit()
         runOnDeviceMain {
-            val dial = anchor("clearance.fit") as NativeSettingsClearanceDial
+            val dial = anchor("clearance.fit") as ClearanceDial
             val x = dial.width / 3f
             val y = dial.height / 2f
             val down = SystemClock.uptimeMillis()
@@ -127,7 +128,7 @@ class NativeSettingsClearanceDialTest {
         openFit()
         runOnDeviceMain {
             surface.layoutDirection = View.LAYOUT_DIRECTION_RTL
-            val face = anchor("clearance.fit") as NativeSettingsClearanceDial
+            val face = anchor("clearance.fit") as ClearanceDial
             val info = face.createAccessibilityNodeInfo()
             assertEquals(SeekBar::class.java.name, info.className)
             assertEquals(SILENCE_MIN_CLEARANCE_DB, info.rangeInfo.min, 0f)

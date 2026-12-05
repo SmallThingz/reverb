@@ -10,11 +10,13 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import app.smallthingz.nativecomponents.reverb.RendererBridge
+import app.smallthingz.nativecomponents.reverb.ReverbWindowBindings
 import app.smallthingz.nativecomponents.reverb.SwitchBinding
 import app.smallthingz.nativecomponents.reverb.TextViewTypography
 import app.smallthingz.nativecomponents.reverb.TypographyJni
 import app.smallthingz.reverb.ReverbAndroidRuntime
 import app.smallthingz.reverb.R
+import app.smallthingz.reverb.clearanceDialResources
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
@@ -143,17 +145,24 @@ class ReverbTextStyleTest {
         assertNull(a.getTag(timestamp))
         assertNotNull(b.getTag(timestamp))
         assertNull(b.getTag(binding))
-        val frame = FrameLayout(context)
-        val rejected = assertThrows(RuntimeException::class.java) {
-            RendererBridge.openWithSwitchBinding(Any(), frame, frame, frame, javaClass.classLoader, null,
-                SwitchBinding(R.string.switch_role, R.string.state_on, R.string.state_off))
+        val switches = SwitchBinding(R.string.switch_role, R.string.state_on, R.string.state_off)
+        val missingTypography = assertThrows(NullPointerException::class.java) {
+            ReverbWindowBindings(null, switches, clearanceDialResources)
         }
-        assertTrue(rejected.message.orEmpty().contains("configured typography port is required"))
-        assertEquals(0, frame.childCount)
-        val missingSwitch = assertThrows(RuntimeException::class.java) {
-            RendererBridge.openWithSwitchBinding(Any(), frame, frame, frame, javaClass.classLoader, first, null)
+        assertTrue(missingTypography.message.orEmpty().contains("configured typography port is required"))
+        val missingSwitch = assertThrows(NullPointerException::class.java) {
+            ReverbWindowBindings(first, null, clearanceDialResources)
         }
         assertTrue(missingSwitch.message.orEmpty().contains("configured switch binding is required"))
+        val missingClearance = assertThrows(NullPointerException::class.java) {
+            ReverbWindowBindings(first, switches, null)
+        }
+        assertTrue(missingClearance.message.orEmpty().contains("Configured clearance resources are required"))
+        val frame = FrameLayout(context)
+        val rejected = assertThrows(RuntimeException::class.java) {
+            RendererBridge.openConfigured(Any(), frame, frame, frame, javaClass.classLoader, null)
+        }
+        assertTrue(rejected.message.orEmpty().contains("Configured window bindings are required"))
         assertEquals(0, frame.childCount)
     }
 

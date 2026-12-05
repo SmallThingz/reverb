@@ -185,6 +185,8 @@ def other_classes():
                   .replace('invoke-direct', 'invoke-static/range') for m in ('addAction', 'layoutActions'))))
     blocks.append(dex_class('Lfixture/SwitchLeaf;', ''.join(call(native, m, gate.CURRENT_EXPORTS[native][m])
                   .replace('invoke-direct', 'invoke-static/range') for m in ('advance', 'bindActive'))))
+    blocks.append(dex_class(gate.WINDOW_PORT, '  Instance fields   -\n' + ''.join(
+        method(name, sig, 'PRIVATE FINAL') for name, sig in gate.WINDOW_PORT_FIELDS.items()) + '  Direct methods    -\n'))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
@@ -241,7 +243,7 @@ def other_classes():
                       '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
                       '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
         blocks.append(dex_class(owner, interface + natives + ('' if owner == gate.WHEEL_BRIDGE else managed(owner)) + loader, parent))
-    for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'NativeSettingsClearanceDial'),
+    for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'FixtureClearanceCaller'),
                           (gate.COMPRESSION_SLIDER, 'NativeCompressionSlider')):
         owner = gate.MIGRATED[owner]
         calls = ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-static')
@@ -908,13 +910,17 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                 public native int deliver(android.view.View view,int op,long a,long b,long c); }"""
 
         # Current builds compile the drawable from the supplier Java source set below.
+        # Pure Java ABI fixture, not the production Kotlin dial or bootstrap.
+        src = src.replace('class NativeSettingsClearanceDial {', 'class FixtureClearanceCaller {')
+        sources['ClearanceDialResources.java'] = ('package ' + pkg.rstrip('.') + '; '
+            + 'public final class ClearanceDialResources { public int maximumLabelHeight(android.widget.FrameLayout host,int width,boolean rtl){return width;} }')
         src = re.sub(r'^class NativeConfirmation(?:Dialog|Window)\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbSwitchMark\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
-        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openWithSwitchBinding(w,f,f,f,getClassLoader(),'
-                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding())')
+        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openConfigured(w,f,f,f,getClassLoader(),new ' + pkg + 'ReverbWindowBindings('
+                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding(),new ' + pkg + 'ClearanceDialResources()))')
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
@@ -1384,9 +1390,9 @@ class NativeFineSeekPuck {
                 self.assertNotEqual(wrong, good[caller_owner])
                 with self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
                     gate.check_dex((good | {caller_owner: wrong}).items())
-            dial_caller = gate.APP + 'NativeSettingsClearanceDial;'
+            dial_caller = gate.APP + 'FixtureClearanceCaller;'
             before_dial = {owner: body for owner, body in good.items() if owner not in (gate.MIGRATED[gate.CLEARANCE_DIAL], dial_caller)}
-            gate.check_dex({k: v for k, v in before_height.items() if k not in (gate.CLEARANCE_DIAL, dial_caller)}.items(), gate.INCIDENT_CAPTURE)
+            gate.check_dex({k: v for k, v in before_height.items() if k not in (gate.CLEARANCE_DIAL, gate.SETTINGS_DIAL)}.items(), gate.INCIDENT_CAPTURE)
             with self.assertRaisesRegex(ValueError, 'NativeClearanceDialRust'):
                 gate.check_dex(before_dial.items())
             for owner, mount, operations in (
@@ -1437,7 +1443,7 @@ class NativeFineSeekPuck {
                                  'public static int maximumLabelHeight(FrameLayout layer, int width, int rtl)')
                 variant += 'class NativeSettingsClearanceDial {' + dial_callback + ' {return width;}}'
                 bad = d8_fixture(root / ('native-' + label), variant, typography=True)
-                with self.assertRaisesRegex(ValueError, 'NativeSettingsClearanceDial.*maximumLabelHeight'):
+                with self.assertRaisesRegex(ValueError, 'obsolete app clearance owner'):
                     gate.check_dex((good | {gate.SETTINGS_DIAL: bad[gate.SETTINGS_DIAL]}).items())
                 with self.assertRaisesRegex(ValueError, 'NativeSettingsSelectorSlots.*measure'):
                     gate.check_dex((good | {gate.SETTINGS_SELECTORS: bad[gate.SETTINGS_SELECTORS]}).items())
@@ -1455,7 +1461,7 @@ class NativeFineSeekPuck {
                     with self.subTest(method=name, change=label), self.assertRaisesRegex(ValueError, name):
                         gate.check_dex((good | {owner: wrong}).items())
             for owner, name, signature in (
-                (gate.SETTINGS_DIAL, 'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I'),
+                (gate.CLEARANCE_PORT, 'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I'),
                 (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'surface', '(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V'),
@@ -1463,10 +1469,10 @@ class NativeFineSeekPuck {
                 (gate.TEXT_PORT, 'bindRole', '(Landroid/widget/TextView;I)V'),
                 (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
             ):
-                self.assertTrue(({name, signature} if owner == gate.TEXT_PORT else {owner[1:-1], name, signature}) <= gate.lookup_literals())
+                self.assertTrue(({name, signature} if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT) else {owner[1:-1], name, signature}) <= gate.lookup_literals())
                 header = r"(type\s*: '" + re.escape(signature) + r"'\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
                 for wrong in (good[owner].replace(signature, '()I'),
-                              re.sub(header, r'\g<1>PUBLIC STATIC)' if owner == gate.TEXT_PORT else r'\g<1>PUBLIC)', good[owner]),
+                              re.sub(header, r'\g<1>PUBLIC STATIC)' if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT) else r'\g<1>PUBLIC)', good[owner]),
                               re.sub(header, r'\g<1>STATIC NATIVE)', good[owner])):
                     self.assertNotEqual(good[owner], wrong)
                     broken = good | {owner: wrong}
@@ -1491,7 +1497,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1773,7 +1779,7 @@ class PackageBoundaryTest(unittest.TestCase):
                 broken = table.replace(row + '\n', row.replace('DEFAULT 12', 'DEFAULT UND') + '\n')
                 with self.subTest(abi=abi, symbol=symbol), self.assertRaisesRegex(ValueError, symbol):
                     gate.check_library(path, abi, report=broken)
-            for literal in (gate.SUPPLIER_MATERIAL[1:-1], gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
+            for literal in (gate.SUPPLIER_MATERIAL[1:-1], gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'clearance',
                             'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I',
                             'app/smallthingz/reverb/NativeSettingsSelectorSlots',
                             '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'):
@@ -1849,10 +1855,9 @@ class PackageBoundaryTest(unittest.TestCase):
         root = Path(gate.__file__).resolve().parents[1]
         window = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt').read_text()
         gate.check_window_owner(window)
-        for wrong in (window.replace('ReverbAndroidTypography.port()', 'null', 1),
-                      window.replace('ReverbSwitchPorts.binding()', 'null', 1),
-                      window.replace('RendererBridge.openWithSwitchBinding', 'RendererBridge.openWithTypography', 1),
-                      window + '\n' + next(line for line in window.splitlines() if 'RendererBridge.openWithSwitchBinding' in line)):
+        for wrong in (window.replace('activity.classLoader, reverbWindowBindings', 'activity.classLoader, null', 1),
+                      window.replace('RendererBridge.openConfigured', 'RendererBridge.openWithSwitchBinding', 1),
+                      window + '\n' + next(line for line in window.splitlines() if 'RendererBridge.openConfigured' in line)):
             with self.assertRaisesRegex(ValueError, 'renderer opens'):
                 gate.check_window_owner(wrong)
         self.assertNotIn('nativeOpen', gate.CURRENT_METHODS)
@@ -1946,8 +1951,7 @@ class PackageBoundaryTest(unittest.TestCase):
         renderer = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
         gate.check_static_lookups(renderer)
         for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),
-                             (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS),
-                             (gate.SETTINGS_DIAL, gate.CLEARANCE_DIAL)):
+                             (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS)):
             for name, sig in gate.MANAGED[owner].items():
                 self.assertTrue({owner[1:-1], name, sig} <= gate.lookup_literals())
                 for old, new in ((owner[1:-1], other[1:-1]), ('call_static_method', 'call_method'), (sig, '()I')):
@@ -2096,6 +2100,9 @@ class PackageBoundaryTest(unittest.TestCase):
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
+        controls.append(str(directory / 'ReverbWindowBootstrap.kt'))
+        dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
                                                        'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',
@@ -2264,13 +2271,45 @@ class PackageBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing selected NativeSettingsSelectorSlots'):
             gate.check_sources(self.root)
 
+    def test_configured_port_sources(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        gate.check_control_sources(inputs)
+        adapter, = (p for p in inputs if p.name == 'ClearanceDialBinding.kt')
+        for filename in ('ClearanceDial.kt', 'ClearanceDialResources.kt'):
+            face, = (p for p in inputs if p.name == filename)
+            for wrong in (inputs - {face}, inputs | {adapter.with_name(filename)}, inputs | {adapter.with_name('NativeSettingsClearanceDial.kt')}):
+                with self.assertRaisesRegex(ValueError, 'wrong selected clearance'):
+                    gate.check_control_sources(wrong)
+        window = (root / gate.RENDERER_SRC / 'window.rs').read_text()
+        gate.check_configured_ports(window)
+        for old, new in (('jni_str!("clearance")', 'jni_str!("typography")'),
+                         ('env.call_method(self.clearance.as_obj()', 'env.call_method(self.typography.as_obj()')):
+            with self.assertRaises(ValueError):
+                gate.check_configured_ports(window.replace(old, new))
+    def test_configured_dex_fields(self):
+        good = dict(fixture_blocks(listener()))
+        owner = gate.WINDOW_PORT
+        block = good[owner]
+        field = method('clearance', gate.CLEARANCE_PORT, 'PRIVATE FINAL')
+        def check(changed):
+            gate.check_dex((good | {owner: changed}).items())
+        check(block.replace(field, field.replace('PRIVATE FINAL', 'PUBLIC FINAL SYNTHETIC')))
+        for wrong in (field.replace("'clearance'", "'wrong'"), field.replace(gate.CLEARANCE_PORT, gate.TEXT_PORT),
+                      field.replace('PRIVATE FINAL', 'PUBLIC STATIC FINAL'), field.replace('PRIVATE FINAL', 'PUBLIC')):
+            with self.assertRaisesRegex(ValueError, 'immutable window field clearance'):
+                check(block.replace(field, wrong))
+        with self.assertRaisesRegex(ValueError, 'immutable window field clearance'):
+            check(block.replace(field, '').replace('  Instance fields', '  Static fields -\n' + field + '  Instance fields'))
+
     def test_missing_clearance_dial_compiler_input(self):
         owner = self.receipts()
         receipt = self.root / 'executed-compileReleaseKotlin.json'
         data = json.loads(receipt.read_text())
         data['inputFiles'] = [str(owner)]
         receipt.write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'selected NativeSettingsClearanceDial'):
+        with self.assertRaisesRegex(ValueError, 'selected ClearanceDialBinding'):
             gate.check_sources(self.root)
         gate.check_sources(self.root, contract=gate.INCIDENT_CAPTURE)
 

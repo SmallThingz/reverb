@@ -31,7 +31,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import app.smallthingz.reverb.nativeui.NativeLibraryTrimButtons
 import app.smallthingz.reverb.nativeui.NativeSettingsTileRows
-import app.smallthingz.reverb.nativeui.ReverbAndroidTypography
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import kotlin.math.roundToInt
@@ -247,7 +246,7 @@ internal class NativeReverbWindow(
     private val dropdownSlots = NativeSettingsDropdownSlots(::dispatch)
     private val pinnedToolbar = NativeSettingsPinnedToolbar()
     private val libraryHeader = NativeLibraryPinnedToolbar(
-        open = { controls, backdrop, fields -> RendererBridge.openWithSwitchBinding(this@NativeReverbWindow, controls, backdrop, fields, activity.classLoader, ReverbAndroidTypography.port(), ReverbSwitchPorts.binding()) },
+        open = { controls, backdrop, fields -> RendererBridge.openConfigured(this@NativeReverbWindow, controls, backdrop, fields, activity.classLoader, reverbWindowBindings) },
         present = { scene, header, width, height ->
             RendererBridge.nativePresent(scene, encodePage("library", NativePage("", header)), width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
@@ -341,7 +340,7 @@ internal class NativeReverbWindow(
     private fun rowTop(id: String): Int? = rowTops[id]
 
     private val selectionToolbar = NativeLibrarySelectionToolbar(
-        open = { content, backdrop, fields -> RendererBridge.openWithSwitchBinding(this@NativeReverbWindow, content, backdrop, fields, activity.classLoader, ReverbAndroidTypography.port(), ReverbSwitchPorts.binding()) },
+        open = { content, backdrop, fields -> RendererBridge.openConfigured(this@NativeReverbWindow, content, backdrop, fields, activity.classLoader, reverbWindowBindings) },
         present = { window, toolbar, width, height ->
             val previous = drawingPreview
             drawingPreview = true
@@ -851,7 +850,7 @@ internal class NativeReverbWindow(
         layers.addView(content)
         layers.addView(fields)
         ReverbAndroidRuntime.ensureLoaded()
-        val temporary = RendererBridge.openWithSwitchBinding(this@NativeReverbWindow, content, layers, fields, activity.classLoader, ReverbAndroidTypography.port(), ReverbSwitchPorts.binding())
+        val temporary = RendererBridge.openConfigured(this@NativeReverbWindow, content, layers, fields, activity.classLoader, reverbWindowBindings)
         val previewTrim = if (route == "library") NativeLibraryTrimButtons(null) else null
         val previewHeading = if (previewTrim != null) NativeLibraryTrimHeading() else null
         val previousHeading = measuringTrimHeading
@@ -1047,7 +1046,7 @@ internal class NativeReverbWindow(
         layers.addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         layers.addView(inputLayer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         viewport.addView(layers, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        handle = RendererBridge.openWithSwitchBinding(this@NativeReverbWindow, content, layers, inputLayer, activity.classLoader, ReverbAndroidTypography.port(), ReverbSwitchPorts.binding())
+        handle = RendererBridge.openConfigured(this@NativeReverbWindow, content, layers, inputLayer, activity.classLoader, reverbWindowBindings)
         contentHost = content
         fieldsHost = inputLayer
         surface = layers
@@ -1158,7 +1157,7 @@ internal class NativeReverbWindow(
                 val context = ContextThemeWrapper(activity, theme)
                 NativeOnboardingPagerHost(context, dark = dark,
                     isCurrentMount = { !controlsSuppressed && mountedOnboardingPager() === it },
-                    open = { content, layers, fields -> RendererBridge.openWithSwitchBinding(this@NativeReverbWindow, content, layers, fields, activity.classLoader, ReverbAndroidTypography.port(), ReverbSwitchPorts.binding()) },
+                    open = { content, layers, fields -> RendererBridge.openConfigured(this@NativeReverbWindow, content, layers, fields, activity.classLoader, reverbWindowBindings) },
                     paint = { scene, page, width, height, keys, heightForCompression ->
                         onboardingKeys = keys
                         try { RendererBridge.nativePresent(scene, encodePage("onboarding", page), width, height,

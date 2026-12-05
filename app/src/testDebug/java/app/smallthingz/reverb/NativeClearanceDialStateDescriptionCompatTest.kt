@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.app.Application
 import android.os.Build
 import android.os.Bundle
@@ -7,6 +8,7 @@ import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.core.widget.doAfterTextChanged
 import androidx.activity.ComponentActivity
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import org.junit.Assert.assertEquals
@@ -26,13 +28,77 @@ class NativeClearanceDialStateDescriptionCompatTest {
     @Test @Config(sdk = [29])
     fun api29KeepsTheDialNameWhileCompatStateTracksProgress() = checkDial(29)
 
+    @Test @Config(sdk = [29])
+    fun sameTagAndValueReboundDuringLabelChangeCannotReceiveOldProgress() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        try {
+            ClearanceDial(activity, clearanceDialResources).use { dial ->
+                activity.setContentView(dial)
+                controller.windowFocusChanged(true)
+                val first = mutableListOf<Float>()
+                val second = mutableListOf<Float>()
+                val original = NativeItem("clearance.fit", "Fit", "6", "settings-clearance", clearanceSession = Any())
+                dial.bind(original, false) { first.add(it) }
+                val label = dial.getChildAt(0) as TextView
+                var armed = true
+                label.doAfterTextChanged {
+                    if (armed) {
+                        armed = false
+                        dial.bind(original.copy(value = "7.5", clearanceSession = Any()), false) { second.add(it) }
+                    }
+                }
+                fun set(value: Float) = dial.performAccessibilityAction(android.R.id.accessibilityActionSetProgress,
+                    Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value) })
+                assertTrue(set(7.5f))
+                assertTrue(!armed && first.isEmpty() && second.isEmpty())
+                assertTrue(set(8.25f))
+                assertEquals(listOf(8.25f), second)
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test @Config(sdk = [29])
+    fun newerProgressDuringLabelChangeWinsOnceWithinSameSession() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        try {
+            ClearanceDial(activity, clearanceDialResources).use { dial ->
+                activity.setContentView(dial)
+                controller.windowFocusChanged(true)
+                val published = mutableListOf<Float>()
+                dial.bind(NativeItem("clearance.fit", "Fit", "6", "settings-clearance", clearanceSession = Any()),
+                    false) { published.add(it) }
+                fun set(value: Float) = dial.performAccessibilityAction(android.R.id.accessibilityActionSetProgress,
+                    Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value) })
+                val label = dial.getChildAt(0) as TextView
+                var nested = false
+                label.doAfterTextChanged {
+                    if (!nested) {
+                        nested = true
+                        assertTrue(set(9.25f))
+                    }
+                }
+                assertTrue(set(7.5f))
+                assertEquals(listOf(9.25f), published)
+                assertEquals(activity.getString(R.string.silence_fit_short, 9), label.text.toString())
+                val node = dial.createAccessibilityNodeInfo()
+                try {
+                    assertEquals(9.25f, node.rangeInfo.current, 0f)
+                    assertEquals(activity.getString(R.string.silence_fit_value, 9),
+                        AccessibilityNodeInfoCompat.wrap(node).stateDescription?.toString())
+                } finally { node.recycle() }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     private fun checkDial(sdk: Int) {
         assertEquals(sdk, Build.VERSION.SDK_INT)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
         val name = activity.getString(R.string.silence_fit_description)
         try {
-            NativeSettingsClearanceDial(activity).use { dial ->
+            ClearanceDial(activity, clearanceDialResources).use { dial ->
                 activity.setContentView(dial)
                 controller.windowFocusChanged(true)
                 dial.layoutDirection = View.LAYOUT_DIRECTION_RTL
