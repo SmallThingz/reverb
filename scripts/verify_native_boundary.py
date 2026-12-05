@@ -18,10 +18,12 @@ CONFIGURATIONS = {
     "debugCompileClasspath", "debugRuntimeClasspath",
     "releaseCompileClasspath", "releaseRuntimeClasspath",
 }
-LEGACY_READER_FILES = (
-    "app/src/nativeCompatibility/java/androidx/compose/runtime/ParcelableSnapshotMutableState.java",
-    "app/src/nativeCompatibility/java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java",
-)
+LEGACY_READER_FILES = {
+    "native-components/app/reverb/android/legacy-parcel/java/androidx/compose/runtime/ParcelableSnapshotMutableState.java":
+        "2793f692bef86af60dbe6a6b8df1a059ca0f528b0654e11e6cf10753e7501221",
+    "native-components/app/reverb/android/legacy-parcel/java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java":
+        "2b0cfa3b515466c07f76ce9e46cfa22d417c9212e3e921fd4b70c9d18e066785",
+}
 LEGACY_TYPES = frozenset(
     ("Landroidx/compose/runtime/" + name + suffix + ";").encode("ascii")
     for name in ("ParcelableSnapshotMutableState", "ParcelableSnapshotMutableIntState")
@@ -94,9 +96,13 @@ def inspect_legacy_sources(manifest_path):
     raw = manifest_path.read_bytes()
     manifest = json.loads(raw)
     sources = manifest.get("sources")
-    if manifest.get("schema") != 1 or not isinstance(sources, dict) or set(sources) != set(LEGACY_READER_FILES):
+    if manifest.get("schema") != 1 or sources != LEGACY_READER_FILES:
         raise ValueError("Legacy exception must describe exactly the two reviewed readers")
     root = Path(__file__).resolve().parents[1]
+    reader_root = root / "native-components/app/reverb/android/legacy-parcel/java"
+    managed = {p.relative_to(root).as_posix() for p in reader_root.rglob("*") if p.suffix in (".java", ".kt")}
+    if managed != set(sources):
+        raise ValueError("Unexpected legacy source inventory")
     actual = {}
     for relative, expected in sources.items():
         content = (root / relative).read_bytes()

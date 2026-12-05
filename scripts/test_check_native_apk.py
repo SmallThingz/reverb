@@ -1947,8 +1947,13 @@ class PackageBoundaryTest(unittest.TestCase):
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
                                                        'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
-        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
-                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), *map(str, java.rglob('*.java'))])]:
+        parcel = java.parent / 'legacy-parcel'
+        readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
+                   ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
+        unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
+        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings, *readers, unwrap]),
+                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'),
+                                                *map(str, java.rglob('*.java')), *readers])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -1961,6 +1966,42 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
+
+    def test_current_parcel_task_inputs_each_required_even_with_complete_configured_receipt(self):
+        self.receipts()
+        gate.check_sources(self.root)  # unmodified fixture: both executed receipts, real source files
+        java_names = ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')
+        for suffix, names in (('Kotlin', (*java_names, 'LegacyReleasedStateValue.kt')),
+                              ('JavaWithJavac', java_names)):
+            task = 'compileRelease' + suffix
+            receipt = self.root / f'executed-{task}.json'
+            original = receipt.read_text()
+            data = json.loads(original)
+            (self.root / f'configured-{task}.json').write_text(original)
+            for name in names:
+                selected = [p for p in data['inputFiles'] if Path(p).name == name]
+                self.assertEqual(1, len(selected))
+                self.assertTrue(Path(selected[0]).is_file())
+                receipt.write_text(json.dumps(data | {'inputFiles': [p for p in data['inputFiles'] if p != selected[0]]}))
+                with self.subTest(suffix=suffix, missing=name), self.assertRaisesRegex(ValueError, 'missing or shadowed supplier legacy parcel'):
+                    gate.check_sources(self.root)
+            receipt.unlink()
+            with self.subTest(missing=task), self.assertRaisesRegex(ValueError, 'missing executed compiler receipt for ' + task):
+                gate.check_sources(self.root)
+            receipt.write_text(original)
+
+    def test_historical_contract_keeps_configured_fallback_without_relocated_inputs(self):
+        owner = self.receipts()
+        for suffix in ('Kotlin', 'JavaWithJavac'):
+            task = 'compileRelease' + suffix
+            receipt = self.root / f'executed-{task}.json'
+            data = json.loads(receipt.read_text())
+            inputs = [str(owner)] if suffix == 'Kotlin' else [p for p in data['inputFiles'] if '/legacy-parcel/' not in p]
+            (self.root / f'configured-{task}.json').write_text(json.dumps(data | {'inputFiles': inputs}))
+            receipt.unlink()
+        gate.check_sources(self.root, contract=gate.INCIDENT_CAPTURE)
+        with self.assertRaisesRegex(ValueError, 'missing executed compiler receipt'):
+            gate.check_sources(self.root)
 
     def test_missing_library_window_host_input(self):
         self.receipts()
@@ -2239,6 +2280,22 @@ class OfficialRunnerTest(unittest.TestCase):
         dump = subprocess.check_output([os.getenv('DEXDUMP', 'dexdump'), '-d', '-n', dex], text=True)
         primary = dex_class(gate.ACTIVITY, call(gate.WINDOW, '<init>', '()V')) + window()
         gate.check_dex(gate.class_blocks(io.StringIO(primary + other_classes() + dump)))
+
+
+class ParcelSelectionTests(unittest.TestCase):
+    def test_actual_task_paths_not_basenames(self):
+        root = Path('/fixture')
+        base = root / 'native-components/app/reverb/android/legacy-parcel'
+        for kotlin, paths in ((True, {'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt',
+                                       'java/androidx/compose/runtime/ParcelableSnapshotMutableState.java',
+                                       'java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java'}),
+                              (False, {'java/androidx/compose/runtime/ParcelableSnapshotMutableState.java',
+                                       'java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java'})):
+            good = {base / p for p in paths}
+            gate.check_parcel_selection(good, root, kotlin)
+            for bad in (set(), good | {root / 'app/src/reliability/java' / next(iter(paths))}):
+                with self.assertRaises(ValueError):
+                    gate.check_parcel_selection(bad, root, kotlin)
 
 
 if __name__ == '__main__':

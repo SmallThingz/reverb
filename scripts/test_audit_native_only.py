@@ -40,6 +40,30 @@ main.kotlin.exclude((excluded + otherComponentSources) as String[])""")
         self.assertEqual(audit.source_model(root, 'release'), {keep, choice, adapter, compat})
         self.assertEqual(audit.source_model(root, 'debug'), {keep, choice, adapter, debug_file})
 
+    def test_supplier_parcel_variant_selection(self):
+        for variant in ('debug', 'release'):
+            inputs = audit.source_model(audit.ROOT, variant)
+            paths = {p.relative_to(audit.ROOT).as_posix() for p in inputs}
+            base = 'native-components/app/reverb/android/legacy-parcel/'
+            self.assertEqual({p for p in paths if p.startswith(base)}, {
+                base + 'java/androidx/compose/runtime/ParcelableSnapshotMutableState.java',
+                base + 'java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java',
+                base + 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt',
+            })
+            self.assertFalse(any(p.startswith(('app/src/nativeCompatibility/', 'app/src/reliability/')) for p in paths))
+        import hashlib
+        facade = audit.ROOT / base / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt'
+        self.assertEqual(hashlib.sha256(facade.read_bytes()).hexdigest(),
+                         '2c476c77e168f50085036c5006ca35f8c8a4532895e7f9639e8e96723759de90')
+        gradle = (audit.ROOT / 'app/build.gradle').read_text().splitlines()
+        self.assertCountEqual([line.strip() for line in gradle if base in line], [
+            f"{build}.{lang}.srcDir rootProject.file('{base}{lang}')"
+            for build in ('debug', 'release') for lang in ('java', 'kotlin')])
+        self.assertNotIn(base, (audit.ROOT / 'scripts/reliability.gradle').read_text())
+        # The isolated Compose variant must not pick up these three ordinary sources via main.
+        self.assertFalse(any('/legacy-parcel/' in p.as_posix()
+                             for p in audit.source_model(audit.ROOT, 'reliability')))
+
     def test_jni_owner_overloaded_and_escaped(self):
         self.assertEqual(audit.jni_owner('Java_com_x_1y_Foo_00024Bar_do_1it__I'), 'Lcom/x_y/Foo$Bar;')
 

@@ -66,6 +66,8 @@ def source_model(root, variant):
             directories.append(app / 'src' / variant / 'java')
         for path in re.findall(rf"{variant}\.{lang}\.srcDir '([^']+)'", gradle):
             directories.append(app / path)
+        for path in re.findall(rf"^\s*{variant}\.{lang}\.srcDir rootProject\.file\('([^']+)'\)\s*$", gradle, re.M):
+            directories.append(root / path)
         for directory in directories:
             selected.update(p for p in files(directory) if p.suffix == ext)
     return {p.resolve() for p in selected}

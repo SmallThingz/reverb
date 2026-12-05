@@ -85,11 +85,11 @@ android {
     }
     sourceSets {
         // Never combine these two legacy wire-name readers with the QA Compose runtime.
-        debug.java.srcDir 'src/nativeCompatibility/java'
-        release.java.srcDir 'src/nativeCompatibility/java'
+        debug.java.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/java')
+        release.java.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/java')
         // AGP's built-in Kotlin compiler has its own source roots for this .kt adapter.
-        debug.kotlin.srcDir 'src/nativeCompatibility/java'
-        release.kotlin.srcDir 'src/nativeCompatibility/java'
+        debug.kotlin.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/kotlin')
+        release.kotlin.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/kotlin')
         // Ordinary host tests use the variant's real Reverb classes and both Parcelable readers.
         // The released renderer fixtures in src/reference belong to the isolated reliability lane.
     }

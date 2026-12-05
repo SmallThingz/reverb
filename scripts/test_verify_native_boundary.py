@@ -221,6 +221,20 @@ class NativeBoundaryTests(unittest.TestCase):
             dex(descriptors, defined=(0, 1)), gate.LEGACY_TYPES)}}
         gate.verify_required_legacy_definitions(actual_definitions)
 
+    def test_relocated_readers_reject_old_path_or_substitute_digest(self):
+        manifest = json.loads(Path(__file__).with_name("native-legacy-compatibility.json").read_text())
+        path = self.root / "compat.json"
+        src = manifest["sources"]
+        name = next(iter(src))
+        digest = src[name]
+        for changed in (dict(src, **{name: "0"*64}),
+                        {**{k:v for k,v in src.items() if k != name},
+                         name.replace("native-components/app/reverb/android/legacy-parcel/java/",
+                                      "app/src/nativeCompatibility/java/"): digest}):
+            path.write_text(json.dumps({**manifest, "sources": changed}))
+            with self.assertRaises(ValueError):
+                gate.inspect_legacy_sources(path)
+
     def test_reviewed_legacy_manifest_matches_exact_sources(self):
         result = gate.inspect_legacy_sources(Path(__file__).with_name("native-legacy-compatibility.json"))
         self.assertEqual(2, len(result["sources"]))

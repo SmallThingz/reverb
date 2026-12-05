@@ -743,6 +743,20 @@ def check_supplier_source(source, owner):
             f'incompatible Java native declarations {owner}: {methods}')
 
 
+def check_parcel_selection(inputs, root, kotlin):
+    base = root / 'native-components/app/reverb/android/legacy-parcel'
+    names = [
+        'java/androidx/compose/runtime/ParcelableSnapshotMutableState.java',
+        'java/androidx/compose/runtime/ParcelableSnapshotMutableIntState.java',
+    ]
+    if kotlin:
+        names.append('kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
+    expected = {base / n for n in names}
+    basenames = {n.name for n in expected}
+    selected = {p for p in inputs if p.name in basenames}
+    require(selected == expected, 'missing or shadowed supplier legacy parcel compiler input')
+
+
 def check_sources(receipts, variant='release', contract='current'):
     artifacts = set()
     sources = 0
@@ -750,6 +764,8 @@ def check_sources(receipts, variant='release', contract='current'):
         task = f'compile{variant.capitalize()}{suffix}'
         receipt = receipts / f'executed-{task}.json'
         if not receipt.exists():
+            require(contract != 'current', f'missing executed compiler receipt for {task}')
+            # Historical captures can predate executed manifests; never use this for current provenance.
             receipt = receipts / f'configured-{task}.json'
         if suffix == 'Kotlin' and contract in ('current', INCIDENT_CAPTURE, INCIDENT_CAPTURE[:8]):
             inputs = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
@@ -768,6 +784,7 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    check_parcel_selection(inputs, app_src.parents[1], kotlin=True)
                     require(not any(p.name in ('NativeLibraryRecordingRows.kt', 'ReferenceRecordingRows.kt')
                                     for p in inputs), 'recording-row oracle or withdrawn binder in production inputs')
                     screen = window.with_name('NativeLibraryScreen.kt')
@@ -823,6 +840,7 @@ def check_sources(receipts, variant='release', contract='current'):
                                           CURRENT_EXPORTS[DETAIL_REVEAL])
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            check_parcel_selection(selected, app_src.parents[1], kotlin=False)
             port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
             require({facade, port} <= selected, 'missing selected timestamp facade/port')
             check_readout_refresh(label.read_text(), facade.read_text())
