@@ -15,6 +15,7 @@ import android.widget.FrameLayout
 import app.smallthingz.reverb.*
 import java.time.Duration
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +25,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.util.ReflectionHelpers
 
 /** The mounted window consumes real Library pages and the renderer's measured slot geometry. */
 internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
@@ -250,27 +252,36 @@ class NativeLibraryScrollIndicatorTest {
     }
 
     @Test fun thumbEndPlacementSurvivesAPendingSavePrefixAndLiftBeforeLayout() {
-        for (prefixFirst in listOf(false, true)) CatalogWindowFixture().use { f ->
-            val before = f.slots
+        fun exercise(prefixFirst: Boolean) = CatalogWindowFixture().use { f ->
+            fun segments() = checkNotNull(f.library.page().libraryWindow).slots as NativeLibrarySegments<NativeLibrarySlot>
+            val before = segments()
+            assertTrue(before.prefix.isEmpty())
+            val finishedIds = before.finished.map { it.id }
+            assertEquals(f.library.catalog.size, finishedIds.count { it.endsWith(".open") })
             val job = PendingSave(id = "scroll-prefix", displayName = "Pending save",
                 startedAtMillis = 1_700_000_000_000L, durationMillis = 1_000L, phase = SavePhase.QUEUED)
+            val second = job.copy(id = "scroll-prefix-2")
             fun prefix() {
                 DurableSaveJobs.publish(job)
-                DurableSaveJobs.publish(job.copy(id = "scroll-prefix-2"))
+                DurableSaveJobs.publish(second)
                 f.render()
-                val slots = f.slots
-                assertEquals(before, slots.takeLast(before.size))
-                assertEquals(before.size + 2, slots.size)
+                val after = segments()
+                assertEquals(listOf("save-job:${job.id}", "save-job:${second.id}"), after.prefix.map { it.id })
+                assertSame(before.finished, after.finished)
+                assertEquals(finishedIds, after.takeLast(finishedIds.size).map { it.id })
+                assertEquals(before.size + 2, after.size)
             }
             try {
                 val start = f.begin()
                 val end = start.copy(y = f.viewport.height * 2f)
                 if (prefixFirst) prefix()
-                f.touch.event(MotionEvent.ACTION_MOVE, end)
+                assertTrue(f.touch.event(MotionEvent.ACTION_MOVE, end))
+                assertTrue(f.viewport.hasPendingThumbPlacement)
                 if (!prefixFirst) prefix()
                 assertEquals(listOf(0, 0), f.position)
+                assertTrue(f.viewport.isThumbDragging)
                 assertTrue(f.viewport.hasPendingThumbPlacement)
-                f.touch.event(MotionEvent.ACTION_UP, end)
+                assertTrue(f.touch.event(MotionEvent.ACTION_UP, end))
                 assertFalse(f.viewport.isThumbDragging)
                 assertTrue(f.viewport.hasPendingThumbPlacement)
                 f.settle()
@@ -283,8 +294,18 @@ class NativeLibraryScrollIndicatorTest {
                 assertEquals(f.viewport.height, f.bounds(lastButton).bottom + 6)
             } finally {
                 DurableSaveJobs.remove(job.id)
-                DurableSaveJobs.remove("scroll-prefix-2")
+                DurableSaveJobs.remove(second.id)
             }
+        }
+        val readiness = ReflectionHelpers.getStaticField<MutableStateFlow<DurableSaveJobs.Readiness>>(
+            DurableSaveJobs::class.java, "mutableReadiness")
+        val previous = readiness.value
+        try {
+            DurableSaveJobs.recovered()
+            assertEquals(DurableSaveJobs.Readiness(loaded = true), DurableSaveJobs.readiness.value)
+            for (prefixFirst in listOf(false, true)) exercise(prefixFirst)
+        } finally {
+            readiness.value = previous
         }
     }
 
