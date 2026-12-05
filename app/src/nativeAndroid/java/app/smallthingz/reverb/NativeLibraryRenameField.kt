@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
-import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -31,7 +30,9 @@ private class RenameEditor(context: Context) : EditText(context) {
         setSingleLine(true)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
         imeOptions = options
-        filters = arrayOf(InputFilter.LengthFilter(255))
+        // Set these after single-line/input-type configuration: preserve the raw draft.
+        transformationMethod = null
+        filters = emptyArray()
         includeFontPadding = false
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
     }

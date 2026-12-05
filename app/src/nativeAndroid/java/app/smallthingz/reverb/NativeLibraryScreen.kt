@@ -1366,9 +1366,8 @@ internal class NativeLibraryScreen(
                 "rename" -> {
                     add(row.key + ".name-edit", string(R.string.native_library_name), draft, "edit", available(), editorField = "rename") {
                         if (!current() || !available()) return@add
-                        val next = it.take(255)
-                        if (draft != next) {
-                            draft = next
+                        if (draft != it) {
+                            draft = it
                             renameValidation = null
                             changed()
                         }
