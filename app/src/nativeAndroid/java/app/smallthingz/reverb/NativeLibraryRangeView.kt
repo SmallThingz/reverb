@@ -1,7 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion
 import app.smallthingz.nativecomponents.reverb.HomeRangeEndpointGeometry
-import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -112,8 +112,8 @@ internal class NativeLibraryRangeView(
             invalidate()
             return
         }
-        val motion = waveformMotion ?: NativeLibraryWaveformMotion(DisplayWaveformClock(), ValueAnimator::getDurationScale) { f ->
-            layers.motion(handle, f.morphProgress, f.visibleCoarseFraction, f.visibleDetailFraction, f.wobblePhaseSeconds)
+        val motion = waveformMotion ?: NativeLibraryWaveformMotion { morph, coarseFraction, detailFraction, phase ->
+            layers.motion(handle, morph, coarseFraction, detailFraction, phase)
             bodyDirty = true
             invalidate()
         }.also { waveformMotion = it }

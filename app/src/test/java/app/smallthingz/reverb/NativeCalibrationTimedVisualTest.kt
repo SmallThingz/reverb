@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeWaveformClock
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.animation.ValueAnimator
 import android.app.Activity

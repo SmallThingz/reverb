@@ -695,6 +695,31 @@ def check_home_input_sources(inputs, root, window):
             'missing selected Home input caller')
 
 
+def check_waveform_motion_sources(inputs, root, view):
+    motion = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeLibraryWaveformMotion.kt')
+    for path in (motion, view):
+        require({p for p in inputs if p.stem == path.stem and p.suffix in ('.kt', '.java')} == {path},
+                f'missing or shadowed selected {path.name}')
+
+    def code(path):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', path.read_text()))
+
+    leaf, host = map(code, (motion, view))
+    require(declared_package(motion.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            re.search(r'funinterfaceWaveformFrameSink\{funpublish\(\w+:Float(?:,\w+:Float){3},?\)', leaf) and
+            'classNativeLibraryWaveformMotion(' in leaf and 'classDisplayWaveformClock:NativeWaveformClock' in leaf and
+            'choreographer.postFrameCallback(frame)' in leaf and 'sink.publish(' in leaf and
+            'constructor(sink:WaveformFrameSink):this(DisplayWaveformClock(),' in leaf,
+            'missing supplier waveform motion, display clock or primitive sink')
+    progress = host.partition('funwaveformProgress(')[2].partition('privatefunsyncWaveformMotion(')[0]
+    require('importapp.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion' in host and
+            'importapp.smallthingz.nativecomponents.reverb.RangeLayers.INSTANCEaslayers' in host and
+            re.search(r'valmotion=waveformMotion\?:NativeLibraryWaveformMotion\{(\w+),(\w+),(\w+),(\w+)->'
+                      r'layers\.motion\(handle,\1,\2,\3,\4\)', progress) and
+            'motion.bind(coarseBuilt.toFloat()/coarse.size,detailBuilt.toFloat()/detail.size,loading,morphStarted)' in progress,
+            'missing mounted waveform motion sink')
+
+
 def check_display_sources(view, library, home):
     # Inspect the selected Kotlin methods, not a synthetic DEX caller or shrinker-private names.
     def method(source, name):
@@ -1063,6 +1088,7 @@ def check_sources(receipts, variant='release', contract='current'):
                               ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
                     require(set(ranges) <= inputs, 'missing selected range display sources')
                     check_home_input_sources(inputs, app_src.parents[1], window)
+                    check_waveform_motion_sources(inputs, app_src.parents[1], ranges[0])
                     check_display_sources(*(path.read_text() for path in ranges))
                     check_rust_signatures((rust_src / 'range.rs').read_text(), MIGRATED[RANGE], DISPLAY_BINDINGS,
                                           'bindDisplay|displayActive')

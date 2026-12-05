@@ -1,8 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion
+import app.smallthingz.nativecomponents.reverb.NativeWaveformClock
+import app.smallthingz.nativecomponents.reverb.WaveformDurationScale
 import android.view.Choreographer
-import app.smallthingz.reverb.NativeLibraryWaveformMotion
-import app.smallthingz.reverb.NativeWaveformClock
 import app.smallthingz.reverb.NativeWaveformFrame
 import org.junit.Assert.*
 import org.junit.Test
@@ -13,11 +14,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = android.app.Application::class)
 class NativeInlineWaveformMotionTest {
+    private fun recordingMotion(clock: NativeWaveformClock, scale: WaveformDurationScale,
+                                record: (NativeWaveformFrame) -> Unit) =
+        NativeLibraryWaveformMotion(clock, scale) { morph, coarse, detail, phase ->
+            record(NativeWaveformFrame(morph, coarse, detail, phase))
+        }
+
     @Test fun unchangedFramesAreSkippedAcrossWaveformRevisionsAndTrueVisualChangesPublish() {
         val clock = ManualFrames()
         val published = mutableListOf<NativeWaveformFrame>()
         var scale = 0f
-        val motion = NativeLibraryWaveformMotion(clock, { scale }) { published += it }
+        val motion = recordingMotion(clock, { scale }) { published += it }
         try {
             motion.bind(.5f, .25f, loading = false, morphStarted = false)
             repeat(12) { motion.bind(.5f, .25f, loading = false, morphStarted = false) }
@@ -52,7 +59,7 @@ class NativeInlineWaveformMotionTest {
     @Test fun zeroScalePublishesNewAvailabilityAndMorphWithoutRequestingFrames() {
         val clock = ManualFrames()
         var latest: NativeWaveformFrame? = null
-        val motion = NativeLibraryWaveformMotion(clock, { 0f }) { latest = it }
+        val motion = recordingMotion(clock, { 0f }) { latest = it }
         try {
             motion.bind(.5f, .25f, loading = true, morphStarted = true)
 
@@ -73,7 +80,7 @@ class NativeInlineWaveformMotionTest {
         val clock = ManualFrames()
         var scale = 1f
         var latest: NativeWaveformFrame? = null
-        val motion = NativeLibraryWaveformMotion(clock, { scale }) { latest = it }
+        val motion = recordingMotion(clock, { scale }) { latest = it }
         try {
             motion.bind(1f, 1f, true, true)
             clock.frame(10_000_000_000L)
@@ -101,7 +108,7 @@ class NativeInlineWaveformMotionTest {
         val clock = ManualFrames()
         var scale = 1f
         var latest: NativeWaveformFrame? = null
-        val motion = NativeLibraryWaveformMotion(clock, { scale }) { latest = it }
+        val motion = recordingMotion(clock, { scale }) { latest = it }
         try {
             motion.bind(1f, 1f, true, true)
             assertEquals(1, clock.pendingCount)
@@ -116,7 +123,7 @@ class NativeInlineWaveformMotionTest {
         val clock = ManualFrames()
         var scale = 2f
         var latest: NativeWaveformFrame? = null
-        val motion = NativeLibraryWaveformMotion(clock, { scale }) { latest = it }
+        val motion = recordingMotion(clock, { scale }) { latest = it }
         try {
             motion.bind(0f, 0f, true, false)
             clock.frame(0L)
@@ -140,7 +147,7 @@ class NativeInlineWaveformMotionTest {
     @Test fun detachedLoadingMotionWaitsWithoutIntegratingHiddenTimeAndKeepsLatestTargets() {
         val clock = ManualFrames()
         val published = mutableListOf<NativeWaveformFrame>()
-        val motion = NativeLibraryWaveformMotion(clock, { 1f }) { published += it }
+        val motion = recordingMotion(clock, { 1f }) { published += it }
         try {
             motion.bind(.5f, .25f, loading = true, morphStarted = true)
 
@@ -182,7 +189,7 @@ class NativeInlineWaveformMotionTest {
     @Test fun aCapturedFrameFromBeforeDeactivationCannotSampleAfterReactivation() {
         val clock = ManualFrames()
         val published = mutableListOf<NativeWaveformFrame>()
-        val motion = NativeLibraryWaveformMotion(clock, { 1f }) { published += it }
+        val motion = recordingMotion(clock, { 1f }) { published += it }
         try {
             motion.bind(1f, 1f, loading = true, morphStarted = true)
 
@@ -199,6 +206,68 @@ class NativeInlineWaveformMotionTest {
             clock.frame(30_000_000_000L)
             assertEquals(beforeStale, published)
         } finally { motion.close() }
+    }
+
+    @Test fun consumedPostAndRetiredLeaseCannotDriveTheReadyRangeSink() {
+        app.smallthingz.reverb.ReverbAndroidRuntime.ensureLoaded()
+        val raster = app.smallthingz.nativecomponents.reverb.NativeLibraryRaster.INSTANCE
+        val layers = app.smallthingz.nativecomponents.reverb.RangeLayers.INSTANCE
+        val clock = ManualFrames()
+        val handle = raster.create()
+        val deliveries = mutableListOf<NativeWaveformFrame>()
+        var reads = 0
+        fun lease() = recordingMotion(clock, { reads++; 1f }) { frame ->
+            layers.motion(handle, frame.morphProgress, frame.visibleCoarseFraction,
+                frame.visibleDetailFraction, frame.wobblePhaseSeconds)
+            deliveries += frame
+        }
+        fun pixels(): ByteArray = try {
+            val bytes = checkNotNull(layers.body(handle, 192, 48, 1f, -1, 0xff44aaff.toInt()))
+            ByteArray(bytes.remaining()).also { bytes.get(it) }
+        } finally { layers.releaseBody(handle) }
+        fun assertRejected(replay: () -> Unit) {
+            val before = pixels()
+            val history = deliveries.toList()
+            val readsBefore = reads
+            assertEquals(1, clock.pendingCount)
+            replay()
+            assertEquals(readsBefore, reads)
+            assertEquals(history, deliveries)
+            assertEquals(1, clock.pendingCount)
+            assertArrayEquals(before, pixels())
+        }
+        val old = lease()
+        try {
+            val samples = FloatArray(32) { if (it % 2 == 0) .125f else .875f }
+            layers.progress(handle, samples, 32, samples, 32)
+            old.bind(1f, 1f, true, true)
+            val first = clock.captureFrame(1_000_000_000L)
+            first() // consumed: a distinct next post is now pending
+            assertRejected(first)
+            val beforeAdvance = deliveries.size
+            clock.frame(1_100_000_000L)
+            assertEquals(beforeAdvance + 1, deliveries.size)
+            assertEquals(.1f, deliveries.last().wobblePhaseSeconds, 0f)
+            val retired = clock.captureFrame(9_000_000_000L)
+            old.close()
+            val fresh = lease()
+            try {
+                fresh.bind(.5f, .25f, true, true)
+                clock.frame(2_000_000_000L)
+                assertRejected(retired) // same live raster; new motion owner and new pending post
+                val history = deliveries.size
+                val before = pixels()
+                clock.frame(2_215_000_000L)
+                assertEquals(history + 1, deliveries.size)
+                val f = deliveries.last()
+                val easing = android.view.animation.PathInterpolator(.4f, 0f, .2f, 1f)
+                assertEquals(.5f * easing.getInterpolation(.5f), f.visibleCoarseFraction, 0f)
+                assertEquals(.215f, f.wobblePhaseSeconds, 0f)
+                assertFalse(before.contentEquals(pixels()))
+                assertEquals(1, clock.pendingCount)
+            } finally { fresh.close() }
+        } finally { old.close(); raster.release(handle) }
+        assertEquals(0, clock.pendingCount)
     }
 
     internal class ManualFrames : NativeWaveformClock {

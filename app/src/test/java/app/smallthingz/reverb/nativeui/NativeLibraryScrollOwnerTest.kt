@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeWaveformClock
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -13,7 +14,6 @@ import androidx.core.view.NestedScrollingParent2
 import androidx.core.view.ViewCompat
 import app.smallthingz.reverb.NativeCatalogScrollView
 import app.smallthingz.reverb.NativeMotionEvents
-import app.smallthingz.reverb.NativeWaveformClock
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sqrt

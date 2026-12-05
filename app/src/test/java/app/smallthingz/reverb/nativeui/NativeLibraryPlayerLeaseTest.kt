@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion
 import android.animation.ValueAnimator
 import android.content.Context
 import android.view.Choreographer
@@ -11,7 +12,6 @@ import app.smallthingz.reverb.InlineTrimWriterShadow
 import app.smallthingz.reverb.NativeInlineTrimSave
 import app.smallthingz.reverb.NativeLibraryDetail
 import app.smallthingz.reverb.NativeLibraryRange
-import app.smallthingz.reverb.NativeLibraryWaveformMotion
 import app.smallthingz.reverb.RecordingEntity
 import java.time.Duration
 import kotlin.coroutines.CoroutineContext

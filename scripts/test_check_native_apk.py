@@ -2202,6 +2202,18 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed'):
                     gate.check_blob_sources(wrong, root, window)
 
+    def test_selected_waveform_motion_origin(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        view, = (p for p in paths if p.name == 'NativeLibraryRangeView.kt')
+        motion, = (p for p in paths if p.name == 'NativeLibraryWaveformMotion.kt')
+        gate.check_waveform_motion_sources(paths, root, view)
+        old = view.with_name(motion.name)
+        for wrong in (paths - {view}, paths - {motion}, paths - {motion} | {old}, paths | {old}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
+                gate.check_waveform_motion_sources(wrong, root, view)
+
     def test_selected_home_input_origins(self):
         root = Path(gate.__file__).resolve().parents[1]
         self.receipts()
@@ -2225,7 +2237,7 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(dial / kt) for kt in ('NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
         controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
                                                     'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',

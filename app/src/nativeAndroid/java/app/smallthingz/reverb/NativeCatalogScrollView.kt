@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DisplayWaveformClock
+import app.smallthingz.nativecomponents.reverb.NativeWaveformClock
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
