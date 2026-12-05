@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ConfirmationAction
 import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import android.content.Intent
 import android.os.Bundle
@@ -20,11 +21,11 @@ internal data class NativePage(
 )
 
 internal data class NativeItem(
-    val id: String,
-    val label: String,
+    override val id: String,
+    override val label: String,
     val value: String = "",
     val kind: String = "button",
-    val enabled: Boolean = true,
+    override val enabled: Boolean = true,
     val checked: Boolean = false,
     val editorRestoreKey: String? = null,
     val curve: NativeSettingsCurveModel? = null,
@@ -40,7 +41,7 @@ internal data class NativeItem(
     val settingsDuration: NativeSettingsDurationModel? = null,
     val clearanceSession: Any? = null,
     val tileBuffer: NativeTileBufferBinding? = null,
-)
+) : ConfirmationAction
 
 internal interface NativeScreenHost {
     val activity: ComponentActivity

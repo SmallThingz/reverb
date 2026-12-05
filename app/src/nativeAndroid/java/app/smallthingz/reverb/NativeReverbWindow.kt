@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import app.smallthingz.nativecomponents.reverb.ValidatedEditText
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
@@ -1635,7 +1636,7 @@ internal class NativeReverbWindow(
         val current = confirmation ?: run {
             val destination = route
             lateinit var window: NativeConfirmationWindow
-            window = NativeConfirmationWindow(activity) { id -> deliverConfirmation(window, destination, id) }
+            window = NativeConfirmationWindow(activity, confirmationWindowResources) { id -> deliverConfirmation(window, destination, id) }
             // The dialog owns focus and Back. Keep the caller's draft and IME visibility for its return.
             if (pendingEditors == null) pendingEditors = snapshotEditors()
             confirmation = window

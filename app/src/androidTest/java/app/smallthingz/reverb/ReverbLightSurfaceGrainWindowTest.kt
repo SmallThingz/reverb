@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Intent
 import android.graphics.Bitmap
@@ -113,7 +114,7 @@ class ReverbLightSurfaceGrainWindowTest {
             override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission")
         }
         val about = NativeAboutScreen(host)
-        val confirmation = NativeConfirmationWindow(activity) { false }
+        val confirmation = NativeConfirmationWindow(activity, confirmationWindowResources) { false }
         val sheet = NativeConfirmationSheet("Confirm", "Message", listOf(NativeItem("cancel", "Cancel")), "cancel")
         fun dialog(owner: Any) = owner.javaClass.getDeclaredField("dialog").let {
             it.isAccessible = true

@@ -48,6 +48,7 @@ STRING = 'Ljava/lang/String;'
 CONTEXT = 'Landroid/content/Context;'
 DIALOG = 'Landroidx/activity/ComponentDialog;'
 CONFIRM_DIALOG = APP + 'NativeConfirmationDialog;'
+LEGACY_CONFIRM = (CONFIRM_DIALOG, APP + 'NativeConfirmationWindow;')
 CLICK = 'Landroid/view/View$OnClickListener;'
 BITMAP = 'Landroid/graphics/Bitmap;'
 DRAWABLE = 'Landroid/graphics/drawable/Drawable;'
@@ -201,8 +202,7 @@ for old, new in MIGRATED.items():
     if old == ABOUT:
         methods = {'createAboutDialog': '(' + CLICK + methods['createDialog'][1:]}
     elif old == APP + 'NativeConfirmationWindow;':
-        methods = methods.copy()
-        methods['createConfirmationDialog'] = methods.pop('createDialog').split(')')[0] + ')' + DIALOG
+        methods = {name: sig for name, sig in methods.items() if name != 'createDialog'}
     elif old == APP + 'NativeFeedbackOverlay;':
         methods = {'mountFeedback': methods['mount']}
     elif old == APP + 'BootResumeContentView;':
@@ -251,7 +251,7 @@ CURRENT_MANAGED = MANAGED | {
 }
 CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
 CURRENT_MANAGED[SWITCH_PORT] = CURRENT_MANAGED.pop(SWITCH)
-del CURRENT_MANAGED[TYPOGRAPHY]
+del CURRENT_MANAGED[TYPOGRAPHY], CURRENT_MANAGED[CONFIRM_DIALOG]
 CURRENT_MANAGED[WHEEL_BRIDGE] = {'draw': WHEEL_DRAW}
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
@@ -664,6 +664,42 @@ def check_display_sources(view, library, home):
             'draw-time range bind')
 
 
+def check_confirmation_sources(inputs, root, window):
+    directory = window.parent
+    modal = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeConfirmationWindow.kt')
+    adapter = directory / 'NativeConfirmationSheet.kt'
+    item = directory / 'NativeScreen.kt'
+    require({modal, adapter, item} <= inputs and {p for p in inputs if p.name == modal.name} == {modal},
+            'missing or shadowed confirmation modal inputs')
+
+    def code(path):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', path.read_text()))
+
+    caller, resources, leaf = map(code, (window, adapter, modal))
+    require('importapp.smallthingz.nativecomponents.reverb.NativeConfirmationWindow' in caller and
+            'NativeConfirmationWindow(activity,confirmationWindowResources)' in caller and 'current.bind(model,dark)' in caller,
+            'missing production confirmation consumer')
+    require('classNativeItem(' in code(item) and ':ConfirmationAction' in code(item),
+            'missing app confirmation action implementation')
+    require('NativeConfirmationWindow.Resources(' in resources and 'actionsId=R.id.confirm_actions' in resources
+            and 'typealiasNativeConfirmationSheet=PlatformConfirmationSheet<NativeItem>' in resources,
+            'missing app confirmation resource/model adapter')
+    require('classNativeConfirmationDialog(' in leaf and ':ComponentDialog(context,theme)' in leaf,
+            'missing supplier confirmation dialog')
+    match = re.search(r'val(\w+?)=NativeConfirmationDialog\(activity,', leaf)
+    require(match, 'missing direct supplier confirmation constructor')
+    receiver = match[1]
+    edges = (receiver + '.setContentView(resources.layout)', 'sheet.actions.forEachIndexed', 'DialogFeedbackJni.addAction(' + receiver + ',resources.actionsId,',
+             'DialogFeedbackJni.layoutActions(' + receiver + ',resources.actionsId,', 'showMounted(sheet,' + receiver + ')')
+    pos = match.end()
+    for edge in edges:
+        pos = leaf.find(edge, pos)
+        require(pos >= 0, 'disconnected confirmation footer: ' + edge)
+        pos += len(edge)
+    require('window.findViewById<ViewGroup>(resources.actionsId)' in leaf and
+            'check(footer.childCount==sheet.actions.size)' in leaf, 'missing mounted confirmation footer')
+
+
 def check_control_sources(inputs):
     for owner, (kt, rs) in CONTROL_SOURCES.items():
         paths = [path for path in inputs if path.name == kt]
@@ -846,6 +882,7 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    check_confirmation_sources(inputs, app_src.parents[1], window)
                     check_parcel_selection(inputs, app_src.parents[1], kotlin=True)
                     access = app_src.parents[1] / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'AndroidAccessSettings.kt')
                     access_names = {access.name, 'AllFilesAccess.kt', 'BatteryOptimization.kt', 'ReleasedAccessSettingsLink.kt'}
@@ -1022,7 +1059,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, SWITCH, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1229,6 +1266,7 @@ def check_dex(blocks, contract='current'):
     plate_curve_calls = set()
     catalog_calls = set()
     switch_calls = set()
+    footer_calls = set()
     pcm_caller = False
     control_calls = set()
     projection_calls = set()
@@ -1236,7 +1274,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, SWITCH, RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, SWITCH, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1246,6 +1284,8 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
+            require(descriptor not in LEGACY_CONFIRM,
+                    f'obsolete app confirmation owner {descriptor}')
             require(descriptor != SWITCH, f'obsolete app switch mark {SWITCH}')
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
             require(descriptor != APP + 'NativeAnchoredMenuPanel;', 'obsolete app-owned menu panel')
@@ -1282,6 +1322,9 @@ def check_dex(blocks, contract='current'):
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
             if contract == 'current':
+                require(owner not in LEGACY_CONFIRM, f'obsolete app confirmation invocation {owner}.{name}')
+                require((owner, name) != (MIGRATED[ABOUT], 'createConfirmationDialog'),
+                        'obsolete createConfirmationDialog invocation')
                 require(owner != SWITCH, f'obsolete app switch invocation of {owner}.{name} in {descriptor}')
                 require(owner != MATERIAL, f'obsolete material invocation of {owner}.{name} in {descriptor}')
             if contract == 'current' and owner in retired:
@@ -1298,6 +1341,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
+                if owner == MIGRATED[ABOUT] and name in ('addAction', 'layoutActions'):
+                    footer_calls.add(name)
                 if owner == MIGRATED[SWITCH] and name in ('advance', 'bindActive'):
                     switch_calls.add(name)  # Caller may be renamed/inlined by R8.
                 if owner == LIBRARY_WINDOW and descriptor != owner:
@@ -1316,6 +1361,7 @@ def check_dex(blocks, contract='current'):
                 control_calls.add((owner, name, sig))
     require(any(owner == WINDOW and name == '<init>' for owner, name, _ in window_calls), 'missing invocation of native window constructor')
     if contract == 'current':
+        require(footer_calls == {'addAction', 'layoutActions'}, 'missing confirmation footer invocation')
         require(switch_calls == {'advance', 'bindActive'}, 'missing switch motion invocation')
         require(catalog_calls == CURRENT_EXPORTS[LIBRARY_WINDOW].keys(), 'unused Library window JNI method')
     window_bridge = RENDERER if contract == 'current' else WINDOW
@@ -1413,8 +1459,9 @@ def check_dex(blocks, contract='current'):
             require(counts[name] == 1, f'ambiguous JNI export for {owner}.{name}')
         if owner in CONTROL_SOURCES or owner in SUPPLIER_OWNERS:
             require(counts.keys() == methods.keys(), f'unexpected native methods on {owner}: {counts.keys() - methods.keys()}')
-    require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
-            'confirmation cancel override must extend ComponentDialog')
+    if contract != 'current':
+        require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
+                'confirmation cancel override must extend ComponentDialog')
     about_click_owner = ABOUT_MOUNT if contract == 'current' else ABOUT
     require(re.search(r"^    #\d+\s*: '" + re.escape(CLICK) + "'$", classes[about_click_owner], re.M),
             'About dialog repository callback missing OnClickListener')
@@ -1488,6 +1535,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
     if library == RENDERER_LIB:
         if contract == 'current':
+            require(CONFIRM_DIALOG[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app confirmation renderer lookup')
             require(MATERIAL[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete ReverbMaterialBinding renderer lookup')
             require(SWITCH[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app switch renderer lookup')

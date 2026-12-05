@@ -1,5 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
+import app.smallthingz.reverb.confirmationWindowResources
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.os.Bundle
 import android.os.Looper
@@ -8,9 +11,7 @@ import android.widget.FrameLayout
 import android.widget.Button
 import app.smallthingz.reverb.MainActivity
 import app.smallthingz.reverb.NATIVE_ROUTES
-import app.smallthingz.reverb.NativeConfirmationDialog
 import app.smallthingz.reverb.NativeConfirmationSheet
-import app.smallthingz.reverb.NativeConfirmationWindow
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.NativeReverbWindow
@@ -77,7 +78,7 @@ class NativeCaptureDiscardSheetTest {
         val deliver = renderer.javaClass.getDeclaredMethod("deliverConfirmation",
             NativeConfirmationWindow::class.java, String::class.java, String::class.java).apply { isAccessible = true }
         lateinit var owner: NativeConfirmationWindow
-        owner = NativeConfirmationWindow(activity) { id -> deliver.invoke(renderer, owner, route, id) as Boolean }
+        owner = NativeConfirmationWindow(activity, confirmationWindowResources) { id -> deliver.invoke(renderer, owner, route, id) as Boolean }
 
         fun advanceFrames(millis: Long) {
             // Native vsync is clock-driven: one large paused-clock jump can coalesce frames.

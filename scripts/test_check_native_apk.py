@@ -180,6 +180,9 @@ def other_classes():
     blocks.append(dex_class(gate.APP + 'PcmNormalizer;', call(gate.SUPPLIER + 'ExportPcmTile;', 'convert',
                                                                '([BIIZII[BIII)V').replace('invoke-direct', 'invoke-static/range')))
     native = gate.MIGRATED[gate.SWITCH]
+    feedback = gate.MIGRATED[gate.ABOUT]
+    blocks.append(dex_class('Lfixture/Footer;', ''.join(call(feedback, m, gate.CURRENT_EXPORTS[feedback][m])
+                  .replace('invoke-direct', 'invoke-static/range') for m in ('addAction', 'layoutActions'))))
     blocks.append(dex_class('Lfixture/SwitchLeaf;', ''.join(call(native, m, gate.CURRENT_EXPORTS[native][m])
                   .replace('invoke-direct', 'invoke-static/range') for m in ('advance', 'bindActive'))))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
@@ -905,6 +908,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                 public native int deliver(android.view.View view,int op,long a,long b,long c); }"""
 
         # Current builds compile the drawable from the supplier Java source set below.
+        src = re.sub(r'^class NativeConfirmation(?:Dialog|Window)\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbSwitchMark\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
@@ -1487,7 +1491,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1562,7 +1566,7 @@ class NativeFineSeekPuck {
             for name, _, _ in changes:
                 owner = gate.APP + name + ';'
                 with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, name):
-                    if owner == gate.LEGACY_RANGE_SLOTS:
+                    if owner in (gate.CONFIRM_DIALOG, gate.APP + 'NativeConfirmationWindow;', gate.LEGACY_RANGE_SLOTS):
                         gate.check_dex((static | {owner: bad[owner]}).items(), gate.STATIC_SHIM_CAPTURE)
                     else:
                         gate.check_dex((good | {owner: bad[owner]}).items())
@@ -2098,13 +2102,15 @@ class PackageBoundaryTest(unittest.TestCase):
                                                        'NativeLibraryRangeView.kt', 'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         panel = str(java.parent / 'panel/java' / (gate.SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java'))
+        modal = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'NativeConfirmationWindow.kt'))
+        settings.extend(str(directory / name) for name in ('NativeScreen.kt', 'NativeConfirmationSheet.kt'))
         access = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'AndroidAccessSettings.kt'))
         face = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'CompressionSliderFace.kt'))
         parcel = java.parent / 'legacy-parcel'
         readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
-        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access, face]),
+        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access, face, modal]),
                               ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), str(directory / 'ReverbSwitchPorts.java'),
                                                 *map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
@@ -2182,6 +2188,37 @@ class PackageBoundaryTest(unittest.TestCase):
         gate.check_sources(self.root, contract=gate.INCIDENT_CAPTURE)
         with self.assertRaisesRegex(ValueError, 'missing executed compiler receipt'):
             gate.check_sources(self.root)
+
+    def test_current_confirmation_footer(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        inputs = {Path(path) for path in json.loads(receipt.read_text())['inputFiles']}
+        window, = (p for p in inputs if p.name == 'NativeReverbWindow.kt')
+        modal, = (p for p in inputs if p.name == 'NativeConfirmationWindow.kt')
+        root = Path(gate.__file__).resolve().parents[1]
+        gate.check_confirmation_sources(inputs, root, window)
+        for wrong in (inputs - {modal}, inputs | {window.with_name(modal.name)}):
+            with self.assertRaisesRegex(ValueError, 'modal inputs'):
+                gate.check_confirmation_sources(wrong, root, window)
+        original = modal.read_text()
+        for old, new in (('DialogFeedbackJni.addAction(window, resources.actionsId', 'DialogFeedbackJni.addAction(window, resources.titleId'),
+                         ('DialogFeedbackJni.layoutActions(window, resources.actionsId', 'other.layoutActions(window, resources.actionsId')):
+            def read(path):
+                return original.replace(old, new) if path == modal else path.read_bytes().decode()
+            with self.subTest(edge=old), patch.object(Path, 'read_text', read), self.assertRaisesRegex(ValueError, 'footer'):
+                gate.check_confirmation_sources(inputs, root, window)
+        good = dict(fixture_blocks(listener()))
+        with self.assertRaisesRegex(ValueError, 'footer invocation'):
+            gate.check_dex(((owner, body) for owner, body in good.items() if owner != 'Lfixture/Footer;'))
+        feedback = gate.MIGRATED[gate.ABOUT]
+        stale = call(feedback, 'createConfirmationDialog', '(Landroid/content/Context;)V').replace('invoke-direct', 'invoke-static')
+        with self.assertRaisesRegex(ValueError, 'obsolete createConfirmationDialog'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(dex_class('Lother/Stale;', stale)))))
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exported, managed = gate.contract_tables(profile)
+            self.assertIn('createDialog', exported[gate.APP + 'NativeConfirmationWindow;'])
+            self.assertIn('cancel', managed[gate.CONFIRM_DIALOG])
+        self.assertNotIn('createConfirmationDialog', gate.CURRENT_EXPORTS[feedback])
 
     def test_selected_compression_slider_face(self):
         self.receipts()
@@ -2346,7 +2383,7 @@ class DynamicMaterialLinkTest(unittest.TestCase):
             gate.check_surface_linkage('fixture', self.reports())
 
     def test_wrong_file_move_and_dialog_providers(self):
-        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog',
+        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_addAction',
                        'HomeDurationBridge_project', 'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.widget.FrameLayout
 import org.junit.Assert.*
@@ -23,7 +25,7 @@ class NativeConfirmationSheetTest {
             val page = NativePage("Caller", emptyList(), sheet = sheet)
             renderer.present("home", page)
             // Attach a real dialog to the old owner while the unstarted renderer has no JNI viewport.
-            val oldOwner = NativeConfirmationWindow(activity) { fail("Retired dialog delivered an action"); false }
+            val oldOwner = NativeConfirmationWindow(activity, confirmationWindowResources) { fail("Retired dialog delivered an action"); false }
             val oldDialog = NativeConfirmationDialog(activity, R.style.NativeConfirmationLight)
             val ownerField = NativeReverbWindow::class.java.getDeclaredField("confirmation").apply { isAccessible = true }
             val dialogField = NativeConfirmationWindow::class.java.getDeclaredField("dialog").apply { isAccessible = true }

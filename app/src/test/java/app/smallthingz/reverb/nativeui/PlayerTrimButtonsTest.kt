@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import android.content.Intent
 import android.os.SystemClock
 import android.view.Gravity
@@ -30,6 +31,74 @@ class NativeConfirmationWindowTest {
     }
 
     @Test
+    fun acceptedAnimatedBackCannotRetireOrRearmReplacementSheet() {
+        org.junit.Assume.assumeTrue("Requires an animated dismissal", android.animation.ValueAnimator.areAnimatorsEnabled())
+        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val cancel = NativeItem("cancel", "Cancel")
+        val confirm = NativeItem("confirm", "Confirm")
+        val first = NativeConfirmationSheet("First", "Review first", listOf(cancel, confirm),
+            cancel.id, animateDismiss = true)
+        val replacement = first.copy(title = "Replacement", actions = listOf(cancel, confirm.copy(enabled = false)),
+            animateDismiss = false)
+        val callbacks = mutableListOf<String>()
+        val rebound = java.util.concurrent.CountDownLatch(1)
+        lateinit var owner: NativeConfirmationWindow
+        owner = NativeConfirmationWindow(activity, confirmationWindowResources) { id ->
+            callbacks += id
+            if (callbacks.size == 1 && id == cancel.id) {
+                owner.bind(replacement, false)
+                rebound.countDown()
+            }
+            true
+        }
+        // Same physical-dialog observation seam as the existing mounted selector.
+        fun mounted() = NativeConfirmationWindow::class.java.getDeclaredField("dialog").run {
+            isAccessible = true
+            get(owner) as app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
+        }
+        lateinit var original: app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
+        lateinit var staleCancel: () -> Unit
+        lateinit var next: ComponentDialog
+        try {
+            runOnDeviceMain {
+                owner.bind(first, false)
+                original = mounted()
+            }
+            awaitFocus(original)
+            runOnDeviceMain {
+                staleCancel = requireNotNull(original.requestCancel)
+                original.onBackPressedDispatcher.onBackPressed()
+                // Back commits the exit now; dispatch belongs to its completion, not entry.
+                assertTrue(callbacks.isEmpty())
+            }
+            assertTrue("Animated dismissal did not dispatch", rebound.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            runOnDeviceMain {
+                next = mounted()
+                assertNotSame(original, next)
+                assertFalse(original.isShowing)
+                assertTrue(next.isShowing)
+            }
+            awaitFocus(next)
+            runOnDeviceMain {
+                val footer = requireNotNull(next.findViewById<FrameLayout>(R.id.confirm_actions))
+                val disabled = footer.getChildAt(1) as Button
+                assertFalse(disabled.isEnabled)
+                // The old and new sheets both admit cancel: an ID-only check would accept this.
+                staleCancel()
+                disabled.performClick()
+                assertEquals(listOf(cancel.id), callbacks)
+                assertTrue(next.isShowing)
+                next.onBackPressedDispatcher.onBackPressed()
+                assertEquals(listOf(cancel.id, cancel.id), callbacks)
+                assertFalse(next.isShowing)
+            }
+        } finally {
+            runOnDeviceMain { owner.close(); activity.finish() }
+        }
+    }
+
+    @Test
     fun bottomWindowRequiresFocusAndRetriesRejectedActionsBeforeDismissal() {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
@@ -38,7 +107,7 @@ class NativeConfirmationWindowTest {
         var accept = false
         lateinit var shown: ComponentDialog
         var duringDispatch: (() -> Unit)? = null
-        val owner = NativeConfirmationWindow(activity) { id ->
+        val owner = NativeConfirmationWindow(activity, confirmationWindowResources) { id ->
             calls += id
             // Back during the synchronous owner callback cannot dispatch again.
             shown.onBackPressedDispatcher.onBackPressed()
