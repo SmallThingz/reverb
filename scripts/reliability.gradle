@@ -67,6 +67,8 @@ allprojects {
             variant.hostTests.get('UnitTest').enable = true
         }
         dependencies {
+            // Only the reference UI and its interaction probes use RecyclerView.
+            reliabilityImplementation 'androidx.recyclerview:recyclerview:1.4.0'
             // The QA font probe exercises EmojiCompat initialization directly.
             reliabilityImplementation 'androidx.emoji2:emoji2:1.4.0'
             reliabilityImplementation 'androidx.activity:activity-compose:1.13.0'
