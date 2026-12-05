@@ -12,6 +12,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.Button
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.ButtonPresentation
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,7 +75,8 @@ class NativeLibraryToolbarGlyphMotionTest {
                 // Both inks use full green. Blue independently distinguishes the endpoint tints.
                 setTextColor(if (home) Color.CYAN else Color.GREEN)
             }
-            ReverbToolbarIcons.bind(button, if (home) "incidents" else "back", 23, false, Color.TRANSPARENT)
+            reverbButtonPresentation.bind(button, if (home) ButtonPresentation.INCIDENTS else ButtonPresentation.BACK,
+                23, false, Color.TRANSPARENT)
             root.addView(button, FrameLayout.LayoutParams(buttonSize, buttonSize, Gravity.LEFT or Gravity.TOP).apply {
                 leftMargin = left
                 topMargin = top

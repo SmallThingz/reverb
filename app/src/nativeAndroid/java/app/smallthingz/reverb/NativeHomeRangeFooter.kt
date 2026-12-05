@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ButtonPresentation
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 
 import android.content.Context
@@ -39,11 +40,11 @@ internal class NativeHomeRangeFooter(context: Context, val draft: String, dark: 
 
     private val close = action("draft.cancel").apply {
         text = context.getString(R.string.close)
-        ReverbToolbarIcons.bind(this, "cancel", 24, false, ink)
+        reverbButtonPresentation.bind(this, ButtonPresentation.CANCEL, 24, false, ink)
     }
     private val export = action("range.submit").apply {
         setPaddingRelative(dp(15), 0, dp(15), 0)
-        ReverbToolbarIcons.bind(this, "save", 20, true, ink)
+        reverbButtonPresentation.bind(this, ButtonPresentation.SAVE, 20, true, ink)
     }
     private val buffer = TextView(context).apply {
         tag = "range.buffer"

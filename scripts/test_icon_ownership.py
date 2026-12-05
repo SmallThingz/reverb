@@ -89,10 +89,22 @@ class AppIconOwnershipTest(unittest.TestCase):
             if 'android:pathData=' in resource.read_text():
                 self.assertIn(resource, allowed, str(resource))
 
+    def test_button_bootstrap_uses_released_resource_order(self):
+        bootstrap = (ROOT / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbWindowBootstrap.kt').read_text()
+        init = re.search(r'val\s+reverbButtonPresentation\s*=\s*ButtonPresentation\((.*?)^\)', bootstrap, re.S | re.M)
+        self.assertIsNotNone(init)
+        args = [re.sub(r'\s+', '', arg) for arg in init[1].split(',') if arg.strip()]
+        icons = ('warning settings format_list_bulleted arrow_back save export_range delete close check undo share '
+                 'select_all info edit content_cut folder restart_alt').split()
+        self.assertEqual(['ReverbAndroidTypography.port()', 'R.id.reverb_toolbar_icon_binding',
+                          'R.id.native_settings_storage', *('R.drawable.reverb_icon_' + icon for icon in icons),
+                          'R.drawable.reverb_brand_plate', 'R.drawable.ic_launcher_foreground',
+                          'R.color.reverb_brand_outline'], args)
+
     def test_icon_adapters_do_not_generate_paths(self):
         sources = ROOT / 'app/src'
         for source in [*(sources / 'main/java').rglob('*Icon*.kt'),
-                       sources / 'nativeAndroid/java/app/smallthingz/reverb/ReverbToolbarIcons.kt']:
+                       ROOT / 'native-components/app/reverb/android/java/app/smallthingz/nativecomponents/reverb/ButtonPresentation.java']:
             self.assertIsNone(re.search(r'\b(?:moveTo|lineTo|cubicTo|rCubicTo|pathData|ImageVector)\b',
                                         source.read_text()), str(source))
 

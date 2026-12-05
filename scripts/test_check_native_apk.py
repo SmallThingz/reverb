@@ -216,7 +216,7 @@ def other_classes():
             natives = '  Instance fields   -\n' + fields + '  Direct methods    -\n' + natives
             natives += call(owner, 'bindIds', '()V').replace('invoke-direct', 'invoke-static')
             natives += call(owner, 'initialize', gate.CURRENT_EXPORTS[owner]['initialize'])
-        if owner == gate.APP + 'ReverbToolbarIcons;':
+        if owner == gate.BUTTON_PORT:
             natives += call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
         if owner in gate.PROJECTION_EXPORTS:
             natives = projection_fixture(owner) + natives
@@ -623,9 +623,9 @@ class DexBoundaryTest(unittest.TestCase):
                 with self.subTest(field=name), self.assertRaisesRegex(ValueError, 'projection field'):
                     gate.check_dex((good | {owner: good[owner].replace("name : '"+name+"'", "name : 'wrong'")}).items())
         glyph = call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
-        toolbar = gate.APP + 'ReverbToolbarIcons;'
-        with self.assertRaisesRegex(ValueError, 'projection app caller'):
-            gate.check_dex((good | {toolbar: good[toolbar].replace(glyph, ''), gate.ACTIVITY: good[gate.ACTIVITY]+glyph}).items())
+        port = gate.BUTTON_PORT
+        with self.assertRaisesRegex(ValueError, 'wrong button glyph constructor'):
+            gate.check_dex((good | {port: good[port].replace(glyph, glyph.replace('invoke-direct', 'invoke-static'))}).items())
 
     def test_both_reveal_paths_must_reach_native_geometry(self):
         owner = 'Lfixture/RevealCaller;'
@@ -920,14 +920,15 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
         src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openConfigured(w,f,f,f,getClassLoader(),new ' + pkg + 'ReverbWindowBindings('
-                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding(),new ' + pkg + 'ClearanceDialResources()))')
+                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding(),new ' + pkg + 'ClearanceDialResources(),new ' + pkg + 'ButtonPresentation(app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),' + ','.join(['1'] * 22) + ')))')
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
         src = src.replace('class NativeReverbWindow {', 'class NativeReverbWindow { '
             + pkg + 'NativeHomeBufferProjection projection = new ' + pkg + 'NativeHomeBufferProjection(); '
             + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
-        src = src.replace('class ReverbToolbarIcons {', 'class ReverbToolbarIcons { Object glyph() { return new ' + pkg + 'NativeHomeGlyphDrawable(null,1f,160); } ')
+        sources.pop('NativeSettingsStorage.java', None)
+        src = re.sub(r'^class ReverbToolbarIcons .*$', '', src, flags=re.M)
         # The current wheel paints in an Android callback, not the generic supplier caller.
         src = src.replace('class NativeHomeDurationWheel {', """class NativeHomeDurationWheel extends android.view.ViewGroup {
             NativeHomeDurationWheel(android.content.Context c) { super(c); }
@@ -1463,16 +1464,17 @@ class NativeFineSeekPuck {
             for owner, name, signature in (
                 (gate.CLEARANCE_PORT, 'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I'),
                 (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
-                (gate.SETTINGS_STORAGE, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
-                (gate.SETTINGS_STORAGE, 'surface', '(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V'),
+                (gate.BUTTON_PORT, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
+                (gate.BUTTON_PORT, 'bind', '(Landroid/widget/Button;IIZI)V'),
+                (gate.BUTTON_PORT, 'bindStorage', '(Landroid/widget/Button;IIZIZIII)V'),
                 (gate.TEXT_PORT, 'measureTimestamp', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)J'),
                 (gate.TEXT_PORT, 'bindRole', '(Landroid/widget/TextView;I)V'),
                 (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
             ):
-                self.assertTrue(({name, signature} if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT) else {owner[1:-1], name, signature}) <= gate.lookup_literals())
+                self.assertTrue(({name, signature} if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT, gate.BUTTON_PORT) else {owner[1:-1], name, signature}) <= gate.lookup_literals())
                 header = r"(type\s*: '" + re.escape(signature) + r"'\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
                 for wrong in (good[owner].replace(signature, '()I'),
-                              re.sub(header, r'\g<1>PUBLIC STATIC)' if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT) else r'\g<1>PUBLIC)', good[owner]),
+                              re.sub(header, r'\g<1>PUBLIC STATIC)' if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT, gate.BUTTON_PORT) else r'\g<1>PUBLIC)', good[owner]),
                               re.sub(header, r'\g<1>STATIC NATIVE)', good[owner])):
                     self.assertNotEqual(good[owner], wrong)
                     broken = good | {owner: wrong}
@@ -1950,8 +1952,7 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_settings_static_lookups_in_successor_only(self):
         renderer = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
         gate.check_static_lookups(renderer)
-        for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),
-                             (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS)):
+        for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),):
             for name, sig in gate.MANAGED[owner].items():
                 self.assertTrue({owner[1:-1], name, sig} <= gate.lookup_literals())
                 for old, new in ((owner[1:-1], other[1:-1]), ('call_static_method', 'call_method'), (sig, '()I')):
@@ -2103,8 +2104,8 @@ class PackageBoundaryTest(unittest.TestCase):
         controls.append(str(directory / 'ReverbWindowBootstrap.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
         controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt'))
-        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
-                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt',
+        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
+                                                       'NativeSettingsSelectorSlots.kt', 'NativeLibraryScreen.kt',
                                                        'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',
                                                        'NativeLibraryRangeView.kt', 'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'

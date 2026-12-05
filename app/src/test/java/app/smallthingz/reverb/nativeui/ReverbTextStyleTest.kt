@@ -17,6 +17,7 @@ import app.smallthingz.nativecomponents.reverb.TypographyJni
 import app.smallthingz.reverb.ReverbAndroidRuntime
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.clearanceDialResources
+import app.smallthingz.reverb.reverbButtonPresentation
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
@@ -147,17 +148,21 @@ class ReverbTextStyleTest {
         assertNull(b.getTag(binding))
         val switches = SwitchBinding(R.string.switch_role, R.string.state_on, R.string.state_off)
         val missingTypography = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(null, switches, clearanceDialResources)
+            ReverbWindowBindings(null, switches, clearanceDialResources, reverbButtonPresentation)
         }
         assertTrue(missingTypography.message.orEmpty().contains("configured typography port is required"))
         val missingSwitch = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(first, null, clearanceDialResources)
+            ReverbWindowBindings(first, null, clearanceDialResources, reverbButtonPresentation)
         }
         assertTrue(missingSwitch.message.orEmpty().contains("configured switch binding is required"))
         val missingClearance = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(first, switches, null)
+            ReverbWindowBindings(first, switches, null, reverbButtonPresentation)
         }
         assertTrue(missingClearance.message.orEmpty().contains("Configured clearance resources are required"))
+        val missingButtons = assertThrows(NullPointerException::class.java) {
+            ReverbWindowBindings(first, switches, clearanceDialResources, null)
+        }
+        assertTrue(missingButtons.message.orEmpty().contains("A configured button presentation is required"))
         val frame = FrameLayout(context)
         val rejected = assertThrows(RuntimeException::class.java) {
             RendererBridge.openConfigured(Any(), frame, frame, frame, javaClass.classLoader, null)
