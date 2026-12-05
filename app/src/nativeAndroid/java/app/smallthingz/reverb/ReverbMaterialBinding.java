@@ -15,9 +15,24 @@ import android.view.View;
 final class ReverbMaterialBinding extends LayerDrawable {
     // Called exclusively by the UI-thread renderer. Mounted BitmapDrawables own the tile.
     private static WeakReference<Bitmap> grain = new WeakReference<>(null);
+    private static WeakReference<BitmapShader> foreground = new WeakReference<>(null);
 
     static Bitmap cachedGrain() { return grain.get(); }
-    static void publishGrain(Bitmap bitmap) { grain = new WeakReference<>(bitmap); }
+    static void publishGrain(Bitmap bitmap) {
+        grain = new WeakReference<>(bitmap);
+        foreground.clear();
+    }
+
+    /** UI thread. Foreground surfaces use the page's unshifted tile, including on a cold preview. */
+    static BitmapShader foregroundGrain(View owner) {
+        BitmapShader shader = foreground.get();
+        if (shader != null) return shader;
+        // A cold page obtains the tile through the same Rust generator and keeps it live
+        // until we take the zero-phase shader. No install on the host is required.
+        LayerDrawable page = (LayerDrawable) windowEdge(owner, false, false);
+        ShapeDrawable layer = (ShapeDrawable) page.getDrawable(1);
+        return (BitmapShader) layer.getPaint().getShader();
+    }
 
     /** Caller owns this drawable until stop/detach. Request on the UI thread. */
     static Drawable windowEdge(View contextHost, boolean dark, boolean status) {
@@ -28,7 +43,12 @@ final class ReverbMaterialBinding extends LayerDrawable {
     private static native Drawable nativeWindowEdge(View host, boolean dark, boolean status, float density);
 
     static Drawable grainLayer(Bitmap bitmap, int alpha, int x, int y) {
-        BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+        boolean share = x == 0 && y == 0 && bitmap == cachedGrain();
+        BitmapShader shader = share ? foreground.get() : null;
+        if (shader == null) {
+            shader = new BitmapShader(bitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+            if (share) foreground = new WeakReference<>(shader);
+        }
         if (x != 0 || y != 0) {
             Matrix phase = new Matrix();
             phase.setTranslate(x, y);

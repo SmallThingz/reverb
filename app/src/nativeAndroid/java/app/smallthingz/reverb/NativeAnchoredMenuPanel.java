@@ -83,7 +83,7 @@ final class NativeAnchoredMenuPanel extends ScrollView {
             Arrays.fill(corners, dp(18));
             ShapeDrawable grain = new ShapeDrawable(new RoundRectShape(corners, null, null));
             Paint paint = grain.getPaint();
-            paint.setShader(NativeSurfaceMaterial.grainShader());
+            paint.setShader(ReverbMaterialBinding.foregroundGrain(this));
             paint.setDither(true);
             paint.setFilterBitmap(true);
             paint.setAlpha(alpha);

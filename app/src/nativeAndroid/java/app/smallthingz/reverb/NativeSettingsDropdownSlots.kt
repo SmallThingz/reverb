@@ -14,7 +14,9 @@ import org.smallthingz.ui.ChoiceStyle
 internal data class NativeSettingsDropdownModel(val keys: List<String>, val labels: List<String>, val selected: Int)
 
 /** Reverb's caption/value rows are single-line, including the repeated faces on the wheel. */
-internal fun settingsDropdownRow(context: Context, style: ChoiceStyle): ChoiceRow {
+internal fun settingsDropdownRow(
+    context: Context, style: ChoiceStyle, first: Boolean = false, last: Boolean = false, popup: Boolean = false,
+): ChoiceRow {
     fun clipLabels(view: View) {
         if (view is TextView) {
             view.maxLines = 1
@@ -23,7 +25,10 @@ internal fun settingsDropdownRow(context: Context, style: ChoiceStyle): ChoiceRo
             for (i in 0 until view.childCount) clipLabels(view.getChildAt(i))
         }
     }
-    return ChoiceRow(context, style).also(::clipLabels)
+    return ChoiceRow(context, style).also { row ->
+        clipLabels(row)
+        row.background = ReverbChoiceSurface(style, ReverbMaterialBinding.foregroundGrain(row), first, last, popup)
+    }
 }
 
 internal fun ChoiceRow.bindSettingsAnchor(item: NativeItem) {
@@ -55,7 +60,6 @@ internal class NativeSettingsDropdownSlots(private val dispatch: (String, String
                 face.tag = item.id
                 face.setOnClickListener { open(created) }
                 face.accessibilityDelegate = openOptions
-                face.surface(false, false, popup = false)
                 layer.addView(face)
             }
         }

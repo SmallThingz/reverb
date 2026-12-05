@@ -155,7 +155,10 @@ class SettingsSelectorAppearanceTest {
                     assertEquals(dp(14).toFloat(), selected.textSize, 0.51f)
                     assertEquals(dp(20), selected.lineHeight)
                     assertEquals(dp(16), requireNotNull(selected.compoundDrawablesRelative[0]).bounds.width())
-                    assertCapsule(choices, 30, if (dark) 0xff0e0e0e.toInt() else 0xfffcfcfc.toInt())
+                    val field = if (dark) 0xff0e0e0e.toInt() else 0xfffcfcfc.toInt()
+                    assertCapsule(choices, 30, field)
+                    assertArrayEquals("Mounted theme selector", releasedMaterialStrip(field, if (dark) 128 else 51),
+                        materialStrip((choices.first().parent as FrameLayout).background))
                     if (Build.VERSION.SDK_INT >= 34) {
                         val fill = activity.getColor(if (dark) android.R.color.system_primary_dark else android.R.color.system_primary_light)
                         val ink = activity.getColor(if (dark) android.R.color.system_on_primary_dark else android.R.color.system_on_primary_light)

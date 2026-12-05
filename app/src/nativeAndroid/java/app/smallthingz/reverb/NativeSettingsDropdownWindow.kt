@@ -346,10 +346,9 @@ internal class NativeSettingsDropdownWindow(
         }
         for (index in mounted) {
             val face = rows.getOrPut(index) {
-                settingsDropdownRow(context, style).also { face ->
+                settingsDropdownRow(context, style, popup = true).also { face ->
                     face.bind(item.label, model.labels[index], option = false, marked = false)
                     face.contentDescription = model.labels[index]
-                    face.surface(false, false, popup = true)
                     face.setOnClickListener { if (face.isFocusable && rows[index] === face) collapse(index) }
                     panel.addView(face, 0, FrameLayout.LayoutParams(-1, row, Gravity.TOP))
                 }

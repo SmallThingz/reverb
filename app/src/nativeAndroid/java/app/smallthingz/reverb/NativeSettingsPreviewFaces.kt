@@ -25,7 +25,6 @@ internal class NativeSettingsPreviewFaces(private val layer: FrameLayout) {
                     if (item.dropdown == null) continue
                     val style = ChoiceStyle(layer.context, android.R.attr.isLightTheme)
                     settingsDropdownRow(layer.context, style).apply {
-                        surface(false, false, popup = false)
                         bindSettingsAnchor(item)
                     }
                 }

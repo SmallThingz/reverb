@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.ShapeDrawable;
 import android.view.View;
 import android.widget.CheckedTextView;
 import android.widget.FrameLayout;
@@ -84,10 +85,14 @@ public class ReverbSwitchBindingTest {
     private static WeakReference<Bitmap> mountGrain(View first, View second, ReferenceQueue<Bitmap> retired) {
         Bitmap tile = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888);
         ReverbMaterialBinding.publishGrain(tile);
-        for (View host : new View[]{first, second}) {
-            Drawable bitmap = ReverbMaterialBinding.grainLayer(ReverbMaterialBinding.cachedGrain(), 255, 339, 891);
-            host.setBackground(new ReverbMaterialBinding(new Drawable[]{bitmap}, 1, 2, 3, 1));
-        }
+        ShapeDrawable page = (ShapeDrawable) ReverbMaterialBinding.grainLayer(tile, 56, 0, 0);
+        first.setBackground(new ReverbMaterialBinding(new Drawable[]{page}, 1, 2, 3, 1));
+        ShapeDrawable field = new ShapeDrawable();
+        field.getPaint().setShader(ReverbMaterialBinding.foregroundGrain(second));
+        second.setBackground(new ReverbMaterialBinding(new Drawable[]{field}, 1, 2, 3, 1));
+        assertSame(page.getPaint().getShader(), field.getPaint().getShader());
+        ShapeDrawable status = (ShapeDrawable) ReverbMaterialBinding.grainLayer(tile, 255, 339, 891);
+        assertNotSame(status.getPaint().getShader(), field.getPaint().getShader());
         return new WeakReference<>(tile, retired);
     }
 

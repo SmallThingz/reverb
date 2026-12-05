@@ -127,6 +127,11 @@ class NativeSettingsDropdownWindowTest {
             lateinit var held: View
             runOnDeviceMain {
                 held = children(panel).single { it.contentDescription == labels[index] && it.isSelected }
+                val dark = org.smallthingz.ui.NativeSurfaceMaterial.isDark(anchor.context)
+                val field = if (dark) 0xff0e0e0e.toInt() else 0xfffcfcfc.toInt()
+                val expected = releasedMaterialStrip(field, if (dark) 128 else 51)
+                assertArrayEquals("Mounted Settings anchor", expected, materialStrip(anchor.background))
+                assertArrayEquals("Mounted selected wheel option", expected, materialStrip(held.background))
                 touch(MotionEvent.ACTION_DOWN, held.width / 4f, held.y + held.height / 2f)
                 assertTrue(held.isPressed)
                 assertNotNull(held.foreground)

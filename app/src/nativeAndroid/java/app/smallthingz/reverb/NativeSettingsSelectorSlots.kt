@@ -193,7 +193,9 @@ private class SelectorSection(
             val radius = dp(recipe.surfaceRadiusDp).toFloat()
             val fill = rounded(recipe.fieldColor ?: color(NativeSurfaceMaterial.NEUTRAL_FILL), radius)
             val grain = ShapeDrawable(RoundRectShape(FloatArray(8) { radius }, null, null)).apply {
-                paint.shader = NativeSurfaceMaterial.grainShader()
+                paint.shader = ReverbMaterialBinding.foregroundGrain(capsule)
+                paint.isDither = true
+                paint.isFilterBitmap = true
                 paint.alpha = NativeSurfaceMaterial.foregroundGrainAlpha(dark)
             }
             val stroke = rounded(Color.TRANSPARENT, radius).apply {
