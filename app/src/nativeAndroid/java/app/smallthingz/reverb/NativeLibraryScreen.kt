@@ -303,7 +303,7 @@ internal class NativeLibraryScreen(
     }
 
     private fun install(records: List<RecordingEntity>, authoritative: Boolean, afterDeletion: Boolean = false) {
-        val previous = rows.associateBy { it.recording.id }
+        val previous = byId
         rows = records.map { recording ->
             val old = previous[recording.id]?.takeIf { same(it.recording, recording) }
             val retainProof = afterDeletion && old?.verified == true &&
@@ -422,9 +422,21 @@ internal class NativeLibraryScreen(
 
     private fun rebuildSections(jobs: List<PendingSave> = DurableSaveJobs.state.value) {
         pendingOutputs = pendingSaveOutputIdentities(jobs)
-        val visible = rows.filter { row -> unknownDeletion != null || undo.none { it.key == row.key } }.map(Row::recording)
-        visibleIdentities = visible.associate { it.id to it.fileIdentity }
-        val recordings = visible.filterNot { recordingOwnedByPendingSave(it, pendingOutputs) }
+        // Unknown deletion outcomes must stay visible. Never use recording IDs here:
+        // a replacement at the same ID is a different row and does not belong to the undo batch.
+        val suppressUndo = unknownDeletion == null && undo.isNotEmpty()
+        val hidden = if (suppressUndo && rows.size > 1 && undo.size > 1) undo.mapTo(HashSet(), Row::key) else null
+        val n = rows.size
+        val capacity = if (n < (1 shl 30)) n + n / 3 + 1 else Int.MAX_VALUE
+        val identities = LinkedHashMap<String, String>(capacity)
+        val recordings = ArrayList<RecordingEntity>(n)
+        for (row in rows) {
+            if (suppressUndo && (hidden?.contains(row.key) ?: undo.any { it.key == row.key })) continue
+            val recording = row.recording
+            identities[recording.id] = recording.fileIdentity
+            if (!recordingOwnedByPendingSave(recording, pendingOutputs)) recordings.add(recording)
+        }
+        visibleIdentities = identities
         finishedSections = buildLibraryListItems(activity, recordings)
         finishedSlots = finishedSections.map(::slot)
         if (marked.isNotEmpty() || menuKey != null) {
