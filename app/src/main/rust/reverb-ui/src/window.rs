@@ -127,7 +127,7 @@ mod android {
     use super::{Page, Scene, Result, WindowError, IRect};
     use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
 
-    use jni::{Env, JValue, JavaVM, jni_sig, jni_str, objects::{JClassLoader, JObject, JString}, refs::Global};
+    use jni::{Env, JValue, JavaVM, jni_sig, jni_str, objects::{JClassLoader, JIntArray, JObject, JString}, refs::Global};
     use native_ui::{
         android::{AndroidActionBridge, MountedAndroidActions, AndroidAppWindow, AndroidEditableBridge, AndroidEditableField, bind_child_bounds},
         app::AppHost, dsl::{ActionId, ButtonLabelLayout, Content, Node, RadioChoice, TextField, TextFieldDeclaration},
@@ -214,7 +214,7 @@ mod android {
             Ok(())
         }
 
-        pub fn present(&mut self, env: &mut Env<'_>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32, settings_geometry: crate::settings::Geometry) -> Result<Vec<i32>> {
+        pub fn present<'local>(&mut self, env: &mut Env<'local>, width: i32, height: i32, density: f32, dark: bool, rtl: bool, font_scale: f32, settings_geometry: crate::settings::Geometry) -> Result<JIntArray<'local>> {
             if width < 1 || height < 1 || !density.is_finite() || density <= 0. || !font_scale.is_finite() || font_scale <= 0. { return Err(WindowError::Invalid("Invalid window metrics")); }
             let mut scene = Scene { width, height, density, dark, rtl, font_scale, title_bounds: None, placements: Vec::new() };
             // Only the stationary capture scene negotiates child measure specs with Android.
@@ -566,13 +566,9 @@ mod android {
                 self.fields[&id].unmount(env)?;
                 self.fields.remove(&id);
             }
-            if let Some(catalog) = &mut self.catalog {
-                if catalog.report {
-                    geometry.push(-1); // Absolute slot starts followed by the bottom of the final slot.
-                    geometry.extend_from_slice(&catalog.starts);
-                    catalog.report = false;
-                }
-            }
+            let report = self.catalog.as_mut().filter(|catalog| catalog.report);
+            if report.is_some() { geometry.push(-1); }
+            let split = geometry.len();
             if let Some(bottom) = intrinsic_bottom {
                 geometry.extend([-2, bottom]);
                 content_height = content_height.max(bottom);
@@ -583,7 +579,21 @@ mod android {
                 geometry.extend([-4, r.left, r.top, r.right, r.bottom, -5, one, two, cap, 0]);
             }
             geometry[0] = content_height;
-            Ok(geometry)
+            let starts = report.as_ref().map_or(&[][..], |catalog| catalog.starts.as_slice());
+            let len = geometry.len().checked_add(starts.len()).filter(|&n| n <= i32::MAX as usize)
+                .ok_or(WindowError::Invalid("Geometry exceeds JNI array length"))?;
+            let output = env.new_int_array(len)?;
+            if starts.is_empty() {
+                output.set_region(env, 0, &geometry)?;
+            } else {
+                let (prefix, suffix) = geometry.split_at(split);
+                output.set_region(env, 0, prefix)?;
+                output.set_region(env, split as i32, starts)?;
+                if !suffix.is_empty() { output.set_region(env, (split + starts.len()) as i32, suffix)?; }
+            }
+            // A failed allocation or region write must not consume the pending catalog report.
+            if let Some(catalog) = report { catalog.report = false; }
+            Ok(output)
         }
 
         pub fn close(&mut self, env: &mut Env<'_>) -> Result<()> {

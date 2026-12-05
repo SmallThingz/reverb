@@ -70,10 +70,8 @@ mod android {
                 let (page, catalog) = window::Page::decode(&bytes)?;
                 window.bind(page, catalog)?;
             }
-            let geometry = window.present(env, width, height, density, dark, rtl, font_scale,
+            let output = window.present(env, width, height, density, dark, rtl, font_scale,
                 crate::settings::Geometry { clearance_width_dp, tile_gutter_dp, compression_height_px })?;
-            let output = env.new_int_array(geometry.len())?;
-            output.set_region(env, 0, &geometry)?;
             Ok(output.into_raw())
         }).resolve::<ThrowRuntimeExAndDefault>()
     }
