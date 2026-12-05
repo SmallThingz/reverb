@@ -258,6 +258,7 @@ CURRENT_MANAGED = MANAGED | {
 }
 CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
 CURRENT_MANAGED[CLEARANCE_PORT] = CURRENT_MANAGED.pop(SETTINGS_DIAL)
+CURRENT_MANAGED[TEXT_PORT]['bindSettingsEditor'] = CURRENT_MANAGED.pop(SETTINGS_APPEARANCE)['bindEditor']
 del CURRENT_MANAGED[OLD_ICONS]
 CURRENT_MANAGED[BUTTON_PORT] = {'bind': f'({BUTTON}IIZI)V', 'bindStorage': f'({BUTTON}IIZIZIII)V',
                                 'measure': CURRENT_MANAGED.pop(SETTINGS_STORAGE)['measure']}
@@ -604,7 +605,8 @@ def check_readout_refresh(label, facade):
     edge = ('if(!TextUtils.equals(target.text,text)){target.text=text'
             'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.refreshPlayerTimestamp(target)}')
     require(edge in label and label.count('.refreshPlayerTimestamp(') == 1, 'missing changed-text Label.write refresh')
-    require('privatestaticfinalTextViewTypographyPORT=newTextViewTypography(R.id.native_text_binding,R.id.native_timestamp_measure);'
+    require('privatestaticfinalTextViewTypographyPORT=newTextViewTypography(R.id.native_text_binding,R.id.native_timestamp_measure,'
+            'R.dimen.native_editor_cursor_width,R.integer.native_editor_selection_alpha);'
             in code(facade) and 'publicstaticTextViewTypographyport(){returnPORT;}' in code(facade), 'missing immutable typography port')
     require('publicstaticvoidrefreshPlayerTimestamp(TextViewview){PORT.refreshPlayerTimestamp(view);}'
             in code(facade), 'missing timestamp refresh facade delegation')
@@ -616,6 +618,19 @@ def check_port_lookup(source, receiver, name, port=TEXT_PORT):
     require(re.search(r'env\.call_method\s*\(\s*' + re.escape(receiver) + r'\s*,\s*'
                       + re.escape(f'jni_str!("{name}")') + r'\s*,\s*' + re.escape(f'jni_sig!("{sig}")'),
                       source), f'missing virtual {port}.{name}')
+
+
+def check_editor_mount(renderer):
+    # Rust owns this lookup, not a DEX caller. Check its place in the real editor loop.
+    code = re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', renderer))
+    loop = code.partition('for(index,bounds)ineditors{')[2].partition('letretired:')[0]
+    call = ('env.call_method(self.typography.as_obj(),jni_str!("bindSettingsEditor"),'
+            'jni_sig!("(Landroid/widget/EditText;I)V"),'
+            '&[JValue::Object(self.fields[&token].view()),(theme.accentasi32).into()])?;')
+    require('self.fields.insert(token,field);}ifself.page.route=="settings"{' + call +
+            '}crate::appearance::style_control(env,self.fields[&token].view(),' in loop and
+            code.count('jni_str!("bindSettingsEditor")') == 1 and SETTINGS_APPEARANCE[1:-1] not in code,
+            'missing or misplaced settings editor binding')
 
 
 def check_static_lookups(renderer):
@@ -1020,6 +1035,7 @@ def check_sources(receipts, variant='release', contract='current'):
                     label = window.with_name('NativeLibraryTimeReadout.kt')
                     facade = window.parent / 'nativeui/ReverbAndroidTypography.java'
                     require(label in inputs, 'missing selected timestamp label')
+                    check_editor_mount(renderer)
                     check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
                     appearance = (rust_src / 'appearance.rs').read_text()
                     check_port_lookup(appearance, 'typography', 'bindRole')
@@ -1051,6 +1067,8 @@ def check_sources(receipts, variant='release', contract='current'):
             check_parcel_selection(selected, app_src.parents[1], kotlin=False)
             port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
             require({facade, port} <= selected, 'missing selected timestamp facade/port')
+            require(not any(p.name in ('ReverbSettingsAppearance.java', 'ReverbSettingsAppearance.kt') for p in selected | inputs),
+                    'obsolete selected app settings editor owner')
             factory = window.with_name('ReverbSwitchPorts.java')
             package_window_port = port.with_name('ReverbWindowBindings.java')
             require(package_window_port in selected, 'missing selected ReverbWindowBindings.java')
@@ -1165,7 +1183,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1381,7 +1399,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1391,6 +1409,7 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
+            require(descriptor != SETTINGS_APPEARANCE, f'obsolete app settings editor owner {descriptor}')
             require(descriptor != BLOB, 'obsolete app measured blob View')
             require(descriptor not in LEGACY_CONFIRM,
                     f'obsolete app confirmation owner {descriptor}')
@@ -1435,6 +1454,7 @@ def check_dex(blocks, contract='current'):
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
             if contract == 'current':
+                require(owner != SETTINGS_APPEARANCE, f'obsolete app settings editor invocation {owner}.{name}')
                 require(owner != BLOB, f'obsolete app measured blob invocation {owner}.{name}')
                 require(owner not in LEGACY_CONFIRM, f'obsolete app confirmation invocation {owner}.{name}')
                 require((owner, name) != (MIGRATED[ABOUT], 'createConfirmationDialog'),
@@ -1662,6 +1682,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
     if library == RENDERER_LIB:
         if contract == 'current':
+            require(SETTINGS_APPEARANCE[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app settings editor lookup')
             require(SETTINGS_DIAL[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app clearance renderer lookup')
             require(CONFIRM_DIALOG[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app confirmation renderer lookup')
             require(MATERIAL[1:-1].encode() + b'\0' not in data,

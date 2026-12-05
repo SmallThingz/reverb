@@ -930,6 +930,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         src = src.replace('class NativeReverbWindow {', 'class NativeReverbWindow { '
             + pkg + 'NativeHomeBufferProjection projection = new ' + pkg + 'NativeHomeBufferProjection(); '
             + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
+        sources.pop('ReverbSettingsAppearance.java', None)
         sources.pop('NativeSettingsStorage.java', None)
         src = re.sub(r'^class ReverbToolbarIcons .*$', '', src, flags=re.M)
         # The current wheel paints in an Android callback, not the generic supplier caller.
@@ -952,6 +953,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             public final class R {
                 public static final class string { public static final int template_percent=3, in_progress=4;
                     public static int switch_role=5, state_on=6, state_off=7; }
+                public static final class dimen { public static final int native_editor_cursor_width=8; }
+                public static final class integer { public static final int native_editor_selection_alpha=9; }
                 public static final class id {
                 public static final int native_text_binding=1, native_timestamp_measure=2;
             }}'''
@@ -1062,6 +1065,11 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         dump = subprocess.check_output([os.environ.get('JAVAP', 'javap'), '-p', '-c', '-classpath', directory,
                                         'app.smallthingz.reverb.ReverbSwitchPorts'], text=True)
         check_compiled_switch_factory(dump)
+        facade = subprocess.check_output([os.environ.get('JAVAP', 'javap'), '-p', '-c', '-classpath', directory,
+            'app.smallthingz.reverb.nativeui.ReverbAndroidTypography'], text=True)
+        gate.require(re.search(r'invokespecial\s+#\d+\s+// Method app/smallthingz/nativecomponents/reverb/'
+                               r'TextViewTypography\."<init>":\(IIII\)V', facade.partition('static {};')[2]),
+                     'missing four-resource typography factory constructor')
     if compiler_cp:
         stdlib = os.environ['REVERB_KOTLIN_STDLIB']
         d8_classpath += ['--classpath', stdlib]
@@ -1472,7 +1480,7 @@ class NativeFineSeekPuck {
                 (gate.BUTTON_PORT, 'bindStorage', '(Landroid/widget/Button;IIZIZIII)V'),
                 (gate.TEXT_PORT, 'measureTimestamp', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)J'),
                 (gate.TEXT_PORT, 'bindRole', '(Landroid/widget/TextView;I)V'),
-                (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
+                (gate.TEXT_PORT, 'bindSettingsEditor', '(Landroid/widget/EditText;I)V'),
             ):
                 self.assertTrue(({name, signature} if owner in (gate.TEXT_PORT, gate.CLEARANCE_PORT, gate.BUTTON_PORT) else {owner[1:-1], name, signature}) <= gate.lookup_literals())
                 header = r"(type\s*: '" + re.escape(signature) + r"'\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
@@ -1502,7 +1510,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner|obsolete app measured blob View'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner|obsolete app measured blob View|obsolete app settings editor owner Lapp/smallthingz/reverb/nativeui/ReverbSettingsAppearance;'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1939,6 +1947,9 @@ class PackageBoundaryTest(unittest.TestCase):
         label = (root / 'NativeLibraryTimeReadout.kt').read_text()
         facade = (root / 'nativeui/ReverbAndroidTypography.java').read_text()
         gate.check_readout_refresh(label, facade)
+        with self.assertRaisesRegex(ValueError, 'immutable typography port'):
+            gate.check_readout_refresh(label, facade.replace('R.dimen.native_editor_cursor_width',
+                                                            'R.integer.native_editor_selection_alpha'))
         for wrong in (label.replace('!TextUtils.equals(target.text, text)', 'true'),
                       label.replace('target.text = text', '// target.text = text'),
                       label.replace('.refreshPlayerTimestamp(target)', '.refreshPlayerTimestamp(view)')):
@@ -1946,6 +1957,25 @@ class PackageBoundaryTest(unittest.TestCase):
                 gate.check_readout_refresh(wrong, facade)
         with self.assertRaisesRegex(ValueError, 'facade'):
             gate.check_readout_refresh(label, facade.replace('PORT.refreshPlayerTimestamp(view);', ''))
+
+    def test_settings_editor_mount_and_profile(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        renderer = (root / gate.RENDERER_SRC / 'window.rs').read_text()
+        gate.check_editor_mount(renderer)
+        for old, new in [('jni_str!("bindSettingsEditor")', 'jni_str!("bindEditor")'),
+                         ('(Landroid/widget/EditText;I)V', '(Landroid/widget/TextView;I)V'),
+                         ('if self.page.route == "settings"', 'if true')]:
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'settings editor binding'):
+                gate.check_editor_mount(renderer.replace(old, new))
+        historical = gate.contract_tables(gate.INCIDENT_CAPTURE)[1]
+        self.assertEqual(historical[gate.SETTINGS_APPEARANCE], {'bindEditor': '(Landroid/widget/EditText;I)V'})
+        self.assertNotIn(gate.SETTINGS_APPEARANCE, gate.CURRENT_MANAGED)
+        self.assertNotIn(gate.SETTINGS_APPEARANCE[1:-1], gate.lookup_literals())
+        good = dict(fixture_blocks(listener()))
+        stale = dex_class('Lother/Caller;', call(gate.SETTINGS_APPEARANCE, 'bindEditor',
+                          '(Landroid/widget/EditText;I)V').replace('invoke-direct', 'invoke-static'))
+        with self.assertRaisesRegex(ValueError, 'obsolete app settings editor invocation'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
 
     def test_timestamp_lookup_and_nullable_result(self):
         root = Path(gate.__file__).resolve().parents[1]

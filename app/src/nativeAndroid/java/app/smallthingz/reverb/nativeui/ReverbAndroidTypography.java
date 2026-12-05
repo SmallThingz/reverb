@@ -8,7 +8,8 @@ import app.smallthingz.reverb.R;
 /** Resource namespace and existing Android entry points; typography lives in the supplier. */
 public final class ReverbAndroidTypography {
     private static final TextViewTypography PORT =
-            new TextViewTypography(R.id.native_text_binding, R.id.native_timestamp_measure);
+            new TextViewTypography(R.id.native_text_binding, R.id.native_timestamp_measure,
+                    R.dimen.native_editor_cursor_width, R.integer.native_editor_selection_alpha);
 
     public static TextViewTypography port() { return PORT; }
 

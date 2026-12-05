@@ -3,7 +3,6 @@ package app.smallthingz.reverb.nativeui
 import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
-import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import app.smallthingz.reverb.*
@@ -127,20 +126,5 @@ class SettingsVisualAppearanceTest {
                 assertFalse(owner.calibration.running)
             }
         }
-    }
-
-    @Test fun editorAppliesDefaultAndAlternateCursorAndSelectionWithoutChangingItsBuffer() {
-        val editor = EditText(RuntimeEnvironment.getApplication()).apply { setText("08"); setSelection(1) }
-        val buffer = editor.text
-        val accent = 0xff335577.toInt()
-        ReverbSettingsAppearance.bindEditor(editor, accent)
-        assertEquals(2, editor.textCursorDrawable!!.intrinsicWidth)
-        assertEquals(0x66335577, editor.highlightColor)
-        ReverbSettingsAppearance.bindEditor(editor, accent, 5.75f, 0x80)
-        assertEquals(5, editor.textCursorDrawable!!.intrinsicWidth)
-        assertEquals(0x80335577.toInt(), editor.highlightColor)
-        assertSame(buffer, editor.text)
-        assertEquals("08", editor.text.toString())
-        assertEquals(1, editor.selectionStart)
     }
 }

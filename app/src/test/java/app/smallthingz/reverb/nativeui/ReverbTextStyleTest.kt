@@ -132,11 +132,19 @@ class ReverbTextStyleTest {
         ReverbAndroidRuntime.ensureLoaded()
         val binding = R.id.native_text_binding
         val timestamp = R.id.native_timestamp_measure
-        assertThrows(IllegalArgumentException::class.java) { TextViewTypography(0, timestamp) }
-        assertThrows(IllegalArgumentException::class.java) { TextViewTypography(binding, binding) }
-        assertThrows(IllegalArgumentException::class.java) { TextViewTypography(android.R.id.text1, timestamp) }
-        val first = TextViewTypography(binding, timestamp)
-        val second = TextViewTypography(timestamp, binding)
+        fun port(bindingId: Int, timestampId: Int) = TextViewTypography(bindingId, timestampId,
+            R.dimen.native_editor_cursor_width, R.integer.native_editor_selection_alpha)
+        assertThrows(IllegalArgumentException::class.java) { port(0, timestamp) }
+        assertThrows(IllegalArgumentException::class.java) { port(binding, binding) }
+        assertThrows(IllegalArgumentException::class.java) { port(android.R.id.text1, timestamp) }
+        assertThrows(IllegalArgumentException::class.java) {
+            TextViewTypography(binding, timestamp, 0, R.integer.native_editor_selection_alpha)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TextViewTypography(binding, timestamp, R.dimen.native_editor_cursor_width, 0)
+        }
+        val first = port(binding, timestamp)
+        val second = port(timestamp, binding)
         val context = RuntimeEnvironment.getApplication()
         val a = TextView(context)
         val b = TextView(context)
