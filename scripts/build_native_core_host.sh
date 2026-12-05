@@ -35,6 +35,8 @@ for i in "${!units[@]}"; do
     "${compiler[@]}" "${flags[@]}" -include "$tmp/app_smallthingz_nativecomponents_reverb_${classes[i]}.h" \
         -c "$src/${units[i]}" -o "$tmp/$i.o"
 done
+"${CXX:-c++}" -std=c++17 "${flags[@]}" -include "$tmp/app_smallthingz_nativecomponents_reverb_ShuttlePcmJni.h" \
+    -c "$src/cpp/shuttle_phase.cpp" -o "$tmp/shuttle_phase.o"
 lib=libreverb_file_move.so
 "${CXX:-c++}" -shared -Wl,-z,defs "-Wl,-soname,$lib" "$tmp"/*.o -lm -o "$tmp/$lib"
 awk '/^JNIEXPORT / {print $4}' "$tmp"/*.h | sort > "$tmp/expected"

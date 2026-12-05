@@ -63,6 +63,21 @@ internal object ShuttlePcmNative {
         }
     }
 
+    // An older already-loaded optional core can still supply the FIR without advertising phase search.
+    @Volatile private var missingCoarseSymbol = false
+
+    fun coarsePhase(window: ByteArray, tail: ByteArray, channels: Int, reverse: Boolean, nominal: Int,
+        first: Int, last: Int, grain: Int, output: Int, overlap: Int, stride: Int): Int {
+        if (grain > MAX_SOURCE_FRAMES || missingCoarseSymbol || !available) return -1
+        return try {
+            ShuttlePcmJni.coarsePhaseNative(window, tail, channels, reverse, nominal, first, last,
+                grain, output, overlap, stride)
+        } catch (_: UnsatisfiedLinkError) {
+            missingCoarseSymbol = true
+            -1
+        }
+    }
+
     fun filter(
         input: ByteArray,
         firstSourceFrame: Int,

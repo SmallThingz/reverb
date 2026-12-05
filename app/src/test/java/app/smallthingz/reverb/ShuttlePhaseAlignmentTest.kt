@@ -210,6 +210,34 @@ class ShuttlePhaseAlignmentTest {
         }
     }
 
+    @Test fun nativeCoarseSearchKeepsAbsoluteFrameOffsetsInBothDirections() {
+        // The qualified Linux unit-test task supplies the same core sources as Android.
+        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
+        app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries.loadCore()
+        val grain = 240
+        val overlap = 80
+        val nominal = 900
+        val first = nominal - 40
+        val last = nominal + 40
+        for (channels in 1..2) for (reverse in listOf(false, true)) {
+            val frameBytes = channels * 2
+            val window = ByteArray((last + grain) * frameBytes)
+            java.util.Random(74).nextBytes(window)
+            val winner = if (reverse) last else first
+            val tail = ByteArray(overlap * frameBytes)
+            for (i in 0 until overlap) {
+                val from = (winner + if (reverse) grain - 1 - i else i) * frameBytes
+                window.copyInto(tail, i * frameBytes, from, from + frameBytes)
+            }
+            fun coarse(pcm: ByteArray) =
+                app.smallthingz.nativecomponents.reverb.ShuttlePcmJni.coarsePhaseNative(
+                    pcm, tail, channels, reverse, nominal, first, last, grain, grain, overlap, 4)
+            assertEquals(winner, coarse(window))
+            // One missing byte at the far grain boundary must decline, never read a partial frame.
+            assertEquals(-1, coarse(window.copyOf(window.size - 1)))
+        }
+    }
+
     @Test fun nonfiniteRatesKeepNominalSourceWithoutPhaseSearch() {
         val fixture = fixture(channels = 2)
         for (rate in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {

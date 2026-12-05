@@ -261,7 +261,7 @@ class DexBoundaryTest(unittest.TestCase):
             access, other = ('private ', 'public ') if owner == gate.ROUTE_STACK else ('public ', 'private ')
             for wrong in (source.replace(access + static + 'native', other + static + 'native', 1),
                           source.replace(access + static + 'native', access + ('' if static else 'static ') + 'native', 1),
-                          source.replace(' native ', ' ', 1)):
+                          source.replace(access + static + 'native ', access + static, 1)):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     gate.check_supplier_source(wrong, owner)
 
