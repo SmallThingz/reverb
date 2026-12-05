@@ -51,7 +51,8 @@ internal class NativeLibraryWindowState : AutoCloseable {
     val revision get() = (receipt[0].toLong() shl 32) or (receipt[1].toLong() and 0xffffffffL)
     val first get() = receipt[2]
     val endExclusive get() = receipt[3]
-    private var prefix = emptyList<NativeLibrarySlot>()
+    var prefix = emptyList<NativeLibrarySlot>()
+        private set
     var finishedSlots = emptyList<NativeLibrarySlot>()
         private set
     var slots = emptyList<NativeLibrarySlot>()

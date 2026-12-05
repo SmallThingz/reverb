@@ -497,6 +497,17 @@ class NativeLibraryProgressWorkTest {
         assertEquals("Progress revisited finished descriptors for an unchanged measured anchor", 0, repeatedDescriptorReads)
     }
 
+    @Test fun unchangedPendingPrefixSurvivesFinishedCatalogGrowth() = fixture(1) {
+        val before = page().window.slots as NativeLibrarySegments<NativeLibrarySlot>
+        assertEquals(listOf(jobId), before.prefix.map { it.id })
+        catalog = catalog + recording("Added")
+        tap("library.refresh")
+        idle()
+        val after = page().window.slots as NativeLibrarySegments<NativeLibrarySlot>
+        assertTrue(after.finished.size > before.finished.size)
+        assertSame(before.prefix, after.prefix)
+    }
+
     @Test fun pendingStructureReusesFinishedEntriesAndInvalidatesOnlyTheBoundaryHeader() = fixture(1000, seed = false) {
         val initial = page()
         val entries = finished()

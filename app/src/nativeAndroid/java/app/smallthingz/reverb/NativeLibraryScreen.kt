@@ -410,14 +410,32 @@ internal class NativeLibraryScreen(
         return updated
     }
 
-    private fun slot(entry: LibraryListItem): NativeLibrarySlot {
-        val kind = when (entry) {
-            is LibraryListItem.Header -> "heading"
-            is LibraryListItem.Recording -> "library-recording"
-            LibraryListItem.RetryFailedSaves -> "button"
-            else -> "text"
+    private fun slotKind(entry: LibraryListItem): String = when (entry) {
+        is LibraryListItem.Header -> "heading"
+        is LibraryListItem.Recording -> "library-recording"
+        LibraryListItem.RetryFailedSaves -> "button"
+        else -> "text"
+    }
+
+    private fun slot(entry: LibraryListItem) = NativeLibrarySlot(sectionId(entry), slotKind(entry))
+
+    private fun pendingSlots(entries: List<LibraryListItem>): List<NativeLibrarySlot> {
+        if (entries.isEmpty()) return emptyList()
+        val prior = catalogWindow.prefix
+        if (prior.size != entries.size) return entries.map(::slot)
+        for (i in entries.indices) {
+            val entry = entries[i]
+            val id = sectionId(entry)
+            val kind = slotKind(entry)
+            val old = prior[i]
+            if (old.id == id && old.kind == kind) continue
+            return ArrayList<NativeLibrarySlot>(entries.size).apply {
+                for (j in 0 until i) add(prior[j])
+                add(NativeLibrarySlot(id, kind))
+                for (j in i + 1 until entries.size) add(slot(entries[j]))
+            }
         }
-        return NativeLibrarySlot(sectionId(entry), kind)
+        return prior
     }
 
     private fun rebuildSections(jobs: List<PendingSave> = DurableSaveJobs.state.value) {
@@ -462,7 +480,7 @@ internal class NativeLibraryScreen(
         val prefix = listOfNotNull(recovery?.let { LibraryListItem.SaveRecoveryStatus(it) }) +
             buildPendingSaveSection(jobs, visibleIdentities, readiness, catalogFailure)
         sections = NativeLibrarySegments(prefix, finishedSections)
-        catalogWindow.replace(prefix.map(::slot), finishedSlots)
+        catalogWindow.replace(pendingSlots(prefix), finishedSlots)
         finishedSlots = catalogWindow.finishedSlots
     }
 
