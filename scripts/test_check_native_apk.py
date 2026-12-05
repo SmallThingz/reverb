@@ -316,6 +316,34 @@ class DexBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'test-only visualization oracle'):
             gate.check_dex((good | {gate.APP + 'ReferenceVisualizationAnalyzer;': ''}).items())
 
+    def test_material_drawable_owner_is_distinct_from_edge_export(self):
+        drawable = 'Lapp/smallthingz/nativecomponents/reverb/ReverbMaterialBinding;'
+        edge = gate.SUPPLIER + 'MaterialEdgeJni;'
+        good = dict(fixture_blocks(listener()))
+        for profile in ('current', gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exports, callbacks = gate.contract_tables(profile)
+            current = profile == 'current'
+            owner, retired = (drawable, gate.MATERIAL) if current else (gate.MATERIAL, drawable)
+            self.assertEqual(callbacks[owner], gate.MANAGED[gate.MATERIAL])
+            self.assertNotIn(retired, callbacks)
+            self.assertIn(owner[1:-1], gate.lookup_literals(profile))
+            self.assertNotIn(retired[1:-1], gate.lookup_literals(profile))
+            self.assertEqual(exports[edge if current else gate.MATERIAL], gate.EXPORTED[gate.MATERIAL])
+        with self.assertRaisesRegex(ValueError, 'obsolete app-owned ReverbMaterialBinding'):
+            gate.check_dex((good | {gate.MATERIAL: managed(drawable)}).items())
+        for name, sig in (('release', '(' + gate.VIEW + ')V'), ('foregroundGrain', '(' + gate.VIEW + ')Landroid/graphics/BitmapShader;'),
+                          ('windowEdge', '(' + gate.VIEW + 'ZZ)' + gate.DRAWABLE)):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'obsolete material invocation'):
+                self.check(listener(), dex_class('Lfixture/Stale;', call(gate.MATERIAL, name, sig).replace('invoke-direct', 'invoke-static')))
+        for name, sig in gate.MANAGED[gate.MATERIAL].items():
+            wrong = good[drawable].replace("name : '" + name + "'", "name : 'wrong'")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'incompatible method'):
+                gate.check_dex((good | {drawable: wrong, edge: good[edge] + method(name, sig, 'PUBLIC STATIC')}).items())
+        body = good.pop(drawable)
+        for wrong in (edge, gate.MATERIAL):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, 'missing DEX definition.*ReverbMaterialBinding|obsolete app-owned ReverbMaterialBinding'):
+                gate.check_dex((good | {wrong: good.get(wrong, '') + body}).items())
+
     def test_about_repository_listener_cannot_stay_on_retired_owner(self):
         good = dict(fixture_blocks(listener()))
         bad = dict(good)
@@ -797,6 +825,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             public final class RootAdjunct { private RootAdjunct(long id) {}
                 public native int deliver(android.view.View view,int op,long a,long b,long c); }"""
 
+        # Current builds compile the drawable from the supplier Java source set below.
+        src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
         src = src.replace('w.nativeOpen(f,', pkg + 'RendererBridge.nativeOpen(w,f,')
@@ -920,7 +950,6 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             public static int color(android.content.Context c,boolean d,int role) { return 0; }
             public static int foregroundGrainAlpha(boolean d) { return 0; }
             static {''', 1)
-        sources['App.java'] = sources['App.java'].replace('static Bitmap cachedGrain()', 'static android.graphics.Shader foregroundGrain(View v) {return null;} static Bitmap cachedGrain()')
     for name, source in sources.items():
         (directory / name).write_text(source)
     android = os.environ['ANDROID_JAR']
@@ -1363,7 +1392,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'ReverbAndroidTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TYPOGRAPHY))
@@ -1592,6 +1621,26 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
                 gate.check_library(path, 'x86_64', report=table)
 
+    def test_selected_material_drawable_sources(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        owner = gate.SUPPLIER_MATERIAL[1:-1]
+        java = (root / gate.SUPPLIER_ROOT / 'java' / (owner + '.java')).read_text()
+        rules = (root / 'native-components/platform/android/consumer-rules.pro').read_text()
+        rust = (root / gate.RENDERER_SRC / 'appearance.rs').read_text()
+        gate.check_material_bindings(java, rules, rust)
+        old = gate.MATERIAL[1:-1]
+        for changed in (
+            (java.replace('package ' + owner.rsplit('/', 1)[0].replace('/', '.'), 'package wrong'), rules, rust),
+            (re.sub(r'\bstatic\s+void\s+release\b', 'void release', java), rules, rust),
+            (re.sub(r'\bboolean\s+matches\b', 'int matches', java), rules, rust),
+            (java, rules.replace(owner.replace('/', '.'), old.replace('/', '.')), rust),
+            (java, rules.replace(owner.replace('/', '.'), 'absent.Drawable'), rust),
+            (java, rules, rust.replace(owner, old)),
+            (java, rules, rust.replace('"release"', '"unused"')),
+        ):
+            with self.assertRaisesRegex(ValueError, 'material|drawable'):
+                gate.check_material_bindings(*changed)
+
     def test_range_view_mount_lookup(self):
         rust = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'library.rs').read_text()
         gate.check_range_mount_lookup(rust)
@@ -1625,13 +1674,17 @@ class PackageBoundaryTest(unittest.TestCase):
                 broken = table.replace(row + '\n', row.replace('DEFAULT 12', 'DEFAULT UND') + '\n')
                 with self.subTest(abi=abi, symbol=symbol), self.assertRaisesRegex(ValueError, symbol):
                     gate.check_library(path, abi, report=broken)
-            for literal in (gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
+            for literal in (gate.SUPPLIER_MATERIAL[1:-1], gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
                             'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I',
                             'app/smallthingz/reverb/NativeSettingsSelectorSlots',
                             '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'):
                 path.write_bytes(header + b'\0'.join(s.encode() for s in literals - {literal}) + b'\0')
                 with self.subTest(abi=abi, literal=literal), self.assertRaisesRegex(ValueError, re.escape(literal)):
                     gate.check_library(path, abi, report=table)
+
+            path.write_bytes(header + b'\0'.join(s.encode() for s in literals | {gate.MATERIAL[1:-1]}) + b'\0')
+            with self.subTest(abi=abi), self.assertRaisesRegex(ValueError, 'obsolete ReverbMaterialBinding'):
+                gate.check_library(path, abi, report=table)
 
             # Correct lookup strings must not mask a retained consumer-owner lookup.
             path.write_bytes(header + b'\0'.join(s.encode() for s in literals | {gate.LEGACY_RANGE_SLOTS[1:-1]}) + b'\0')
@@ -1871,7 +1924,7 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseJavaWithJavac.json'
         data = json.loads(receipt.read_text())
-        for filename in ('RendererBridge.java', 'RangeViewSlots.java', 'RecordingRowSampler.java', 'LibraryWindowBridge.java'):
+        for filename in ('RendererBridge.java', 'RangeViewSlots.java', 'ReverbMaterialBinding.java', 'RecordingRowSampler.java', 'LibraryWindowBridge.java'):
             selected = [p for p in data['inputFiles'] if not p.endswith('/' + filename)]
             receipt.write_text(json.dumps(data | {'inputFiles': selected}))
             with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, 'missing selected supplier ' + filename):

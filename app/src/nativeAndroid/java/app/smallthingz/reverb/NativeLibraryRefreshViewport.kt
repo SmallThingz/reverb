@@ -4,6 +4,8 @@
  */
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
+
 import android.content.Context
 import android.animation.ValueAnimator
 import android.view.ViewTreeObserver

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
+
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager

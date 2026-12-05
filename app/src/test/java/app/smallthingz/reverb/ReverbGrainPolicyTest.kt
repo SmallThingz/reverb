@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.app.Application
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable

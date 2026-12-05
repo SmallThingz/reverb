@@ -54,6 +54,7 @@ DRAWABLE = 'Landroid/graphics/drawable/Drawable;'
 BUFFER = 'Ljava/nio/ByteBuffer;'
 MOVE = APP + 'NoReplaceMoveNative;'
 MATERIAL = APP + 'ReverbMaterialBinding;'
+SUPPLIER_MATERIAL = SUPPLIER + 'ReverbMaterialBinding;'
 SWITCH = APP + 'ReverbSwitchMark;'
 ABOUT = APP + 'NativeAboutScreen;'
 DROPDOWN = APP + 'NativeSettingsDropdownWindow;'
@@ -144,13 +145,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS, APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SUPPLIER_MATERIAL, SWITCH, DROPDOWN, SURFACE, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS, APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS,
+FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SUPPLIER_MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS,
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -239,6 +240,7 @@ CURRENT_MANAGED = MANAGED | {
     TYPOGRAPHY: MANAGED[TYPOGRAPHY] | {'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
+CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
 CURRENT_MANAGED[WHEEL_BRIDGE] = {'draw': WHEEL_DRAW}
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
@@ -622,6 +624,49 @@ def check_window_owner(source):
                 f'missing kept window callback {name}')
 
 
+def check_material_bindings(source, rules, appearance):
+    owner = SUPPLIER_MATERIAL[1:-1]
+    cls = owner.rsplit('/', 1)[1]
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    decl = re.search(r'\bclass\s+' + cls + r'\s+extends\s+(?:android\.graphics\.drawable\.)?LayerDrawable\s*\{', source)
+    require(decl and declared_package(source) == owner.rsplit('/', 1)[0].replace('/', '.'),
+            'wrong supplier drawable class')
+    # Only declarations directly inside the drawable count, not nested helpers.
+    body = source[decl.end():]
+    while re.search(r'\{[^{}]*\}', body):
+        body = re.sub(r'\{[^{}]*\}', ';', body)
+    body = body.split('}', 1)[0]
+    rules = re.sub(r'#[^\n]*', '', rules)
+    require(MATERIAL[1:-1].replace('/', '.') not in rules, 'stale material keep owner')
+    blocks = re.findall(r'^\s*-keep(?:,allowoptimization)?\s+class\s+' + re.escape(owner.replace('/', '.')) +
+                        r'\s*\{([^}]*)\}', rules, re.M)
+    members = {re.sub(r'\s*([(),])\s*', r'\1', ' '.join(m.split())) for b in blocks for m in b.split(';')}
+    imports = set(re.findall(r'\bimport\s+([\w.]+);', source))
+    def java_type(t):
+        if t.startswith('['):
+            return java_type(t[1:]) + '[]'
+        return t[1:-1].replace('/', '.') if t.startswith('L') else {'V':'void','Z':'boolean','F':'float','I':'int'}[t]
+    def spelling(t):
+        simple = t.rsplit('.', 1)[-1]
+        return '(?:' + re.escape(t) + '|' + re.escape(simple) + ')' if t.removesuffix('[]') in imports else re.escape(t)
+    for name, sig in CURRENT_MANAGED[SUPPLIER_MATERIAL].items():
+        params, result = sig[1:].split(')')
+        args = [java_type(t) for t in re.findall(r'\[*L[^;]+;|\[*[ZFI]', params)]
+        ctor = name == '<init>'
+        prefix = cls if ctor else r'static\s+' + spelling(java_type(result)) + r'\s+' + name
+        pattern = r'(?:^|;)\s*(?:(?:private|public|protected)\s+)?' + prefix + r'\s*\(\s*' + r'\s*,\s*'.join(
+            spelling(t) + r'\s+\w+' for t in args) + r'\s*\)\s*;'
+        require(re.search(pattern, body), f'wrong material declaration {name}{sig}')
+        member = ('' if ctor else 'static ' + java_type(result) + ' ') + name + '(' + ','.join(args) + ')'
+        require('*' in members or any(re.sub(r'^(public|protected|private) ', '', m) == member for m in members),
+                f'missing supplier material keep rule {name}')
+    appearance = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', appearance)
+    release = re.search(r'\bfn release_background\b[^{]*\{(.*?)^\}', appearance, re.M | re.S)
+    require(MATERIAL[1:-1] not in appearance and release and
+            (owner, 'release', CURRENT_MANAGED[SUPPLIER_MATERIAL]['release']) in rust_static_lookups(release[1]),
+            'wrong material release lookup')
+
+
 def check_supplier_source(source, owner):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
     name = owner[1:-1].rsplit('/', 1)[1]
@@ -732,6 +777,11 @@ def check_sources(receipts, variant='release', contract='current'):
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
             sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
             require(sampler in selected, 'missing selected supplier RecordingRowSampler.java')
+            drawable = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (SUPPLIER_MATERIAL[1:-1] + '.java')
+            require(drawable in selected, f'missing selected supplier {drawable.name}')
+            root = app_src.parents[1]
+            check_material_bindings(drawable.read_text(), (root / 'native-components/platform/android/consumer-rules.pro').read_text(),
+                                    (root / RENDERER_SRC / 'appearance.rs').read_text())
             for owner in SUPPLIER_OWNERS | {RANGE_VIEW_SLOTS}:
                 bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')
                 require(bridge in selected, f'missing selected supplier {bridge.name}')
@@ -811,7 +861,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1024,7 +1074,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1035,6 +1085,7 @@ def check_dex(blocks, contract='current'):
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            require(descriptor != MATERIAL, 'obsolete app-owned ReverbMaterialBinding')
             require(descriptor != APP + 'NativeLibraryAttachPlayback;', 'obsolete app-owned Library attachment grant')
             if descriptor == LEGACY_RANGE_SLOTS:
                 require(not re.search(r"name\s*: 'mount'\s+type\s*: '\(", body),
@@ -1064,6 +1115,8 @@ def check_dex(blocks, contract='current'):
                             sig == expected[name] and opcode == ('direct' if name == '<init>' else 'virtual'),
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
+            if contract == 'current':
+                require(owner != MATERIAL, f'obsolete material invocation of {owner}.{name} in {descriptor}')
             if contract == 'current' and owner in retired:
                 require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
                 continue
@@ -1263,6 +1316,8 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
     if library == RENDERER_LIB:
         if contract == 'current':
+            require(MATERIAL[1:-1].encode() + b'\0' not in data,
+                    f'{abi}: obsolete ReverbMaterialBinding renderer lookup')
             require(LEGACY_RANGE_SLOTS[1:-1].encode() + b'\0' not in data,
                     f'{abi}: obsolete NativeLibraryRangeSlots renderer lookup')
         for literal in sorted(lookup_literals(contract)):

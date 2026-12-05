@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
+
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 

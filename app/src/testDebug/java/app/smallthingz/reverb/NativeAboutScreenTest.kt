@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -32,7 +33,7 @@ import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [AboutPageMaterialShadow::class, AboutFontUnitsShadow::class],
-    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding", "app.smallthingz.nativecomponents.reverb.TypographyJni"])
+    instrumentedPackages = ["app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding", "app.smallthingz.nativecomponents.reverb.TypographyJni"])
 class NativeAboutScreenTest {
     private var mode = AppThemeMode.SYSTEM
     private var systemDark = false

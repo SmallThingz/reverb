@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.graphics.BitmapShader
 import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable

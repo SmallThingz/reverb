@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.os.SystemClock
 import android.view.View

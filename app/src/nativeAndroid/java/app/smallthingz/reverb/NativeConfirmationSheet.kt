@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
+
 import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
