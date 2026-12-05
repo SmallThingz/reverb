@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.WaveformEnvelope
 import android.content.Context
 import android.os.Build
 import android.system.Os
@@ -1522,13 +1523,7 @@ internal class PersistentAudioChunkStore internal constructor(
                         val access = currentAccess ?: return@repeat
                         access.seek(segment.payloadOffsetBytes + byteOffset)
                         access.readFully(scratch, 0, readBytes)
-                        var offset = 0
-                        repeat(readFrames) {
-                            repeat(record.channelCount) {
-                                peak = maxOf(peak, waveformSampleMagnitude(scratch, offset, record.sampleFormat))
-                                offset += record.sampleFormat.bytesPerSample
-                            }
-                        }
+                        peak = maxOf(peak, WaveformEnvelope.peak(scratch, readBytes, record.sampleFormat.bytesPerSample))
                     }
                     val value = peak.coerceIn(0f, 1f)
                     envelope[bucket] = value

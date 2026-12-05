@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileStepSeconds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals

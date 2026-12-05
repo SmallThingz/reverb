@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import smallthingz.ui.components.NativeToggleRow
 
 import smallthingz.ui.components.NativeWindowInsetsBinding
@@ -1131,7 +1132,7 @@ internal class MainSettingsParityRender(
             nativeText = text
             val view = NativeMainScreenView.create(activity, environment(), NativeMainScreenInput(false, false),
                 activity, activity.onBackPressedDispatcher, frames.scope,
-                NativeActivityAccessibilityManager(activity), board, text, null, ::forbidden, ::themeChanged,
+                FeedbackTimeout.bind(activity), board, text, null, ::forbidden, ::themeChanged,
                 registerDirectoryResult = { result ->
                     syntheticDirectoryRegistration?.invoke(result)
                         ?: NativeDirectoryPickerRegistration(launch = { forbidden() }, unregister = {})

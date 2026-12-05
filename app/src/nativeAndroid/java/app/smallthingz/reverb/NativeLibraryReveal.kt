@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DetailRevealGeometry
 import android.graphics.Rect
 import android.widget.EditText
 import android.widget.ScrollView
@@ -89,20 +90,8 @@ internal class NativeLibraryReveal {
             if (size == previous) return@add
             previous = size
             if (!canPlace()) return@add
-            val rect = if (outline == null) {
-                Rect(header).apply { bottom = top + height().coerceAtMost(available) }
-            } else {
-                val top = (header.bottom - available).coerceAtLeast(header.top)
-                when {
-                    validation || top <= outline.top -> Rect(header).also { it.top = top }
-                    outline.height() <= available -> outline
-                    else -> checkNotNull(editor)
-                }
-            }
-            // Match RecyclerView's minimal vertical delta, including preference for the leading edge.
-            val visibleTop = view.scrollY + inset
-            val delta = if (rect.top < visibleTop) rect.top - visibleTop
-                else minOf(rect.top - visibleTop, (rect.bottom - visibleTop - available).coerceAtLeast(0))
+            val delta = DetailRevealGeometry.library(view.scrollY + inset, available, header.top, header.bottom,
+                outline != null, validation, outline?.top ?: 0, outline?.bottom ?: 0, editor?.top ?: 0, editor?.bottom ?: 0)
             if (delta != 0) view.scrollBy(0, delta)
         }
     }

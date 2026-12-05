@@ -78,11 +78,15 @@ def other_classes():
     blocks.extend((
         dex_class(HOME_RANGE, ''.join(method(n, s, 'PUBLIC STATIC NATIVE') for n, s in HOME_ABI.items())
                   + callback(HOME_RANGE, '<clinit>') + load_core),
+        dex_class('Lfixture/RevealCaller;',
+                  call(gate.DETAIL_REVEAL, 'library', '(IIIIZZIIII)I').replace('invoke-direct', 'invoke-static/range') +
+                  call(gate.DETAIL_REVEAL, 'creation', '(IIII)I').replace('invoke-direct', 'invoke-static')),
         dex_class(HOME_CALLER, ''.join(call(HOME_RANGE, n, s).replace('invoke-direct', 'invoke-static/range')
                                        for n, s in HOME_ABI.items())),
     ))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
-        natives = ''.join(method(name, sig, 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
+        natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if owner == gate.FEEDBACK_TIMEOUT else
+                                 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
                                  'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
                                  'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
@@ -258,12 +262,19 @@ class DexBoundaryTest(unittest.TestCase):
             source = (java / (owner[1:-1] + '.java')).read_text()
             gate.check_supplier_source(source, owner)
             static = 'static ' if owner in gate.SUPPLIER_STATIC else ''
-            access, other = ('private ', 'public ') if owner == gate.ROUTE_STACK else ('public ', 'private ')
+            access, other = ('private ', 'public ') if owner in (gate.ROUTE_STACK, gate.FEEDBACK_TIMEOUT) else ('public ', 'private ')
             for wrong in (source.replace(access + static + 'native', other + static + 'native', 1),
                           source.replace(access + static + 'native', access + ('' if static else 'static ') + 'native', 1),
                           source.replace(access + static + 'native ', access + static, 1)):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     gate.check_supplier_source(wrong, owner)
+
+    def test_both_reveal_paths_must_reach_native_geometry(self):
+        owner = 'Lfixture/RevealCaller;'
+        blocks = dict(fixture_blocks(listener()))
+        for name in ('library', 'creation'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
+                gate.check_dex((blocks | {owner: blocks[owner].replace('.' + name + ':', '.notUsed:')}).items())
 
     def test_selected_refresh_override_not_helper(self):
         path = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeLibraryRefreshViewport.kt'
@@ -480,10 +491,14 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             }'''
         # The window and controls already have independent caller fixtures. Exercise
         # the remaining owners from another package using ordinary Java call sites.
-        calls = []
+        calls = ['app.smallthingz.nativecomponents.reverb.DetailRevealGeometry.library(0,1,0,1,false,false,0,1,0,1);',
+                 'app.smallthingz.nativecomponents.reverb.DetailRevealGeometry.creation(0,1,0,1);']
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
+            if owner == gate.FEEDBACK_TIMEOUT:
+                calls.append(f'{target}.bind(null).calculateRecommendedTimeoutMillis(0L, false, true, true);')
+                continue
             if owner == gate.ROUTE_STACK:
                 calls.append(f'{target} routes = new {target}(false, null);')
                 calls.extend(['routes.snapshot();', 'routes.navigate(null);', 'routes.openSavedRecordingLibrary();', 'routes.back();'])

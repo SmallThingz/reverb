@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import smallthingz.ui.scroll.NativeVerticalNestedHost
 import smallthingz.ui.scroll.NativeVerticalScrollSource
 
@@ -752,7 +753,7 @@ internal class TransactionBoard(
     private var pendingWindowTransition: NativeLibraryWindowTransition? = null
     var visibleIds: Set<String> = emptySet()
         private set
-    private val accessibility = NativeActivityAccessibilityManager(context)
+    private val accessibility = FeedbackTimeout.bind(context)
     val undoTimeout = recommendedFeedbackTimeoutMillis(accessibility, 4_500L, false, true, true)
     init {
         try {

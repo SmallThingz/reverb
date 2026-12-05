@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
 import android.content.Context
 import kotlin.math.roundToLong
 import android.net.Uri
@@ -569,7 +571,7 @@ internal class NativeSettingsScreen(private val host: NativeScreenHost) : Native
                         if (readOwner() == null) null else inline.changeSeconds(seconds, maximum)?.also {
                             forgetEditor("tile.seconds")
                         }
-                    }, interactionChanged = inline::interactionChanged, step = ::quickTileStepSeconds)
+                    }, interactionChanged = inline::interactionChanged, step = PlayerTime::quickTileStepSeconds)
                 interactive(NativeItem("tile.seconds", activity.getString(R.string.range_export_duration),
                     secondsText, "settings-duration", inline.enabled && inline.capacityReady,
                     validationError = tileError, settingsDuration = model)) {

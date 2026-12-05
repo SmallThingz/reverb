@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.WaveformEnvelope
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -523,7 +524,17 @@ class RecordingWaveformTest {
             (sample.toInt() and 0xff).toByte(),
             ((sample.toInt() ushr 8) and 0xff).toByte(),
         )
-        assertEquals(0.5f, waveformSampleMagnitude(bytes, 0, PcmSampleFormat.PCM_16), 0.001f)
+        assertEquals(0.5f, WaveformEnvelope.peak(bytes, bytes.size, 2), 0.001f)
+    }
+
+    @Test
+    fun waveformPeakSkipsNonFiniteFloatsAndIgnoresUnreadScratch() {
+        val bytes = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putFloat(Float.NaN).putFloat(Float.NEGATIVE_INFINITY).putFloat(-0.25f)
+            .putFloat(-0.75f).putFloat(Float.POSITIVE_INFINITY).putFloat(7f).array()
+        assertEquals(0.75f, WaveformEnvelope.peak(bytes, 20, 4), 0f)
+        assertEquals(1f, WaveformEnvelope.peak(bytes, 24, 4), 0f)
+        assertEquals(0f, WaveformEnvelope.peak(bytes, 0, 4), 0f)
     }
 
     @Test

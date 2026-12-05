@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileUnitSeconds
 import android.content.Context
 import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.CancellationException
@@ -295,7 +298,7 @@ internal class NativeQuickTileInlineOwner(
 
     fun wheelOwner(maximum: Int): Long? = admission()?.takeIf {
         attached && !target.busy &&
-            capacityLoad.ready(it)?.maximumSeconds?.let(::quickTileRepresentableSeconds) == maximum
+            capacityLoad.ready(it)?.maximumSeconds?.let(PlayerTime::quickTileRepresentableSeconds) == maximum
     }?.let(target::wheelOwner)
 
     fun changeSeconds(seconds: Int, maximum: Int): NotificationDurationCommit? {
@@ -346,7 +349,8 @@ internal class NativeQuickTileInlineOwner(
                                 else formatDurationInput(floor(fresh.retainedSeconds).toInt()))
                         }
                         else -> {
-                            val (amount, unit) = quickTileAmountAndUnit(seconds)
+                            val unit = quickTileSaveUnit(seconds)
+                            val amount = seconds / unit.seconds
                             withContext(Dispatchers.IO) {
                                 QuickSaveTileOptions.create(context.applicationContext, buffer, amount, unit)
                             }
@@ -371,4 +375,11 @@ internal class NativeQuickTileInlineOwner(
         attached = false
         scope.cancel()
     }
+}
+
+internal fun quickTileSaveUnit(seconds: Int): QuickSaveUnit = when (quickTileUnitSeconds(seconds)) {
+    1 -> QuickSaveUnit.SECONDS
+    60 -> QuickSaveUnit.MINUTES
+    3600 -> QuickSaveUnit.HOURS
+    else -> error("Unexpected quick tile unit")
 }

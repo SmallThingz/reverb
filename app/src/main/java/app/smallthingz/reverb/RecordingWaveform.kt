@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.WaveformEnvelope
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import androidx.core.net.toUri
@@ -10,7 +11,6 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Base64
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -588,40 +588,13 @@ internal fun samplePcmWaveformEnvelopeProgressive(
             val startFrame = (centerFrame - readFrames / 2L)
                 .coerceIn(0L, totalFrames - readFrames.toLong())
             readPcm(startFrame, readFrames, scratch)
-            var offset = 0
-            repeat(readFrames) {
-                repeat(layout.channelCount) {
-                    peak = maxOf(peak, waveformSampleMagnitude(scratch, offset, layout.sampleFormat))
-                    offset += layout.sampleFormat.bytesPerSample
-                }
-            }
+            peak = maxOf(peak, WaveformEnvelope.peak(scratch, readFrames * layout.frameBytes, layout.sampleFormat.bytesPerSample))
         }
         val shaped = shapeWaveformMagnitude(peak.coerceIn(0f, 1f))
         envelope[bucket] = shaped
         if (!onBucket(bucket, shaped)) break
     }
     return envelope
-}
-
-internal fun waveformSampleMagnitude(
-    bytes: ByteArray,
-    offset: Int,
-    format: PcmSampleFormat,
-): Float = when (format) {
-    PcmSampleFormat.PCM_8 -> abs(((bytes[offset].toInt() and 0xff) - 128) / 128f)
-    PcmSampleFormat.PCM_16 -> {
-        val value = ((bytes[offset].toInt() and 0xff) or (bytes[offset + 1].toInt() shl 8))
-            .toShort().toInt()
-        abs(value / 32768f)
-    }
-    PcmSampleFormat.PCM_FLOAT -> {
-        val bits = (bytes[offset].toInt() and 0xff) or
-            ((bytes[offset + 1].toInt() and 0xff) shl 8) or
-            ((bytes[offset + 2].toInt() and 0xff) shl 16) or
-            (bytes[offset + 3].toInt() shl 24)
-        val value = Float.fromBits(bits)
-        if (value.isFinite()) abs(value).coerceIn(0f, 1f) else 0f
-    }
 }
 
 internal fun requireReadAt(

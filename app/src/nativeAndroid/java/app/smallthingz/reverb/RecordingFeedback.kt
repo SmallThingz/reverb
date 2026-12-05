@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout.Policy as FeedbackTimeoutPolicy
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -75,10 +76,7 @@ internal fun recommendedFeedbackTimeoutMillis(
     containsText: Boolean,
     containsControls: Boolean,
 ): Long = accessibilityManager?.calculateRecommendedTimeoutMillis(
-    originalTimeoutMillis = originalTimeoutMillis,
-    containsIcons = containsIcons,
-    containsText = containsText,
-    containsControls = containsControls,
+    originalTimeoutMillis, containsIcons, containsText, containsControls,
 ) ?: originalTimeoutMillis
 
 /** Cancellation or obscuration leaves the head queued for a full visible delivery next time. */

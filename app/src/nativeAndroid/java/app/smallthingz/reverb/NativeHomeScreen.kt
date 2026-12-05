@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
 
@@ -73,7 +74,7 @@ internal class NativeHomeScreen(
     private var saved: CaptureSaveStatus.Saved? = null
     private var savedDeadline: Job? = null
     private var savedObserver: ViewTreeObserver? = null
-    private val timeouts by lazy { NativeActivityAccessibilityManager(activity) }
+    private val timeouts by lazy { FeedbackTimeout.bind(activity) }
     private val savedPreDraw = ViewTreeObserver.OnPreDrawListener { updateSavedDeadline(); true }
     private val savedFocus = ViewTreeObserver.OnWindowFocusChangeListener { updateSavedDeadline() }
     private var notice: String? = null

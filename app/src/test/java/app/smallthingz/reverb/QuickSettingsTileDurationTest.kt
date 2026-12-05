@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
+import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileStepSeconds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,7 +19,8 @@ class QuickSettingsTileDurationTest {
             assertEquals(next, quickTileStepSeconds(current, 86_400, true))
             assertEquals(current, quickTileStepSeconds(next, 86_400, false))
             assertEquals(next, quickTileRepresentableSeconds(next))
-            val (amount, unit) = quickTileAmountAndUnit(next)
+            val unit = quickTileSaveUnit(next)
+            val amount = next / unit.seconds
             assertEquals(next, quickSaveTileSeconds(amount, unit))
         }
     }
@@ -40,7 +43,8 @@ class QuickSettingsTileDurationTest {
             val selected = quickTileRepresentableSeconds(requested)
             assertTrue("$requested moves backward to $selected", selected >= previous)
             assertTrue("$requested rounds beyond the duration limit", selected <= requested)
-            val (amount, unit) = quickTileAmountAndUnit(selected)
+            val unit = quickTileSaveUnit(selected)
+            val amount = selected / unit.seconds
             assertEquals(selected, quickSaveTileSeconds(amount, unit))
             previous = selected
         }
@@ -61,7 +65,8 @@ class QuickSettingsTileDurationTest {
             for (amount in 1..999) {
                 val seconds = quickSaveTileSeconds(amount, unit) ?: continue
                 assertEquals(seconds, quickTileRepresentableSeconds(seconds))
-                val (newAmount, newUnit) = quickTileAmountAndUnit(seconds)
+                val newUnit = quickTileSaveUnit(seconds)
+                val newAmount = seconds / newUnit.seconds
                 assertEquals(seconds, quickSaveTileSeconds(newAmount, newUnit))
             }
         }

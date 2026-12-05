@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Bitmap
@@ -92,7 +93,7 @@ class SettingsVisualWindowTest {
             NativeItem("tile.seconds", "Duration", "30", kind = "settings-duration",
                 settingsDuration = NativeSettingsDurationModel(NotificationDurationInteractionState(), 30, 3600, 1,
                     { error("Measurement requested an owner") }, { error("Measurement changed duration") },
-                    { error("Measurement started an interaction") }, ::quickTileStepSeconds)),
+                    { error("Measurement started an interaction") }, PlayerTime::quickTileStepSeconds)),
             NativeItem("tile.message", "Duration warning", kind = "text"),
             NativeItem("tile.save", "Save"), NativeItem("tile.cancel", "Cancel"),
         )

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
@@ -1051,7 +1052,7 @@ internal class NativeLibraryScreen(
         deadline?.cancel()
         val generation = activation
         deadline = scope.launch {
-            runLibraryUndoDeadline(deletion, revision, NativeActivityAccessibilityManager(activity), waitForDuration = { timeout ->
+            runLibraryUndoDeadline(deletion, revision, FeedbackTimeout.bind(activity), waitForDuration = { timeout ->
                 val now = android.os.SystemClock.uptimeMillis()
                 val wait = originalDeadline?.let { (it - now).coerceIn(0, timeout) } ?: timeout
                 deadlineUptime = now + wait.coerceAtMost(Long.MAX_VALUE - now)

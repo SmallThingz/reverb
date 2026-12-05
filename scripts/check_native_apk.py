@@ -221,11 +221,15 @@ CURRENT_MANAGED = MANAGED | {
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
+FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
+PRIVATE_NATIVES = {(ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend')}
 FILE_EXPORTS = {
+    FEEDBACK_TIMEOUT: {'recommend': '(Landroid/view/accessibility/AccessibilityManager;IJZZZ)J'},
     HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
                  'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
                  'limits': '(DZ[D)V', 'moved': '(DZDDD[D)V', 'resizedEndpoint': '(DFFZDD)D'},
-    PLAYER_TIME: {'recorderDurationText': '(J)' + STRING, 'formatRangeTimeInput': '(D)' + STRING,
+    PLAYER_TIME: {'quickTileRepresentableSeconds': '(I)I', 'quickTileStepSeconds': '(IIZ)I',
+                  'quickTileUnitSeconds': '(I)I', 'recorderDurationText': '(J)' + STRING, 'formatRangeTimeInput': '(D)' + STRING,
                   'nativeLibraryPlayerTimeUnit': '(IZ)J', 'nativeLibraryPlayerTimeText': '(JZ)' + STRING,
                   'nativeLibraryTimeInput': '(I)' + STRING, 'parseNativeLibraryTimeInput': '(' + STRING + ')' + INTEGER,
                   'parseTrimBoundaryEdit': '(' + STRING + 'IZ)I'},
@@ -234,6 +238,7 @@ FILE_EXPORTS = {
     TIMESTAMP: {'measure': '(' + TIMESTAMP_ARGS + 'I' + BINDER + ')J'},
     REFRESH: {'draw': REFRESH_DRAW},
     SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
+    SUPPLIER + 'WaveformEnvelope;': {'peak': '([BII)F'},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
     SUPPLIER + 'CatalogScrollMotionJni;': {
@@ -251,13 +256,15 @@ FILE_EXPORTS = {
                                   'filterWithScratchNative': '(J[BIIIZIIDLjava/lang/Runnable;)[F'},
     MIGRATED[MOVE]: CURRENT_EXPORTS[MIGRATED[MOVE]],
 }
+DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
+CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
-SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
+SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | {DETAIL_REVEAL}
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.add(REFRESH_VIEWPORT)
-CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE}
+CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL}
 
 
 def contract_tables(contract):
@@ -501,7 +508,7 @@ def check_supplier_source(source, owner):
                               r'(\w+)\s*\(([^()]*)\)\s*;', source)
     methods = {}
     for access, static, result, method, args in declarations:
-        require(access == ('private' if (owner, method) == (ROUTE_STACK, 'restore') else 'public'),
+        require(access == ('private' if (owner, method) in PRIVATE_NATIVES else 'public'),
                 f'wrong native visibility {owner}.{method}')
         require(bool(static) == (owner in SUPPLIER_STATIC) and method not in methods,
                 f'wrong receiver or overload {owner}.{method}')
@@ -547,6 +554,8 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_range_mount_lookup((rust_src / 'library.rs').read_text())
                     bridge = (rust_src / 'lib.rs').read_text()
                     check_rust_signatures(bridge, RENDERER, CURRENT_METHODS)
+                    check_rust_signatures((rust_src / 'detail_reveal.rs').read_text(), DETAIL_REVEAL,
+                                          CURRENT_EXPORTS[DETAIL_REVEAL])
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
             for owner in SUPPLIER_OWNERS | {RANGE_VIEW_SLOTS}:
@@ -743,7 +752,7 @@ def check_dex(blocks, contract='current'):
                     require('PRIVATE' in flags and 'FINAL' in flags,
                             f'{owner} missing private final instance native {name}{sig}')
                 if owner in SUPPLIER_OWNERS:
-                    access = 'PRIVATE' if (owner, name) == (ROUTE_STACK, 'restore') else 'PUBLIC'
+                    access = 'PRIVATE' if (owner, name) in PRIVATE_NATIVES else 'PUBLIC'
                     require(set(flags) & {'PUBLIC', 'PRIVATE', 'PROTECTED'} == {access},
                             f'{owner} missing {access.lower()} native {name}{sig}')
                 static = owner in SUPPLIER_STATIC or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')

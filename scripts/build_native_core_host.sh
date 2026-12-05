@@ -16,9 +16,11 @@ tmp=$(mktemp -d "$out/.native-core.XXXXXXXX")
 trap 'rm -r -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-classes=(NoReplaceMoveJni ShuttlePcmJni NativeRouteStack CaptureBatchClock OnboardingViewport VisualizationFft AboutBrandJni LibraryRefreshJni PlayerTime TrimGeometry PlayerTimestampMeasure HomeRangeMath CatalogScrollMotionJni)
-units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch_clock.cpp onboarding_viewport.cpp cpp/visualization_fft.c cpp/about_brand.cpp cpp/library_refresh.cpp cpp/player_time.cpp cpp/trim_geometry.cpp cpp/timestamp_measure.cpp cpp/home_range_math.cpp cpp/catalog_scroll_motion.cpp)
+classes=(NoReplaceMoveJni ShuttlePcmJni NativeRouteStack CaptureBatchClock OnboardingViewport VisualizationFft AboutBrandJni LibraryRefreshJni PlayerTime TrimGeometry PlayerTimestampMeasure HomeRangeMath CatalogScrollMotionJni WaveformEnvelope)
+units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch_clock.cpp onboarding_viewport.cpp cpp/visualization_fft.c cpp/about_brand.cpp cpp/library_refresh.cpp cpp/player_time.cpp cpp/trim_geometry.cpp cpp/timestamp_measure.cpp cpp/home_range_math.cpp cpp/catalog_scroll_motion.cpp cpp/waveform_envelope.c)
 sources=("$java/ReverbNativeLibraries.java")
+classes+=(FeedbackTimeout)
+units+=(cpp/feedback_timeout.cpp)
 for cls in "${classes[@]}"; do sources+=("$java/$cls.java"); done
 : "${ANDROID_JAR:?set ANDROID_JAR to the compile SDK platform android.jar}"
 [[ -r $ANDROID_JAR ]] || { echo "cannot read Android platform jar: $ANDROID_JAR" >&2; exit 1; }

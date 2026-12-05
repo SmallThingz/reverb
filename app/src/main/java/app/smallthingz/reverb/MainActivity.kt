@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
@@ -344,7 +345,7 @@ class MainActivity : ComponentActivity() {
                 deliverPlaybackRequest()
             }
         })
-        val timeouts = NativeActivityAccessibilityManager(this)
+        val timeouts = FeedbackTimeout.bind(this)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 feedbackVisible.collectLatest { visible ->

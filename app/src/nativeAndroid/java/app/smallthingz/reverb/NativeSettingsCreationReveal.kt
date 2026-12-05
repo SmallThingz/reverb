@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DetailRevealGeometry
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
@@ -51,7 +52,7 @@ internal class NativeSettingsCreationReveal(
             content.offsetDescendantRectToMyCoords(capsule, rect)
             val leading = rect.top - (8 * density).roundToInt() - toolbar
             // Fit the editor with the least movement. A short viewport starts at its selector.
-            val destination = viewport.scrollY.coerceIn(minOf(bottom - height, leading), leading)
+            val destination = DetailRevealGeometry.creation(viewport.scrollY, height, leading, bottom)
             cancel()
             viewport.scrollTo(0, destination)
         }

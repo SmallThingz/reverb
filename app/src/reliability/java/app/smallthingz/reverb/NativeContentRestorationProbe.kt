@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import smallthingz.ui.components.NativeModalWindowRuntime
 
 import android.app.Instrumentation
@@ -181,7 +182,7 @@ private class RestorationLane(private val host: NativeParityActivity) : AutoClos
             var primary: Throwable? = null
             try {
                 view = NativeActivityContentView(host, environment, owner, runtime.scope,
-                    NativeActivityAccessibilityManager(host),
+                    FeedbackTimeout.bind(host),
                     NativeMainScreenSavedState.fromBundle(restorationParcel(encodedMain)),
                     restorationReadViewport(restorationParcel(encodedViewport)),
                     onThemeChanged = { error("Unmounted content changed theme") },
