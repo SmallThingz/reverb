@@ -192,7 +192,8 @@ androidComponents.finalizeDsl { dsl ->
     }.files.collect { componentAndroid.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }
 
     def main = dsl.sourceSets.main
-    main.java.setSrcDirs(['src/nativeAndroid/java', rootProject.file('native-components/app/reverb/android/java')])
+    main.java.setSrcDirs(['src/nativeAndroid/java', rootProject.file('native-components/app/reverb/android/java'),
+        rootProject.file('native-components/app/reverb/android/panel/java')])
     main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
     main.kotlin.exclude((excluded + otherComponentSources) as String[])
 }

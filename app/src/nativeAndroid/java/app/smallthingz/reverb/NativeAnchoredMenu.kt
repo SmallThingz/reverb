@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuPanel
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
@@ -81,7 +82,7 @@ internal class NativeAnchoredMenu(private val activity: ComponentActivity) : Aut
                     if (row.isEnabled && row.isAttachedToWindow && row.isShown && surface.hasWindowFocus() &&
                         current === this && anchorVisible()) finish(item.id)
                 })
-                surface.addAction(button, item)
+                surface.addAction(button, item.id, item.checked)
                 keys.bind(button, model.anchorId, item.id)
             }
             surface.bindPalette(dark, null)
