@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 fine-seek-host-probes = []
 
 [dependencies]
+bytemuck = "1.24"
 skia-rs-core = { path = "../../../../../native-ui/crates/skia-rs-core" }
 jni = "=0.22.4"
 thiserror = "2"

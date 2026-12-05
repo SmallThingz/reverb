@@ -423,6 +423,7 @@ dependencies = [
 name = "reverb-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "jni",
  "native-ui",
  "skia-rs-core",

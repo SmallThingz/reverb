@@ -102,12 +102,11 @@ fn grain_bitmap<'local>(env: &mut Env<'local>) -> Result<JObject<'local>> {
 
     let mut grain = vec![0; surface::TILE_SIDE * surface::STRIP_ROWS];
     let pixels = env.new_int_array(grain.len())?;
-    let mut strip = vec![0; grain.len()];
     let mut state = surface::GRAIN_SEED;
     for y in (0..side).step_by(surface::STRIP_ROWS) {
         state = surface::fill_grain(&mut grain, state);
-        for (dst, src) in strip.iter_mut().zip(&grain) { *dst = *src as i32; }
-        env.set_int_array_region(&pixels, 0, &strip)?;
+        // Android's signed IntArray carries the same ARGB bits as the native u32 strip.
+        env.set_int_array_region(&pixels, 0, bytemuck::cast_slice(&grain))?;
         env.call_method(&bitmap, jni_str!("setPixels"), jni_sig!("([IIIIIII)V"),
             &[JValue::Object(pixels.as_ref()), 0.into(), side.into(), 0.into(), y.into(),
               side.into(), (side - y).min(rows).into()])?;
