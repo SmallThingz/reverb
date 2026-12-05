@@ -666,6 +666,35 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
     require(descriptors == expected, f'incompatible Rust signatures for {owner}: {descriptors}')
 
 
+def check_home_input_sources(inputs, root, window):
+    controller = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeHomeRangeInput.kt')
+    view = window.with_name('NativeLibraryRangeView.kt')
+    home = window.with_name('NativeHomeRangeContent.kt')
+    for path in (controller, view, home):
+        require({p for p in inputs if p.stem == path.stem and p.suffix in ('.java', '.kt')} == {path},
+                f'missing or shadowed selected {path.name}')
+    def code(path):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', path.read_text()))
+
+    leaf, physical, caller = map(code, (controller, view, home))
+    require(declared_package(controller.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            'funinterfaceHomeRangeEndpointGeometry{funendpointDragWidthPixels():Float}' in leaf and
+            'classNativeHomeRangeInput(' in leaf and 'view.setOnTouchListener{_,event->touch(event)}' in leaf and
+            'if(viewisHomeRangeEndpointGeometry)view.endpointDragWidthPixels()elseview.width.toFloat()' in leaf,
+            'missing physical Home input controller')
+    require('importapp.smallthingz.nativecomponents.reverb.HomeRangeEndpointGeometry' in physical and
+            'classNativeLibraryRangeView(' in physical and
+            re.search(r'\):View\(context\),(?:\w+,)*HomeRangeEndpointGeometry(?:,\w+)*\{', physical) and
+            'overridefunendpointDragWidthPixels():Float{valcontrols=nativeHomeTimelineControls(this)'
+            'returnif(controls!=null)controls.timelineWidthPixels()elsewidth.toFloat()}' in physical,
+            'missing physical Home endpoint width')
+    require('importapp.smallthingz.nativecomponents.reverb.NativeHomeRangeInput' in caller and
+            'valinput=NativeHomeRangeInput(view,durationSeconds,startLabelId=R.string.range_start_accessibility,'
+            'endLabelId=R.string.range_end_accessibility,' in caller and
+            'input.endpointTouch(target,end,event)' in caller and 'input.close()' in caller,
+            'missing selected Home input caller')
+
+
 def check_display_sources(view, library, home):
     # Inspect the selected Kotlin methods, not a synthetic DEX caller or shrinker-private names.
     def method(source, name):
@@ -1033,6 +1062,7 @@ def check_sources(receipts, variant='release', contract='current'):
                     ranges = [window.with_name(name + '.kt') for name in
                               ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
                     require(set(ranges) <= inputs, 'missing selected range display sources')
+                    check_home_input_sources(inputs, app_src.parents[1], window)
                     check_display_sources(*(path.read_text() for path in ranges))
                     check_rust_signatures((rust_src / 'range.rs').read_text(), MIGRATED[RANGE], DISPLAY_BINDINGS,
                                           'bindDisplay|displayActive')

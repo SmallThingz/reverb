@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeEndpointGeometry
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.Configuration
@@ -24,7 +25,7 @@ internal class NativeLibraryRangeView(
     private val cancelGesture: () -> Unit,
     private val finishGesture: (Float) -> Unit,
     private val onUnavailable: () -> Unit = {},
-) : View(context), AutoCloseable {
+) : View(context), AutoCloseable, HomeRangeEndpointGeometry {
     private val handle = run {
         ReverbAndroidRuntime.ensureLoaded()
         raster.create()
@@ -67,6 +68,11 @@ internal class NativeLibraryRangeView(
         isClickable = true
         // The adjacent labelled editors also expose exact seek/start/end positions.
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun endpointDragWidthPixels(): Float {
+        val controls = nativeHomeTimelineControls(this)
+        return if (controls != null) controls.timelineWidthPixels() else width.toFloat()
     }
 
     fun bindWaveformInput(trimming: Boolean, begin: (Float, Int) -> Boolean, move: (Float) -> Unit,

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
 
 import android.app.Application
@@ -119,7 +120,8 @@ class RangeMathOptimizationTest {
             // Round a wide subtraction once; the adjacent positive Float has the preceding encoding.
             val gap = minOf(0.05f.toDouble(), duration.toDouble())
             val latest = minOf((duration.toDouble() - gap).toFloat().toRawBits(), raw - 1)
-            val input = NativeHomeRangeInput(view, duration.toDouble(), { true }, {}, { _, _ -> },
+            val input = NativeHomeRangeInput(view, duration.toDouble(),
+                R.string.range_start_accessibility, R.string.range_end_accessibility, { true }, {}, { _, _ -> },
                 {}, { _, _ -> }, { _, _ -> })
             try {
                 assertTrue(progress(view, args, duration))
@@ -137,7 +139,8 @@ class RangeMathOptimizationTest {
         }
         // A terminal Float identifies the exact snapshot end, including exact durations immediately either side of 12.5.
         for (exact in listOf(Math.nextDown(12.5), Math.nextUp(12.5))) {
-            val input = NativeHomeRangeInput(view, exact, { true }, {}, { _, _ -> }, {}, { _, _ -> }, { _, _ -> })
+            val input = NativeHomeRangeInput(view, exact,
+                R.string.range_start_accessibility, R.string.range_end_accessibility, { true }, {}, { _, _ -> }, {}, { _, _ -> }, { _, _ -> })
             try {
                 assertTrue(view.performClick())
                 assertTrue(progress(view, args, 6f))
@@ -161,7 +164,8 @@ class RangeMathOptimizationTest {
         var begins = 0
         var paints = 0
         val commits = mutableListOf<Pair<Double, Double>>()
-        val input = NativeHomeRangeInput(view, 20.0, { true }, { if (++begins == 1) throw failure },
+        val input = NativeHomeRangeInput(view, 20.0,
+            R.string.range_start_accessibility, R.string.range_end_accessibility, { true }, { if (++begins == 1) throw failure },
             { _, _ -> }, {}, { _, _ -> paints++ }, { lower, upper -> commits += lower to upper })
         try {
             input.bind(10.0, 20.0)

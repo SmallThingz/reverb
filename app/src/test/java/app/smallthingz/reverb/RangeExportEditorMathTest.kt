@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
 
@@ -258,7 +259,8 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
     private fun markerTerminals(cancel: Boolean): List<String> {
         val view = View(activity)
         val events = mutableListOf<String>()
-        val input = NativeHomeRangeInput(view, 100.0, admitted = { true },
+        val input = NativeHomeRangeInput(view, 100.0,
+            startLabelId = R.string.range_start_accessibility, endLabelId = R.string.range_end_accessibility, admitted = { true },
             begin = { events += "select" }, preview = { _, _ -> }, endGesture = { events += "end" },
             paintRange = { _, _ -> events += "edit" }, commit = { _, _ -> events += "release" })
         try {

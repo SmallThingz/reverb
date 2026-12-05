@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import android.content.Context
 import android.view.View
 import android.view.ViewTreeObserver
@@ -58,6 +59,7 @@ internal class NativeHomeRangeContent(
             view.getLocalVisibleRect(visibleBounds) && admitsMenu()
 
     private val input = NativeHomeRangeInput(view, durationSeconds,
+        startLabelId = R.string.range_start_accessibility, endLabelId = R.string.range_end_accessibility,
         admitted = { fineInputReady },
         menuAdmitted = { menuInputReady },
         begin = { opening.yieldToInput(); onGestureStart?.invoke() },

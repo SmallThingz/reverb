@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import android.content.Intent
 import androidx.activity.ComponentActivity
 import android.os.Bundle
@@ -21,7 +22,8 @@ class NativeHomeRangeInputTest {
         val view = View(InstrumentationRegistry.getInstrumentation().targetContext)
         val duration = 16_777_216.25
         val changes = mutableListOf<Pair<Double, Double>>()
-        val input = NativeHomeRangeInput(view, duration, { true }, {}, { _, _ -> }, {},
+        val input = NativeHomeRangeInput(view, duration, R.string.range_start_accessibility, R.string.range_end_accessibility,
+            { true }, {}, { _, _ -> }, {},
             { _, _ -> }, { start, end -> changes += start to end })
         try {
             fun setProgress(seconds: Float) = view.performAccessibilityAction(
@@ -46,7 +48,8 @@ class NativeHomeRangeInputTest {
         val end = first + 16
         val changes = mutableListOf<Double>()
         var admitted = true
-        val input = NativeHomeRangeInput(view, end, { admitted }, {}, { _, _ -> }, {},
+        val input = NativeHomeRangeInput(view, end, R.string.range_start_accessibility, R.string.range_end_accessibility,
+            { admitted }, {}, { _, _ -> }, {},
             { _, _ -> }, { start, _ -> changes += start })
         try {
             input.bind(first, end)

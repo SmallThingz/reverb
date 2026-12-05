@@ -2202,6 +2202,19 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed'):
                     gate.check_blob_sources(wrong, root, window)
 
+    def test_selected_home_input_origins(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        self.receipts()
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        window, = (p for p in paths if p.name == 'NativeReverbWindow.kt')
+        gate.check_home_input_sources(paths, root, window)
+        for name in ('NativeHomeRangeInput.kt', 'NativeLibraryRangeView.kt', 'NativeHomeRangeContent.kt'):
+            selected, = (p for p in paths if p.name == name)
+            stale = window.with_name(name) if name == 'NativeHomeRangeInput.kt' else self.root / name
+            for wrong in (paths - {selected}, paths - {selected} | {stale}, paths | {stale}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed selected ' + name):
+                    gate.check_home_input_sources(wrong, root, window)
+
     def receipts(self):
         owner = self.root / 'NewRunnerBasedControl.kt'
         owner.write_text('package app.smallthingz.reverb\n// smallthingz.ui.Legacy')
@@ -2212,7 +2225,7 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(dial / kt) for kt in ('NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
         controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
                                                     'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
