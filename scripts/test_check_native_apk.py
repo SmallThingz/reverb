@@ -395,7 +395,7 @@ class NativeFineSeekPuck {
                 'int clearanceWidthDp, int tileGutterDp, int compressionHeightPx);').replace(
                 '1f,false,true,1f,12,4);', '1f,false,true,1f,12,4,60);')
             selector = """class NativeSettingsSelectorSlots {
-    public static int[] measure(FrameLayout layer, String id, int width, boolean rtl) {return new int[]{width};}
+    public static int[] measure(FrameLayout layer, String id, int width, boolean rtl) {return new int[]{(int) width};}
 }
 """
             successor_source += selector
