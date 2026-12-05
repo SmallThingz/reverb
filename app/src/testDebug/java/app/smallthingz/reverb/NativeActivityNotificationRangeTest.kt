@@ -189,25 +189,62 @@ class NativeActivityNotificationRangeTest {
     private fun captureNotificationCover(controller: ActivityController<MainActivity>, motion: NativeScreenMotion,
                                          renderer: NativeReverbWindow, page: NativePage, slot: String): CoverFrame {
         val host = motion.content
-        val targetHeight = (256 * host.resources.displayMetrics.density).toInt().coerceAtMost(motion.height)
-        motion.layoutParams = motion.layoutParams.apply { height = targetHeight }
+        val window = controller.get().window
         val viewport = host.getChildAt(0) as ScrollView
-        val submit = requireNotNull(host.findViewWithTag<View>("range.submit"))
-        val footer = requireNotNull(host.findViewWithTag<View>("range.footer"))
-        await("settled, scrollable Home range before notification") {
-            motion.height == targetHeight && viewport.canScrollVertically(1) &&
-                !host.isLayoutRequested && !viewport.isLayoutRequested && submit.isLaidOut
-        }
-        fun bounds(view: View) = Rect(0, 0, view.width, view.height).also { host.offsetDescendantRectToMyCoords(view, it) }
-        val action = bounds(submit)
+        val footer = requireNotNull(host.findViewWithTag<NativeHomeRangeFooter>("range.footer"))
+        val submit = requireNotNull(footer.findViewWithTag<View>("range.submit"))
         val wave = requireNotNull(host.findViewWithTag<View>(slot))
+        assertSame(host, footer.parent)
+        assertSame(footer, submit.parent)
+
+        // Resize the attached window so insets, motion content and the bottom-gravity
+        // footer are measured by the same traversal as the scrollable body.
+        val initialHostHeight = host.height
+        val targetHeight = minOf(initialHostHeight, (256 * host.resources.displayMetrics.density).toInt())
+        if (initialHostHeight > targetHeight) {
+            val chrome = (window.decorView.height - initialHostHeight).coerceAtLeast(0)
+            window.setLayout(window.attributes.width, chrome + targetHeight)
+        }
+
+        fun bounds(view: View): Rect {
+            val origin = IntArray(2)
+            val position = IntArray(2)
+            host.getLocationInWindow(origin)
+            view.getLocationInWindow(position)
+            val left = position[0] - origin[0]
+            val top = position[1] - origin[1]
+            return Rect(left, top, left + view.width, top + view.height)
+        }
+        fun exportVisible(): Boolean {
+            val visible = Rect()
+            return submit.isAttachedToWindow && submit.isShown && submit.alpha > 0f &&
+                submit.width > 0 && submit.height > 0 && submit.getGlobalVisibleRect(visible) &&
+                visible.width() == submit.width && visible.height() == submit.height &&
+                bounds(host).contains(bounds(submit))
+        }
+        fun geometry() = "initialHostHeight=$initialHostHeight targetHeight=$targetHeight window=${bounds(window.decorView)} motion=${bounds(motion)} host=${bounds(host)} " +
+            "viewport=${bounds(viewport)} scrollY=${viewport.scrollY} footer=${bounds(footer)} " +
+            "Export=${bounds(submit)} globalVisible=${Rect().also { submit.getGlobalVisibleRect(it) }} " +
+            "footerHeightParam=${footer.layoutParams.height} exportMeasured=${submit.measuredWidth}x${submit.measuredHeight}"
+        fun ready() = targetHeight > 0 && host.height == targetHeight && host.hasWindowFocus() && !motion.moving && !motion.isLayoutRequested &&
+            !host.isLayoutRequested && !viewport.isLayoutRequested && !footer.isLayoutRequested && !submit.isLayoutRequested &&
+            viewport.canScrollVertically(1) && viewport.bottom == footer.top &&
+            footer.bottom == host.height - host.paddingBottom && exportVisible()
+        val main = shadowOf(Looper.getMainLooper())
+        for (frame in 1..60) {
+            main.idleFor(16, TimeUnit.MILLISECONDS)
+            if (ready()) break
+        }
+        assertTrue("Scrollable Range body and fully visible fixed Export: ${geometry()}", ready())
+        assertSame(wave, host.findViewWithTag<View>(slot))
+        val action = bounds(submit)
         val waveTop = bounds(wave).top
         val initialScroll = viewport.scrollY
         viewport.scrollBy(0, 12)
-        assertTrue(viewport.scrollY > initialScroll)
-        assertEquals(waveTop - (viewport.scrollY - initialScroll), bounds(wave).top)
-        assertEquals(action, bounds(submit))
-        assertTrue(!action.isEmpty && Rect(0, 0, host.width, host.height).contains(action))
+        assertTrue(geometry(), viewport.scrollY > initialScroll)
+        assertEquals(geometry(), waveTop - (viewport.scrollY - initialScroll), bounds(wave).top)
+        assertEquals(geometry(), action, bounds(submit))
+        assertTrue(geometry(), exportVisible())
         fun capture() = frame(requireNotNull(renderer.motionPreview("home", page)))
         val visible = capture()
         val alpha = submit.alpha
