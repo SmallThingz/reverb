@@ -85,9 +85,9 @@ def other_classes():
                                        for n, s in HOME_ABI.items())),
     ))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
-        natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if owner == gate.FEEDBACK_TIMEOUT else
-                                 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
-                                 'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
+        natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
+                                 'PRIVATE NATIVE' if (owner, name) in gate.PRIVATE_NATIVES else
+                                 'PUBLIC STATIC NATIVE' if gate.supplier_static(owner, name) else
                                  'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
@@ -262,7 +262,7 @@ class DexBoundaryTest(unittest.TestCase):
             source = (java / (owner[1:-1] + '.java')).read_text()
             gate.check_supplier_source(source, owner)
             static = 'static ' if owner in gate.SUPPLIER_STATIC else ''
-            access, other = ('private ', 'public ') if owner in (gate.ROUTE_STACK, gate.FEEDBACK_TIMEOUT) else ('public ', 'private ')
+            access, other = ('private ', 'public ') if owner in (gate.ROUTE_STACK, gate.FEEDBACK_TIMEOUT, gate.HOME_BUFFER) else ('public ', 'private ')
             for wrong in (source.replace(access + static + 'native', other + static + 'native', 1),
                           source.replace(access + static + 'native', access + ('' if static else 'static ') + 'native', 1),
                           source.replace(access + static + 'native ', access + static, 1)):
@@ -496,6 +496,9 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
+            if owner == gate.HOME_BUFFER:
+                calls.append(f'{target} motion = {target}.create(0); {target}.dragStarted(motion); {target}.dragged(motion,1f,2f);')
+                continue
             if owner == gate.FEEDBACK_TIMEOUT:
                 calls.append(f'{target}.bind(null).calculateRecommendedTimeoutMillis(0L, false, true, true);')
                 continue

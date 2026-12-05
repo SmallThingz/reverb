@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeBufferMotion as Motion
 import androidx.activity.BackEventCompat
 import app.smallthingz.nativecomponents.reverb.TrimGeometry
 import org.junit.Assert.assertEquals
@@ -95,85 +96,85 @@ class RecorderPresentationMathTest {
 
     @Test
     fun bufferSwipeProgress_tracksOnlyTheForwardDirection() {
-        for ((source, sign) in listOf(ReverbService.BufferSlot.ONE_SHOT to -1, ReverbService.BufferSlot.LOOPING to 1)) {
-            fun drag(delta: Float, width: Float = 100f): NativeHomeBufferMotion =
-                NativeHomeBufferMotion(source).apply {
-                    dragStarted()
-                    assertTrue(dragged(sign * delta, width))
+        for ((source, sign) in listOf(Motion.ONE_SHOT to -1, Motion.LOOPING to 1)) {
+            fun drag(delta: Float, width: Float = 100f): Motion =
+                Motion.create(source).apply {
+                    Motion.dragStarted(this)
+                    assertTrue(Motion.dragged(this, sign * delta, width))
                 }
-            assertEquals(.25f, drag(25f).progress, .0001f)
-            assertEquals(0f, drag(-25f).progress, 0f)
-            assertEquals(0f, drag(25f, 0f).progress, 0f)
+            assertEquals(.25f, Motion.progress(drag(25f)), .0001f)
+            assertEquals(0f, Motion.progress(drag(-25f)), 0f)
+            assertEquals(0f, Motion.progress(drag(25f, 0f)), 0f)
             val below = drag(159f, 1000f)
-            below.dragEnded()
-            assertEquals(null, below.frame(1, 0f))
-            assertEquals(source, below.renderedBuffer)
+            Motion.dragEnded(below, 1f)
+            assertEquals(Motion.NONE, Motion.frame(below, 1, 0f))
+            assertEquals(source, Motion.renderedBuffer(below))
             val threshold = drag(160f, 1000f)
-            threshold.dragEnded()
-            val target = if (sign < 0) ReverbService.BufferSlot.LOOPING else ReverbService.BufferSlot.ONE_SHOT
-            assertEquals(target, threshold.frame(1, 0f))
-            assertEquals(null, threshold.frame(2, 0f))
+            Motion.dragEnded(threshold, 1f)
+            val target = if (sign < 0) Motion.LOOPING else Motion.ONE_SHOT
+            assertEquals(target, Motion.frame(threshold, 1, 0f))
+            assertEquals(Motion.NONE, Motion.frame(threshold, 2, 0f))
         }
     }
 
     @Test
     fun bufferFlip_tracksProgressAndChangesFaceAtTheMidpoint() {
-        for ((source, sign) in listOf(ReverbService.BufferSlot.ONE_SHOT to -1, ReverbService.BufferSlot.LOOPING to 1)) {
-            val target = if (sign < 0) ReverbService.BufferSlot.LOOPING else ReverbService.BufferSlot.ONE_SHOT
-            val motion = NativeHomeBufferMotion(source)
-            motion.dragStarted()
-            assertEquals(.5f, motion.pivotFractionX, 0f)
-            assertEquals(1f, motion.depthScale, .0001f)
-            motion.dragged(sign * 25f, 100f)
-            assertEquals(sign * 45f, motion.degrees, .0001f)
-            motion.dragged(sign * 24f, 100f)
-            assertEquals(source, motion.renderedBuffer)
-            motion.dragged(sign * 1f, 100f)
-            assertEquals(target, motion.renderedBuffer)
-            assertEquals(sign * -90f, motion.degrees, .0001f)
-            assertEquals(.94f, motion.depthScale, .0001f)
-            motion.dragged(sign * 25f, 100f)
-            assertEquals(sign * -45f, motion.degrees, .0001f)
-            motion.dragged(sign * 25f, 100f)
-            assertEquals(0f, motion.degrees, .0001f)
-            assertEquals(1f, motion.depthScale, .0001f)
-            motion.dragCancelled()
-            assertEquals(null, motion.frame(0, 0f))
-            assertEquals(source, motion.renderedBuffer)
-            motion.requestSelection(target)
-            motion.frame(0, 1f)
-            motion.frame(130_000_000L, 1f)
-            val interrupted = motion.progress
+        for ((source, sign) in listOf(Motion.ONE_SHOT to -1, Motion.LOOPING to 1)) {
+            val target = if (sign < 0) Motion.LOOPING else Motion.ONE_SHOT
+            val motion = Motion.create(source)
+            Motion.dragStarted(motion)
+            assertEquals(.5f, Motion.pivotFractionX(motion), 0f)
+            assertEquals(1f, Motion.depthScale(motion), .0001f)
+            Motion.dragged(motion, sign * 25f, 100f)
+            assertEquals(sign * 45f, Motion.degrees(motion), .0001f)
+            Motion.dragged(motion, sign * 24f, 100f)
+            assertEquals(source, Motion.renderedBuffer(motion))
+            Motion.dragged(motion, sign * 1f, 100f)
+            assertEquals(target, Motion.renderedBuffer(motion))
+            assertEquals(sign * -90f, Motion.degrees(motion), .0001f)
+            assertEquals(.94f, Motion.depthScale(motion), .0001f)
+            Motion.dragged(motion, sign * 25f, 100f)
+            assertEquals(sign * -45f, Motion.degrees(motion), .0001f)
+            Motion.dragged(motion, sign * 25f, 100f)
+            assertEquals(0f, Motion.degrees(motion), .0001f)
+            assertEquals(1f, Motion.depthScale(motion), .0001f)
+            Motion.dragCancelled(motion, 1f)
+            assertEquals(Motion.NONE, Motion.frame(motion, 0, 0f))
+            assertEquals(source, Motion.renderedBuffer(motion))
+            Motion.requestSelection(motion, target, 1f)
+            Motion.frame(motion, 0, 1f)
+            Motion.frame(motion, 130_000_000L, 1f)
+            val interrupted = Motion.progress(motion)
             assertTrue(interrupted > .5f && interrupted < 1f)
-            motion.bind(target, false)
-            motion.bind(source, false)
-            assertEquals(interrupted, motion.progress, 0f)
-            assertEquals(null, motion.frame(150_000_000L, 0f))
-            assertEquals(source, motion.renderedBuffer)
-            assertFalse(motion.running)
-            motion.dragStarted()
-            motion.dragged(sign * 60f, 100f)
-            motion.bind(source, true)
-            assertEquals(null, motion.frame(1, 0f))
-            assertEquals(source, motion.renderedBuffer)
-            motion.requestSelection(target)
-            assertFalse(motion.running)
-            motion.bind(source, false)
-            motion.requestSelection(target)
-            motion.frame(0, 1f)
-            motion.frame(130_000_000L, 1f)
-            assertEquals(target, motion.renderedBuffer)
-            motion.bind(source, true)
-            motion.bind(source, false)
-            assertEquals(target, motion.frame(140_000_000L, 0f))
-            assertEquals(target, motion.renderedBuffer)
-            motion.reset(source)
-            motion.requestSelection(target)
-            motion.reset(source)
-            assertEquals(null, motion.frame(2, 0f))
-            motion.bind(target, false)
-            assertEquals(null, motion.frame(3, 0f))
-            assertEquals(target, motion.renderedBuffer)
+            Motion.bind(motion, target, false, 1f)
+            Motion.bind(motion, source, false, 1f)
+            assertEquals(interrupted, Motion.progress(motion), 0f)
+            assertEquals(Motion.NONE, Motion.frame(motion, 150_000_000L, 0f))
+            assertEquals(source, Motion.renderedBuffer(motion))
+            assertFalse(Motion.running(motion))
+            Motion.dragStarted(motion)
+            Motion.dragged(motion, sign * 60f, 100f)
+            Motion.bind(motion, source, true, 1f)
+            assertEquals(Motion.NONE, Motion.frame(motion, 1, 0f))
+            assertEquals(source, Motion.renderedBuffer(motion))
+            Motion.requestSelection(motion, target, 1f)
+            assertFalse(Motion.running(motion))
+            Motion.bind(motion, source, false, 1f)
+            Motion.requestSelection(motion, target, 1f)
+            Motion.frame(motion, 0, 1f)
+            Motion.frame(motion, 130_000_000L, 1f)
+            assertEquals(target, Motion.renderedBuffer(motion))
+            Motion.bind(motion, source, true, 1f)
+            Motion.bind(motion, source, false, 1f)
+            assertEquals(target, Motion.frame(motion, 140_000_000L, 0f))
+            assertEquals(target, Motion.renderedBuffer(motion))
+            Motion.reset(motion, source)
+            Motion.requestSelection(motion, target, 1f)
+            Motion.reset(motion, source)
+            assertEquals(Motion.NONE, Motion.frame(motion, 2, 0f))
+            Motion.bind(motion, target, false, 1f)
+            assertEquals(Motion.NONE, Motion.frame(motion, 3, 0f))
+            assertEquals(target, Motion.renderedBuffer(motion))
         }
     }
 

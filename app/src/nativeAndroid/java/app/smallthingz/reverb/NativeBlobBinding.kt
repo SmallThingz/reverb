@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeBufferMotion as Motion
 import android.view.Choreographer
 import android.graphics.Rect
 import android.os.Build
@@ -11,6 +12,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
 import java.io.Closeable
+
+private fun ReverbService.BufferSlot.motionSlot() = when (this) {
+    ReverbService.BufferSlot.ONE_SHOT -> Motion.ONE_SHOT
+    ReverbService.BufferSlot.LOOPING -> Motion.LOOPING
+}
+
+private fun bufferSlot(slot: Int) = when (slot) {
+    Motion.ONE_SHOT -> ReverbService.BufferSlot.ONE_SHOT
+    Motion.LOOPING -> ReverbService.BufferSlot.LOOPING
+    else -> error("Invalid Home motion slot: $slot")
+}
 
 /** Shared by one activity's Home service owner and retained renderer. All methods run on the UI thread. */
 internal class NativeBlobBinding(private val activity: ComponentActivity) {
@@ -31,8 +43,8 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
 
     private var selectedBuffer = ReverbService.BufferSlot.ONE_SHOT
     private var saving = false
-    private val motion = NativeHomeBufferMotion(selectedBuffer)
-    val renderedBuffer get() = motion.renderedBuffer
+    private val motion = Motion.create(selectedBuffer.motionSlot())
+    val renderedBuffer get() = bufferSlot(Motion.renderedBuffer(motion))
     var onRenderedBufferChanged: (() -> Unit)? = null
     var onBufferPose: ((ReverbService.BufferSlot, Float, Float) -> Unit)? = null
     private var presentedBuffer = selectedBuffer
@@ -42,12 +54,13 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private val frames = Choreographer.getInstance()
     private val frame = Choreographer.FrameCallback { time ->
         framePending = false
-        val commit = motion.frame(time, durationScale())
+        val commit = Motion.frame(motion, time, durationScale())
         renderBufferPose()
-        if (commit != null) {
-            onBufferSelectionCommitted?.invoke(commit)
+        if (commit != Motion.NONE) {
+            val slot = bufferSlot(commit)
+            onBufferSelectionCommitted?.invoke(slot)
             // Home synchronously publishes its selected slot on acceptance.
-            if (selectedBuffer != commit) resetMotion()
+            if (selectedBuffer != slot) resetMotion()
         }
         scheduleMotion()
     }
@@ -59,8 +72,8 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         val retirePointer = this.selectedBuffer != selectedBuffer || saving != isSaving
         this.selectedBuffer = selectedBuffer
         saving = isSaving
-        if (view?.mounted != true && !motion.running) motion.reset(selectedBuffer)
-        motion.bind(selectedBuffer, isSaving, durationScale())
+        if (view?.mounted != true && !Motion.running(motion)) Motion.reset(motion, selectedBuffer.motionSlot())
+        Motion.bind(motion, selectedBuffer.motionSlot(), isSaving, durationScale())
         // Install the new motion owner before cancelling the previous physical stream.
         if (retirePointer) view?.cancelGesture()
         renderBufferPose()
@@ -69,15 +82,17 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
 
     fun requestBufferSelection(next: ReverbService.BufferSlot): Boolean {
         if (view?.mounted != true) return false
-        motion.requestSelection(next, durationScale())
+        Motion.requestSelection(motion, next.motionSlot(), durationScale())
         renderBufferPose()
         scheduleMotion()
         return true
     }
 
     private fun renderBufferPose() {
-        view?.setBufferPose(motion.degrees, motion.depthScale)
-        onBufferPose?.invoke(renderedBuffer, motion.degrees, motion.depthScale)
+        val degrees = Motion.degrees(motion)
+        val depth = Motion.depthScale(motion)
+        view?.setBufferPose(degrees, depth)
+        onBufferPose?.invoke(renderedBuffer, degrees, depth)
         if (renderedBuffer != presentedBuffer) {
             presentedBuffer = renderedBuffer
             onRenderedBufferChanged?.invoke()
@@ -86,7 +101,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
 
     private fun scheduleMotion() {
         val target = view ?: return
-        if (motion.running && !framePending && target.mounted && target.isShown && target.hasWindowFocus()) {
+        if (Motion.running(motion) && !framePending && target.mounted && target.isShown && target.hasWindowFocus()) {
             framePending = true
             frames.postFrameCallback(frame)
         }
@@ -100,7 +115,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private fun resetMotion() {
         suspendFrames()
         swiping = false
-        motion.reset(selectedBuffer)
+        Motion.reset(motion, selectedBuffer.motionSlot())
         renderBufferPose()
     }
 
@@ -243,20 +258,20 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         target.onAuditionEnd = audition::cancel
         target.onBufferDragStart = {
             swiping = true
-            motion.dragStarted()
+            Motion.dragStarted(motion)
             renderBufferPose()
         }
         target.onBufferDragDelta = { amount ->
-            motion.dragged(amount, (swipeSurface ?: target).width.toFloat())
+            Motion.dragged(motion, amount, (swipeSurface ?: target).width.toFloat())
             renderBufferPose()
         }
         target.onBufferDragFinish = { cancelled ->
             swiping = false
-            if (cancelled) motion.dragCancelled(durationScale()) else motion.dragEnded(durationScale())
+            if (cancelled) Motion.dragCancelled(motion, durationScale()) else Motion.dragEnded(motion, durationScale())
             renderBufferPose()
             scheduleMotion()
         }
-        target.setBufferPose(motion.degrees, motion.depthScale)
+        target.setBufferPose(Motion.degrees(motion), Motion.depthScale(motion))
         scheduleMotion()
         val colors = blobColors(dark, full)
         target.setMaterial(colors[0], colors[1], colors[2], !recording, bufferEnabled || full)

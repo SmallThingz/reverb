@@ -222,8 +222,11 @@ CURRENT_MANAGED = MANAGED | {
 }
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
-PRIVATE_NATIVES = {(ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend')}
+HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
+PRIVATE_NATIVES = {(ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
+                   (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 FILE_EXPORTS = {
+    HOME_BUFFER: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'change': '(JIIFJ)J', 'drag': '(JFF)J'},
     FEEDBACK_TIMEOUT: {'recommend': '(Landroid/view/accessibility/AccessibilityManager;IJZZZ)J'},
     HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
                  'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
@@ -260,11 +263,15 @@ DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
 CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | {DETAIL_REVEAL}
-SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.add(REFRESH_VIEWPORT)
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL}
+
+
+def supplier_static(owner, name):
+    return owner in SUPPLIER_STATIC or (owner, name) == (HOME_BUFFER, 'bufferAddress')
 
 
 def contract_tables(contract):
@@ -449,7 +456,7 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
     for name, params, result in entry.findall(rust):
         args = [re.sub(r"<'\w+>", '', param.split(':', 1)[-1].strip())
                 for param in params.split(',') if param.strip()]
-        require(args[:2] == ['EnvUnowned', 'JClass' if owner in SUPPLIER_STATIC else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
+        require(args[:2] == ['EnvUnowned', 'JClass' if supplier_static(owner, name) else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
         require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
         if owner == RENDERER and name == 'nativeOpen':
             require(args[2:] == ['JObject'] * 4 + ['JClassLoader'], 'incompatible Rust nativeOpen arguments')
@@ -510,7 +517,7 @@ def check_supplier_source(source, owner):
     for access, static, result, method, args in declarations:
         require(access == ('private' if (owner, method) in PRIVATE_NATIVES else 'public'),
                 f'wrong native visibility {owner}.{method}')
-        require(bool(static) == (owner in SUPPLIER_STATIC) and method not in methods,
+        require(bool(static) == supplier_static(owner, method) and method not in methods,
                 f'wrong receiver or overload {owner}.{method}')
         methods[method] = '(' + ''.join(descriptor(arg.split()[0]) for arg in args.split(',') if arg.strip()) + ')' + descriptor(result)
     expected = {} if owner == RANGE_VIEW_SLOTS else CURRENT_EXPORTS[owner]
@@ -722,11 +729,10 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
-                if (owner, name) == (ROUTE_STACK, 'restore'):
-                    require(descriptor == owner, 'private route transition invoked by external caller')
-                expected_opcode = 'static' if owner in SUPPLIER_STATIC else 'virtual'
-                if (owner, name) == (ROUTE_STACK, 'restore'):
-                    expected_opcode = 'direct'
+                if (owner, name) in PRIVATE_NATIVES:
+                    require(descriptor == owner, f'private native binding invoked by external caller: {owner}.{name}')
+                expected_opcode = ('static' if supplier_static(owner, name) else
+                                   'direct' if (owner, name) in PRIVATE_NATIVES else 'virtual')
                 require(opcode == expected_opcode and sig == exported[owner][name],
                         f'incompatible control invocation of {owner}.{name} in {descriptor}: {opcode} {sig}')
             if owner in control_owners and opcode == ('static' if contract == 'current' else 'virtual'):
@@ -755,7 +761,7 @@ def check_dex(blocks, contract='current'):
                     access = 'PRIVATE' if (owner, name) in PRIVATE_NATIVES else 'PUBLIC'
                     require(set(flags) & {'PUBLIC', 'PRIVATE', 'PROTECTED'} == {access},
                             f'{owner} missing {access.lower()} native {name}{sig}')
-                static = owner in SUPPLIER_STATIC or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
+                static = supplier_static(owner, name) or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and ('ABSTRACT' in flags) == (owner == BINDER)
                         and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
