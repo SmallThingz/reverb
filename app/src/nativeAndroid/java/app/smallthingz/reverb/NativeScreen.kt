@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryRenameItem
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationModel
 import app.smallthingz.nativecomponents.reverb.ConfirmationAction
 import app.smallthingz.nativecomponents.reverb.TrimAccessibility
@@ -24,11 +25,11 @@ internal data class NativePage(
 internal data class NativeItem(
     override val id: String,
     override val label: String,
-    val value: String = "",
-    val kind: String = "button",
+    override val value: String = "",
+    override val kind: String = "button",
     override val enabled: Boolean = true,
     val checked: Boolean = false,
-    val editorRestoreKey: String? = null,
+    override val editorRestoreKey: String? = null,
     val curve: NativeSettingsCurveModel? = null,
     val dropdown: NativeSettingsDropdownModel? = null,
     val validationError: String? = null,
@@ -42,7 +43,7 @@ internal data class NativeItem(
     val settingsDuration: NativeSettingsDurationModel? = null,
     val clearanceSession: Any? = null,
     val tileBuffer: NativeTileBufferBinding? = null,
-) : ConfirmationAction
+) : ConfirmationAction, LibraryRenameItem
 
 internal interface NativeScreenHost {
     val activity: ComponentActivity

@@ -930,6 +930,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         src = src.replace('class NativeReverbWindow {', 'class NativeReverbWindow { '
             + pkg + 'NativeHomeBufferProjection projection = new ' + pkg + 'NativeHomeBufferProjection(); '
             + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
+        # The Java-only D8 fixture checks the static ABI; executed Kotlin inputs prove placement.
+        src = re.sub(r'^class NativeLibraryRenameField \{.*?^}', '', src, flags=re.M | re.S)
+        sources['NativeLibraryRenameField.java'] = ('package ' + pkg.rstrip('.') + '; public final class NativeLibraryRenameField {'
+            'public static long measureParts(android.widget.FrameLayout layer,int width){return width;}}')
         sources.pop('ReverbSettingsAppearance.java', None)
         sources.pop('NativeSettingsStorage.java', None)
         src = re.sub(r'^class ReverbToolbarIcons .*$', '', src, flags=re.M)
@@ -1493,11 +1497,11 @@ class NativeFineSeekPuck {
                         gate.check_dex(broken.items())
                     legacy_wrong = before_height.get(owner, '').replace(signature, '()I')
                     gate.check_dex((before_height | {owner: legacy_wrong}).items(), gate.RENAME_CAPTURE)
-            rename = good[gate.RENAME_FIELD]
+            rename = good[gate.SUPPLIER_RENAME]
             for wrong in (rename.replace('STATIC', ''), rename.replace('STATIC', 'STATIC NATIVE'),
                           rename.replace('(Landroid/widget/FrameLayout;I)J', '(Landroid/widget/FrameLayout;I)I')):
                 with self.assertRaisesRegex(ValueError, 'measureParts'):
-                    gate.check_dex((good | {gate.RENAME_FIELD: wrong}).items())
+                    gate.check_dex((good | {gate.SUPPLIER_RENAME: wrong}).items())
             instance = good[gate.MIGRATED[gate.DURATION_WHEEL]].replace('STATIC ', '')
             with self.assertRaisesRegex(ValueError, 'readFaces'):
                 gate.check_dex((good | {gate.MIGRATED[gate.DURATION_WHEEL]: instance}).items())
@@ -1510,7 +1514,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner|obsolete app measured blob View|obsolete app settings editor owner Lapp/smallthingz/reverb/nativeui/ReverbSettingsAppearance;'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner|obsolete app measured blob View|obsolete app settings editor owner Lapp/smallthingz/reverb/nativeui/ReverbSettingsAppearance;|obsolete app rename field Lapp/smallthingz/reverb/NativeLibraryRenameField;'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1810,13 +1814,60 @@ class PackageBoundaryTest(unittest.TestCase):
                 gate.check_library(path, abi, report=table)
 
     def test_rename_measurement_is_a_successor_managed_lookup(self):
-        literals = {'app/smallthingz/reverb/NativeLibraryRenameField', 'measureParts',
+        literals = {'app/smallthingz/nativecomponents/reverb/NativeLibraryRenameField', 'measureParts',
                     '(Landroid/widget/FrameLayout;I)J'}
         self.assertTrue(literals <= gate.lookup_literals())
-        self.assertNotIn(gate.RENAME_FIELD, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        self.assertNotIn(gate.SUPPLIER_RENAME, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        self.assertNotIn(gate.RENAME_FIELD[1:-1], gate.lookup_literals())
+        for profile in (gate.RENAME_CAPTURE, gate.INCIDENT_CAPTURE):
+            self.assertIn(gate.RENAME_FIELD[1:-1], gate.lookup_literals(profile))
+            self.assertNotIn(gate.SUPPLIER_RENAME[1:-1], gate.lookup_literals(profile))
         for profile in (gate.MENU_CAPTURE, gate.LINKED_SHIM_CAPTURE, gate.STATIC_SHIM_CAPTURE, gate.CAPTURE):
             self.assertNotIn('measureParts', gate.lookup_literals(profile))
             self.assertNotIn(gate.RENAME_FIELD, gate.contract_tables(profile)[1])
+
+    def test_rename_renderer_owner_literal(self):
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = ('Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                   for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in gate.CURRENT_EXPORTS[owner])
+        report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + symbol for symbol in symbols)
+        path = self.root / gate.RENDERER_LIB
+        current = gate.lookup_literals()
+        for literals, error in ((current, None),
+                                (current - {gate.SUPPLIER_RENAME[1:-1]}, 'missing JNI lookup'),
+                                (current | {gate.RENAME_FIELD[1:-1]}, 'obsolete app rename field')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in literals) + b'\0')
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
+
+    def test_current_rename_origin_route_and_retirement(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        window, = (p for p in inputs if p.name == 'NativeReverbWindow.kt')
+        field, = (p for p in inputs if p.name == 'NativeLibraryRenameField.kt')
+        catalog, renderer = ((root / gate.RENDERER_SRC / (name + '.rs')).read_text() for name in ('catalog', 'window'))
+        gate.check_rename_sources(inputs, root, window, renderer, catalog)
+        for wrong in (inputs - {field}, inputs | {window.with_name(field.name)}):
+            with self.assertRaisesRegex(ValueError, 'selected NativeLibraryRenameField'):
+                gate.check_rename_sources(wrong, root, window, renderer, catalog)
+        with self.assertRaisesRegex(ValueError, 'live catalog rename measurement'):
+            gate.check_rename_sources(inputs, root, window, renderer.replace(gate.SUPPLIER_RENAME[1:-1], gate.RENAME_FIELD[1:-1]), catalog)
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for flags in ('PUBLIC', 'PUBLIC STATIC NATIVE', 'PRIVATE STATIC'):
+            bad = good[gate.SUPPLIER_RENAME].replace('PUBLIC STATIC', flags)
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, 'measureParts'):
+                gate.check_dex((good | {gate.SUPPLIER_RENAME: bad}).items())
+        with self.assertRaisesRegex(ValueError, 'obsolete app rename field'):
+            gate.check_dex((good | {gate.RENAME_FIELD: ''}).items())
+        stale = dex_class('Lother/Caller;', call(gate.RENAME_FIELD, 'measureParts', '(Landroid/widget/FrameLayout;I)J'))
+        with self.assertRaisesRegex(ValueError, 'obsolete app rename invocation'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
 
     def test_control_rust_receivers_and_signatures(self):
         src = Path(gate.__file__).resolve().parents[1] / 'app/src'
@@ -2161,7 +2212,7 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
         controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
                                                     'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',

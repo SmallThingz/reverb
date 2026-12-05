@@ -122,6 +122,7 @@ SETTINGS_SELECTORS = APP + 'NativeSettingsSelectorSlots;'
 SETTINGS_STORAGE = APP + 'nativeui/NativeSettingsStorage;'
 SETTINGS_APPEARANCE = APP + 'nativeui/ReverbSettingsAppearance;'
 RENAME_FIELD = APP + 'NativeLibraryRenameField;'
+SUPPLIER_RENAME = SUPPLIER + 'NativeLibraryRenameField;'
 MANAGED = {
     SETTINGS_DIAL: {'maximumLabelHeight': f'({FRAME}IZ)I'},
     SETTINGS_SELECTORS: {'measure': f'({FRAME}{STRING}IZ)[I'},
@@ -146,13 +147,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SUPPLIER_MATERIAL, SWITCH, DROPDOWN, SURFACE, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS, APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, SUPPLIER_RENAME, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SUPPLIER_MATERIAL, SWITCH, DROPDOWN, SURFACE, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS, APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SUPPLIER_MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS,
+FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, SUPPLIER_RENAME, DIALOG, CONFIRM_DIALOG, MATERIAL, SUPPLIER_MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS,
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -258,6 +259,7 @@ CURRENT_MANAGED = MANAGED | {
 }
 CURRENT_MANAGED[SUPPLIER_MATERIAL] = CURRENT_MANAGED.pop(MATERIAL)
 CURRENT_MANAGED[CLEARANCE_PORT] = CURRENT_MANAGED.pop(SETTINGS_DIAL)
+CURRENT_MANAGED[SUPPLIER_RENAME] = CURRENT_MANAGED.pop(RENAME_FIELD)
 CURRENT_MANAGED[TEXT_PORT]['bindSettingsEditor'] = CURRENT_MANAGED.pop(SETTINGS_APPEARANCE)['bindEditor']
 del CURRENT_MANAGED[OLD_ICONS]
 CURRENT_MANAGED[BUTTON_PORT] = {'bind': f'({BUTTON}IIZI)V', 'bindStorage': f'({BUTTON}IIZIZIII)V',
@@ -693,6 +695,45 @@ def check_display_sources(view, library, home):
             'draw-time range bind')
 
 
+def check_rename_sources(inputs, root, window, renderer, catalog):
+    field = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER_RENAME[1:-1] + '.kt')
+    screen = window.with_name('NativeScreen.kt')
+    for path in (window, field, screen):
+        require({p for p in inputs if p.name in (path.name, path.stem + '.java')} == {path},
+                f'missing or shadowed selected {path.name}')
+
+    def compact(text):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', text))
+
+    host, model, view = (compact(p.read_text()) for p in (window, screen, field))
+    require(declared_package(field.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            'interfaceLibraryRenameItem{' in view and 'classNativeLibraryRenameFieldprivateconstructor(' in view and
+            '):ViewGroup(context)' in view and 'items:List<LibraryRenameItem>' in view and
+            'NativeLibraryRenameField(layer.context,item).also{layer.addView(it,' in view and
+            'importapp.smallthingz.nativecomponents.reverb.LibraryRenameItem' in model and
+            re.search(r'data\s+class\s+NativeItem\s*\([^{}]*?\)\s*:\s*ConfirmationAction\s*,\s*LibraryRenameItem\b', screen.read_text()),
+            'missing supplier rename ViewGroup or NativeItem implementation')
+    for edge in ('importapp.smallthingz.nativecomponents.reverb.NativeLibraryRenameField',
+                 'NativeLibraryRenameField.prepare(fields,visual.items,previewCatalog.model!=null,dark,null)',
+                 'rename?.place(visual.items,geometry)',
+                 'NativeLibraryRenameField.prepare(checkNotNull(fieldsHost),items,catalog.model!=null,dark,::dispatch)',
+                 'rename?.place(placedItems,geometry)', 'fieldsHost?.let(NativeLibraryRenameField::retire)'):
+        require(edge in host, 'missing rename window edge: ' + edge)
+    require('@JvmStaticfunmeasureParts(layer:FrameLayout,width:Int):Long{' in view and
+            'valfield=checkNotNull(layer.findViewWithTag<NativeLibraryRenameField>(groupTag))'
+            'field.measure(MeasureSpec.makeMeasureSpec(width,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED))'
+            'valoutline=field.editor.measuredHeightreturn(outline.toLong()shl32)or(field.measuredHeight-outline).toLong()' in view,
+            'missing packed rename outline/support')
+    layout = compact(renderer).partition('catalog.layout(&self.page,&mutscene,trim,|kind,width|{')[2].partition('})?;')[0]
+    require(('crate::catalog::MeasuredParts::Rename=>jni_str!("' + SUPPLIER_RENAME[1:-1] + '"),') in layout and
+            'letparts=env.call_static_method(class,jni_str!("measureParts"),jni_sig!("(Landroid/widget/FrameLayout;I)J"),'
+            '&[JValue::Object(self.fields_host.as_obj()),width.into()])?.j()?;Ok(((parts>>32)asi32,partsasi32))' in layout and
+            RENAME_FIELD[1:-1] not in compact(renderer) and
+            'ifitem.rename_editor(){let(outline,message)=measure(MeasuredParts::Rename,rect.right-rect.left)?;'
+            'rect.bottom=rect.top+outline;support=Some((rect.bottom,message));' in compact(catalog),
+            'missing live catalog rename measurement')
+
+
 def check_blob_sources(inputs, root, window):
     view = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeMeasuredBlob.kt')
     binding = window.with_name('NativeBlobBinding.kt')
@@ -974,6 +1015,7 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    check_rename_sources(inputs, app_src.parents[1], window, renderer, (rust_src / 'catalog.rs').read_text())
                     check_blob_sources(inputs, app_src.parents[1], window)
                     check_rust_signatures((rust_src / 'blob.rs').read_text(), MIGRATED[BLOB], CURRENT_EXPORTS[MIGRATED[BLOB]])
                     check_confirmation_sources(inputs, app_src.parents[1], window)
@@ -1183,7 +1225,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, RENAME_FIELD, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1399,7 +1441,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, SETTINGS_APPEARANCE, RENAME_FIELD, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1409,6 +1451,7 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
+            require(descriptor != RENAME_FIELD, f'obsolete app rename field {descriptor}')
             require(descriptor != SETTINGS_APPEARANCE, f'obsolete app settings editor owner {descriptor}')
             require(descriptor != BLOB, 'obsolete app measured blob View')
             require(descriptor not in LEGACY_CONFIRM,
@@ -1454,6 +1497,7 @@ def check_dex(blocks, contract='current'):
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
             if contract == 'current':
+                require(owner != RENAME_FIELD, f'obsolete app rename invocation {owner}.{name}')
                 require(owner != SETTINGS_APPEARANCE, f'obsolete app settings editor invocation {owner}.{name}')
                 require(owner != BLOB, f'obsolete app measured blob invocation {owner}.{name}')
                 require(owner not in LEGACY_CONFIRM, f'obsolete app confirmation invocation {owner}.{name}')
@@ -1532,7 +1576,7 @@ def check_dex(blocks, contract='current'):
                 static = supplier_static(owner, name) or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and ('ABSTRACT' in flags) == (owner == BINDER)
-                        and (owner not in (BINDER, RANGE_VIEW_SLOTS, TEXT_PORT, SWITCH_PORT, CLEARANCE_PORT, BUTTON_PORT) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
+                        and (owner not in (BINDER, RANGE_VIEW_SLOTS, SUPPLIER_RENAME, TEXT_PORT, SWITCH_PORT, CLEARANCE_PORT, BUTTON_PORT) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
         delivery = re.compile(r'\|[0-9a-f]+: invoke-virtual(?:/range)? [^\n]+, ' +
@@ -1682,6 +1726,7 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
     if library == RENDERER_LIB:
         if contract == 'current':
+            require(RENAME_FIELD[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app rename field lookup')
             require(SETTINGS_APPEARANCE[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app settings editor lookup')
             require(SETTINGS_DIAL[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app clearance renderer lookup')
             require(CONFIRM_DIALOG[1:-1].encode() + b'\0' not in data, f'{abi}: obsolete app confirmation renderer lookup')
