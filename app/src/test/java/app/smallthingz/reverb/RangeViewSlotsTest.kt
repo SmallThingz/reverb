@@ -17,17 +17,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RangeViewSlotsTest {
-    private val id = "test.range.slot"
+    private val slotId = "test.range.slot"
     private val context get() = RuntimeEnvironment.getApplication()
 
-    @After fun retire() = RangeViewSlots.retire(id)
+    @After fun retire() = RangeViewSlots.retire(slotId)
 
     private fun publish() = View(context).apply {
-        tag = id
-        RangeViewSlots.publish(id, this)
+        tag = slotId
+        RangeViewSlots.publish(slotId, this)
     }
 
-    private fun mount(host: FrameLayout) = RangeViewSlots.mount(host, id, 9, 6, 40, 12)
+    private fun mount(host: FrameLayout) = RangeViewSlots.mount(host, slotId, 9, 6, 40, 12)
 
     private fun layout(host: FrameLayout) {
         val spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY)
@@ -76,21 +76,21 @@ class RangeViewSlotsTest {
         val preview = FrameLayout(context).also(RangeViewSlots::markPreview)
         val second = FrameLayout(context)
         val view = publish()
-        assertSame(view, RangeViewSlots.published(id))
+        assertSame(view, RangeViewSlots.published(slotId))
         mount(first)
         mount(preview)
         assertSame(view, first.getChildAt(0))
         assertEquals(0, preview.childCount)
 
-        RangeViewSlots.mount(second, id, 2, 3, 30, 20)
+        RangeViewSlots.mount(second, slotId, 2, 3, 30, 20)
         assertEquals(0, first.childCount)
         assertSame(second, view.parent)
         assertSame(view, second.getChildAt(0))
         layout(second)
         assertEquals(Rect(2, 3, 32, 23), Rect(view.left, view.top, view.right, view.bottom))
 
-        RangeViewSlots.retire(id)
-        assertNull(RangeViewSlots.published(id))
+        RangeViewSlots.retire(slotId)
+        assertNull(RangeViewSlots.published(slotId))
         assertEquals(0, second.childCount)
         mount(first)
         assertNull(view.parent)
