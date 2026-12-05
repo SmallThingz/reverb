@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
+
+import app.smallthingz.nativecomponents.reverb.ShuttlePcmJni
 import java.io.Closeable
 
 /** Shuttle-only FIR batching. Null preserves the Kotlin path when this ABI is unavailable. */
@@ -10,7 +13,7 @@ internal object ShuttlePcmNative {
     private val admissionCheckpoint = Runnable { checkPcmConversionNotInterrupted() }
     private val available: Boolean by lazy {
         try {
-            System.loadLibrary("reverb_file_move")
+            ReverbNativeLibraries.loadCore()
             true
         } catch (_: LinkageError) {
             false
@@ -45,7 +48,7 @@ internal object ShuttlePcmNative {
             inUse = true
             try {
                 if (handle == 0L) {
-                    handle = createScratchNative(PcmRateConverter.kernelTableForShuttle(), admissionCheckpoint)
+                    handle = ShuttlePcmJni.createScratchNative(PcmRateConverter.kernelTableForShuttle(), admissionCheckpoint)
                 }
                 return action(handle)
             } finally {
@@ -56,7 +59,7 @@ internal object ShuttlePcmNative {
         override fun close() {
             val owned = handle
             handle = 0L
-            if (owned != 0L) releaseScratchNative(owned)
+            if (owned != 0L) ShuttlePcmJni.releaseScratchNative(owned)
         }
     }
 
@@ -83,7 +86,7 @@ internal object ShuttlePcmNative {
         val scratch = run ?: Scratch()
         val result = try {
             scratch.render { handle ->
-                filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
+                ShuttlePcmJni.filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
                     outputFrames, sampleFrames, sourceStep, admissionCheckpoint)
             }
         } finally {
@@ -92,21 +95,4 @@ internal object ShuttlePcmNative {
         checkPcmConversionNotInterrupted()
         return result
     }
-
-    private external fun createScratchNative(kernelTable: FloatArray, checkpoint: Runnable): Long
-
-    private external fun releaseScratchNative(handle: Long)
-
-    private external fun filterWithScratchNative(
-        handle: Long,
-        input: ByteArray,
-        firstSourceFrame: Int,
-        sourceFrames: Int,
-        channelCount: Int,
-        reverse: Boolean,
-        outputFrames: Int,
-        sampleFrames: Int,
-        sourceStep: Double,
-        checkpoint: Runnable,
-    ): FloatArray
 }

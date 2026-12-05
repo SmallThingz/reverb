@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
+
 import android.view.MotionEvent
 import android.view.View
 import org.junit.Assert.assertEquals

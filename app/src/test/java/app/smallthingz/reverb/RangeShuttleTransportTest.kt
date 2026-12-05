@@ -36,7 +36,7 @@ import org.robolectric.util.ReflectionHelpers
     shadows = [JournalHostIoShadow::class, RangeTransportTrackShadow::class, HomeClearServiceShadow::class,
         RangeMathLoaderShadow::class, RangeMathRasterShadow::class, InlineRangeLayersShadow::class],
     instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.ReverbAndroidRuntime",
-        "app.smallthingz.reverb.NativeLibraryRaster", "app.smallthingz.reverb.RangeLayers"])
+        "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster", "app.smallthingz.nativecomponents.reverb.RangeLayers"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class RangeShuttleTransportTest : RangeShuttleHomeFixture() {
 

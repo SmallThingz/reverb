@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
 import android.animation.ValueAnimator
 import android.view.Choreographer
 import android.view.Gravity
@@ -75,7 +76,7 @@ internal class NativeFeedbackOverlay(private val host: FrameLayout) {
             val density = host.resources.displayMetrics.density
             FrameLayout(host.context).apply {
                 ReverbAndroidRuntime.ensureLoaded()
-                mount(this, it.message, it.tone.name, dark, density)
+                DialogFeedbackJni.mountFeedback(this, it.message, it.tone.name, dark, density)
                 layoutParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
                     Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             }
@@ -104,6 +105,4 @@ internal class NativeFeedbackOverlay(private val host: FrameLayout) {
         current = event
         currentDark = dark
     }
-
-    private external fun mount(parent: FrameLayout, message: String, tone: String, dark: Boolean, density: Float)
 }

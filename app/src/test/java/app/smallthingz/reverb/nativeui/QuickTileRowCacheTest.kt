@@ -20,7 +20,7 @@ import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [TileSurfaceShadow::class, TileTypeScaleShadow::class],
-    instrumentedPackages = ["app.smallthingz.reverb.nativeui.ReverbAndroidTypography", "org.smallthingz.ui.NativeSurfaceMaterial"])
+    instrumentedPackages = ["app.smallthingz.nativecomponents.reverb.TypographyJni", "org.smallthingz.ui.NativeSurfaceMaterial"])
 class QuickTileRowCacheTest {
     private fun option(slot: Int, revision: Char) = QuickSaveTileOption(slot, revision.toString().repeat(32))
 
@@ -156,7 +156,7 @@ class TileSurfaceShadow {
     }
 }
 
-@Implements(className = "app.smallthingz.reverb.nativeui.ReverbAndroidTypography", isInAndroidSdk = false)
+@Implements(className = "app.smallthingz.nativecomponents.reverb.TypographyJni", isInAndroidSdk = false)
 class TileTypeScaleShadow {
     companion object {
         @JvmStatic @Implementation fun convert(value: Float, density: Float, fontScale: Float, inverse: Boolean) =

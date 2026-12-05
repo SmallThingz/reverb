@@ -7,12 +7,12 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.annotation.Keep
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlobRust
 import app.smallthingz.reverb.ReverbAndroidRuntime
 import kotlin.math.abs
 
 @Keep
 internal class NativeMeasuredBlob(context: Context) : View(context) {
-    private external fun shape(size: Float, compact: Boolean, visuallyEnabled: Boolean, activity: Float, bins: FloatArray, points: FloatArray)
     private val bins = FloatArray(8)
     private val points = FloatArray(128)
     private val path = Path()
@@ -159,7 +159,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         if (size <= 0) return 0f
         val circle = FloatArray(points.size)
         ReverbAndroidRuntime.ensureLoaded()
-        shape(size.toFloat(), compact, visuallyEnabled, activity, FloatArray(bins.size), circle)
+        NativeMeasuredBlobRust.shape(size.toFloat(), compact, visuallyEnabled, activity, FloatArray(bins.size), circle)
         return circle[0]
     }
 
@@ -170,7 +170,7 @@ internal class NativeMeasuredBlob(context: Context) : View(context) {
         if (size <= 0) return
         if (shapeDirty || size != lastSize) {
             ReverbAndroidRuntime.ensureLoaded()
-            shape(size.toFloat(), compact, visuallyEnabled, activity, bins, points)
+            NativeMeasuredBlobRust.shape(size.toFloat(), compact, visuallyEnabled, activity, bins, points)
             path.rewind()
             path.moveTo(points[0], points[1])
             for (i in 2 until points.size step 2) path.lineTo(points[i], points[i + 1])

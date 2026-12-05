@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import app.smallthingz.reverb.NativeScreenRequests.Kind
 import org.junit.Assert.*
 import org.junit.Test

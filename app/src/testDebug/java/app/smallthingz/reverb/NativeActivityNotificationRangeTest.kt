@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.Manifest.permission.RECORD_AUDIO
 import android.animation.ValueAnimator
 import android.app.Application

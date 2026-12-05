@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
+
 import android.animation.ValueAnimator
 import android.app.Application
 import android.content.Context
@@ -26,7 +28,7 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [35], application = Application::class, shadows = [HomeClearServiceShadow::class,
     RangeMathLoaderShadow::class, LifetimeWaveformRaster::class, InlineRangeLayersShadow::class, LifetimeWaveformCache::class],
     instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.ReverbAndroidRuntime",
-        "app.smallthingz.reverb.NativeLibraryRaster", "app.smallthingz.reverb.RangeLayers",
+        "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster", "app.smallthingz.nativecomponents.reverb.RangeLayers",
         "app.smallthingz.reverb.RecordingRepository"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {

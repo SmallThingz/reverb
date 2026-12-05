@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
+
+import app.smallthingz.nativecomponents.reverb.NoReplaceMoveJni
 import java.io.File
 import java.io.IOException
 import java.nio.CharBuffer
@@ -75,7 +78,7 @@ private fun noReplaceUtf8(value: String): ByteArray {
 private object NoReplaceMoveNative {
     private val loadFailure: Throwable? by lazy {
         try {
-            System.loadLibrary("reverb_file_move")
+            ReverbNativeLibraries.loadCore()
             null
         } catch (failure: LinkageError) {
             failure
@@ -87,13 +90,9 @@ private object NoReplaceMoveNative {
     fun move(parent: ByteArray, source: ByteArray, destination: ByteArray): Int {
         loadFailure?.let { throw IOException("Cannot load no-replace file primitive", it) }
         return try {
-            renameNoReplace(parent, source, destination)
+            NoReplaceMoveJni.renameNoReplace(parent, source, destination)
         } catch (failure: LinkageError) {
             throw IOException("Cannot invoke no-replace file primitive", failure)
         }
     }
-
-    // Zero is success; 65536 is pre-close name rejection; other positive values are errno.
-    // Negative errno is syscall-only unsupported.
-    private external fun renameNoReplace(parent: ByteArray, source: ByteArray, destination: ByteArray): Int
 }

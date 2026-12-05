@@ -52,8 +52,8 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, shadows = [RangeMathLoaderShadow::class,
     RangeMathRasterShadow::class, AutomaticWaveformLayersShadow::class], instrumentedPackages = [
-    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
-    "app.smallthingz.reverb.RangeLayers"])
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
+    "app.smallthingz.nativecomponents.reverb.RangeLayers"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryAutomaticWaveformTest {
 
@@ -601,7 +601,7 @@ class NativeLibraryAutomaticWaveformTest {
 }
 
 /** Record the values the Android range actually supplies to its native renderer. */
-@Implements(className = "app.smallthingz.reverb.RangeLayers", isInAndroidSdk = false)
+@Implements(className = "app.smallthingz.nativecomponents.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 internal class AutomaticWaveformLayersShadow {
     @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {

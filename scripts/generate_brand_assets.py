@@ -17,7 +17,7 @@ RES = "app/src/main/res"
 SOURCE = "app/src/main/icon.svg"
 SURFACE = "native-components/platform/common/surface.rs"
 MARK_SIZE_DP = 108
-NATIVE_ART = "app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbBrandStrokes.kt"
+NATIVE_ART = "native-components/app/reverb/android/cpp/about_brand_data.inc"
 SPLASH_PALETTES = {
     "app/src/main/res/values/reverb_splash_colors.xml": (
         "@color/reverb_window_light", "true", "@color/reverb_brand_background",
@@ -142,32 +142,28 @@ def color_resources(entries):
 
 
 def native_strokes(glyph, layers, origin):
-    paths = "\n".join(f'        requireNotNull(PathParser.createPathFromPathData("{node.attrib["d"]}")),' for node in glyph)
-    strokes = []
+    def literal(value):
+        value = str(value)
+        return (value if any(c in value for c in ".eE") else value + ".0") + "f"
+
+    lines = [f"// Generated from {SOURCE} by scripts/generate_brand_assets.py.",
+             f"constexpr float intrinsic_dp = {literal(MARK_SIZE_DP)}, viewport = 512.0f;",
+             f"constexpr float origin_x = {literal(origin)}, stroke_width = {literal(glyph.attrib['stroke-width'])};",
+             "constexpr struct { float offset, opacity; bool main; } layers[] = {"]
     for layer in layers:
-        role = "main" if layer.get("id") == "main" else "accent"
-        strokes.append(f'        Layer({layer.attrib["x"]}f, {layer.attrib["stroke-opacity"]}f, R.color.reverb_brand_{role}),')
-    layer_source = "\n".join(strokes)
-    return f'''// Generated from {SOURCE} by scripts/generate_brand_assets.py.
-package app.smallthingz.reverb
-
-import androidx.core.graphics.PathParser
-
-internal object ReverbBrandStrokes {{
-    const val intrinsicDp = {MARK_SIZE_DP}f
-    const val viewport = 512f
-    const val originX = {origin}f
-    const val strokeWidth = {glyph.attrib["stroke-width"]}f
-
-    class Layer(val offset: Float, val opacity: Float, val color: Int)
-    val layers = listOf(
-{layer_source}
-    )
-    val paths = listOf(
-{paths}
-    )
-}}
-'''.encode()
+        main = "true" if layer.get("id") == "main" else "false"
+        lines.append(f"    {{{literal(layer.attrib['x'])}, {literal(layer.attrib['stroke-opacity'])}, {main}}},")
+    lines += ["};", f"constexpr int path_count = {len(glyph)};",
+              "static bool build_paths(JNIEnv *e, const jobject (&paths)[path_count], jclass path) {"]
+    for op, method, sig in (("M", "moveTo", "FF"), ("L", "lineTo", "FF"), ("C", "cubicTo", "FFFFFF")):
+        lines.append(f'    const auto {op} = e->GetMethodID(path, "{method}", "({sig})V");')
+        lines.append(f"    if (!{op}) return false;")
+    for index, node in enumerate(glyph):
+        for op, args in re.findall(r"([MLC])([^MLC]*)", node.attrib["d"]):
+            values = re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", args)
+            lines += [f"    e->CallVoidMethod(paths[{index}], {op}, {', '.join(map(literal, values))});",
+                      "    if (e->ExceptionCheck()) return false;"]
+    return ("\n".join(lines + ["    return true;", "}", ""])).encode()
 
 
 def assets(android_only=False):

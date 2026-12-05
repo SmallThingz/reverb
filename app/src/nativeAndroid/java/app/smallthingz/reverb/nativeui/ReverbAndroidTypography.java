@@ -9,6 +9,7 @@ import android.text.style.LineHeightSpan;
 import android.util.TypedValue;
 import android.widget.TextView;
 import androidx.annotation.Keep;
+import app.smallthingz.nativecomponents.reverb.TypographyJni;
 import app.smallthingz.reverb.R;
 
 /** TextView binding for the typography roles used by the native window. */
@@ -67,8 +68,6 @@ public final class ReverbAndroidTypography {
         }
     }
 
-    private static native float convert(float value, float density, float fontScale, boolean inverse);
-
     private static Role role(String kind) {
         switch (kind) {
             case "title": return Role.TITLE_LARGE;
@@ -95,8 +94,8 @@ public final class ReverbAndroidTypography {
             this.fontScale = fontScale;
             Metrics metrics = role.resolve(new Scale() {
                 public float fontScale() { return fontScale; }
-                public float spToPixels(float value) { return convert(value, density, fontScale, false); }
-                public float pixelsToSp(float value) { return convert(value, density, fontScale, true); }
+                public float spToPixels(float value) { return TypographyJni.convert(value, density, fontScale, false); }
+                public float pixelsToSp(float value) { return TypographyJni.convert(value, density, fontScale, true); }
             });
             view.setTypeface(Typeface.create(role.family, role.weight, false));
             view.setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.size);

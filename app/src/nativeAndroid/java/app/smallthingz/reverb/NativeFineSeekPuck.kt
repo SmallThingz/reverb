@@ -11,7 +11,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import androidx.annotation.Keep
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
 import kotlin.math.roundToInt
 
 internal interface NativeFineSeekClock {
@@ -25,14 +25,6 @@ private class DisplayFineSeekClock : NativeFineSeekClock {
     override fun remove(frame: Choreographer.FrameCallback) = clock.removeFrameCallback(frame)
 }
 
-@Keep
-internal object NativeFineSeekRust {
-    external fun create(): Long
-    external fun close(handle: Long)
-    external fun step(handle: Long, op: Int, width: Int, height: Int, logicalHeight: Int,
-        density: Float, slop: Float, duration: Float, compact: Boolean, enabled: Boolean, key: Long,
-        x: Float, y: Float, nanos: Long, output: FloatArray)
-}
 
 /** A single local-coordinate field. ViewGroup dispatch converts through window insets,
  * scrolling and ancestor matrices before this View sees a MotionEvent. */

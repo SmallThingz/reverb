@@ -1,12 +1,13 @@
 package app.smallthingz.reverb;
 
+import app.smallthingz.nativecomponents.reverb.ReverbSwitchNative;
+
 /** Analytic unit-mass spring in logical track pixels: Material FastSpatial, k=1400, zeta=.9. */
 final class ReverbSwitchSpring {
-    private static final double DECAY = .9f * Math.sqrt(1400);
-    private static final double OMEGA = Math.sqrt(1400 - DECAY * DECAY);
     double position, velocity, target;
     private double offset, sine, elapsed;
     private long durationMillis;
+    private boolean needsCoefficients;
     boolean running;
 
     ReverbSwitchSpring(double position) { snap(position); }
@@ -21,27 +22,27 @@ final class ReverbSwitchSpring {
         if (target == end) return;
         target = end;
         offset = position - end;
-        sine = (velocity + DECAY * offset) / OMEGA;
-        durationMillis = (long) (1000 * Math.log(Math.hypot(offset, sine) / .01) / DECAY);
+        needsCoefficients = true;
         elapsed = 0;
         running = true;
     }
 
     void advance(double seconds) {
         if (!running) return;
+        if (needsCoefficients) {
+            sine = ReverbSwitchNative.sineCoefficient(offset, velocity);
+            durationMillis = ReverbSwitchNative.durationMillis(offset, sine);
+            needsCoefficients = false;
+        }
         elapsed += seconds;
         long millis = Math.round(elapsed * 1e9) / 1_000_000;
         if (millis >= durationMillis) {
             snap(target);
             return;
         }
-        double secondsAtSample = millis / 1000.0;
-        double envelope = Math.exp(-DECAY * secondsAtSample);
-        double angle = OMEGA * secondsAtSample;
-        double c = Math.cos(angle), s = Math.sin(angle);
-        double displacement = envelope * (offset * c + sine * s);
-        position = (float) (target + displacement);
-        velocity = (float) (envelope * OMEGA * (sine * c - offset * s) - DECAY * displacement);
+        long sample = ReverbSwitchNative.sampleSpring(target, offset, sine, millis);
+        position = Float.intBitsToFloat((int) (sample >>> 32));
+        velocity = Float.intBitsToFloat((int) sample);
     }
 
     static double playNanos(long elapsed, float scale) {

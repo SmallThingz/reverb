@@ -16,7 +16,6 @@ BufferClearProgress
 BufferedExportWork
 CalibrationMicrophoneAvailability
 CaptureAudioInput
-CaptureBatchTimestamp
 CaptureCommandAdmission
 CaptureControlMailbox
 CaptureInputObservation
@@ -196,7 +195,68 @@ androidComponents.finalizeDsl { dsl ->
     }.files.collect { componentAndroid.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }
 
     def main = dsl.sourceSets.main
-    main.java.setSrcDirs(['src/nativeAndroid/java'])
+    main.java.setSrcDirs(['src/nativeAndroid/java', rootProject.file('native-components/app/reverb/android/java')])
     main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
     main.kotlin.exclude((excluded + otherComponentSources) as String[])
+}
+
+// The JNI-only core (including navigation and PCM) is also a real dependency of
+// Linux JVM tests. Keep its host ELF out of Android packaging and the renderer output.
+if (System.getProperty('os.name') == 'Linux') {
+    def hostDir = layout.buildDirectory.dir('native-test/linux-core')
+    def hostScript = rootProject.file('scripts/build_native_core_host.sh')
+    def platform = rootProject.file('native-components/app/reverb/android')
+    def hostAndroidJar = androidComponents.sdkComponents.bootClasspath.map { files ->
+        files.find { it.asFile.name == 'android.jar' }
+    }
+    def hostCore = tasks.register('buildReverbLinuxTestCore', Exec) {
+        inputs.file hostScript
+        inputs.file hostAndroidJar
+        inputs.files(fileTree(platform) { include '*.c', '*.cpp', 'cpp/*.c', 'cpp/*.cpp', 'cpp/*.inc', 'java/**/*.java' })
+        inputs.property 'hostArch', System.getProperty('os.arch')
+        inputs.property 'javaHome', System.getProperty('java.home')
+        outputs.file hostDir.map { it.file('libreverb_file_move.so') }
+        // An external compiler/JDK may change in place at the same path.
+        outputs.upToDateWhen { false }
+        doFirst { environment 'ANDROID_JAR', hostAndroidJar.get().asFile.absolutePath }
+        environment 'JAVA_HOME', System.getProperty('java.home')
+        commandLine 'bash', hostScript, '--output-dir', hostDir.get().asFile.absolutePath
+    }
+    // A qualified lane supplies its own already sealed renderer. Never build
+    // a second one just because its directory or receipt isn't there yet.
+    def supplied = providers.gradleProperty('reverbLinuxRendererDir').orElse(
+        providers.environmentVariable('NATIVE_ANDROID_BUILD_ROOT').map { "${it}/host-blob/target/release" })
+    def fromProducer = supplied.isPresent()
+    def rendererDir = fromProducer ? file(supplied.get()) :
+        layout.buildDirectory.dir('native-test/linux-renderer').get().asFile
+    def rendererScript = rootProject.file('scripts/build_native_renderer_host.sh')
+    def renderer = tasks.register(fromProducer ? 'verifyReverbLinuxTestRenderer' : 'buildReverbLinuxTestRenderer', Exec) {
+        environment 'JAVA_HOME', System.getProperty('java.home')
+        inputs.file rendererScript
+        inputs.file rootProject.file('scripts/check_native_apk.py')
+        if (fromProducer) {
+            // No outputs: every test invocation must validate the current admission.
+            commandLine 'bash', rendererScript, '--verify-dir', rendererDir, '--fine-seek-host-probes'
+        } else {
+            inputs.files(fileTree(rootProject.file('native-ui')) {
+                include '**/*.rs', '**/*.toml', '**/Cargo.lock', '**/*.c', '**/*.h'
+            }, fileTree(rootProject.file('native-components')) {
+                include '**/*.rs', '**/*.toml', '**/Cargo.lock', '**/*.cpp', '**/*.h'
+            }, fileTree('src/main/rust') { include '**/*.toml', '**/Cargo.lock' })
+            inputs.property 'hostArch', System.getProperty('os.arch')
+            outputs.files(['libreverb_ui.so', 'libsmallthingz_ui_jni.so', 'renderer-host.json'].collect {
+                new File(rendererDir, it)
+            })
+            commandLine 'bash', rendererScript, '--output-dir', rendererDir, '--fine-seek-host-probes'
+        }
+    }
+    tasks.withType(Test).configureEach { test ->
+        dependsOn hostCore, renderer
+        doFirst {
+            def coreDir = hostDir.get().asFile.absolutePath
+            def inherited = test.systemProperties['java.library.path'] ?: System.getProperty('java.library.path')
+            test.systemProperty 'java.library.path',
+                [coreDir, rendererDir.absolutePath, inherited].join(File.pathSeparator)
+        }
+    }
 }

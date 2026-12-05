@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
+
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.widget.FrameLayout

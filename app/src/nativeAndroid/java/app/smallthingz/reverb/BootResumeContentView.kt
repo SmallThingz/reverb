@@ -1,9 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.BootStatusBridge
 import android.content.Context
 import android.view.LayoutInflater
-import android.view.View
-import android.widget.FrameLayout
 import android.widget.ScrollView
 import androidx.annotation.Keep
 import androidx.core.view.ViewCompat
@@ -38,11 +37,8 @@ internal class BootResumeContentView(context: Context, private val dark: Boolean
     private fun present() {
         val message = context.getString(if (completed) R.string.boot_resume_success else R.string.boot_resume_in_progress)
         ReverbAndroidRuntime.ensureLoaded()
-        render(findViewById(R.id.boot_column), findViewById(R.id.boot_mark),
+        BootStatusBridge.render(this, findViewById(R.id.boot_column), findViewById(R.id.boot_mark),
             findViewById(R.id.boot_heading_host), findViewById(R.id.boot_progress),
             message, completed, resources.displayMetrics.density, dark)
     }
-
-    private external fun render(column: View, mark: View, headingHost: FrameLayout, progress: View,
-                                message: String, completed: Boolean, density: Float, dark: Boolean)
 }

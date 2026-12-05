@@ -215,8 +215,8 @@ class FineSeekPositionTest : HomeDurationFixture() {
     @org.robolectric.annotation.Config(application = ReverbApplication::class,
         shadows = [PlaybackSessionOsShadow::class, RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
             InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
-            "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
+            "app.smallthingz.nativecomponents.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
     @Test fun ordinarySharedFramesAccumulateSubMillisecondLibraryPlaybackAndTrimMotion() = libraryPrecision {
         withPlayer { _, range, _, _ ->
             // Released 30s timeline, 0.01 horizontal pull, zero vertical pull, 60Hz.
@@ -249,8 +249,8 @@ class FineSeekPositionTest : HomeDurationFixture() {
     @org.robolectric.annotation.Config(application = ReverbApplication::class,
         shadows = [PlaybackSessionOsShadow::class, RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
             InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
-            "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
+            "app.smallthingz.nativecomponents.reverb.RangeLayers", "app.smallthingz.reverb.RecordingTrimKt"])
     @Test fun inlineRoundingReversalBoundsAndProductionPauseRevokeResidual() = libraryPrecision {
         withPlayer { _, range, _, _ ->
             var gesture = begin(range)

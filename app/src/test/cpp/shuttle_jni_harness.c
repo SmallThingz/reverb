@@ -241,20 +241,20 @@ static int has_exception(const char *name) {
 
 static jlong create_scratch(FakeArray *table, jobject checkpoint) {
     JNIEnv env = &jni_functions;
-    return Java_app_smallthingz_reverb_ShuttlePcmNative_createScratchNative(
+    return Java_app_smallthingz_nativecomponents_reverb_ShuttlePcmJni_createScratchNative(
         &env, NULL, (jfloatArray)table, checkpoint);
 }
 
 static void release_scratch(jlong handle) {
     JNIEnv env = &jni_functions;
-    Java_app_smallthingz_reverb_ShuttlePcmNative_releaseScratchNative(&env, NULL, handle);
+    Java_app_smallthingz_nativecomponents_reverb_ShuttlePcmJni_releaseScratchNative(&env, NULL, handle);
 }
 
 static jfloatArray invoke(FakeArray *input, jint first, jint source_frames, jint channels,
                           jboolean reverse, jint output_frames, jint sample_frames,
                           jdouble source_step, jlong handle, jobject checkpoint) {
     JNIEnv env = &jni_functions;
-    jfloatArray result = Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+    jfloatArray result = Java_app_smallthingz_nativecomponents_reverb_ShuttlePcmJni_filterWithScratchNative(
         &env, NULL, handle, (jbyteArray)input, first, source_frames, channels, reverse,
         output_frames, sample_frames, source_step, checkpoint);
     expect(mock.native_mallocs == 0 && mock.native_frees == 0 && mock.float_copies == 0,

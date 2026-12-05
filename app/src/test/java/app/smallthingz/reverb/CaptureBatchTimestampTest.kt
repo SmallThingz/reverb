@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.CaptureBatchClock
+
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -81,7 +83,7 @@ class CaptureBatchTimestampTest {
             PersistentAudioChunkStore(File(root, "looping"), directorySync = {}).use { looping ->
                 configure(oneShot)
                 configure(looping)
-                val start = captureBatchStartedAtMillis(13_000L, source.size, 2, 8_000)
+                val start = CaptureBatchClock.startedAtMillis(13_000L, source.size, 2, 8_000)
                 val firstBytes = oneShot.appendCapturedAt(source, 0, source.size, start)
                 assertEquals(32_000, firstBytes)
                 val overflowStart = recordingTimestampWithOffset(start, firstBytes / 2 * 1000L / 8_000)
@@ -102,18 +104,18 @@ class CaptureBatchTimestampTest {
     }
 
     @Test fun batchPolicyBoundsEpochAndUsesFramesRatherThanSampleBytes() {
-        assertEquals(9_000L, captureBatchStartedAtMillis(10_000L, 384_000, 8, 48_000))
-        assertEquals(0L, captureBatchStartedAtMillis(50L, 16_000, 2, 8_000))
-        assertEquals(0L, captureBatchStartedAtMillis(Long.MIN_VALUE, 16_000, 2, 8_000))
+        assertEquals(9_000L, CaptureBatchClock.startedAtMillis(10_000L, 384_000, 8, 48_000))
+        assertEquals(0L, CaptureBatchClock.startedAtMillis(50L, 16_000, 2, 8_000))
+        assertEquals(0L, CaptureBatchClock.startedAtMillis(Long.MIN_VALUE, 16_000, 2, 8_000))
         assertEquals(Long.MAX_VALUE - 1_000L,
-            captureBatchStartedAtMillis(Long.MAX_VALUE, 16_000, 2, 8_000))
+            CaptureBatchClock.startedAtMillis(Long.MAX_VALUE, 16_000, 2, 8_000))
     }
 
     private fun configure(store: PersistentAudioChunkStore) =
         store.configure(RetentionMode.SIZE, 32_000L, 8_000, 1, PcmSampleFormat.PCM_16)
 
     private fun append(store: PersistentAudioChunkStore, pcm: ByteArray, deliveredAtMillis: Long) {
-        val start = captureBatchStartedAtMillis(deliveredAtMillis, pcm.size, 2, 8_000)
+        val start = CaptureBatchClock.startedAtMillis(deliveredAtMillis, pcm.size, 2, 8_000)
         assertEquals(pcm.size, store.appendCapturedAt(pcm, 0, pcm.size, start))
     }
 

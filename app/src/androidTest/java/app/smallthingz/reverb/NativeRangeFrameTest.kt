@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
+
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -22,7 +24,7 @@ class NativeRangeFrameTest {
     fun sixtyTransportFramesReuseTheBodyAndMatchComposition() = runOnDeviceMain {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val view = NativeLibraryRangeView(context, { _, _ -> }, {}, {})
-        val baseline = NativeLibraryRaster.create()
+        val baseline = NativeLibraryRaster.INSTANCE.create()
         try {
             val w = 640
             val h = 96
@@ -54,11 +56,11 @@ class NativeRangeFrameTest {
             view.samples(coarse, detail)
             view.bind(1000, 0, 1000, null)
             view.draw(canvas)
-            NativeLibraryRaster.waveform(baseline, coarse, detail)
-            NativeLibraryRaster.bind(baseline, 1000, 0, 1000, 0, 0, 0, 0, false, 0, 1000)
+            NativeLibraryRaster.INSTANCE.waveform(baseline, coarse, detail)
+            NativeLibraryRaster.INSTANCE.bind(baseline, 1000, 0, 1000, 0, 0, 0, 0, false, 0, 1000)
             fun raster() {
                 pixels.rewind()
-                NativeLibraryRaster.draw(baseline, pixels, w, h, density, 0, ink, accent)
+                NativeLibraryRaster.INSTANCE.draw(baseline, pixels, w, h, density, 0, ink, accent)
                 bitmap.copyPixelsFromBuffer(pixels)
             }
             raster()
@@ -88,7 +90,7 @@ class NativeRangeFrameTest {
                 refCanvas.drawLine(x, top, x, h - top, marker)
                 assertTrue("composed frame $frame", output.sameAs(reference))
 
-                NativeLibraryRaster.bind(baseline, 1000, 0, 1000, 1, frame.toLong(), ms, 0, false, 0, 1000)
+                NativeLibraryRaster.INSTANCE.bind(baseline, 1000, 0, 1000, 1, frame.toLong(), ms, 0, false, 0, 1000)
                 refCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                 val start = System.nanoTime()
                 raster()
@@ -144,7 +146,7 @@ class NativeRangeFrameTest {
             assertNull(field.get(view))
             Log.i("NativeRangeFrameTest", "640x96, 60 frames: original=$before ns cached=$after ns")
         } finally {
-            NativeLibraryRaster.release(baseline)
+            NativeLibraryRaster.INSTANCE.release(baseline)
             view.close()
         }
     }

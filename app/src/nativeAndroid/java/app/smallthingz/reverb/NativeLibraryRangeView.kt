@@ -12,7 +12,8 @@ import android.util.TypedValue
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import androidx.annotation.Keep
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster.INSTANCE as raster
+import app.smallthingz.nativecomponents.reverb.RangeLayers.INSTANCE as layers
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -26,7 +27,7 @@ internal class NativeLibraryRangeView(
 ) : View(context), AutoCloseable {
     private val handle = run {
         ReverbAndroidRuntime.ensureLoaded()
-        NativeLibraryRaster.create()
+        raster.create()
     }
     private var closed = false
     var hostResumed = true
@@ -76,7 +77,7 @@ internal class NativeLibraryRangeView(
     fun samples(coarse: FloatArray, detail: FloatArray) {
         if (closed || coarse.size !in 1..512 || detail.size !in 1..512) return
         if (coarse.contentEquals(lastCoarse) && detail.contentEquals(lastDetail)) return
-        NativeLibraryRaster.waveform(handle, coarse, detail)
+        raster.waveform(handle, coarse, detail)
         samplesRetired = false
         lastCoarse = coarse.copyOf()
         lastDetail = detail.copyOf()
@@ -92,7 +93,7 @@ internal class NativeLibraryRangeView(
             // Revoked catalog proof discards even a partial reveal and its queued callback.
             waveformMotion?.close()
             waveformMotion = null
-            if (lastDetail != null && !samplesRetired) RangeLayers.retireWaveform(handle)
+            if (lastDetail != null && !samplesRetired) layers.retireWaveform(handle)
             lastCoarse = null
             lastDetail = null
             coarseBuiltCount = 0
@@ -104,7 +105,7 @@ internal class NativeLibraryRangeView(
             return
         }
         val motion = waveformMotion ?: NativeLibraryWaveformMotion(DisplayWaveformClock(), ValueAnimator::getDurationScale) { f ->
-            RangeLayers.motion(handle, f.morphProgress, f.visibleCoarseFraction, f.visibleDetailFraction, f.wobblePhaseSeconds)
+            layers.motion(handle, f.morphProgress, f.visibleCoarseFraction, f.visibleDetailFraction, f.wobblePhaseSeconds)
             bodyDirty = true
             invalidate()
         }.also { waveformMotion = it }
@@ -140,7 +141,7 @@ internal class NativeLibraryRangeView(
         rangeStart = lower / total
         rangeEnd = upper / total
         refreshPalette()
-        NativeLibraryRaster.bind(handle, duration, start, end, if (anchor == null) 0 else transport,
+        raster.bind(handle, duration, start, end, if (anchor == null) 0 else transport,
             anchor?.epoch ?: 0, anchor?.positionMillis ?: 0, anchor?.sampledAtElapsedRealtimeMillis ?: 0,
             anchor?.playing ?: false, anchor?.startMillis ?: 0, anchor?.endMillis ?: 0)
         if (hostResumed) invalidate()
@@ -197,7 +198,7 @@ internal class NativeLibraryRangeView(
         bitmap = null
         bodyDirty = true
         if (!closed && !samplesRetired && lastDetail != null) {
-            RangeLayers.retireWaveform(handle)
+            layers.retireWaveform(handle)
             samplesRetired = true
         }
     }
@@ -236,16 +237,16 @@ internal class NativeLibraryRangeView(
             if (samplesRetired || uploadPending) {
                 val coarse = checkNotNull(lastCoarse)
                 val detail = checkNotNull(lastDetail)
-                if (waveformMotion == null) NativeLibraryRaster.waveform(handle, coarse, detail)
-                else RangeLayers.progress(handle, coarse, coarseBuiltCount, detail, detailBuiltCount)
+                if (waveformMotion == null) raster.waveform(handle, coarse, detail)
+                else layers.progress(handle, coarse, coarseBuiltCount, detail, detailBuiltCount)
                 samplesRetired = false
                 uploadPending = false
             }
             try {
-                val pixels = RangeLayers.body(handle, w, h, scaledDensity, ink, accent) ?: return
+                val pixels = layers.body(handle, w, h, scaledDensity, ink, accent) ?: return
                 image.copyPixelsFromBuffer(pixels)
             } finally {
-                RangeLayers.releaseBody(handle)
+                layers.releaseBody(handle)
             }
             bodyDirty = false
             rasterDensity = scaledDensity
@@ -253,14 +254,14 @@ internal class NativeLibraryRangeView(
         target.set(0, 0, width, height)
         canvas.drawBitmap(image, null, target, paint)
         val sampledAt = SystemClock.elapsedRealtime()
-        val tint = RangeLayers.line(handle, geometry, width, height, density, sampledAt, ink)
+        val tint = layers.line(handle, geometry, width, height, density, sampledAt, ink)
         if (tint != 0) {
             marker.color = tint
             marker.strokeWidth = geometry.getFloat(12)
             val x = geometry.getFloat(0)
             canvas.drawLine(x, geometry.getFloat(4), x, geometry.getFloat(8), marker)
             if (hostResumed && isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
-                RangeLayers.needsFrameAfterDraw(handle, sampledAt, SystemClock.elapsedRealtime())) postInvalidateOnAnimation()
+                layers.needsFrameAfterDraw(handle, sampledAt, SystemClock.elapsedRealtime())) postInvalidateOnAnimation()
         }
     }
 
@@ -318,21 +319,9 @@ internal class NativeLibraryRangeView(
         waveformInput?.detachHalo()
         waveformMotion?.close()
         cancelInput()
-        NativeLibraryRaster.release(handle)
+        raster.release(handle)
         lastCoarse = null
         lastDetail = null
         bitmap = null
     }
-}
-
-@Keep
-private object RangeLayers {
-    external fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int)
-    external fun motion(handle: Long, morph: Float, coarse: Float, detail: Float, phase: Float)
-    external fun body(handle: Long, width: Int, height: Int, density: Float, ink: Int, accent: Int): ByteBuffer?
-    external fun retireWaveform(handle: Long)
-    external fun releaseBody(handle: Long)
-    external fun line(handle: Long, geometry: ByteBuffer, width: Int, height: Int,
-                      density: Float, now: Long, ink: Int): Int
-    external fun needsFrameAfterDraw(handle: Long, sampledAt: Long, finishedAt: Long): Boolean
 }

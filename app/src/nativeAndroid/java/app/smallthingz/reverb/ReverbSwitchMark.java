@@ -1,5 +1,7 @@
 package app.smallthingz.reverb;
 
+import app.smallthingz.nativecomponents.reverb.ReverbSwitchNative;
+
 import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -155,15 +157,12 @@ final class ReverbSwitchMark extends Drawable implements Choreographer.FrameCall
             colorTime = Math.min(COLOR_NS, colorTime + ns);
             if (colorTime == COLOR_NS) System.arraycopy(to, 0, current, 0, 3);
             else {
-                ReverbAndroidRuntime.ensureLoaded();
                 for (int i = 0; i < current.length; i++) {
-                    current[i] = sampleColor(from[i], to[i], (long) colorTime);
+                    current[i] = ReverbSwitchNative.sampleColor(from[i], to[i], (long) colorTime);
                 }
             }
         }
     }
-
-    private static native int sampleColor(int from, int to, long playTime);
 
     private void finish() {
         if (posted) frames.removeFrameCallback(this);

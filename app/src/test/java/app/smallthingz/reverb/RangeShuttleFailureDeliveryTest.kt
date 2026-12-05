@@ -82,7 +82,7 @@ abstract class RangeShuttleHomeFixture : HomeRecorderFixture() {
     shadows = [JournalHostIoShadow::class, PreviewBoundaryTrackShadow::class, HomeClearServiceShadow::class,
         RangeMathLoaderShadow::class, RangeMathRasterShadow::class, InlineRangeLayersShadow::class],
     instrumentedPackages = ["app.smallthingz.reverb.ReverbService", "app.smallthingz.reverb.ReverbAndroidRuntime",
-        "app.smallthingz.reverb.NativeLibraryRaster", "app.smallthingz.reverb.RangeLayers"])
+        "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster", "app.smallthingz.nativecomponents.reverb.RangeLayers"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class RangeShuttleFailureDeliveryTest : RangeShuttleHomeFixture() {
     @Test fun rangeStartupWriteFailureReachesExistingPreviewHandlerExactlyOnce() = fixture(1) { state, errors ->

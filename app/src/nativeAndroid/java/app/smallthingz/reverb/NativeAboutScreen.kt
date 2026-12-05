@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import android.content.Context
+import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Outline
@@ -54,7 +54,7 @@ internal class NativeAboutScreen(
 
     private fun newDialog(theme: Int): ComponentDialog {
         ReverbAndroidRuntime.ensureLoaded()
-        return createDialog(activity, theme,
+        return DialogFeedbackJni.createAboutDialog(this, activity, theme,
             R.layout.native_about_sheet, R.id.about_repository, R.drawable.ic_github,
             activity.getString(R.string.native_about_title),
             activity.getString(R.string.native_about_repository, activity.getString(R.string.github_repo)))
@@ -215,7 +215,4 @@ internal class NativeAboutScreen(
     }
 
     override fun close() = stop()
-
-    private external fun createDialog(activity: Context, theme: Int, layout: Int, linkSlot: Int,
-        icon: Int, title: String, repository: String): ComponentDialog
 }

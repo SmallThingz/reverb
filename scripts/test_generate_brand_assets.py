@@ -41,7 +41,7 @@ class BrandGenerationTest(unittest.TestCase):
     def test_clean_generation_does_not_create_another_ui_checkout(self):
         self.assertEqual(0, self.run_generator(check=False).returncode)
         self.assertFalse((self.root / "native-ui").exists())
-        self.assertEqual([brand.SURFACE], [p.relative_to(self.root).as_posix()
+        self.assertCountEqual([brand.SURFACE, brand.NATIVE_ART], [p.relative_to(self.root).as_posix()
                          for p in (self.root / "native-components").rglob("*") if p.is_file()])
 
     def test_platform_palette_override_drift_is_rejected(self):
@@ -96,6 +96,17 @@ class BrandGenerationTest(unittest.TestCase):
         self.assertEqual("@color/reverb_brand_background", layers[0].get(f"{{{brand.ANDROID}}}drawable"))
         self.assertEqual(brand.android(src="@drawable/reverb_brand_grain_tile", tileMode="repeat",
                                        filter="false", alpha="0.5"), layers[1].find("bitmap").attrib)
+
+    def test_native_foreground_geometry_or_layer_drift_is_rejected(self):
+        for old, changed in (("127.686f", "127.687f"), ("0.34f, false", "0.34f, true")):
+            with self.subTest(old=old):
+                self.replace(brand.NATIVE_ART, old, changed)
+                try:
+                    result = self.run_generator()
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(brand.NATIVE_ART, result.stderr)
+                finally:
+                    self.replace(brand.NATIVE_ART, changed, old)
 
     def test_native_grain_drift_requires_new_launcher_tile(self):
         self.replace(brand.SURFACE, "0x5245_5642", "0x5245_5643")
@@ -220,6 +231,7 @@ class BrandGenerationTest(unittest.TestCase):
         result = self.run_generator(check=False)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual(0, self.run_generator().returncode)
+        self.assertIn("origin_x = 29.5f", (self.root / brand.NATIVE_ART).read_text())
         for name in ("ic_launcher_foreground", "ic_launcher_monochrome",
                      "reverb_splash_foreground", "reverb_splash_vector"):
             vector = ET.parse(self.root / brand.RES / "drawable" / (name + ".xml")).getroot()

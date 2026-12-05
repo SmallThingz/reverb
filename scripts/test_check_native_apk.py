@@ -47,11 +47,18 @@ def managed(owner):
 
 def other_classes():
     blocks = []
-    for owner in (gate.EXPORTED.keys() | gate.MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
-        natives = ''.join(method(name, sig, 'PRIVATE FINAL NATIVE' if owner == gate.ANCHORED_MENU else
+    for owner in (gate.CURRENT_EXPORTS.keys() | gate.MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
+        natives = ''.join(method(name, sig, 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
+                                 'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
+                                 'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
-                          for name, sig in gate.EXPORTED.get(owner, {}).items())
+                          for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.ROUTE_STACK:
+            fields = ('  Static fields     -\n' + method('NAMES', '[' + gate.STRING, 'PRIVATE STATIC FINAL')
+                      + '  Instance fields   -\n' + ''.join(method(n, sig, 'PRIVATE') for n, sig in
+                                                          (('entries', '[B'), ('depth', 'I'), ('current', gate.STRING))))
+            natives = fields + '  Direct methods    -\n' + natives + callback(owner, '<init>').replace(':()V', ':(ZLjava/util/List;)V') + call(owner, 'restore', '(ZLjava/util/List;)V')
         interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
         parent = gate.DIALOG if owner == gate.CONFIRM_DIALOG else 'Ljava/lang/Object;'
         loader = ''
@@ -63,8 +70,9 @@ def other_classes():
         blocks.append(dex_class(owner, interface + natives + managed(owner) + loader, parent))
     for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'NativeSettingsClearanceDial'),
                           (gate.COMPRESSION_SLIDER, 'NativeCompressionSlider')):
-        calls = ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-virtual')
-                        for name, sig in gate.EXPORTED[owner].items())
+        owner = gate.MIGRATED[owner]
+        calls = ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-static')
+                        for name, sig in gate.CURRENT_EXPORTS[owner].items())
         target = gate.APP + caller + ';'
         if target in gate.MANAGED:
             # Keep the managed callback and the actual native invocations on their single DEX owner.
@@ -74,8 +82,8 @@ def other_classes():
 
 
 def window():
-    return dex_class(gate.WINDOW, ''.join(method(name, sig) + call(gate.WINDOW, name, sig)
-                                          for name, sig in gate.WINDOW_METHODS.items()) + managed(gate.WINDOW))
+    return dex_class(gate.WINDOW, ''.join(call(gate.RENDERER, name, sig).replace('invoke-direct', 'invoke-static')
+                                          for name, sig in gate.CURRENT_METHODS.items()) + managed(gate.WINDOW))
 
 
 def listener():
@@ -127,6 +135,46 @@ class DexBoundaryTest(unittest.TestCase):
         for parent in ('Landroid/view/SurfaceView;', 'Landroid/webkit/WebView;', 'Landroid/view/TextureView;'):
             control = dex_class(gate.APP + 'NativeMainScreenView;', parent=parent)
             self.check(listener(), primary=activity + factory + window() + control)
+
+    def test_supplier_declarations_have_exact_receivers_and_descriptors(self):
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        for owner in gate.SUPPLIER_OWNERS:
+            source = (java / (owner[1:-1] + '.java')).read_text()
+            gate.check_supplier_source(source, owner)
+            static = 'static ' if owner in gate.SUPPLIER_STATIC else ''
+            access, other = ('private ', 'public ') if owner == gate.ROUTE_STACK else ('public ', 'private ')
+            for wrong in (source.replace(access + static + 'native', other + static + 'native', 1),
+                          source.replace(access + static + 'native', access + ('' if static else 'static ') + 'native', 1),
+                          source.replace(' native ', ' ', 1)):
+                with self.subTest(owner=owner), self.assertRaises(ValueError):
+                    gate.check_supplier_source(wrong, owner)
+
+    def test_jni_route_field_lookups(self):
+        path = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'route_policy.c'
+        source = path.read_text()
+        gate.check_route_lookups(source)
+        for name, sig in gate.ROUTE_FIELDS.items():
+            lookup = 'GetStaticFieldID' if name == 'NAMES' else 'GetFieldID'
+            call = f'{lookup}, cls, "{name}", "{sig}"'
+            for wrong in (call.replace(name, 'missing'), call.replace(f'"{sig}"', '"J"'),
+                          call.replace(lookup, 'GetFieldID' if name == 'NAMES' else 'GetStaticFieldID')):
+                with self.subTest(field=name), self.assertRaisesRegex(ValueError, 'route field lookups'):
+                    gate.check_route_lookups(source.replace(call, wrong))
+
+    def test_legacy_provider_and_stale_secondary_calls(self):
+        for owner, name, sig, opcode in (
+                (gate.RENDERER, 'nativeOpen', gate.WINDOW_METHODS['nativeOpen'], 'static'),
+                (gate.WINDOW, 'nativeClose', '(J)V', 'direct'),
+                (gate.RENDERER, 'nativePresent', gate.CURRENT_METHODS['nativePresent'], 'virtual'),
+                (gate.MIGRATED[gate.CLEARANCE_DIAL], 'close', '(J)V', 'virtual')):
+            body = call(owner, name, sig).replace('invoke-direct', 'invoke-' + opcode)
+            with self.subTest(owner=owner, name=name), self.assertRaisesRegex(ValueError, 'incompatible'):
+                self.check(listener(), dex_class('Lsecondary/Decoy;', body))
+        legacy = call(gate.FINE_SEEK, 'close', '(J)V').replace('invoke-direct', 'invoke-virtual')
+        with self.assertRaisesRegex(ValueError, 'obsolete control invocation'):
+            self.check(listener(), dex_class('Lsecondary/OldPuck;', legacy))
+        with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
+            self.check(listener(), dex_class(gate.MOVE, method('renameNoReplace', '([B[B[B)I')))
 
     def test_duplicate_definition(self):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
@@ -209,7 +257,7 @@ class ReverbMaterialBinding extends android.graphics.drawable.LayerDrawable {
 class NoReplaceMoveNative {native int renameNoReplace(byte[] parent,byte[] src,byte[] dest);}
 """
 
-def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False):
+def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, supplier=False):
     directory.mkdir()
     sources = {
         'App.java': app_source,
@@ -272,6 +320,39 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False):
                 static void bindEditor(android.widget.EditText view,int accent) {}
                 static void bindEditor(android.widget.EditText view,int accent,float width,int alpha) {}
             }"""
+    if supplier:
+        # Compile the selected production declarations, not Java generated from the checker.
+        pkg = 'app.smallthingz.nativecomponents.reverb.'
+        src = sources['App.java']
+        src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
+        src = src.replace('w.nativeOpen(f,', pkg + 'RendererBridge.nativeOpen(w,f,')
+        src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
+        for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
+            src = src.replace(var + '.', pkg + cls + '.')
+        sources['App.java'] = src
+        sources.pop('NativeMeasuredBlob.java')
+        sources['ReverbAndroidTypography.java'] = re.sub(r'private static native [^;]+;', '', sources['ReverbAndroidTypography.java'])
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        for path in java.rglob('*.java'):
+            sources[path.name] = path.read_text()
+        # The window and controls already have independent caller fixtures. Exercise
+        # the remaining owners from another package using ordinary Java call sites.
+        calls = []
+        defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
+        for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER}):
+            target = owner[1:-1].replace('/', '.')
+            if owner == gate.ROUTE_STACK:
+                calls.append(f'{target} routes = new {target}(false, null);')
+                calls.extend(['routes.snapshot();', 'routes.navigate(null);', 'routes.openSavedRecordingLibrary();', 'routes.back();'])
+                continue
+            if owner not in gate.SUPPLIER_STATIC:
+                target += '.INSTANCE'
+            for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                args = re.findall(r'\[*(?:L[^;]+;|[BIJFDZ])', sig[1:sig.index(')')])
+                calls.append(f"{target}.{name}({', '.join(defaults.get(t, 'null') for t in args)});")
+        sources['SupplierCaller.java'] = 'package fixture; class SupplierCaller { void call() {' + '\n'.join(calls) + '} }'
+        for annotation in ('Keep', 'Nullable'):
+            sources[annotation + '.java'] = 'package androidx.annotation; public @interface ' + annotation + ' {}'
     if legacy_blob:
         sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace(
             '"smallthingz_ui_jni"', '"smallthingz_inspection_jni"')
@@ -399,22 +480,61 @@ class NativeFineSeekPuck {
 }
 """
             successor_source += selector
-            good = d8_fixture(root / 'good', successor_source + caller, typography=True)
+            good = d8_fixture(root / 'good', successor_source + caller, typography=True, supplier=True)
+            gate.check_dex(good.items())
+            invocations = set(re.findall(r'\|[0-9a-f]+: invoke-(static|virtual|direct)(?:/range)? [^\n]+, (L[^;]+;)\.([^:]+):(\S+)',
+                                         '\n'.join(good.values())))
+            for owner in gate.SUPPLIER_OWNERS:
+                opcode = 'static' if owner in gate.SUPPLIER_STATIC else 'virtual'
+                for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                    self.assertIn(('direct' if (owner, name) == (gate.ROUTE_STACK, 'restore') else opcode, owner, name, sig), invocations)
+            for owner in gate.MIGRATED:
+                self.assertNotRegex(good.get(owner, ''), r'access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b')
+            with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
+                gate.check_dex((good | {gate.MOVE: static[gate.MOVE]}).items())
+            retired = gate.SUPPLIER + 'RoutePolicy;'
+            stale_route = good[gate.ROUTE_STACK].replace(gate.ROUTE_STACK + '.restore:', retired + '.apply:')
+            with self.assertRaisesRegex(ValueError, 'obsolete control invocation.*RoutePolicy'):
+                gate.check_dex((good | {gate.ROUTE_STACK: stale_route}).items())
+            route = good[gate.ROUTE_STACK]
+            public = route.replace('PRIVATE NATIVE', 'PUBLIC NATIVE')
+            self.assertNotEqual(route, public)
+            with self.assertRaisesRegex(ValueError, 'private native restore'):
+                gate.check_dex((good | {gate.ROUTE_STACK: public}).items())
+            unused = route.replace(gate.ROUTE_STACK + '.restore:', 'Lother/Route;.restore:')
+            with self.assertRaisesRegex(ValueError, 'missing private route restore'):
+                gate.check_dex((good | {gate.ROUTE_STACK: unused}).items())
+            for name, sig in gate.CURRENT_EXPORTS[gate.ROUTE_STACK].items():
+                header = r"(name\s*: '" + name + r"'\s+type\s*: '" + re.escape(sig) + r"'\s+access\s*: 0x[\da-f]+ \()"
+                wrong, hits = re.subn(header, r'\g<1>STATIC ', route)
+                self.assertEqual(hits, 1)
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    gate.check_dex((good | {gate.ROUTE_STACK: wrong}).items())
+            for field, sig in gate.ROUTE_FIELDS.items():
+                header = r"(name\s*: '" + field + r"'\s+type\s*: ')" + re.escape(sig) + r"('\s+access\s*: 0x[\da-f]+ \()([^)]*)\)"
+                for replacement in (r"\g<1>J\g<2>\3)", r"\g<1>" + sig + r"\g<2>PUBLIC)"):
+                    wrong, hits = re.subn(header, replacement, route)
+                    self.assertEqual(hits, 1)
+                    with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'wrong JNI route field ' + field):
+                        gate.check_dex((good | {gate.ROUTE_STACK: wrong}).items())
             # Storage.measure exists in both sets. It cannot fulfill the missing selector callback.
             with self.assertRaisesRegex(ValueError, 'missing DEX definition .*NativeSettingsSelectorSlots'):
                 gate.check_dex({owner: body for owner, body in good.items() if owner != gate.SETTINGS_SELECTORS}.items())
             # The four-color predecessor and the foreground-grain ABI share an ELF short name.
+            grain_owner = gate.MIGRATED[gate.COMPRESSION_SLIDER]
+            old_sig = re.search(r"name\s*: 'draw'\s+type\s*: '([^']+)'", before_height[gate.COMPRESSION_SLIDER])[1]
+            before_draw = good[grain_owner].replace(gate.CURRENT_EXPORTS[grain_owner]['draw'], old_sig)
             with self.assertRaisesRegex(ValueError, 'NativeCompressionSliderRust.*draw'):
-                gate.check_dex((good | {gate.COMPRESSION_SLIDER: before_height[gate.COMPRESSION_SLIDER]}).items())
-            old_draw_calls = before_height[gate.APP + 'NativeCompressionSlider;']
-            with self.assertRaisesRegex(ValueError, 'incompatible instance invocation.*draw'):
+                gate.check_dex((good | {grain_owner: before_draw}).items())
+            old_draw_calls = before_height[gate.APP + 'NativeCompressionSlider;'].replace(gate.COMPRESSION_SLIDER, gate.MIGRATED[gate.COMPRESSION_SLIDER]).replace('invoke-virtual', 'invoke-static')
+            with self.assertRaisesRegex(ValueError, 'incompatible control invocation.*draw'):
                 gate.check_dex((good | {'Lfixture/SecondaryDraw;': old_draw_calls}).items())
             # A stale secondary caller must fail even while the live call and declaration match.
             for old_caller in (old_window[gate.ACTIVITY],
-                               good[gate.ACTIVITY].replace('invoke-virtual/range', 'invoke-static/range')):
-                with self.assertRaisesRegex(ValueError, 'incompatible nativePresent invocation'):
+                               good[gate.ACTIVITY].replace('invoke-static/range', 'invoke-virtual/range')):
+                with self.assertRaisesRegex(ValueError, 'incompatible native(Open|Present) invocation'):
                     gate.check_dex((good | {'Lfixture/SecondaryWindow;': old_caller}).items())
-            with self.assertRaisesRegex(ValueError, 'nativePresent'):
+            with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
                 gate.check_dex((good | {gate.WINDOW: old_window[gate.WINDOW]}).items())
             probes = """
                 final native void geometry(int w,int h,int logical,float density,float start,float delta,float[] out);
@@ -447,33 +567,34 @@ class NativeFineSeekPuck {
                     gate.check_dex((good | {gate.WINDOW: wrong}).items())
             caller_owner = gate.APP + 'NativeFineSeekPuck;'
             for name in ('create', 'step', 'close'):
-                wrong = good[caller_owner].replace(gate.FINE_SEEK + '.' + name + ':', 'Lother/Owner;.' + name + ':')
+                wrong = good[caller_owner].replace(gate.MIGRATED[gate.FINE_SEEK] + '.' + name + ':', 'Lother/Owner;.' + name + ':')
                 self.assertNotEqual(wrong, good[caller_owner])
-                with self.assertRaisesRegex(ValueError, 'missing instance invocation.*' + name):
+                with self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
                     gate.check_dex((good | {caller_owner: wrong}).items())
             dial_caller = gate.APP + 'NativeSettingsClearanceDial;'
-            before_dial = {owner: body for owner, body in good.items() if owner not in (gate.CLEARANCE_DIAL, dial_caller)}
-            gate.check_dex((before_dial | old_window).items(), gate.INCIDENT_CAPTURE)
+            before_dial = {owner: body for owner, body in good.items() if owner not in (gate.MIGRATED[gate.CLEARANCE_DIAL], dial_caller)}
+            gate.check_dex({k: v for k, v in before_height.items() if k not in (gate.CLEARANCE_DIAL, dial_caller)}.items(), gate.INCIDENT_CAPTURE)
             with self.assertRaisesRegex(ValueError, 'NativeClearanceDialRust'):
                 gate.check_dex(before_dial.items())
             for owner, mount, operations in (
                 (gate.CLEARANCE_DIAL, dial_caller, ('create', 'bind', 'event', 'face', 'close')),
                 (gate.COMPRESSION_SLIDER, gate.APP + 'NativeCompressionSlider;', ('create', 'bind', 'input', 'draw', 'close')),
             ):
+                owner = gate.MIGRATED[owner]
                 for name in operations:
                     symbol = owner + '.' + name + ':'
                     wrong = good[mount].replace(symbol, 'Lother/Owner;.' + name + ':')
                     self.assertNotEqual(wrong, good[mount])
-                    with self.subTest(owner=owner, name=name), self.assertRaisesRegex(ValueError, 'missing instance invocation.*' + name):
+                    with self.subTest(owner=owner, name=name), self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
                         gate.check_dex((good | {mount: wrong}).items())
-                wrong_opcode = good[mount].replace('invoke-virtual', 'invoke-static')
-                with self.assertRaisesRegex(ValueError, 'incompatible instance invocation'):
+                wrong_opcode = good[mount].replace('invoke-static', 'invoke-virtual')
+                with self.assertRaisesRegex(ValueError, 'incompatible control invocation'):
                     gate.check_dex((good | {mount: wrong_opcode}).items())
                 extra_native = good[owner] + method('oldInput', '(JII)J')
                 with self.assertRaisesRegex(ValueError, 'unexpected native methods'):
                     gate.check_dex((good | {owner: extra_native}).items())
-            before_fine_seek = {owner: body for owner, body in good.items() if owner != gate.FINE_SEEK}
-            gate.check_dex((before_fine_seek | old_window).items(), gate.RENAME_CAPTURE)
+            before_fine_seek = {owner: body for owner, body in good.items() if owner != gate.MIGRATED[gate.FINE_SEEK]}
+            gate.check_dex({k: v for k, v in before_height.items() if k != gate.FINE_SEEK}.items(), gate.RENAME_CAPTURE)
             with self.assertRaisesRegex(ValueError, 'NativeFineSeekRust'):
                 gate.check_dex(before_fine_seek.items())
             for label, changed in (
@@ -513,6 +634,9 @@ class NativeFineSeekPuck {
                                     *((gate.COMPRESSION_SLIDER, n) for n in ('create', 'bind', 'input', 'draw', 'close'))):
                     declaration = r"name\s*: '" + name + r"'\s+type\s*: '[^']+'\s+access\s*: [^\n]+"
                     replacement = re.search(declaration, bad[owner]).group()
+                    owner = gate.MIGRATED[owner]
+                    if label == 'static' and owner in gate.SUPPLIER_STATIC:
+                        replacement = replacement.replace('STATIC ', '')
                     wrong, hits = re.subn(declaration, replacement, good[owner])
                     self.assertEqual(hits, 1)
                     with self.subTest(method=name, change=label), self.assertRaisesRegex(ValueError, name):
@@ -534,15 +658,16 @@ class NativeFineSeekPuck {
                     broken = good | {owner: wrong}
                     with self.assertRaisesRegex(ValueError, name):
                         gate.check_dex(broken.items())
-                    gate.check_dex((broken | old_window).items(), gate.RENAME_CAPTURE)
+                    legacy_wrong = before_height.get(owner, '').replace(signature, '()I')
+                    gate.check_dex((before_height | {owner: legacy_wrong}).items(), gate.RENAME_CAPTURE)
             rename = good[gate.RENAME_FIELD]
             for wrong in (rename.replace('STATIC', ''), rename.replace('STATIC', 'STATIC NATIVE'),
                           rename.replace('(Landroid/widget/FrameLayout;I)J', '(Landroid/widget/FrameLayout;I)I')):
                 with self.assertRaisesRegex(ValueError, 'measureParts'):
                     gate.check_dex((good | {gate.RENAME_FIELD: wrong}).items())
-            instance = good[gate.DURATION_WHEEL].replace('STATIC ', '')
+            instance = good[gate.MIGRATED[gate.DURATION_WHEEL]].replace('STATIC ', '')
             with self.assertRaisesRegex(ValueError, 'readFaces'):
-                gate.check_dex((good | {gate.DURATION_WHEEL: instance}).items())
+                gate.check_dex((good | {gate.MIGRATED[gate.DURATION_WHEEL]: instance}).items())
             wrong_menu = d8_fixture(root / 'wrong-menu', successor_source.replace(
                 'mountAction(LinearLayout', 'mountAction(FrameLayout'), typography=True)
             static_menu = d8_fixture(root / 'static-menu', successor_source.replace(
@@ -550,9 +675,9 @@ class NativeFineSeekPuck {
                 typography=True)
             for fixture in (wrong_menu, static_menu):
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
-                    gate.check_dex(fixture.items())
+                    gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'nativePresent'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'ReverbAndroidTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TYPOGRAPHY))
@@ -563,16 +688,16 @@ class NativeFineSeekPuck {
             gate.check_dex(good.items())
             # Mutate one real dexdump declaration at a time; unused methods in
             # another class or correct method references cannot mask a bad definition.
-            for owner, methods in gate.EXPORTED.items():
+            for owner, methods in gate.CURRENT_EXPORTS.items():
                 for name, sig in methods.items():
                     header = r"(name\s*: '" + re.escape(name) + r"'\s+type\s*: ')" + re.escape(sig) + "'"
                     wrong, substitutions = re.subn(header, r"\g<1>()D'", good[owner], count=1)
                     self.assertEqual(substitutions, 1)
                     with self.subTest(owner=owner, method=name), self.assertRaisesRegex(ValueError, name):
                         gate.check_dex((good | {owner: wrong}).items())
-            overload = good[gate.BLOB] + method('shape', '(I)V')
+            overload = good[gate.MIGRATED[gate.BLOB]] + method('shape', '(I)V')
             with self.assertRaisesRegex(ValueError, 'ambiguous JNI export'):
-                gate.check_dex((good | {gate.BLOB: overload}).items())
+                gate.check_dex((good | {gate.MIGRATED[gate.BLOB]: overload}).items())
             changes = [
                 ('NativeAboutScreen', 'native ComponentDialog createDialog', 'native NativeConfirmationDialog createDialog'),
                 ('NativeConfirmationWindow', 'native NativeConfirmationDialog createDialog', 'native ComponentDialog createDialog'),
@@ -594,7 +719,7 @@ class NativeFineSeekPuck {
             bad = d8_fixture(root / 'bad', source, legacy_blob=True)
             blob = gate.APP + 'nativeui/NativeMeasuredBlob;'
             with self.assertRaisesRegex(ValueError, 'NativeMeasuredBlob.*shape'):
-                gate.check_dex((good | {blob: bad[blob]}).items())
+                gate.check_dex((good | {gate.MIGRATED[blob]: bad[blob]}).items())
             captured = static | {blob: bad[blob], gate.WINDOW: bad[gate.WINDOW], gate.RANGE: bad[gate.RANGE]}
             del captured[gate.DROPDOWN]
             del captured[gate.SURFACE]
@@ -693,7 +818,7 @@ class PackageBoundaryTest(unittest.TestCase):
         path = self.root / 'libreverb_ui.so'
         literals = gate.lookup_literals()
         symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
-                   for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in gate.EXPORTED[owner]}
+                   for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in gate.CURRENT_EXPORTS[owner]}
         rows = {name: 'FUNC GLOBAL DEFAULT 12 ' + name for name in symbols}
         table = '\n'.join(rows.values()) + '\n'
         for abi, (elf_class, machine) in gate.ABIS.items():
@@ -724,29 +849,25 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_control_rust_receivers_and_signatures(self):
         src = Path(gate.__file__).resolve().parents[1] / 'app/src'
         for owner, filename, replacements in (
-            (gate.CLEARANCE_DIAL, 'clearance_dial.rs', [('JObject', 'JClass'), ('JFloatArray', 'JIntArray')]),
-            (gate.COMPRESSION_SLIDER, 'compression_slider.rs', [('JObject', 'JClass'), ('JByteBuffer', 'JByteArray')]),
-            (gate.WINDOW, 'lib.rs', [('JObject', 'JClass'), ('compression_height_px: jint', 'compression_height_px: jlong')]),
+            (gate.MIGRATED[gate.CLEARANCE_DIAL], 'clearance_dial.rs', [('JClass', 'JObject'), ('JFloatArray', 'JIntArray')]),
+            (gate.MIGRATED[gate.COMPRESSION_SLIDER], 'compression_slider.rs', [('JClass', 'JObject'), ('JByteBuffer', 'JByteArray')]),
+            (gate.RENDERER, 'lib.rs', [('JClass', 'JObject'), ('compression_height_px: jint', 'compression_height_px: jlong'), ('loader: JClassLoader', 'loader: JObject')]),
         ):
-            rust = (src / 'main/rust/reverb-ui/src' / filename).read_text()
-            signature = gate.EXPORTED[owner]
-            pattern = r'\w+'
-            if owner == gate.WINDOW:
-                signature = {'nativePresent': signature['nativePresent']}
-                pattern = 'nativePresent'
-            gate.check_rust_signatures(rust, owner, signature, pattern)
+            rust = (src.parents[1] / gate.RENDERER_SRC / filename).read_text()
+            signature = gate.CURRENT_EXPORTS[owner]
+            gate.check_rust_signatures(rust, owner, signature)
             for old, new in replacements:
                 wrong = rust.replace(old, new)
                 self.assertNotEqual(wrong, rust)
                 with self.subTest(owner=owner, change=new), self.assertRaisesRegex(ValueError, 'Rust'):
-                    gate.check_rust_signatures(wrong, owner, signature, pattern)
+                    gate.check_rust_signatures(wrong, owner, signature)
         for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
             exports, _ = gate.contract_tables(contract)
             self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
             self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
 
     def test_settings_static_lookups_in_successor_only(self):
-        renderer = (Path(gate.__file__).resolve().parents[1] / 'app/src/main/rust/reverb-ui/src/window.rs').read_text()
+        renderer = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
         gate.check_settings_lookups(renderer)
         for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),
                              (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS),
@@ -766,13 +887,13 @@ class PackageBoundaryTest(unittest.TestCase):
         managed = src / 'nativeAndroid/java/app/smallthingz/reverb'
         style = (managed / 'NativeCaptureControlStyle.kt').read_text()
         window = (managed / 'NativeReverbWindow.kt').read_text()
-        rust = (src / 'main/rust/reverb-ui/src/window.rs').read_text()
+        rust = (src.parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
         gate.check_capture_packet(style, window, rust)
         for changed, native in ((style.replace('actionSizeDp, one, loop)', 'actionSizeDp, loop, one)'), rust),
                                 (style, rust.replace('[0; 11]', '[0; 12]'))):
             with self.assertRaisesRegex(ValueError, 'capture control packet'):
                 gate.check_capture_packet(changed, window, native)
-        self.assertNotIn('captureControlInputs', gate.EXPORTED[gate.WINDOW])
+        self.assertNotIn('captureControlInputs', gate.CURRENT_EXPORTS[gate.RENDERER])
         self.assertIn('captureControlInputs', gate.lookup_literals())
         self.assertNotIn('captureControlInputs', gate.lookup_literals(gate.RENAME_CAPTURE))
 
@@ -785,18 +906,18 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, name):
                 gate.check_incident_lookup(window, broken)
         self.assertIn(name, gate.lookup_literals())
-        self.assertNotIn(name, gate.EXPORTED[gate.WINDOW])
+        self.assertNotIn(name, gate.CURRENT_EXPORTS[gate.RENDERER])
         self.assertNotIn(name, gate.lookup_literals(gate.RENAME_CAPTURE))
 
     def test_range_frame_export_cannot_be_substituted_between_contracts(self):
         path = self.root / gate.RENDERER_LIB
-        prefix = 'Java_app_smallthingz_reverb_RangeLayers_'
         for contract, expected, stale in [('current', 'needsFrameAfterDraw', 'advancing'),
                                           (gate.CAPTURE, 'advancing', 'needsFrameAfterDraw')]:
             exported, _ = gate.contract_tables(contract)
             owners = gate.library_owners(path.name, contract)
             symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
                        for owner in owners for name in exported[owner]}
+            prefix = 'Java_' + (gate.MIGRATED[gate.RANGE] if contract == 'current' else gate.RANGE)[1:-1].replace('/', '_') + '_'
             symbols.remove(prefix + expected)
             symbols.add(prefix + stale)
             table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols)
@@ -809,8 +930,8 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_dropdown_export_and_action_key_lookups_are_successor_only(self):
         current_exports, _ = gate.contract_tables('current')
         capture_exports, _ = gate.contract_tables(gate.CAPTURE)
-        self.assertNotIn('bindActionKeys', current_exports[gate.WINDOW])
-        self.assertEqual(current_exports[gate.DROPDOWN], {'mountedRows': '(IFII)J'})
+        self.assertNotIn('bindActionKeys', current_exports[gate.RENDERER])
+        self.assertEqual(current_exports[gate.MIGRATED[gate.DROPDOWN]], {'mountedRows': '(IFII)J'})
         self.assertNotIn(gate.DROPDOWN, capture_exports)
         self.assertNotIn('bindActionKeys', gate.lookup_literals(gate.CAPTURE))
         lookup = {'bindActionKeys', '(Landroid/view/View;Ljava/lang/String;)V'}
@@ -819,7 +940,7 @@ class PackageBoundaryTest(unittest.TestCase):
         path = self.root / 'libreverb_ui.so'
         symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
                    for owner in gate.library_owners(gate.RENDERER_LIB, 'current') for name in current_exports[owner]}
-        dropdown = 'Java_app_smallthingz_reverb_NativeSettingsDropdownWindow_mountedRows'
+        dropdown = 'Java_app_smallthingz_nativecomponents_reverb_SettingsDropdownBridge_mountedRows'
         self.assertIn(dropdown, symbols)
         self.assertNotIn('Java_app_smallthingz_reverb_NativeReverbWindow_bindActionKeys', symbols)
         for abi, (elf_class, machine) in gate.ABIS.items():
@@ -901,7 +1022,9 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeCaptureControlStyle.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt')]
-        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]), ('JavaWithJavac', [])]:
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
+                              ('JavaWithJavac', list(map(str, java.rglob('*.java'))))]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -914,6 +1037,15 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         (self.root / 'Excluded.kt').write_text('package smallthingz.ui.legacy')
         subprocess.run([sys.executable, gate.__file__, '--source-only', '--variant', 'release', '--receipts', self.root], check=True)
+
+    def test_missing_supplier_compiler_input(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseJavaWithJavac.json'
+        data = json.loads(receipt.read_text())
+        data['inputFiles'] = [p for p in data['inputFiles'] if not p.endswith('/RendererBridge.java')]
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'missing selected supplier RendererBridge.java'):
+            gate.check_sources(self.root)
 
     def test_missing_selector_compiler_input(self):
         self.receipts()
@@ -1030,10 +1162,17 @@ class DynamicMaterialLinkTest(unittest.TestCase):
             gate.check_surface_linkage('fixture', self.reports())
 
     def test_clearance_dial_export_in_wrong_dso(self):
-        for name in ('Java_app_smallthingz_reverb_NativeClearanceDialRust_event',
-                     'Java_app_smallthingz_reverb_NativeCompressionSliderRust_draw'):
+        for name in ('Java_app_smallthingz_nativecomponents_reverb_NativeClearanceDialRust_event',
+                     'Java_app_smallthingz_nativecomponents_reverb_NativeCompressionSliderRust_draw'):
             self.link(self.helper, self.api_source([name]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + name):
+                gate.check_surface_linkage('fixture', self.reports())
+
+    def test_wrong_file_move_and_dialog_providers(self):
+        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog', 'AboutBrandJni_rasterize'):
+            symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
+            self.link(self.helper, self.api_source([symbol]))
+            with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):
                 gate.check_surface_linkage('fixture', self.reports())
 
     def test_android_libraries_exclude_host_probe_symbols(self):

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
@@ -54,9 +55,6 @@ internal class NativeAnchoredMenu(private val activity: ComponentActivity) : Aut
         mount.release()
     }
 
-    private external fun mountAction(column: LinearLayout, label: String, enabled: Boolean,
-                                     listener: View.OnClickListener): Button
-
     private inner class Mount(
         val anchor: View, val origin: PointF?, val model: NativeAnchoredMenuModel,
         val admitted: () -> Boolean, val dispatch: (String) -> Unit,
@@ -79,7 +77,7 @@ internal class NativeAnchoredMenu(private val activity: ComponentActivity) : Aut
             surface.layoutDirection = anchor.layoutDirection
             surface.accessibilityPaneTitle = anchor.contentDescription ?: (anchor as? android.widget.TextView)?.text
             for (item in model.actions) {
-                val button = mountAction(surface.column, item.label, item.enabled, View.OnClickListener { row ->
+                val button = DialogFeedbackJni.mountAction(surface.column, item.label, item.enabled, View.OnClickListener { row ->
                     if (row.isEnabled && row.isAttachedToWindow && row.isShown && surface.hasWindowFocus() &&
                         current === this && anchorVisible()) finish(item.id)
                 })

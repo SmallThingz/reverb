@@ -32,7 +32,7 @@ import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [AboutPageMaterialShadow::class, AboutFontUnitsShadow::class],
-    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding", "app.smallthingz.reverb.nativeui.ReverbAndroidTypography"])
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding", "app.smallthingz.nativecomponents.reverb.TypographyJni"])
 class NativeAboutScreenTest {
     private var mode = AppThemeMode.SYSTEM
     private var systemDark = false
@@ -320,7 +320,7 @@ class AboutPageMaterialShadow {
 
 // Replace only the unit-conversion JNI crossing. Production role binding and Leading stay active.
 // Native-ui's 1.30 table maps the About roles' 14sp and 24sp to 18.8dp and 26.4dp.
-@Implements(className = "app.smallthingz.reverb.nativeui.ReverbAndroidTypography", isInAndroidSdk = false)
+@Implements(className = "app.smallthingz.nativecomponents.reverb.TypographyJni", isInAndroidSdk = false)
 class AboutFontUnitsShadow {
     companion object {
         @JvmStatic @Implementation fun convert(value: Float, density: Float, fontScale: Float, inverse: Boolean): Float {

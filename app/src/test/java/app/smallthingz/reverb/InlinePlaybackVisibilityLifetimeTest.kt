@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
+
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -154,7 +156,7 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
     @Config(shadows = [PlaybackSessionOsShadow::class])
     @Test fun anotherVisibleObserverAdvancesTheServiceWithoutRebindingThePausedWindow() =
         withPlayer { row, original, media, _ ->
-            val raster = Shadow.extract<RangeMathRasterShadow>(NativeLibraryRaster)
+            val raster = Shadow.extract<RangeMathRasterShadow>(NativeLibraryRaster.INSTANCE)
             val visibleOwner = Any()
             RecordingPlayback.observePosition(visibleOwner, true)
             try {

@@ -258,8 +258,8 @@ class NativeLibraryControllerLifetimeTest {
 
     @Test
     @Config(shadows = [RangeMathLoaderShadow::class, RangeMathRasterShadow::class, InlineRangeLayersShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
-            "app.smallthingz.reverb.RangeLayers"])
+        instrumentedPackages = ["app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
+            "app.smallthingz.nativecomponents.reverb.RangeLayers"])
     fun bindCannotInstallSuccessorsAfterCleanupCallbacksReentrantlyCloseOwner() {
         for (stage in listOf("clock", "request", "undo", "refresh")) Fixture().use { f ->
             var calls = 0

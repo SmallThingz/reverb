@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 HARNESS_SOURCE="$REPO_ROOT/app/src/test/cpp/shuttle_jni_harness.c"
-NATIVE_SOURCE="$REPO_ROOT/app/src/main/cpp/shuttle_pcm.c"
+NATIVE_SOURCE="$REPO_ROOT/native-components/app/reverb/android/cpp/shuttle_pcm.c"
 OUTPUT_DIR="$REPO_ROOT/app/build/native-shuttle-host"
 
 if [ "$#" -eq 2 ] && [ "$1" = "--output-dir" ]; then

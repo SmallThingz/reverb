@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.OnboardingViewport
+
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -42,7 +44,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     val targetPage: Int get() = if (!moving) currentPage else fling?.explicitTarget ?: requested ?:
         if (width > 0 && abs(currentPageOffsetFraction) >=
             nativePagerPositionThresholdFraction(width, resources.displayMetrics.density)) {
-            ((pixels / width).toInt() + if (lastForward) 1 else 0).coerceIn(0, childCount - 1)
+            (geometry.viewportFirst + if (lastForward) 1 else 0).coerceIn(0, childCount - 1)
         } else currentPage
     private var fractionalDelta = 0f
     private var backPreview = false
@@ -55,12 +57,25 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private val sign get() = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1 else 1
     private val pixels get() = (position * width).roundToLong()
-    private val page get() = if (width > 0) nativePagerCurrentPage(pixels, width) else position.roundToInt()
+    private var geometryWidth = -1
+    private var geometryPixels = 0L
+    private var geometryBits = 0L
+    private val geometry: Long get() {
+        val w = width
+        val px = (position * w).roundToLong()
+        if (w != geometryWidth || px != geometryPixels) {
+            geometryBits = OnboardingViewport.geometry(px, w)
+            geometryWidth = w
+            geometryPixels = px
+        }
+        return geometryBits
+    }
+    private val page get() = if (width > 0) geometry.viewportPage else position.roundToInt()
     val exposesSettledPage get() = pendingPlacement == null && !backPreview && !moving &&
         isShown && isAttachedToWindow && windowVisibility == VISIBLE && width > 0 && height > 0
     val admitsActions get() = model?.enabled == true && exposesSettledPage
     val currentPage get() = pendingPlacement?.index ?: page
-    val currentPageOffsetFraction get() = pendingPlacement?.fraction ?: if (width > 0) (pixels - page * width.toLong()).toFloat() / width else position - page
+    val currentPageOffsetFraction get() = pendingPlacement?.fraction ?: if (width > 0) Float.fromBits(geometry.toInt()) else position - page
     var settledPage = 0
         private set
     private data class Report(val page: Int, val offset: Float, val moving: Boolean, val visible: Boolean, val target: Int)
@@ -164,7 +179,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
     }
 
     private fun placePages() {
-        val placed = if (width == 0) childCount - 1..childCount - 1 else nativeOnboardingPlacedPages(width, pixels)
+        val placed = if (width == 0) childCount - 1..childCount - 1 else geometry.viewportPlaced
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             val translation = sign * (i.toLong() * width - pixels).toFloat()
@@ -309,8 +324,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
             position = (childCount - 1).toFloat()
             settledPage = childCount - 1
         } else if (request != null && width > 0) {
-            val offset = request.index.toLong() * width - (-request.fraction * width).roundToInt()
-            position = offset.coerceIn(0, (childCount - 1L) * width).toFloat() / width
+            position = OnboardingViewport.requestedPosition(request.index, request.fraction, width, childCount - 1)
             settledPage = page
             lastForward = false
         }
@@ -477,7 +491,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
 
     override fun addFocusables(views: ArrayList<View>, direction: Int, focusableMode: Int) {
         if (width <= 0) return
-        for (index in nativeOnboardingPlacedPages(width, pixels)) {
+        for (index in geometry.viewportPlaced) {
             getChildAt(index)?.addFocusables(views, direction, focusableMode)
         }
     }
@@ -517,7 +531,7 @@ internal class NativeOnboardingPagerViewport(context: Context) : FrameLayout(con
             FOCUS_LEFT -> sign < 0
             else -> direction == FOCUS_FORWARD || direction == FOCUS_DOWN
         }
-        val placed = nativeOnboardingPlacedPages(width, pixels)
+        val placed = geometry.viewportPlaced
         for (index in (if (forward) placed.toList() else placed.reversed().toList())) {
             if (index == page || index !in 0 until childCount) continue
             val neighbor = getChildAt(index) as android.view.ViewGroup

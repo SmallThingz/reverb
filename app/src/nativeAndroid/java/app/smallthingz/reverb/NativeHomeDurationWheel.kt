@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeDurationBridge
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -19,7 +20,6 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
-import androidx.annotation.Keep
 import org.smallthingz.ui.NativeReaderPalette
 import kotlin.math.PI
 import kotlin.math.abs
@@ -35,8 +35,6 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         const val STRIDE = 9
         val profiles = arrayOf("1x", "5x", "15x")
         val units = arrayOf(MeasureUnit.HOUR, MeasureUnit.MINUTE, MeasureUnit.SECOND)
-        @Keep @JvmStatic external fun readFaces(maximum: Double, seconds: Double, profile: Int,
-            column: Int, slot: Int, output: IntArray)
     }
 
     private val dp get() = resources.displayMetrics.density
@@ -132,7 +130,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
     private fun load() {
         val m = model ?: return
         ReverbAndroidRuntime.ensureLoaded()
-        readFaces(m.maximum, m.seconds, profile, column, rounded, faces)
+        HomeDurationBridge.readFaces(m.maximum, m.seconds, profile, column, rounded, faces)
         for (col in cols.indices) for (face in 0..6) {
             val value = faces[base(col) + 2 + face]
             names[col][face] = if (col == 3) profiles[value] else value.toString().padStart(2, '0')

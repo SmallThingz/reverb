@@ -106,7 +106,7 @@ static int invoke(const char *parent, const char *source, const char *target) {
     struct bytes p = {parent, (jsize)strlen(parent)};
     struct bytes s = {source, (jsize)strlen(source)};
     struct bytes t = {target, (jsize)strlen(target)};
-    return Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
+    return Java_app_smallthingz_nativecomponents_reverb_NoReplaceMoveJni_renameNoReplace(
         &env, NULL, (jbyteArray)&p, (jbyteArray)&s, (jbyteArray)&t);
 }
 static int failures, cases;
@@ -145,7 +145,7 @@ static void added_admission_cases(void) {
         if (mode == 3) fail_copy_at = slot + 1;
         if (mode == 4) { args[slot]->data = "x\0y"; args[slot]->size = 3; }
         JNIEnv env = &jni_functions;
-        int got = Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
+        int got = Java_app_smallthingz_nativecomponents_reverb_NoReplaceMoveJni_renameNoReplace(
             &env, NULL, (jbyteArray)args[0], (jbyteArray)args[1], (jbyteArray)args[2]);
         int expected = mode == 2 ? ENOMEM : mode == 3 ? EFAULT : EINVAL;
         int expected_allocs = slot + (mode >= 2 ? 1 : 0);

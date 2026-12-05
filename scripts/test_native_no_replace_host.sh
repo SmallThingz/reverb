@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 HARNESS_SOURCE="$REPO_ROOT/app/src/test/cpp/no_replace_jni_harness.c"
-NATIVE_SOURCE="$REPO_ROOT/app/src/main/cpp/no_replace_file_move.c"
+NATIVE_SOURCE="$REPO_ROOT/native-components/app/reverb/android/cpp/no_replace_file_move.c"
 OUTPUT_DIR="$REPO_ROOT/app/build/native-no-replace-host"
 if [ "$#" -eq 2 ] && [ "$1" = "--output-dir" ]; then
     case "$2" in

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -81,5 +82,29 @@ class NativeRouteStackTest {
             assertEquals("home", routes.current)
             assertFalse(routes.back())
         }
+    }
+
+    @Test fun librarySwitchPrunesEveryLibraryLayerWithoutRepushingCaller() {
+        for (target in listOf("settings", "incidents")) {
+            val saved = listOf("home", "library", "about", target, "library")
+            val routes = NativeRouteStack(false, saved)
+            val other = NativeRouteStack(false, saved)
+            assertTrue(routes.navigate(target))
+            assertEquals(listOf("home", "about", target), routes.snapshot())
+            assertEquals(saved, other.snapshot())
+        }
+    }
+
+    @Test fun restoredDuplicatesCollapseAcrossObsoleteLayersAndStackCanGrow() {
+        val routes = NativeRouteStack(false, listOf("home", "about", "removed", "about"))
+        val expected = arrayListOf("home", "about")
+        repeat(32) {
+            val target = if (it % 2 == 0) "home" else "about"
+            assertTrue(routes.navigate(target))
+            expected.add(target)
+        }
+        assertEquals(expected, routes.snapshot())
+        repeat(expected.size - 1) { assertTrue(routes.back()) }
+        assertFalse(routes.back())
     }
 }

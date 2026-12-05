@@ -17,7 +17,7 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
 import android.widget.LinearLayout
-import kotlin.math.ceil
+import app.smallthingz.nativecomponents.reverb.AboutBrandJni
 import kotlin.math.roundToInt
 
 internal class NativeAboutColumn(context: Context, attrs: AttributeSet) : LinearLayout(context, attrs) {
@@ -36,12 +36,6 @@ internal class NativeAboutColumn(context: Context, attrs: AttributeSet) : Linear
 /** Paints the About identity in its own bounds, including on narrower-than-square panels. */
 internal class NativeAboutBrandView(context: Context, attrs: AttributeSet) : ImageView(context, attrs) {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val stroke = Paint(ink).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = ReverbBrandStrokes.strokeWidth
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
     private val grain = (requireNotNull(context.getDrawable(R.drawable.reverb_brand_grain_tile)).mutate() as BitmapDrawable).apply {
         setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
         isFilterBitmap = false
@@ -124,27 +118,9 @@ internal class NativeAboutBrandView(context: Context, attrs: AttributeSet) : Ima
     }
 
     private fun rasterize(): Bitmap {
-        // Keep the released FillBounds float operations. At fractional density the ceil-sized
-        // cache can be one pixel wider than the view. It is blitted 1:1 and clipped by the plate.
-        val density = resources.displayMetrics.density
-        val intrinsic = (ReverbBrandStrokes.intrinsicDp * density / density) * density
-        val drawWidth = intrinsic * (width / intrinsic)
-        val drawHeight = intrinsic * (height / intrinsic)
-        cacheRect.set(0, 0, ceil(drawWidth).toInt(), ceil(drawHeight).toInt())
-        val image = Bitmap.createBitmap(cacheRect.width(), cacheRect.height(), Bitmap.Config.ARGB_8888)
-        val target = Canvas(image)
-        target.scale(drawWidth / ReverbBrandStrokes.viewport, drawHeight / ReverbBrandStrokes.viewport)
-        target.translate(ReverbBrandStrokes.originX, 0f)
-        for (layer in ReverbBrandStrokes.layers) {
-            val color = context.getColor(layer.color)
-            stroke.color = color
-            stroke.alpha = (Color.alpha(color) / 255f * layer.opacity * 255f).roundToInt()
-            val checkpoint = target.save()
-            target.translate(layer.offset, 0f)
-            for (path in ReverbBrandStrokes.paths) target.drawPath(path, stroke)
-            target.restoreToCount(checkpoint)
-        }
-        image.prepareToDraw()
+        val image = AboutBrandJni.rasterize(width, height, resources.displayMetrics.density,
+            context.getColor(R.color.reverb_brand_main), context.getColor(R.color.reverb_brand_accent))
+        cacheRect.set(0, 0, image.width, image.height)
         return image
     }
 }

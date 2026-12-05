@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
+
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
@@ -21,7 +23,7 @@ import org.robolectric.annotation.Implements
 @Config(sdk = [35], application = Application::class, shadows = [
     RangeMathLoaderShadow::class, RangeMathRasterShadow::class, RangeMathMediaShadow::class,
 ], instrumentedPackages = [
-    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
     "app.smallthingz.reverb.TimelineAudioPreviewController",
 ])
 class RangeMathOptimizationTest {

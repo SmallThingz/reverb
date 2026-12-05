@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.app.Application
 import android.app.KeyguardManager
 import android.app.PendingIntent

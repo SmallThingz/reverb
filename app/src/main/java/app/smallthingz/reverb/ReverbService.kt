@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.CaptureBatchClock
+
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationManager
@@ -4228,7 +4230,7 @@ open class ReverbService : Service() {
         val slot = checkNotNull(BufferSlot.fromStorageCode(id.destinationCode.toInt()))
         val owner = AcceptedCaptureReadOwner(input.record,
             id.continuityGeneration, input.releaseGeneration, id.commandGeneration, queued = true)
-        val startedMillis = captureBatchStartedAtMillis(packet.endedAtMillis, packet.byteCount,
+        val startedMillis = CaptureBatchClock.startedAtMillis(packet.endedAtMillis, packet.byteCount,
             id.frameBytes, id.sampleRate)
         if (awaitingCaptureReleaseGeneration == input.releaseGeneration) {
             awaitingCaptureReleaseGeneration = Long.MIN_VALUE

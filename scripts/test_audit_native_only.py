@@ -1,0 +1,104 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import audit_native_only as audit
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+
+    def put(self, name, contents):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+        return path
+
+    def test_production_selection(self):
+        root = self.root
+        self.put('scripts/native-core.gradle', """def retained = '''
+Keep
+'''.trim().readLines()
+def choiceSources = ['Choice.kt']
+main.java.setSrcDirs(['src/nativeAndroid/java'])
+main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
+main.kotlin.exclude((excluded + otherComponentSources) as String[])""")
+        self.put('app/build.gradle', "release.kotlin.srcDir 'src/nativeCompatibility/java'")
+        keep = self.put('app/src/main/java/app/smallthingz/reverb/Keep.kt', '')
+        debug_file = self.put('app/src/debug/java/Extra.kt', '')
+        choice = self.put('native-components/platform/android/Choice.kt', '')
+        adapter = self.put('app/src/nativeAndroid/java/Adapter.java', '')
+        compat = self.put('app/src/nativeCompatibility/java/Compat.kt', '')
+        for path in ('app/src/main/java/app/smallthingz/reverb/Ignore.kt', 'app/src/reference/java/Ref.kt',
+                     'native-components/platform/android/Other.kt', 'app/src/androidTest/java/Fixture.java'):
+            self.put(path, '')
+        self.assertEqual(audit.source_model(root, 'release'), {keep, choice, adapter, compat})
+        self.assertEqual(audit.source_model(root, 'debug'), {keep, choice, adapter, debug_file})
+
+    def test_jni_owner_overloaded_and_escaped(self):
+        self.assertEqual(audit.jni_owner('Java_com_x_1y_Foo_00024Bar_do_1it__I'), 'Lcom/x_y/Foo$Bar;')
+
+    def test_supplier_declarations_not_blanket_allow(self):
+        shell = 'package example; public final class X {private X() {} public static native int f(int x);}'
+        p = self.put('native-components/app/reverb/android/java/X.java', shell)
+        self.assertEqual(audit.source_row(p, self.root)['role'], 'supplier-declarations')
+        for member in ['int fake() {return 0;}', 'int cache;', 'static { someBusinessLogic(); }']:
+            p.write_text(shell[:-1] + member + '}')
+            self.assertEqual(audit.source_row(p, self.root)['role'], 'supplier-managed-review')
+
+    def test_provenance_by_file_not_package(self):
+        for prefix, role in [('app/src/main/java', 'app-managed'), ('app/build/generated/a', 'generated-review'),
+                             ('app/src/reference/java', 'nonproduction-input-review')]:
+            p = self.put(prefix + '/X.kt', 'package spoof.supplier\n// external fun ghost()\nexternal fun real()')
+            row = audit.source_row(p, self.root)
+            self.assertEqual((row['role'], row['native_methods']), (role, ['real']))
+
+    def test_rust_lifetimes_not_strings(self):
+        self.put('native-components/app/reverb/common/x.rs',
+                 """fn Java_p_C_a<'a>(x: Ref<'a>) {} // Java_p_Fake_x()
+                 fn Java_p_C_b<'b>() { let s = "Java_p_Fake_y()"; }""")
+        self.assertEqual(list(audit.exports(self.root).values()), [['Java_p_C_a', 'Java_p_C_b']])
+
+    def test_executed_receipts_only(self):
+        p = self.put('app/src/nativeAndroid/java/X.java', '')
+        for suffix in ('Kotlin', 'JavaWithJavac'):
+            task = 'compileRelease' + suffix
+            entry = json.dumps(dict(task=':app:' + task, inputFiles=[str(p)]))
+            self.put('configured-' + task + '.json', entry)
+            with self.assertRaises(FileNotFoundError):
+                audit.receipt_inputs(self.root, self.root, 'release')
+            self.put('executed-' + task + '.json', entry)
+        self.assertEqual(audit.receipt_inputs(self.root, self.root, 'release'), {p})
+        p.unlink()
+        with self.assertRaises(ValueError):
+            audit.receipt_inputs(self.root, self.root, 'release')
+
+    def test_multidex_definitions_not_mentions(self):
+        apk = self.root / 'mock.apk'
+        with zipfile.ZipFile(apk, 'w') as z:
+            for i, name in enumerate(('classes.dex', 'classes2.dex')):
+                z.writestr(name, str(i))
+        def dump(cmd, stdout, check):
+            i = Path(cmd[1]).read_text()
+            stdout.write("  Class descriptor  : 'Lapp/smallthingz/reverb/C" + i + ";'\n"
+                         "  Superclass        : 'Lapp/smallthingz/reverb/NotDefined;'\n")
+        with patch.object(audit.subprocess, 'run', side_effect=dump):
+            self.assertEqual(audit.dex_classes(apk, 'fixture'), {
+                'Lapp/smallthingz/reverb/C0;': 'classes.dex', 'Lapp/smallthingz/reverb/C1;': 'classes2.dex'})
+
+    def test_missing_dex_is_not_zero_classes(self):
+        apk = self.root / 'empty.apk'
+        with zipfile.ZipFile(apk, 'w'):
+            pass
+        with self.assertRaises(ValueError):
+            audit.dex_classes(apk, 'unused')
+
+
+if __name__ == '__main__':
+    unittest.main()

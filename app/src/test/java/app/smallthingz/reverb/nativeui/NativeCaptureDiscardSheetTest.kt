@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.os.Bundle
 import android.os.Looper
 import android.view.accessibility.AccessibilityNodeInfo
@@ -13,7 +14,6 @@ import app.smallthingz.reverb.NativeConfirmationWindow
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.NativeReverbWindow
-import app.smallthingz.reverb.NativeRouteStack
 import app.smallthingz.reverb.NativeScreen
 import app.smallthingz.reverb.R
 import org.robolectric.shadow.api.Shadow

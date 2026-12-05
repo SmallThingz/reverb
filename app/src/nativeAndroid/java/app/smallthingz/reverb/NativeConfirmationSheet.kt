@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.DialogFeedbackJni
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -61,10 +62,10 @@ internal class NativeConfirmationWindow(
         if (sheet == current && dark == mountedDark && width == mountedWidth) return
         close()
         ReverbAndroidRuntime.ensureLoaded()
-        val window = createDialog(activity,
+        val window = DialogFeedbackJni.createConfirmationDialog(activity,
             if (dark) R.style.NativeConfirmationDark else R.style.NativeConfirmationLight,
             R.layout.native_confirmation_sheet, width, R.id.confirm_title, sheet.title,
-            R.id.confirm_message, sheet.message)
+            R.id.confirm_message, sheet.message) as NativeConfirmationDialog
         val surface = requireNotNull(window.findViewById<View>(R.id.confirm_surface))
         surface.background = ReverbMaterialBinding.windowEdge(surface, dark, false)
         val radius = 28f * density
@@ -81,11 +82,11 @@ internal class NativeConfirmationWindow(
                 sheet.actions.size > 1 && item.id == sheet.dismissId -> R.drawable.reverb_icon_close
                 else -> 0
             }
-            addAction(window, R.id.confirm_actions, item.label, item.enabled,
+            DialogFeedbackJni.addAction(window, R.id.confirm_actions, item.label, item.enabled,
                 destructive, icon,
                 index == sheet.actions.lastIndex, dark, density, View.OnClickListener { window.requestAction?.invoke(item.id) })
         }
-        layoutActions(window, R.id.confirm_actions, (width - 2 * (24 * density).roundToInt()).coerceAtLeast(1),
+        DialogFeedbackJni.layoutActions(window, R.id.confirm_actions, (width - 2 * (24 * density).roundToInt()).coerceAtLeast(1),
             density, activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL)
         mountedDark = dark
         mountedWidth = width
@@ -245,10 +246,4 @@ internal class NativeConfirmationWindow(
         previous?.requestCancel = null
         previous?.dismiss()
     }
-
-    private external fun createDialog(context: Context, theme: Int, layout: Int, width: Int,
-        titleId: Int, title: String, messageId: Int, message: String): NativeConfirmationDialog
-    private external fun addAction(window: ComponentDialog, hostId: Int, label: String, enabled: Boolean,
-        destructive: Boolean, icon: Int, primary: Boolean, dark: Boolean, density: Float, listener: View.OnClickListener)
-    private external fun layoutActions(window: ComponentDialog, hostId: Int, width: Int, density: Float, rtl: Boolean)
 }

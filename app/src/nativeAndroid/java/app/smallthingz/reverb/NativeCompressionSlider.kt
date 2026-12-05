@@ -17,7 +17,7 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.annotation.Keep
+import app.smallthingz.nativecomponents.reverb.NativeCompressionSliderRust
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
@@ -32,16 +32,6 @@ import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sign
-
-@Keep
-internal object NativeCompressionSliderRust {
-    init { ReverbAndroidRuntime.ensureLoaded() }
-    external fun create(): Long
-    external fun bind(handle: Long, level: Int, enabled: Boolean, width: Int, height: Int, density: Float, rtl: Boolean)
-    external fun input(handle: Long, op: Int, value: Float): Int
-    external fun draw(handle: Long, pixels: ByteBuffer, thumb: Int, active: Int, inactive: Int, activeTick: Int, grainAlpha: Int): Boolean
-    external fun close(handle: Long)
-}
 
 internal fun nativeOnboardingCompressionSlot(context: Context, kind: String): NativeOnboardingBodySlot? =
     if (kind == "compression-slider") NativeCompressionSlider(context) else null
@@ -116,7 +106,10 @@ internal class NativeCompressionSlider(context: Context) : ViewGroup(context), N
 }
 
 private class CompressionInput(context: Context) : View(context) {
-    private var handle = NativeCompressionSliderRust.create()
+    private var handle = run {
+        ReverbAndroidRuntime.ensureLoaded()
+        NativeCompressionSliderRust.create()
+    }
     val closed get() = handle == 0L
     private var owner: String? = null
     private var revision: String? = null

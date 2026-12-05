@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
+
+import app.smallthingz.nativecomponents.reverb.RendererBridge
 import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.os.Bundle
@@ -29,7 +32,7 @@ import kotlin.math.roundToInt
 import org.smallthingz.ui.NativeSurfaceMaterial
 
 internal object ReverbAndroidRuntime {
-    private val library by lazy { System.loadLibrary("reverb_ui") }
+    private val library by lazy { ReverbNativeLibraries.loadRenderer() }
 
     @JvmStatic
     fun ensureLoaded() = library
@@ -222,13 +225,13 @@ internal class NativeReverbWindow(
     private val dropdownSlots = NativeSettingsDropdownSlots(::dispatch)
     private val pinnedToolbar = NativeSettingsPinnedToolbar()
     private val libraryHeader = NativeLibraryPinnedToolbar(
-        open = { controls, backdrop, fields -> nativeOpen(controls, backdrop, fields, activity.classLoader) },
+        open = { controls, backdrop, fields -> RendererBridge.nativeOpen(this@NativeReverbWindow, controls, backdrop, fields, activity.classLoader) },
         present = { scene, header, width, height ->
-            nativePresent(scene, encodePage("library", NativePage("", header)), width, height,
+            RendererBridge.nativePresent(scene, encodePage("library", NativePage("", header)), width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                 host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, 0)
         },
-        close = ::nativeClose,
+        close = RendererBridge::nativeClose,
     )
     private val actionFocus = NativeWindowActionFocus()
     private val validatedEditors = mutableSetOf<EditText>()
@@ -315,16 +318,16 @@ internal class NativeReverbWindow(
     private fun rowTop(id: String): Int? = rowTops[id]
 
     private val selectionToolbar = NativeLibrarySelectionToolbar(
-        open = { content, backdrop, fields -> nativeOpen(content, backdrop, fields, activity.classLoader) },
+        open = { content, backdrop, fields -> RendererBridge.nativeOpen(this@NativeReverbWindow, content, backdrop, fields, activity.classLoader) },
         present = { window, toolbar, width, height ->
             val previous = drawingPreview
             drawingPreview = true
             try {
-                nativePresent(window, encodePage("library", NativePage("", toolbar)), width, height,
+                RendererBridge.nativePresent(window, encodePage("library", NativePage("", toolbar)), width, height,
                     host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                     host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, 0)
             } finally { drawingPreview = previous }
-        }, close = ::nativeClose)
+        }, close = RendererBridge::nativeClose)
 
     internal fun librarySelectionBackFrame(target: NativeLibrarySelectionBackTarget, active: Boolean, progress: Float, edge: Int) {
         checkMain()
@@ -822,7 +825,7 @@ internal class NativeReverbWindow(
         layers.addView(content)
         layers.addView(fields)
         ReverbAndroidRuntime.ensureLoaded()
-        val temporary = nativeOpen(content, layers, fields, activity.classLoader)
+        val temporary = RendererBridge.nativeOpen(this@NativeReverbWindow, content, layers, fields, activity.classLoader)
         val previewTrim = if (route == "library") NativeLibraryTrimButtons(null) else null
         val previewHeading = if (previewTrim != null) NativeLibraryTrimHeading() else null
         val previousHeading = measuringTrimHeading
@@ -839,7 +842,7 @@ internal class NativeReverbWindow(
                 compressionMeasure.height(previewContext, visual.items, width, layers.layoutDirection, dark)
             } else 0
             val compressionHeightPx = if (useLiveExpansion) compressionExpansion.previewHeight(naturalHeight) else naturalHeight
-            fun presentPreview(bytes: ByteArray?) = nativePresent(temporary, bytes, width, height,
+            fun presentPreview(bytes: ByteArray?) = RendererBridge.nativePresent(temporary, bytes, width, height,
                 host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                 host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
             var geometry = presentPreview(previewCatalog.packet(encodePage(route, visual), visual.items))
@@ -870,7 +873,7 @@ internal class NativeReverbWindow(
             }
         } finally {
             measuringTrimHeading = previousHeading
-            try { nativeClose(temporary) } finally {
+            try { RendererBridge.nativeClose(temporary) } finally {
                 drawingPreview = false
                 updating = wasUpdating
                 previewSelectors?.clear()
@@ -1007,7 +1010,7 @@ internal class NativeReverbWindow(
         layers.addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         layers.addView(inputLayer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         viewport.addView(layers, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        handle = nativeOpen(content, layers, inputLayer, activity.classLoader)
+        handle = RendererBridge.nativeOpen(this@NativeReverbWindow, content, layers, inputLayer, activity.classLoader)
         contentHost = content
         fieldsHost = inputLayer
         surface = layers
@@ -1110,16 +1113,16 @@ internal class NativeReverbWindow(
                 val context = ContextThemeWrapper(activity, theme)
                 NativeOnboardingPagerHost(context, dark = dark,
                     isCurrentMount = { !controlsSuppressed && mountedOnboardingPager() === it },
-                    open = { content, layers, fields -> nativeOpen(content, layers, fields, activity.classLoader) },
+                    open = { content, layers, fields -> RendererBridge.nativeOpen(this@NativeReverbWindow, content, layers, fields, activity.classLoader) },
                     paint = { scene, page, width, height, keys, heightForCompression ->
                         onboardingKeys = keys
-                        try { nativePresent(scene, encodePage("onboarding", page), width, height,
+                        try { RendererBridge.nativePresent(scene, encodePage("onboarding", page), width, height,
                             host.resources.displayMetrics.density, dark, host.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                             host.resources.configuration.fontScale, settingsGeometry.clearanceWidthDp,
                             settingsGeometry.tileGutterDp, heightForCompression(
                                 compressionMeasure.height(context, page.items, width, host.layoutDirection, dark)))
                         } finally { onboardingKeys = null }
-                    }, closeScene = ::nativeClose, action = ::dispatch).also {
+                    }, closeScene = RendererBridge::nativeClose, action = ::dispatch).also {
                     onboardingHost = it
                     host.addView(it, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 }
@@ -1209,7 +1212,7 @@ internal class NativeReverbWindow(
             val naturalHeight = if (slider != null)
                 compressionMeasure.height(viewport.context, placedItems, width, host.layoutDirection, dark) else 0
             val compressionHeightPx = if (animated) compressionExpansion.height(naturalHeight) else naturalHeight
-            fun presentScene(bytes: ByteArray?) = nativePresent(handle, bytes, width, height, density, dark, rtl, fontScale,
+            fun presentScene(bytes: ByteArray?) = RendererBridge.nativePresent(handle, bytes, width, height, density, dark, rtl, fontScale,
                 settingsGeometry.clearanceWidthDp, settingsGeometry.tileGutterDp, compressionHeightPx)
             var geometry = try {
                 val payload = when {
@@ -1834,7 +1837,7 @@ internal class NativeReverbWindow(
         incidentFrame = null
         blobBinding.unmount()
         if (feedbackHost === host || !started || lostSize) feedback.reset()
-        if (handle != 0L) nativeClose(handle)
+        if (handle != 0L) RendererBridge.nativeClose(handle)
         handle = 0
         // The screen can still own its range view (and raster handle) while resized to zero.
         // Leave it parentless so it cannot keep the retired viewport and all its peers alive.
@@ -1879,9 +1882,6 @@ internal class NativeReverbWindow(
         items = ArrayList()
     }
 
-    private external fun nativeOpen(host: FrameLayout, backdrop: FrameLayout, fields: FrameLayout, loader: ClassLoader): Long
-    private external fun nativePresent(handle: Long, page: ByteArray?, width: Int, height: Int, density: Float, dark: Boolean, rtl: Boolean, fontScale: Float, clearanceWidthDp: Int, tileGutterDp: Int, compressionHeightPx: Int): IntArray
-    private external fun nativeClose(handle: Long)
 
     private companion object {
         const val EDITOR_STATE = "reverb.native.window.editors"

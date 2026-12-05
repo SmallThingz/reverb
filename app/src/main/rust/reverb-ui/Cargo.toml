@@ -6,9 +6,11 @@ rust-version = "1.94"
 publish = false
 
 [lib]
+path = "../../../../../native-components/app/reverb/android/renderer/src/lib.rs"
 crate-type = ["staticlib"]
 
 [features]
+linux-jvm-host = ["native-ui/linux-jvm-host"]
 fine-seek-host-probes = []
 
 [dependencies]

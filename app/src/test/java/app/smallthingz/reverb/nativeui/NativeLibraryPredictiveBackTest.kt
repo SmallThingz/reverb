@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.app.Application
 import android.os.Bundle

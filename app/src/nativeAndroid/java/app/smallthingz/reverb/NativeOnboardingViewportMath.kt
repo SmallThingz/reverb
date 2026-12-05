@@ -6,21 +6,12 @@
  */
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.OnboardingViewport
 import kotlin.math.abs
 
-internal const val NATIVE_ONBOARDING_PAGE_COUNT = 3
-
 /** Fill pages, Start snap, no spacing/padding/reverseLayout: the released onboarding subset. */
-internal fun nativePagerCurrentPage(offsetPx: Long, pageWidthPx: Int): Int {
-    // PagerMeasure skips zero-size nonlast pages, leaving only the final page visible.
-    // This is a measured result, distinct from the engine's initial unmeasured page 0.
-    if (pageWidthPx == 0) return NATIVE_ONBOARDING_PAGE_COUNT - 1
-    val first = (offsetPx / pageWidthPx).toInt()
-    val remainder = offsetPx % pageWidthPx
-    // PagerMeasure.fastMaxBy retains the FIRST visible page on equal snap distance.
-    return (first + if (remainder * 2 > pageWidthPx) 1 else 0)
-        .coerceIn(0, NATIVE_ONBOARDING_PAGE_COUNT - 1)
-}
+internal fun nativePagerCurrentPage(offsetPx: Long, pageWidthPx: Int): Int =
+    OnboardingViewport.geometry(offsetPx, pageWidthPx).viewportPage
 
 internal fun nativePagerPositionThresholdFraction(pageWidthPx: Int, density: Float): Float =
     minOf(56f * density, pageWidthPx / 2f) / pageWidthPx.toFloat()
@@ -88,12 +79,12 @@ internal fun nativePagerFinalSnapDistance(
 internal fun nativePagerCoerceAnimationValue(value: Float, target: Float): Float =
     if (target == 0f) 0f else if (target > 0f) value.coerceAtMost(target) else value.coerceAtLeast(target)
 
-internal fun nativeOnboardingPlacedPages(width: Int, offset: Long): IntRange {
-    if (width == 0) return 2..2
-    val first = (offset / width).toInt().coerceIn(0, 2)
-    val last = ((offset + width - 1L) / width).toInt().coerceIn(first, 2)
-    return first..last
-}
+internal val Long.viewportPage get() = (this ushr 32).toInt() and 3
+internal val Long.viewportFirst get() = (this ushr 34).toInt() and 3
+internal val Long.viewportPlaced get() = viewportFirst..((this ushr 36).toInt() and 3)
+
+internal fun nativeOnboardingPlacedPages(width: Int, offset: Long): IntRange =
+    OnboardingViewport.geometry(offset, width).viewportPlaced
 
 /** Fill pages, zero beyondViewportPageCount: source lays out at most two extra items per search. */
 internal fun nativePagerBeyondBoundsIndices(

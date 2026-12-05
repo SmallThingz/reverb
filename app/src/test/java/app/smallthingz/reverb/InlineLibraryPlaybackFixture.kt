@@ -42,8 +42,8 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [RangeMathLoaderShadow::class, RangeMathRasterShadow::class,
     InlineRangeLayersShadow::class, InlineRecordingPreviewShadow::class, InlineTrimWriterShadow::class], instrumentedPackages = [
-    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.reverb.NativeLibraryRaster",
-    "app.smallthingz.reverb.RangeLayers", "app.smallthingz.reverb.TimelineAudioPreviewController",
+    "app.smallthingz.reverb.ReverbAndroidRuntime", "app.smallthingz.nativecomponents.reverb.NativeLibraryRaster",
+    "app.smallthingz.nativecomponents.reverb.RangeLayers", "app.smallthingz.reverb.TimelineAudioPreviewController",
     "app.smallthingz.reverb.RecordingTrimKt",
 ])
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -327,7 +327,7 @@ abstract class InlineLibraryPlaybackEnvironment {
 }
 
 /** A Choreographer frame may draw the physically reattached range while the page renderer is headless. */
-@Implements(className = "app.smallthingz.reverb.RangeLayers", isInAndroidSdk = false)
+@Implements(className = "app.smallthingz.nativecomponents.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
 internal class InlineRangeLayersShadow {
     @Implementation fun progress(handle: Long, coarse: FloatArray, coarseBuilt: Int, detail: FloatArray, detailBuilt: Int) {}

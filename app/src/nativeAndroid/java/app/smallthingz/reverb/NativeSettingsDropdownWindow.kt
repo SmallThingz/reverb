@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsDropdownBridge
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -336,7 +337,7 @@ internal class NativeSettingsDropdownWindow(
     private fun redraw() {
         if (retired) return
         val position = wheel.position
-        val range = mountedRows(model.keys.size, position, ceil(slot.toFloat() / row).toInt(),
+        val range = SettingsDropdownBridge.mountedRows(model.keys.size, position, ceil(slot.toFloat() / row).toInt(),
             ceil((available - slot - row).toFloat() / row).toInt())
         val mounted = (range ushr 32).toInt()..range.toInt()
         val iterator = rows.iterator()
@@ -579,9 +580,5 @@ internal class NativeSettingsDropdownWindow(
             }
         }
         terminal(this)
-    }
-
-    companion object {
-        @Keep @JvmStatic private external fun mountedRows(count: Int, position: Float, above: Int, below: Int): Long
     }
 }

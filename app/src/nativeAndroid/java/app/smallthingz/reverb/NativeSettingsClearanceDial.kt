@@ -13,6 +13,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import app.smallthingz.nativecomponents.reverb.NativeClearanceDialRust
 import androidx.annotation.Keep
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
@@ -21,22 +22,14 @@ import androidx.lifecycle.findViewTreeLifecycleOwner
 import org.smallthingz.ui.NativeSurfaceMaterial
 import kotlin.math.roundToInt
 
-@Keep
-internal object NativeClearanceDialRust {
-    init { ReverbAndroidRuntime.ensureLoaded() }
-    external fun create(min: Float, max: Float, reset: Float): Long
-    external fun bind(handle: Long, value: Float, enabled: Boolean)
-    external fun event(handle: Long, operation: Int, id: Int, x: Float, y: Float, density: Float): Long
-    external fun face(handle: Long, width: Int, height: Int, maxLabelHeight: Int, labelWidth: Int,
-                      labelHeight: Int, density: Float, out: FloatArray)
-    external fun close(handle: Long)
-}
-
 /** One native-ui ArcDial per mounted face. A preview binds colors and text with no input owner. */
 internal class NativeSettingsClearanceDial(context: Context) : FrameLayout(context), AutoCloseable {
     private val density get() = resources.displayMetrics.density
-    private var handle = NativeClearanceDialRust.create(SILENCE_MIN_CLEARANCE_DB, SILENCE_MAX_CLEARANCE_DB,
-        SILENCE_DEFAULT_CLEARANCE_DB)
+    private var handle = run {
+        ReverbAndroidRuntime.ensureLoaded()
+        NativeClearanceDialRust.create(SILENCE_MIN_CLEARANCE_DB, SILENCE_MAX_CLEARANCE_DB,
+            SILENCE_DEFAULT_CLEARANCE_DB)
+    }
     private var publish: ((Float) -> Unit)? = null
     private var current = SILENCE_DEFAULT_CLEARANCE_DB
     private var description = ""

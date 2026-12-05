@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.VisualizationFft
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
@@ -24,7 +25,6 @@ internal class AudioVisualizationAnalyzer {
     private val window = FloatArray(FFT_SIZE) { index ->
         (0.5 - 0.5 * cos(2.0 * PI * index / (FFT_SIZE - 1))).toFloat()
     }
-    private val bitReverse = IntArray(FFT_SIZE) { reverseBits(it, FFT_BITS) }
     private val cosine = FloatArray(FFT_SIZE / 2) { index ->
         cos(-2.0 * PI * index / FFT_SIZE).toFloat()
     }
@@ -207,7 +207,7 @@ internal class AudioVisualizationAnalyzer {
         val tailRms = sqrt(tailPower / (availableFrames - firstFftFrame)).toFloat()
         val aboveGate = rms > activityGate
         // Below the gate the noise-floor update uses RMS alone and every output band is zero.
-        if (aboveGate) runFft()
+        if (aboveGate) VisualizationFft.transform256(real, imaginary, cosine, sine)
         if (aboveGate && tailRms >= rms * 0.75f && hasDiffuseSpectrum(fftFrameCount, rightFilterActive, rightDominant)) {
             // One tail FFT is one observation even after a very long read.
             backgroundSeconds = minOf(0.12, backgroundSeconds + minOf(seconds, 0.02))
@@ -364,48 +364,6 @@ internal class AudioVisualizationAnalyzer {
         return 10.0.pow(aDb / 20.0).toFloat().coerceIn(MIN_A_WEIGHT_GAIN, MAX_A_WEIGHT_GAIN)
     }
 
-    private fun runFft() {
-        for (index in 0 until FFT_SIZE) {
-            val reversed = bitReverse[index]
-            if (reversed > index) {
-                val tempReal = real[index]
-                real[index] = real[reversed]
-                real[reversed] = tempReal
-                val tempImaginary = imaginary[index]
-                imaginary[index] = imaginary[reversed]
-                imaginary[reversed] = tempImaginary
-            }
-        }
-
-        var length = 2
-        while (length <= FFT_SIZE) {
-            val halfLength = length / 2
-            val twiddleStep = FFT_SIZE / length
-            var blockStart = 0
-            while (blockStart < FFT_SIZE) {
-                for (j in 0 until halfLength) {
-                    val twiddleIndex = j * twiddleStep
-                    val wr = cosine[twiddleIndex]
-                    val wi = sine[twiddleIndex]
-                    val evenIndex = blockStart + j
-                    val oddIndex = evenIndex + halfLength
-                    val oddReal = real[oddIndex]
-                    val oddImaginary = imaginary[oddIndex]
-                    val tr = wr * oddReal - wi * oddImaginary
-                    val ti = wr * oddImaginary + wi * oddReal
-                    val evenReal = real[evenIndex]
-                    val evenImaginary = imaginary[evenIndex]
-                    real[evenIndex] = evenReal + tr
-                    imaginary[evenIndex] = evenImaginary + ti
-                    real[oddIndex] = evenReal - tr
-                    imaginary[oddIndex] = evenImaginary - ti
-                }
-                blockStart += length
-            }
-            length *= 2
-        }
-    }
-
     private fun readSample(
         array: ByteArray,
         index: Int,
@@ -442,7 +400,6 @@ internal class AudioVisualizationAnalyzer {
         // renderer instead of producing sixteen bins only to max-pool adjacent pairs on main.
         const val OUTPUT_BINS = 8
         private const val FFT_SIZE = 256
-        private const val FFT_BITS = 8
         // Phone microphone capture can legitimately sit around 5e-4 RMS for normal room audio.
         // Reactivity is expressed in dB above that adaptive floor, matching perceived loudness
         // much better than linear PCM amplitude. Frequency deformation gets A-weighted as well.
@@ -458,15 +415,5 @@ internal class AudioVisualizationAnalyzer {
         private const val INITIAL_NOISE_FLOOR = 0.00055f
         private const val MAX_NOISE_FLOOR = 0.02f
         private val NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
-
-        private fun reverseBits(value: Int, bitCount: Int): Int {
-            var input = value
-            var output = 0
-            repeat(bitCount) {
-                output = (output shl 1) or (input and 1)
-                input = input ushr 1
-            }
-            return output
-        }
     }
 }

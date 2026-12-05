@@ -65,7 +65,6 @@ CONTROL_SOURCES = {
     CLEARANCE_DIAL: ('NativeSettingsClearanceDial.kt', 'clearance_dial.rs'),
     COMPRESSION_SLIDER: ('NativeCompressionSlider.kt', 'compression_slider.rs'),
 }
-CONTROL_PREFIXES = {'Java_' + owner[1:-1].replace('/', '_') + '_': owner for owner in CONTROL_SOURCES}
 FINE_SEEK = APP + 'NativeFineSeekRust;'
 HOST_PROBES = {APP + 'NativeFineSeekProbe;', APP + 'NativeFineSeekPhaseProbe;'}
 HOST_PROBE_EXPORT = re.compile(r'Java_app_smallthingz_reverb_NativeFineSeek(?:'
@@ -170,9 +169,62 @@ SURFACE_JNI_PREFIX = 'Java_org_smallthingz_ui_NativeSurfaceMaterial_'
 BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 
 
+SUPPLIER = 'Lapp/smallthingz/nativecomponents/reverb/'
+SUPPLIER_ROOT = Path('native-components/app/reverb/android')
+RENDERER_SRC = SUPPLIER_ROOT / 'renderer/src'
+RENDERER = SUPPLIER + 'RendererBridge;'
+CURRENT_METHODS = WINDOW_METHODS | {'nativeOpen': '(Ljava/lang/Object;' + WINDOW_METHODS['nativeOpen'][1:]}
+CURRENT_EXPORTS = EXPORTED.copy()
+del CURRENT_EXPORTS[WINDOW]
+CURRENT_EXPORTS[RENDERER] = CURRENT_METHODS
+MIGRATED = {WINDOW: 'RendererBridge', ABOUT: 'DialogFeedbackJni', ANCHORED_MENU: 'DialogFeedbackJni',
+            APP + 'NativeConfirmationWindow;': 'DialogFeedbackJni', APP + 'NativeFeedbackOverlay;': 'DialogFeedbackJni',
+            APP + 'BootResumeContentView;': 'BootStatusBridge', BLOB: 'NativeMeasuredBlobRust',
+            FINE_SEEK: 'NativeFineSeekRust', CLEARANCE_DIAL: 'NativeClearanceDialRust',
+            COMPRESSION_SLIDER: 'NativeCompressionSliderRust', RANGE: 'RangeLayers', MOVE: 'NoReplaceMoveJni',
+            APP + 'NativeLibraryRaster;': 'NativeLibraryRaster', SWITCH: 'ReverbSwitchNative',
+            TYPOGRAPHY: 'TypographyJni', MATERIAL: 'MaterialEdgeJni', DROPDOWN: 'SettingsDropdownBridge', DURATION_WHEEL: 'HomeDurationBridge'}
+MIGRATED = {old: SUPPLIER + name + ';' for old, name in MIGRATED.items()}
+for old, new in MIGRATED.items():
+    if old == WINDOW:
+        continue
+    methods = CURRENT_EXPORTS.pop(old)
+    if old == ABOUT:
+        methods = {'createAboutDialog': '(' + CLICK + methods['createDialog'][1:]}
+    elif old == APP + 'NativeConfirmationWindow;':
+        methods = methods.copy()
+        methods['createConfirmationDialog'] = methods.pop('createDialog').split(')')[0] + ')' + DIALOG
+    elif old == APP + 'NativeFeedbackOverlay;':
+        methods = {'mountFeedback': methods['mount']}
+    elif old == APP + 'BootResumeContentView;':
+        methods = {'render': '(' + VIEW + methods['render'][1:]}
+    elif old == SWITCH:
+        methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J'}
+    CURRENT_EXPORTS.setdefault(new, {}).update(methods)
+ROUTE_STACK = SUPPLIER + 'NativeRouteStack;'
+ROUTE_FIELDS = {'entries': '[B', 'depth': 'I', 'current': STRING, 'NAMES': '[' + STRING}
+FILE_EXPORTS = {
+    SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
+    SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
+    SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
+    SUPPLIER + 'OnboardingViewport;': {'geometry': '(JI)J', 'requestedPosition': '(IFII)F'},
+    ROUTE_STACK: {'restore': '(ZLjava/util/List;)V', 'snapshot': '()Ljava/util/ArrayList;',
+                  'navigate': '(' + STRING + ')Z', 'openSavedRecordingLibrary': '()Z', 'back': '()Z'},
+    SUPPLIER + 'ShuttlePcmJni;': {'createScratchNative': '([FLjava/lang/Runnable;)J',
+                                  'releaseScratchNative': '(J)V',
+                                  'filterWithScratchNative': '(J[BIIIZIIDLjava/lang/Runnable;)[F'},
+    MIGRATED[MOVE]: CURRENT_EXPORTS[MIGRATED[MOVE]],
+}
+CURRENT_EXPORTS.update(FILE_EXPORTS)
+SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+DEX_OWNERS.update(CURRENT_EXPORTS)
+CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)}
+
+
 def contract_tables(contract):
     if contract == 'current':
-        return EXPORTED, MANAGED
+        return CURRENT_EXPORTS, MANAGED
     exported = EXPORTED.copy()
     for owner in CONTROL_SOURCES:
         del exported[owner]
@@ -337,8 +389,12 @@ def check_rust_signatures(rust, owner, expected, method_pattern=r'\w+'):
     for name, params, result in entry.findall(rust):
         args = [re.sub(r"<'\w+>", '', param.split(':', 1)[-1].strip())
                 for param in params.split(',') if param.strip()]
-        require(args[:2] == ['EnvUnowned', 'JObject'], f'wrong Rust instance receiver for {owner}.{name}')
+        require(args[:2] == ['EnvUnowned', 'JClass' if owner in SUPPLIER_STATIC else 'JObject'], f'wrong Rust JNI receiver for {owner}.{name}')
         require(name not in descriptors, f'duplicate Rust export {owner}.{name}')
+        if owner == RENDERER and name == 'nativeOpen':
+            require(args[2:] == ['JObject'] * 4 + ['JClassLoader'], 'incompatible Rust nativeOpen arguments')
+            descriptors[name] = CURRENT_METHODS[name].split(')')[0] + ')' + types.get(result, '?')
+            continue
         descriptors[name] = '(' + ''.join(types.get(arg, '?') for arg in args[2:]) + ')' + types.get(result, '?')
     require(descriptors == expected, f'incompatible Rust signatures for {owner}: {descriptors}')
 
@@ -347,15 +403,58 @@ def check_control_sources(inputs):
     for owner, (kt, rs) in CONTROL_SOURCES.items():
         paths = [path for path in inputs if path.name == kt]
         require(len(paths) == 1, f'expected one selected {kt}')
-        managed = paths[0].read_text()
-        name = owner[1:-1].split('/')[-1]
-        require(declared_package(managed) == PACKAGE and
-                re.search(r'@Keep\s+(?:(?:internal|public)\s+)?object\s+' + name + r'\b', managed),
-                f'missing kept instance owner {owner}')
         native = next((p for p in paths[0].parents if p.name == 'nativeAndroid'), None)
         require(native, f'{kt} outside nativeAndroid sources')
-        rust = native.parent / 'main/rust/reverb-ui/src' / rs
-        check_rust_signatures(rust.read_text(), owner, EXPORTED[owner])
+        rust = native.parents[2] / RENDERER_SRC / rs
+        check_rust_signatures(rust.read_text(), MIGRATED[owner], EXPORTED[owner])
+
+
+def check_route_lookups(source):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    actual = set(re.findall(r'\bJ\(\s*(Get(?:Static)?FieldID)\s*,\s*cls\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', source))
+    expected = {('GetStaticFieldID' if name == 'NAMES' else 'GetFieldID', name, sig)
+                for name, sig in ROUTE_FIELDS.items()}
+    require(actual == expected, f'incompatible route field lookups: missing {expected - actual}, extra {actual - expected}')
+
+
+def check_window_owner(source):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    owners = re.findall(r'\bRendererBridge\.nativeOpen\s*\(\s*([^,]+),', source)
+    require(owners and all(arg.strip() == 'this@NativeReverbWindow' for arg in owners),
+            'nativeOpen must receive the callback window')
+    for name in MANAGED[WINDOW]:
+        require(re.search(r'@(?:androidx\.annotation\.)?Keep\s+private\s+fun\s+' + name + r'\s*\(', source),
+                f'missing kept window callback {name}')
+
+
+def check_supplier_source(source, owner):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    name = owner[1:-1].rsplit('/', 1)[1]
+    require(declared_package(source) == SUPPLIER[1:-1].replace('/', '.') and
+            re.search(r'\bpublic\s+final\s+class\s+' + name + r'\b', source), f'wrong supplier class {owner}')
+    imports = {path.rsplit('.', 1)[1]: path.replace('.', '/') for path in
+               re.findall(r'\bimport\s+([\w.]+);', source)}
+    primitives = dict(zip('byte int long float double boolean void'.split(), 'BIJFDZV'))
+
+    def descriptor(t):
+        t = re.sub(r'<[\w.]+>', '', t)  # Erased collection element type.
+        if t.endswith('[]'):
+            return '[' + descriptor(t[:-2])
+        first, *nested = t.split('.')
+        path = imports.get(first, 'java/lang/' + first)
+        return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
+
+    declarations = re.findall(r'\b(public|private)\s+(static\s+)?native\s+(?:@Nullable\s+)?([\w.\[\]<>]+)\s+'
+                              r'(\w+)\s*\(([^()]*)\)\s*;', source)
+    methods = {}
+    for access, static, result, method, args in declarations:
+        require(access == ('private' if (owner, method) == (ROUTE_STACK, 'restore') else 'public'),
+                f'wrong native visibility {owner}.{method}')
+        require(bool(static) == (owner in SUPPLIER_STATIC) and method not in methods,
+                f'wrong receiver or overload {owner}.{method}')
+        methods[method] = '(' + ''.join(descriptor(arg.split()[0]) for arg in args.split(',') if arg.strip()) + ')' + descriptor(result)
+    require(len(declarations) == len(re.findall(r'\bnative\b', source)) and methods == CURRENT_EXPORTS[owner],
+            f'incompatible Java native declarations {owner}: {methods}')
 
 
 def check_sources(receipts, variant='release', contract='current'):
@@ -376,16 +475,26 @@ def check_sources(receipts, variant='release', contract='current'):
                 style = window.with_name('NativeCaptureControlStyle.kt')
                 require(style in inputs, 'missing selected capture control packet producer')
                 app_src = next(parent for parent in window.parents if parent.name == 'nativeAndroid').parent
-                renderer = (app_src / 'main/rust/reverb-ui/src/window.rs').read_text()
+                rust_src = (app_src.parents[1] / RENDERER_SRC if contract == 'current'
+                            else app_src / 'main/rust/reverb-ui/src')
+                renderer = (rust_src / 'window.rs').read_text()
                 window_source = window.read_text()
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    check_window_owner(window_source)
+                    check_route_lookups((app_src.parents[1] / SUPPLIER_ROOT / 'route_policy.c').read_text())
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
                     check_settings_lookups(renderer)
-                    bridge = (app_src / 'main/rust/reverb-ui/src/lib.rs').read_text()
-                    check_rust_signatures(bridge, WINDOW, {'nativePresent': WINDOW_METHODS['nativePresent']}, 'nativePresent')
+                    bridge = (rust_src / 'lib.rs').read_text()
+                    check_rust_signatures(bridge, RENDERER, CURRENT_METHODS)
+        if suffix == 'JavaWithJavac' and contract == 'current':
+            selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            for owner in SUPPLIER_OWNERS:
+                bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')
+                require(bridge in selected, f'missing selected supplier {bridge.name}')
+                check_supplier_source(bridge.read_text(), owner)
         count, compiler_archives = check_compile_inputs(receipt, task)
         sources += count
         artifacts.update(compiler_archives)
@@ -444,8 +553,8 @@ def class_blocks(lines):
                 yield descriptor, ''.join(body)
             descriptor = header[1]
             body = []
-        elif descriptor in DEX_OWNERS or ('invoke-' in line and
-                                          any(owner in line for owner in (WINDOW, FINE_SEEK, *CONTROL_SOURCES))):
+        elif descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
@@ -461,34 +570,54 @@ def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
-    virtual_calls = set()
-    virtual_owners = (FINE_SEEK, *CONTROL_SOURCES)
+    control_calls = set()
+    control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
+    retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
+    retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER}) | retired.keys() if contract == 'current' else control_owners
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
-                              + '|'.join(map(re.escape, virtual_owners)) + r')\.([^:]+):([^\s]+)')
-    call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ' + re.escape(WINDOW) + r'\.([^:]+):([^\s]+)')
+                              + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
+    call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
+                      + '|'.join(map(re.escape, (WINDOW, RENDERER))) + r')\.([^:]+):([^\s]+)')
     for descriptor, body in blocks:
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
-            require(descriptor not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
-            if descriptor == FINE_SEEK:
+            require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            if descriptor in (FINE_SEEK, MIGRATED[FINE_SEEK]):
                 probe = re.search(r"name\s*: '(geometry|sampleHorizontal)'", body)
                 require(not probe, f'host-only probe in Android DEX: {probe[1] if probe else ""}')
+        if contract == 'current' and (descriptor in MIGRATED or descriptor.startswith(SUPPLIER) and descriptor not in SUPPLIER_OWNERS):
+            stale = re.search(r"name\s*: '([^']+)'\s+type\s*: '[^']+'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b", body)
+            require(not stale, f'obsolete native DEX provider {descriptor}.{stale[1] if stale else ""}')
         classes[descriptor] = body if descriptor in DEX_OWNERS else ''
-        for opcode, name, sig in call.findall(body):
-            if contract == 'current' and name == 'nativePresent':
-                require(opcode in ('direct', 'virtual') and sig == exported[WINDOW][name],
-                        f'incompatible nativePresent invocation in {descriptor}: {opcode} {sig}')
-            window_calls.add((name, sig))
+        for opcode, owner, name, sig in call.findall(body):
+            if contract != 'current' and owner != WINDOW:
+                continue
+            if contract == 'current' and name in CURRENT_METHODS:
+                require(owner == RENDERER and opcode == 'static' and sig == CURRENT_METHODS[name],
+                        f'incompatible {name} invocation in {descriptor}: {opcode} {sig}')
+            window_calls.add((owner, name, sig))
         for opcode, owner, name, sig in control_call.findall(body):
-            if contract == 'current' and owner in CONTROL_SOURCES and name in exported[owner]:
-                require(opcode == 'virtual' and sig == exported[owner][name],
-                        f'incompatible instance invocation of {owner}.{name} in {descriptor}: {opcode} {sig}')
-            if opcode == 'virtual':
-                virtual_calls.add((owner, name, sig))
-    require(any(name == '<init>' for name, _ in window_calls), 'missing invocation of native window constructor')
-    for name, signature in exported[WINDOW].items():
-        require((name, signature) in window_calls, f'missing invocation of {WINDOW}.{name}')
+            if contract == 'current' and owner in retired:
+                require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
+                continue
+            if contract == 'current' and owner == ROUTE_STACK:
+                require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
+            if contract == 'current' and name in exported[owner]:
+                if (owner, name) == (ROUTE_STACK, 'restore'):
+                    require(descriptor == owner, 'private route transition invoked by external caller')
+                expected_opcode = 'static' if owner in SUPPLIER_STATIC else 'virtual'
+                if (owner, name) == (ROUTE_STACK, 'restore'):
+                    expected_opcode = 'direct'
+                require(opcode == expected_opcode and sig == exported[owner][name],
+                        f'incompatible control invocation of {owner}.{name} in {descriptor}: {opcode} {sig}')
+            if owner in control_owners and opcode == ('static' if contract == 'current' else 'virtual'):
+                control_calls.add((owner, name, sig))
+    require(any(owner == WINDOW and name == '<init>' for owner, name, _ in window_calls), 'missing invocation of native window constructor')
+    window_bridge = RENDERER if contract == 'current' else WINDOW
+    for name, signature in exported[window_bridge].items():
+        require((window_bridge, name, signature) in window_calls, f'missing invocation of {window_bridge}.{name}')
     require(APP + 'MainActivity;' in classes, 'missing MainActivity DEX definition')
     registered = {owner: {name: sig} for owner, (_, name, sig) in BRIDGES.items()}
     for table, native in ((exported, True), (managed, False), (registered, True)):
@@ -505,13 +634,30 @@ def check_dex(blocks, contract='current'):
                 if owner == ANCHORED_MENU:
                     require('PRIVATE' in flags and 'FINAL' in flags,
                             f'{owner} missing private final instance native {name}{sig}')
-                static = (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
+                if owner in SUPPLIER_OWNERS:
+                    access = 'PRIVATE' if (owner, name) == (ROUTE_STACK, 'restore') else 'PUBLIC'
+                    require(set(flags) & {'PUBLIC', 'PRIVATE', 'PROTECTED'} == {access},
+                            f'{owner} missing {access.lower()} native {name}{sig}')
+                static = owner in SUPPLIER_STATIC or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
 
-    for owner in virtual_owners:
+    if contract == 'current':
+        route = classes[ROUTE_STACK]
+        ctor = method_code(route, ROUTE_STACK, '<init>', '(ZLjava/util/List;)V')
+        require(any(op == 'direct' and target == ROUTE_STACK and name == 'restore' and sig == exported[ROUTE_STACK][name]
+                    for op, target, name, sig in control_call.findall(ctor)), 'missing private route restore invocation in constructor')
+        for name, sig in ROUTE_FIELDS.items():
+            static = name == 'NAMES'
+            section = re.search(r'^  ' + ('Static' if static else 'Instance') + r' fields\s*-\s*\n(.*?)(?=^  \S|\Z)', route, re.M | re.S)
+            header = (r"name\s*: '" + name + r"'\s+type\s*: '" + re.escape(sig)
+                      + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)")
+            flags = re.findall(header, section[1]) if section else []
+            expected = {'PRIVATE', 'STATIC', 'FINAL'} if static else {'PRIVATE'}
+            require(len(flags) == 1 and set(flags[0].split()) == expected, f'wrong JNI route field {name}:{sig}')
+    for owner in control_owners:
         for name, sig in exported.get(owner, {}).items():
-            require((owner, name, sig) in virtual_calls, f'missing instance invocation of {owner}.{name}{sig}')
+            require((owner, name, sig) in control_calls, f'missing control invocation of {owner}.{name}{sig}')
 
     # ART resolves a short exported JNI name before the overload-qualified name.
     # A second native declaration with that name could call the same C function
@@ -522,7 +668,7 @@ def check_dex(blocks, contract='current'):
         counts = Counter(name for name, flags in native_header.findall(classes[owner]) if 'NATIVE' in flags.split())
         for name in methods:
             require(counts[name] == 1, f'ambiguous JNI export for {owner}.{name}')
-        if owner in CONTROL_SOURCES:
+        if owner in CONTROL_SOURCES or owner in SUPPLIER_OWNERS:
             require(counts.keys() == methods.keys(), f'unexpected native methods on {owner}: {counts.keys() - methods.keys()}')
     require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
             'confirmation cancel override must extend ComponentDialog')
@@ -552,10 +698,11 @@ def check_dex(blocks, contract='current'):
 
 def library_owners(library, contract):
     exported, _ = contract_tables(contract)
+    moves = FILE_EXPORTS.keys() if contract == 'current' else {MOVE}
     if library == RENDERER_LIB:
-        return exported.keys() - {MOVE, SURFACE}
+        return exported.keys() - moves - {SURFACE}
     if library == MOVE_LIB:
-        return {MOVE}
+        return moves
     require(library == SURFACE_LIB and SURFACE in exported, f'unexpected JNI library {library}')
     return {SURFACE}
 
@@ -581,6 +728,9 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         for name in methods:
             symbol = 'Java_' + owner[1:-1].replace('/', '_') + '_' + name
             require(symbol in defined, f'{abi}: missing JNI export {symbol}')
+    if contract == 'current' and library == MOVE_LIB:
+        for literal in ROUTE_FIELDS.keys() | set(ROUTE_FIELDS.values()):
+            require(literal.encode() + b'\0' in data, f'{abi}: missing route field lookup {literal}')
     if library == SURFACE_LIB:
         required = {'Java_org_smallthingz_ui_NativeSurfaceMaterial_' + name for name in exported[SURFACE]}
         extra = {symbol for symbol in defined if symbol.startswith('Java_')} - required
@@ -592,10 +742,14 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
 
 def check_surface_linkage(abi, reports, contract='current'):
     """Inspect the dynamic linker namespace across every packaged library for one ABI."""
+    providers = {'Java_' + owner[1:-1].replace('/', '_') + '_' + method:
+                 MOVE_LIB if owner in FILE_EXPORTS else RENDERER_LIB
+                 for owner in SUPPLIER_OWNERS for method in CURRENT_EXPORTS[owner]}
     functions = SURFACE_C_API
     jni = {SURFACE_JNI_PREFIX + name for name in EXPORTED[SURFACE]}
     # readelf --wide --dyn-syms: index, value, size, type, binding, visibility, section, name.
     row = re.compile(r'^[ \t]*\d+:[ \t]+\S+[ \t]+\S+[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)', re.M)
+    seen_providers = set()
     edges = {}
     aliases = {lib: lib for lib in reports}
     for lib, report in reports.items():
@@ -615,10 +769,14 @@ def check_surface_linkage(abi, reports, contract='current'):
             base = symbol.partition('@')[0]
             if contract == 'current':
                 require(not HOST_PROBE_EXPORT.fullmatch(base), f'{origin}: host-only JNI symbol {symbol}')
-                for prefix, owner in CONTROL_PREFIXES.items():
-                    if section != 'UND' and base.startswith(prefix):
-                        require(lib == RENDERER_LIB and base == symbol and base.removeprefix(prefix) in EXPORTED[owner],
+                if section != 'UND':
+                    require(not base.startswith('Java_app_smallthingz_reverb_'), f'{origin}: obsolete JNI provider {symbol}')
+                    if base.startswith('Java_app_smallthingz_nativecomponents_reverb_'):
+                        require(symbol in providers and providers[symbol] == lib and kind == 'FUNC'
+                                and binding == 'GLOBAL' and visibility == 'DEFAULT' and section.isdecimal(),
                                 f'{origin}: unexpected JNI definition {symbol}')
+                        require(symbol not in seen_providers, f'{origin}: duplicate definition {symbol}')
+                        seen_providers.add(symbol)
             if not (base.startswith('stui_') or base.startswith(SURFACE_JNI_PREFIX)):
                 continue
             if section == 'UND':

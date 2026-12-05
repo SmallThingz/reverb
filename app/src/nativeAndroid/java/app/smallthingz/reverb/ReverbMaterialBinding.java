@@ -10,6 +10,7 @@ import android.graphics.drawable.Drawable;
 import java.lang.ref.WeakReference;
 import android.graphics.drawable.LayerDrawable;
 import android.view.View;
+import app.smallthingz.nativecomponents.reverb.MaterialEdgeJni;
 
 /** The recipe belongs to its installed drawable. Replacing the background retires both. */
 final class ReverbMaterialBinding extends LayerDrawable {
@@ -37,10 +38,8 @@ final class ReverbMaterialBinding extends LayerDrawable {
     /** Caller owns this drawable until stop/detach. Request on the UI thread. */
     static Drawable windowEdge(View contextHost, boolean dark, boolean status) {
         ReverbAndroidRuntime.ensureLoaded();
-        return nativeWindowEdge(contextHost, dark, status, contextHost.getResources().getDisplayMetrics().density);
+        return MaterialEdgeJni.nativeWindowEdge(contextHost, dark, status, contextHost.getResources().getDisplayMetrics().density);
     }
-
-    private static native Drawable nativeWindowEdge(View host, boolean dark, boolean status, float density);
 
     static Drawable grainLayer(Bitmap bitmap, int alpha, int x, int y) {
         boolean share = x == 0 && y == 0 && bitmap == cachedGrain();
