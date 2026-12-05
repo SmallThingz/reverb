@@ -13,7 +13,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith

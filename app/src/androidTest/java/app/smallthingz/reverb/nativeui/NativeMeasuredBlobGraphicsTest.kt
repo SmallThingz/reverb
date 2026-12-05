@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas

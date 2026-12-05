@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
+
 import android.os.SystemClock
 import android.provider.Settings
 import android.app.Application

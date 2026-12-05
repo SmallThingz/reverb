@@ -12,7 +12,7 @@ import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.ReverbService.BufferSlot.ONE_SHOT
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import java.lang.reflect.Modifier
 import java.time.Duration
 import org.junit.Assert.*

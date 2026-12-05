@@ -6,7 +6,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import android.widget.ScrollView
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith

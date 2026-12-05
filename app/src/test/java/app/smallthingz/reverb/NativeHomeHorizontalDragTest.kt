@@ -4,7 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.view.MotionEvent
 import android.view.ViewConfiguration
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith

@@ -10,7 +10,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import java.io.Closeable
 
 private fun ReverbService.BufferSlot.motionSlot() = when (this) {

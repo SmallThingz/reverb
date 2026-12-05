@@ -179,6 +179,9 @@ def other_classes():
         gate.VIS_ANALYZE, 'PUBLIC FINAL', [('static/range', gate.VIS_FFT, 'spectrum256', gate.VIS_SPECTRUM)])))
     blocks.append(dex_class(gate.APP + 'PcmNormalizer;', call(gate.SUPPLIER + 'ExportPcmTile;', 'convert',
                                                                '([BIIZII[BIII)V').replace('invoke-direct', 'invoke-static/range')))
+    blob = gate.MIGRATED[gate.BLOB]
+    blocks.append(dex_class('Lfixture/BlobCalls;', ''.join(call(blob, name, sig).replace('invoke-direct', 'invoke-static')
+                  for name, sig in (('shape', '(FZZF[F[F)V'), ('baseRadius', '(FZZF)F')))))
     native = gate.MIGRATED[gate.SWITCH]
     feedback = gate.MIGRATED[gate.ABOUT]
     blocks.append(dex_class('Lfixture/Footer;', ''.join(call(feedback, m, gate.CURRENT_EXPORTS[feedback][m])
@@ -1499,7 +1502,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;|obsolete app confirmation owner|obsolete app clearance owner|obsolete app measured blob View'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1827,6 +1830,18 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
             self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
 
+    def test_measured_blob_profile_and_live_calls(self):
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            self.assertNotIn('baseRadius', gate.contract_tables(profile)[0][gate.BLOB])
+        good = dict(fixture_blocks(listener()))
+        stale = dex_class('Lother/RetiredBlob;', call(gate.BLOB, '<init>', '(Landroid/content/Context;)V'))
+        with self.assertRaisesRegex(ValueError, 'obsolete app measured blob invocation'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
+        for name in ('shape', 'baseRadius'):
+            caller = 'Lfixture/BlobCalls;'
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing measured blob JNI invocation'):
+                gate.check_dex((good | {caller: good[caller].replace('.' + name + ':', '.unused:')}).items())
+
     def test_current_switch_port(self):
         root = Path(gate.__file__).resolve().parents[1]
         factory = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
@@ -2093,6 +2108,19 @@ class PackageBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'differs from the trusted native build'):
             gate.check_reference(candidate, self.root, abi)
 
+    def test_measured_blob_selected_origins(self):
+        self.receipts()
+        receipt = self.root / 'executed-compileReleaseKotlin.json'
+        inputs = {Path(p) for p in json.loads(receipt.read_text())['inputFiles']}
+        window, = (p for p in inputs if p.name == 'NativeReverbWindow.kt')
+        root = Path(gate.__file__).resolve().parents[1]
+        gate.check_blob_sources(inputs, root, window)
+        for name in ('NativeMeasuredBlob.kt', 'NativeBlobBinding.kt'):
+            selected, = (p for p in inputs if p.name == name)
+            for wrong in (inputs - {selected}, inputs | {window.parent / 'nativeui' / name}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                    gate.check_blob_sources(wrong, root, window)
+
     def receipts(self):
         owner = self.root / 'NewRunnerBasedControl.kt'
         owner.write_text('package app.smallthingz.reverb\n// smallthingz.ui.Legacy')
@@ -2101,9 +2129,9 @@ class PackageBoundaryTest(unittest.TestCase):
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
-        controls.append(str(directory / 'ReverbWindowBootstrap.kt'))
+        controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt'))
+        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'NativeLibraryScreen.kt',
                                                        'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',

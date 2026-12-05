@@ -17,7 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.nativeui.CatalogApplicationShadow
-import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule

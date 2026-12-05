@@ -23,7 +23,7 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
         activity.setContentView(root)
         root.layout(10, 20, 1010, 2020)
         blob.mount(root, NativeItem("home.capture.one", "Capture"), 200, 300, 800, 900, false) { _, _ -> }
-        val view = root.getChildAt(0) as app.smallthingz.reverb.nativeui.NativeMeasuredBlob
+        val view = root.getChildAt(0) as app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
         view.layout(200, 300, 800, 900)
 
         fun checkRadius(compact: Boolean, enabled: Boolean, activityLevel: Float, fraction: Float) {

@@ -212,6 +212,8 @@ for old, new in MIGRATED.items():
         methods = {'mountFeedback': methods['mount']}
     elif old == APP + 'BootResumeContentView;':
         methods = {'render': '(' + VIEW + methods['render'][1:]}
+    elif old == BLOB:
+        methods = methods | {'baseRadius': '(FZZF)F'}
     elif old == TYPOGRAPHY:
         methods = methods | {'resolve': '(ILjava/lang/String;FFI[I)I'}
     elif old == RANGE:
@@ -676,6 +678,26 @@ def check_display_sources(view, library, home):
             'draw-time range bind')
 
 
+def check_blob_sources(inputs, root, window):
+    view = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeMeasuredBlob.kt')
+    binding = window.with_name('NativeBlobBinding.kt')
+    for path in (binding, view):
+        require({p for p in inputs if p.name in (path.name, path.stem + '.java')} == {path}, f'missing or shadowed selected {path.name}')
+
+    def code(path):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', path.read_text()))
+
+    host, face = code(binding), code(view)
+    require(declared_package(view.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            'classNativeMeasuredBlob(context:Context):View(context)' in face and
+            'importapp.smallthingz.nativecomponents.reverb.NativeMeasuredBlob' in host and
+            'valtarget=view?:NativeMeasuredBlob(activity).also{' in host and 'layer.addView(it,0)' in host and
+            'valradius=blob.measuredBaseRadius()' in host, 'missing measured blob View mount or radius consumer')
+    require('returnNativeMeasuredBlobRust.baseRadius(size.toFloat(),compact,visuallyEnabled,activity)' in face and
+            'NativeMeasuredBlobRust.shape(size.toFloat(),compact,visuallyEnabled,activity,bins,points)' in face,
+            'missing measured blob radius/contour calls')
+
+
 def check_confirmation_sources(inputs, root, window):
     directory = window.parent
     modal = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeConfirmationWindow.kt')
@@ -924,6 +946,8 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    check_blob_sources(inputs, app_src.parents[1], window)
+                    check_rust_signatures((rust_src / 'blob.rs').read_text(), MIGRATED[BLOB], CURRENT_EXPORTS[MIGRATED[BLOB]])
                     check_confirmation_sources(inputs, app_src.parents[1], window)
                     check_parcel_selection(inputs, app_src.parents[1], kotlin=True)
                     access = app_src.parents[1] / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'AndroidAccessSettings.kt')
@@ -1008,6 +1032,9 @@ def check_sources(receipts, variant='release', contract='current'):
                                           CURRENT_EXPORTS[DETAIL_REVEAL])
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
+            blob_bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (MIGRATED[BLOB][1:-1] + '.java')
+            require({p for p in selected if p.name == blob_bridge.name} == {blob_bridge},
+                    'missing or shadowed selected NativeMeasuredBlobRust.java')
             check_parcel_selection(selected, app_src.parents[1], kotlin=False)
             port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
             require({facade, port} <= selected, 'missing selected timestamp facade/port')
@@ -1125,7 +1152,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1331,6 +1358,7 @@ def check_dex(blocks, contract='current'):
     window_calls = set()
     plate_curve_calls = set()
     catalog_calls = set()
+    blob_calls = set()
     switch_calls = set()
     footer_calls = set()
     pcm_caller = False
@@ -1340,7 +1368,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {BLOB, MATERIAL, SWITCH, SETTINGS_DIAL, OLD_ICONS, SETTINGS_STORAGE, *LEGACY_CONFIRM, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1350,6 +1378,7 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
+            require(descriptor != BLOB, 'obsolete app measured blob View')
             require(descriptor not in LEGACY_CONFIRM,
                     f'obsolete app confirmation owner {descriptor}')
             require(descriptor not in (OLD_ICONS, SETTINGS_STORAGE), f'obsolete button owner {descriptor}')
@@ -1393,6 +1422,7 @@ def check_dex(blocks, contract='current'):
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
             if contract == 'current':
+                require(owner != BLOB, f'obsolete app measured blob invocation {owner}.{name}')
                 require(owner not in LEGACY_CONFIRM, f'obsolete app confirmation invocation {owner}.{name}')
                 require((owner, name) != (MIGRATED[ABOUT], 'createConfirmationDialog'),
                         'obsolete createConfirmationDialog invocation')
@@ -1414,6 +1444,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
+                if owner == MIGRATED[BLOB] and descriptor != owner:
+                    blob_calls.add(name)  # Caller may be renamed/inlined.
                 if owner == MIGRATED[ABOUT] and name in ('addAction', 'layoutActions'):
                     footer_calls.add(name)
                 if owner == MIGRATED[SWITCH] and name in ('advance', 'bindActive'):
@@ -1434,6 +1466,7 @@ def check_dex(blocks, contract='current'):
                 control_calls.add((owner, name, sig))
     require(any(owner == WINDOW and name == '<init>' for owner, name, _ in window_calls), 'missing invocation of native window constructor')
     if contract == 'current':
+        require(blob_calls == {'shape', 'baseRadius'}, 'missing measured blob JNI invocation')
         require(footer_calls == {'addAction', 'layoutActions'}, 'missing confirmation footer invocation')
         require(switch_calls == {'advance', 'bindActive'}, 'missing switch motion invocation')
         require(catalog_calls == CURRENT_EXPORTS[LIBRARY_WINDOW].keys(), 'unused Library window JNI method')
