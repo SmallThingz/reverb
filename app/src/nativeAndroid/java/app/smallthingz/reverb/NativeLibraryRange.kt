@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.os.SystemClock
+import app.smallthingz.nativecomponents.reverb.TrimGeometry
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +42,9 @@ internal class NativeLibraryRange(
         private set
     override var touchedPosition = false
         private set
+    private var previewStarting = false
+    override val readoutPreparing: Boolean get() = if (trimming) previewStarting else
+        service.matches(row) && recordingPlaybackPhase(service.playing, service.wantsPlayback) == RecordingPlaybackPhase.PREPARING
     private var generation = 0L
     private val previewIdentity = Any()
     private var previewAnchor: PlaybackPositionAnchor? = null
@@ -69,7 +73,7 @@ internal class NativeLibraryRange(
         if (trimming) {
             val threshold = (duration * (24f * context.resources.displayMetrics.density) / width)
                 .roundToInt().coerceAtLeast(1)
-            activeStart = nativeTrimTargetsStart((duration * fraction).toInt(), start, end, threshold, activeStart)
+            activeStart = TrimGeometry.targetsStart((duration * fraction).toInt(), start, end, threshold, activeStart)
             gestureStart = activeStart
             fineSeekKey = Any()
             resumeTrimAfterWaveform = previewPlaying
@@ -267,7 +271,7 @@ internal class NativeLibraryRange(
 
     init {
         bindWaveformInput()
-        view.timeReadout = NativeLibraryTimeReadout(id).also { it.update(cursor, duration, trimming) }
+        view.timeReadout = NativeLibraryTimeReadout(id, changed).also { it.update(this) }
         view.tag = id
         NativeLibraryRangeSlots.publish(id, view)
     }
@@ -402,11 +406,11 @@ internal class NativeLibraryRange(
             revokeFineKey()
             changed()
         }
-        fineSeek?.let { if (it.current()) return else it.cancel() }
+        fineSeek?.let { if (it.current()) { view.timeReadout?.update(this); return } else it.cancel() }
         if (trimming && (state.playing || state.wantsPlayback) && previewPlaying) stopPreview()
         val pointer = ordinaryGesture
         if (pointer != null) {
-            if (RecordingPlayback.isScrubCurrent(row, pointer)) return
+            if (RecordingPlayback.isScrubCurrent(row, pointer)) { view.timeReadout?.update(this); return }
             cancelGesture()
         }
         if (!trimming && state.matches(row)) {
@@ -477,9 +481,9 @@ internal class NativeLibraryRange(
 
     // Keep the active handle at its requested time, pushing its partner when necessary.
     private fun setBounds(lower: Int, upper: Int) {
-        val bounds = nativeTrimBounds(lower, upper, duration, activeStart)
-        start = bounds.first
-        end = bounds.last
+        val bounds = TrimGeometry.bounds(lower, upper, duration, activeStart)
+        start = (bounds ushr 32).toInt()
+        end = bounds.toInt()
     }
 
     override fun seek(millis: Int) {
@@ -516,6 +520,8 @@ internal class NativeLibraryRange(
         }
         RecordingPlayback.pauseCurrent()
         previewPlaying = true
+        previewStarting = true
+        view.timeReadout?.update(this)
         val accepted = preview.playRecording(context, row, from, end, onProgress = { sample ->
             if (generation == token) {
                 cursor = (sample.positionSeconds * 1000).toInt().coerceIn(from, end)
@@ -524,12 +530,17 @@ internal class NativeLibraryRange(
                     token, previewIdentity, from)
                 paint()
             }
-        }, onStarted = {}, onFinished = {
-            if (generation == token) { cursor = end; previewPlaying = false; stoppedAnchor(); changed() }
+        }, onStarted = {
+            if (!closed && generation == token && previewStarting) {
+                previewStarting = false
+                view.timeReadout?.update(this)
+            }
+        }, onFinished = {
+            if (generation == token) { cursor = end; previewStarting = false; previewPlaying = false; stoppedAnchor(); changed() }
         }, onError = { error ->
-            if (generation == token) { previewPlaying = false; stoppedAnchor(); failed(error) }
+            if (generation == token) { previewStarting = false; previewPlaying = false; stoppedAnchor(); failed(error) }
         })
-        if (!accepted) { previewPlaying = false; failed(IllegalStateException(context.getString(R.string.audio_preview_failed))) }
+        if (!accepted && generation == token) { previewStarting = false; previewPlaying = false; stoppedAnchor(); failed(IllegalStateException(context.getString(R.string.audio_preview_failed))) }
         changed()
     }
 
@@ -538,6 +549,7 @@ internal class NativeLibraryRange(
         cursor = previewAnchor?.positionAt(SystemClock.elapsedRealtime())?.coerceIn(start, end) ?: cursor
         generation++
         preview.stop()
+        previewStarting = false
         previewPlaying = false
         stoppedAnchor()
     }
@@ -562,7 +574,7 @@ internal class NativeLibraryRange(
 
     private fun paint() {
         if (!view.hostResumed) return
-        view.timeReadout?.update(cursor, duration, trimming)
+        view.timeReadout?.update(this)
         val anchor = if (trimming || fineSeek != null || ordinaryGesture != null) previewAnchor else service.takeIf { it.matches(row) }?.playbackAnchor
             ?: previewAnchor.takeIf { touchedPosition }
         view.bind(duration, start, end, anchor)
@@ -571,6 +583,7 @@ internal class NativeLibraryRange(
     override fun close() {
         if (closed) return
         closed = true
+        previewStarting = false
         cancelFineSeek()
         generation++
         load?.cancel()

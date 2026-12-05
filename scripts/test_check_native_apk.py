@@ -35,27 +35,30 @@ def call(target, name, signature):
 
 
 def callback(owner, name):
-    signature = gate.MANAGED.get(owner, {}).get(name, '()V')
+    signature = gate.CURRENT_MANAGED.get(owner, {}).get(name, '()V')
     return f"000000: |[000000] {owner[1:-1].replace('/', '.')}.{name}:{signature}\n"
 
 
 def managed(owner):
     return ''.join(method(name, sig, 'PRIVATE' if owner == gate.WINDOW and name == 'incidentDetailHeights' else 'PUBLIC STATIC' if
                    (owner in gate.STATIC_OWNERS and name != '<init>') or name == 'applyRadioState'
-                   else 'PUBLIC') for name, sig in gate.MANAGED.get(owner, {}).items())
+                   else 'PUBLIC ABSTRACT' if owner == gate.BINDER else 'PUBLIC') for name, sig in gate.CURRENT_MANAGED.get(owner, {}).items())
 
 
 def other_classes():
     signature = '(' + gate.CANVAS + ')V'
     viewport = method('draw', signature, 'PUBLIC') + callback(gate.REFRESH_VIEWPORT, 'draw').replace('()V', signature)
     blocks = [dex_class(gate.REFRESH_VIEWPORT, viewport + call(gate.REFRESH, 'draw', gate.REFRESH_DRAW).replace('invoke-direct', 'invoke-static/range'))]
-    for owner in (gate.CURRENT_EXPORTS.keys() | gate.MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
+    for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
                                  'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
                                  'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.TYPOGRAPHY:
+            natives += callback(owner, 'measureTimestamp') + call(gate.TIMESTAMP, 'measure',
+                gate.CURRENT_EXPORTS[gate.TIMESTAMP]['measure']).replace('invoke-direct', 'invoke-static/range')
         if owner == gate.ROUTE_STACK:
             fields = ('  Static fields     -\n' + method('NAMES', '[' + gate.STRING, 'PRIVATE STATIC FINAL')
                       + '  Instance fields   -\n' + ''.join(method(n, sig, 'PRIVATE') for n, sig in
@@ -343,8 +346,14 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             src = src.replace(var + '.', pkg + cls + '.')
         sources['App.java'] = src
         sources.pop('NativeMeasuredBlob.java')
-        sources['ReverbAndroidTypography.java'] = re.sub(r'private static native [^;]+;', '', sources['ReverbAndroidTypography.java'])
-        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        root = Path(gate.__file__).resolve().parents[1]
+        java = root / gate.SUPPLIER_ROOT / 'java'
+        sources['ReverbAndroidTypography.java'] = (root / 'app/src/nativeAndroid/java' /
+            (gate.TYPOGRAPHY[1:-1] + '.java')).read_text()
+        sources['R.java'] = '''package app.smallthingz.reverb;
+            public final class R { public static final class id {
+                public static final int native_text_binding=1, native_timestamp_measure=2;
+            }}'''
         for path in java.rglob('*.java'):
             sources[path.name] = path.read_text()
         sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.reverb;
@@ -360,7 +369,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         # the remaining owners from another package using ordinary Java call sites.
         calls = []
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
-        for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH}):
+        for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
             if owner == gate.ROUTE_STACK:
                 calls.append(f'{target} routes = new {target}(false, null);')
@@ -537,6 +546,10 @@ class NativeFineSeekPuck {
                 self.assertNotRegex(good.get(owner, ''), r'access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b')
             with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
                 gate.check_dex((good | {gate.MOVE: static[gate.MOVE]}).items())
+            wrapper = good[gate.TYPOGRAPHY]
+            decoy = wrapper.replace(gate.TIMESTAMP + '.measure:', 'Lother/Decoy;.measure:')
+            with self.assertRaisesRegex(ValueError, 'measureTimestamp'):
+                gate.check_dex((good | {gate.TYPOGRAPHY: decoy}).items())
             # A correct call in a decoy class or helper is not a viewport draw call.
             viewport = good[gate.REFRESH_VIEWPORT]
             decoy = good | {'Lfixture/Decoy;': viewport}
@@ -710,6 +723,7 @@ class NativeFineSeekPuck {
                 (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
                 (gate.SETTINGS_STORAGE, 'surface', '(Landroid/widget/FrameLayout;Landroid/widget/Button;ZII)V'),
+                (gate.TYPOGRAPHY, 'measureTimestamp', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)J'),
                 (gate.TYPOGRAPHY, 'bind', '(Landroid/widget/TextView;Ljava/lang/String;)V'),
                 (gate.SETTINGS_APPEARANCE, 'bindEditor', '(Landroid/widget/EditText;I)V'),
             ):
@@ -946,9 +960,26 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertTrue(gate.CONTROL_SOURCES.keys().isdisjoint(exports))
             self.assertNotEqual(exports[gate.WINDOW]['nativePresent'], gate.WINDOW_METHODS['nativePresent'])
 
+    def test_timestamp_lookup_and_nullable_result(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        renderer = (root / gate.RENDERER_SRC / 'window.rs').read_text()
+        for old, new in ((gate.TYPOGRAPHY[1:-1], gate.TIMESTAMP[1:-1]), ('measureTimestamp', 'measure'),
+                         (gate.CURRENT_MANAGED[gate.TYPOGRAPHY]['measureTimestamp'], '()J')):
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'measureTimestamp'):
+                gate.check_static_lookups(renderer.replace(old, new))
+        java = root / gate.SUPPLIER_ROOT / 'java'
+        time = (java / (gate.PLAYER_TIME[1:-1] + '.java')).read_text()
+        with self.assertRaisesRegex(ValueError, 'parseNativeLibraryTimeInput'):
+            gate.check_supplier_source(time.replace('Integer parse', 'int parse'), gate.PLAYER_TIME)
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            exported, managed = gate.contract_tables(profile)
+            self.assertTrue({gate.PLAYER_TIME, gate.TIMESTAMP, gate.TRIM_GEOMETRY}.isdisjoint(exported))
+            self.assertNotIn(gate.BINDER, managed)
+            self.assertNotIn('measureTimestamp', managed.get(gate.TYPOGRAPHY, {}))
+
     def test_settings_static_lookups_in_successor_only(self):
         renderer = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
-        gate.check_settings_lookups(renderer)
+        gate.check_static_lookups(renderer)
         for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),
                              (gate.SETTINGS_STORAGE, gate.SETTINGS_SELECTORS),
                              (gate.SETTINGS_DIAL, gate.CLEARANCE_DIAL)):
@@ -956,7 +987,7 @@ class PackageBoundaryTest(unittest.TestCase):
                 self.assertTrue({owner[1:-1], name, sig} <= gate.lookup_literals())
                 for old, new in ((owner[1:-1], other[1:-1]), ('call_static_method', 'call_method'), (sig, '()I')):
                     with self.subTest(owner=owner, method=name, change=new), self.assertRaisesRegex(ValueError, 'missing Rust static lookup'):
-                        gate.check_settings_lookups(renderer.replace(old, new))
+                        gate.check_static_lookups(renderer.replace(old, new))
             self.assertNotIn(owner, gate.EXPORTED)
             for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
                 self.assertNotIn(owner, gate.contract_tables(contract)[1])

@@ -7,8 +7,10 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.LineHeightSpan;
 import android.util.TypedValue;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 import androidx.annotation.Keep;
+import app.smallthingz.nativecomponents.reverb.PlayerTimestampMeasure;
 import app.smallthingz.nativecomponents.reverb.TypographyJni;
 import app.smallthingz.reverb.R;
 
@@ -74,6 +76,7 @@ public final class ReverbAndroidTypography {
             case "heading": return Role.TITLE_MEDIUM;
             case "choice": return Role.TITLE_SMALL;
             case "onboarding-footer": return Role.ONBOARDING_FOOTER_LABEL;
+            case "library-player-time":
             case "library-trim-interval": return Role.PLAYER_TIMESTAMP;
             case "library-trim-heading":
             case "button":
@@ -124,6 +127,18 @@ public final class ReverbAndroidTypography {
             if (!trim || start != 0) metrics.ascent = descent - requested;
             if (!trim || end != text.length()) metrics.descent = descent;
         }
+    }
+
+    private static final PlayerTimestampMeasure.Binder TIMESTAMP_BINDER =
+            view -> bind(view, Role.PLAYER_TIMESTAMP);
+
+    public static long measureTimestamp(FrameLayout plane, String text, int width, boolean rtl) {
+        return PlayerTimestampMeasure.measure(plane, text, width, rtl, R.id.native_timestamp_measure, TIMESTAMP_BINDER);
+    }
+
+    public static void refreshPlayerTimestamp(TextView view) {
+        Binding binding = (Binding) view.getTag(R.id.native_text_binding);
+        if (binding != null && binding.role == Role.PLAYER_TIMESTAMP) bind(view, Role.PLAYER_TIMESTAMP);
     }
 
     public static void bindAboutLabels(TextView name, TextView version) {

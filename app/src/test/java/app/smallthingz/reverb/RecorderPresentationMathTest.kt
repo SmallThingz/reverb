@@ -1,12 +1,18 @@
 package app.smallthingz.reverb
 
 import androidx.activity.BackEventCompat
+import app.smallthingz.nativecomponents.reverb.TrimGeometry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecorderPresentationMathTest {
+    private fun trimBounds(lower: Int, upper: Int, duration: Int, start: Boolean): IntRange {
+        val packed = TrimGeometry.bounds(lower, upper, duration, start)
+        return (packed ushr 32).toInt()..packed.toInt()
+    }
+
     @Test
     fun libraryDismissEdge_isExactlyThirteenPercentOnEachSide() {
         assertTrue(nativeLibraryDismissEdge(0f, 100))
@@ -21,8 +27,8 @@ class RecorderPresentationMathTest {
     @Test
     fun inlineTrimFineSeek_pushesOppositeBoundaryAtMinimumRange() {
         fun adjusted(start: Int, end: Int, startActive: Boolean, delta: Int) =
-            if (startActive) nativeTrimBounds(start + delta, end, 10_000, true)
-            else nativeTrimBounds(start, end + delta, 10_000, false)
+            if (startActive) trimBounds(start + delta, end, 10_000, true)
+            else trimBounds(start, end + delta, 10_000, false)
 
         assertEquals(1250..8000, adjusted(1000, 8000, true, 250))
         assertEquals(1000..7750, adjusted(1000, 8000, false, -250))
@@ -34,12 +40,25 @@ class RecorderPresentationMathTest {
 
     @Test
     fun inlineTrimHasOnlyTwoEditableAuditionCursors_andBodyMovesActiveBoundary() {
-        assertEquals(1250..8000, nativeTrimBounds(1250, 8000, 10_000, true))
-        assertEquals(1000..7750, nativeTrimBounds(1000, 7750, 10_000, false))
-        assertTrue(nativeTrimTargetsStart(1020, 1000, 8000, 100, false))
-        assertFalse(nativeTrimTargetsStart(7950, 1000, 8000, 100, true))
-        assertTrue(nativeTrimTargetsStart(4000, 1000, 8000, 100, true))
-        assertFalse(nativeTrimTargetsStart(4000, 1000, 8000, 100, false))
+        assertEquals(1250..8000, trimBounds(1250, 8000, 10_000, true))
+        assertEquals(1000..7750, trimBounds(1000, 7750, 10_000, false))
+        assertTrue(TrimGeometry.targetsStart(1020, 1000, 8000, 100, false))
+        assertFalse(TrimGeometry.targetsStart(7950, 1000, 8000, 100, true))
+        assertTrue(TrimGeometry.targetsStart(4000, 1000, 8000, 100, true))
+        assertFalse(TrimGeometry.targetsStart(4000, 1000, 8000, 100, false))
+    }
+
+    @Test
+    fun trimGeometry_keepsWrappedDistancesAndBothPackedEndpoints() {
+        assertTrue(TrimGeometry.targetsStart(Int.MIN_VALUE, 0, Int.MIN_VALUE, -1, false))
+        assertFalse(TrimGeometry.targetsStart(Int.MIN_VALUE, 10, Int.MAX_VALUE, 1, true))
+        for (active in listOf(false, true)) {
+            for (duration in listOf(Int.MIN_VALUE, -1, 0, 1, 49, 50)) {
+                val packed = TrimGeometry.bounds(Int.MAX_VALUE, Int.MIN_VALUE, duration, active)
+                assertEquals(0, (packed ushr 32).toInt())
+                assertEquals(duration, packed.toInt())
+            }
+        }
     }
 
     @Test

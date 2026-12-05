@@ -13,12 +13,14 @@ internal object NativeLibraryRangeSlots {
     private val ranges = mutableMapOf<String, WeakReference<NativeLibraryRangeView>>()
     fun published(id: String): NativeLibraryRangeView? = ranges[id]?.get()?.takeIf { it.tag == id }
     fun publish(id: String, view: NativeLibraryRangeView) { ranges[id] = WeakReference(view) }
-    fun bindTimeReadout(id: String, contentHost: FrameLayout) {
-        val view = ranges[id]?.get() ?: return
-        val rangePlane = view.parent as? FrameLayout ?: return
+    fun bindTimeReadout(id: String, contentHost: FrameLayout): NativeLibraryTimeReadout? {
+        val view = ranges[id]?.get() ?: return null
+        val rangePlane = view.parent as? FrameLayout ?: return null
         if (view.tag != id || !view.isAttachedToWindow || !contentHost.isAttachedToWindow ||
-            rangePlane.parent !== contentHost.parent) return
-        view.timeReadout?.bind(contentHost.findViewWithTag(id + ".position"), contentHost.findViewWithTag(id + ".duration"))
+            rangePlane.parent !== contentHost.parent) return null
+        return view.timeReadout?.also {
+            it.bind(contentHost, contentHost.findViewWithTag(id + ".position"), contentHost.findViewWithTag(id + ".duration"))
+        }
     }
     fun retire(id: String) {
         val view = ranges.remove(id)?.get() ?: return

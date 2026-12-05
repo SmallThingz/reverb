@@ -207,7 +207,22 @@ REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
 CANVAS = 'Landroid/graphics/Canvas;'
 REFRESH_DRAW = '(' + CANVAS + 'Landroid/graphics/Paint;IIIIIFFZZJ)V'
+PLAYER_TIME = SUPPLIER + 'PlayerTime;'
+TRIM_GEOMETRY = SUPPLIER + 'TrimGeometry;'
+TIMESTAMP = SUPPLIER + 'PlayerTimestampMeasure;'
+BINDER = TIMESTAMP[:-1] + '$Binder;'
+INTEGER = 'Ljava/lang/Integer;'
+TIMESTAMP_ARGS = FRAME + STRING + 'IZ'
+CURRENT_MANAGED = MANAGED | {
+    TYPOGRAPHY: MANAGED[TYPOGRAPHY] | {'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
+    BINDER: {'bind': '(Landroid/widget/TextView;)V'},
+}
 FILE_EXPORTS = {
+    PLAYER_TIME: {'recorderDurationText': '(J)' + STRING, 'formatRangeTimeInput': '(D)' + STRING,
+                  'nativeLibraryPlayerTimeUnit': '(IZ)J', 'nativeLibraryPlayerTimeText': '(JZ)' + STRING,
+                  'nativeLibraryTimeInput': '(I)' + STRING, 'parseNativeLibraryTimeInput': '(' + STRING + ')' + INTEGER},
+    TRIM_GEOMETRY: {'targetsStart': '(IIIIZ)Z', 'bounds': '(IIIZ)J'},
+    TIMESTAMP: {'measure': '(' + TIMESTAMP_ARGS + 'I' + BINDER + ')J'},
     REFRESH: {'draw': REFRESH_DRAW},
     SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
@@ -224,13 +239,13 @@ CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
-DEX_OWNERS.add(REFRESH_VIEWPORT)
+DEX_OWNERS.update((REFRESH_VIEWPORT, BINDER))
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)}
 
 
 def contract_tables(contract):
     if contract == 'current':
-        return CURRENT_EXPORTS, MANAGED
+        return CURRENT_EXPORTS, CURRENT_MANAGED
     exported = EXPORTED.copy()
     for owner in CONTROL_SOURCES:
         del exported[owner]
@@ -375,9 +390,12 @@ def check_incident_lookup(window, renderer):
             'missing incidentDetailHeights instance lookup on the window owner')
 
 
-def check_settings_lookups(renderer):
+def check_static_lookups(renderer):
+    renderer = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', renderer)
     calls = re.findall(r'call_static_method\s*\(\s*jni_str!\("([^"]+)"\)\s*,\s*'
                        r'jni_str!\("([^"]+)"\)\s*,\s*jni_sig!\("([^"]+)"\)', renderer)
+    require((TYPOGRAPHY[1:-1], 'measureTimestamp', CURRENT_MANAGED[TYPOGRAPHY]['measureTimestamp']) in calls,
+            'missing Rust static lookup measureTimestamp')
     for owner in (SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_DIAL):
         for name, sig in MANAGED[owner].items():
             require((owner[1:-1], name, sig) in calls, f'missing Rust static lookup {owner}.{name}{sig}')
@@ -447,7 +465,7 @@ def check_supplier_source(source, owner):
         if t.endswith('[]'):
             return '[' + descriptor(t[:-2])
         first, *nested = t.split('.')
-        path = imports.get(first, 'java/lang/' + first)
+        path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else imports.get(first, 'java/lang/' + first))
         return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
 
     declarations = re.findall(r'\b(public|private)\s+(static\s+)?native\s+(?:@Nullable\s+)?([\w.\[\]<>]+)\s+'
@@ -495,7 +513,7 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_route_lookups((app_src.parents[1] / SUPPLIER_ROOT / 'route_policy.c').read_text())
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
-                    check_settings_lookups(renderer)
+                    check_static_lookups(renderer)
                     bridge = (rust_src / 'lib.rs').read_text()
                     check_rust_signatures(bridge, RENDERER, CURRENT_METHODS)
         if suffix == 'JavaWithJavac' and contract == 'current':
@@ -686,9 +704,13 @@ def check_dex(blocks, contract='current'):
                             f'{owner} missing {access.lower()} native {name}{sig}')
                 static = owner in SUPPLIER_STATIC or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
-                        and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
+                        and ('ABSTRACT' in flags) == (owner == BINDER)
+                        and (owner != BINDER or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        callback = method_code(classes[TYPOGRAPHY], TYPOGRAPHY, 'measureTimestamp', managed[TYPOGRAPHY]['measureTimestamp'])
+        require(('static', TIMESTAMP, 'measure', exported[TIMESTAMP]['measure']) in control_call.findall(callback),
+                'missing PlayerTimestampMeasure.measure call in measureTimestamp')
         check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
         ctor = method_code(route, ROUTE_STACK, '<init>', '(ZLjava/util/List;)V')
@@ -778,6 +800,8 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
     if contract == 'current' and library == MOVE_LIB:
         for literal in ROUTE_FIELDS.keys() | set(ROUTE_FIELDS.values()):
             require(literal.encode() + b'\0' in data, f'{abi}: missing route field lookup {literal}')
+        for literal in (BINDER[1:-1], 'bind', CURRENT_MANAGED[BINDER]['bind'], 'java/lang/Integer', 'valueOf', '(I)' + INTEGER):
+            require(literal.encode() + b'\0' in data, f'{abi}: missing core JNI lookup data {literal}')
     if library == SURFACE_LIB:
         required = {'Java_org_smallthingz_ui_NativeSurfaceMaterial_' + name for name in exported[SURFACE]}
         extra = {symbol for symbol in defined if symbol.startswith('Java_')} - required

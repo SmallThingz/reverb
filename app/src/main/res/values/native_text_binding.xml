@@ -1,3 +1,4 @@
 <resources>
     <item name="native_text_binding" type="id" />
+    <item name="native_timestamp_measure" type="id" />
 </resources>

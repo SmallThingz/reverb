@@ -342,7 +342,7 @@ internal class InlineRangeLayersShadow {
 internal class InlineRecordingPreviewShadow {
     data class Preparation(val row: RecordingEntity, val ready: (Int) -> Unit, val failed: (Throwable) -> Unit)
     data class Preview(val row: RecordingEntity, val from: Int, val until: Int, val progress: (PreviewPlaybackSample) -> Unit,
-        val finished: () -> Unit, val failed: (Throwable) -> Unit)
+        val finished: () -> Unit, val failed: (Throwable) -> Unit, val started: () -> Unit)
 
     data class Shuttle(val recording: RecordingEntity, val initialSeconds: Double,
         val authority: RecordingScrubAuthority?, val started: () -> Unit, val failedAfterStart: () -> Unit) {
@@ -378,16 +378,17 @@ internal class InlineRecordingPreviewShadow {
     @Implementation fun playRecording(context: Context, recording: RecordingEntity, fromMillis: Int, untilMillis: Int,
         onProgress: (PreviewPlaybackSample) -> Unit, onStarted: () -> Unit, onFinished: () -> Unit,
         onError: (Throwable) -> Unit): Boolean {
-        previews += Preview(recording, fromMillis, untilMillis, onProgress, onFinished, onError)
-        onStarted()
+        previews += Preview(recording, fromMillis, untilMillis, onProgress, onFinished, onError, onStarted)
+        if (!deferPreviewStart) onStarted()
         return true
     }
 
     companion object {
         val preparations = mutableListOf<Preparation>()
+        var deferPreviewStart = false
         val previews = mutableListOf<Preview>()
         val shuttles = mutableListOf<Shuttle>()
-        fun reset() { preparations.clear(); previews.clear(); shuttles.clear() }
+        fun reset() { deferPreviewStart = false; preparations.clear(); previews.clear(); shuttles.clear() }
     }
 }
 

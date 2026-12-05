@@ -18,6 +18,8 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import app.smallthingz.reverb.*
 import java.io.IOException
 import java.time.Duration
@@ -280,6 +282,47 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         } finally { res.updateConfiguration(original, res.displayMetrics) }
     }
 
+    @Test fun unrelatedTextReusingTrimEndLeafDoesNotInheritItsAccessibilityMetadata() {
+        startRenderer()
+        val range = openMounted(a)
+        enterTrim()
+        val id = range.id + ".duration"
+        val leaf = requireNotNull(content.findViewWithTag<TextView>(id))
+        fun node() = AccessibilityNodeInfoCompat.wrap(leaf.createAccessibilityNodeInfo())
+        assertEquals(activity.getString(R.string.trim_end_accessibility), node().contentDescription)
+        assertEquals("0:02.0", node().stateDescription?.toString())
+        // No detach, manual unbind, clearing or retagging: submit another Content::Text
+        // in the same native slot. The old physical View still has the annotation above.
+        val otherId = "unrelated.timestamp"
+        val page = library.page()
+        val model = requireNotNull(page.libraryWindow)
+        val next = page.copy(items = page.items.map {
+            if (it.id == id) it.copy(id = otherId, label = "Other text", value = "") else it
+        }, libraryWindow = model.copy(itemRows = (model.itemRows - id) + (otherId to model.itemRows.getValue(id))))
+        window.present("library", next)
+        assertSame(leaf, content.findViewWithTag<TextView>(otherId))
+        assertEquals("Other text", node().text.toString())
+        assertNull(node().contentDescription)
+        assertNull(node().stateDescription)
+        assertNull(node().rangeInfo)
+        assertFalse(node().actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id })
+
+        leaf.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.hintText = "Successor delegate"
+            }
+        }
+        leaf.contentDescription = "New owner"
+        ViewCompat.setStateDescription(leaf, "New state")
+        range.view.timeReadout?.update(range)
+        range.view.timeReadout?.unbind()
+        assertEquals("Other text", node().text.toString())
+        assertEquals("New owner", node().contentDescription?.toString())
+        assertEquals("New state", node().stateDescription?.toString())
+        assertEquals("Successor delegate", node().hintText?.toString())
+    }
+
     @Test fun selectedIntervalFollowsAcceptedBoundsAtTheTrailingEdgeUntilTrimCloses() {
         startRenderer()
         val range = openMounted(a)
@@ -323,7 +366,7 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         root.findViewsWithText(announced, "0:01.2", View.FIND_VIEWS_WITH_TEXT or View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
         assertEquals(listOf(label()), announced)
         val time = requireNotNull(content.findViewWithTag<TextView>(range.id + ".duration"))
-        assertEquals(activity.getString(R.string.recording_details_duration) + "\n0:02.0", time.text.toString())
+        assertEquals("0:01.5", time.text.toString())
         for (dir in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
             root.layoutDirection = dir
             render()

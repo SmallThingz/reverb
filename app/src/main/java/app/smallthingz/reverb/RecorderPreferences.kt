@@ -2,6 +2,8 @@
 
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime.recorderDurationText
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context

@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
+import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
+import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
+import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryTimeInput
+import app.smallthingz.nativecomponents.reverb.PlayerTime.parseNativeLibraryTimeInput
+
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -1350,10 +1356,10 @@ internal class NativeLibraryScreen(
                     }
                     val rangeEnabled = available()
                     add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = rangeEnabled)
-                    text(editor.id + ".position", string(R.string.native_library_seek_time),
-                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.cursor, trimming), trimming))
-                    text(editor.id + ".duration", string(R.string.recording_details_duration),
-                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.duration, trimming), trimming))
+                    text(editor.id + ".position", nativeLibraryReadoutText(activity,
+                        nativeLibraryPlayerTimeUnit(editor.firstReadoutMillis, trimming), trimming, editor.readoutPreparing))
+                    text(editor.id + ".duration",
+                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.lastReadoutMillis, trimming), trimming))
                     editor.view.isEnabled = rangeEnabled
                     editor.view.visibility = View.VISIBLE
                     val state = playbackState.value

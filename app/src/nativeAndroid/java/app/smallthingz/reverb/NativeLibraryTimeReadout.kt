@@ -1,47 +1,146 @@
 package app.smallthingz.reverb
 
-import android.widget.TextView
+import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
+import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
 
-/** The retained range updates the mounted time labels without republishing the catalog. */
-internal class NativeLibraryTimeReadout(id: String) {
-    private class Label(val id: String, val title: Int) {
+import android.content.Context
+import android.text.TextUtils
+import android.widget.TextView
+import androidx.core.view.ViewCompat
+import app.smallthingz.nativecomponents.reverb.PlayerTime
+
+internal val NativeLibraryDetail.firstReadoutMillis get() = if (trimming) start else cursor
+internal val NativeLibraryDetail.lastReadoutMillis get() = if (trimming) end else duration
+
+internal fun nativeLibraryReadoutText(context: Context, unit: Long, trim: Boolean, preparing: Boolean): String =
+    if (preparing) context.getString(R.string.recording_playback_preparing)
+    else PlayerTime.nativeLibraryPlayerTimeText(unit, trim)
+
+/** Numeric text is visible; only Trim adds a boundary name and its numeric state. */
+internal class NativeLibraryTimeReadout(id: String, private val remeasure: () -> Unit) {
+    private class Label(val id: String, val boundary: Int) {
         var view: TextView? = null
         var unit = -1L
-        fun write(trim: Boolean) {
+        private var rawMillis = 0
+
+        fun nextUnit(millis: Int, trim: Boolean, modeChanged: Boolean): Long {
+            if (!modeChanged && unit >= 0 && millis == rawMillis) return unit
+            rawMillis = millis
+            return nativeLibraryPlayerTimeUnit(millis, trim)
+        }
+
+        private var named = false
+        private var previousName: CharSequence? = null
+        private var previousState: CharSequence? = null
+        private var writtenName: CharSequence? = null
+        private var writtenState: CharSequence? = null
+
+        private fun releaseNames(target: TextView) {
+            if (!named) return
+            if (TextUtils.equals(target.contentDescription, writtenName)) target.contentDescription = previousName
+            if (TextUtils.equals(ViewCompat.getStateDescription(target), writtenState))
+                ViewCompat.setStateDescription(target, previousState)
+            named = false
+            previousName = null
+            previousState = null
+            writtenName = null
+            writtenState = null
+        }
+
+        fun attach(next: TextView?) {
+            if (view !== next) {
+                view?.takeIf { it.tag == id }?.let(::releaseNames)
+                // Never write to a retagged View. A later bind is a new lease.
+                named = false
+                previousName = null
+                previousState = null
+                writtenName = null
+                writtenState = null
+                view = next
+            }
+        }
+
+        fun write(trim: Boolean, preparing: Boolean) {
             val target = view?.takeIf { it.tag == id } ?: return
-            val text = target.context.getString(title) + "\n" + nativeLibraryPlayerTimeText(unit, trim)
-            if (!android.text.TextUtils.equals(target.text, text)) target.text = text
+            val text = nativeLibraryReadoutText(target.context, unit, trim, preparing)
+            if (!TextUtils.equals(target.text, text)) {
+                target.text = text
+                app.smallthingz.reverb.nativeui.ReverbAndroidTypography.refreshPlayerTimestamp(target)
+            }
+            if (!trim) { releaseNames(target); return }
+            if (!named) {
+                previousName = target.contentDescription
+                previousState = ViewCompat.getStateDescription(target)
+                named = true
+            }
+            val name = target.context.getString(boundary)
+            val state = if (preparing) nativeLibraryPlayerTimeText(unit, true) else text
+            writtenName = name
+            writtenState = state
+            if (!TextUtils.equals(target.contentDescription, name)) target.contentDescription = name
+            if (!TextUtils.equals(ViewCompat.getStateDescription(target), state)) ViewCompat.setStateDescription(target, state)
         }
     }
 
-    private val position = Label(id + ".position", R.string.native_library_seek_time)
-    private val duration = Label(id + ".duration", R.string.recording_details_duration)
+    private val first = Label(id + ".position", R.string.trim_start_accessibility)
+    private val last = Label(id + ".duration", R.string.trim_end_accessibility)
     private var trim = false
+    private var preparing = false
 
-    fun bind(positionView: TextView?, durationView: TextView?) {
-        position.view = positionView
-        duration.view = durationView
-        position.write(trim)
-        duration.write(trim)
+    private var plane: android.widget.FrameLayout? = null
+
+    fun bind(host: android.widget.FrameLayout, positionView: TextView?, durationView: TextView?) {
+        plane = host
+        first.attach(positionView)
+        last.attach(durationView)
+        first.write(trim, preparing)
+        last.write(trim, false)
+    }
+
+    fun unbindFrom(host: android.widget.FrameLayout?) {
+        if (plane === host) unbind()
     }
 
     fun unbind() {
-        position.view = null
-        duration.view = null
+        plane = null
+        first.attach(null)
+        last.attach(null)
     }
 
-    fun update(cursor: Int, total: Int, trimming: Boolean) {
-        val modeChanged = trim != trimming
-        trim = trimming
-        val nextPosition = nativeLibraryPlayerTimeUnit(cursor, trim)
-        if (modeChanged || nextPosition != position.unit) {
-            position.unit = nextPosition
-            position.write(trim)
+    fun update(detail: NativeLibraryDetail) {
+        val modeChanged = trim != detail.trimming
+        val wasPreparing = preparing
+        trim = detail.trimming
+        preparing = detail.readoutPreparing
+        val a = first.nextUnit(detail.firstReadoutMillis, trim, modeChanged)
+        val b = last.nextUnit(detail.lastReadoutMillis, trim, modeChanged)
+        if (!modeChanged && preparing == wasPreparing && a == first.unit && b == last.unit) return
+        // Numeric glyphs are fixed-pitch ASCII. Only a change of timer field widths,
+        // mode or localized Preparing text can change the requested geometry.
+        val reshape = first.unit >= 0 && (modeChanged || preparing != wasPreparing ||
+            (!preparing && widthClass(a, trim) != widthClass(first.unit, trim)) ||
+            widthClass(b, trim) != widthClass(last.unit, trim))
+        if (modeChanged || preparing != wasPreparing || a != first.unit) {
+            first.unit = a
+            first.write(trim, preparing)
         }
-        val nextDuration = nativeLibraryPlayerTimeUnit(total, trim)
-        if (modeChanged || nextDuration != duration.unit) {
-            duration.unit = nextDuration
-            duration.write(trim)
+        if (modeChanged || b != last.unit) {
+            last.unit = b
+            last.write(trim, false)
+        }
+        if (reshape) remeasure()
+    }
+
+    // Int milliseconds are at most 596 hours. Distinguish M:SS, MM:SS,
+    // H:MM:SS, HH:MM:SS, HHH:MM:SS. Trim's ".d" suffix is constant.
+    private fun widthClass(unit: Long, trim: Boolean): Int {
+        val seconds = if (trim) unit / 10 else unit
+        return when {
+            seconds < 600 -> 0
+            seconds < 3600 -> 1
+            seconds < 36000 -> 2
+            seconds < 360000 -> 3
+            else -> 4
         }
     }
 }

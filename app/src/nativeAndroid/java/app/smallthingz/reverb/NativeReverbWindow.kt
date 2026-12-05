@@ -136,6 +136,20 @@ internal class NativeReverbWindow(
     internal val incidentsViewport: ScrollView?
         get() = scroll?.takeIf { started && !closed && !showingAbout && route == "incidents" }
     private var contentHost: FrameLayout? = null
+    private var readoutOwner: NativeLibraryTimeReadout? = null
+
+    private fun releaseReadouts() {
+        readoutOwner?.unbindFrom(contentHost)
+        readoutOwner = null
+    }
+
+    private fun bindReadouts() {
+        if (route != "library" || !started || closed || awaitingPage || controlsSuppressed ||
+            showingAbout || sheet != null || anchoredMenu.active) return
+        val plane = contentHost ?: return
+        val range = items.firstOrNull { it.kind == "library-range" } ?: return
+        readoutOwner = NativeLibraryRangeSlots.bindTimeReadout(range.id, plane)
+    }
     private var fieldsHost: FrameLayout? = null
     private var homeRange: NativeLibraryRangeView? = null
     private var homeTimeline: NativeHomeTimelineControls? = null
@@ -158,7 +172,7 @@ internal class NativeReverbWindow(
             checkMain()
             if (field == value) return
             field = value
-            if (route == "library" && items.any { it.id.endsWith(".trim-heading") }) render(true)
+            if (route == "library" && items.any { it.kind == "library-range" || it.id.endsWith(".trim-heading") }) render(true)
         }
 
     @Keep private fun libraryTrimMetrics() = trimAppearance.metrics(host.resources.displayMetrics.density, measuringTrimHeading.measuredHeight)
@@ -260,6 +274,7 @@ internal class NativeReverbWindow(
         checkMain()
         if (closed || suppressed == controlsSuppressed) return
         controlsSuppressed = suppressed
+        if (suppressed) releaseReadouts() else if (!updating && !fullRenderPending) bindReadouts()
         libraryHeader.suppress(suppressed || showingAbout || sheet != null || anchoredMenu.active ||
             libraryDetailIsModal() || !NativeLibraryPinnedToolbar.hasHeader(items))
         if (suppressed) (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
@@ -568,6 +583,7 @@ internal class NativeReverbWindow(
             creationReveal?.cancel()
             creationReveal = reveal
         }
+        if (route != "library" || page.sheet != null || page.anchoredMenu != null) releaseReadouts()
         val firstPresentation = awaitingPage
         if (started) awaitingPage = false
         val backdrop = if (route == "about" && packet == null) NativeAboutBackdrop.restore(restoredBackdrop) else null
@@ -1222,6 +1238,9 @@ internal class NativeReverbWindow(
                         catalog.packet(checkNotNull(currentPacket()), items)
                     else -> null
                 }
+                // AndroidAppWindow may re-use a physical Content::Text and only set its text.
+                // Revoke the old pair while it still owns its tags, before ANY native pass.
+                releaseReadouts()
                 val packet = presentScene(payload)
                 if (route == "library") trimHeading.place(checkNotNull(contentHost), placedItems, packet,
                     trimAppearance, dark, rtl, catalog.model) { presentScene(null) }
@@ -1378,10 +1397,7 @@ internal class NativeReverbWindow(
                 viewport.post { if (scroll === viewport && infoGeometry === geometry) bindVisibleInfo() }
             }
             selectionToolbar.rebind(contentHost)
-            if (route == "library" && !showingAbout && sheet == null && !anchoredMenu.active) {
-                val range = items.firstOrNull { it.kind == "library-range" }
-                if (range != null) NativeLibraryRangeSlots.bindTimeReadout(range.id, checkNotNull(contentHost))
-            }
+            bindReadouts()
             detailBackVisuals.afterLayout()
             rowTops = tops
             creationReveal?.let { reveal ->
@@ -1802,6 +1818,7 @@ internal class NativeReverbWindow(
             it.retire()
             host.removeView(it)
         }
+        releaseReadouts()
         pendingEditors = snapshotEditors()
         bufferProjection.unbind()
         detailBackVisuals.clear()

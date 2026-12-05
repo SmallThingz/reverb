@@ -11,6 +11,7 @@ internal interface NativeLibraryDetail : AutoCloseable {
     val end: Int
     val cursor: Int
     val trimming: Boolean
+    val readoutPreparing: Boolean
     val previewPlaying: Boolean
     val prepared: Boolean
     val loadingWaveform: Boolean

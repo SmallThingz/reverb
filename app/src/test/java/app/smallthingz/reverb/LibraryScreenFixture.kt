@@ -162,6 +162,7 @@ internal class LibraryScreenFixture(
         override var end = duration
         override var cursor = 0
         override var trimming = false
+        override val readoutPreparing = false
         override val previewPlaying = false
         override var prepared = false
         override var loadingWaveform = true
