@@ -512,6 +512,24 @@ class NativeActivityNotificationRangeTest {
         } finally { displayed.recycle() }
     }
 
+    private fun mountedFace(motion: NativeScreenMotion, view: View): Rect {
+        val origin = IntArray(2)
+        val position = IntArray(2)
+        motion.getLocationInWindow(origin)
+        view.getLocationInWindow(position)
+        val left = position[0] - origin[0]
+        val top = position[1] - origin[1]
+        val face = Rect(left, top, left + view.width, top + view.height)
+        val viewport = Rect(0, 0, motion.width, motion.height)
+        val visible = Rect()
+        val shown = view.getGlobalVisibleRect(visible)
+        assertTrue("Whole ${view.tag}: face=$face motion=$viewport visible=$visible " +
+            "window=(${position[0]},${position[1]}) scroll=(${view.scrollX},${view.scrollY})",
+            view.isAttachedToWindow && view.isShown && view.alpha > 0f && !face.isEmpty &&
+                viewport.contains(face) && shown && visible.width() == face.width() && visible.height() == face.height())
+        return face
+    }
+
     private fun disconnectDuringEntry(controller: ActivityController<MainActivity>, motion: NativeScreenMotion,
                                       renderer: NativeReverbWindow, home: NativeHomeScreen,
                                       connection: ServiceConnection, slot: String) {
@@ -520,7 +538,11 @@ class NativeActivityNotificationRangeTest {
         val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
         val host = motion.content
         val wave = requireNotNull(host.findViewWithTag<View>(slot))
-        val export = requireNotNull(host.findViewWithTag<View>("range.submit"))
+        val footer = requireNotNull(host.findViewWithTag<NativeHomeRangeFooter>("range.footer"))
+        val export = requireNotNull(footer.findViewWithTag<View>("range.submit"))
+        assertSame(host, footer.parent)
+        assertSame(footer, export.parent)
+        lateinit var exportBounds: Rect
         tapNotification(controller) {
             val decor = activity.window.decorView
             assertEquals("home", activity.nativeScreenRoute())
@@ -530,6 +552,7 @@ class NativeActivityNotificationRangeTest {
                 assertTrue("Home control ${view.tag} must be visible and measured", view.isAttachedToWindow &&
                     view.isShown && view.width > 0 && view.height > 0)
             }
+            exportBounds = mountedFace(motion, export)
             // The next call delivers the notification intent. Activity attachment has completed.
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             ShadowChoreographer.setPaused(true)
@@ -537,10 +560,20 @@ class NativeActivityNotificationRangeTest {
         val acquired = requireNotNull(ReflectionHelpers.getField<Picture?>(motion, "source"))
         assertSame(wave, host.findViewWithTag<View>(slot))
         assertSame(export, host.findViewWithTag<View>("range.submit"))
-        val exportBounds = Rect(0, 0, export.width, export.height)
-        host.offsetDescendantRectToMyCoords(export, exportBounds)
+        assertSame(host, footer.parent)
+        assertSame(footer, export.parent)
+        assertEquals("Outgoing Export stayed at its capture coordinates", exportBounds, mountedFace(motion, export))
+        assertEquals(motion.width, acquired.width)
+        assertEquals(motion.height, acquired.height)
         assertScenePixels(motion, exportBounds, "Acquired Range contains its mounted Export action",
             actual = { it.drawPicture(acquired) }, expected = host::draw)
+
+        val exportAlpha = export.alpha
+        try {
+            export.alpha = 0f
+            assertScenePixels(motion, exportBounds, "Acquired Export differs from the hidden action",
+                same = false, actual = { it.drawPicture(acquired) }, expected = host::draw)
+        } finally { export.alpha = exportAlpha }
 
         // Unpaused shadow vsync can deliver the entire animator during one looper drain.
         // Advance the real frame callbacks singly until both owners have visible pixels.
@@ -688,9 +721,31 @@ class NativeActivityNotificationRangeTest {
                     assertFalse(about.isAttachedToWindow)
                 } else {
                     assertSame(about, host.findViewWithTag<View>("nav:about"))
-                    assertTrue("First-draw sample includes the whole About face", upper.contains(buttonBounds))
-                    assertScenePixels(motion, buttonBounds, "Retained live About after disconnect",
-                        actual = fromFirst, expected = host::draw)
+                    val face = mountedFace(motion, about)
+                    assertTrue("First-draw sample $upper includes the whole About face $face", upper.contains(face))
+                    assertEquals("Retained About alpha", .5f, about.alpha, 0f)
+                    // Give the half-alpha child and its ancestors the same raster extent as the
+                    // first compositor draw. Sample the face from those finished pixels.
+                    val live = readScene(motion, upper, host::draw)
+                    try {
+                        val captured = readScene(motion, upper) { it.drawPicture(capturedLibrary) }
+                        try {
+                            var differsFromCapture = false
+                            for (y in face.top until face.bottom) {
+                                for (x in face.left until face.right) {
+                                    val px = x - upper.left
+                                    val py = y - upper.top
+                                    val displayed = first.getPixel(px, py)
+                                    val reference = live.getPixel(px, py)
+                                    if (displayed != reference) fail(
+                                        "Retained live About at (%d,%d) displayed=%08x reference=%08x"
+                                            .format(x, y, displayed, reference))
+                                    if (displayed != captured.getPixel(px, py)) differsFromCapture = true
+                                }
+                            }
+                            assertTrue("First About face differs from the pre-alpha Library picture", differsFromCapture)
+                        } finally { captured.recycle() }
+                    } finally { live.recycle() }
                 }
             } finally { first.recycle() }
         } finally { about.alpha = originalAlpha }

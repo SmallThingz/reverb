@@ -81,7 +81,7 @@ class NativeHomeDisabledBufferSettingsTest {
                     }
                     controller.create(saved).start().resume().visible().windowFocusChanged(true)
                     val activity = controller.get()
-                    val binding = ReflectionHelpers.getField<NativeBlobBinding>(activity, "blobBinding")
+                    val binding = ReflectionHelpers.callInstanceMethod<NativeBlobBinding>(activity, "getBlobBinding")
                     val capture = if (slot == BufferSlot.ONE_SHOT) "home.capture.one" else "home.capture.loop"
                     val off = activity.getString(R.string.buffer_disabled)
                     val settings = activity.getString(R.string.open_settings)

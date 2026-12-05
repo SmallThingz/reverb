@@ -78,14 +78,26 @@ internal class NativePanelFrames(val route: String, width: Int = 500) : AutoClos
         strip.eraseColor(Color.TRANSPARENT)
         motion.draw(Canvas(strip))
         val edge = (length * (1f - expected)).roundToInt()
-        // Incidents fades its entire red surface over the opaque blue Home.
-        val red = if (route == "incidents") ((.82 + .18 * expected) * 255).roundToInt() else 255
-        val panelColor = Color.rgb(red, 0, 255 - red)
+        val panelColor = if (route == "incidents") incidentsColor(expected) else Color.RED
         for (i in 0 until length) {
             if (i < edge - 1 || i >= edge + 1 || expected == 0f || expected == 1f) {
                 val pixel = if (vertical) strip.getPixel(0, i) else strip.getPixel(i, 0)
                 assertEquals("pixel $i at $expected", if (i < edge) Color.BLUE else panelColor, pixel)
             }
+        }
+    }
+
+    private fun incidentsColor(pose: Float): Int {
+        val sample = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        try {
+            sample.eraseColor(Color.BLUE)
+            val canvas = Canvas(sample)
+            canvas.saveLayerAlpha(0f, 0f, 1f, 1f, ((.82 + .18 * pose) * 255).roundToInt())
+            canvas.drawColor(Color.RED)
+            canvas.restore()
+            return sample.getPixel(0, 0)
+        } finally {
+            sample.recycle()
         }
     }
 

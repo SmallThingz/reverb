@@ -62,7 +62,7 @@ class NativeActivityPanelBackRevocationTest : InlineLibraryPlaybackFixture() {
             expectStart(b)
             mount(replacement)
             frame()
-            press()
+            pressAttachedDetailBack()
             frame()
             assertNull(detail)
             assertEquals("library", activity.nativeScreenRoute())

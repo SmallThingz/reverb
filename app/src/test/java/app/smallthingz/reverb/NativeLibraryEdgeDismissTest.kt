@@ -157,11 +157,14 @@ class NativeLibraryEdgeDismissTest {
             s.x = x
             s.viewport.catalogThumb = true
             s.viewport.fling(1500)
-            main.idleFor(frame.multipliedBy(3))
+            // The first display callback establishes the fling clock. Deliver distinct frames
+            // so the next two scroll offsets sample the running spline.
+            repeat(3) { main.idleFor(frame) }
             val first = s.viewport.scrollY
             main.idleFor(frame)
             val atDown = s.viewport.scrollY
-            assertTrue("Catalog must be moving immediately before DOWN at x=$x", first > 500 && atDown > first)
+            assertTrue("Catalog must be moving immediately before DOWN at x=$x: 500 -> $first -> $atDown",
+                first > 500 && atDown > first)
 
             s.down()
             val dy = s.slop / 2
@@ -170,7 +173,7 @@ class NativeLibraryEdgeDismissTest {
             assertEquals(atDown, s.viewport.scrollY)
             assertEquals(0, s.clicks)
             s.up(dy)
-            main.idleFor(frame.multipliedBy(3))
+            repeat(3) { main.idleFor(frame) }
             assertEquals("Released edge tap at x=$x", 1, s.clicks)
             assertEquals(0, s.cancels)
             assertEquals(0, s.dismissals)

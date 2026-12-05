@@ -6,7 +6,9 @@ import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.ScrollView
+import androidx.core.view.descendants
 import java.time.Duration
 import org.junit.Assert.*
 import org.junit.Test
@@ -71,6 +73,17 @@ class LibraryExpandedBackTest : InlineLibraryPlaybackFixture() {
         }
     }
 
+    private fun awaitRecordingButton(id: String): Button {
+        val window = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
+        val rows = ReflectionHelpers.getField<NativeLibraryRecordingRows>(window, "recordingRows")
+        return awaitMount("visible, enabled recording Button for $id") {
+            val viewport = activity.nativeLibraryViewport() as? ScrollView ?: return@awaitMount null
+            viewport.descendants.filterIsInstance<Button>().singleOrNull { rows.owns(it, id) }?.takeIf {
+                it.isAttachedToWindow && it.isShown && it.isEnabled && it.isClickable && it.getGlobalVisibleRect(Rect())
+            }
+        }
+    }
+
     private fun startLibraryRenderer() {
         System.loadLibrary("reverb_ui")
         val window = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
@@ -79,10 +92,11 @@ class LibraryExpandedBackTest : InlineLibraryPlaybackFixture() {
     }
 
     private fun openRenderedPlayer(id: String): NativeLibraryRange {
-        awaitControl(id)
+        val button = awaitRecordingButton(id)
         assertEquals(id, rowId(a))
-        assertTrue(activity.dispatchNativeAction(id, ""))
+        assertTrue("Activate mounted recording $id", button.performClick())
         val player = checkNotNull(detail)
+        assertEquals(a, player.row)
         assertSame(player.view, awaitControl(player.id))
         expectStart(a)
         return player
@@ -121,7 +135,7 @@ class LibraryExpandedBackTest : InlineLibraryPlaybackFixture() {
         press()
         assertSame(playerExit, backAnimator())
         playerExit.end()
-        awaitControl(id)
+        awaitRecordingButton(id)
         assertCollapsed()
     }
 

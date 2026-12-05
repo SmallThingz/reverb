@@ -189,13 +189,22 @@ class NativeCaptureBufferRestorationTest {
                 assertFalse(screen.saveState().containsKey("buffer"))
             }
             ReflectionHelpers.setField(service, "captureInitializationPending", false)
+            assertTrue(service.isCaptureConfigurationUnavailable())
+            assertFalse(service.canRetryCaptureConfiguration())
+            val captureTaps = ReflectionHelpers.getField<Long>(service, "nextCaptureTap")
             repeat(2) {
                 poll()
                 deliver()
                 for (suffix in listOf("one", "loop")) {
                     screen.action("home.select.$suffix", "")
                     assertEquals(activity.getString(R.string.buffer_disabled), item("home.primary").label)
-                    assertFalse(item("home.capture.$suffix").enabled)
+                    val review = item("home.capture.$suffix")
+                    assertTrue(review.enabled)
+                    assertFalse(review.checked)
+                    assertEquals(activity.getString(R.string.buffer_disabled), review.label)
+                    assertEquals(activity.getString(R.string.background_review), review.value)
+                    screen.action(review.id, "")
+                    assertEquals(captureTaps, ReflectionHelpers.getField<Long>(service, "nextCaptureTap"))
                 }
             }
         }

@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.graphics.Rect
 import android.os.Looper
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -12,6 +13,10 @@ import org.junit.Test
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadows.ShadowMotionEvent
 import org.robolectric.util.ReflectionHelpers
 
 @Config(qualifiers = "en-w400dp-h800dp-mdpi")
@@ -57,10 +62,11 @@ class NativeLibraryBodyDismissTest : InlineLibraryPlaybackFixture() {
         input.event(action, Contact(0, x, y), mouse = mouse,
             buttons = if (mouse && action != MotionEvent.ACTION_UP) MotionEvent.BUTTON_SECONDARY else 0, flags = flags)
 
-    private fun pull(distance: Float, mouse: Boolean = false, canceled: Boolean = false) {
+    private fun pull(distance: Float, mouse: Boolean = false, canceled: Boolean = false, beforeRelease: () -> Unit = {}) {
         assertTrue(event(MotionEvent.ACTION_DOWN, 100f, mouse = mouse))
         event(MotionEvent.ACTION_MOVE, 100f + distance, mouse = mouse)
         assertEquals("A MOVE cannot close Library", backStack, routes.snapshot())
+        beforeRelease()
         event(MotionEvent.ACTION_UP, 100f + distance, mouse = mouse,
             flags = if (canceled) MotionEvent.FLAG_CANCELED else 0)
     }
@@ -105,17 +111,32 @@ class NativeLibraryBodyDismissTest : InlineLibraryPlaybackFixture() {
         assertEquals("Body dismissal closes Library with its selection still active", listOf("home"), routes.snapshot())
     }
 
-    @Test fun expandedBodyDebitsMouseSlopAndOnlyAnUnflaggedReleaseClosesLibrary() {
+    @Test
+    @Config(shadows = [LibraryBodyMouseCursorShadow::class])
+    fun expandedBodyDebitsMouseSlopAndOnlyAnUnflaggedReleaseClosesLibrary() {
         expand()
         val range = requireNotNull(detail)
-        val distance = 64f * viewport.resources.displayMetrics.density +
-            ViewConfiguration.get(activity).scaledTouchSlop / 2f
+        val body = viewport
+        val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
+        val distance = 64f * body.resources.displayMetrics.density + touchSlop / 2f
+        fun assertMouseReachedBody() {
+            assertSame(body, viewport)
+            assertTrue(ReflectionHelpers.getField<Boolean>(body, "reserved"))
+            assertEquals(0, ReflectionHelpers.getField<Int>(body, "ownerId"))
+            assertEquals(1f, ReflectionHelpers.getField<Float>(body, "originX"), .01f)
+            assertEquals(100f, ReflectionHelpers.getField<Float>(body, "originY"), .01f)
+            assertEquals(100f + distance, ReflectionHelpers.getField<Float>(body, "lastY"), .01f)
+            assertTrue(ReflectionHelpers.getField<Boolean>(body, "draggingDown"))
+            assertEquals(distance - touchSlop * (.125f / 18f),
+                ReflectionHelpers.getField<Float>(body, "distance"), .01f)
+        }
         pull(distance)
         assertEquals(backStack, routes.snapshot())
-        pull(distance, mouse = true, canceled = true)
+        pull(distance, mouse = true, canceled = true, beforeRelease = ::assertMouseReachedBody)
+        assertFalse(ReflectionHelpers.getField<Boolean>(body, "reserved"))
         assertEquals(backStack, routes.snapshot())
         assertSame(range, detail)
-        pull(distance, mouse = true)
+        pull(distance, mouse = true, beforeRelease = ::assertMouseReachedBody)
         assertEquals("The same mouse distance closes the route without collapsing the player first",
             listOf("home"), routes.snapshot())
     }
@@ -197,4 +218,17 @@ class NativeLibraryBodyDismissTest : InlineLibraryPlaybackFixture() {
         assertSame(range, detail)
         assertEquals(backStack, routes.snapshot())
     }
+}
+
+/** SDK 35 ViewGroup hit-tests mouse events using the cursor. Robolectric 4.15 omits its
+ * native getters. For one mouse pointer the cursor is that pointer in the current view's space. */
+@Implements(MotionEvent::class)
+class LibraryBodyMouseCursorShadow : ShadowMotionEvent() {
+    @RealObject private lateinit var event: MotionEvent
+
+    @Implementation protected fun getXCursorPosition(): Float =
+        if (event.source == InputDevice.SOURCE_MOUSE && event.pointerCount == 1) event.x else Float.NaN
+
+    @Implementation protected fun getYCursorPosition(): Float =
+        if (event.source == InputDevice.SOURCE_MOUSE && event.pointerCount == 1) event.y else Float.NaN
 }

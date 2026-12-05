@@ -94,7 +94,16 @@ class NativeMainFeedbackCompositorTest {
                 ReflectionHelpers.setField(library, "refreshRecordings", catalog)
                 ReflectionHelpers.setField(library, "submitDeletion", submit)
             }
-            controller.start().resume().visible().windowFocusChanged(true)
+            controller.start().resume().visible()
+            val decor = activity.window.decorView
+            fun placed() = decor.isAttachedToWindow && decor.windowToken != null &&
+                decor.isLaidOut && decor.width > 0 && decor.height > 0
+            for (frame in 1..10) {
+                if (placed()) break
+                frames()
+            }
+            assertTrue("Missing attached, measured $route decor before window focus", placed())
+            controller.windowFocusChanged(true)
             frames(3)
             assertEquals(route, activity.nativeScreenRoute())
             assertTrue(motion.isAttachedToWindow && motion.hasWindowFocus() && motion.width > 0 && motion.height > 0)

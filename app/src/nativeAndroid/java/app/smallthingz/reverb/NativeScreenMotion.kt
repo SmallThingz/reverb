@@ -285,9 +285,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     }
 
     private fun finishSettlement() {
-        val complete = terminalBack
-        reset()
-        complete?.invoke()
+        reset(terminalBack)
     }
 
     private val entryBackAvailable get() = panel == "incidents" && entering && committed
@@ -442,7 +440,7 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
     // Re-evaluate the page admission for a pending stream when a route or dialog changes.
     lateinit var admitsHomeOrigin: () -> Boolean
 
-    private fun reset() {
+    private fun reset(onSettled: (() -> Unit)? = null) {
         libraryGlyph.releaseArt()
         terminalBack = null
         val wasMoving = moving
@@ -458,8 +456,15 @@ internal class NativeScreenMotion(context: Context) : FrameLayout(context) {
         destination = null
         panel = null
         committed = false
-        if (wasMoving) movementChanged()
-        invalidate()
+        // A committed Back still owns its outgoing route until the navigation callback.
+        // Publish the settled route and motion together so Library Undo cannot briefly
+        // suppress feedback that was already visible during the exit.
+        try {
+            onSettled?.invoke()
+        } finally {
+            if (wasMoving) movementChanged()
+            invalidate()
+        }
     }
 
     fun retire() {
