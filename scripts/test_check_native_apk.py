@@ -39,6 +39,16 @@ class HomeRangeCaller {
 }'''
 
 
+ATTACH_CALLER_JAVA = '''package fixture;
+import android.view.View;
+import app.smallthingz.nativecomponents.reverb.LibraryAttachPlayback;
+class AttachCaller {
+    private final LibraryAttachPlayback grant = new LibraryAttachPlayback();
+    void arm(View row, Runnable start) { grant.arm(row, start); }
+    void retire() { grant.retire(); }
+}'''
+
+
 def manifest(activity='.MainActivity', extra=''):
     return f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
       package="{gate.PACKAGE}"><application><activity android:name="{activity}" android:exported="true">
@@ -147,6 +157,9 @@ def other_classes():
             natives = projection_fixture(owner) + natives
         if owner == REFRESH_SURFACE:
             natives += refresh_fixture(owner)
+        if owner == gate.LIBRARY_ATTACH:
+            for wrapper, sig in (('arm', '(' + gate.VIEW + 'Ljava/lang/Runnable;)V'), ('retire', '()V')):
+                natives += callback(owner, wrapper).replace(':()V', ':' + sig) + call(owner, 'transition', gate.CURRENT_EXPORTS[owner]['transition'])
         if owner == gate.TYPOGRAPHY:
             natives += callback(owner, 'measureTimestamp') + call(gate.TIMESTAMP, 'measure',
                 gate.CURRENT_EXPORTS[gate.TIMESTAMP]['measure']).replace('invoke-direct', 'invoke-static/range')
@@ -205,6 +218,10 @@ def fixture_blocks(*secondary, primary=None):
 class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
         gate.check_dex(fixture_blocks(*secondary, primary=primary))
+
+    def test_retired_library_attach_owner(self):
+        with self.assertRaisesRegex(ValueError, 'obsolete app-owned Library attachment grant'):
+            self.check(listener(), dex_class(gate.APP + 'NativeLibraryAttachPlayback;'))
 
     def test_range_view_mount_declaration(self):
         owner = gate.RANGE_VIEW_SLOTS
@@ -623,6 +640,9 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner == gate.FEEDBACK_VISIBILITY:
                 calls.append(f'{target} feedback = new {target}(); feedback.target(true,101); feedback.frame(1L,1f); feedback.reset();')
                 continue
+            if owner == gate.LIBRARY_ATTACH:
+                sources['AttachCaller.java'] = ATTACH_CALLER_JAVA
+                continue
             if owner == gate.LIBRARY_TOOLBAR:
                 calls.append(f'new {target}().sample(.5f, true, false);')
                 continue
@@ -694,6 +714,26 @@ def dump_fixture_classes(directory, android, d8_classpath=()):
 
 @unittest.skipUnless(os.getenv('D8') and os.getenv('ANDROID_JAR'), 'set D8 and ANDROID_JAR for SDK fixtures')
 class CompiledDexBoundaryTest(unittest.TestCase):
+    def test_compiled_library_attach_calls(self):
+        owner = gate.LIBRARY_ATTACH
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        android = os.environ['ANDROID_JAR']
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            caller = directory / 'AttachCaller.java'
+            caller.write_text(ATTACH_CALLER_JAVA)
+            subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-classpath', android,
+                            '-d', directory, caller, *(java / (o[1:-1] + '.java') for o in (owner, HOME_LOADER))], check=True)
+            real = dump_fixture_classes(directory, android)
+        edge = owner + '.transition:' + gate.CURRENT_EXPORTS[owner]['transition']
+        for public in ('arm', 'retire'):
+            self.assertIn(owner + '.' + public + ':', real['Lfixture/AttachCaller;'])
+        good = dict(fixture_blocks(listener())) | real
+        gate.check_dex(good.items())
+        # Keep the real private native declaration but remove every instruction that reaches it.
+        with self.assertRaisesRegex(ValueError, 'missing LibraryAttachPlayback.transition'):
+            gate.check_dex((good | {owner: real[owner].replace(edge, edge.replace('.transition:', '.unused:'))}).items())
+
     def test_compiled_projection_owners(self):
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         android = os.environ['ANDROID_JAR']
@@ -1528,7 +1568,7 @@ class PackageBoundaryTest(unittest.TestCase):
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
-                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt')]
+                                                       'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt', 'NativeLibraryScreen.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
                               ('JavaWithJavac', list(map(str, java.rglob('*.java'))))]:

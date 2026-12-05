@@ -236,9 +236,10 @@ CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
 HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
 FEEDBACK_VISIBILITY = SUPPLIER + 'FeedbackVisibilityMotion;'
+LIBRARY_ATTACH = SUPPLIER + 'LibraryAttachPlayback;'
 LIBRARY_TOOLBAR = SUPPLIER + 'LibraryToolbarMotion;'
 PRIVATE_NATIVES = {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
-                   (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
+                   (LIBRARY_ATTACH, 'transition'), (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
 GLYPH = SUPPLIER + 'NativeHomeGlyphDrawable;'
@@ -273,6 +274,7 @@ PROJECTION_CALLS = {
 }
 FILE_EXPORTS = {
     **PROJECTION_EXPORTS,
+    LIBRARY_ATTACH: {'transition': '(' + LIBRARY_ATTACH[:-1] + '$Grant;' + VIEW + ')V'},
     FEEDBACK_VISIBILITY: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'retarget': '(JZI)J',
                           'sample': '(JJF)J', 'clear': '(J)V'},
     LIBRARY_TOOLBAR: {'change': '(Ljava/nio/ByteBuffer;IFZZ)F'},
@@ -319,7 +321,7 @@ CURRENT_EXPORTS.update(FILE_EXPORTS)
 CURRENT_EXPORTS.update(REFRESH_RENDERER)
 PRIVATE_NATIVES.update((owner, name) for owner, methods in REFRESH_RENDERER.items() for name in methods)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | REFRESH_RENDERER.keys() | {DETAIL_REVEAL}
-SUPPLIER_STATIC = SUPPLIER_OWNERS - {REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {LIBRARY_ATTACH, REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.update((REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
@@ -614,6 +616,14 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    screen = window.with_name('NativeLibraryScreen.kt')
+                    require(screen in inputs and window.with_name('NativeLibraryAttachPlayback.kt') not in inputs,
+                            'wrong selected Library attachment grant owner')
+                    playback = screen.read_text()
+                    require('import ' + LIBRARY_ATTACH[1:-1].replace('/', '.') in playback and
+                            'attachPlayback = LibraryAttachPlayback()' in playback and
+                            'attachPlayback.arm(detail.view)' in playback and 'attachPlayback.retire()' in playback,
+                            'Library screen must arm/retire the supplier grant on the mounted detail view')
                     viewport = window.with_name('NativeLibraryRefreshViewport.kt')
                     require(viewport in inputs, 'missing selected NativeLibraryRefreshViewport.kt')
                     check_refresh_source(viewport.read_text())
@@ -832,6 +842,7 @@ def check_dex(blocks, contract='current'):
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            require(descriptor != APP + 'NativeLibraryAttachPlayback;', 'obsolete app-owned Library attachment grant')
             if descriptor == LEGACY_RANGE_SLOTS:
                 require(not re.search(r"name\s*: 'mount'\s+type\s*: '\(", body),
                         'obsolete NativeLibraryRangeSlots.mount definition')
@@ -911,6 +922,10 @@ def check_dex(blocks, contract='current'):
                         and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        for wrapper, descriptor in (('arm', '(' + VIEW + 'Ljava/lang/Runnable;)V'), ('retire', '()V')):
+            body = method_code(classes[LIBRARY_ATTACH], LIBRARY_ATTACH, wrapper, descriptor)
+            require(('direct', LIBRARY_ATTACH, 'transition', exported[LIBRARY_ATTACH]['transition'])
+                    in control_call.findall(body), f'missing LibraryAttachPlayback.transition in {wrapper}')
         check_projection(classes, projection_calls)
         initializer = method_code(classes[HOME_RANGE], HOME_RANGE, '<clinit>', '()V')
         require(re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? \{\}, '

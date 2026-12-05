@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryAttachPlayback
+
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
@@ -95,7 +97,7 @@ internal class NativeLibraryScreen(
     private var editorOwner: String? = null
     private var renameFocus: NativeLibraryRenameFocus? = null
     private var range: NativeLibraryDetail? = null
-    private val attachPlayback = NativeLibraryAttachPlayback()
+    private val attachPlayback = LibraryAttachPlayback()
     private val trimSave = NativeInlineTrimSave()
     private var rangeAttached = false
     private val rangeAttachment = object : View.OnAttachStateChangeListener {
