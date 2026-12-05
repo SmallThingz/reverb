@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
 import android.graphics.drawable.Drawable
+import android.view.View
+import android.widget.FrameLayout
 import android.widget.TextView
 import kotlin.math.roundToInt
 import org.smallthingz.ui.NativeSurfaceMaterial
@@ -27,6 +29,47 @@ internal class NativeLibraryTrimHeading {
     private var view: TextView? = null
     private var glyph: Drawable? = null
     private var priorGap = 0
+
+    fun place(content: FrameLayout, items: List<NativeItem>, geometry: IntArray,
+              appearance: NativeLibraryTrimAppearance, dark: Boolean, rtl: Boolean) {
+        val index = items.indexOfFirst { it.kind == "heading" && it.id.endsWith(".trim-heading") }
+        val id = items.getOrNull(index)?.id
+        val title = id?.let { content.findViewWithTag<TextView>(it) }
+        bind(title, appearance, dark)
+        if (title == null) return
+        val interval = content.findViewWithTag<TextView>("$id.interval") ?: return
+        var at = 1
+        while (at + 4 < geometry.size && geometry[at] >= 0) {
+            if (geometry[at] == index) {
+                val left = geometry[at + 1]
+                val top = geometry[at + 2]
+                val right = geometry[at + 3]
+                val height = (geometry[at + 4] - top).coerceAtLeast(0)
+                val width = (right - left).coerceAtLeast(0)
+                val heightSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST)
+                fun fit(child: TextView, available: Int, atRight: Boolean) {
+                    child.measure(View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST), heightSpec)
+                    val w = child.measuredWidth
+                    val h = child.measuredHeight
+                    val x = if (atRight) right - w else left
+                    val y = top + (height - h + 1) / 2
+                    val p = child.layoutParams as FrameLayout.LayoutParams
+                    if (p.width != w || p.height != h || p.leftMargin != x || p.topMargin != y) {
+                        p.width = w
+                        p.height = h
+                        p.leftMargin = x
+                        p.topMargin = y
+                        child.layoutParams = p
+                    }
+                }
+                // The released heading measures the mark/title before the timestamp.
+                fit(title, width, rtl)
+                fit(interval, (width - title.measuredWidth).coerceAtLeast(0), !rtl)
+                return
+            }
+            at += 5
+        }
+    }
 
     fun bind(heading: TextView?, appearance: NativeLibraryTrimAppearance, dark: Boolean) {
         if (heading !== view) {

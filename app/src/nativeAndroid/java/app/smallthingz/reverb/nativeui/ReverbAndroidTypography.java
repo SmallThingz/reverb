@@ -21,6 +21,7 @@ public final class ReverbAndroidTypography {
         TITLE_SMALL(14, 20, 500, .1f, true),
         BODY_LARGE(16, 24, 400, 0, false),
         BODY_MEDIUM(14, 20, 400, 0, false),
+        PLAYER_TIMESTAMP(12, 16, 400, 0, false, Typeface.MONOSPACE),
         LABEL_LARGE(14, 20, 600, .1f, false),
         ONBOARDING_FOOTER_LABEL(14, 20, 600, .1f, true);
 
@@ -30,13 +31,17 @@ public final class ReverbAndroidTypography {
         final Typeface family;
 
         Role(float size, float height, int weight, float tracking, boolean inherited) {
+            this(size, height, weight, tracking, inherited, inherited ? Typeface.SANS_SERIF : Typeface.DEFAULT);
+        }
+
+        Role(float size, float height, int weight, float tracking, boolean inherited, Typeface family) {
             this.size = size;
             this.height = height;
             this.weight = weight;
             this.tracking = tracking;
             centered = inherited;
             trimEdges = !inherited;
-            family = inherited ? Typeface.SANS_SERIF : Typeface.DEFAULT;
+            this.family = family;
         }
 
         Metrics resolve(Scale scale) {
@@ -70,6 +75,7 @@ public final class ReverbAndroidTypography {
             case "heading": return Role.TITLE_MEDIUM;
             case "choice": return Role.TITLE_SMALL;
             case "onboarding-footer": return Role.ONBOARDING_FOOTER_LABEL;
+            case "library-trim-interval": return Role.PLAYER_TIMESTAMP;
             case "library-trim-heading":
             case "button":
             case "library-recording": return Role.LABEL_LARGE;

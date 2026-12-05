@@ -450,6 +450,8 @@ mod android {
                         "storage-path"
                     } else if self.page.route == "library" && kind == "heading" && item.is_some_and(|i| i.id.ends_with(".trim-heading")) {
                         "library-trim-heading"
+                    } else if self.page.route == "library" && kind == "text" && item.is_some_and(|i| i.id.ends_with(".trim-heading.interval")) {
+                        "library-trim-interval"
                     } else {
                         kind
                     };

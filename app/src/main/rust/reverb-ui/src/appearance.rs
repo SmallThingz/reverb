@@ -272,7 +272,7 @@ pub fn style_control(env: &mut Env, view: &JObject, theme: ReverbTheme, kind: &s
         env.call_method(view, jni_str!("setAccessibilityHeading"), jni_sig!("(Z)V"),
             &[matches!(kind, "heading" | "title" | "library-trim-heading").into()])?;
         if !env.is_instance_of(view, jni_str!("android/widget/TextView"))? { return Ok(()); }
-        let ink = if !enabled { theme.muted } else if dialog { theme.dialog_ink } else { theme.ink };
+        let ink = if !enabled || kind == "library-trim-interval" { theme.muted } else if dialog { theme.dialog_ink } else { theme.ink };
         env.call_method(view, jni_str!("setTextColor"), jni_sig!("(I)V"), &[(ink as i32).into()])?;
         // Android mounts a stock Button. Keep the full caption, including hard breaks,
         // on that same accessible action and wrap within its scene bounds.

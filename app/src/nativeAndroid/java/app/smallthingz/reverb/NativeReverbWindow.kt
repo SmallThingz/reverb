@@ -161,8 +161,12 @@ internal class NativeReverbWindow(
 
     private fun bindTrimGeometry(geometry: IntArray) {
         val heading = items.firstOrNull { it.id.endsWith(".trim-heading") }
-        trimHeading.bind(heading?.let { contentHost?.findViewWithTag<android.widget.TextView>(it.id) }, trimAppearance, dark)
-        if (route != "library") return
+        if (route != "library") {
+            trimHeading.bind(null, trimAppearance, dark)
+            return
+        }
+        trimHeading.place(checkNotNull(contentHost), items, geometry, trimAppearance, dark,
+            host.layoutDirection == View.LAYOUT_DIRECTION_RTL)
         val waveIndex = items.indexOfFirst { it.kind == "library-range" }
         if (waveIndex < 0) return
         val wave = fieldsHost?.findViewWithTag<NativeLibraryRangeView>(items[waveIndex].id) ?: return
@@ -842,9 +846,8 @@ internal class NativeReverbWindow(
             settingsPreview?.place(visual.items, geometry, dark, if (useLiveExpansion) compressionExpansion.alpha else 1f)
             rename?.place(visual.items, geometry)
             previewTrim?.place(visual.items, geometry)
-            visual.items.firstOrNull { it.id.endsWith(".trim-heading") }?.let {
-                NativeLibraryTrimHeading().bind(content.findViewWithTag<android.widget.TextView>(it.id), trimAppearance, dark)
-            }
+            if (route == "library") NativeLibraryTrimHeading().place(content, visual.items, geometry,
+                trimAppearance, dark, layers.layoutDirection == View.LAYOUT_DIRECTION_RTL)
             layers.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             layers.layout(0, 0, width, height)

@@ -138,6 +138,13 @@ impl Catalog {
                         let inset = trim.inset_for(width);
                         rects[heading].left += inset;
                         rects[heading].right -= inset;
+                        if let Some(&next) = children.get(heading + 1) {
+                            let interval = &page.items[next];
+                            if interval.kind == "text" && interval.id.strip_suffix(".interval")
+                                == Some(page.items[children[heading]].id.as_str()) {
+                                rects[heading + 1] = rects[heading];
+                            }
+                        }
                         let parts = measure(MeasuredParts::TrimFooter, width - 2 * inset)?;
                         if parts.0 == 0 || parts.0 == i32::MIN || parts.1 <= 0 {
                             return Err(WindowError::Invalid("Unmeasured trim actions"));

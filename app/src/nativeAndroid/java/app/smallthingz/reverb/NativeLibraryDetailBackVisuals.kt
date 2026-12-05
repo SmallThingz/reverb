@@ -113,7 +113,8 @@ internal class NativeLibraryDetailBackVisuals(private val mount: (NativeLibraryD
                 val role = part.id?.substringAfterLast('.')
                 val toolbar = role == "save" || role == "cancel" || role == "apply"
                 v.translationX = part.x + dx * if (toolbar) 2f else 1f
-                if (toolbar || role == "start" || role == "end") v.alpha = part.alpha * (1f - p)
+                if (toolbar || role == "start" || role == "end" || role == "trim-heading" ||
+                    part.id?.endsWith(".trim-heading.interval") == true) v.alpha = part.alpha * (1f - p)
             } else if (part.body) {
                 // Express one top-origin group transform on children of the two separate planes.
                 val localTop = part.top - top

@@ -46,7 +46,14 @@ pub fn layout<'a>(
             bounds.push(IRect::new(middle + gap, y, right, bottom));
             items.next();
         } else {
-            bounds.push(IRect::new(left, y, right, bottom));
+            let rect = IRect::new(left, y, right, bottom);
+            bounds.push(rect);
+            // The heading title and selected interval share one catalog slot.
+            if kind == "heading" && id.ends_with(".trim-heading") && items.next_if(|(next, role)|
+                *role == "text" && next.strip_suffix(".interval") == Some(id)
+            ).is_some() {
+                bounds.push(rect);
+            }
         }
         y = bottom.saturating_add(gap);
     }
@@ -117,6 +124,21 @@ pub fn mount_range(env: &mut Env, fields: &JObject, id: &str, bounds: IRect) -> 
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn selected_interval_shares_only_its_own_heading_band() {
+        let title = ("a.trim-heading", "heading");
+        let interval = ("a.trim-heading.interval", "text");
+        let wave = ("a.range", "library-range");
+        for (right, density) in [(200, 1.0), (360, 1.0), (500, 1.25)] {
+            let (before, height) = layout([title, wave], 14, right, 32, density);
+            let (paired, paired_height) = layout([title, interval, wave], 14, right, 32, density);
+            assert_eq!(paired, [before[0], before[0], before[1]]);
+            assert_eq!(paired_height, height);
+            let (other, _) = layout([title, ("b.trim-heading.interval", "text"), wave], 14, right, 32, density);
+            assert!(other[1].top > other[0].bottom);
+        }
+    }
 
     #[test]
     fn selection_count_uses_space_between_the_three_mirrored_actions() {

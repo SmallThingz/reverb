@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -198,6 +199,100 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
                 assertTrimHeadingRoles(dark)
             }
         }
+    }
+
+    @Test fun selectedIntervalFollowsAcceptedBoundsAtTheTrailingEdgeUntilTrimCloses() {
+        startRenderer()
+        val range = openMounted(a)
+        enterTrim()
+        val headingId = actionId("trim-heading")
+        val intervalId = "$headingId.interval"
+        fun label(): TextView = requireNotNull(content.findViewWithTag<TextView>(intervalId))
+        fun edit(suffix: String, seconds: Float): Boolean {
+            val field = requireNotNull(fields.findViewWithTag<EditText>(actionId(suffix)))
+            val args = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, seconds) }
+            return field.performAccessibilityAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, args)
+        }
+        fun checkLabel(expected: String) {
+            val page = library.page()
+            val item = page.items.single { it.id == intervalId }
+            assertEquals("text", item.kind)
+            assertEquals(expected, item.label)
+            val rows = requireNotNull(page.libraryWindow).itemRows
+            assertEquals(rows.getValue(range.id), rows.getValue(intervalId))
+            val label = label()
+            val node = label.createAccessibilityNodeInfo()
+            assertEquals(expected, node.text.toString())
+            assertEquals(TextView::class.java.name, node.className.toString())
+            assertNull(node.contentDescription)
+            assertNull(node.rangeInfo)
+            assertFalse(node.isClickable || node.isEditable || node.isHeading)
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, label.accessibilityLiveRegion)
+            assertFalse(label.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertEquals(12f, label.textSize, .001f)
+            assertEquals(400, label.typeface.weight)
+            assertEquals(label.paint.measureText("000"), label.paint.measureText("iii"), .001f)
+        }
+        checkLabel("0:02.0")
+        assertTrue(edit("start", .301f))
+        render()
+        checkLabel("0:01.6")
+        assertTrue(edit("end", 1.598f))
+        render()
+        checkLabel("0:01.2") // 1297 ms, independent of cursor and 2000 ms recording duration.
+        val announced = ArrayList<View>()
+        root.findViewsWithText(announced, "0:01.2", View.FIND_VIEWS_WITH_TEXT or View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+        assertEquals(listOf(label()), announced)
+        val time = requireNotNull(content.findViewWithTag<TextView>(range.id + ".duration"))
+        assertEquals(activity.getString(R.string.recording_details_duration) + "\n0:02.0", time.text.toString())
+        for (dir in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+            root.layoutDirection = dir
+            render()
+            val title = requireNotNull(content.findViewWithTag<TextView>(headingId))
+            val text = bounds(label())
+            val start = bounds(title)
+            val wave = bounds(range.view)
+            assertTrue(text.width() > 0 && start.width() > 0 && !Rect.intersects(text, start))
+            assertTrue(kotlin.math.abs(text.exactCenterY() - start.exactCenterY()) <= .5f)
+            if (dir == View.LAYOUT_DIRECTION_RTL) {
+                assertEquals(wave.left, text.left)
+                assertEquals(wave.right, start.right)
+            } else {
+                assertEquals(wave.right, text.right)
+                assertEquals(wave.left, start.left)
+            }
+            for (dark in listOf(true, false)) {
+                window.setDark(dark)
+                val muted = if (dark) android.R.color.system_on_surface_variant_dark else android.R.color.system_on_surface_variant_light
+                assertEquals(activity.getColor(muted), label().currentTextColor)
+            }
+        }
+        val target = requireNotNull(library.currentDetailBack())
+        val title = requireNotNull(content.findViewWithTag<TextView>(headingId))
+        window.libraryDetailBackFrame(target, true, .4f, 0)
+        assertEquals(.6f, label().alpha, .0001f)
+        assertEquals(title.alpha, label().alpha, 0f)
+        assertEquals(title.translationX, label().translationX, 0f)
+        window.libraryDetailBackFrame(target, false, 0f, 0)
+        library.cancelDetailBack(target)
+        assertEquals(1f, label().alpha, 0f)
+        assertTrue(button("save").performClick())
+        idle()
+        render()
+        val saving = requireNotNull(InlineTrimWriterShadow.held)
+        assertFalse(button("save").isEnabled || button("cancel").isEnabled)
+        assertFalse(edit("start", .9f))
+        checkLabel("0:01.2")
+        saving.succeed()
+        idle()
+        render()
+        assertNull(content.findViewWithTag<View>(intervalId))
+        assertTrue(library.page().items.none { it.id == intervalId })
+        enterTrim()
+        checkLabel("0:02.0")
+        assertTrue(button("cancel").performClick())
+        render()
+        assertNull(content.findViewWithTag<View>(intervalId))
     }
 
     @Suppress("DEPRECATION")

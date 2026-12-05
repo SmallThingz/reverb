@@ -1342,7 +1342,12 @@ internal class NativeLibraryScreen(
                 }
                 else -> {
                     if (editor == null) return
-                    if (trimming) add(row.key + ".trim-heading", string(R.string.trim_recording), kind = "heading")
+                    if (trimming) {
+                        val heading = row.key + ".trim-heading"
+                        add(heading, string(R.string.trim_recording), kind = "heading")
+                        val intervalMillis = (editor.end - editor.start).coerceAtLeast(0)
+                        text("$heading.interval", formatRangeTimeInput(intervalMillis / 1000.0))
+                    }
                     val rangeEnabled = available()
                     add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = rangeEnabled)
                     text(editor.id + ".position", string(R.string.native_library_seek_time),
