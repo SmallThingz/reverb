@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
+
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import kotlin.math.roundToLong
 
 internal data class RangeEditValues(
@@ -100,8 +104,7 @@ internal fun rangeSelectionDurationExactSeconds(
     endSeconds: Float,
     availableSeconds: Double,
 ): Double {
-    return rangeSnapshotEndSeconds(availableSeconds, startSeconds, endSeconds) -
-        rangeSnapshotStartSeconds(availableSeconds, startSeconds, endSeconds)
+    return HomeRangeMath.snapshotLength(availableSeconds, startSeconds, endSeconds)
 }
 
 internal fun rangeExportSelectionWithinLimit(

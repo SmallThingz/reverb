@@ -1,15 +1,23 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.homeRangeEndpointsValid
+
 /** One pinned Home draft. The controller delivers deltas and owns their batching and final drain. */
 internal class NativeHomeFineSeek(
     private val duration: Double,
     private val preview: NativeHomeRangePreview,
     private val ready: () -> Boolean,
     private val editingEnd: () -> Boolean,
-    private val endpoints: () -> Pair<Double, Double>,
-    private val apply: (Double, Double) -> Unit,
+    private val endpoints: (DoubleArray) -> Unit,
+    private val onChange: EndpointChange,
     private val cancelMarker: () -> Unit,
 ) {
+    fun interface EndpointChange {
+        fun apply(previousStart: Double, previousEnd: Double, start: Double, end: Double)
+    }
+
+    private val slots = DoubleArray(2)
     private var model: NativeFineSeekModel? = null
     private var active: Gesture? = null
 
@@ -24,7 +32,8 @@ internal class NativeHomeFineSeek(
                 if (admits(key) && active == null) {
                     cancelMarker()
                     if (admits(key)) {
-                        val (start, end) = endpoints()
+                        endpoints(slots)
+                        val (start, end) = slots
                         preview.toggle(start, end, editingEnd())
                     }
                 }
@@ -54,7 +63,8 @@ internal class NativeHomeFineSeek(
             if (gesture.current()) preview.resetCursor()
             if (gesture.current()) RecordingPlayback.pauseCurrent()
             if (gesture.current()) {
-                val (start, end) = endpoints()
+                endpoints(slots)
+                val (start, end) = slots
                 preview.startShuttle(if (gesture.endTarget) end else start, rate, start, end)
                 if (gesture.current()) return gesture
             }
@@ -68,16 +78,24 @@ internal class NativeHomeFineSeek(
 
     private inner class Gesture(val key: Any, val endTarget: Boolean, val resume: Boolean) : NativeFineSeekGesture {
         private val precision = NativeFineSeekPosition()
-        private val limits = homeRangeEndpointLimits(duration, endTarget)
+        private val minimum: Double
+        private val maximum: Double
+        init {
+            HomeRangeMath.limits(duration, endTarget, slots)
+            minimum = slots[0]
+            maximum = slots[1]
+        }
         fun current() = active === this && admits(key) && editingEnd() == endTarget
 
         override fun commit(deltaSeconds: Float, toleranceSeconds: Float): Boolean {
             if (!current()) { cancel(); return false }
-            val (start, end) = endpoints()
-            return precision.advance(if (endTarget) end else start, deltaSeconds, limits.start, limits.endInclusive) { requested ->
-                val (first, last) = homeRangeMovedEndpoints(duration, endTarget, requested, start, end)
+            endpoints(slots)
+            val (start, end) = slots
+            return precision.advance(if (endTarget) end else start, deltaSeconds, minimum, maximum) { requested ->
+                HomeRangeMath.moved(duration, endTarget, requested, start, end, slots)
+                val (first, last) = slots
                 if (!homeRangeEndpointsValid(duration, first, last)) return@advance null
-                if (first != start || last != end) apply(first, last)
+                if (first != start || last != end) onChange.apply(start, end, first, last)
                 if (!current()) null else if (endTarget) last else first
             }
         }
@@ -85,8 +103,9 @@ internal class NativeHomeFineSeek(
         override fun shuttle(rate: Float, pendingSeconds: Float): Boolean {
             if (!current()) { cancel(); return false }
             if (!rate.isFinite() || !pendingSeconds.isFinite()) return false
-            val (start, end) = endpoints()
-            val position = precision.project(if (endTarget) end else start, pendingSeconds, limits.start, limits.endInclusive)
+            endpoints(slots)
+            val (start, end) = slots
+            val position = precision.project(if (endTarget) end else start, pendingSeconds, minimum, maximum)
             preview.updateShuttle(position, rate, start, end)
             return true
         }
@@ -95,7 +114,8 @@ internal class NativeHomeFineSeek(
             val accepted = current()
             cancel()
             if (accepted && resume && admits(key) && active == null) {
-                val (start, end) = endpoints()
+                endpoints(slots)
+                val (start, end) = slots
                 preview.toggle(start, end, endTarget)
             }
             return accepted

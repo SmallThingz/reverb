@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
+
 import app.smallthingz.nativecomponents.reverb.CaptureBatchClock
 
 import android.annotation.SuppressLint

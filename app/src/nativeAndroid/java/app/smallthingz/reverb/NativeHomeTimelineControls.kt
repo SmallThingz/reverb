@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 
 import android.content.res.Configuration
@@ -163,7 +164,7 @@ internal class NativeHomeTimelineControls(
         private var keyCode = KeyEvent.KEYCODE_UNKNOWN
         private var keyTime = 0L
         private var keyDevice = 0
-        private val limits get() = homeRangeEndpointLimits(durationSeconds, editingEnd)
+        private val limits = DoubleArray(2).also { HomeRangeMath.limits(durationSeconds, editingEnd, it) }
         private val visible = Rect()
 
         fun cancelKey() { keyCode = KeyEvent.KEYCODE_UNKNOWN }
@@ -219,13 +220,13 @@ internal class NativeHomeTimelineControls(
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     val enabled = binding === this && admitted(true)
-                    val range = limits
-                    val value = position(editingEnd).coerceIn(range)
+                    val (minimum, maximum) = limits
+                    val value = position(editingEnd).coerceIn(minimum, maximum)
                     info.className = "android.widget.SeekBar"
                     info.contentDescription = target.contentDescription
                     AccessibilityNodeInfoCompat.wrap(info).stateDescription = formatRangeTimeInput(value)
                     info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
-                        range.start.toFloat(), range.endInclusive.toFloat(), value.toFloat())
+                        minimum.toFloat(), maximum.toFloat(), value.toFloat())
                     info.isEnabled = enabled
                     info.isSelected = selectedEnd() == editingEnd
                     info.isClickable = true
@@ -233,8 +234,8 @@ internal class NativeHomeTimelineControls(
                     if (enabled) {
                         info.addAction(AccessibilityAction.ACTION_CLICK)
                         info.addAction(AccessibilityAction.ACTION_SET_PROGRESS)
-                        if (value < range.endInclusive) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD)
-                        if (value > range.start) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                        if (value < maximum) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD)
+                        if (value > minimum) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
                         info.addAction(AccessibilityAction(earlier, view.context.getString(R.string.range_endpoint_earlier)))
                         info.addAction(AccessibilityAction(later, view.context.getString(R.string.range_endpoint_later)))
                     }
@@ -252,7 +253,7 @@ internal class NativeHomeTimelineControls(
                             args != null && args.containsKey(name) && apply(args.getFloat(name).toDouble())
                         }
                         AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
-                            val step = (limits.endInclusive - limits.start) / 20
+                            val step = (limits[1] - limits[0]) / 20
                             apply(value + if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) step else -step)
                         }
                         else -> super.performAccessibilityAction(host, action, args)
@@ -268,8 +269,8 @@ internal class NativeHomeTimelineControls(
             val requested = when (code) {
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_DOWN -> position(editingEnd) - 1.0
                 KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP -> position(editingEnd) + 1.0
-                KeyEvent.KEYCODE_MOVE_HOME -> limits.start
-                KeyEvent.KEYCODE_MOVE_END -> limits.endInclusive
+                KeyEvent.KEYCODE_MOVE_HOME -> limits[0]
+                KeyEvent.KEYCODE_MOVE_END -> limits[1]
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_SPACE -> null
                 else -> return false
             }

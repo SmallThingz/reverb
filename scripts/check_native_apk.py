@@ -207,6 +207,7 @@ REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
 CANVAS = 'Landroid/graphics/Canvas;'
 REFRESH_DRAW = '(' + CANVAS + 'Landroid/graphics/Paint;IIIIIFFZZJ)V'
+HOME_RANGE = SUPPLIER + 'HomeRangeMath;'
 PLAYER_TIME = SUPPLIER + 'PlayerTime;'
 TRIM_GEOMETRY = SUPPLIER + 'TrimGeometry;'
 TIMESTAMP = SUPPLIER + 'PlayerTimestampMeasure;'
@@ -218,6 +219,9 @@ CURRENT_MANAGED = MANAGED | {
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
 FILE_EXPORTS = {
+    HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
+                 'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
+                 'limits': '(DZ[D)V', 'moved': '(DZDDD[D)V', 'resizedEndpoint': '(DFFZDD)D'},
     PLAYER_TIME: {'recorderDurationText': '(J)' + STRING, 'formatRangeTimeInput': '(D)' + STRING,
                   'nativeLibraryPlayerTimeUnit': '(IZ)J', 'nativeLibraryPlayerTimeText': '(JZ)' + STRING,
                   'nativeLibraryTimeInput': '(I)' + STRING, 'parseNativeLibraryTimeInput': '(' + STRING + ')' + INTEGER},
@@ -240,7 +244,7 @@ SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update((REFRESH_VIEWPORT, BINDER))
-CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)}
+CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE}
 
 
 def contract_tables(contract):
@@ -666,6 +670,9 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner in retired:
                 require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
                 continue
+            if contract == 'current' and owner == HOME_RANGE:
+                require(name == '<init>' or name in exported[owner],
+                        f'unexpected HomeRangeMath invocation of {name} in {descriptor}')
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
@@ -708,6 +715,10 @@ def check_dex(blocks, contract='current'):
                         and (owner != BINDER or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        initializer = method_code(classes[HOME_RANGE], HOME_RANGE, '<clinit>', '()V')
+        require(re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? \{\}, '
+                          + re.escape(SUPPLIER + 'ReverbNativeLibraries;.loadCore:()V') + r'(?=\s|$)', initializer),
+                'missing ReverbNativeLibraries.loadCore in HomeRangeMath initializer')
         callback = method_code(classes[TYPOGRAPHY], TYPOGRAPHY, 'measureTimestamp', managed[TYPOGRAPHY]['measureTimestamp'])
         require(('static', TIMESTAMP, 'measure', exported[TIMESTAMP]['measure']) in control_call.findall(callback),
                 'missing PlayerTimestampMeasure.measure call in measureTimestamp')

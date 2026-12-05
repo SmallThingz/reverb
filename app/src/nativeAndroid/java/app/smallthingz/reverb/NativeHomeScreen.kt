@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
+
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
@@ -17,6 +20,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.homeRangeEndpointsValid
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import java.io.Closeable
 import java.lang.ref.WeakReference
@@ -117,11 +121,12 @@ internal class NativeHomeScreen(
         lateinit var beginDuration: () -> NativeHomeDurationEdit?
         var durationEdit: NativeHomeDurationEdit? = null
 
-        fun pinnedEndpoints(): Pair<Double, Double> {
+        fun pinnedEndpoints(out: DoubleArray) {
             val available = snapshot.durationSeconds
             val first = start.toFloat()
             val last = end.toFloat()
-            return rangeSnapshotStartSeconds(available, first, last) to rangeSnapshotEndSeconds(available, first, last)
+            out[0] = rangeSnapshotStartSeconds(available, first, last)
+            out[1] = rangeSnapshotEndSeconds(available, first, last)
         }
 
         fun durationBounds(): NativeHomeDurationBounds? {
@@ -884,8 +889,7 @@ internal class NativeHomeScreen(
             ready = { content.fineInputReady && validRange(d) },
             editingEnd = { d.editingEnd },
             endpoints = d::pinnedEndpoints,
-            apply = { start, end ->
-                val (previousStart, previousEnd) = d.pinnedEndpoints()
+            onChange = { previousStart, previousEnd, start, end ->
                 if (previousStart != start) d.start = start.toString()
                 if (previousEnd != end) d.end = end.toString()
                 content.bind(start, end)

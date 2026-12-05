@@ -14,6 +14,30 @@ from zipfile import ZipFile
 import check_native_apk as gate
 
 
+HOME_RANGE = 'Lapp/smallthingz/nativecomponents/reverb/HomeRangeMath;'
+HOME_LOADER = 'Lapp/smallthingz/nativecomponents/reverb/ReverbNativeLibraries;'
+HOME_CALLER = 'Lfixture/HomeRangeCaller;'
+HOME_ABI = {
+    'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
+    'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
+    'limits': '(DZ[D)V', 'moved': '(DZDDD[D)V', 'resizedEndpoint': '(DFFZDD)D',
+}
+HOME_CALLER_JAVA = '''package fixture;
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath;
+class HomeRangeCaller {
+    static void exercise(double d, float start, float end, boolean editingEnd, double requested, double[] out) {
+        HomeRangeMath.rangeSnapshotStartSeconds(d, start, end);
+        HomeRangeMath.rangeSnapshotEndSeconds(d, start, end);
+        HomeRangeMath.snapshotLength(d, start, end);
+        HomeRangeMath.homeRangeEndpointsValid(d, start, end);
+        HomeRangeMath.limits(d, editingEnd, out);
+        double lower = out[0], upper = out[1];
+        HomeRangeMath.moved(d, editingEnd, requested, lower, upper, out);
+        HomeRangeMath.resizedEndpoint(d, start, end, editingEnd, upper, requested);
+    }
+}'''
+
+
 def manifest(activity='.MainActivity', extra=''):
     return f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
       package="{gate.PACKAGE}"><application><activity android:name="{activity}" android:exported="true">
@@ -49,7 +73,14 @@ def other_classes():
     signature = '(' + gate.CANVAS + ')V'
     viewport = method('draw', signature, 'PUBLIC') + callback(gate.REFRESH_VIEWPORT, 'draw').replace('()V', signature)
     blocks = [dex_class(gate.REFRESH_VIEWPORT, viewport + call(gate.REFRESH, 'draw', gate.REFRESH_DRAW).replace('invoke-direct', 'invoke-static/range'))]
-    for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
+    load_core = '000000: 7100 0000 0000 |0000: invoke-static {}, ' + HOME_LOADER + '.loadCore:()V\n'
+    blocks.extend((
+        dex_class(HOME_RANGE, ''.join(method(n, s, 'PUBLIC STATIC NATIVE') for n, s in HOME_ABI.items())
+                  + callback(HOME_RANGE, '<clinit>') + load_core),
+        dex_class(HOME_CALLER, ''.join(call(HOME_RANGE, n, s).replace('invoke-direct', 'invoke-static/range')
+                                       for n, s in HOME_ABI.items())),
+    ))
+    for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
                                  'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
                                  'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
@@ -98,16 +129,64 @@ def listener():
                      + call(gate.LISTENER, 'onClickWithToken', sig))
 
 
+def fixture_blocks(*secondary, primary=None):
+    if primary is None:
+        primary = dex_class(gate.ACTIVITY, callback(gate.ACTIVITY, 'onCreate') + call(gate.WINDOW, '<init>', '()V'),
+                            'Landroid/app/Activity;') + window()
+    interface, name, sig = gate.BRIDGES[gate.WATCHER]
+    primary += other_classes() + dex_class(gate.WATCHER, managed(gate.WATCHER) + f"    #0 : '{interface}'\n" + method(name, sig)
+                         + callback(gate.WATCHER, 'afterTextChanged') + call(gate.WATCHER, name, sig))
+    for dex in (primary, *secondary):
+        yield from gate.class_blocks(io.StringIO(dex))
+
+
 class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
-        if primary is None:
-            primary = dex_class(gate.ACTIVITY, callback(gate.ACTIVITY, 'onCreate') + call(gate.WINDOW, '<init>', '()V'),
-                                'Landroid/app/Activity;') + window()
-        interface, name, sig = gate.BRIDGES[gate.WATCHER]
-        primary += other_classes() + dex_class(gate.WATCHER, managed(gate.WATCHER) + f"    #0 : '{interface}'\n" + method(name, sig)
-                             + callback(gate.WATCHER, 'afterTextChanged') + call(gate.WATCHER, name, sig))
-        gate.check_dex(block for dex in (primary, *secondary)
-                       for block in gate.class_blocks(io.StringIO(dex)))
+        gate.check_dex(fixture_blocks(*secondary, primary=primary))
+
+    def test_home_range_static_native_descriptors(self):
+        good = dict(fixture_blocks(listener()))
+        bridge = good[HOME_RANGE]
+        for name, sig in HOME_ABI.items():
+            # In particular [D is not [F, and resize takes two floats followed by ZDD.
+            wrong_sig = (sig.replace('[D', '[F') if '[D' in sig else
+                         '(DFFZFD)D' if name == 'resizedEndpoint' else sig.replace('D', 'F', 1))
+            decl = method(name, sig, 'PUBLIC STATIC NATIVE')
+            self.assertIn(decl, bridge)
+            for bad in (method(name, wrong_sig, 'PUBLIC STATIC NATIVE'), method(name, sig, 'PUBLIC NATIVE'),
+                        method(name, sig, 'PUBLIC STATIC')):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    gate.check_dex((good | {HOME_RANGE: bridge.replace(decl, bad)}).items())
+        stale = method('homeRangeMinimumSeconds', '(D)F', 'PUBLIC STATIC NATIVE')
+        with self.assertRaisesRegex(ValueError, 'unexpected native methods.*homeRangeMinimumSeconds'):
+            gate.check_dex((good | {HOME_RANGE: bridge + stale}).items())
+
+    def test_home_range_requires_each_call(self):
+        good = dict(fixture_blocks(listener()))
+        caller = good[HOME_CALLER]
+        for name, sig in HOME_ABI.items():
+            target = HOME_RANGE + '.' + name + ':' + sig
+            self.assertIn(target, caller)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
+                gate.check_dex((good | {HOME_CALLER: caller.replace(target, 'Lother/Math;.' + name + ':' + sig)}).items())
+
+    def test_home_range_rejects_stale_secondary_calls(self):
+        for name, sig in (('limits', '(DZ[F)V'), ('limits', '(D[DZ)V'),
+                          ('moved', '(DZDDD[F)V'), ('moved', '(DZDD[DD)V'),
+                          ('resizedEndpoint', '(DFFZD)D'), ('resizedEndpoint', '(DFFZFD)D'),
+                          ('homeRangeMinimumSeconds', '(D)F')):
+            stale = call(HOME_RANGE, name, sig).replace('invoke-direct', 'invoke-static/range')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                self.check(listener(), dex_class('Lsecondary/OldRangeCaller;', stale))
+
+    def test_home_range_load_core_in_clinit(self):
+        good = dict(fixture_blocks(listener()))
+        bridge = good[HOME_RANGE]
+        for old, new in (('.<clinit>:', '.unused:'), ('.loadCore:', '.loadRenderer:'),
+                         (HOME_LOADER, 'Lother/Loader;'), ('invoke-static {}', 'invoke-direct {}')):
+            self.assertIn(old, bridge)
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'loadCore'):
+                gate.check_dex((good | {HOME_RANGE: bridge.replace(old, new)}).items())
 
     def test_actual_secondary_bridge_and_saved_state_model(self):
         self.check(listener() + dex_class(gate.APP + 'nativeui/NativeListSavedPosition;'))
@@ -345,6 +424,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
         sources['App.java'] = src
+        sources['HomeRangeCaller.java'] = HOME_CALLER_JAVA
         sources.pop('NativeMeasuredBlob.java')
         root = Path(gate.__file__).resolve().parents[1]
         java = root / gate.SUPPLIER_ROOT / 'java'
@@ -416,6 +496,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                         '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
                         os.pathsep.join((android, str(directory), stdlib)), '-d', directory, stubs,
                         product / 'NativeLibraryPanelViewport.kt', product / 'NativeLibraryRefreshViewport.kt'], check=True)
+    return dump_fixture_classes(directory, android, d8_classpath)
+
+
+def dump_fixture_classes(directory, android, d8_classpath=()):
     subprocess.run([os.environ['D8'], '-JXmx256M', '--thread-count', '1', '--min-api', '28', '--lib', android, *d8_classpath, '--output', directory,
                     *sorted(directory.rglob('*.class'))], check=True)
     dump = subprocess.check_output([os.environ.get('DEXDUMP', 'dexdump'), '-d', '-n', directory / 'classes.dex'], text=True)
@@ -424,6 +508,24 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
 
 @unittest.skipUnless(os.getenv('D8') and os.getenv('ANDROID_JAR'), 'set D8 and ANDROID_JAR for SDK fixtures')
 class CompiledDexBoundaryTest(unittest.TestCase):
+    def test_compiled_home_range_math(self):
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        android = os.environ['ANDROID_JAR']
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            caller = directory / 'HomeRangeCaller.java'
+            caller.write_text(HOME_CALLER_JAVA)
+            subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-classpath', android,
+                            '-d', directory, caller, *(java / (o[1:-1] + '.java') for o in (HOME_RANGE, HOME_LOADER))],
+                           check=True)
+            real = dump_fixture_classes(directory, android)
+        self.assertEqual(real.keys(), {HOME_RANGE, HOME_LOADER, HOME_CALLER})
+        good = dict(fixture_blocks(listener())) | real
+        gate.check_dex(good.items())
+        calls = re.findall(r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, ' + re.escape(HOME_RANGE)
+                           + r'\.([^:]+):(\S+)', real[HOME_CALLER])
+        self.assertCountEqual(calls, HOME_ABI.items())
+
     def test_compiled_jni_owners_and_independently_broken_dex_definitions(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -908,6 +1010,29 @@ class PackageBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
             gate.check_library(path, 'x86_64', report=table)
 
+    def test_home_range_exports_only_in_current_small_core(self):
+        core = 'libreverb_file_move.so'
+        exports, _ = gate.contract_tables('current')
+        self.assertEqual(exports[HOME_RANGE], HOME_ABI)
+        self.assertIn(HOME_RANGE, gate.library_owners(core, 'current'))
+        for other in ('libreverb_ui.so', 'libsmallthingz_ui_jni.so'):
+            self.assertNotIn(HOME_RANGE, gate.library_owners(other, 'current'))
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            with self.subTest(profile=profile):
+                exported, managed = gate.contract_tables(profile)
+                self.assertNotIn(HOME_RANGE, exported)
+                self.assertNotIn(HOME_RANGE, managed)
+                self.assertNotIn(HOME_RANGE, gate.library_owners(core, profile))
+        symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                   for owner in gate.library_owners(core, 'current') for name in exports[owner]}
+        path = self.root / core
+        path.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        for name in HOME_ABI:
+            missing = 'Java_app_smallthingz_nativecomponents_reverb_HomeRangeMath_' + name
+            table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols - {missing})
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
+                gate.check_library(path, 'x86_64', report=table)
+
     def test_each_renderer_export_must_be_defined_and_each_lookup_present(self):
         path = self.root / 'libreverb_ui.so'
         literals = gate.lookup_literals()
@@ -1280,7 +1405,8 @@ class DynamicMaterialLinkTest(unittest.TestCase):
                 gate.check_surface_linkage('fixture', self.reports())
 
     def test_wrong_file_move_and_dialog_providers(self):
-        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog', 'AboutBrandJni_rasterize', 'LibraryRefreshJni_draw'):
+        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog',
+                       'AboutBrandJni_rasterize', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):

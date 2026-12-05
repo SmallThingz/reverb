@@ -15,6 +15,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.homeRangeEndpointsValid
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -40,6 +42,13 @@ internal class NativeHomeRangeInput(
     private var heldSince = -1L
     private var relativeRemainder = 0.0
     private var startActive = true
+    private val slots = DoubleArray(2)
+    private val startMin: Double
+    private val startMax: Double
+    private val endMin: Double
+    private val endMax: Double
+    private val activeMin get() = if (startActive) startMin else endMin
+    private val activeMax get() = if (startActive) startMax else endMax
     private val density = view.resources.displayMetrics.density
     private val slop = ViewConfiguration.get(view.context).scaledTouchSlop
     private var pointer = -1
@@ -84,6 +93,12 @@ internal class NativeHomeRangeInput(
     }
 
     init {
+        HomeRangeMath.limits(duration, false, slots)
+        startMin = slots[0]
+        startMax = slots[1]
+        HomeRangeMath.limits(duration, true, slots)
+        endMin = slots[0]
+        endMax = slots[1]
         view.isFocusable = true
         view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         view.overlay.add(marks)
@@ -104,9 +119,8 @@ internal class NativeHomeRangeInput(
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = android.widget.SeekBar::class.java.name
                 info.contentDescription = view.context.getString(label)
-                val limits = homeRangeEndpointLimits(duration, !startActive)
                 info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
-                    limits.start.toFloat(), limits.endInclusive.toFloat(), active.toFloat())
+                    activeMin.toFloat(), activeMax.toFloat(), active.toFloat())
                 info.isScrollable = true
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
                     view.context.getString(otherLabel)))
@@ -131,7 +145,8 @@ internal class NativeHomeRangeInput(
 
     fun bind(lower: Double, upper: Double) {
         if (lower == upper && lower in 0.0..duration) {
-            val (first, last) = homeRangeMovedEndpoints(duration, !startActive, lower, lower, upper)
+            HomeRangeMath.moved(duration, !startActive, lower, lower, upper, slots)
+            val (first, last) = slots
             if (homeRangeEndpointsValid(duration, first, last)) {
                 cancel()
                 update(first, last)
@@ -168,7 +183,8 @@ internal class NativeHomeRangeInput(
 
     private fun move(value: Double): Boolean {
         if (!value.isFinite()) return false
-        val (lower, upper) = homeRangeMovedEndpoints(duration, !startActive, value, start, end)
+        HomeRangeMath.moved(duration, !startActive, value, start, end, slots)
+        val (lower, upper) = slots
         if (lower == start && upper == end || !homeRangeEndpointsValid(duration, lower, upper)) return false
         update(lower, upper)
         targetSelected(!startActive)
@@ -188,7 +204,8 @@ internal class NativeHomeRangeInput(
             targetSelected(editingEnd)
             return true
         }
-        val (lower, upper) = homeRangeMovedEndpoints(duration, editingEnd, requested, start, end)
+        HomeRangeMath.moved(duration, editingEnd, requested, start, end, slots)
+        val (lower, upper) = slots
         if (!homeRangeEndpointsValid(duration, lower, upper)) return false
         targetSelected(editingEnd)
         if (!ready()) return false
@@ -203,8 +220,9 @@ internal class NativeHomeRangeInput(
         if (pointer >= 0) cancel()
         begin()
         if (!admitted()) return false
-        val requested = (if (relative) active + relativeRemainder + value else value).coerceIn(homeRangeEndpointLimits(duration, !startActive))
-        val (lower, upper) = homeRangeMovedEndpoints(duration, !startActive, requested, start, end)
+        val requested = (if (relative) active + relativeRemainder + value else value).coerceIn(activeMin, activeMax)
+        HomeRangeMath.moved(duration, !startActive, requested, start, end, slots)
+        val (lower, upper) = slots
         if (!homeRangeEndpointsValid(duration, lower, upper)) return false
         val changed = lower != start || upper != end
         if (changed) update(lower, upper)

@@ -95,7 +95,6 @@ QuickSettingsTileActions
 QuickSettingsTileDuration
 RangeExportAudio
 RangePreviewFailureDelivery
-RangeSnapshotSelection
 RecorderPreferences
 RecorderStateReadErrorGate
 RecordingAudioWriter
@@ -212,7 +211,7 @@ if (System.getProperty('os.name') == 'Linux') {
     def hostCore = tasks.register('buildReverbLinuxTestCore', Exec) {
         inputs.file hostScript
         inputs.file hostAndroidJar
-        inputs.files(fileTree(platform) { include '*.c', '*.cpp', 'cpp/*.c', 'cpp/*.cpp', 'cpp/*.inc', 'java/**/*.java' })
+        inputs.files(fileTree(platform) { include '*.c', '*.cpp', 'cpp/*.c', 'cpp/*.cpp', 'cpp/*.inc', 'cpp/*.hpp', 'java/**/*.java' })
         inputs.property 'hostArch', System.getProperty('os.arch')
         inputs.property 'javaHome', System.getProperty('java.home')
         outputs.file hostDir.map { it.file('libreverb_file_move.so') }

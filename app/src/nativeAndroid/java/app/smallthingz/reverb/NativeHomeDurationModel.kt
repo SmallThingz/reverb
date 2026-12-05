@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
+
 /** The published bounds change with the endpoint. The begin callback belongs to one draft. */
 internal data class NativeHomeDurationModel(
     val seconds: Double,
@@ -15,27 +19,18 @@ internal fun interface NativeHomeDurationEdit {
 internal class NativeHomeDurationBounds(
     val available: Double, val start: Float, val end: Float, val editingEnd: Boolean, cap: Double,
 ) {
-    private val first = rangeSnapshotStartSeconds(available, start, end)
-    private val last = rangeSnapshotEndSeconds(available, start, end)
-    val seconds = last - first
-    val maximum = minOf(cap, if (editingEnd) available - first else last)
+    val seconds: Double
+    val maximum: Double
+
+    init {
+        val first = rangeSnapshotStartSeconds(available, start, end)
+        val last = rangeSnapshotEndSeconds(available, start, end)
+        seconds = last - first
+        maximum = minOf(cap, if (editingEnd) available - first else last)
+    }
 
     /** Choose the closest service-representable endpoint inside the exact cap. */
-    fun resizedEndpoint(request: Double): Double? {
-        if (!request.isFinite() || !maximum.isFinite() || maximum <= 0.0) return null
-        val minimum = minOf(homeRangeMinimumSeconds(available).toDouble(), maximum)
-        val amount = request.coerceIn(minimum, maximum)
-        if (editingEnd) {
-            var candidate = (first + amount).coerceAtMost(available).toFloat()
-            if (candidate <= start) candidate = Math.nextUp(start)
-            if (rangeSelectionDurationExactSeconds(start, candidate, available) > maximum)
-                candidate = Math.nextDown(candidate)
-            return rangeSnapshotEndSeconds(available, start, candidate).takeIf { it > first }
-        }
-        var candidate = (last - amount).coerceAtLeast(0.0).toFloat()
-        if (candidate >= end) candidate = Math.nextDown(end)
-        if (rangeSelectionDurationExactSeconds(candidate, end, available) > maximum)
-            candidate = Math.nextUp(candidate)
-        return rangeSnapshotStartSeconds(available, candidate, end).takeIf { it < last }
-    }
+    fun resizedEndpoint(request: Double): Double? =
+        HomeRangeMath.resizedEndpoint(available, start, end, editingEnd, maximum, request)
+            .takeUnless { it.isNaN() }
 }

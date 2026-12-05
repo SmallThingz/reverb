@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
 
 import android.view.MotionEvent
@@ -418,10 +419,11 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
     fun fineAdjustAudioTargetTracksSelectedBoundaryAndHonorsBounds() {
         openRange(40.0)
         setValues(10f, 30f)
+        val limits = DoubleArray(2)
         fun project(end: Boolean, pending: Float): Float {
             select(end)
-            val limits = homeRangeEndpointLimits(40.0, selectedEnd)
-            return NativeFineSeekPosition().project(endpoint(selectedEnd), pending, limits.start, limits.endInclusive).toFloat()
+            HomeRangeMath.limits(40.0, selectedEnd, limits)
+            return NativeFineSeekPosition().project(endpoint(selectedEnd), pending, limits[0], limits[1]).toFloat()
         }
         assertEquals(10.25f, project(false, 0.25f), 0.0001f)
         assertEquals(39.95f, project(false, 100f), 0.0001f)
