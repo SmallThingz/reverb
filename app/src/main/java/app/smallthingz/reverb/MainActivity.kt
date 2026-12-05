@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
+
 import app.smallthingz.nativecomponents.reverb.EntryPolicy.restoreRoutes
 import app.smallthingz.nativecomponents.reverb.ReverbEntryWindow
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout

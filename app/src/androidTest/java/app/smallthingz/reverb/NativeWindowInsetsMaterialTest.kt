@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
+
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
