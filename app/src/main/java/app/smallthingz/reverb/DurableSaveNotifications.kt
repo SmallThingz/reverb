@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
@@ -92,7 +94,7 @@ internal object DurableSaveNotifications {
 
     private fun buildNotification(context: Context, job: PendingSave, view: RenderedSaveNotification): Notification {
         val failed = job.phase == SavePhase.FAILED
-        val intent = Intent(context, MainActivity::class.java).apply {
+        val intent = launchIntent(context).apply {
             action = "${context.packageName}.SAVE_JOB.${job.id}"
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }

@@ -204,6 +204,7 @@ for old, new in MIGRATED.items():
         methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J'}
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
 ROUTE_STACK = SUPPLIER + 'NativeRouteStack;'
+ENTRY_POLICY = SUPPLIER + 'EntryPolicy;'
 ROUTE_FIELDS = {'entries': '[B', 'depth': 'I', 'current': STRING, 'NAMES': '[' + STRING}
 REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
@@ -302,6 +303,8 @@ FILE_EXPORTS = {
         'geometry': '(JI)J', 'requestedPosition': '(IFII)F', 'positionThresholdFraction': '(IF)F',
         'snapBounds': '(JIZZZ)J',
         'snapDistance': '(JIZZFFFFZ)F', 'coerceAnimationValue': '(FF)F', 'beyondBoundsIndices': '(IIZZI)J'},
+    ENTRY_POLICY: {'orientation': '(I)I', 'launchIntent': '(' + CONTEXT + ')Landroid/content/Intent;',
+                   'restoreRoutes': '(ZLandroid/os/Bundle;Landroid/os/Bundle;)' + ROUTE_STACK},
     ROUTE_STACK: {'restore': '(ZLjava/util/List;)V', 'snapshot': '()Ljava/util/ArrayList;',
                   'navigate': '(' + STRING + ')Z', 'openSavedRecordingLibrary': '()Z', 'back': '()Z'},
     SUPPLIER + 'ShuttlePcmJni;': {'coarsePhaseNative': '([B[BIZIIIIIII)I',
@@ -320,7 +323,7 @@ SUPPLIER_STATIC = SUPPLIER_OWNERS - {REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
 DEX_OWNERS.update((REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
-CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL}
+CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL, ENTRY_POLICY}
 
 
 def supplier_static(owner, name):
@@ -568,6 +571,8 @@ def check_supplier_source(source, owner):
         first, *nested = t.split('.')
         path = (BINDER[1:-1] if owner == TIMESTAMP and first == 'Binder' else
                 owner[1:-1] if first == name else imports.get(first, 'java/lang/' + first))
+        if owner == ENTRY_POLICY and t == 'NativeRouteStack':
+            return 'L' + imports.get(t, ROUTE_STACK[1:-1]) + ';'
         return primitives.get(t, 'L' + '$'.join([path, *nested]) + ';')
 
     declarations = re.findall(r'\b(public|private)\s+(static\s+)?native\s+(?:@Nullable\s+)?([\w.\[\]<>]+)\s+'
@@ -916,6 +921,8 @@ def check_dex(blocks, contract='current'):
                 'missing PlayerTimestampMeasure.measure call in measureTimestamp')
         check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
+        require(re.search(r"name\s*: '<init>'\s+type\s*: '\(\)V'\s+access\s*: 0x[0-9a-fA-F]+ \([^)]*\bPRIVATE\b", route),
+                'missing private entry route constructor')
         ctor = method_code(route, ROUTE_STACK, '<init>', '(ZLjava/util/List;)V')
         require(any(op == 'direct' and target == ROUTE_STACK and name == 'restore' and sig == exported[ROUTE_STACK][name]
                     for op, target, name, sig in control_call.findall(ctor)), 'missing private route restore invocation in constructor')

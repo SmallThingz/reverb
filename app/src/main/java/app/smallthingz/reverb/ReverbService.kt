@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
 
@@ -5979,7 +5981,7 @@ open class ReverbService : Service() {
         content: ForegroundNotificationContent,
         onlyAlertOnce: Boolean = false,
     ): Notification {
-        val intent = Intent(this, MainActivity::class.java)
+        val intent = launchIntent(this)
         val pendingIntent = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
 
         return NotificationCompat.Builder(this, BACKGROUND_NOTIFICATION_CHANNEL_ID)

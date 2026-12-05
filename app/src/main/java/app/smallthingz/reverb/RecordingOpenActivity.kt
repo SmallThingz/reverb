@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -83,7 +85,7 @@ class RecordingOpenActivity : ComponentActivity() {
         if (!navigationAllowed()) return
         runCatching {
             startActivity(
-                Intent(this, MainActivity::class.java).apply {
+                launchIntent(this).apply {
                     addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or

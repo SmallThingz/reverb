@@ -18,7 +18,7 @@ trap 'exit 1' HUP INT TERM
 
 classes=(NoReplaceMoveJni ShuttlePcmJni NativeRouteStack CaptureBatchClock OnboardingViewport VisualizationFft AboutBrandJni LibraryRefreshJni PlayerTime TrimGeometry PlayerTimestampMeasure HomeRangeMath CatalogScrollMotionJni WaveformEnvelope)
 units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch_clock.cpp onboarding_viewport.cpp cpp/visualization_fft.c cpp/about_brand.cpp cpp/library_refresh.cpp cpp/player_time.cpp cpp/trim_geometry.cpp cpp/timestamp_measure.cpp cpp/home_range_math.cpp cpp/catalog_scroll_motion.cpp cpp/waveform_envelope.c)
-sources=("$java/ReverbNativeLibraries.java")
+sources=("$java/ReverbNativeLibraries.java" "$java/EntryPolicy.java")
 classes+=(FeedbackTimeout HomeBufferMotion)
 units+=(cpp/feedback_timeout.cpp cpp/home_buffer_motion.cpp)
 classes+=(FeedbackVisibilityMotion LibraryToolbarMotion SettingsSavePolicy AboutBackdrop)
@@ -37,7 +37,11 @@ for i in "${!units[@]}"; do
         *.cpp) compiler=("${CXX:-c++}" -std=c++17) ;;
         *.c)   compiler=("${CC:-cc}" -std=c11 -D_GNU_SOURCE) ;;
     esac
-    "${compiler[@]}" "${flags[@]}" -include "$tmp/app_smallthingz_nativecomponents_reverb_${classes[i]}.h" \
+    headers=(-include "$tmp/app_smallthingz_nativecomponents_reverb_${classes[i]}.h")
+    if [[ ${units[i]} == route_policy.c ]]; then
+        headers+=(-include "$tmp/app_smallthingz_nativecomponents_reverb_EntryPolicy.h")
+    fi
+    "${compiler[@]}" "${flags[@]}" "${headers[@]}" \
         -c "$src/${units[i]}" -o "$tmp/$i.o"
 done
 "${CXX:-c++}" -std=c++17 "${flags[@]}" -include "$tmp/app_smallthingz_nativecomponents_reverb_ShuttlePcmJni.h" \

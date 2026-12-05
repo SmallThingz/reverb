@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import app.smallthingz.nativecomponents.reverb.NativeRouteStack
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.restoreRoutes
 import android.app.Application
 import android.app.Activity
 import android.content.Intent
@@ -51,7 +51,7 @@ class NativeSavedStateMigrationTest {
         val saved = old.save()
         val next = Owner(saved)
         val states = migratedNativeScreenStates(next.savedStateRegistry, saved)
-        val routes = NativeRouteStack(false, migratedNativeRoutes(saved, states))
+        val routes = restoreRoutes(false, saved, states)
         assertEquals("incidents", routes.current)
         assertTrue(routes.back())
         assertEquals("library", routes.current)
@@ -73,7 +73,7 @@ class NativeSavedStateMigrationTest {
         assertEquals("original-launcher", settings.getString("native_settings_directory_result_key"))
         assertEquals(listOf(true, false, true, "uri"), settings.getSerializable("picker"))
         assertEquals(42, states?.getBundle("about")?.getInt("about_scroll"))
-        val routes = NativeRouteStack(false, migratedNativeRoutes(saved, states))
+        val routes = restoreRoutes(false, saved, states)
         assertEquals(listOf("home", "library", "settings", "about"), routes.snapshot())
         assertTrue(routes.back())
         assertEquals("settings", routes.current)
@@ -148,14 +148,14 @@ class NativeSavedStateMigrationTest {
             }
             val states = migratedNativeScreenStates(Owner().savedStateRegistry, saved)
             assertNull(states?.getBundle("settings")?.getSerializable("picker"))
-            assertEquals(listOf("home", "settings"), migratedNativeRoutes(saved, states))
+            assertEquals(listOf("home", "settings"), restoreRoutes(false, saved, states).snapshot())
         }
     }
 
     @Test fun brokenModernRoutesDoNotReopenStaleLegacyPanels() {
         val saved = Bundle().apply { putSerializable(NATIVE_ROUTES, arrayListOf("home", 42)) }
         val states = Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "about")) }
-        assertNull(migratedNativeRoutes(saved, states))
+        assertEquals(listOf("home"), restoreRoutes(false, saved, states).snapshot())
     }
 
     private fun throughParcel(bundle: Bundle): Bundle {
@@ -213,7 +213,7 @@ class NativeSavedStateMigrationTest {
         val next = Owner(saved)
         val states = requireNotNull(migratedNativeScreenStates(next.savedStateRegistry, saved))
         assertEquals(157, requireNotNull(states.getBundle("about")).getInt("about_scroll"))
-        assertEquals(listOf("home", "library", "about"), migratedNativeRoutes(saved, states))
+        assertEquals(listOf("home", "library", "about"), restoreRoutes(false, saved, states).snapshot())
         val again = Owner(throughParcel(next.save())).savedStateRegistry
         val linked = requireNotNull(again.consumeRestoredStateForKey(key))
         assertEquals(key, linked.getString("unrelated"))
@@ -264,6 +264,6 @@ class NativeSavedStateMigrationTest {
         }
         val states = migratedNativeScreenStates(Owner().savedStateRegistry, saved)
         assertTrue(requireNotNull(states).isEmpty)
-        assertEquals(listOf("home"), migratedNativeRoutes(saved, states))
+        assertEquals(listOf("home"), restoreRoutes(false, saved, states).snapshot())
     }
 }

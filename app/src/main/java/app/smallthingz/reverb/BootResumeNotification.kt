@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.Manifest
 import android.app.AppOpsManager
 import android.app.NotificationManager
@@ -251,7 +253,7 @@ internal object BootResumeNotification {
 
     private fun bootNotice(context: Context, channel: String, title: Int, detail: String): NotificationCompat.Builder {
         // Opening the ordinary app re-reads current capture intent. This token never carries Start authority.
-        val intent = Intent(context, MainActivity::class.java).apply {
+        val intent = launchIntent(context).apply {
             action = "${context.packageName}.REVIEW_RECORDING_AFTER_BOOT"
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }

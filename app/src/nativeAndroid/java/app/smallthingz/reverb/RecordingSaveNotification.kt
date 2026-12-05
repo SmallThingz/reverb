@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
@@ -209,7 +211,7 @@ internal fun buildCaptureFailureNotification(context: Context, message: String):
     val pendingIntent = PendingIntent.getActivity(
         context,
         1,
-        Intent(context, MainActivity::class.java).apply {
+        launchIntent(context).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         },
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

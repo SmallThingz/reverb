@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -572,7 +574,7 @@ class RecordingPlaybackService : Service() {
             RecordingPlaybackPhase.PLAYING -> R.string.recording_playback_playing
             RecordingPlaybackPhase.PAUSED -> R.string.recording_playback_paused
         }
-        val open = recording?.let { RecordingPlaybackRequest.intentFor(this, it) } ?: Intent(this, MainActivity::class.java).apply {
+        val open = recording?.let { RecordingPlaybackRequest.intentFor(this, it) } ?: launchIntent(this).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val builder = NotificationCompat.Builder(this, CHANNEL)

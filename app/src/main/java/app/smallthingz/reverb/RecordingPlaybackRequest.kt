@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
+
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -28,7 +30,7 @@ internal data class RecordingPlaybackRequest(
         private const val EXTRA = "reverb_saved_recording_playback"
 
         fun intentFor(context: Context, recording: RecordingEntity): Intent =
-            Intent(context, MainActivity::class.java).apply {
+            launchIntent(context).apply {
                 action = recordingSavedPendingIntentAction(context.packageName, recording.id, recording.fileIdentity)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA, RecordingPlaybackRequest(UUID.randomUUID().toString(), recording.id,

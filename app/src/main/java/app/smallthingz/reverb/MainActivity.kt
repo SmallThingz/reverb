@@ -1,14 +1,14 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.EntryPolicy.restoreRoutes
+import app.smallthingz.nativecomponents.reverb.ReverbEntryWindow
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Bundle
-import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -18,7 +18,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -35,7 +34,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.android.awaitFrame
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ReverbEntryWindow() {
     private lateinit var motion: NativeScreenMotion
     private lateinit var root: FrameLayout
     private lateinit var insetHost: NativeWindowInsetsFrame
@@ -154,23 +153,21 @@ class MainActivity : ComponentActivity() {
     private var playbackRequest: RecordingPlaybackRequest? = null
     private var hiddenLibraryRefresh: Job? = null
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        requestedOrientation = if (resources.configuration.smallestScreenWidthDp >= 600)
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        installSplashScreen()
+    override fun resolveLaunchTheme(): Int {
         theme = ThemePresentationOwner(getConfiguredThemeMode(this))
         theme.observeCommitted(processCommittedTheme.state.value)
-        setTheme(if (theme.mode.nativeIsDark(systemDark())) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light)
-        super.onCreate(savedInstanceState)
-        configureSystemBars()
+        return if (theme.mode.nativeIsDark(systemDark())) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
+    }
+
+    override fun mountRecorderWindow(savedInstanceState: Bundle?) {
         insetHost = NativeWindowInsetsFrame(this)
         motion = NativeScreenMotion(this)
         root = motion.content
         insetHost.addView(motion, FrameLayout.LayoutParams(-1, -1))
         pendingState = migratedNativeScreenStates(savedStateRegistry, savedInstanceState) ?: Bundle()
-        routes = NativeRouteStack(
+        routes = restoreRoutes(
             onboardingPendingForUi(processOnboardingFinish.state.value) { isOnboardingPending(this) },
-            migratedNativeRoutes(savedInstanceState, pendingState),
+            savedInstanceState, pendingState,
         )
         pendingState.remove(NATIVE_ROUTES)
         resultHost = NativeScreenResultHost(activityResultRegistry, routes,
@@ -564,14 +561,6 @@ class MainActivity : ComponentActivity() {
             deletionConsentLauncher = null
         }
         resultHost.abandonDeletionConsent(token)
-    }
-
-    @Suppress("DEPRECATION")
-    private fun configureSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        // Below edge-to-edge enforcement, an opaque navigation bar keeps its launch-theme color.
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
     }
 
     private fun systemDark(): Boolean = displayNightObserver?.dark?.value ?:

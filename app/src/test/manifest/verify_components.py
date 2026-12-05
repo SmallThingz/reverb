@@ -1,5 +1,6 @@
 """Source manifest audit at the reviewed base, not an AGP merger or DEX inspector."""
 from pathlib import Path
+from hashlib import sha256
 import re
 import subprocess
 import sys
@@ -126,11 +127,45 @@ def check():
         if p not in production or p not in selected:
             raise ValueError(f'{stem}: no longer selected')
         verified.add(str(p.relative_to(ROOT)))
+    # The public component is still the app Activity: pin its implementation AND the
+    # supplier lifecycle/route bootstrap, not merely the unchanged manifest name.
+    main = 'app/src/main/java/app/smallthingz/reverb/'
+    native = 'app/src/nativeAndroid/java/app/smallthingz/reverb/'
+    supplier = 'native-components/app/reverb/android/java/app/smallthingz/nativecomponents/reverb/'
+    boundary = {
+        main + 'MainActivity.kt': '3e861e508ec7c15fb72c1e8d14683d706e301911a56812f51e4a3cf2e0256e34',
+        supplier + 'ReverbEntryWindow.java': '11396eb87372adccdfce493d0498dc9d805b3bdf5c08a70ffefbd4f8cea77cff',
+        supplier + 'EntryPolicy.java': '80d49b3e38060bb99299d662df972ff1aa38389a316d8b35f3ef741a1419cf9e',
+        supplier + 'NativeRouteStack.java': '2910571efaf90502daad4d83eee2bd28b5dcfab58d46880d28a74d9b54b1ba13',
+    }
+    # Native launch target, saved Bundle precedence and route decoding are part of this
+    # reviewed component boundary, not managed behavior hidden behind the supplier name.
+    compare('c8d470a01253da408e1c1f6b039ac09c273f845ed020cc26994dc9e258936565', sha256((ROOT /
+            'native-components/app/reverb/android/route_policy.c').read_bytes()).hexdigest(), 'entry JNI policy')
+    producers = {main + name + '.kt' for name in (
+        'BootResumeNotification', 'DurableSaveNotifications', 'RecordingOpenActivity',
+        'RecordingPlaybackRequest', 'RecordingPlaybackService', 'ReverbService',
+    )} | {native + 'RecordingSaveNotification.kt'}
+    for p in boundary.keys() | producers:
+        if ROOT / p not in production or ROOT / p not in selected:
+            raise ValueError(f'{p}: entry contract no longer selected')
+        verified.add(p)
     for p in sorted(verified):
-        reviewed = git('show', BASE + ':' + p)
-        if p == 'app/src/main/java/app/smallthingz/reverb/MainActivity.kt':
-            reviewed = reviewed.replace(b'\nimport ', b'\nimport app.smallthingz.nativecomponents.reverb.NativeRouteStack\nimport ', 1)
-        compare(reviewed, (ROOT / p).read_bytes(), p)
+        actual = (ROOT / p).read_bytes()
+        if p in boundary:
+            compare(boundary[p], sha256(actual).hexdigest(), p)
+        elif p in producers:
+            # Outside explicit Intent construction, retain the exact pre-bootstrap bytes,
+            # including request codes, flags, extras and capture/consent operations.
+            prior = git('show', '38401aed:' + p)
+            restored = actual.replace(
+                b'\nimport app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent\n', b'', 1)
+            restored, count = re.subn(rb'launchIntent\((this|context)\)',
+                                      rb'Intent(\1, MainActivity::class.java)', restored)
+            compare(1, count, p)
+            compare(prior, restored, p)
+        else:
+            compare(git('show', BASE + ':' + p), actual, p)
 
 
 if __name__ == '__main__':

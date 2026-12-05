@@ -129,13 +129,6 @@ internal fun migratedNativeScreenStates(registry: SavedStateRegistry, saved: Bun
     }.takeUnless { it.isEmpty }
 }
 
-@Suppress("DEPRECATION")
-internal fun migratedNativeRoutes(saved: Bundle?, states: Bundle?): List<String>? {
-    val source = if (saved?.containsKey(NATIVE_ROUTES) == true) saved else states
-    val raw = source?.get(NATIVE_ROUTES) as? List<*> ?: return null
-    return raw.map { it as? String ?: return null }
-}
-
 /** Settings calls this after installing its restored owner, and unregisters on destruction.
  * Keep the original key in Settings.saveState while that picker is outstanding. */
 @Suppress("DEPRECATION")

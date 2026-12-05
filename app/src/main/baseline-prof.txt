@@ -1,2 +1,4 @@
-HSPLapp/smallthingz/reverb/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLapp/smallthingz/nativecomponents/reverb/ReverbEntryWindow;->onCreate(Landroid/os/Bundle;)V
+HSPLapp/smallthingz/reverb/MainActivity;->resolveLaunchTheme()I
+HSPLapp/smallthingz/reverb/MainActivity;->mountRecorderWindow(Landroid/os/Bundle;)V
 HSPLapp/smallthingz/reverb/ReverbService;->onStartCommand(Landroid/content/Intent;II)I

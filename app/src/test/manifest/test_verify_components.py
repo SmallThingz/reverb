@@ -42,6 +42,14 @@ class ComponentAuditTest(unittest.TestCase):
         self.drift('app/src/main/java/app/smallthingz/reverb/BootResumeNotification.kt',
                    lambda b: b.replace(b'finally {\n                finished()', b'finally {\n                Unit'))
 
+    def test_supplier_redirects_stable_notification_endpoint(self):
+        self.drift('native-components/app/reverb/android/route_policy.c',
+                   lambda b: b.replace(b'app.smallthingz.reverb.MainActivity', b'app.smallthingz.reverb.BootResumeActivity'))
+
+    def test_playback_request_drops_single_top(self):
+        self.drift('app/src/main/java/app/smallthingz/reverb/RecordingPlaybackRequest.kt',
+                   lambda b: b.replace(b' or Intent.FLAG_ACTIVITY_SINGLE_TOP', b''))
+
     def test_alias_is_not_its_target(self):
         rows = audit.inventory(f'<manifest xmlns:android="{audit.A[1:-1]}"><application>'
                                '<activity-alias android:name=".Alias" android:targetActivity=".Target"/>'

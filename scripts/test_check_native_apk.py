@@ -129,6 +129,9 @@ def other_classes():
         dex_class(HOME_CALLER, ''.join(call(HOME_RANGE, n, s).replace('invoke-direct', 'invoke-static/range')
                                        for n, s in HOME_ABI.items())),
     ))
+    blocks.append(dex_class('Lfixture/EntryCaller;', ''.join(
+        call(gate.ENTRY_POLICY, name, sig).replace('invoke-direct', 'invoke-static')
+        for name, sig in gate.CURRENT_EXPORTS[gate.ENTRY_POLICY].items())))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
@@ -151,7 +154,7 @@ def other_classes():
             fields = ('  Static fields     -\n' + method('NAMES', '[' + gate.STRING, 'PRIVATE STATIC FINAL')
                       + '  Instance fields   -\n' + ''.join(method(n, sig, 'PRIVATE') for n, sig in
                                                           (('entries', '[B'), ('depth', 'I'), ('current', gate.STRING))))
-            natives = fields + '  Direct methods    -\n' + natives + callback(owner, '<init>').replace(':()V', ':(ZLjava/util/List;)V') + call(owner, 'restore', '(ZLjava/util/List;)V')
+            natives = fields + '  Direct methods    -\n' + method('<init>', '()V', 'PRIVATE CONSTRUCTOR') + natives + callback(owner, '<init>').replace(':()V', ':(ZLjava/util/List;)V') + call(owner, 'restore', '(ZLjava/util/List;)V')
         interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
         parent = gate.DIALOG if owner == gate.CONFIRM_DIALOG else 'Ljava/lang/Object;'
         loader = ''
@@ -309,6 +312,17 @@ class DexBoundaryTest(unittest.TestCase):
         for parent in ('Landroid/view/SurfaceView;', 'Landroid/webkit/WebView;', 'Landroid/view/TextureView;'):
             control = dex_class(gate.APP + 'NativeMainScreenView;', parent=parent)
             self.check(listener(), primary=activity + factory + window() + control)
+
+    def test_entry_policy_contract(self):
+        owner = gate.SUPPLIER + 'EntryPolicy;'
+        self.assertEqual(gate.contract_tables('current')[0][owner], {
+            'orientation': '(I)I',
+            'launchIntent': '(Landroid/content/Context;)Landroid/content/Intent;',
+            'restoreRoutes': '(ZLandroid/os/Bundle;Landroid/os/Bundle;)Lapp/smallthingz/nativecomponents/reverb/NativeRouteStack;',
+        })
+        self.assertIn(owner, gate.library_owners(gate.MOVE_LIB, 'current'))
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            self.assertNotIn(owner, gate.contract_tables(profile)[0])
 
     def test_supplier_declarations_have_exact_receivers_and_descriptors(self):
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
@@ -584,6 +598,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                 public static final int native_text_binding=1, native_timestamp_measure=2;
             }}'''
         for path in java.rglob('*.java'):
+            if path == java / (gate.SUPPLIER[1:] + 'ReverbEntryWindow.java'):
+                continue  # Managed Activity; this JNI fixture has no AndroidX activity classpath.
             sources[path.name] = path.read_text()
         sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.reverb;
             import app.smallthingz.nativecomponents.reverb.LibraryRefreshMount;
@@ -597,6 +613,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         # the remaining owners from another package using ordinary Java call sites.
         calls = ['app.smallthingz.nativecomponents.reverb.DetailRevealGeometry.library(0,1,0,1,false,false,0,1,0,1);',
                  'app.smallthingz.nativecomponents.reverb.DetailRevealGeometry.creation(0,1,0,1);']
+        calls.extend(pkg + 'EntryPolicy.' + call for call in (
+            'orientation(600);', 'launchIntent(null);', 'restoreRoutes(false, null, null);'))
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
@@ -875,6 +893,10 @@ class NativeFineSeekPuck {
             with self.assertRaisesRegex(ValueError, 'obsolete control invocation.*RoutePolicy'):
                 gate.check_dex((good | {gate.ROUTE_STACK: stale_route}).items())
             route = good[gate.ROUTE_STACK]
+            stripped, hits = re.subn(r"(name\s*: '<init>'\s+type\s*: ')\(\)V(')", r'\g<1>(Z)V\2', route)
+            self.assertEqual(hits, 1)
+            with self.assertRaisesRegex(ValueError, 'missing private entry route constructor'):
+                gate.check_dex((good | {gate.ROUTE_STACK: stripped}).items())
             public = route.replace('PRIVATE NATIVE', 'PUBLIC NATIVE')
             self.assertNotEqual(route, public)
             with self.assertRaisesRegex(ValueError, 'private native restore'):
