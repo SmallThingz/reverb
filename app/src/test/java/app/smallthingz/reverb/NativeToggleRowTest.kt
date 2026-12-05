@@ -1,6 +1,12 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.nativecomponents.reverb.SwitchMarkInspection
+import android.animation.ValueAnimator
+import android.view.Choreographer
+import android.view.ViewParent
+import android.graphics.Rect
+import java.time.Duration
+import org.robolectric.shadows.ShadowChoreographer
 import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
@@ -97,21 +103,120 @@ class NativeToggleRowTest {
     }
 
     @Test fun samePhysicalMarkRebindsLocalizedDelegateWithoutReplacingRippleOrLeaf() {
-        bind(true)
-        val installed = row.checkMarkDrawable
+        // Initial bind is unchecked and settled. Change only the resource port, not the target.
+        val installed = mark
         val ripple = row.background
+        assertFalse(SwitchMarkInspection.pending(mark))
         val alternate = app.smallthingz.nativecomponents.reverb.SwitchBinding(
             R.string.state_on, R.string.state_off, R.string.switch_role)
-        alternate.bind(row, 1f, true, true, Color.BLUE, Color.WHITE, Color.GRAY, Color.BLACK, tile, 51)
-        assertSame(installed, row.checkMarkDrawable)
+        alternate.bind(row, 1f, false, true, Color.BLUE, Color.WHITE, Color.GRAY, Color.BLACK, tile, 51)
+        assertSame(installed, mark)
         assertSame(ripple, row.background)
+        assertFalse(SwitchMarkInspection.pending(mark))
         val node = row.createAccessibilityNodeInfo()
-        assertEquals(row.resources.getString(R.string.state_off), node.stateDescription.toString())
+        assertFalse(node.isChecked)
+        assertEquals(row.resources.getString(R.string.switch_role), node.stateDescription.toString())
         assertEquals(row.resources.getString(R.string.state_on),
             androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(node).roleDescription.toString())
-        bind(true)
-        assertSame(installed, row.checkMarkDrawable)
-        assertEquals(row.resources.getString(R.string.state_on), row.createAccessibilityNodeInfo().stateDescription.toString())
+        bind(false)
+        assertSame(installed, mark)
+        assertSame(ripple, row.background)
+        assertFalse(SwitchMarkInspection.pending(mark))
+        val restored = row.createAccessibilityNodeInfo()
+        assertEquals(row.resources.getString(R.string.state_off), restored.stateDescription.toString())
+        assertEquals(row.resources.getString(R.string.switch_role),
+            androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(restored).roleDescription.toString())
+    }
+
+    /** SDK35 sandbox only: inspect waiting records, not the callback list extracted for dispatch. */
+    private fun queuedFrames(clock: Choreographer, action: Any): Int {
+        fun field(obj: Any, name: String): Any? =
+            obj.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(obj)
+        var count = 0
+        for (queue in field(clock, "mCallbackQueues") as Array<*>) {
+            var entry = field(requireNotNull(queue), "mHead")
+            while (entry != null) {
+                if (field(entry, "action") === action) count++
+                entry = field(entry, "next")
+            }
+        }
+        return count
+    }
+
+    @Test fun parentRebindDuringFrameLeavesExactlyOneMarkCallback() {
+        val clock = Choreographer.getInstance()
+        val main = shadowOf(Looper.getMainLooper())
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        val previousPaused = ShadowChoreographer.isPaused()
+        val oldScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        var onDamage: (() -> Unit)? = null
+        val container = object : FrameLayout(activity) {
+            override fun onDescendantInvalidated(child: View, target: View) {
+                onDamage?.invoke()
+                super.onDescendantInvalidated(child, target)
+            }
+            @Suppress("DEPRECATION")
+            override fun invalidateChildInParent(location: IntArray, dirty: Rect): ViewParent? {
+                onDamage?.invoke()
+                return super.invalidateChildInParent(location, dirty)
+            }
+        }
+        val bitmap = Bitmap.createBitmap(360, 64, Bitmap.Config.ARGB_8888)
+        val installed = mark
+        var rebound = 0
+        var waiting = -1
+        val inspect = Choreographer.FrameCallback {
+            assertTrue(installed.javaClass.getDeclaredMethod("moving").apply { isAccessible = true }
+                .invoke(installed) as Boolean)
+            waiting = queuedFrames(clock, installed)
+        }
+        try {
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
+            setScale.invoke(null, 1f)
+            parent.removeView(row)
+            parent.addView(container, FrameLayout.LayoutParams(360, 64))
+            container.addView(row, FrameLayout.LayoutParams(360, 64))
+            layout()
+            assertTrue(row.isAttachedToWindow && row.isShown)
+            assertSame(row, installed.callback)
+            bind(true)
+            // Establish drawn, nonempty drawable bounds after the initial bind invalidation.
+            row.draw(Canvas(bitmap))
+            assertFalse(installed.bounds.isEmpty)
+            assertEquals(1, queuedFrames(clock, installed))
+            onDamage = {
+                if (Thread.currentThread().stackTrace.any { it.className == installed.javaClass.name &&
+                        it.methodName.endsWith("doFrame") }) {
+                    onDamage = null
+                    rebound++
+                    bind(false)
+                    assertSame(installed, mark)
+                    assertTrue(SwitchMarkInspection.pending(mark))
+                }
+            }
+            // Same dispatch, after the installed mark. The waiting queue now holds the NEXT frame.
+            clock.postFrameCallback(inspect)
+            main.idleFor(Duration.ofMillis(17))
+            assertEquals("no synchronous same-mark parent rebind", 1, rebound)
+            assertEquals("duplicate or absent waiting callback", 1, waiting)
+            assertTrue(SwitchMarkInspection.pending(mark))
+            container.removeView(row)
+            assertFalse(SwitchMarkInspection.pending(installed))
+            assertEquals(0, queuedFrames(clock, installed))
+            main.idleFor(Duration.ofMillis(32))
+            assertEquals(0, queuedFrames(clock, installed))
+        } finally {
+            onDamage = null
+            clock.removeFrameCallback(inspect)
+            if (row.parent === container) container.removeView(row)
+            bitmap.recycle()
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPaused)
+            setScale.invoke(null, oldScale)
+        }
     }
 
     @Test fun cancelDisableDetachAndReattachAdmitOnlyFreshInput() {

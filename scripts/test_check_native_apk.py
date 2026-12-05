@@ -789,6 +789,25 @@ def check_compiled_switch_factory(dump):
         raise ValueError('wrong compiled switch factory')
 
 
+def check_unshrunk_switch_edges(classes):
+    # Only the pre-R8 fixture has stable private method names. Check the actual producer
+    # methods so a call in SupplierCaller or an unrelated helper cannot qualify the leaf.
+    port, mark, native = gate.SWITCH_PORT, gate.SUPPLIER + 'ReverbSwitchMark;', gate.MIGRATED[gate.SWITCH]
+    bind = gate.CURRENT_MANAGED[port]['bind']
+    leaf_bind = '(' + port + bind[1:]
+    update = '(Landroid/widget/CheckedTextView;FZIIII)V'
+    for owner, method, sig, opcode, target, name, desc in (
+            (port, 'bind', bind, 'static', mark, 'bind', leaf_bind),
+            (mark, 'bind', leaf_bind, 'direct', mark, 'update', update),
+            (mark, 'update', update, 'static', native, 'bindActive', '([JDIIIZ)V'),
+            (mark, 'doFrame', '(J)V', 'direct', mark, 'sample', '(J)V'),
+            (mark, 'sample', '(J)V', 'static', native, 'advance', '([JJF)V')):
+        body = gate.method_code(classes.get(owner, ''), owner, method, sig)
+        gate.require(re.search(r'\|[0-9a-f]+: invoke-' + opcode + r'(?:/range)? [^\n]+, '
+                               + re.escape(target + '.' + name + ':' + desc) + r'(?=\s|$)', body),
+                     f'missing pre-R8 {owner}.{method} -> {target}.{name}')
+
+
 def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, supplier=False):
     directory.mkdir()
     sources = {
@@ -833,7 +852,6 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             }""",
     }
     if typography:
-        sources['ReverbSwitchPorts.java'] = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
         sources['ReverbAndroidTypography.java'] = """package app.smallthingz.reverb.nativeui;
             class ReverbAndroidTypography {
                 private static native float convert(float v,float d,float scale,boolean inverse);
@@ -1028,7 +1046,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                         '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
                         os.pathsep.join((android, str(directory), stdlib)), '-d', directory, stubs,
                         product / 'NativeLibraryPanelViewport.kt', product / 'NativeLibraryRefreshViewport.kt'], check=True)
-    return dump_fixture_classes(directory, android, d8_classpath)
+    blocks = dump_fixture_classes(directory, android, d8_classpath)
+    if supplier:
+        check_unshrunk_switch_edges(blocks)
+    return blocks
 
 
 def dump_fixture_classes(directory, android, d8_classpath=()):
@@ -1446,7 +1467,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots|obsolete app-owned ReverbMaterialBinding|obsolete app switch mark Lapp/smallthingz/reverb/ReverbSwitchMark;'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'TextViewTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TEXT_PORT))
@@ -1791,6 +1812,11 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertNotIn(gate.SWITCH_PORT, managed)
             self.assertTrue(set(batched).isdisjoint(exports.get(gate.SWITCH, {})))
         good = dict(fixture_blocks(listener()))
+        for name, descriptor in (('bind', gate.MANAGED[gate.SWITCH]['bind']), ('thumbLeft', '(IDZ)I')):
+            stale = call(gate.SWITCH, name, descriptor).replace('invoke-direct', 'invoke-static')
+            decoy = dex_class('Lother/OldSwitchCaller;', stale)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'obsolete app switch invocation.*' + name):
+                gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(decoy))))
         port = good[gate.SWITCH_PORT].replace("'bind'", "'retired'")
         with self.assertRaisesRegex(ValueError, 'bind'):
             gate.check_dex((good | {gate.SWITCH_PORT: port}).items())

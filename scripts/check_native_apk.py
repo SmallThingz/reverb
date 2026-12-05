@@ -690,6 +690,22 @@ def check_switch_factory(source):
             in code and 'staticSwitchBindingbinding(){returnPORT;}' in code, 'wrong switch resource factory')
 
 
+def check_switch_mount(window, appearance):
+    def code(source):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source))
+    live = code(window)
+    require('switch_binding:env.new_global_ref(switch_binding)?' in live and
+            'style_control(env,&child,self.typography.as_obj(),self.switch_binding.as_obj(),theme,style,' in live,
+            'missing mounted switch binding')
+    style = re.search(r'^pub fn style_control\b(.*?)^}', appearance, re.M | re.S)
+    require(style and 'ifkind=="toggle"&&env.is_instance_of(view,jni_str!("android/widget/CheckedTextView"))?{'
+            'switch_drawable(env,view,switch_binding,theme,density,checked,enabled)?;' in code(style[1]),
+            'missing styled toggle drawable')
+    leaf = re.search(r'^fn switch_drawable\b(.*?)^}', appearance, re.M | re.S)
+    require(leaf, 'missing switch drawable')
+    check_port_lookup(leaf[1], 'switch_binding', 'bind', SWITCH_PORT)
+
+
 def check_window_owner(source):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
     calls = re.findall(r'\bRendererBridge\.openWithSwitchBinding\s*\(([^\n]+?)\.binding\(\)\)', source)
@@ -882,7 +898,7 @@ def check_sources(receipts, variant='release', contract='current'):
                     check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
                     appearance = (rust_src / 'appearance.rs').read_text()
                     check_port_lookup(appearance, 'typography', 'bindRole')
-                    check_port_lookup(appearance, 'switch_binding', 'bind', SWITCH_PORT)
+                    check_switch_mount(renderer, appearance)
                     require(SWITCH[1:-1] not in appearance, 'obsolete app switch lookup')
                     motion = (rust_src / 'switch_motion.rs').read_text()
                     check_rust_signatures(appearance + '\n' + motion, MIGRATED[SWITCH], CURRENT_EXPORTS[MIGRATED[SWITCH]])
@@ -902,6 +918,12 @@ def check_sources(receipts, variant='release', contract='current'):
             require({facade, port} <= selected, 'missing selected timestamp facade/port')
             factory = window.with_name('ReverbSwitchPorts.java')
             require(factory in selected, 'missing selected switch resource factory')
+            package = port.parent
+            mark = package / 'ReverbSwitchMark.java'
+            binding = package / 'SwitchBinding.java'
+            require({mark, binding} <= selected and
+                    {p for p in selected if p.name in ('ReverbSwitchMark.java', 'SwitchBinding.java', 'ReverbSwitchSpring.java')}
+                    == {mark, binding}, 'wrong selected switch leaf/port')
             check_switch_factory(factory.read_text())
             check_readout_refresh(label.read_text(), facade.read_text())
             sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
@@ -997,7 +1019,7 @@ def class_blocks(lines):
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
         if not line[:1].isalnum():
             replay_code = False
@@ -1211,7 +1233,7 @@ def check_dex(blocks, contract='current'):
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, RANGE_VIEW_SLOTS}
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {MATERIAL, SWITCH, RANGE_VIEW_SLOTS}
                       if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
@@ -1221,7 +1243,7 @@ def check_dex(blocks, contract='current'):
         require(descriptor not in classes, f'duplicate DEX class {descriptor}')
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
-            require(descriptor != SWITCH, 'obsolete app switch mark')
+            require(descriptor != SWITCH, f'obsolete app switch mark {SWITCH}')
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
             require(descriptor != APP + 'NativeAnchoredMenuPanel;', 'obsolete app-owned menu panel')
             require(descriptor != MATERIAL, 'obsolete app-owned ReverbMaterialBinding')
@@ -1257,6 +1279,7 @@ def check_dex(blocks, contract='current'):
                             f'wrong projection app caller {descriptor} -> {owner}.{name}')
                     projection_calls.add((owner, name))
             if contract == 'current':
+                require(owner != SWITCH, f'obsolete app switch invocation of {owner}.{name} in {descriptor}')
                 require(owner != MATERIAL, f'obsolete material invocation of {owner}.{name} in {descriptor}')
             if contract == 'current' and owner in retired:
                 require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
