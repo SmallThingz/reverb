@@ -3,12 +3,9 @@ package app.smallthingz.reverb
 import app.smallthingz.nativecomponents.reverb.VisualizationFft
 import java.nio.ByteOrder
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -18,24 +15,11 @@ import kotlin.math.sqrt
  * chunks, so enabling the visualizer never creates a second AudioRecord instance.
  */
 internal class AudioVisualizationAnalyzer {
-    private val real = FloatArray(FFT_SIZE)
-    private val imaginary = FloatArray(FFT_SIZE)
+    // Native reads only the centered active range; stale padding is never consumed.
+    private val leftGroups = FloatArray(FFT_SIZE)
+    private val rightGroups = FloatArray(FFT_SIZE)
     private val waveformSums = FloatArray(OUTPUT_BINS)
     private val waveformCounts = IntArray(OUTPUT_BINS)
-    private val window = FloatArray(FFT_SIZE) { index ->
-        (0.5 - 0.5 * cos(2.0 * PI * index / (FFT_SIZE - 1))).toFloat()
-    }
-    private val cosine = FloatArray(FFT_SIZE / 2) { index ->
-        cos(-2.0 * PI * index / FFT_SIZE).toFloat()
-    }
-    private val sine = FloatArray(FFT_SIZE / 2) { index ->
-        sin(-2.0 * PI * index / FFT_SIZE).toFloat()
-    }
-    private val spectrumStarts = IntArray(OUTPUT_BINS)
-    private val spectrumEndsExclusive = IntArray(OUTPUT_BINS)
-    private val aWeightingGains = FloatArray(OUTPUT_BINS)
-    private var spectrumLayoutSampleRate = Int.MIN_VALUE
-    private var spectrumLayoutMaxSourceBin = Int.MIN_VALUE
 
     // Two high-pass sections reject offset and rumble; a low-pass reduces mic hiss.
     // These are relative digital levels, independent of the handset's unknown acoustic gain.
@@ -76,8 +60,6 @@ internal class AudioVisualizationAnalyzer {
     private var noiseFloor = INITIAL_NOISE_FLOOR
 
     fun reset() {
-        real.fill(0f)
-        imaginary.fill(0f)
         waveformSums.fill(0f)
         waveformCounts.fill(0)
         smoothedActivity = 0f
@@ -104,8 +86,6 @@ internal class AudioVisualizationAnalyzer {
         val availableFrames = count / bytesPerFrame
         if (availableFrames <= 0) return ReverbService.VisualizationFrame.EMPTY
 
-        real.fill(0f)
-        imaginary.fill(0f)
         waveformSums.fill(0f)
         waveformCounts.fill(0)
 
@@ -175,9 +155,8 @@ internal class AudioVisualizationAnalyzer {
                 groupRight += right
                 groupRemaining--
                 if (groupRemaining == 0) {
-                    val scale = window[fftIndex] / groupSize
-                    real[fftIndex] = groupLeft * scale
-                    imaginary[fftIndex] = groupRight * scale
+                    leftGroups[fftIndex] = groupLeft
+                    rightGroups[fftIndex] = groupRight
                     fftIndex++
                     groupRemaining = groupSize
                     groupLeft = 0f
@@ -207,8 +186,14 @@ internal class AudioVisualizationAnalyzer {
         val tailRms = sqrt(tailPower / (availableFrames - firstFftFrame)).toFloat()
         val aboveGate = rms > activityGate
         // Below the gate the noise-floor update uses RMS alone and every output band is zero.
-        if (aboveGate) VisualizationFft.transform256(real, imaginary, cosine, sine)
-        if (aboveGate && tailRms >= rms * 0.75f && hasDiffuseSpectrum(fftFrameCount, rightFilterActive, rightDominant)) {
+        val bins = FloatArray(OUTPUT_BINS)
+        val diffuse = if (aboveGate) {
+            val flags = (if (rightFilterActive) 1 else 0) or (if (rightDominant) 2 else 0) or
+                (if (tailRms >= rms * 0.75f) 4 else 0) or (if (targetActivity > 0f) 8 else 0)
+            VisualizationFft.spectrum256(leftGroups, rightGroups, waveformSums, waveformCounts,
+                fftFrameCount, groupSize, spectralRate, flags, bins)
+        } else false
+        if (diffuse) {
             // One tail FFT is one observation even after a very long read.
             backgroundSeconds = minOf(0.12, backgroundSeconds + minOf(seconds, 0.02))
         } else {
@@ -225,8 +210,6 @@ internal class AudioVisualizationAnalyzer {
         val response = (1.0 - exp(-seconds / timeConstant)).toFloat()
         smoothedActivity += (targetActivity - smoothedActivity) * response
 
-        val bins = FloatArray(OUTPUT_BINS)
-        if (targetActivity > 0f) fillShapeBins(bins, spectralRate)
         return ReverbService.VisualizationFrame(
             activity = smoothedActivity,
             bins = bins,
@@ -235,106 +218,6 @@ internal class AudioVisualizationAnalyzer {
             captureCommandGeneration = captureCommandGeneration,
             captureContinuityGeneration = captureContinuityGeneration,
         )
-    }
-
-    private fun fillShapeBins(shapeBins: FloatArray, spectralRate: Int) {
-        val fractionalMaxBin = ((FFT_SIZE / 2 - 1) * SPECTRUM_FRACTION).toInt()
-        val speechMaxBin = (SPEECH_MAX_HZ * FFT_SIZE / spectralRate).coerceAtLeast(2)
-        val maxSourceBin = minOf(fractionalMaxBin, speechMaxBin).coerceAtLeast(2)
-        ensureSpectrumLayout(spectralRate, maxSourceBin)
-        var strongest = 0f
-        for (outputIndex in 0 until OUTPUT_BINS) {
-            val sourceStart = spectrumStarts[outputIndex]
-            val sourceEndExclusive = spectrumEndsExclusive[outputIndex]
-            var magnitudeSquaredSum = 0f
-            var magnitudeCount = 0
-            for (sourceIndex in sourceStart until sourceEndExclusive) {
-                magnitudeSquaredSum += spectrumPower(sourceIndex, rightFilterActive)
-                magnitudeCount++
-            }
-            val normalized = if (magnitudeCount > 0) {
-                sqrt(magnitudeSquaredSum / magnitudeCount) / (FFT_SIZE * 0.5f)
-            } else {
-                0f
-            }
-            val waveformAverage = if (waveformCounts[outputIndex] > 0) {
-                waveformSums[outputIndex] / waveformCounts[outputIndex]
-            } else 0f
-            // Spectrum describes the last slice. The filtered time envelope supplies
-            // shape for an earlier transient even when the final FFT contains silence.
-            val shape = max(normalized * aWeightingGains[outputIndex], waveformAverage * 0.25f)
-            shapeBins[outputIndex] = shape
-            strongest = max(strongest, shape)
-        }
-        for (index in shapeBins.indices) {
-            shapeBins[index] = if (strongest > 0f) shapeBins[index] / strongest else 0f
-        }
-    }
-
-    private fun hasDiffuseSpectrum(frames: Int, stereo: Boolean, right: Boolean): Boolean {
-        // Three bins cover the main Hann lobe at full resolution. Short windows
-        // spread a tone farther, so compare bins one effective resolution apart.
-        val stride = (FFT_SIZE + frames - 1) / frames
-        var total = 0f
-        var strongestGroup = 0f
-        var previous = 0f
-        var older = 0f
-        for (bin in 1 until FFT_SIZE / 2 step stride) {
-            // Inspect the channel driving RMS. Two independent steady tones on
-            // opposite channels must not masquerade as broadband background.
-            val mirror = FFT_SIZE - bin
-            val re: Float
-            val im: Float
-            if (!stereo) {
-                re = real[bin]
-                im = imaginary[bin]
-            } else if (right) {
-                re = imaginary[bin] + imaginary[mirror]
-                im = real[mirror] - real[bin]
-            } else {
-                re = real[bin] + real[mirror]
-                im = imaginary[bin] - imaginary[mirror]
-            }
-            val power = re * re + im * im
-            total += power
-            strongestGroup = max(strongestGroup, older + previous + power)
-            older = previous
-            previous = power
-        }
-        return total > 0f && strongestGroup < total * 0.55f
-    }
-
-    private fun spectrumPower(bin: Int, stereo: Boolean): Float {
-        val re = real[bin]
-        val im = imaginary[bin]
-        if (!stereo) return re * re + im * im
-        // Conjugate pairs separate the packed transforms. Either channel may drive
-        // a visual band, matching capture's either-channel policy rather than a mix.
-        val mirror = (FFT_SIZE - bin) % FFT_SIZE
-        val leftReal = (re + real[mirror]) * 0.5f
-        val leftImaginary = (im - imaginary[mirror]) * 0.5f
-        val rightReal = (im + imaginary[mirror]) * 0.5f
-        val rightImaginary = (real[mirror] - re) * 0.5f
-        return max(leftReal * leftReal + leftImaginary * leftImaginary,
-            rightReal * rightReal + rightImaginary * rightImaginary)
-    }
-
-    private fun ensureSpectrumLayout(sampleRate: Int, maxSourceBin: Int) {
-        if (spectrumLayoutSampleRate == sampleRate && spectrumLayoutMaxSourceBin == maxSourceBin) return
-        spectrumLayoutSampleRate = sampleRate
-        spectrumLayoutMaxSourceBin = maxSourceBin
-        for (outputIndex in 0 until OUTPUT_BINS) {
-            val start = 1 + outputIndex * (maxSourceBin - 1) / OUTPUT_BINS
-            val end = max(
-                start + 1,
-                1 + (outputIndex + 1) * (maxSourceBin - 1) / OUTPUT_BINS,
-            ).coerceAtMost(maxSourceBin + 1)
-            spectrumStarts[outputIndex] = start
-            spectrumEndsExclusive[outputIndex] = end
-            val centerBin = (start + end - 1) * 0.5f
-            val centerFrequencyHz = if (sampleRate > 0) centerBin * sampleRate / FFT_SIZE else 1_000f
-            aWeightingGains[outputIndex] = aWeightingGain(centerFrequencyHz)
-        }
     }
 
     internal fun perceivedLoudnessLevel(
@@ -347,21 +230,6 @@ internal class AudioVisualizationAnalyzer {
         if (signal <= safeReference) return 0f
         val decibelsAboveFloor = (20.0 * ln((signal / safeReference).toDouble()) / LN_10).toFloat()
         return (decibelsAboveFloor / dynamicRangeDb).coerceIn(0f, 1f)
-    }
-
-    internal fun aWeightingGain(frequencyHz: Float): Float {
-        if (!frequencyHz.isFinite() || frequencyHz <= 0f) return 0f
-        val f = frequencyHz.toDouble()
-        val f2 = f * f
-        val c20 = 20.6 * 20.6
-        val c107 = 107.7 * 107.7
-        val c738 = 737.9 * 737.9
-        val c12200 = 12_200.0 * 12_200.0
-        val numerator = c12200 * f2 * f2
-        val denominator = (f2 + c20) * kotlin.math.sqrt((f2 + c107) * (f2 + c738)) * (f2 + c12200)
-        if (denominator <= 0.0) return 0f
-        val aDb = 2.0 + 20.0 * kotlin.math.log10(numerator / denominator)
-        return 10.0.pow(aDb / 20.0).toFloat().coerceIn(MIN_A_WEIGHT_GAIN, MAX_A_WEIGHT_GAIN)
     }
 
     private fun readSample(
@@ -406,11 +274,7 @@ internal class AudioVisualizationAnalyzer {
         private const val ACTIVITY_NOISE_MULTIPLIER = 1.25f
         private const val ABSOLUTE_ACTIVITY_GATE = 0.00005f
         private const val ACTIVITY_DYNAMIC_RANGE_DB = 30f
-        private const val SPECTRUM_FRACTION = 0.42f
-        private const val SPEECH_MAX_HZ = 10_000
         private const val PERCEPTUAL_EPSILON = 1e-7f
-        private const val MIN_A_WEIGHT_GAIN = 0.08f
-        private const val MAX_A_WEIGHT_GAIN = 1.15f
         private const val LN_10 = 2.302585092994046
         private const val INITIAL_NOISE_FLOOR = 0.00055f
         private const val MAX_NOISE_FLOOR = 0.02f

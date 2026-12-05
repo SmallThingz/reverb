@@ -71,15 +71,29 @@ class AudioVisualizationAnalyzerTest {
 
     @Test
     fun perceivedLoudness_aWeightsHumanHearingSensitivity() {
-        val analyzer = AudioVisualizationAnalyzer()
-
-        val bass100Hz = analyzer.aWeightingGain(100f)
-        val reference1Khz = analyzer.aWeightingGain(1_000f)
-        val presence4Khz = analyzer.aWeightingGain(4_000f)
-
+        // A centered impulse has the same DFT magnitude at every frequency. Hold
+        // band 7 at one via its envelope so normalization cannot hide the spectral gain.
+        val impulse = FloatArray(256).apply { this[127] = 1f }
+        val hann = (0.5 - 0.5 * kotlin.math.cos(2 * PI * 127 / 255)).toFloat()
+        fun gain(rate: Int, band: Int): Float {
+            val out = FloatArray(8)
+            app.smallthingz.nativecomponents.reverb.VisualizationFft.spectrum256(
+                impulse, FloatArray(256), FloatArray(8).apply { this[7] = 4f },
+                IntArray(8).apply { this[7] = 1 }, 256, 1, rate, 8, out)
+            assertEquals(1f, out[7], 0f)
+            return out[band] * 128f / hann
+        }
+        val bass100Hz = gain(7_350, 0)        // 100.5 Hz, runtime layout
+        val reference1Khz = gain(11_025, 3)  // 990.5 Hz, runtime layout
+        val presence4Khz = gain(44_100, 3)   // 3962 Hz, cached layout
         assertTrue(bass100Hz < reference1Khz * 0.25f)
         assertEquals(1f, reference1Khz, 0.08f)
         assertTrue(presence4Khz >= reference1Khz)
+        // Independent transfer-function values at the actual band centers.
+        assertEquals(0.11121f, bass100Hz, 0.0001f)
+        assertEquals(0.99666f, reference1Khz, 0.0001f)
+        assertEquals(1.11912f, presence4Khz, 0.0001f)
+        assertEquals(0.82239f, gain(48_000, 0), 0.0001f)
     }
 
     @Test

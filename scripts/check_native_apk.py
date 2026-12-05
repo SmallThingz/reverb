@@ -288,6 +288,16 @@ PROJECTION_CALLS = {
     **{(PROJECTION, name, sig): [('direct', PROJECTION, name+'Native', PROJECTION_EXPORTS[PROJECTION][name+'Native'])]
        for name, sig in [('bind', '(Landroid/view/ViewGroup;' + STRING + 'FF)V'), ('pose', '(ZFF)V'), ('unbind', '()V')]},
 }
+VIS_ANALYZER = APP + 'AudioVisualizationAnalyzer;'
+VIS_FFT = SUPPLIER + 'VisualizationFft;'
+VIS_ANALYZE = '([BII' + APP + 'PcmSampleFormat;IIZ' + APP + 'ReverbService$BufferSlot;JJ)' + APP + 'ReverbService$VisualizationFrame;'
+VIS_SERVICE = APP + 'ReverbService;'
+VIS_FACTORY = '()' + VIS_ANALYZER
+VIS_PUBLISH = '([BII' + APP + 'ReverbService$BufferSlot;' + APP + 'CaptureReadIdentity;)V'
+VIS_CONSUME = '(' + APP + 'CaptureIoCoordinator$Input;' + APP + 'CapturePcmRing$Packet;[B)V'
+VIS_SERVICE_LABELS = tuple(' ' + VIS_SERVICE[1:-1].replace('/', '.') + '.' + name + ':' + sig for name, sig in (
+    ('consumeQueuedCapture', VIS_CONSUME), ('publishVisualization', VIS_PUBLISH), ('visualizationAnalyzerForAudioOwner', VIS_FACTORY)))
+VIS_SPECTRUM = '([F[F[F[IIIII[F)Z'
 FILE_EXPORTS = {
     **PROJECTION_EXPORTS,
     LIBRARY_ATTACH: {'transition': '(' + LIBRARY_ATTACH[:-1] + '$Grant;' + VIEW + ')V'},
@@ -324,7 +334,7 @@ FILE_EXPORTS = {
                   'centerChildren': '(Landroid/widget/LinearLayout;)V'},
     SUPPLIER + 'ExportPcmTile;': {'convert': '([BIIZII[BIII)V'},
     SUPPLIER + 'WaveformEnvelope;': {'peak': '([BII)F'},
-    SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
+    VIS_FFT: {'transform256': '([F[F[F[F)V', 'spectrum256': VIS_SPECTRUM},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
     SUPPLIER + 'CatalogScrollMotionJni;': {
         'friction': '(FF)F', 'duration': '(FI)J', 'distance': '(FI)F',
@@ -358,7 +368,7 @@ SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | REFRESH_RENDERE
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {LIBRARY_ATTACH, REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
-DEX_OWNERS.update((REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
+DEX_OWNERS.update((VIS_ANALYZER, REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL, ENTRY_POLICY}
 
 
@@ -794,9 +804,10 @@ def class_blocks(lines):
             if wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)):
                 body.append(line)
         # In an obfuscated Replay, keep only the method with the stable draw argument list.
-        elif '|[' in line and line.rstrip().endswith(':' + WHEEL_DRAW):
+        elif '|[' in line and (line.rstrip().endswith(':' + WHEEL_DRAW) or
+                               (descriptor == VIS_SERVICE and line.rstrip().endswith(VIS_SERVICE_LABELS))):
             replay_code = True
-            body.append(line)
+            body.extend(('\n', line))  # Never merge retained method bodies across discarded metadata.
         elif replay_code and re.match(r'^[0-9a-f]+:', line):
             body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
@@ -812,6 +823,35 @@ def method_code(body, owner, name, signature):
     label = owner[1:-1].replace('/', '.') + '.' + name + ':' + signature
     block = re.search(r'\|\[[0-9a-f]+\] ' + re.escape(label) + r'\s*\n((?:[0-9a-f]+:[^\n]*\n)*)', body)
     return block[1] if block else ''
+
+
+def check_visualization(classes):
+    def code(owner, name, sig):
+        return method_code(classes.get(owner, ''), owner, name, sig)
+
+    def has(body, op, owner, name, sig):
+        return re.search(r'\|[0-9a-f]+: invoke-' + op + r'(?:/range)? [^\n]+, ' +
+                         re.escape(owner + '.' + name + ':' + sig) + r'(?=\s|$)', body)
+
+    consume = code(VIS_SERVICE, 'consumeQueuedCapture', VIS_CONSUME)
+    # Permit R8 to inline the private publish/factory bodies into their callers.
+    caller = (code(VIS_SERVICE, 'publishVisualization', VIS_PUBLISH)
+              if has(consume, 'direct', VIS_SERVICE, 'publishVisualization', VIS_PUBLISH) else consume)
+    factory = (code(VIS_SERVICE, 'visualizationAnalyzerForAudioOwner', VIS_FACTORY)
+               if has(caller, 'direct', VIS_SERVICE, 'visualizationAnalyzerForAudioOwner', VIS_FACTORY) else caller)
+    require(has(factory, 'direct', VIS_ANALYZER, '<init>', '()V'), 'missing visualization owner construction')
+    require(has(caller, 'virtual', VIS_ANALYZER, 'analyze', VIS_ANALYZE), 'disconnected visualization analyzer')
+    ctor = code(VIS_ANALYZER, '<init>', '()V')
+    require(ctor and VIS_FFT + '.' not in ctor and 'Ljava/lang/System;.loadLibrary:' not in ctor,
+            'missing or eager visualization analyzer constructor')
+    analyze = code(VIS_ANALYZER, 'analyze', VIS_ANALYZE)
+    require(has(analyze, 'static', VIS_FFT, 'spectrum256', VIS_SPECTRUM), 'missing VisualizationFft.spectrum256 in production analyzer')
+    require(not has(analyze, 'static', VIS_FFT, 'transform256', '([F[F[F[F)V'), 'legacy FFT in production analyzer')
+    init = code(VIS_FFT, '<clinit>', '()V')
+    require(re.search(r'\|[0-9a-f]+: const-string(?:/jumbo)? (v\d+), "reverb_file_move"[^\n]*\n'
+                      r'[^\n]*\|[0-9a-f]+: invoke-static(?:/range)? \{\1(?: \.\. \1)?\}, '
+                      r'Ljava/lang/System;\.loadLibrary:\(Ljava/lang/String;\)V', init),
+            'missing visualization core load')
 
 
 def check_refresh_source(source):
@@ -1006,7 +1046,7 @@ def check_dex(blocks, contract='current'):
             stale = re.search(r"name\s*: '([^']+)'\s+type\s*: '[^']+'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b", body)
             require(not stale, f'obsolete native DEX provider {descriptor}.{stale[1] if stale else ""}')
         wheel_method = contract == 'current' and WHEEL_DRAW in body
-        classes[descriptor] = body if descriptor in DEX_OWNERS or wheel_method else ''
+        classes[descriptor] = body if descriptor in DEX_OWNERS or descriptor == VIS_SERVICE or wheel_method else ''
         for opcode, owner, name, sig in call.findall(body):
             if contract != 'current' and owner != WINDOW:
                 continue
@@ -1131,6 +1171,8 @@ def check_dex(blocks, contract='current'):
             require(len(flags) == 1 and set(flags[0].split()) == expected, f'wrong JNI route field {name}:{sig}')
     if contract == 'current':
         require(pcm_caller, 'missing PcmNormalizer native tile invocation')
+        require(APP + 'ReferenceVisualizationAnalyzer;' not in classes, 'test-only visualization oracle in production')
+        check_visualization(classes)
     for owner in control_owners:
         for name, sig in exported.get(owner, {}).items():
             require((owner, name, sig) in control_calls, f'missing control invocation of {owner}.{name}{sig}')

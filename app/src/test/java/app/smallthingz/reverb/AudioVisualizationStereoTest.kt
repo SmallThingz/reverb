@@ -3,7 +3,6 @@ package app.smallthingz.reverb
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
-import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import org.junit.Assert.*
@@ -73,38 +72,19 @@ class AudioVisualizationStereoTest {
         }
     }
 
-    @Test fun packedPowersMatchIndependentMonoTransformsIncludingDcAndNyquist() {
-        // Inspect the existing FFT work arrays to compare against two independent
-        // mono transforms, including bins outside the final displayed speech bands.
-        val realField = AudioVisualizationAnalyzer::class.java.getDeclaredField("real").apply { isAccessible = true }
-        val imaginaryField = AudioVisualizationAnalyzer::class.java.getDeclaredField("imaginary").apply { isAccessible = true }
-        val powerMethod = AudioVisualizationAnalyzer::class.java.getDeclaredMethod("spectrumPower",
-            Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType).apply { isAccessible = true }
-        for (format in PcmSampleFormat.entries) for (frames in listOf(1, 93, 256, 4096)) {
-            for (kind in listOf("dc", "nyquist", "tones")) {
-                val signal = { i: Int, c: Int -> when (kind) {
-                    "dc" -> if (c == 0) 0.03 else -0.07
-                    "nyquist" -> (if (i % 2 == 0) 1 else -1) * (if (c == 0) 0.04 else -0.08)
-                    else -> if (c == 0) 0.08 * sin(2 * PI * 731 * i / rate + 0.4)
-                        else 0.03 * sin(2 * PI * 5432 * i / rate + 1.7)
-                } }
-                val left = AudioVisualizationAnalyzer()
-                val right = AudioVisualizationAnalyzer()
-                val stereo = AudioVisualizationAnalyzer()
-                analyze(left, pcm(format, frames, 1) { i, _ -> signal(i, 0) }, format, 1)
-                analyze(right, pcm(format, frames, 1) { i, _ -> signal(i, 1) }, format, 1)
-                analyze(stereo, pcm(format, frames, 2, signal), format, 2)
-                val lr = realField.get(left) as FloatArray
-                val li = imaginaryField.get(left) as FloatArray
-                val rr = realField.get(right) as FloatArray
-                val ri = imaginaryField.get(right) as FloatArray
-                for (bin in 0..lr.size / 2) {
-                    val expected = max(lr[bin] * lr[bin] + li[bin] * li[bin], rr[bin] * rr[bin] + ri[bin] * ri[bin])
-                    val actual = powerMethod.invoke(stereo, bin, true) as Float
-                    assertEquals("$format/$frames/$kind/bin=$bin", expected, actual, max(1e-8f, expected * 1e-4f))
-                }
-            }
+    @Test fun packedSpectralBandsMatchIndependentLeftAndRightTransforms() {
+        // Independent direct DFT of these four windowed impulses, one real transform per
+        // channel, taking the larger power at EACH source bin before averaging and weighting.
+        val left = FloatArray(256).apply { this[51] = 0.5f; this[127] = -0.75f }
+        val right = FloatArray(256).apply { this[94] = -1f; this[177] = 0.625f }
+        fun check(rate: Int, vararg expected: Float) {
+            val out = FloatArray(8)
+            app.smallthingz.nativecomponents.reverb.VisualizationFft.spectrum256(
+                left, right, FloatArray(8), IntArray(8), 256, 1, rate, 1 or 8, out)
+            assertArrayEquals("packed display bands at $rate Hz", expected, out, 0.00001f)
         }
+        check(44_100, 0.6606766f, 0.9701011f, 0.9874473f, 1f, 0.8962632f, 0.8347327f, 0.7763341f, 0.7250612f)
+        check(32_000, 0.5112194f, 0.8910014f, 0.9609317f, 1f, 0.9290613f, 0.8940715f, 0.8598035f, 0.8304291f)
     }
 
     @Test fun switchingFromStereoToMonoCannotLeakThePreviousImaginaryInput() {

@@ -165,6 +165,17 @@ def other_classes():
                          for n, sig in gate.CURRENT_EXPORTS[owner].items()
                          if (owner, n) not in gate.PRIVATE_NATIVES and n != 'rasterize')
         blocks.append(dex_class('Lfixture/' + owner.split('/')[-1][:-1] + 'Caller;', caller))
+    blocks.append(dex_class(gate.VIS_SERVICE,
+        refresh_method(gate.VIS_SERVICE, 'consumeQueuedCapture', gate.VIS_CONSUME, 'PRIVATE',
+                       [('direct', gate.VIS_SERVICE, 'publishVisualization', gate.VIS_PUBLISH)]) +
+        refresh_method(gate.VIS_SERVICE, 'publishVisualization', gate.VIS_PUBLISH, 'PRIVATE',
+                       [('direct', gate.VIS_SERVICE, 'visualizationAnalyzerForAudioOwner', gate.VIS_FACTORY),
+                        ('virtual/range', gate.VIS_ANALYZER, 'analyze', gate.VIS_ANALYZE)]) +
+        refresh_method(gate.VIS_SERVICE, 'visualizationAnalyzerForAudioOwner', gate.VIS_FACTORY, 'PRIVATE',
+                       [('direct', gate.VIS_ANALYZER, '<init>', '()V')])))
+    blocks.append(dex_class(gate.VIS_ANALYZER, refresh_method(gate.VIS_ANALYZER, '<init>', '()V', 'PUBLIC',
+        [('direct', 'Ljava/lang/Object;', '<init>', '()V')]) + refresh_method(gate.VIS_ANALYZER, 'analyze',
+        gate.VIS_ANALYZE, 'PUBLIC FINAL', [('static/range', gate.VIS_FFT, 'spectrum256', gate.VIS_SPECTRUM)])))
     blocks.append(dex_class(gate.APP + 'PcmNormalizer;', call(gate.SUPPLIER + 'ExportPcmTile;', 'convert',
                                                                '([BIIZII[BIII)V').replace('invoke-direct', 'invoke-static/range')))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
@@ -181,6 +192,9 @@ def other_classes():
                 ('static/range', owner, 'project', gate.WHEEL_PROJECT)])
             natives += refresh_method(owner, 'draw', gate.WHEEL_DRAW, 'PUBLIC STATIC', [
                 ('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)])
+        if owner == gate.VIS_FFT:
+            natives += callback(owner, '<clinit>') + '000000: |0000: const-string v0, "reverb_file_move"\n' + (
+                '000001: |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n')
         if owner == gate.ROW_SAMPLER:
             for name in gate.ROW_OS:
                 natives += method(name, gate.ROW_OS[name], 'PUBLIC') + callback(owner, name)
@@ -278,6 +292,29 @@ class DexBoundaryTest(unittest.TestCase):
         good = dict(fixture_blocks(listener()))
         with self.assertRaisesRegex(ValueError, 'missing PcmNormalizer'):
             gate.check_dex((k, v) for k, v in good.items() if k != gate.APP + 'PcmNormalizer;')
+
+    def test_spectrum_is_called_in_production_analyze_not_just_a_helper(self):
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for caller, target, msg in ((gate.VIS_SERVICE, 'publishVisualization:', 'owner construction'),
+                                    (gate.VIS_SERVICE, '<init>:', 'owner construction'),
+                                    (gate.VIS_SERVICE, '.analyze:', 'disconnected'),
+                                    (gate.VIS_FFT, '"reverb_file_move"', 'core load')):
+            # Replace the call/load only, not another valid edge in a decoy class.
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, msg):
+                gate.check_dex((good | {caller: good[caller].replace(target, 'decoy')}).items())
+        old = good[gate.VIS_ANALYZER]
+        eager = old.replace('Ljava/lang/Object;.<init>:()V', gate.VIS_FFT + '.spectrum256:' + gate.VIS_SPECTRUM)
+        with self.assertRaisesRegex(ValueError, 'eager visualization analyzer constructor'):
+            gate.check_dex((good | {gate.VIS_ANALYZER: eager.replace('invoke-direct', 'invoke-static')}).items())
+        with self.assertRaisesRegex(ValueError, 'missing VisualizationFft.spectrum256'):
+            gate.check_dex((good | {gate.VIS_ANALYZER: old.replace('analyze', 'decoy')}).items())
+        extra = call(gate.VIS_FFT, 'transform256', '([F[F[F[F)V').replace('invoke-direct', 'invoke-static')
+        both = re.sub(r'^.*\.spectrum256:.*\n', lambda m: m[0] + extra, old, flags=re.M)
+        with self.assertRaisesRegex(ValueError, 'legacy FFT in production analyzer'):
+            gate.check_dex((good | {gate.VIS_ANALYZER: both}).items())
+        with self.assertRaisesRegex(ValueError, 'test-only visualization oracle'):
+            gate.check_dex((good | {gate.APP + 'ReferenceVisualizationAnalyzer;': ''}).items())
 
     def test_about_repository_listener_cannot_stay_on_retired_owner(self):
         good = dict(fixture_blocks(listener()))
@@ -814,6 +851,22 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             target = owner[1:-1].replace('/', '.')
             if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
+            if owner == gate.VIS_FFT:
+                sources['AudioVisualizationAnalyzer.java'] = (
+                    'package app.smallthingz.reverb; class PcmSampleFormat {} '
+                    'class CaptureReadIdentity {} class CaptureIoCoordinator {static class Input {}} '
+                    'class CapturePcmRing {static class Packet {}} '
+                    'class ReverbService {static class BufferSlot {} static class VisualizationFrame {} '
+                    'void consumeQueuedCapture(CaptureIoCoordinator.Input i,CapturePcmRing.Packet p,byte[] b){'
+                    'publishVisualization(b,0,0,null,null);} '
+                    'private AudioVisualizationAnalyzer visualizationAnalyzerForAudioOwner(){return new AudioVisualizationAnalyzer();} '
+                    'private void publishVisualization(byte[] b,int off,int n,BufferSlot slot,CaptureReadIdentity read){'
+                    'visualizationAnalyzerForAudioOwner().analyze(b,off,n,null,1,48000,false,slot,0L,0L);} } '
+                    'class AudioVisualizationAnalyzer { ReverbService.VisualizationFrame analyze(byte[] pcm,'
+                    'int offset,int count,PcmSampleFormat format,int channels,int rate,boolean quiet,'
+                    'ReverbService.BufferSlot slot,long command,long continuity){'
+                    + target + '.spectrum256(null,null,null,null,1,1,rate,0,null); return null;}}')
+                continue
             if owner == gate.SUPPLIER + 'ExportPcmTile;':
                 sources['PcmNormalizer.java'] = ('package app.smallthingz.reverb; class PcmNormalizer { static void tile(byte[] a, byte[] b) {'
                                                  + target + '.convert(a,0,1,false,1,1,b,0,1,2); } }')
