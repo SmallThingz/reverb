@@ -139,6 +139,11 @@ class NativeLibraryCumulativeUndoTest {
     @Test fun refreshedReplacementStaysVisibleWhileItsOldIdentityIsInCumulativeUndo() = Fixture().use { f ->
         fun rowIds() = requireNotNull(f.screen.page().libraryWindow).slots
             .filter { it.kind == "library-recording" }.map { it.id }
+        // This sibling must keep its row key across a successful rescan. The default
+        // foreign B is for consent tests and does not have a verified provider identity.
+        val survivor = recording("Unchanged")
+        f.catalog = listOf(a, survivor, c)
+        f.tap("library.refresh")
         val (oldA, untouched, oldC) = rowIds()
         f.showRecording(oldA, a)
         f.delete(a)
@@ -147,7 +152,7 @@ class NativeLibraryCumulativeUndoTest {
         val undo = f.undo()
 
         val replacement = a.copy(fileIdentity = "replacement-inode")
-        f.catalog = listOf(replacement, b, c)
+        f.catalog = listOf(replacement, survivor, c)
         f.tap("library.refresh")
         val newA = rowIds().first()
         assertNotEquals(oldA, newA)
