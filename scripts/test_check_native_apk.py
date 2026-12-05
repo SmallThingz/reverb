@@ -142,6 +142,11 @@ def other_classes():
     blocks.append(dex_class('Lfixture/EntryCaller;', ''.join(
         call(gate.ENTRY_POLICY, name, sig).replace('invoke-direct', 'invoke-static')
         for name, sig in gate.CURRENT_EXPORTS[gate.ENTRY_POLICY].items())))
+    for owner in (gate.BRAND_PLATE, gate.SETTINGS_CURVE):
+        caller = ''.join(call(owner, n, sig).replace('invoke-direct', 'invoke-static' if gate.supplier_static(owner, n) else 'invoke-virtual')
+                         for n, sig in gate.CURRENT_EXPORTS[owner].items()
+                         if (owner, n) not in gate.PRIVATE_NATIVES and n != 'rasterize')
+        blocks.append(dex_class('Lfixture/' + owner.split('/')[-1][:-1] + 'Caller;', caller))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
@@ -151,6 +156,11 @@ def other_classes():
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.BRAND_PLATE:
+            fields = ''.join(method(n, sig, 'PRIVATE') for n, sig in gate.BRAND_FIELDS.items())
+            natives = '  Instance fields   -\n' + fields + '  Direct methods    -\n' + natives
+            natives += call(owner, 'bindIds', '()V').replace('invoke-direct', 'invoke-static')
+            natives += call(owner, 'initialize', gate.CURRENT_EXPORTS[owner]['initialize'])
         if owner == gate.APP + 'ReverbToolbarIcons;':
             natives += call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
         if owner in gate.PROJECTION_EXPORTS:
@@ -355,6 +365,32 @@ class DexBoundaryTest(unittest.TestCase):
                           source.replace(access + static + 'native ', access + static, 1)):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     gate.check_supplier_source(wrong, owner)
+
+    def test_curve_brand_bindings(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        good = dict(fixture_blocks(listener()))
+        for owner in (gate.SETTINGS_CURVE, gate.BRAND_PLATE):
+            source = (root / gate.SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')).read_text()
+            for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                with self.subTest(owner=owner, name=name):
+                    with self.assertRaises(ValueError):
+                        gate.check_supplier_source(source.replace(' ' + name + '(', ' wrongName('), owner)
+                    with self.assertRaises(ValueError):
+                        gate.check_dex((good | {owner: good[owner].replace("name : '" + name + "'", "name : 'wrong'")}).items())
+                    if name != 'rasterize':
+                        with self.assertRaisesRegex(ValueError, 'missing invocation'):
+                            gate.check_dex((k, v.replace(owner + '.' + name + ':' + sig, 'Lother/Decoy;.x:' + sig)) for k, v in good.items())
+        owner = gate.BRAND_PLATE
+        native = (root / gate.SUPPLIER_ROOT / 'cpp/about_plate.inc').read_text()
+        rules = (root / 'native-components/platform/android/consumer-rules.pro').read_text()
+        gate.check_brand_bindings(native, rules)
+        for name in gate.BRAND_FIELDS:
+            with self.subTest(lookup=name), self.assertRaisesRegex(ValueError, 'field lookups'):
+                gate.check_brand_bindings(native.replace('self, "' + name + '"', 'self, "wrong"'), rules)
+            with self.subTest(keep=name), self.assertRaisesRegex(ValueError, 'keep rule'):
+                gate.check_brand_bindings(native, rules.replace(' ' + name + ';', ' wrong;'))
+            with self.subTest(field=name), self.assertRaisesRegex(ValueError, 'missing AboutBrandJni instance field'):
+                gate.check_dex((good | {owner: good[owner].replace("'" + name + "'", "'wrong'")}).items())
 
     def test_projection_contract_is_current_only(self):
         for owner in gate.PROJECTION_EXPORTS:
@@ -637,6 +673,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             target = owner[1:-1].replace('/', '.')
             if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
+            if owner == gate.BRAND_PLATE:
+                calls.append(f'{target} plate = new {target}(null,0,0,0,0); plate.refresh(null); plate.detach(); '
+                             f'plate.resize(0,0); plate.beginDraw(null); plate.paint(null,null,0,0); {target}.outline(null,0,0);')
+                continue
             if owner == gate.FEEDBACK_VISIBILITY:
                 calls.append(f'{target} feedback = new {target}(); feedback.target(true,101); feedback.frame(1L,1f); feedback.reset();')
                 continue
@@ -891,6 +931,8 @@ class NativeFineSeekPuck {
                                          '\n'.join(good.values())))
             for owner in gate.SUPPLIER_OWNERS:
                 for name, sig in gate.CURRENT_EXPORTS[owner].items():
+                    if (owner, name) == (gate.BRAND_PLATE, 'rasterize'):
+                        continue  # Retained exported native, no Java call from the plate.
                     opcode = ('static' if gate.supplier_static(owner, name) else
                               'direct' if (owner, name) in gate.PRIVATE_NATIVES else 'virtual')
                     self.assertIn((opcode, owner, name, sig), invocations)
@@ -1718,7 +1760,7 @@ class DynamicMaterialLinkTest(unittest.TestCase):
 
     def test_wrong_file_move_and_dialog_providers(self):
         for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog',
-                       'AboutBrandJni_rasterize', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
+                       'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):

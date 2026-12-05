@@ -2,15 +2,8 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Outline
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Rect
-import android.graphics.Shader
-import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.util.AttributeSet
 import android.view.View
@@ -35,23 +28,14 @@ internal class NativeAboutColumn(context: Context, attrs: AttributeSet) : Linear
 
 /** Paints the About identity in its own bounds, including on narrower-than-square panels. */
 internal class NativeAboutBrandView(context: Context, attrs: AttributeSet) : ImageView(context, attrs) {
-    private val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val grain = (requireNotNull(context.getDrawable(R.drawable.reverb_brand_grain_tile)).mutate() as BitmapDrawable).apply {
-        setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-        isFilterBitmap = false
-        setDither(true)
-        alpha = 128
-    }
-    private val clip = Path()
-    private val cacheRect = Rect()
-    private var foregroundImage: Bitmap? = null
-    private var surfaceColor = context.getColor(R.color.reverb_brand_background)
+    private val plate = AboutBrandJni(context, R.drawable.reverb_brand_grain_tile,
+        R.color.reverb_brand_background, R.color.reverb_brand_main, R.color.reverb_brand_accent)
 
     init {
         if (Build.VERSION.SDK_INT >= 29) isForceDarkAllowed = false
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, width, height, minOf(width, height) / 2f)
+                AboutBrandJni.outline(outline, width, height)
             }
         }
         clipToOutline = true
@@ -64,11 +48,7 @@ internal class NativeAboutBrandView(context: Context, attrs: AttributeSet) : Ima
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val radius = minOf(w, h) / 2f
-        clip.rewind()
-        clip.addRoundRect(0f, 0f, w.toFloat(), h.toFloat(), radius, radius, Path.Direction.CW)
-        grain.setBounds(0, 0, w, h)
-        foregroundImage = null
+        plate.resize(w, h)
         invalidateOutline()
     }
 
@@ -83,44 +63,23 @@ internal class NativeAboutBrandView(context: Context, attrs: AttributeSet) : Ima
     }
 
     private fun refreshPalette() {
-        surfaceColor = context.getColor(R.color.reverb_brand_background)
-        foregroundImage = null
+        plate.refresh(context)
         invalidate()
     }
 
     override fun onDetachedFromWindow() {
-        foregroundImage = null
+        plate.detach()
         super.onDetachedFromWindow()
     }
 
     override fun draw(canvas: Canvas) {
-        if (canvas.isHardwareAccelerated) {
-            super.draw(canvas)
-            return
-        }
-        val checkpoint = canvas.save()
+        val checkpoint = plate.beginDraw(canvas)
         try {
-            canvas.clipPath(clip)
             super.draw(canvas)
         } finally {
-            canvas.restoreToCount(checkpoint)
+            if (checkpoint != 0) canvas.restoreToCount(checkpoint)
         }
     }
 
-    override fun onDraw(canvas: Canvas) {
-        if (width <= 0 || height <= 0) return
-        ink.color = surfaceColor
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), ink)
-        grain.draw(canvas)
-        val image = foregroundImage ?: rasterize().also { foregroundImage = it }
-        ink.color = Color.WHITE
-        canvas.drawBitmap(image, cacheRect, cacheRect, ink)
-    }
-
-    private fun rasterize(): Bitmap {
-        val image = AboutBrandJni.rasterize(width, height, resources.displayMetrics.density,
-            context.getColor(R.color.reverb_brand_main), context.getColor(R.color.reverb_brand_accent))
-        cacheRect.set(0, 0, image.width, image.height)
-        return image
-    }
+    override fun onDraw(canvas: Canvas) = plate.paint(context, canvas, width, height)
 }

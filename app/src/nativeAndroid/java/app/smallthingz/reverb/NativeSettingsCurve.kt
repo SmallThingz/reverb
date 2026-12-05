@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsCurve
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -24,10 +25,10 @@ internal data class NativeSettingsCurveModel(
         if (fields.size != 4 || fields[0].toLongOrNull() != revision) return null
         val index = fields[1].toIntOrNull()?.takeIf { it in points.indices } ?: return null
         val hz = fields[2].toIntOrNull() ?: return null
-        val db = fields[3].toIntOrNull()?.takeIf { it in SILENCE_MIN_DB..0 } ?: return null
-        val allowed = if (index == 0 || index == points.lastIndex) points[index].hz..points[index].hz
-            else points[index - 1].hz + 1 until points[index + 1].hz
-        if (hz !in allowed) return null
+        val db = fields[3].toIntOrNull() ?: return null
+        val fixed = index == 0 || index == points.lastIndex
+        if (!SettingsCurve.validEdit(hz, db, if (fixed) points[index].hz else points[index-1].hz + 1,
+                if (fixed) points[index].hz else points[index+1].hz - 1)) return null
         val point = SilencePoint(hz, db)
         return SilenceCurveEdit(points.toMutableList().apply { set(index, point) }, index, points[index] != point)
     }
@@ -48,13 +49,14 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
     private var cutoffInk = 0
     private var accent = 0
     private var plot = SilenceCurvePlot(0f, 0f, 0f, 0f)
+    private val metrics = FloatArray(7)
+    private var bins = FloatArray(0)
     private var pointer = -1
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     init { isFocusable = true; isClickable = true }
 
     private fun sp(value: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
-    private fun alpha(color: Int, opacity: Int) = (color and 0xffffff) or (opacity shl 24)
 
     fun bind(item: NativeItem, dark: Boolean, inputAllowed: Boolean = true) {
         val next = requireNotNull(item.curve)
@@ -80,93 +82,27 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
         cancelDrag()
         paint.textSize = tickSize
         val tickHeight = paint.fontMetrics.let { it.bottom - it.top }
-        val left = paint.measureText("-96") + 8 * density
+        val dbWidth = paint.measureText("-96")
+        metrics[4] = paint.fontMetrics.bottom
+        metrics[5] = (paint.ascent() + paint.descent()) / 2
         paint.textSize = valueSize
-        val lineHeight = paint.fontMetrics.let { it.bottom - it.top }
-        val stacked = paint.measureText("20000 Hz") + paint.measureText("-96 dBFS") + 12 * density > w
-        val header = if (stacked) 2 * lineHeight + 4 * density else lineHeight
-        plot = SilenceCurvePlot(left, header + 8 * density + tickHeight / 2, w - 16 * density, h - tickHeight - 8 * density)
+        val font = paint.fontMetrics
+        metrics[6] = -font.top
+        SettingsCurve.layout(metrics, w, h, density, tickHeight, font.bottom - font.top, dbWidth,
+            paint.measureText("20000 Hz"), paint.measureText("-96 dBFS"))
+        plot = SilenceCurvePlot(metrics[0], metrics[1], metrics[2], metrics[3])
     }
 
     override fun onDraw(canvas: Canvas) {
         val state = model ?: return
         if (plot.width <= 0 || plot.height <= 0) return
-        val selected = gesture.points[gesture.selected]
-        paint.style = Paint.Style.FILL
-        paint.color = ink
-        paint.textSize = valueSize
-        val freq = "${selected.hz} Hz"
-        val cutoff = "${selected.db} dBFS"
-        canvas.drawText(freq, 0f, -paint.fontMetrics.top, paint)
-        val labelWidth = paint.measureText(cutoff)
-        val baseline = if (paint.measureText(freq) + labelWidth + 12 * density <= width) -paint.fontMetrics.top
-            else plot.top - 8 * density
-        canvas.drawText(cutoff, width - labelWidth, baseline, paint)
-        paint.textSize = tickSize
-        paint.strokeWidth = density
-        for (db in 0 downTo -96 step 24) {
-            val y = plot.y(db)
-            paint.color = alpha(ink, 38)
-            canvas.drawLine(plot.left, y, plot.right, y, paint)
-            paint.color = alpha(ink, 170)
-            canvas.drawText(db.toString(), 0f, y - (paint.ascent() + paint.descent()) / 2, paint)
-        }
-        var previousRight = Float.NEGATIVE_INFINITY
-        val lastLabel = plot.right - paint.measureText("20k")
-        for (hz in intArrayOf(20, 100, 1000, 10000, 20000)) {
-            val x = plot.x(hz)
-            paint.color = alpha(ink, 32)
-            canvas.drawLine(x, plot.top, x, plot.bottom, paint)
-            val label = if (hz < 1000) hz.toString() else "${hz / 1000}k"
-            val size = paint.measureText(label)
-            val start = (x - size / 2).coerceIn(plot.left, (plot.right - size).coerceAtLeast(plot.left))
-            if (hz == 20000 || start >= previousRight + 6 * density && start + size <= lastLabel - 6 * density) {
-                paint.color = alpha(ink, 170)
-                canvas.drawText(label, start, height - paint.fontMetrics.bottom, paint)
-                previousRight = start + size
-            }
-        }
-        state.peaks?.takeIf { it.size >= 2 }?.let { peaks ->
-            path.reset(); path.moveTo(plot.left, plot.bottom)
-            peaks.forEachIndexed { i, db -> path.lineTo(plot.x(i.toFloat() / peaks.lastIndex), plot.y((-db / 96f).coerceIn(0f, 1f))) }
-            path.lineTo(plot.right, plot.bottom); path.close()
-            paint.color = alpha(ink, 66); canvas.drawPath(path, paint)
-        }
-        path.reset()
-        for ((i, p) in gesture.points.withIndex()) {
-            if (i == 0) path.moveTo(plot.x(p.hz), plot.y(p.db)) else path.lineTo(plot.x(p.hz), plot.y(p.db))
-        }
-        area.set(path)
-        area.lineTo(plot.right, plot.bottom)
-        area.lineTo(plot.left, plot.bottom)
-        area.close()
-        paint.color = alpha(accent, 24)
-        canvas.drawPath(area, paint)
-        if (state.maximumHz < SILENCE_MAX_HZ) {
-            val x = plot.x(state.maximumHz)
-            val save = canvas.save()
-            canvas.clipRect(plot.left, plot.top, plot.right, plot.bottom)
-            paint.color = alpha(cutoffInk, 35)
-            canvas.drawRect(x, plot.top, plot.right, plot.bottom, paint)
-            paint.color = alpha(cutoffInk, 100)
-            paint.strokeWidth = density
-            canvas.drawLine(x, plot.top, x, plot.bottom, paint)
-            canvas.restoreToCount(save)
-        }
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 2 * density
-        paint.color = accent
-        canvas.drawPath(path, paint)
-        paint.style = Paint.Style.FILL
-        for ((i, p) in gesture.points.withIndex()) {
-            val chosen = i == gesture.selected
-            if (chosen) {
-                paint.color = alpha(accent, 55)
-                canvas.drawCircle(plot.x(p.hz), plot.y(p.db), 14 * density, paint)
-            }
-            paint.color = if (paintedEnabled) accent else alpha(ink, 140)
-            canvas.drawCircle(plot.x(p.hz), plot.y(p.db), (if (chosen) 7 else 5) * density, paint)
-        }
+        val peaks = state.peaks
+        val count = peaks?.size ?: 0
+        if (bins.size != count) bins = FloatArray(count)
+        if (peaks != null) for (i in peaks.indices) bins[i] = peaks[i]
+        SettingsCurve.draw(canvas, paint, path, area, metrics, gesture.packedPoints(), bins,
+            gesture.selected, state.maximumHz, width, height, density, tickSize, valueSize,
+            ink, cutoffInk, accent, paintedEnabled)
     }
 
     private fun emitSelection() {
@@ -213,12 +149,13 @@ internal class NativeSettingsCurve(context: Context, private val publish: (Strin
             AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT, SILENCE_MIN_DB.toFloat(), 0f, db.toFloat())
         if (!isEnabled) return
         fun add(id: Int, label: Int) = info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, context.getString(label)))
-        if (index > 0) add(R.id.silence_curve_previous_point_action, R.string.silence_curve_previous_point)
-        if (index < gesture.points.lastIndex) add(R.id.silence_curve_next_point_action, R.string.silence_curve_next_point)
-        if (gesture.canAdjustFrequency(-1)) add(R.id.silence_curve_lower_frequency_action, R.string.silence_curve_lower_frequency)
-        if (gesture.canAdjustFrequency(1)) add(R.id.silence_curve_higher_frequency_action, R.string.silence_curve_higher_frequency)
-        if (db > SILENCE_MIN_DB) add(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, R.string.silence_curve_lower_cutoff)
-        if (db < 0) add(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, R.string.silence_curve_raise_cutoff)
+        val actions = gesture.availableActions()
+        if (actions and SettingsCurve.PREV != 0) add(R.id.silence_curve_previous_point_action, R.string.silence_curve_previous_point)
+        if (actions and SettingsCurve.NEXT != 0) add(R.id.silence_curve_next_point_action, R.string.silence_curve_next_point)
+        if (actions and SettingsCurve.FREQ_DOWN != 0) add(R.id.silence_curve_lower_frequency_action, R.string.silence_curve_lower_frequency)
+        if (actions and SettingsCurve.FREQ_UP != 0) add(R.id.silence_curve_higher_frequency_action, R.string.silence_curve_higher_frequency)
+        if (actions and SettingsCurve.DB_DOWN != 0) add(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, R.string.silence_curve_lower_cutoff)
+        if (actions and SettingsCurve.DB_UP != 0) add(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, R.string.silence_curve_raise_cutoff)
         info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
     }
 

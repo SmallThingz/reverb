@@ -238,7 +238,12 @@ HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
 FEEDBACK_VISIBILITY = SUPPLIER + 'FeedbackVisibilityMotion;'
 LIBRARY_ATTACH = SUPPLIER + 'LibraryAttachPlayback;'
 LIBRARY_TOOLBAR = SUPPLIER + 'LibraryToolbarMotion;'
-PRIVATE_NATIVES = {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
+BRAND_PLATE = SUPPLIER + 'AboutBrandJni;'
+SETTINGS_CURVE = SUPPLIER + 'SettingsCurve;'
+BRAND_FIELDS = {'ink': 'Landroid/graphics/Paint;', 'clip': 'Landroid/graphics/Path;',
+                'bounds': 'Landroid/graphics/Rect;', 'grain': 'Landroid/graphics/drawable/BitmapDrawable;',
+                'foreground': BITMAP, **dict.fromkeys(('surface', 'backgroundId', 'mainId', 'accentId'), 'I')}
+PRIVATE_NATIVES = {(BRAND_PLATE, 'bindIds'), (BRAND_PLATE, 'initialize')} | {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
                    (LIBRARY_ATTACH, 'transition'), (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
@@ -275,6 +280,10 @@ PROJECTION_CALLS = {
 FILE_EXPORTS = {
     **PROJECTION_EXPORTS,
     LIBRARY_ATTACH: {'transition': '(' + LIBRARY_ATTACH[:-1] + '$Grant;' + VIEW + ')V'},
+    SETTINGS_CURVE: {
+        'layout': '([FIIFFFFFF)V', 'actions': '(IIIIIIZ)I', 'validEdit': '(IIII)Z',
+        'stepHz': '(IIII)I', 'hit': '([IIFFFFFFF)I', 'dragPoint': '(IIIIFFFFFF)J',
+        'draw': '(' + CANVAS + 'Landroid/graphics/Paint;' + 'Landroid/graphics/Path;' * 2 + '[F[I[FIIIIFFFIIIZ)V'},
     FEEDBACK_VISIBILITY: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'retarget': '(JZI)J',
                           'sample': '(JJF)J', 'clear': '(J)V'},
     LIBRARY_TOOLBAR: {'change': '(Ljava/nio/ByteBuffer;IFZZ)F'},
@@ -294,7 +303,10 @@ FILE_EXPORTS = {
                    'handleLimits': '(IZ)J', 'progressMillis': '(IZF)I'},
     TIMESTAMP: {'measure': '(' + TIMESTAMP_ARGS + 'I' + BINDER + ')J'},
     REFRESH: {'draw': REFRESH_DRAW},
-    SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
+    BRAND_PLATE: {'rasterize': '(IIFII)' + BITMAP, 'bindIds': '()V', 'initialize': '(Landroid/content/Context;I)V',
+                  'refresh': '(Landroid/content/Context;)V', 'detach': '()V', 'resize': '(II)V',
+                  'beginDraw': '(Landroid/graphics/Canvas;)I', 'paint': '(Landroid/content/Context;Landroid/graphics/Canvas;II)V',
+                  'outline': '(Landroid/graphics/Outline;II)V'},
     SUPPLIER + 'WaveformEnvelope;': {'peak': '([BII)F'},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
@@ -329,6 +341,8 @@ CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_R
 
 
 def supplier_static(owner, name):
+    if owner == BRAND_PLATE:
+        return name in ('bindIds', 'outline', 'rasterize')
     if owner == REFRESH_SURFACE:
         return name in ('open', 'close', 'sample')
     return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (FEEDBACK_VISIBILITY, 'bufferAddress'), (GLYPH, 'configure')}
@@ -631,6 +645,9 @@ def check_sources(receipts, variant='release', contract='current'):
                         check_rust_signatures((rust_src / file).read_text(), owner, CURRENT_EXPORTS[owner])
                     check_window_owner(window_source)
                     check_projection_lookups(app_src.parents[1])
+                    root = app_src.parents[1]
+                    check_brand_bindings((root / SUPPLIER_ROOT / 'cpp/about_plate.inc').read_text(),
+                                         (root / 'native-components/platform/android/consumer-rules.pro').read_text())
                     icons = window.with_name('ReverbToolbarIcons.kt')
                     require(icons in inputs, 'missing selected projection toolbar caller')
                     for caller, owner in ((window_source, PROJECTION), (icons.read_text(), GLYPH)):
@@ -773,6 +790,20 @@ def check_refresh_draw(classes):
             'missing ordered renderer sample and LibraryRefreshJni.draw in mounted leaf')
 
 
+def check_brand_bindings(source, rules):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    found = dict(re.findall(r'FIELD\(\w+,\s*self,\s*"([^"]+)",\s*"([^"]+)"\)', source))
+    require(found == BRAND_FIELDS, 'wrong AboutBrandJni native field lookups')
+    rules = re.sub(r'#[^\n]*', '', rules)
+    blocks = re.findall(r'-keepclassmembers\s+class\s+app\.smallthingz\.nativecomponents\.reverb\.AboutBrandJni\s*\{([^}]+)\}', rules)
+    members = {' '.join(member.split()) for block in blocks for member in block.split(';')}
+    for name, sig in BRAND_FIELDS.items():
+        typename = 'int' if sig == 'I' else sig[1:-1].replace('/', '.')
+        require(typename + ' ' + name in members, f'missing AboutBrandJni keep rule for {name}')
+    require('public static native android.graphics.Bitmap rasterize(int,int,float,int,int)' in members,
+            'missing AboutBrandJni keep rule for rasterize')
+
+
 def check_projection_lookups(root):
     source = (root / SUPPLIER_ROOT / 'cpp/home_projection.cpp').read_text()
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
@@ -825,6 +856,7 @@ def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
+    plate_curve_calls = set()
     control_calls = set()
     projection_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
@@ -886,6 +918,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and name in exported[owner]:
                 if (owner, name) in PRIVATE_NATIVES:
                     require(descriptor == owner, f'private native binding invoked by external caller: {owner}.{name}')
+                if owner in (BRAND_PLATE, SETTINGS_CURVE):
+                    plate_curve_calls.add((owner, name))
                 expected_opcode = ('static' if supplier_static(owner, name) else
                                    'direct' if (owner, name) in PRIVATE_NATIVES else 'virtual')
                 require(opcode == expected_opcode and sig == exported[owner][name],
@@ -926,6 +960,14 @@ def check_dex(blocks, contract='current'):
             body = method_code(classes[LIBRARY_ATTACH], LIBRARY_ATTACH, wrapper, descriptor)
             require(('direct', LIBRARY_ATTACH, 'transition', exported[LIBRARY_ATTACH]['transition'])
                     in control_call.findall(body), f'missing LibraryAttachPlayback.transition in {wrapper}')
+        for owner in (BRAND_PLATE, SETTINGS_CURVE):
+            for name in exported[owner]:
+                if (owner, name) != (BRAND_PLATE, 'rasterize'):  # Called internally by the native compositor.
+                    require((owner, name) in plate_curve_calls, f'missing invocation of {owner}.{name}')
+        fields = classes[BRAND_PLATE].partition('Instance fields')[2].partition('Direct methods')[0]
+        for name, sig in BRAND_FIELDS.items():
+            require(re.search(r"name\s*: '" + name + r"'\s+type\s*: '" + re.escape(sig) + "'", fields),
+                    f'missing AboutBrandJni instance field {name}:{sig}')
         check_projection(classes, projection_calls)
         initializer = method_code(classes[HOME_RANGE], HOME_RANGE, '<clinit>', '()V')
         require(re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? \{\}, '
