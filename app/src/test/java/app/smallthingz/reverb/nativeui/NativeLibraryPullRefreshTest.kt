@@ -12,6 +12,9 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.view.accessibility.AccessibilityNodeInfo
+import app.smallthingz.nativecomponents.reverb.LibraryRefreshSurface
+import app.smallthingz.reverb.R
 import app.smallthingz.reverb.NativeLibraryRefreshPull
 import app.smallthingz.reverb.NativeLibraryRefreshViewport
 import app.smallthingz.reverb.NativePullRefreshDrag
@@ -163,17 +166,19 @@ class NativeLibraryPullRefreshTest {
             val a = controller.get()
             val view = NativeLibraryRefreshViewport(a, { false }, { error("Unexpected panel dismiss") })
             val spec = View.MeasureSpec.EXACTLY
-            view.isDefaultFocusHighlightEnabled = false
+            view.setDefaultFocusHighlightEnabled(false)
             view.overScrollMode = View.OVER_SCROLL_NEVER
             view.isVerticalScrollBarEnabled = false
             view.setBackgroundColor(Color.TRANSPARENT)
             view.addView(View(a), FrameLayout.LayoutParams(-1, 400))
-            a.setContentView(view)
+            val host = FrameLayout(a)
+            host.addView(view, FrameLayout.LayoutParams(-1, -1))
+            a.setContentView(host)
             view.setPadding(3, 5, 8, 4)
             view.pinnedHeaderHeight = 64
             fun layout(w: Int, h: Int) {
-                view.measure(View.MeasureSpec.makeMeasureSpec(w, spec), View.MeasureSpec.makeMeasureSpec(h, spec))
-                view.layout(0, 0, w, h)
+                host.measure(View.MeasureSpec.makeMeasureSpec(w, spec), View.MeasureSpec.makeMeasureSpec(h, spec))
+                host.layout(0, 0, w, h)
             }
             fun alpha(draw: (Canvas) -> Unit): IntArray {
                 val b = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
@@ -186,6 +191,11 @@ class NativeLibraryPullRefreshTest {
                 } finally { b.recycle() }
             }
             fun checkPlate(bottomWithinBody: Float) {
+                // Execute the same pre-draw sampling and requested layout traversal as ViewRoot.
+                repeat(3) {
+                    if (host.isLayoutRequested) layout(view.width, view.height)
+                    host.viewTreeObserver.dispatchOnPreDraw()
+                }
                 val expected = alpha { canvas ->
                     // Independent released child placement: body.layout, centeredAt, surface.translationY.
                     val bodyWidth = view.width - 3 - 8
@@ -198,7 +208,7 @@ class NativeLibraryPullRefreshTest {
                     val radius = minOf(w, h) * .5f
                     canvas.drawRoundRect(0f, 0f, w.toFloat(), h.toFloat(), radius, radius, Paint(Paint.ANTI_ALIAS_FLAG))
                 }
-                assertArrayEquals("plate coverage at body offset $bottomWithinBody", expected, alpha(view::draw))
+                assertArrayEquals("plate coverage at body offset $bottomWithinBody", expected, alpha(host::draw))
             }
             val slop = ViewConfiguration.get(a).scaledTouchSlop
             var requests = 0
@@ -208,13 +218,34 @@ class NativeLibraryPullRefreshTest {
                 val x = view.width * .5f
                 fun event(action: Int, at: Float, ms: Long) {
                     val e = MotionEvent.obtain(down, down + ms, action, x, at, 0)
-                    try { view.dispatchTouchEvent(e) } finally { e.recycle() }
+                    try { host.dispatchTouchEvent(e) } finally { e.recycle() }
                 }
                 event(MotionEvent.ACTION_DOWN, y, 0)
                 val moved = y + slop + deltaAfterSlop
                 event(MotionEvent.ACTION_MOVE, moved, 16)
-                try { checkPlate(expected) } finally { event(MotionEvent.ACTION_CANCEL, moved, 24) }
+                try {
+                    checkPlate(expected)
+                    val surface = ((host.getChildAt(1) as android.view.ViewGroup).getChildAt(0) as LibraryRefreshSurface)
+                    val leaf = requireNotNull(surface.arrow)
+                    val node = leaf.createAccessibilityNodeInfo()
+                    val fraction = expected / 80f
+                    assertEquals("android.widget.ProgressBar", node.className)
+                    assertEquals(fraction, node.rangeInfo.current, .0001f)
+                    assertEquals(0f, node.rangeInfo.min, 0f)
+                    assertEquals(1f, node.rangeInfo.max, 0f)
+                    val percent = (fraction * 100).roundToInt().coerceIn(1, 100)
+                    assertEquals(a.getString(R.string.template_percent, percent), node.stateDescription)
+                    assertTrue(leaf.isScreenReaderFocusable)
+                    assertFalse(node.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS))
+                    assertFalse(leaf.performAccessibilityAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, null))
+                    assertNull(view.createAccessibilityNodeInfo().rangeInfo)
+                    assertNotEquals("android.widget.ProgressBar", view.createAccessibilityNodeInfo().className)
+                } finally { event(MotionEvent.ACTION_CANCEL, moved, 24) }
                 checkPlate(0f)
+                val hidden = ((host.getChildAt(1) as android.view.ViewGroup).getChildAt(0) as LibraryRefreshSurface).arrow!!
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, hidden.importantForAccessibility)
+                assertFalse(hidden.createAccessibilityNodeInfo().isVisibleToUser)
+                assertNull(hidden.createAccessibilityNodeInfo().rangeInfo)
                 assertEquals(0, requests)
             }
             layout(212, 260)
@@ -230,7 +261,17 @@ class NativeLibraryPullRefreshTest {
             view.bindRefresh(false, null)
             view.bindRefresh(true) { requests++ }
             checkPlate(80f)
+            val busy = ((host.getChildAt(1) as android.view.ViewGroup).getChildAt(0) as LibraryRefreshSurface).spinner!!
+            val node = busy.createAccessibilityNodeInfo()
+            assertEquals("android.widget.ProgressBar", node.className)
+            assertEquals(a.getString(R.string.in_progress), node.stateDescription)
+            assertNull(node.rangeInfo)
+            assertNull(view.createAccessibilityNodeInfo().stateDescription)
             assertEquals(0, requests)
+            view.bindRefresh(false, null)
+            assertEquals(1, host.childCount)
+            assertSame(view, host.getChildAt(0))
+            assertFalse(busy.isAttachedToWindow)
         } finally { controller.pause().stop().destroy() }
     }
 }

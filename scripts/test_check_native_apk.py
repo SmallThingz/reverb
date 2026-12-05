@@ -86,10 +86,39 @@ def projection_fixture(owner):
     return body
 
 
+REFRESH_SURFACE = gate.SUPPLIER + 'LibraryRefreshSurface;'
+REFRESH_MOUNT = gate.SUPPLIER + 'LibraryRefreshMount;'
+REFRESH_LEAVES = tuple(gate.SUPPLIER + 'LibraryRefresh' + leaf + ';' for leaf in ('Arrow', 'Spinner'))
+DRAW_CANVAS = '(Landroid/graphics/Canvas;)V'
+PAINT_LEAF = '(Landroid/view/View;Landroid/graphics/Canvas;Landroid/graphics/Paint;Landroid/graphics/Path;Landroid/graphics/Path;Z)V'
+REFRESH_SAMPLE = '(JIIFZ[F)I'
+REFRESH_INK = '(Landroid/graphics/Canvas;Landroid/graphics/Paint;Landroid/graphics/Path;Landroid/graphics/Path;Landroid/graphics/Paint;[FIZ)V'
+REFRESH_RENDERER = {
+    REFRESH_SURFACE: {'open': '()J', 'close': '(J)V', 'measureSurface': '(IIF)V',
+                      'placeSurface': '(IIIIF)V', 'bindFrame': '(JZFIIJFFI)Z', 'sample': REFRESH_SAMPLE},
+    REFRESH_MOUNT: {'percent': '(F)I'},
+}
+
+
+def refresh_method(owner, name, sig, flags, edges=()):
+    return (method(name, sig, flags) + f"000000: |[000000] {owner[1:-1].replace('/', '.')}.{name}:{sig}\n"
+            + ''.join(call(t, n, desc).replace('invoke-direct', 'invoke-' + op) for op, t, n, desc in edges))
+
+
+def refresh_fixture(owner):
+    if owner in REFRESH_LEAVES:
+        return refresh_method(owner, 'onDraw', DRAW_CANVAS, 'PROTECTED',
+                              [('virtual/range', REFRESH_SURFACE, 'paintLeaf', PAINT_LEAF)])
+    if owner == REFRESH_SURFACE:
+        return refresh_method(owner, 'paintLeaf', PAINT_LEAF, 'FINAL',
+                              [('static/range', owner, 'sample', REFRESH_SAMPLE),
+                               ('static/range', gate.REFRESH, 'draw', REFRESH_INK)])
+    return ''
+
+
 def other_classes():
-    signature = '(' + gate.CANVAS + ')V'
-    viewport = method('draw', signature, 'PUBLIC') + callback(gate.REFRESH_VIEWPORT, 'draw').replace('()V', signature)
-    blocks = [dex_class(gate.REFRESH_VIEWPORT, viewport + call(gate.REFRESH, 'draw', gate.REFRESH_DRAW).replace('invoke-direct', 'invoke-static/range'))]
+    blocks = [dex_class(gate.REFRESH_VIEWPORT)]
+    blocks.extend(dex_class(leaf, refresh_fixture(leaf), gate.VIEW) for leaf in REFRESH_LEAVES)
     load_core = '000000: 7100 0000 0000 |0000: invoke-static {}, ' + HOME_LOADER + '.loadCore:()V\n'
     blocks.extend((
         dex_class(HOME_RANGE, ''.join(method(n, s, 'PUBLIC STATIC NATIVE') for n, s in HOME_ABI.items())
@@ -113,6 +142,8 @@ def other_classes():
             natives += call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
         if owner in gate.PROJECTION_EXPORTS:
             natives = projection_fixture(owner) + natives
+        if owner == REFRESH_SURFACE:
+            natives += refresh_fixture(owner)
         if owner == gate.TYPOGRAPHY:
             natives += callback(owner, 'measureTimestamp') + call(gate.TIMESTAMP, 'measure',
                 gate.CURRENT_EXPORTS[gate.TIMESTAMP]['measure']).replace('invoke-direct', 'invoke-static/range')
@@ -335,15 +366,24 @@ class DexBoundaryTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
                 gate.check_dex((blocks | {owner: blocks[owner].replace('.' + name + ':', '.notUsed:')}).items())
 
-    def test_selected_refresh_override_not_helper(self):
+    def test_selected_refresh_mount_not_legacy_draw(self):
         path = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeLibraryRefreshViewport.kt'
         source = path.read_text()
         gate.check_refresh_source(source)
-        for wrong in (source.replace('override fun draw(', 'fun unused('),
-                      source.replace('LibraryRefreshJni.draw(', '/* LibraryRefreshJni.draw( */ Fake.draw('),
-                      source.replace('nativecomponents.reverb.LibraryRefreshJni', 'other.LibraryRefreshJni')):
-            with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
-                gate.check_refresh_source(wrong)
+        for old, new in (('nativecomponents.reverb.LibraryRefreshMount', 'other.LibraryRefreshMount'),
+                         ('LibraryRefreshMount(this,', '/* LibraryRefreshMount(this, */ Decoy(this,'),
+                         ('fun bindRefresh(', 'fun unused('),
+                         ('sample(SystemClock.uptimeMillis())', 'Unit /* sample(SystemClock.uptimeMillis()) */'),
+                         ('        sample(now)', '        Unit /* sample(now) */'),
+                         ('viewTreeObserver.addOnPreDrawListener(sampleFrame)', 'Unit /* addOnPreDrawListener(sampleFrame) */'),
+                         ('indicator?.sample(', '/* indicator?.sample( */ indicator?.unused(')):
+            with self.subTest(old=old):
+                self.assertIn(old, source)
+                with self.assertRaises(ValueError):
+                    gate.check_refresh_source(source.replace(old, new))
+        legacy = source[:source.rindex('}')] + 'override fun draw(canvas: Canvas) { super.draw(canvas) }\n}'
+        with self.assertRaises(ValueError):
+            gate.check_refresh_source(legacy)
 
     def test_jni_route_field_lookups(self):
         path = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'route_policy.c'
@@ -538,19 +578,20 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         sources['ReverbAndroidTypography.java'] = (root / 'app/src/nativeAndroid/java' /
             (gate.TYPOGRAPHY[1:-1] + '.java')).read_text()
         sources['R.java'] = '''package app.smallthingz.reverb;
-            public final class R { public static final class id {
+            public final class R {
+                public static final class string { public static final int template_percent=3, in_progress=4; }
+                public static final class id {
                 public static final int native_text_binding=1, native_timestamp_measure=2;
             }}'''
         for path in java.rglob('*.java'):
             sources[path.name] = path.read_text()
         sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.reverb;
-            import android.graphics.Canvas;
+            import app.smallthingz.nativecomponents.reverb.LibraryRefreshMount;
             class NativeLibraryRefreshViewport extends android.view.View {
                 NativeLibraryRefreshViewport(android.content.Context c) { super(c); }
-                public void draw(Canvas c) {
-                    app.smallthingz.nativecomponents.reverb.LibraryRefreshJni.draw(
-                        c, null, 1, 2, 3, 4, 5, 1f, 0f, false, true, 0L);
-                }
+                private LibraryRefreshMount indicator;
+                void bindRefresh(boolean busy) { indicator = new LibraryRefreshMount(this,1,2,null); sample(0L); }
+                void sample(long now) { indicator.sample(false,.5f,80,58,now,1f); }
             }'''
         # The window and controls already have independent caller fixtures. Exercise
         # the remaining owners from another package using ordinary Java call sites.
@@ -559,7 +600,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
-            if owner in gate.PROJECTION_EXPORTS:
+            if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
             if owner == gate.FEEDBACK_VISIBILITY:
                 calls.append(f'{target} feedback = new {target}(); feedback.target(true,101); feedback.frame(1L,1f); feedback.reset();')
@@ -591,9 +632,14 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         sources['NativeMeasuredBlob.java'] = sources['NativeMeasuredBlob.java'].replace('boolean visuallyEnabled,', '')
     compiler_cp = os.getenv('REVERB_KOTLIN_COMPILER_CP') if supplier else None
     if compiler_cp:
-        # Compile the checkout's entire Kotlin viewport and gesture parent; only the
-        # unrelated catalog base and runtime loader are stand-ins. Neither calls JNI.
+        # Compile the actual viewport/gesture parent against the supplier and fixture resource/material adapters.
         del sources['NativeLibraryRefreshViewport.java']
+        sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace('static {', '''
+            public static final int NEUTRAL_FILL=1, MUTED_INK=2;
+            public static int color(android.content.Context c,boolean d,int role) { return 0; }
+            public static int foregroundGrainAlpha(boolean d) { return 0; }
+            static {''', 1)
+        sources['App.java'] = sources['App.java'].replace('static Bitmap cachedGrain()', 'static android.graphics.Shader foregroundGrain(View v) {return null;} static Bitmap cachedGrain()')
     for name, source in sources.items():
         (directory / name).write_text(source)
     android = os.environ['ANDROID_JAR']
@@ -798,24 +844,31 @@ class NativeFineSeekPuck {
             decoy = wrapper.replace(gate.TIMESTAMP + '.measure:', 'Lother/Decoy;.measure:')
             with self.assertRaisesRegex(ValueError, 'measureTimestamp'):
                 gate.check_dex((good | {gate.TYPOGRAPHY: decoy}).items())
-            # A correct call in a decoy class or helper is not a viewport draw call.
-            viewport = good[gate.REFRESH_VIEWPORT]
-            decoy = good | {'Lfixture/Decoy;': viewport}
-            target = gate.REFRESH + '.draw:' + gate.REFRESH_DRAW
-            for wrong in (viewport.replace(target, 'Lother/Refresh;.draw:' + gate.REFRESH_DRAW),
-                          viewport.replace(target, target.replace('IIIIIFF', 'IIIIFF')),
-                          viewport.replace('invoke-static/range', 'invoke-virtual/range'),
-                          viewport.replace('NativeLibraryRefreshViewport.draw:', 'NativeLibraryRefreshViewport.unused:')):
-                self.assertNotEqual(wrong, viewport)
-                with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
-                    gate.check_dex((decoy | {gate.REFRESH_VIEWPORT: wrong}).items())
-            header = r"(name\s*: 'draw'\s+type\s*: '\(Landroid/graphics/Canvas;\)V'\s+access\s*: 0x[\da-f]+ \()"
-            static_draw, hits = re.subn(header, r'\g<1>STATIC ', viewport)
-            self.assertEqual(hits, 1)
-            with self.assertRaisesRegex(ValueError, 'missing public instance NativeLibraryRefreshViewport.draw'):
-                gate.check_dex((good | {gate.REFRESH_VIEWPORT: static_draw}).items())
+            # A correct invocation in a helper or the other leaf does not satisfy either Android callback.
+            for leaf in REFRESH_LEAVES:
+                body = good[leaf]
+                for old, new in ((REFRESH_SURFACE + '.paintLeaf:', 'Lother/Decoy;.paintLeaf:'),
+                                 ('.onDraw:' + DRAW_CANVAS, '.unused:' + DRAW_CANVAS),
+                                 ('(PROTECTED)', '(STATIC)')):
+                    self.assertIn(old, body)
+                    with self.subTest(leaf=leaf, old=old), self.assertRaises(ValueError):
+                        gate.check_refresh_draw(good | {leaf: body.replace(old, new), 'Lother/Decoy;': body})
+                with self.subTest(missing=leaf), self.assertRaises(ValueError):
+                    gate.check_refresh_draw({k: v for k, v in good.items() if k != leaf})
+            body = good[REFRESH_SURFACE]
+            for old, new in ((REFRESH_SURFACE + '.sample:' + REFRESH_SAMPLE, 'Lother/Decoy;.sample:' + REFRESH_SAMPLE),
+                             (gate.REFRESH + '.draw:' + REFRESH_INK, 'Lother/Decoy;.draw:' + REFRESH_INK),
+                             ('.paintLeaf:' + PAINT_LEAF + '\n', '.unused:' + PAINT_LEAF + '\n')):
+                self.assertIn(old, body)
+                with self.subTest(edge=old), self.assertRaises(ValueError):
+                    gate.check_refresh_draw(good | {REFRESH_SURFACE: body.replace(old, new), 'Lother/Decoy;': body})
+            legacy = refresh_method(gate.REFRESH_VIEWPORT, 'draw', DRAW_CANVAS, 'PUBLIC',
+                                    [('static/range', gate.REFRESH, 'draw',
+                                      '(Landroid/graphics/Canvas;Landroid/graphics/Paint;IIIIIFFZZJ)V')])
+            with self.assertRaises(ValueError):
+                gate.check_refresh_draw(good | {gate.REFRESH_VIEWPORT: good[gate.REFRESH_VIEWPORT] + legacy})
             bridge = good[gate.REFRESH]
-            with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
+            with self.assertRaises(ValueError):
                 gate.check_dex((good | {gate.REFRESH: bridge.replace('PUBLIC STATIC NATIVE', 'PUBLIC NATIVE')}).items())
             retired = gate.SUPPLIER + 'RoutePolicy;'
             stale_route = good[gate.ROUTE_STACK].replace(gate.ROUTE_STACK + '.restore:', retired + '.apply:')
@@ -1166,6 +1219,13 @@ class PackageBoundaryTest(unittest.TestCase):
         self.assertNotIn(gate.REFRESH, gate.library_owners(gate.RENDERER_LIB, 'current'))
         for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
             self.assertNotIn(gate.REFRESH, gate.contract_tables(profile)[0])
+        self.assertEqual(gate.CURRENT_EXPORTS[gate.REFRESH], {'draw': REFRESH_INK})
+        for owner, descriptors in REFRESH_RENDERER.items():
+            self.assertEqual(gate.CURRENT_EXPORTS[owner], descriptors)
+            self.assertNotIn(owner, core)
+            self.assertIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+            for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+                self.assertNotIn(owner, gate.contract_tables(profile)[0])
         missing = 'Java_app_smallthingz_nativecomponents_reverb_LibraryRefreshJni_draw'
         symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
                    for owner in core for name in gate.CURRENT_EXPORTS[owner]}

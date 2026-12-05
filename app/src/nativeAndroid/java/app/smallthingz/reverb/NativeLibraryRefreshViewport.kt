@@ -5,13 +5,15 @@
 package app.smallthingz.reverb
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Paint
+import android.animation.ValueAnimator
+import android.view.ViewTreeObserver
+import android.widget.FrameLayout
+import org.smallthingz.ui.NativeSurfaceMaterial
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
-import app.smallthingz.nativecomponents.reverb.LibraryRefreshJni
+import app.smallthingz.nativecomponents.reverb.LibraryRefreshMount
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
@@ -155,7 +157,34 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
     private val density = resources.displayMetrics.density
     private val thresholdPx = (80f * density).roundToInt().coerceAtLeast(1)
     private val pull = NativeLibraryRefreshPull(thresholdPx) { postInvalidateOnAnimation() }
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var indicator: LibraryRefreshMount? = null
+    private val sampleFrame = ViewTreeObserver.OnPreDrawListener {
+        val now = SystemClock.uptimeMillis()
+        pull.frame(now)
+        sample(now)
+        // An arriving leaf must be measured before the frame is presented.
+        indicator?.isLayoutRequested != true
+    }
+
+    private var needsSample = true
+    private var lastHeader = -1
+    private var lastFraction = Float.NaN
+    private fun sample(now: Long) {
+        val header = if (pinnedHeaderHeight > 0) pinnedHeaderHeight else paddingTop + (58f * density).roundToInt()
+        if (!needsSample && header == lastHeader && lastFraction == pull.fraction) return
+        lastHeader = header
+        lastFraction = pull.fraction
+        needsSample = indicator?.sample(refreshing, pull.fraction, thresholdPx, header, now,
+            ValueAnimator.getDurationScale()) == true
+        if (needsSample) postInvalidateOnAnimation()
+    }
+
+    private fun retireIndicator() {
+        val mounted = indicator ?: return
+        indicator = null
+        if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(sampleFrame)
+        mounted.retire()
+    }
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var refreshing = false
     private var stream = 0L
@@ -181,6 +210,18 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
             }
         }
         pull.bind(refreshing, action)
+        if (action == null) { retireIndicator(); return }
+        if (parent !is FrameLayout) return
+        val mounted = indicator ?: LibraryRefreshMount(this, R.string.template_percent, R.string.in_progress,
+            ReverbMaterialBinding::foregroundGrain).also {
+            indicator = it
+            viewTreeObserver.addOnPreDrawListener(sampleFrame)
+        }
+        needsSample = true
+        mounted.palette(NativeSurfaceMaterial.color(context, darkThumb, NativeSurfaceMaterial.NEUTRAL_FILL),
+            NativeSurfaceMaterial.color(context, darkThumb, NativeSurfaceMaterial.MUTED_INK),
+            NativeSurfaceMaterial.foregroundGrainAlpha(darkThumb))
+        sample(SystemClock.uptimeMillis())
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
@@ -265,22 +306,15 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
 
     override fun onDetachedFromWindow() {
         clearPointer()
+        val detached = indicator
+        indicator = null
+        if (detached != null) {
+            if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(sampleFrame)
+            detached.visibility = GONE
+            detached.post { detached.retire() }
+        }
         bindRefresh(false, null)
         super.onDetachedFromWindow()
     }
 
-    override fun draw(canvas: Canvas) {
-        super.draw(canvas)
-        val now = SystemClock.uptimeMillis()
-        pull.frame(now)
-        if (pull.fraction <= 0f) return
-        val bodyTop = if (pinnedHeaderHeight > 0) maxOf(paddingTop, pinnedHeaderHeight)
-            else paddingTop + (58f * density).roundToInt()
-        val bodyWidth = width - paddingLeft - paddingRight
-        val bodyHeight = height - bodyTop - paddingBottom
-        if (bodyWidth <= 0 || bodyHeight <= 0) return
-        LibraryRefreshJni.draw(canvas, paint, scrollX + paddingLeft, scrollY + bodyTop, bodyWidth, bodyHeight,
-            thresholdPx, density, pull.fraction, darkThumb, refreshing, now)
-        if (refreshing) postInvalidateOnAnimation()
-    }
 }

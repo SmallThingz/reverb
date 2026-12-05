@@ -279,6 +279,7 @@ internal class NativeReverbWindow(
         checkMain()
         if (closed || suppressed == controlsSuppressed) return
         controlsSuppressed = suppressed
+        bindLibraryRefresh()
         if (suppressed) releaseReadouts() else if (!updating && !fullRenderPending) bindReadouts()
         libraryHeader.suppress(suppressed || showingAbout || sheet != null || anchoredMenu.active ||
             libraryDetailIsModal() || !NativeLibraryPinnedToolbar.hasHeader(items))
@@ -619,6 +620,7 @@ internal class NativeReverbWindow(
             page.anchoredMenu != null || libraryDetailIsModal() || !NativeLibraryPinnedToolbar.hasHeader(page.items))
         if (route != "library" || page.sheet != null || page.anchoredMenu != null || libraryDetailIsModal()) {
             (scroll as? NativeLibraryPanelViewport)?.revokeBodyDismiss()
+            (scroll as? NativeLibraryRefreshViewport)?.bindRefresh(false, null)
         }
         libraryInfo = page.libraryInfo.takeIf { libraryDetail?.mode == LibraryDetailMode.INFO && page.anchoredMenu == null }
         if (libraryInfo !== previousInfo || libraryInfo == null) {
@@ -683,6 +685,7 @@ internal class NativeReverbWindow(
             handle != 0L && !firstPresentation && packet != null && this.route == route &&
             title == page.title && editorsReady == page.editorsReady && sheet == page.sheet
         if (sameScene && items == page.items) {
+            bindLibraryRefresh()
             if (libraryInfo != null) bindVisibleInfo()
             return
         }
@@ -974,7 +977,12 @@ internal class NativeReverbWindow(
 
             override fun onAttachedToWindow() {
                 super.onAttachedToWindow()
-                post { if (scroll === this) bindVisibleInfo() }
+                post {
+                    if (scroll === this) {
+                        bindLibraryRefresh()
+                        bindVisibleInfo()
+                    }
+                }
             }
 
             override fun onDetachedFromWindow() {
@@ -985,6 +993,7 @@ internal class NativeReverbWindow(
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
                 if (hasWindowFocus && scroll === this && started && !awaitingPage && !updating) {
+                    bindLibraryRefresh()
                     restoreEditors()
                     promoteRenameFocus()
                     showRestoredKeyboard()
@@ -1105,6 +1114,14 @@ internal class NativeReverbWindow(
             sheet == null && route == "library" && scroll === viewport && pendingPosition == null }
     }
 
+    private fun bindLibraryRefresh() {
+        val viewport = scroll as? NativeLibraryRefreshViewport ?: return
+        val refresh = if (route == "library" && started && !closed && !awaitingPage && !controlsSuppressed &&
+            !showingAbout && sheet == null && !anchoredMenu.active && !libraryDetailIsModal())
+            items.firstOrNull { it.id == "library.refresh" } else null
+        viewport.bindRefresh(refresh?.enabled == false, refresh?.let { { dispatch(it.id, "") } })
+    }
+
     private fun prepareSettingsSelectors(layer: FrameLayout) {
         settingsSelectorSlots.prepare(layer, items, dark,
             started && !awaitingPage && !closed && !showingAbout && sheet == null && !anchoredMenu.active && !controlsSuppressed)
@@ -1160,9 +1177,7 @@ internal class NativeReverbWindow(
             darkThumb = dark
             catalogThumb = route == "library" || route == "incidents"
         }
-        val refresh = items.firstOrNull { it.id == "library.refresh" && route == "library" && !showingAbout && sheet == null }
-        (viewport as? NativeLibraryRefreshViewport)?.bindRefresh(refresh?.enabled == false,
-            refresh?.let { { dispatch(it.id, "") } })
+        bindLibraryRefresh()
         val width = viewport.width - viewport.paddingLeft - viewport.paddingRight
         // Reserve the bar from the safe host, never from the content height of the scroll child.
         val key = rangeLayoutKey
@@ -1871,6 +1886,7 @@ internal class NativeReverbWindow(
         scroll?.let { viewport ->
             scrollPosition = viewport.scrollY
             if (viewport.viewTreeObserver.isAlive) viewport.viewTreeObserver.removeOnGlobalLayoutListener(captureLayout)
+            (viewport as? NativeLibraryRefreshViewport)?.bindRefresh(false, null)
             viewport.removeOnLayoutChangeListener(resized)
             host.removeView(viewport)
         }

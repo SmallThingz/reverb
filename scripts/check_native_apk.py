@@ -208,7 +208,18 @@ ROUTE_FIELDS = {'entries': '[B', 'depth': 'I', 'current': STRING, 'NAMES': '[' +
 REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
 CANVAS = 'Landroid/graphics/Canvas;'
-REFRESH_DRAW = '(' + CANVAS + 'Landroid/graphics/Paint;IIIIIFFZZJ)V'
+PAINT = 'Landroid/graphics/Paint;'
+PATH = 'Landroid/graphics/Path;'
+REFRESH_SURFACE = SUPPLIER + 'LibraryRefreshSurface;'
+REFRESH_MOUNT = SUPPLIER + 'LibraryRefreshMount;'
+REFRESH_LEAVES = tuple(SUPPLIER + 'LibraryRefresh' + kind + ';' for kind in ('Arrow', 'Spinner'))
+PAINT_LEAF = '(' + VIEW + CANVAS + PAINT + PATH * 2 + 'Z)V'
+REFRESH_DRAW = '(' + CANVAS + PAINT + PATH * 2 + PAINT + '[FIZ)V'
+REFRESH_RENDERER = {
+    REFRESH_SURFACE: {'open': '()J', 'close': '(J)V', 'measureSurface': '(IIF)V', 'placeSurface': '(IIIIF)V',
+                      'bindFrame': '(JZFIIJFFI)Z', 'sample': '(JIIFZ[F)I'},
+    REFRESH_MOUNT: {'percent': '(F)I'},
+}
 HOME_RANGE = SUPPLIER + 'HomeRangeMath;'
 PLAYER_TIME = SUPPLIER + 'PlayerTime;'
 TRIM_GEOMETRY = SUPPLIER + 'TrimGeometry;'
@@ -302,15 +313,19 @@ FILE_EXPORTS = {
 DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
 CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
-SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | {DETAIL_REVEAL}
-SUPPLIER_STATIC = SUPPLIER_OWNERS - {FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+CURRENT_EXPORTS.update(REFRESH_RENDERER)
+PRIVATE_NATIVES.update((owner, name) for owner, methods in REFRESH_RENDERER.items() for name in methods)
+SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | REFRESH_RENDERER.keys() | {DETAIL_REVEAL}
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {REFRESH_SURFACE, FEEDBACK_VISIBILITY, GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
-DEX_OWNERS.update((REFRESH_VIEWPORT, READOUT))
+DEX_OWNERS.update((REFRESH_VIEWPORT, *REFRESH_LEAVES, READOUT))
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL}
 
 
 def supplier_static(owner, name):
+    if owner == REFRESH_SURFACE:
+        return name in ('open', 'close', 'sample')
     return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (FEEDBACK_VISIBILITY, 'bufferAddress'), (GLYPH, 'configure')}
 
 
@@ -597,6 +612,8 @@ def check_sources(receipts, variant='release', contract='current'):
                     viewport = window.with_name('NativeLibraryRefreshViewport.kt')
                     require(viewport in inputs, 'missing selected NativeLibraryRefreshViewport.kt')
                     check_refresh_source(viewport.read_text())
+                    for owner, file in ((REFRESH_SURFACE, 'library_refresh.rs'), (REFRESH_MOUNT, 'library_refresh_access.rs')):
+                        check_rust_signatures((rust_src / file).read_text(), owner, CURRENT_EXPORTS[owner])
                     check_window_owner(window_source)
                     check_projection_lookups(app_src.parents[1])
                     icons = window.with_name('ReverbToolbarIcons.kt')
@@ -693,8 +710,8 @@ def method_code(body, owner, name, signature):
 def check_refresh_source(source):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', source)
     require(declared_package(source) == PACKAGE and
-            re.search(r'^\s*import\s+app\.smallthingz\.nativecomponents\.reverb\.LibraryRefreshJni\s*$', source, re.M),
-            'wrong LibraryRefreshJni source binding')
+            re.search(r'^\s*import\s+app\.smallthingz\.nativecomponents\.reverb\.LibraryRefreshMount\s*$', source, re.M),
+            'wrong LibraryRefreshMount source binding')
 
     def block(text, start):
         match = re.search(start + r'\s*\{', text)
@@ -707,24 +724,38 @@ def check_refresh_source(source):
         return ''
 
     viewport = block(source, r'\bclass\s+NativeLibraryRefreshViewport\b[^{]*')
-    draw = block(viewport, r'\boverride\s+fun\s+draw\s*\(\s*\w+\s*:\s*Canvas\s*\)')
-    require(re.search(r'\bLibraryRefreshJni\s*\.\s*draw\s*\(', draw),
-            'missing LibraryRefreshJni.draw in selected viewport override')
+    bind = block(viewport, r'\bfun\s+bindRefresh\s*\([^{]*')
+    sample = block(viewport, r'\bfun\s+sample\s*\([^{]*')
+    pre_draw = block(viewport, r'\bval\s+sampleFrame\s*=\s*ViewTreeObserver\.OnPreDrawListener')
+    require(re.search(r'\bLibraryRefreshMount\s*\(\s*this\s*,', bind)
+            and re.search(r'\baddOnPreDrawListener\s*\(\s*sampleFrame\s*\)', bind)
+            and re.search(r'\bsample\s*\(\s*SystemClock\.uptimeMillis\(\)\s*\)', bind)
+            and re.search(r'\bsample\s*\(\s*now\s*\)', pre_draw)
+            and re.search(r'\bindicator\s*\?\.\s*sample\s*\(', sample)
+            and not re.search(r'\boverride\s+fun\s+(?:draw|onDraw)\s*\(', viewport),
+            'missing mounted LibraryRefreshMount sampling or obsolete viewport draw')
 
 
 def check_refresh_draw(classes):
-    body = classes.get(REFRESH_VIEWPORT, '')
     draw = '(' + CANVAS + ')V'
-    header = re.search(r"name\s*: 'draw'\s+type\s*: '" + re.escape(draw)
-                       + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
-    flags = set(header[1].split()) if header else set()
-    require('PUBLIC' in flags and not flags.intersection({'STATIC', 'NATIVE', 'ABSTRACT'}),
-            'missing public instance NativeLibraryRefreshViewport.draw(Canvas)')
-    code = method_code(body, REFRESH_VIEWPORT, 'draw', draw)
-    calls = re.findall(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, (L[^;]+;)\.draw:'
-                       + re.escape(REFRESH_DRAW) + r'(?=\s|$)', code)
-    require(set(calls) == {('static', REFRESH)},
-            'missing or wrong direct LibraryRefreshJni.draw call in NativeLibraryRefreshViewport.draw(Canvas)')
+    def invokes(code, op, target, name, sig):
+        return re.search(r'\|[0-9a-f]+: invoke-' + op + r'(?:/range)? [^\n]+, '
+                         + re.escape(target + '.' + name + ':' + sig) + r'(?=\s|$)', code)
+
+    require(not method_code(classes.get(REFRESH_VIEWPORT, ''), REFRESH_VIEWPORT, 'draw', draw),
+            'obsolete NativeLibraryRefreshViewport.draw(Canvas)')
+    for leaf in REFRESH_LEAVES:
+        body = classes.get(leaf, '')
+        access = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(draw)
+                           + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+        flags = set(access[1].split()) if access else set()
+        require(flags & {'PROTECTED', 'PUBLIC'} and not flags & {'ABSTRACT', 'NATIVE', 'STATIC'}
+                and invokes(method_code(body, leaf, 'onDraw', draw), 'virtual', REFRESH_SURFACE, 'paintLeaf', PAINT_LEAF),
+                f'missing mounted indicator paint in {leaf}.onDraw')
+    code = method_code(classes.get(REFRESH_SURFACE, ''), REFRESH_SURFACE, 'paintLeaf', PAINT_LEAF)
+    sample = invokes(code, 'static', REFRESH_SURFACE, 'sample', REFRESH_RENDERER[REFRESH_SURFACE]['sample'])
+    require(sample and invokes(code[sample.end():], 'static', REFRESH, 'draw', REFRESH_DRAW),
+            'missing ordered renderer sample and LibraryRefreshJni.draw in mounted leaf')
 
 
 def check_projection_lookups(root):
