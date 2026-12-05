@@ -100,7 +100,6 @@ fn main() -> io::Result<()> {
     let mut state = surface::GRAIN_SEED;
     for _ in 0..64 {
         state = surface::fill_grain(&mut row, state);
-        out.write_all(&[0])?; // PNG scanline with filter None
         for pixel in &row[..64] {
             out.write_all(&pixel.rotate_left(8).to_be_bytes())?; // ARGB to RGBA
         }
@@ -119,9 +118,19 @@ fn main() -> io::Result<()> {
     def chunk(tag, payload):
         return (struct.pack(">I", len(payload)) + tag + payload +
                 struct.pack(">I", zlib.crc32(tag + payload)))
-    header = struct.pack(">2I5B", 64, 64, 8, 6, 0, 0, 0)
+    # Encode the supplier's grayscale grain with its original alpha in every texel.
+    # Keep full RGB if a later surface material introduces colored grain.
+    pixels = data[24:]
+    if len(pixels) != 64 * 64 * 4:
+        raise ValueError("Expected a 64 by 64 RGBA grain tile")
+    grayscale = pixels[0::4] == pixels[1::4] == pixels[2::4]
+    if grayscale:
+        pixels = b"".join(pixels[i + 2:i + 4] for i in range(0, len(pixels), 4))
+    stride = len(pixels) // 64
+    rows = b"".join(b"\0" + pixels[i:i + stride] for i in range(0, len(pixels), stride))
+    header = struct.pack(">2I5B", 64, 64, 8, 4 if grayscale else 6, 0, 0, 0)
     png = (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header) +
-           chunk(b"IDAT", zlib.compress(data[24:], 0)) + chunk(b"IEND", b""))
+           chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
     return colors, png
 
 
