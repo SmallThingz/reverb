@@ -1,10 +1,14 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:brand="urn:smallthingz:reverb:about-brand"
     android:id="@+id/about_scroll" android:layout_width="match_parent" android:layout_height="wrap_content"
     android:background="@drawable/native_about_surface" android:clipToOutline="true">
-    <app.smallthingz.reverb.NativeAboutColumn android:layout_width="match_parent" android:layout_height="wrap_content"
+    <app.smallthingz.nativecomponents.reverb.AboutContentColumn android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical" android:gravity="center_horizontal"
         android:paddingLeft="24dp" android:paddingRight="24dp" android:paddingTop="12dp" android:paddingBottom="6dp">
-        <app.smallthingz.reverb.NativeAboutBrandView android:id="@+id/about_brand"
+        <app.smallthingz.nativecomponents.reverb.AboutBrandView android:id="@+id/about_brand"
+            brand:size="@dimen/native_about_brand_size" brand:grain="@drawable/reverb_brand_grain_tile"
+            brand:background="@color/reverb_brand_background" brand:main="@color/reverb_brand_main"
+            brand:accent="@color/reverb_brand_accent"
             android:layout_width="wrap_content" android:layout_height="@dimen/native_about_brand_size"
             android:contentDescription="@string/app_name" android:importantForAccessibility="yes"/>
         <TextView android:id="@+id/about_name" android:textColor="?android:attr/textColorPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content"
@@ -23,5 +27,5 @@
             <View android:layout_width="32dp" android:layout_height="4dp" android:layout_gravity="center"
                 android:background="@drawable/native_about_handle" android:importantForAccessibility="no"/>
         </FrameLayout>
-    </app.smallthingz.reverb.NativeAboutColumn>
+    </app.smallthingz.nativecomponents.reverb.AboutContentColumn>
 </ScrollView>

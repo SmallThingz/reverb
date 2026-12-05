@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.activity.ComponentDialog
 import androidx.core.graphics.ColorUtils
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -51,6 +52,51 @@ class ReverbLightSurfaceGrainWindowTest {
         } finally { image.recycle() }
     }
 
+    // Use the real Rust AndroidTarget link and window. Only the final launch transport is synthetic.
+    @Test fun nativeAboutRepositoryLinkAcceptsDeclinesAndRejectsStaleClicks() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        val host = object : NativeScreenHost {
+            override val activity = activity
+            override val effectiveDark = false
+            override fun navigate(route: String) = error(route)
+            override fun invalidate() {}
+            override fun previewTheme(mode: AppThemeMode?) {}
+            override fun launchPicker(code: Int, intent: Intent) = error("Unexpected picker")
+            override fun requestPermissions(code: Int, names: Array<String>) = error("Unexpected permission")
+        }
+        var attempts = 0
+        var decline = true
+        val about = NativeAboutScreen(host, launchIntent = { intent ->
+            assertEquals(Intent.ACTION_VIEW, intent.action)
+            assertEquals("https://github.com/SmallThingz/reverb", intent.dataString)
+            attempts++
+            if (decline) throw android.content.ActivityNotFoundException("synthetic decline")
+        })
+        try {
+            runOnDeviceMain {
+                fun root() = checkNotNull(about.mountedCloseControl()).rootView
+                fun link() = checkNotNull(root().findViewById<ViewGroup>(R.id.about_repository).getChildAt(0))
+                about.start()
+                val stale = link()
+                assertTrue(stale.performClick())
+                assertEquals(1, attempts)
+                assertEquals(android.view.View.VISIBLE, root().findViewById<android.view.View>(R.id.about_error).visibility)
+                assertTrue(about.saveState().getBoolean("link_failed"))
+                about.stop(); about.start()
+                decline = false
+                stale.performClick()
+                assertEquals(1, attempts)
+                assertTrue(link().performClick())
+                assertEquals(2, attempts)
+                assertEquals(android.view.View.GONE, root().findViewById<android.view.View>(R.id.about_error).visibility)
+            }
+        } finally {
+            runOnDeviceMain { try { about.close() } finally { activity.finish() } }
+        }
+    }
+
     @Test fun aboutAndSheetUseSharedModalRecipesWithLightGrain() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
@@ -72,6 +118,8 @@ class ReverbLightSurfaceGrainWindowTest {
             it.isAccessible = true
             it.get(owner) as ComponentDialog
         }
+        fun aboutDialog(): ComponentDialog =
+            checkNotNull(about.mountedCloseControl()).findViewTreeOnBackPressedDispatcherOwner() as ComponentDialog
         var retained: ScrollView? = null
         var scroll = 0
         val originalBounds = Rect()
@@ -85,7 +133,7 @@ class ReverbLightSurfaceGrainWindowTest {
                     dark = step
                     if (retained == null) about.start() else about.themeChanged()
                     if (retained == null) {
-                        val panel = requireNotNull(dialog(about).findViewById<ScrollView>(R.id.about_scroll))
+                        val panel = requireNotNull(aboutDialog().findViewById<ScrollView>(R.id.about_scroll))
                         panel.layoutParams = panel.layoutParams.apply {
                             height = (120 * panel.resources.displayMetrics.density).roundToInt()
                         }
@@ -94,8 +142,8 @@ class ReverbLightSurfaceGrainWindowTest {
                 }
                 instrumentation.waitForIdleSync()
                 runOnDeviceMain {
-                    val panel = requireNotNull(dialog(about).findViewById<ScrollView>(R.id.about_scroll))
-                    aboutWindow = requireNotNull(dialog(about).window)
+                    val panel = requireNotNull(aboutDialog().findViewById<ScrollView>(R.id.about_scroll))
+                    aboutWindow = requireNotNull(aboutDialog().window)
                     val origin = IntArray(2)
                     panel.getLocationInWindow(origin)
                     bounds.set(origin[0], origin[1], origin[0] + panel.width, origin[1] + panel.height)

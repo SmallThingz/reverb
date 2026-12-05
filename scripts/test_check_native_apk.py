@@ -180,7 +180,7 @@ def other_classes():
                       + '  Instance fields   -\n' + ''.join(method(n, sig, 'PRIVATE') for n, sig in
                                                           (('entries', '[B'), ('depth', 'I'), ('current', gate.STRING))))
             natives = fields + '  Direct methods    -\n' + method('<init>', '()V', 'PRIVATE CONSTRUCTOR') + natives + callback(owner, '<init>').replace(':()V', ':(ZLjava/util/List;)V') + call(owner, 'restore', '(ZLjava/util/List;)V')
-        interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT else ''
+        interface = f"    #0 : '{gate.CLICK}'\n" if owner == gate.ABOUT_MOUNT else ''
         parent = gate.DIALOG if owner == gate.CONFIRM_DIALOG else 'Ljava/lang/Object;'
         loader = ''
         if owner == gate.SURFACE:
@@ -235,6 +235,18 @@ class DexBoundaryTest(unittest.TestCase):
         good = dict(fixture_blocks(listener()))
         with self.assertRaisesRegex(ValueError, 'missing PcmNormalizer'):
             gate.check_dex((k, v) for k, v in good.items() if k != gate.APP + 'PcmNormalizer;')
+
+    def test_about_repository_listener_cannot_stay_on_retired_owner(self):
+        good = dict(fixture_blocks(listener()))
+        bad = dict(good)
+        iface = "    #0 : '" + gate.CLICK + "'"
+        bad[gate.ABOUT] = iface + "\n" + managed(gate.ABOUT_MOUNT)
+        self.assertIn(iface, bad[gate.ABOUT_MOUNT])
+        bad[gate.ABOUT_MOUNT] = bad[gate.ABOUT_MOUNT].replace(iface, '')
+        with self.assertRaisesRegex(ValueError, 'repository callback missing'):
+            gate.check_dex(bad.items())
+        self.assertIn('onClick', gate.MANAGED[gate.ABOUT])
+        self.assertNotIn(gate.ABOUT, gate.CURRENT_MANAGED)
 
     def test_retired_library_attach_owner(self):
         with self.assertRaisesRegex(ValueError, 'obsolete app-owned Library attachment grant'):
@@ -683,6 +695,9 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner == gate.SUPPLIER + 'ExportPcmTile;':
                 sources['PcmNormalizer.java'] = ('package app.smallthingz.reverb; class PcmNormalizer { static void tile(byte[] a, byte[] b) {'
                                                  + target + '.convert(a,0,1,false,1,1,b,0,1,2); } }')
+                continue
+            if owner == gate.ABOUT_ROUTE:
+                calls.append(f'{target} about = new {target}(null,null,1,2,3,4,5,6,7,8); about.start(false); about.theme(false); about.closeControl(); about.save(null); about.restore(null); about.repository(); about.back(); about.stop();')
                 continue
             if owner == gate.BRAND_PLATE:
                 calls.append(f'{target} plate = new {target}(null,0,0,0,0); plate.refresh(null); plate.detach(); '

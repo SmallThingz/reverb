@@ -239,11 +239,14 @@ FEEDBACK_VISIBILITY = SUPPLIER + 'FeedbackVisibilityMotion;'
 LIBRARY_ATTACH = SUPPLIER + 'LibraryAttachPlayback;'
 LIBRARY_TOOLBAR = SUPPLIER + 'LibraryToolbarMotion;'
 BRAND_PLATE = SUPPLIER + 'AboutBrandJni;'
+ABOUT_ROUTE = SUPPLIER + 'AboutRoute;'
+ABOUT_MOUNT = ABOUT_ROUTE[:-1] + '$Mount;'
+CURRENT_MANAGED[ABOUT_MOUNT] = CURRENT_MANAGED.pop(ABOUT)
 SETTINGS_CURVE = SUPPLIER + 'SettingsCurve;'
 BRAND_FIELDS = {'ink': 'Landroid/graphics/Paint;', 'clip': 'Landroid/graphics/Path;',
                 'bounds': 'Landroid/graphics/Rect;', 'grain': 'Landroid/graphics/drawable/BitmapDrawable;',
                 'foreground': BITMAP, **dict.fromkeys(('surface', 'backgroundId', 'mainId', 'accentId'), 'I')}
-PRIVATE_NATIVES = {(BRAND_PLATE, 'bindIds'), (BRAND_PLATE, 'initialize')} | {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
+PRIVATE_NATIVES = {(ABOUT_ROUTE, 'bindIds'), (BRAND_PLATE, 'bindIds'), (BRAND_PLATE, 'initialize')} | {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
                    (LIBRARY_ATTACH, 'transition'), (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
@@ -288,6 +291,9 @@ FILE_EXPORTS = {
                           'sample': '(JJF)J', 'clear': '(J)V'},
     LIBRARY_TOOLBAR: {'change': '(Ljava/nio/ByteBuffer;IFZZ)F'},
     SUPPLIER + 'SettingsSavePolicy;': {'validate': '(' + SUPPLIER + 'SettingsSavePolicy$Input;ZZZIJJJ)J'},
+    ABOUT_ROUTE: {'bindIds': '()V', 'start': '(Z)V', 'theme': '(Z)V', 'stop': '()V', 'back': '()Z',
+                  'closeControl': '()Landroid/view/View;', 'repository': '()V', 'save': '(Landroid/os/Bundle;)V',
+                  'restore': '(Landroid/os/Bundle;)V', 'event': '(' + SUPPLIER + 'AboutRoute$Mount;ILandroid/view/View;F)Z'},
     SUPPLIER + 'AboutBackdrop;': {'retain': '([B)[B', 'replay': '([BI)[I'},
     HOME_BUFFER: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'change': '(JIIFJ)J', 'drag': '(JFF)J'},
     FEEDBACK_TIMEOUT: {'recommend': '(Landroid/view/accessibility/AccessibilityManager;IJZZZ)J'},
@@ -306,7 +312,8 @@ FILE_EXPORTS = {
     BRAND_PLATE: {'rasterize': '(IIFII)' + BITMAP, 'bindIds': '()V', 'initialize': '(Landroid/content/Context;I)V',
                   'refresh': '(Landroid/content/Context;)V', 'detach': '()V', 'resize': '(II)V',
                   'beginDraw': '(Landroid/graphics/Canvas;)I', 'paint': '(Landroid/content/Context;Landroid/graphics/Canvas;II)V',
-                  'outline': '(Landroid/graphics/Outline;II)V'},
+                  'outline': '(Landroid/graphics/Outline;II)V', 'measureBrand': '(III)J',
+                  'centerChildren': '(Landroid/widget/LinearLayout;)V'},
     SUPPLIER + 'ExportPcmTile;': {'convert': '([BIIZII[BIII)V'},
     SUPPLIER + 'WaveformEnvelope;': {'peak': '([BII)F'},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
@@ -342,8 +349,10 @@ CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_R
 
 
 def supplier_static(owner, name):
+    if owner == ABOUT_ROUTE:
+        return name == 'bindIds'
     if owner == BRAND_PLATE:
-        return name in ('bindIds', 'outline', 'rasterize')
+        return name in ('bindIds', 'outline', 'rasterize', 'measureBrand', 'centerChildren')
     if owner == REFRESH_SURFACE:
         return name in ('open', 'close', 'sample')
     return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (FEEDBACK_VISIBILITY, 'bufferAddress'), (GLYPH, 'configure')}
@@ -1014,7 +1023,8 @@ def check_dex(blocks, contract='current'):
             require(counts.keys() == methods.keys(), f'unexpected native methods on {owner}: {counts.keys() - methods.keys()}')
     require(re.search(r"Superclass\s*: '" + re.escape(DIALOG) + "'", classes[CONFIRM_DIALOG]),
             'confirmation cancel override must extend ComponentDialog')
-    require(re.search(r"^    #\d+\s*: '" + re.escape(CLICK) + "'$", classes[ABOUT], re.M),
+    about_click_owner = ABOUT_MOUNT if contract == 'current' else ABOUT
+    require(re.search(r"^    #\d+\s*: '" + re.escape(CLICK) + "'$", classes[about_click_owner], re.M),
             'About dialog repository callback missing OnClickListener')
     for descriptor, (interface, name, signature) in BRIDGES.items():
         body = classes[descriptor]
