@@ -147,6 +147,8 @@ def other_classes():
                          for n, sig in gate.CURRENT_EXPORTS[owner].items()
                          if (owner, n) not in gate.PRIVATE_NATIVES and n != 'rasterize')
         blocks.append(dex_class('Lfixture/' + owner.split('/')[-1][:-1] + 'Caller;', caller))
+    blocks.append(dex_class(gate.APP + 'PcmNormalizer;', call(gate.SUPPLIER + 'ExportPcmTile;', 'convert',
+                                                               '([BIIZII[BIII)V').replace('invoke-direct', 'invoke-static/range')))
     blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
@@ -228,6 +230,11 @@ def fixture_blocks(*secondary, primary=None):
 class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
         gate.check_dex(fixture_blocks(*secondary, primary=primary))
+
+    def test_pcm_probe_alone_is_not_an_export_caller(self):
+        good = dict(fixture_blocks(listener()))
+        with self.assertRaisesRegex(ValueError, 'missing PcmNormalizer'):
+            gate.check_dex((k, v) for k, v in good.items() if k != gate.APP + 'PcmNormalizer;')
 
     def test_retired_library_attach_owner(self):
         with self.assertRaisesRegex(ValueError, 'obsolete app-owned Library attachment grant'):
@@ -673,6 +680,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             target = owner[1:-1].replace('/', '.')
             if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
+            if owner == gate.SUPPLIER + 'ExportPcmTile;':
+                sources['PcmNormalizer.java'] = ('package app.smallthingz.reverb; class PcmNormalizer { static void tile(byte[] a, byte[] b) {'
+                                                 + target + '.convert(a,0,1,false,1,1,b,0,1,2); } }')
+                continue
             if owner == gate.BRAND_PLATE:
                 calls.append(f'{target} plate = new {target}(null,0,0,0,0); plate.refresh(null); plate.detach(); '
                              f'plate.resize(0,0); plate.beginDraw(null); plate.paint(null,null,0,0); {target}.outline(null,0,0);')

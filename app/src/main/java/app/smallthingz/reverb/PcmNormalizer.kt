@@ -82,6 +82,7 @@ internal object PcmNormalizer {
         require(bufferedBytes <= Int.MAX_VALUE.toLong()) { "PCM filter window too large" }
         // Halo samples come from the same whole-payload CRC pass, never per-tap reads
         // or another chunk that might be separated by a silence gap or format change.
+        val useRateOneTile = sourceFrameCount == targetFrameCount && rateOneTileEligible(sourceFrameCount, 0, outputBatchBytes / targetFrameBytes)
         val sourceBytes = readVerifiedSegment(
             file = file,
             payloadDataOffset = payloadDataOffset,
@@ -90,6 +91,12 @@ internal object PcmNormalizer {
             segmentByteOffset = payloadByteOffset - before * sourceFrameBytes,
             segmentByteCount = bufferedBytes,
         )
+
+        if (useRateOneTile) {
+            return convertVerifiedRateOne(sourceBytes, sourceFrameCount.toInt(), 0,
+                sourceChannelCount, sourceSampleFormat, targetChannelCount, targetSampleFormat,
+                outputBatchBytes, consumer)
+        }
 
         val sourceFrames = bufferedFrames.toInt()
         val samples = FloatArray(sourceFrames * sourceChannelCount)
@@ -138,6 +145,43 @@ internal object PcmNormalizer {
             producedBytes += outputOffset.toLong()
         }
         return producedBytes
+    }
+
+    // Under this bound index * frameCount is exactly representable in binary64;
+    // (index * frameCount) / frameCount is then the exact original integer frame.
+    internal fun rateOneTileEligible(frames: Long, first: Long, batch: Int): Boolean =
+        frames <= (1L shl 26) && frames - first >= 32 && batch >= 32 &&
+            app.smallthingz.nativecomponents.reverb.ExportPcmTile.isAvailable()
+
+    /** The whole selected source prefix has passed its original payload CRC. */
+    internal fun convertVerifiedRateOne(
+        source: ByteArray, frames: Int, first: Int, channels: Int, format: PcmSampleFormat,
+        targets: Int, target: PcmSampleFormat, maximumBytes: Int, consumer: PersistentAudioChunkStore.Consumer,
+        enteredFirstBatch: Boolean = false,
+    ): Long {
+        if (!enteredFirstBatch) checkPcmConversionNotInterrupted() // original PcmRateConverter initialization
+        val stride = channels * format.bytesPerSample
+        val outputStride = targets * target.bytesPerSample
+        val perBatch = maximumBytes / outputStride
+        val output = ByteArray(perBatch * outputStride)
+        var cursor = first
+        while (cursor < frames) {
+            if (!enteredFirstBatch || cursor != first) checkPcmConversionNotInterrupted()
+            val end = cursor + minOf(frames - cursor, perBatch)
+            var written = 0
+            while (cursor < end) {
+                val phase = ((cursor - first) * channels) and 255
+                if (phase == 0) checkPcmConversionNotInterrupted()
+                val count = minOf(end - cursor, (256 - phase) / channels)
+                app.smallthingz.nativecomponents.reverb.ExportPcmTile.convert(source, cursor * stride, count,
+                    cursor + count < frames, channels, format.bytesPerSample, output, written,
+                    targets, target.bytesPerSample)
+                written += count * outputStride
+                cursor += count
+            }
+            if (consumer.consume(output, 0, written) != written) throw java.io.IOException("PCM consumer rejected normalized output")
+        }
+        return (frames - first).toLong() * outputStride
     }
 
     internal fun copyVerifiedSegment(

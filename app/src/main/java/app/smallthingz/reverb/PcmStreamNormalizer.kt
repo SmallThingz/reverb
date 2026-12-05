@@ -71,6 +71,20 @@ internal object PcmStreamNormalizer {
             return produced
         }
 
+        // Single verified segment only: multi-segment interpolation can verify the NEXT
+        // payload even at integral phase. Do not move its failure/publication boundary.
+        if (segments.size == 1 && sourceFrames == targetFrameCount &&
+            (outputGrid == null || outputGrid.sourceStep == 1.0 && outputGrid.firstSourcePosition == 0.0) &&
+            PcmNormalizer.rateOneTileEligible(sourceFrames, firstTargetFrame, maximumOutputBatchBytes / outputFrameBytes)) {
+            checkPcmConversionNotInterrupted() // original converter initialization
+            checkPcmConversionNotInterrupted() // first batch, before loading the source
+            val source = PcmNormalizer.readVerifiedSegment(first.record.file, first.payloadOffsetBytes,
+                first.payloadBytesAtAcquire, first.payloadChecksumAtAcquire,
+                first.startFrame * frameBytes, sourceFrames * frameBytes, segmentScratch)
+            return PcmNormalizer.convertVerifiedRateOne(source, sourceFrames.toInt(), firstTargetFrame.toInt(),
+                channels, format, targetChannelCount, targetSampleFormat, maximumOutputBatchBytes, consumer, enteredFirstBatch = true)
+        }
+
         val step = outputGrid?.sourceStep ?: sourceFrames.toDouble() / targetFrameCount
         val radius = pcmResamplingRadius(step)
         val ownBefore = if (allowOutsideRangeContext) minOf(radius.toLong(), first.startFrame) else 0L

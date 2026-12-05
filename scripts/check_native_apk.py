@@ -307,6 +307,7 @@ FILE_EXPORTS = {
                   'refresh': '(Landroid/content/Context;)V', 'detach': '()V', 'resize': '(II)V',
                   'beginDraw': '(Landroid/graphics/Canvas;)I', 'paint': '(Landroid/content/Context;Landroid/graphics/Canvas;II)V',
                   'outline': '(Landroid/graphics/Outline;II)V'},
+    SUPPLIER + 'ExportPcmTile;': {'convert': '([BIIZII[BIII)V'},
     SUPPLIER + 'WaveformEnvelope;': {'peak': '([BII)F'},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
@@ -857,6 +858,7 @@ def check_dex(blocks, contract='current'):
     classes = {}
     window_calls = set()
     plate_curve_calls = set()
+    pcm_caller = False
     control_calls = set()
     projection_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
@@ -916,6 +918,8 @@ def check_dex(blocks, contract='current'):
             if contract == 'current' and owner == ROUTE_STACK:
                 require(name != 'apply', 'obsolete NativeRouteStack.apply invocation')
             if contract == 'current' and name in exported[owner]:
+                if owner == SUPPLIER + 'ExportPcmTile;' and descriptor == APP + 'PcmNormalizer;':
+                    pcm_caller = True
                 if (owner, name) in PRIVATE_NATIVES:
                     require(descriptor == owner, f'private native binding invoked by external caller: {owner}.{name}')
                 if owner in (BRAND_PLATE, SETTINGS_CURVE):
@@ -991,6 +995,8 @@ def check_dex(blocks, contract='current'):
             flags = re.findall(header, section[1]) if section else []
             expected = {'PRIVATE', 'STATIC', 'FINAL'} if static else {'PRIVATE'}
             require(len(flags) == 1 and set(flags[0].split()) == expected, f'wrong JNI route field {name}:{sig}')
+    if contract == 'current':
+        require(pcm_caller, 'missing PcmNormalizer native tile invocation')
     for owner in control_owners:
         for name, sig in exported.get(owner, {}).items():
             require((owner, name, sig) in control_calls, f'missing control invocation of {owner}.{name}{sig}')
