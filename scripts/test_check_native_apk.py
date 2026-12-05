@@ -46,7 +46,9 @@ def managed(owner):
 
 
 def other_classes():
-    blocks = []
+    signature = '(' + gate.CANVAS + ')V'
+    viewport = method('draw', signature, 'PUBLIC') + callback(gate.REFRESH_VIEWPORT, 'draw').replace('()V', signature)
+    blocks = [dex_class(gate.REFRESH_VIEWPORT, viewport + call(gate.REFRESH, 'draw', gate.REFRESH_DRAW).replace('invoke-direct', 'invoke-static/range'))]
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE NATIVE' if (owner, name) == (gate.ROUTE_STACK, 'restore') else
                                  'PUBLIC STATIC NATIVE' if owner in gate.SUPPLIER_STATIC else
@@ -148,6 +150,16 @@ class DexBoundaryTest(unittest.TestCase):
                           source.replace(' native ', ' ', 1)):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     gate.check_supplier_source(wrong, owner)
+
+    def test_selected_refresh_override_not_helper(self):
+        path = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeLibraryRefreshViewport.kt'
+        source = path.read_text()
+        gate.check_refresh_source(source)
+        for wrong in (source.replace('override fun draw(', 'fun unused('),
+                      source.replace('LibraryRefreshJni.draw(', '/* LibraryRefreshJni.draw( */ Fake.draw('),
+                      source.replace('nativecomponents.reverb.LibraryRefreshJni', 'other.LibraryRefreshJni')):
+            with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
+                gate.check_refresh_source(wrong)
 
     def test_jni_route_field_lookups(self):
         path = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'route_policy.c'
@@ -335,11 +347,20 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for path in java.rglob('*.java'):
             sources[path.name] = path.read_text()
+        sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.reverb;
+            import android.graphics.Canvas;
+            class NativeLibraryRefreshViewport extends android.view.View {
+                NativeLibraryRefreshViewport(android.content.Context c) { super(c); }
+                public void draw(Canvas c) {
+                    app.smallthingz.nativecomponents.reverb.LibraryRefreshJni.draw(
+                        c, null, 1, 2, 3, 4, 5, 1f, 0f, false, true, 0L);
+                }
+            }'''
         # The window and controls already have independent caller fixtures. Exercise
         # the remaining owners from another package using ordinary Java call sites.
         calls = []
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
-        for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER}):
+        for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH}):
             target = owner[1:-1].replace('/', '.')
             if owner == gate.ROUTE_STACK:
                 calls.append(f'{target} routes = new {target}(false, null);')
@@ -357,12 +378,36 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         sources['NativeSurfaceMaterial.java'] = sources['NativeSurfaceMaterial.java'].replace(
             '"smallthingz_ui_jni"', '"smallthingz_inspection_jni"')
         sources['NativeMeasuredBlob.java'] = sources['NativeMeasuredBlob.java'].replace('boolean visuallyEnabled,', '')
+    compiler_cp = os.getenv('REVERB_KOTLIN_COMPILER_CP') if supplier else None
+    if compiler_cp:
+        # Compile the checkout's entire Kotlin viewport and gesture parent; only the
+        # unrelated catalog base and runtime loader are stand-ins. Neither calls JNI.
+        del sources['NativeLibraryRefreshViewport.java']
     for name, source in sources.items():
         (directory / name).write_text(source)
     android = os.environ['ANDROID_JAR']
     subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-Xlint:-options', '-classpath', android, '-d', directory,
                     *(directory / name for name in sources)], check=True)
-    subprocess.run([os.environ['D8'], '-JXmx256M', '--thread-count', '1', '--min-api', '28', '--lib', android, '--output', directory,
+    d8_classpath = []
+    if compiler_cp:
+        stdlib = os.environ['REVERB_KOTLIN_STDLIB']
+        d8_classpath = ['--classpath', stdlib]
+        stubs = directory / 'CatalogDependencies.kt'
+        stubs.write_text('''package app.smallthingz.reverb
+            internal open class NativeCatalogScrollView(c: android.content.Context): android.widget.ScrollView(c) {
+                var pinnedHeaderHeight = 0
+                var darkThumb = false
+                fun canStartThumbDrag(x: Float, y: Float) = false
+                fun cancelCatalogMotion() {}
+            }
+            internal object ReverbAndroidRuntime { fun ensureLoaded() {} }
+        ''')
+        product = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        subprocess.run(['java', '-Xmx384m', '-cp', compiler_cp, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
+                        '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
+                        os.pathsep.join((android, str(directory), stdlib)), '-d', directory, stubs,
+                        product / 'NativeLibraryPanelViewport.kt', product / 'NativeLibraryRefreshViewport.kt'], check=True)
+    subprocess.run([os.environ['D8'], '-JXmx256M', '--thread-count', '1', '--min-api', '28', '--lib', android, *d8_classpath, '--output', directory,
                     *sorted(directory.rglob('*.class'))], check=True)
     dump = subprocess.check_output([os.environ.get('DEXDUMP', 'dexdump'), '-d', '-n', directory / 'classes.dex'], text=True)
     return dict(gate.class_blocks(io.StringIO(dump)))
@@ -492,6 +537,25 @@ class NativeFineSeekPuck {
                 self.assertNotRegex(good.get(owner, ''), r'access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b')
             with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
                 gate.check_dex((good | {gate.MOVE: static[gate.MOVE]}).items())
+            # A correct call in a decoy class or helper is not a viewport draw call.
+            viewport = good[gate.REFRESH_VIEWPORT]
+            decoy = good | {'Lfixture/Decoy;': viewport}
+            target = gate.REFRESH + '.draw:' + gate.REFRESH_DRAW
+            for wrong in (viewport.replace(target, 'Lother/Refresh;.draw:' + gate.REFRESH_DRAW),
+                          viewport.replace(target, target.replace('IIIIIFF', 'IIIIFF')),
+                          viewport.replace('invoke-static/range', 'invoke-virtual/range'),
+                          viewport.replace('NativeLibraryRefreshViewport.draw:', 'NativeLibraryRefreshViewport.unused:')):
+                self.assertNotEqual(wrong, viewport)
+                with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
+                    gate.check_dex((decoy | {gate.REFRESH_VIEWPORT: wrong}).items())
+            header = r"(name\s*: 'draw'\s+type\s*: '\(Landroid/graphics/Canvas;\)V'\s+access\s*: 0x[\da-f]+ \()"
+            static_draw, hits = re.subn(header, r'\g<1>STATIC ', viewport)
+            self.assertEqual(hits, 1)
+            with self.assertRaisesRegex(ValueError, 'missing public instance NativeLibraryRefreshViewport.draw'):
+                gate.check_dex((good | {gate.REFRESH_VIEWPORT: static_draw}).items())
+            bridge = good[gate.REFRESH]
+            with self.assertRaisesRegex(ValueError, 'LibraryRefreshJni'):
+                gate.check_dex((good | {gate.REFRESH: bridge.replace('PUBLIC STATIC NATIVE', 'PUBLIC NATIVE')}).items())
             retired = gate.SUPPLIER + 'RoutePolicy;'
             stale_route = good[gate.ROUTE_STACK].replace(gate.ROUTE_STACK + '.restore:', retired + '.apply:')
             with self.assertRaisesRegex(ValueError, 'obsolete control invocation.*RoutePolicy'):
@@ -814,6 +878,22 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing JNI export'):
                 gate.check_library(lib, 'arm64-v8a', True)
 
+    def test_refresh_core_export_required_only_in_current(self):
+        core = gate.library_owners(gate.MOVE_LIB, 'current')
+        self.assertIn(gate.REFRESH, core)
+        self.assertNotIn(gate.REFRESH, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            self.assertNotIn(gate.REFRESH, gate.contract_tables(profile)[0])
+        missing = 'Java_app_smallthingz_nativecomponents_reverb_LibraryRefreshJni_draw'
+        symbols = {'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+                   for owner in core for name in gate.CURRENT_EXPORTS[owner]}
+        self.assertIn(missing, symbols)
+        path = self.root / gate.MOVE_LIB
+        path.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols - {missing})
+        with self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
+            gate.check_library(path, 'x86_64', report=table)
+
     def test_each_renderer_export_must_be_defined_and_each_lookup_present(self):
         path = self.root / 'libreverb_ui.so'
         literals = gate.lookup_literals()
@@ -1020,7 +1100,7 @@ class PackageBoundaryTest(unittest.TestCase):
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
-        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeCaptureControlStyle.kt',
+        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),
@@ -1169,7 +1249,7 @@ class DynamicMaterialLinkTest(unittest.TestCase):
                 gate.check_surface_linkage('fixture', self.reports())
 
     def test_wrong_file_move_and_dialog_providers(self):
-        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog', 'AboutBrandJni_rasterize'):
+        for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog', 'AboutBrandJni_rasterize', 'LibraryRefreshJni_draw'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):

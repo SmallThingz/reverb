@@ -16,8 +16,8 @@ tmp=$(mktemp -d "$out/.native-core.XXXXXXXX")
 trap 'rm -r -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-classes=(NoReplaceMoveJni ShuttlePcmJni NativeRouteStack CaptureBatchClock OnboardingViewport VisualizationFft AboutBrandJni)
-units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch_clock.cpp onboarding_viewport.cpp cpp/visualization_fft.c cpp/about_brand.cpp)
+classes=(NoReplaceMoveJni ShuttlePcmJni NativeRouteStack CaptureBatchClock OnboardingViewport VisualizationFft AboutBrandJni LibraryRefreshJni)
+units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch_clock.cpp onboarding_viewport.cpp cpp/visualization_fft.c cpp/about_brand.cpp cpp/library_refresh.cpp)
 sources=()
 for cls in "${classes[@]}"; do sources+=("$java/$cls.java"); done
 : "${ANDROID_JAR:?set ANDROID_JAR to the compile SDK platform android.jar}"

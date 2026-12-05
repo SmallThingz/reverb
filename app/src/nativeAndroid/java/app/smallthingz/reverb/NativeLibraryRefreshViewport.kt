@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
+import app.smallthingz.nativecomponents.reverb.LibraryRefreshJni
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
@@ -152,7 +153,8 @@ internal class NativeLibraryRefreshPull(threshold: Int, private val invalidate: 
 internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss: NativeLibraryPanelViewport.() -> Boolean, dismiss: () -> Unit) :
     NativeLibraryPanelViewport(context, admitsDismiss, dismiss) {
     private val density = resources.displayMetrics.density
-    private val pull = NativeLibraryRefreshPull((80f * density).roundToInt().coerceAtLeast(1)) { postInvalidateOnAnimation() }
+    private val thresholdPx = (80f * density).roundToInt().coerceAtLeast(1)
+    private val pull = NativeLibraryRefreshPull(thresholdPx) { postInvalidateOnAnimation() }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var refreshing = false
@@ -269,20 +271,16 @@ internal open class NativeLibraryRefreshViewport(context: Context, admitsDismiss
 
     override fun draw(canvas: Canvas) {
         super.draw(canvas)
-        pull.frame(SystemClock.uptimeMillis())
+        val now = SystemClock.uptimeMillis()
+        pull.frame(now)
         if (pull.fraction <= 0f) return
-        val cx = scrollX + width / 2f
-        val cy = scrollY + paddingTop + (58f + 40f * pull.fraction) * density
-        val size = 9f * density
-        paint.style = Paint.Style.FILL
-        paint.color = if (darkThumb) 0xff333333.toInt() else 0xfffafafa.toInt()
-        canvas.drawCircle(cx, cy, 18f * density, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 2.5f * density
-        paint.color = if (darkThumb) -1 else 0xff444444.toInt()
-        val angle = if (refreshing) (SystemClock.uptimeMillis() % 1000L) * .36f else 0f
-        canvas.drawArc(cx - size, cy - size, cx + size, cy + size, angle - 90f,
-            300f * pull.fraction.coerceAtMost(1f), false, paint)
+        val bodyTop = if (pinnedHeaderHeight > 0) maxOf(paddingTop, pinnedHeaderHeight)
+            else paddingTop + (58f * density).roundToInt()
+        val bodyWidth = width - paddingLeft - paddingRight
+        val bodyHeight = height - bodyTop - paddingBottom
+        if (bodyWidth <= 0 || bodyHeight <= 0) return
+        LibraryRefreshJni.draw(canvas, paint, scrollX + paddingLeft, scrollY + bodyTop, bodyWidth, bodyHeight,
+            thresholdPx, density, pull.fraction, darkThumb, refreshing, now)
         if (refreshing) postInvalidateOnAnimation()
     }
 }

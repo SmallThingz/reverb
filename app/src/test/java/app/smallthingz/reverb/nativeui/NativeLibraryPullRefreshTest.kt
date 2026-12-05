@@ -1,6 +1,13 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.view.ViewConfiguration
+import org.robolectric.annotation.GraphicsMode
+import kotlin.math.roundToInt
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -146,5 +153,84 @@ class NativeLibraryPullRefreshTest {
         } finally {
             controller.pause().stop().destroy()
         }
+    }
+
+    // Only the opaque plate's coverage, not arc color, shadow or busy animation.
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun draggedPlateEmergesFromBodyTopAndSettlesAtThreshold() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val a = controller.get()
+            val view = NativeLibraryRefreshViewport(a, { false }, { error("Unexpected panel dismiss") })
+            val spec = View.MeasureSpec.EXACTLY
+            view.isDefaultFocusHighlightEnabled = false
+            view.overScrollMode = View.OVER_SCROLL_NEVER
+            view.isVerticalScrollBarEnabled = false
+            view.setBackgroundColor(Color.TRANSPARENT)
+            view.addView(View(a), FrameLayout.LayoutParams(-1, 400))
+            a.setContentView(view)
+            view.setPadding(3, 5, 8, 4)
+            view.pinnedHeaderHeight = 64
+            fun layout(w: Int, h: Int) {
+                view.measure(View.MeasureSpec.makeMeasureSpec(w, spec), View.MeasureSpec.makeMeasureSpec(h, spec))
+                view.layout(0, 0, w, h)
+            }
+            fun alpha(draw: (Canvas) -> Unit): IntArray {
+                val b = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                try {
+                    draw(Canvas(b))
+                    return IntArray(b.width * b.height).also { pixels ->
+                        b.getPixels(pixels, 0, b.width, 0, 0, b.width, b.height)
+                        for (i in pixels.indices) pixels[i] = pixels[i] ushr 24
+                    }
+                } finally { b.recycle() }
+            }
+            fun checkPlate(bottomWithinBody: Float) {
+                val expected = alpha { canvas ->
+                    // Independent released child placement: body.layout, centeredAt, surface.translationY.
+                    val bodyWidth = view.width - 3 - 8
+                    val bodyHeight = view.height - 64 - 4
+                    val w = minOf(40, bodyWidth)
+                    val h = minOf(40, bodyHeight)
+                    canvas.translate(3f, 64f)
+                    canvas.clipRect(0, 0, bodyWidth, bodyHeight)
+                    canvas.translate(((bodyWidth - w) * .5f).roundToInt().toFloat(), bottomWithinBody - h)
+                    val radius = minOf(w, h) * .5f
+                    canvas.drawRoundRect(0f, 0f, w.toFloat(), h.toFloat(), radius, radius, Paint(Paint.ANTI_ALIAS_FLAG))
+                }
+                assertArrayEquals("plate coverage at body offset $bottomWithinBody", expected, alpha(view::draw))
+            }
+            val slop = ViewConfiguration.get(a).scaledTouchSlop
+            var requests = 0
+            fun held(deltaAfterSlop: Int, expected: Float) {
+                val down = SystemClock.uptimeMillis()
+                val y = 68f
+                val x = view.width * .5f
+                fun event(action: Int, at: Float, ms: Long) {
+                    val e = MotionEvent.obtain(down, down + ms, action, x, at, 0)
+                    try { view.dispatchTouchEvent(e) } finally { e.recycle() }
+                }
+                event(MotionEvent.ACTION_DOWN, y, 0)
+                val moved = y + slop + deltaAfterSlop
+                event(MotionEvent.ACTION_MOVE, moved, 16)
+                try { checkPlate(expected) } finally { event(MotionEvent.ACTION_CANCEL, moved, 24) }
+                checkPlate(0f)
+                assertEquals(0, requests)
+            }
+            layout(212, 260)
+            view.bindRefresh(false) { requests++ }
+            checkPlate(0f)
+            held(16, 8f)
+            held(80, 40f)
+            held(200, 98.75f)
+            view.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            layout(46, 91)
+            held(16, 8f)
+            layout(212, 260)
+            view.bindRefresh(false, null)
+            view.bindRefresh(true) { requests++ }
+            checkPlate(80f)
+            assertEquals(0, requests)
+        } finally { controller.pause().stop().destroy() }
     }
 }

@@ -121,7 +121,13 @@ def source_row(path, root):
         role = 'app-managed'
     else:
         role = 'unknown-review'
-    return dict(path=name, role=role, package=pkg[1] if pkg else '', native_methods=[a or b for a, b in native])
+    # Deliberately detect modifier tokens as well as familiar method spellings:
+    # Kotlin external properties and generic Java native return types are JNI too.
+    keyword = 'external' if path.suffix == '.kt' else 'native'
+    native_tokens = len(re.findall(r'\b' + keyword + r'\b', code))
+    load_api = r'\b(?:System|Runtime\s*\.\s*getRuntime\s*\(\s*\))\s*\.\s*(?:loadLibrary|load)\b'
+    return dict(path=name, role=role, package=pkg[1] if pkg else '', native_methods=[a or b for a, b in native],
+                native_modifier_tokens=native_tokens, direct_vm_load_references=len(re.findall(load_api, code)))
 
 
 def exports(root):
@@ -221,6 +227,8 @@ def main():
     debt = counts['app-managed'] + counts['supplier-managed-review'] + counts['unknown-review'] + counts['nonproduction-input-review']
     report = dict(variant=args.variant, source_basis='executed task inputs' if args.receipts else 'modeled AGP sources',
                   sources=len(rows), roles=counts, supplier_bridge_files_not_selected=len(unselected),
+                  app_native_modifier_tokens=sum(r['native_modifier_tokens'] for r in rows if r['role']=='app-managed'),
+                  app_direct_vm_load_references=sum(r['direct_vm_load_references'] for r in rows if r['role']=='app-managed'),
                   named_jni_candidate_owners=len(owners),
                   candidate_owners_defined_in_dex=sum(o in dex for o in owners) if args.apk else None, named_jni_source_candidates=sum(map(len, symbols.values())),
                   dex_definitions=len(dex) if args.apk else None, dex_related_namespace=len(related) if args.apk else None,

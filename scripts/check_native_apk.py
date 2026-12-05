@@ -203,7 +203,12 @@ for old, new in MIGRATED.items():
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
 ROUTE_STACK = SUPPLIER + 'NativeRouteStack;'
 ROUTE_FIELDS = {'entries': '[B', 'depth': 'I', 'current': STRING, 'NAMES': '[' + STRING}
+REFRESH = SUPPLIER + 'LibraryRefreshJni;'
+REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
+CANVAS = 'Landroid/graphics/Canvas;'
+REFRESH_DRAW = '(' + CANVAS + 'Landroid/graphics/Paint;IIIIIFFZZJ)V'
 FILE_EXPORTS = {
+    REFRESH: {'draw': REFRESH_DRAW},
     SUPPLIER + 'AboutBrandJni;': {'rasterize': '(IIFII)' + BITMAP},
     SUPPLIER + 'VisualizationFft;': {'transform256': '([F[F[F[F)V'},
     SUPPLIER + 'CaptureBatchClock;': {'startedAtMillis': '(JIII)J'},
@@ -219,6 +224,7 @@ CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
+DEX_OWNERS.add(REFRESH_VIEWPORT)
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)}
 
 
@@ -482,6 +488,9 @@ def check_sources(receipts, variant='release', contract='current'):
                 check_capture_packet(style.read_text(), window_source, renderer)
                 check_incident_lookup(window_source, renderer)
                 if contract == 'current':
+                    viewport = window.with_name('NativeLibraryRefreshViewport.kt')
+                    require(viewport in inputs, 'missing selected NativeLibraryRefreshViewport.kt')
+                    check_refresh_source(viewport.read_text())
                     check_window_owner(window_source)
                     check_route_lookups((app_src.parents[1] / SUPPLIER_ROOT / 'route_policy.c').read_text())
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
@@ -566,6 +575,43 @@ def method_code(body, owner, name, signature):
     return block[1] if block else ''
 
 
+def check_refresh_source(source):
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', source)
+    require(declared_package(source) == PACKAGE and
+            re.search(r'^\s*import\s+app\.smallthingz\.nativecomponents\.reverb\.LibraryRefreshJni\s*$', source, re.M),
+            'wrong LibraryRefreshJni source binding')
+
+    def block(text, start):
+        match = re.search(start + r'\s*\{', text)
+        if match:
+            depth = 1
+            for brace in re.finditer(r'[{}]', text[match.end():]):
+                depth += 1 if brace[0] == '{' else -1
+                if not depth:
+                    return text[match.end():match.end() + brace.start()]
+        return ''
+
+    viewport = block(source, r'\bclass\s+NativeLibraryRefreshViewport\b[^{]*')
+    draw = block(viewport, r'\boverride\s+fun\s+draw\s*\(\s*\w+\s*:\s*Canvas\s*\)')
+    require(re.search(r'\bLibraryRefreshJni\s*\.\s*draw\s*\(', draw),
+            'missing LibraryRefreshJni.draw in selected viewport override')
+
+
+def check_refresh_draw(classes):
+    body = classes.get(REFRESH_VIEWPORT, '')
+    draw = '(' + CANVAS + ')V'
+    header = re.search(r"name\s*: 'draw'\s+type\s*: '" + re.escape(draw)
+                       + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+    flags = set(header[1].split()) if header else set()
+    require('PUBLIC' in flags and not flags.intersection({'STATIC', 'NATIVE', 'ABSTRACT'}),
+            'missing public instance NativeLibraryRefreshViewport.draw(Canvas)')
+    code = method_code(body, REFRESH_VIEWPORT, 'draw', draw)
+    calls = re.findall(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, (L[^;]+;)\.draw:'
+                       + re.escape(REFRESH_DRAW) + r'(?=\s|$)', code)
+    require(set(calls) == {('static', REFRESH)},
+            'missing or wrong direct LibraryRefreshJni.draw call in NativeLibraryRefreshViewport.draw(Canvas)')
+
+
 def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
@@ -643,6 +689,7 @@ def check_dex(blocks, contract='current'):
                         and 'ABSTRACT' not in flags, f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
         ctor = method_code(route, ROUTE_STACK, '<init>', '(ZLjava/util/List;)V')
         require(any(op == 'direct' and target == ROUTE_STACK and name == 'restore' and sig == exported[ROUTE_STACK][name]

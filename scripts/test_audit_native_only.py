@@ -59,6 +59,22 @@ main.kotlin.exclude((excluded + otherComponentSources) as String[])""")
             row = audit.source_row(p, self.root)
             self.assertEqual((row['role'], row['native_methods']), (role, ['real']))
 
+    def test_direct_app_jni_boundary(self):
+        p = self.put('app/src/main/java/X.kt', 'package p\nexternal val id: Int\n'
+                     'val s = "System.loadLibrary(123) external"\nRuntime.getRuntime().load("lib")')
+        row = audit.source_row(p, self.root)
+        self.assertEqual((row['native_modifier_tokens'], row['direct_vm_load_references']), (1, 1))
+        p = self.put('app/src/nativeAndroid/java/B.java', 'import static java.lang.System.loadLibrary;\n'
+                     'class B { native <T> T get(); /* native void ignored(); */ }')
+        row = audit.source_row(p, self.root)
+        self.assertEqual((row['native_modifier_tokens'], row['direct_vm_load_references']), (1, 1))
+
+    def test_selected_app_has_no_direct_jni(self):
+        inputs = audit.source_model(audit.ROOT, 'release') | audit.source_model(audit.ROOT, 'debug')
+        rows = (audit.source_row(p, audit.ROOT) for p in sorted(inputs))
+        self.assertEqual([r['path'] for r in rows if r['role'] == 'app-managed'
+                          and (r['native_modifier_tokens'] or r['direct_vm_load_references'])], [])
+
     def test_rust_lifetimes_not_strings(self):
         self.put('native-components/app/reverb/common/x.rs',
                  """fn Java_p_C_a<'a>(x: Ref<'a>) {} // Java_p_Fake_x()
