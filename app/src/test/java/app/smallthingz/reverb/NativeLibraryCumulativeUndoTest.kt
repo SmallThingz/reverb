@@ -136,6 +136,29 @@ class NativeLibraryCumulativeUndoTest {
         assertEquals(originalUndo, f.undo())
     }
 
+    @Test fun refreshedReplacementStaysVisibleWhileItsOldIdentityIsInCumulativeUndo() = Fixture().use { f ->
+        fun rowIds() = requireNotNull(f.screen.page().libraryWindow).slots
+            .filter { it.kind == "library-recording" }.map { it.id }
+        val (oldA, untouched, oldC) = rowIds()
+        f.showRecording(oldA, a)
+        f.delete(a)
+        f.showRecording(oldC, c)
+        f.delete(c)
+        val undo = f.undo()
+
+        val replacement = a.copy(fileIdentity = "replacement-inode")
+        f.catalog = listOf(replacement, b, c)
+        f.tap("library.refresh")
+        val newA = rowIds().first()
+        assertNotEquals(oldA, newA)
+        assertEquals(listOf(newA, untouched), rowIds())
+        assertTrue(f.showRecording(newA, replacement).enabled)
+
+        f.tap(undo)
+        assertEquals(listOf(newA, untouched, oldC), rowIds())
+        assertTrue(f.submissions.isEmpty())
+    }
+
     @Test fun classificationAcrossOriginalDeadlineHoldsUndoAndOnlyAdmissionsChangeItsId() = Fixture().use { f ->
         f.delete(a)
         val original = f.undo()
