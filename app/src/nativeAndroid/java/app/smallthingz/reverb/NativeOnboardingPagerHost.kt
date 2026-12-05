@@ -1,15 +1,16 @@
 package app.smallthingz.reverb
 
 import android.content.Context
+import android.content.res.Configuration
 import android.view.View
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.TextView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
+import app.smallthingz.reverb.nativeui.NativeOnboardingFooter
+import kotlin.math.roundToInt
 
 internal class NativeOnboardingPagerHost(
     context: Context,
@@ -21,12 +22,11 @@ internal class NativeOnboardingPagerHost(
     private val action: (String, String) -> Unit,
 ) : LinearLayout(context), NativeOnboardingBackViewport {
     val pager = NativeOnboardingPagerViewport(context)
-    private val footer = LinearLayout(context)
+    private val footer = NativeOnboardingFooter(context, dark) { id ->
+        if (model?.footer?.any { it.id == id && it.enabled } == true) action(id, "")
+    }
     private var model: NativeOnboardingPagerModel? = null
     private var closed = false
-    private var footerItems: List<NativeItem>? = null
-    private val footerKeys = NativeWindowActionFocus()
-    private val footerViews = mutableMapOf<Pair<String, String>, TextView>()
     private val bodies = mutableListOf<Body>()
     private var lifecycle: Lifecycle? = null
     private val slotLifecycle = LifecycleEventObserver { _, _ -> refreshSlotInput() }
@@ -112,8 +112,19 @@ internal class NativeOnboardingPagerHost(
     init {
         orientation = VERTICAL
         addView(pager, LayoutParams(-1, 0, 1f))
-        footer.tag = "onboarding.footer"
-        addView(footer, LayoutParams(-1, -2))
+        addView(footer, footerLayoutParams())
+    }
+
+    private fun footerLayoutParams() = LayoutParams(-1, -2).apply {
+        // The window has already applied system, cutout and IME insets.
+        val density = resources.displayMetrics.density
+        val side = (24 * density).roundToInt()
+        setMargins(side, 0, side, (20 * density).roundToInt())
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        footer.layoutParams = footerLayoutParams()
     }
 
     private inner class Body(val index: Int) {
@@ -359,40 +370,8 @@ internal class NativeOnboardingPagerHost(
             bodies[i].bind(next.vertical.getOrElse(i) { 0 })
             if (model !== next) return
         }
-        if (footerItems != next.footer) {
-            footerItems = next.footer
-            footerKeys.begin(footer.findFocus())
-            val wanted = next.footer.map { it.id to it.kind }.toSet()
-            for (key in footerViews.keys.toList() - wanted) {
-                val old = footerViews.remove(key) ?: continue
-                old.isEnabled = false
-                old.setOnClickListener(null)
-                footer.removeView(old)
-            }
-            next.footer.forEachIndexed { index, item ->
-                val child = footerViews.getOrPut(item.id to item.kind) {
-                    if (item.kind == "text") TextView(context) else object : Button(context) {
-                        override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
-                            if (!isEnabled && action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) return false
-                            return super.performAccessibilityAction(action, arguments)
-                        }
-                    }.apply {
-                        isAllCaps = false
-                        setOnClickListener { if (model?.footer?.any { it.id == item.id && it.enabled } == true) action(item.id, "") }
-                    }
-                }
-                child.tag = item.id
-                child.text = item.label
-                child.isEnabled = item.enabled
-                if (footer.indexOfChild(child) != index) {
-                    if (child.parent === footer) footer.removeView(child)
-                    footer.addView(child, index, footerParams())
-                }
-                if (child is Button) footerKeys.bind(child, "onboarding", item.id)
-            }
-            footerKeys.end()
-            if (model !== next) return
-        }
+        footer.bind(next.footer, next.settledPage, next.pages.size)
+        if (model !== next) return
         pager.bind(next.copy(onPosition = { page, offset, moving, visible ->
             bodies.forEach { it.bindSlotInput() }
             next.onPosition(page, offset, moving, visible)
@@ -407,16 +386,6 @@ internal class NativeOnboardingPagerHost(
         refreshSlotInput()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        footer.orientation = if (w < 264 * resources.displayMetrics.density) VERTICAL else HORIZONTAL
-        for (i in 0 until footer.childCount) {
-            footer.getChildAt(i).layoutParams = footerParams()
-        }
-    }
-
-    private fun footerParams() = if (footer.orientation == VERTICAL) LayoutParams(-1, -2) else LayoutParams(0, -2, 1f)
-
     fun admitsAction(id: String): Boolean {
         val current = model ?: return false
         if (!pager.admitsActions || current.targetPage != null) return false
@@ -429,8 +398,7 @@ internal class NativeOnboardingPagerHost(
         closed = true
         clearBackPreview()
         model = null
-        footerKeys.clear()
-        footerViews.values.forEach { it.isEnabled = false; it.setOnClickListener(null) }
+        footer.retire()
         pager.retire()
         bodies.forEach { it.retire() }
     }

@@ -21,6 +21,7 @@ import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.Keep
 import androidx.core.view.doOnLayout
+import app.smallthingz.reverb.nativeui.ReverbAndroidTypography
 import kotlin.math.abs
 
 @Keep
@@ -66,7 +67,9 @@ internal class NativeAboutScreen(
         val sheet = dialogFactory?.invoke(theme) ?: newDialog(theme)
         dialog = sheet
         val surface = checkNotNull(sheet.findViewById<ScrollView>(R.id.about_scroll))
-        checkNotNull(sheet.findViewById<TextView>(R.id.about_version)).text = version
+        val versionLabel = checkNotNull(sheet.findViewById<TextView>(R.id.about_version))
+        versionLabel.text = version
+        ReverbAndroidTypography.bindAboutLabels(checkNotNull(sheet.findViewById(R.id.about_name)), versionLabel)
         showError(sheet)
         val shape = surface.background as GradientDrawable
         val radius = requireNotNull(shape.cornerRadii)[4]

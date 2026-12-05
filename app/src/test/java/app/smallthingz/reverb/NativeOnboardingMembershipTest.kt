@@ -104,7 +104,8 @@ class NativeOnboardingMembershipTest {
     }
 
     private fun NativeOnboardingRenderedRecoveryTest.Fixture.assertMembership(step: Int, placed: IntRange = step..step) {
-        val ids = screen.page().items.map { it.id }
+        val items = screen.page().items
+        val ids = items.map { it.id }
         assertEquals(listOf(markers[step]), markers.filter { it in ids })
         val pager = pager()
         val focusables = ArrayList<View>()
@@ -122,7 +123,8 @@ class NativeOnboardingMembershipTest {
                 view === body || generateSequence(view.parent) { it.parent }.any { it === body }
             })
         }
-        assertEquals(step != 0, "back" in ids)
+        val back = items.single { it.id == "back" }
+        if (step == 0) assertFalse(back.enabled)
         assertEquals(step < 2, "next" in ids)
         assertEquals(step == 2, "finish" in ids)
     }

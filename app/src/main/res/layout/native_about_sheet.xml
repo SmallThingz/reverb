@@ -1,16 +1,18 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/about_scroll" android:layout_width="match_parent" android:layout_height="wrap_content"
     android:background="@drawable/native_about_surface" android:clipToOutline="true">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+    <app.smallthingz.reverb.NativeAboutColumn android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical" android:gravity="center_horizontal"
         android:paddingLeft="24dp" android:paddingRight="24dp" android:paddingTop="12dp" android:paddingBottom="6dp">
-        <ImageView android:layout_width="104dp" android:layout_height="104dp"
-            android:src="@mipmap/ic_launcher" android:importantForAccessibility="no"/>
+        <app.smallthingz.reverb.NativeAboutBrandView android:id="@+id/about_brand"
+            android:layout_width="wrap_content" android:layout_height="@dimen/native_about_brand_size"
+            android:contentDescription="@string/app_name" android:importantForAccessibility="yes"/>
         <TextView android:id="@+id/about_name" android:textColor="?android:attr/textColorPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:layout_marginTop="14dp" android:text="@string/app_name" android:textSize="24sp"
-            android:accessibilityHeading="true"/>
+            android:includeFontPadding="false" android:accessibilityHeading="true"/>
         <TextView android:id="@+id/about_version" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_marginTop="2dp" android:textColor="?android:attr/textColorSecondary" android:textSize="16sp"/>
+            android:layout_marginTop="2dp" android:textColor="?android:attr/textColorSecondary" android:textSize="14sp"
+            android:includeFontPadding="false"/>
         <FrameLayout android:id="@+id/about_repository" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_marginTop="18dp"/>
         <TextView android:id="@+id/about_error" android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -21,5 +23,5 @@
             <View android:layout_width="32dp" android:layout_height="4dp" android:layout_gravity="center"
                 android:background="@drawable/native_about_handle" android:importantForAccessibility="no"/>
         </FrameLayout>
-    </LinearLayout>
+    </app.smallthingz.reverb.NativeAboutColumn>
 </ScrollView>

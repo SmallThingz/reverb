@@ -17,6 +17,7 @@ RES = "app/src/main/res"
 SOURCE = "app/src/main/icon.svg"
 SURFACE = "native-components/platform/common/surface.rs"
 MARK_SIZE_DP = 108
+NATIVE_ART = "app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbBrandStrokes.kt"
 SPLASH_PALETTES = {
     "app/src/main/res/values/reverb_splash_colors.xml": (
         "@color/reverb_window_light", "true", "@color/reverb_brand_background",
@@ -131,6 +132,35 @@ def color_resources(entries):
     return encode(colors, generated_comment=False)
 
 
+def native_strokes(glyph, layers, origin):
+    paths = "\n".join(f'        requireNotNull(PathParser.createPathFromPathData("{node.attrib["d"]}")),' for node in glyph)
+    strokes = []
+    for layer in layers:
+        role = "main" if layer.get("id") == "main" else "accent"
+        strokes.append(f'        Layer({layer.attrib["x"]}f, {layer.attrib["stroke-opacity"]}f, R.color.reverb_brand_{role}),')
+    layer_source = "\n".join(strokes)
+    return f'''// Generated from {SOURCE} by scripts/generate_brand_assets.py.
+package app.smallthingz.reverb
+
+import androidx.core.graphics.PathParser
+
+internal object ReverbBrandStrokes {{
+    const val intrinsicDp = {MARK_SIZE_DP}f
+    const val viewport = 512f
+    const val originX = {origin}f
+    const val strokeWidth = {glyph.attrib["stroke-width"]}f
+
+    class Layer(val offset: Float, val opacity: Float, val color: Int)
+    val layers = listOf(
+{layer_source}
+    )
+    val paths = listOf(
+{paths}
+    )
+}}
+'''.encode()
+
+
 def assets(android_only=False):
     source = ROOT / SOURCE
     document = ET.parse(source).getroot()
@@ -190,6 +220,7 @@ def assets(android_only=False):
     roles, tile = component_surface()
     surface, ink, accent, light, dark, outline = roles
     output = {f"{RES}/drawable-nodpi/reverb_brand_grain_tile.png": tile}
+    output[NATIVE_ART] = native_strokes(glyph, mark, translation[1])
     output[f"{RES}/values/colors.xml"] = color_resources({
         "reverb_window_light": light, "reverb_window_dark": dark, "reverb_brand_outline": outline,
         "reverb_brand_background": surface, "reverb_brand_main": ink, "reverb_brand_accent": accent,

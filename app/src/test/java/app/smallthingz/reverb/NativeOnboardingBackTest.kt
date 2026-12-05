@@ -2,17 +2,26 @@ package app.smallthingz.reverb
 
 import android.animation.ValueAnimator
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.text.Layout
 import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
+import kotlin.math.ceil
+import org.smallthingz.ui.NativeReaderPalette
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
@@ -72,6 +81,95 @@ class NativeOnboardingBackTest {
         val clock: ValueAnimator get() = NativeOnboardingBack::class.java.getDeclaredField("animator").let {
             it.isAccessible = true
             it.get(back) as ValueAnimator
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-w360dp-h640dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun mountedFooterUsesReleasedWeightsRtlAndMinimumPageSpace() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        val host = NativeOnboardingPagerHost(activity, isCurrentMount = { true },
+            open = { _, _, _ -> 1L }, paint = { _, _, _, h, _, _ -> intArrayOf(h) },
+            closeScene = {}, action = { _, _ -> })
+        try {
+            activity.setContentView(host)
+            val model = NativeOnboardingPagerModel(List(3) { NativePage("Page $it", emptyList()) },
+                listOf(NativeItem("back", "Back", enabled = false), NativeItem("next", "Continue")),
+                0, 0f, 0, null, false, true, listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
+            host.bind(model)
+            val footer = requireNotNull(host.findViewWithTag<ViewGroup>("onboarding.footer"))
+            assertEquals(2, footer.childCount)
+            val back = requireNotNull(footer.findViewWithTag<Button>("back"))
+            val next = requireNotNull(footer.findViewWithTag<Button>("next"))
+            fun size(width: Int, height: Int, rtl: Boolean = false) {
+                host.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+                host.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, width, height)
+                assertEquals(host.layoutDirection, footer.layoutDirection)
+            }
+            fun bounds(v: View) = Rect(footer.left + v.left, footer.top + v.top,
+                footer.left + v.right, footer.top + v.bottom)
+            // Sample the middle of each capsule, away from its antialiased ends.
+            fun indicator(first: Int, last: Int) {
+                val bitmap = Bitmap.createBitmap(footer.width, footer.height, Bitmap.Config.ARGB_8888)
+                try {
+                    footer.draw(Canvas(bitmap))
+                    assertEquals(first, bitmap.getPixel(137, 20))
+                    assertEquals(last, bitmap.getPixel(176, 20))
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            val colors = NativeReaderPalette.resolve(activity, false)
+            assertEquals(1f, host.resources.displayMetrics.density, 0f)
+            size(360, 640)
+            assertEquals(Rect(24, 572, 175, 620), bounds(back))
+            assertEquals(Rect(185, 572, 336, 620), bounds(next))
+            assertEquals(38, back.top)
+            indicator(colors.primary, colors.outlineVariant)
+            size(361, 640, rtl = true)
+            assertEquals(Rect(186, 572, 337, 620), bounds(back))
+            assertEquals(Rect(24, 572, 176, 620), bounds(next))
+            indicator(colors.outlineVariant, colors.primary)
+
+            host.bind(model.copy(footer = listOf(model.footer.first(), NativeItem("next", "Continue to settings"))))
+            fun compactMinimum(button: Button) = maxOf(48,
+                ceil(Layout.getDesiredWidth(button.text, button.paint).toDouble()).toInt() + 24)
+            val short = compactMinimum(back)
+            val long = compactMinimum(next)
+            assertTrue(long > short + 2)
+            size(48 + 10 + short + long + 2, 640)
+            assertEquals(short + 2, back.width)
+            assertEquals(long, next.width)
+            assertEquals(10, next.left - back.right)
+            assertEquals(12, next.paddingLeft)
+
+            val wideLabel = "Wide button label over two lines"
+            host.bind(model.copy(footer = listOf(NativeItem("back", wideLabel), NativeItem("next", wideLabel))))
+            size(224, 640, rtl = true)
+            assertEquals(176, back.width)
+            assertEquals(176, next.width)
+            assertEquals(0, back.left)
+            assertEquals(0, next.left)
+            assertEquals(10, next.top - back.bottom)
+            assertEquals(back.height, next.height)
+            assertTrue(requireNotNull(next.layout).lineCount > 1)
+            val requiredHeight = 20 + 38 + 2 * next.height + 10 + 48 + 20
+            size(224, requiredHeight)
+            assertEquals(10, next.top - back.bottom)
+            size(224, requiredHeight - 1)
+            assertEquals(back.top, next.top)
+            assertEquals(83, back.width)
+            assertEquals(83, next.width)
+            assertEquals(10, next.left - back.right)
+            assertSame(back, footer.findViewWithTag<Button>("back"))
+            assertSame(next, footer.findViewWithTag<Button>("next"))
+        } finally {
+            host.retire()
+            controller.pause().stop().destroy()
         }
     }
 

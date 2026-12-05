@@ -195,12 +195,24 @@ class NativeOnboardingRenderedRecoveryTest {
         try {
             fixture.initialize()
             fixture.start()
+            var retainedBack: View? = null
             for (step in 0..2) {
                 fixture.awaitPage(step)
                 fixture.frame()
                 val forward = if (step < 2) R.string.onboarding_continue else R.string.onboarding_get_started
-                val controls = if (step == 0) listOf(forward) else listOf(R.string.onboarding_back, forward)
-                for (label in controls) {
+                val back = fixture.control(R.string.onboarding_back)
+                if (step == 0) {
+                    retainedBack = back
+                    assertFalse(back.isEnabled)
+                    assertFalse(back.createAccessibilityNodeInfo().isEnabled)
+                    assertFalse(back.performClick())
+                    assertFalse(back.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                    assertNull(fixture.screen.backSource())
+                } else {
+                    assertSame(retainedBack, back)
+                    assertTrue(back.isEnabled)
+                }
+                for (label in listOf(R.string.onboarding_back, forward)) {
                     val view = fixture.control(label)
                     val visible = Rect()
                     assertTrue("Step $step footer is offscreen: ${fixture.activity.getString(label)}",

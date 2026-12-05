@@ -1,17 +1,24 @@
 package app.smallthingz.reverb
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Outline
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.view.ContextThemeWrapper
 import android.os.Bundle
 import android.os.Looper
+import android.view.ContextThemeWrapper
 import android.view.View
-import android.widget.TextView
+import android.widget.ImageView
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
+import kotlin.math.roundToInt
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,12 +26,13 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], shadows = [AboutPageMaterialShadow::class],
-    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding"])
+@Config(sdk = [35], shadows = [AboutPageMaterialShadow::class, AboutFontUnitsShadow::class],
+    instrumentedPackages = ["app.smallthingz.reverb.ReverbMaterialBinding", "app.smallthingz.reverb.nativeui.ReverbAndroidTypography"])
 class NativeAboutScreenTest {
     private var mode = AppThemeMode.SYSTEM
     private var systemDark = false
@@ -39,9 +47,13 @@ class NativeAboutScreenTest {
     }
     private lateinit var sheet: ComponentDialog
     private var selectedTheme = 0
+    private var dialogFontScale = 1f
     private val screen = NativeAboutScreen(host) { theme ->
         selectedTheme = theme
-        ComponentDialog(host.activity, theme).apply {
+        val context = if (dialogFontScale == 1f) host.activity else ContextThemeWrapper(host.activity, theme).apply {
+            applyOverrideConfiguration(Configuration().apply { fontScale = dialogFontScale })
+        }
+        ComponentDialog(context, theme).apply {
             setContentView(R.layout.native_about_sheet)
             sheet = this
         }
@@ -63,6 +75,94 @@ class NativeAboutScreenTest {
                 }
             } finally {
                 attributes.recycle()
+            }
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "en-notnight-mdpi")
+    fun aboutSheetMatchesReleasedMarkAndTextAtOddMdpiWidth() {
+        assertReleasedSheet(contentWidth = 401, densityDpi = 160)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "en-night-464dpi")
+    fun aboutSheetMatchesReleasedMarkAndTextAt248PhysicalPixels() {
+        systemDark = true
+        assertReleasedSheet(contentWidth = 248, densityDpi = 464)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "en-notnight-mdpi")
+    fun aboutSheetUsesReleasedBaselinesAtEnlargedFontScale() {
+        dialogFontScale = 1.3f
+        assertReleasedSheet(contentWidth = 92, densityDpi = 160)
+    }
+
+    private fun assertReleasedSheet(contentWidth: Int, densityDpi: Int) {
+        // Keep the package version deterministic even when a host manifest omits versionName.
+        val packages = host.activity.packageManager
+        val info = packages.getPackageInfo(host.activity.packageName, 0)
+        if (info.versionName != "0.1.4") {
+            info.versionName = "0.1.4"
+            shadowOf(packages).installPackage(info)
+        }
+        screen.start()
+        try {
+            val scroll = requireNotNull(sheet.findViewById<ScrollView>(R.id.about_scroll))
+            val mark = requireNotNull(sheet.findViewById<ImageView>(R.id.about_brand))
+            val name = requireNotNull(sheet.findViewById<TextView>(R.id.about_name))
+            val version = requireNotNull(sheet.findViewById<TextView>(R.id.about_version))
+            val repository = requireNotNull(sheet.findViewById<View>(R.id.about_repository))
+            val metrics = scroll.resources.displayMetrics
+            assertEquals(densityDpi, metrics.densityDpi)
+            assertEquals(dialogFontScale, scroll.resources.configuration.fontScale, 0f)
+            fun dp(value: Int) = (value * metrics.density).roundToInt()
+            val width = contentWidth + 2 * dp(24)
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            scroll.layout(0, 0, width, scroll.measuredHeight)
+            fun bounds(view: View) = Rect(0, 0, view.width, view.height).also {
+                scroll.offsetDescendantRectToMyCoords(view, it)
+            }
+            val markWidth = minOf(dp(104), contentWidth)
+            val markLeft = dp(24) + ((contentWidth - markWidth) / 2f).roundToInt()
+            val markBounds = Rect(markLeft, dp(12), markLeft + markWidth, dp(12) + dp(104))
+            assertEquals("mounted brand bounds", markBounds, bounds(mark))
+            assertTrue(mark.clipToOutline)
+            assertFalse(mark.isForceDarkAllowed)
+            val outline = Outline().also { requireNotNull(mark.outlineProvider).getOutline(mark, it) }
+            val outlineRect = Rect()
+            assertTrue(outline.getRect(outlineRect))
+            assertEquals(Rect(0, 0, markWidth, dp(104)), outlineRect)
+            assertEquals(markWidth / 2f, outline.radius, 0f)
+
+            val nameHeight = ReleasedAboutReference.assertLabel(name, "Reverb", contentWidth, headline = true)
+            val versionHeight = ReleasedAboutReference.assertLabel(version, "Version 0.1.4", contentWidth, headline = false)
+            if (dialogFontScale == 1.3f) assertTrue("enlarged version must wrap", version.lineCount > 1)
+            val nameTop = markBounds.bottom + dp(14)
+            val versionTop = nameTop + nameHeight + dp(2)
+            for ((label, top) in listOf(name to nameTop, version to versionTop)) {
+                val left = ((width - label.measuredWidth) / 2f).roundToInt()
+                assertEquals(Rect(left, top, left + label.measuredWidth, top + label.measuredHeight), bounds(label))
+            }
+            assertEquals("repository top", versionTop + versionHeight + dp(18), bounds(repository).top)
+
+            // Capture the owned sheet after normal parent placement, including all four clipped corners.
+            val actual = Bitmap.createBitmap(markWidth, dp(104), Bitmap.Config.ARGB_8888)
+            val expected = Bitmap.createBitmap(markWidth, dp(104), Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(actual)
+                canvas.translate(-markBounds.left.toFloat(), -markBounds.top.toFloat())
+                scroll.draw(canvas)
+                ReleasedAboutReference.drawMark(mark.resources, Canvas(expected), markWidth, dp(104))
+                val actualPixels = IntArray(markWidth * dp(104))
+                val expectedPixels = IntArray(actualPixels.size)
+                actual.getPixels(actualPixels, 0, markWidth, 0, 0, markWidth, dp(104))
+                expected.getPixels(expectedPixels, 0, markWidth, 0, 0, markWidth, dp(104))
+                assertArrayEquals("mounted brand ARGB at ${markWidth}x${dp(104)}", expectedPixels, actualPixels)
+            } finally {
+                actual.recycle()
+                expected.recycle()
             }
         } finally {
             screen.close()
@@ -215,5 +315,29 @@ class AboutPageMaterialShadow {
         @Suppress("UNUSED_PARAMETER")
         @JvmStatic @Implementation fun windowEdge(host: View, dark: Boolean, status: Boolean): Drawable =
             ColorDrawable(android.graphics.Color.TRANSPARENT)
+    }
+}
+
+// Replace only the unit-conversion JNI crossing. Production role binding and Leading stay active.
+// Native-ui's 1.30 table maps the About roles' 14sp and 24sp to 18.8dp and 26.4dp.
+@Implements(className = "app.smallthingz.reverb.nativeui.ReverbAndroidTypography", isInAndroidSdk = false)
+class AboutFontUnitsShadow {
+    companion object {
+        @JvmStatic @Implementation fun convert(value: Float, density: Float, fontScale: Float, inverse: Boolean): Float {
+            if (fontScale == 1f) return if (inverse) value / density else value * density
+            require(fontScale == 1.3f)
+            val sp = floatArrayOf(0f, 8f, 10f, 12f, 14f, 18f, 20f, 24f, 30f, 100f)
+            val dp = floatArrayOf(0f, 10.4f, 13f, 15.6f, 18.8f, 21.6f, 23.6f, 26.4f, 30f, 100f)
+            val from = if (inverse) dp else sp
+            val to = if (inverse) sp else dp
+            val input = if (inverse) value / density else value
+            require(input in 0f..100f)
+            val hi = from.indexOfFirst { it >= input }
+            val converted = if (hi == 0 || from[hi] == input) to[hi] else {
+                val fraction = (input - from[hi - 1]) / (from[hi] - from[hi - 1])
+                to[hi - 1] + fraction * (to[hi] - to[hi - 1])
+            }
+            return if (inverse) converted else converted * density
+        }
     }
 }

@@ -20,6 +20,15 @@ PLATFORM_ICON_HASHES = {
 DRAWABLE = ROOT / "app/src/main/res/drawable"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 
+# These masks reproduce MaterialRoundedPaths.kt at the released supplier c337da02.
+# The theme glyphs have 16dp intrinsic bounds; the folder and reset actions have 24dp.
+RELEASED_SETTINGS_MASKS = {
+    'reverb_icon_folder': 'f52f9d7ed996d5cfd8a09f7ad86e2c7325853f5b41128f3d60de9a46ac55604f',
+    'reverb_icon_restart_alt': 'a77cca838ea8e5ac98c159e5c92d350ca209b4b544cabc3fdff7329f2c2c14c0',
+    'reverb_theme_dark': '20b98f5342e5a1e02963ecad0ed8e3b38243b95c3a5bbf2bb0af1318f38f4794',
+    'reverb_theme_light': '8ce7c59f745e19ce704c1a16fd814fa8cb8063266e7d3722a9e30b051404ca77',
+    'reverb_theme_system': 'c3b5679f77d403a25944170d1eba6a97842ec62ec1c378fd81625aed98dcde99',
+}
 
 def material_sources():
     for line in (ROOT / "scripts/toolbar_icon_sources.txt").read_text().splitlines():
@@ -70,6 +79,10 @@ class AppIconOwnershipTest(unittest.TestCase):
             drawable / 'reverb_splash_vector.xml',
         }
         allowed.update(drawable / (name + '.xml') for name in PLATFORM_ICON_HASHES)
+        for name, digest in RELEASED_SETTINGS_MASKS.items():
+            path = drawable / (name + '.xml')
+            self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest(), name)
+            allowed.add(path)
         allowed.update(drawable / f'reverb_icon_{name}.xml' for name, _ in material_sources())
         allowed.add(drawable / 'reverb_icon_export_range.xml')
         for resource in (ROOT / 'app/src').glob('*/res/**/*.xml'):

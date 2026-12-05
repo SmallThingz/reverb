@@ -1,4 +1,5 @@
 <resources>
+    <dimen name="native_about_brand_size">104dp</dimen>
     <string name="native_about_title">About</string>
     <string name="native_about_repository" translatable="false">%1$s\nSmallThingz/reverb</string>
     <style name="NativeAboutMotion">

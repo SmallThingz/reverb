@@ -13,14 +13,16 @@ import app.smallthingz.reverb.R;
 
 /** TextView binding for the typography roles used by the native window. */
 @Keep
-final class ReverbAndroidTypography {
+public final class ReverbAndroidTypography {
     enum Role {
+        HEADLINE_SMALL(24, 32, 400, 0, true),
         TITLE_LARGE(22, 28, 700, 0, false),
         TITLE_MEDIUM(16, 24, 500, 0, false),
         TITLE_SMALL(14, 20, 500, .1f, true),
         BODY_LARGE(16, 24, 400, 0, false),
         BODY_MEDIUM(14, 20, 400, 0, false),
-        LABEL_LARGE(14, 20, 600, .1f, false);
+        LABEL_LARGE(14, 20, 600, .1f, false),
+        ONBOARDING_FOOTER_LABEL(14, 20, 600, .1f, true);
 
         final float size, height, tracking;
         final int weight;
@@ -67,6 +69,7 @@ final class ReverbAndroidTypography {
             case "title": return Role.TITLE_LARGE;
             case "heading": return Role.TITLE_MEDIUM;
             case "choice": return Role.TITLE_SMALL;
+            case "onboarding-footer": return Role.ONBOARDING_FOOTER_LABEL;
             case "button":
             case "library-recording": return Role.LABEL_LARGE;
             case "text": return Role.BODY_MEDIUM;
@@ -117,8 +120,16 @@ final class ReverbAndroidTypography {
         }
     }
 
+    public static void bindAboutLabels(TextView name, TextView version) {
+        bind(name, Role.HEADLINE_SMALL);
+        bind(version, Role.BODY_MEDIUM);
+    }
+
     static void bind(TextView view, String kind) {
-        Role role = role(kind);
+        bind(view, role(kind));
+    }
+
+    private static void bind(TextView view, Role role) {
         float density = view.getResources().getDisplayMetrics().density;
         float fontScale = view.getResources().getConfiguration().fontScale;
         Binding binding = (Binding) view.getTag(R.id.native_text_binding);

@@ -266,7 +266,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         val ready = admitsBody()
         with(result) {
             error?.let { text("feedback", it) }
-            if (step > 0) button("back", activity.getString(R.string.onboarding_back), enabled = ready) { move(step - 1) }
+            button("back", activity.getString(R.string.onboarding_back), enabled = step > 0 && ready) { move(step - 1) }
             val hasBuffer = state.oneShotEnabled || state.loopingEnabled
             if (step < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
                 enabled = ready && (step != 1 || hasBuffer),

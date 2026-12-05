@@ -16,7 +16,7 @@ class BrandGenerationTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         shutil.copytree(brand.ROOT / brand.RES, self.root / brand.RES)
-        for name in ("scripts/generate_brand_assets.py", brand.SOURCE, brand.SURFACE):
+        for name in ("scripts/generate_brand_assets.py", brand.SOURCE, brand.SURFACE, brand.NATIVE_ART):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(brand.ROOT / name, target)
