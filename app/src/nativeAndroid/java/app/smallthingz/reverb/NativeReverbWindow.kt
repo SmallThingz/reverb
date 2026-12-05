@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 
 import app.smallthingz.nativecomponents.reverb.RendererBridge
@@ -148,7 +149,7 @@ internal class NativeReverbWindow(
             showingAbout || sheet != null || anchoredMenu.active) return
         val plane = contentHost ?: return
         val range = items.firstOrNull { it.kind == "library-range" } ?: return
-        readoutOwner = NativeLibraryRangeSlots.bindTimeReadout(range.id, plane)
+        readoutOwner = bindTimeReadout(range.id, plane)
     }
     private var fieldsHost: FrameLayout? = null
     private var homeRange: NativeLibraryRangeView? = null
@@ -834,7 +835,7 @@ internal class NativeReverbWindow(
         val previewContext = if (route == "settings") themedContext() else host.context
         val layers = FrameLayout(previewContext)
         val content = FrameLayout(previewContext)
-        val fields = FrameLayout(previewContext).also(NativeLibraryRangeSlots::markPreview)
+        val fields = FrameLayout(previewContext).also(RangeViewSlots::markPreview)
         val settingsPreview = if (route == "settings") NativeSettingsPreviewFaces(fields) else null
         val previewSelectors = if (route == "settings") NativeSettingsSelectorSlots(settingsGeometry.selectors) else null
         layers.layoutDirection = host.layoutDirection
@@ -1445,18 +1446,14 @@ internal class NativeReverbWindow(
 
     private fun bindHomeRange(item: NativeItem, geometry: IntArray, offset: Int) {
         val parent = checkNotNull(fieldsHost)
-        val view = NativeLibraryRangeSlots.published(item.id) ?: return detachHomeRange()
+        val view = publishedRangeView(item.id) ?: return detachHomeRange()
         val controls = nativeHomeTimelineControls(view)
         if (homeRange !== view || homeTimeline !== controls) detachHomeRange()
         val timeline = android.graphics.Rect(geometry[offset + 1], geometry[offset + 2],
             geometry[offset + 3], geometry[offset + 4])
         val appearance = controls?.appearance ?: NativeHomeTimelineAppearance()
         val wave = appearance.waveformBounds(timeline, parent.resources.displayMetrics.density)
-        val old = view.layoutParams as? FrameLayout.LayoutParams
-        if (view.parent !== parent || old == null || old.leftMargin != wave.left || old.topMargin != wave.top ||
-            old.width != wave.width() || old.height != wave.height()) {
-            NativeLibraryRangeSlots.mount(parent, item.id, wave.left, wave.top, wave.width(), wave.height())
-        }
+        RangeViewSlots.mount(parent, item.id, wave.left, wave.top, wave.width(), wave.height())
         if (view.parent !== parent) return
         view.isEnabled = item.enabled
         homeRange = view

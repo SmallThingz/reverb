@@ -6,7 +6,7 @@ import androidx.core.view.ViewCompat
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
 import app.smallthingz.reverb.NativeLibraryRange
-import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.reverb.bindTimeReadout
 import app.smallthingz.reverb.R
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
@@ -47,7 +47,7 @@ class LibraryPlayerTimeDisplayUnitTest : InlineLibraryPlaybackFixture() {
         }
         val position = label(".position")
         val duration = label(".duration")
-        NativeLibraryRangeSlots.bindTimeReadout(range.id, content)
+        bindTimeReadout(range.id, content)
         for (view in listOf(position, duration)) {
             assertTrue(view.isAttachedToWindow)
             val item = library.page().items.single { it.id == view.tag }

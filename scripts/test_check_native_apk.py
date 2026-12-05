@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import check_native_apk as gate
 
 
+RANGE_MOUNT_SIG = '(Landroid/widget/FrameLayout;Ljava/lang/String;IIII)V'
 HOME_RANGE = 'Lapp/smallthingz/nativecomponents/reverb/HomeRangeMath;'
 HOME_LOADER = 'Lapp/smallthingz/nativecomponents/reverb/ReverbNativeLibraries;'
 HOME_CALLER = 'Lfixture/HomeRangeCaller;'
@@ -143,6 +144,37 @@ def fixture_blocks(*secondary, primary=None):
 class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
         gate.check_dex(fixture_blocks(*secondary, primary=primary))
+
+    def test_range_view_mount_declaration(self):
+        owner = gate.RANGE_VIEW_SLOTS
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex((good | {owner: method('mount', RANGE_MOUNT_SIG, 'PUBLIC STATIC')}).items())
+        with self.assertRaisesRegex(ValueError, 'RangeViewSlots'):
+            gate.check_dex((k, v) for k, v in good.items() if k != owner)
+        for sig, flags in ((RANGE_MOUNT_SIG.replace('IIII', 'III'), 'PUBLIC STATIC'),
+                           *((RANGE_MOUNT_SIG, f) for f in ('PUBLIC', 'STATIC', 'PRIVATE STATIC',
+                                                           'PUBLIC STATIC NATIVE'))):
+            with self.subTest(sig=sig, flags=flags), self.assertRaisesRegex(ValueError, 'mount'):
+                gate.check_dex((good | {owner: method('mount', sig, flags)}).items())
+
+    def test_range_view_mount_secondary_calls_and_legacy_owner(self):
+        old, new = gate.LEGACY_RANGE_SLOTS, gate.RANGE_VIEW_SLOTS
+
+        def invoke(owner, name, sig, opcode='static/range'):
+            return call(owner, name, sig).replace('invoke-direct', 'invoke-' + opcode)
+
+        # The app facade and calls to unrelated helpers are not themselves stale.
+        helper_sig = '(Ljava/lang/String;)V'
+        caller = 'Lsecondary/Caller;'
+        self.check(listener(), dex_class(old, method('retire', helper_sig, 'PUBLIC STATIC')),
+                   dex_class(caller, invoke(old, 'retire', helper_sig) + invoke(new, 'retire', helper_sig)
+                             + invoke(new, 'mount', RANGE_MOUNT_SIG)))
+        for stale in (dex_class(old, method('mount', RANGE_MOUNT_SIG, 'PUBLIC STATIC')),
+                      dex_class(caller, invoke(old, 'mount', RANGE_MOUNT_SIG)),
+                      dex_class(caller, invoke(new, 'mount', RANGE_MOUNT_SIG, 'virtual/range')),
+                      dex_class(caller, invoke(new, 'mount', RANGE_MOUNT_SIG.replace('IIII', 'IIIJ')))):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, 'mount'):
+                self.check(listener(), stale)
 
     def test_home_range_static_native_descriptors(self):
         good = dict(fixture_blocks(listener()))
@@ -418,6 +450,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         # Compile the selected production declarations, not Java generated from the checker.
         pkg = 'app.smallthingz.nativecomponents.reverb.'
         src = sources['App.java']
+        src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
         src = src.replace('w.nativeOpen(f,', pkg + 'RendererBridge.nativeOpen(w,f,')
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
@@ -508,6 +541,18 @@ def dump_fixture_classes(directory, android, d8_classpath=()):
 
 @unittest.skipUnless(os.getenv('D8') and os.getenv('ANDROID_JAR'), 'set D8 and ANDROID_JAR for SDK fixtures')
 class CompiledDexBoundaryTest(unittest.TestCase):
+    def test_compiled_range_view_slots(self):
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        production = java / (gate.RANGE_VIEW_SLOTS[1:-1] + '.java')
+        android = os.environ['ANDROID_JAR']
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-classpath', android,
+                            '-d', directory, production], check=True)
+            real = dump_fixture_classes(directory, android)
+        self.assertIn(gate.RANGE_VIEW_SLOTS, real)
+        gate.check_dex((dict(fixture_blocks(listener())) | real).items())
+
     def test_compiled_home_range_math(self):
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         android = os.environ['ANDROID_JAR']
@@ -857,7 +902,7 @@ class NativeFineSeekPuck {
                 with self.assertRaisesRegex(ValueError, 'NativeAnchoredMenu.*mountAction'):
                     gate.check_dex((before_height | {gate.ANCHORED_MENU: fixture[gate.ANCHORED_MENU]}).items(), gate.INCIDENT_CAPTURE)
             for fixture, profile in ((good, gate.LINKED_SHIM_CAPTURE), (linked, 'current')):
-                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider'):
+                with self.assertRaisesRegex(ValueError, 'invocation|obsolete native DEX provider|obsolete NativeLibraryRangeSlots'):
                     gate.check_dex(fixture.items(), profile)
             with self.assertRaisesRegex(ValueError, 'ReverbAndroidTypography'):
                 gate.check_dex(((owner, body) for owner, body in good.items() if owner != gate.TYPOGRAPHY))
@@ -932,7 +977,10 @@ class NativeFineSeekPuck {
             for name, _, _ in changes:
                 owner = gate.APP + name + ';'
                 with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, name):
-                    gate.check_dex((good | {owner: bad[owner]}).items())
+                    if owner == gate.LEGACY_RANGE_SLOTS:
+                        gate.check_dex((static | {owner: bad[owner]}).items(), gate.STATIC_SHIM_CAPTURE)
+                    else:
+                        gate.check_dex((good | {owner: bad[owner]}).items())
 
 
 class ManifestBoundaryTest(unittest.TestCase):
@@ -1033,6 +1081,24 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
                 gate.check_library(path, 'x86_64', report=table)
 
+    def test_range_view_mount_lookup(self):
+        rust = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'library.rs').read_text()
+        gate.check_range_mount_lookup(rust)
+        old, new = gate.LEGACY_RANGE_SLOTS[1:-1], gate.RANGE_VIEW_SLOTS[1:-1]
+        decoy = rust.replace('fn mount_range(', 'fn unused(')
+        for change, wrong in (('owner', rust.replace(new, old)), ('name', rust.replace('"mount"', '"publish"')),
+                              ('signature', rust.replace(RANGE_MOUNT_SIG, '()V')),
+                              ('dispatch', rust.replace('call_static_method', 'call_method')),
+                              ('outside', decoy + '\npub fn mount_range() {\n}')):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'mount'):
+                gate.check_range_mount_lookup(wrong)
+        self.assertTrue({new, 'mount', RANGE_MOUNT_SIG} <= gate.lookup_literals())
+        self.assertNotIn(old, gate.lookup_literals())
+        for contract in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            with self.subTest(contract=contract):
+                self.assertIn(old, gate.lookup_literals(contract))
+                self.assertNotIn(new, gate.lookup_literals(contract))
+
     def test_each_renderer_export_must_be_defined_and_each_lookup_present(self):
         path = self.root / 'libreverb_ui.so'
         literals = gate.lookup_literals()
@@ -1048,13 +1114,18 @@ class PackageBoundaryTest(unittest.TestCase):
                 broken = table.replace(row + '\n', row.replace('DEFAULT 12', 'DEFAULT UND') + '\n')
                 with self.subTest(abi=abi, symbol=symbol), self.assertRaisesRegex(ValueError, symbol):
                     gate.check_library(path, abi, report=broken)
-            for literal in ('bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
+            for literal in (gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'app/smallthingz/reverb/NativeSettingsClearanceDial',
                             'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I',
                             'app/smallthingz/reverb/NativeSettingsSelectorSlots',
                             '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'):
                 path.write_bytes(header + b'\0'.join(s.encode() for s in literals - {literal}) + b'\0')
                 with self.subTest(abi=abi, literal=literal), self.assertRaisesRegex(ValueError, re.escape(literal)):
                     gate.check_library(path, abi, report=table)
+
+            # Correct lookup strings must not mask a retained consumer-owner lookup.
+            path.write_bytes(header + b'\0'.join(s.encode() for s in literals | {gate.LEGACY_RANGE_SLOTS[1:-1]}) + b'\0')
+            with self.subTest(abi=abi), self.assertRaisesRegex(ValueError, 'NativeLibraryRangeSlots'):
+                gate.check_library(path, abi, report=table)
 
     def test_rename_measurement_is_a_successor_managed_lookup(self):
         literals = {'app/smallthingz/reverb/NativeLibraryRenameField', 'measureParts',
@@ -1278,10 +1349,11 @@ class PackageBoundaryTest(unittest.TestCase):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseJavaWithJavac.json'
         data = json.loads(receipt.read_text())
-        data['inputFiles'] = [p for p in data['inputFiles'] if not p.endswith('/RendererBridge.java')]
-        receipt.write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'missing selected supplier RendererBridge.java'):
-            gate.check_sources(self.root)
+        for filename in ('RendererBridge.java', 'RangeViewSlots.java'):
+            selected = [p for p in data['inputFiles'] if not p.endswith('/' + filename)]
+            receipt.write_text(json.dumps(data | {'inputFiles': selected}))
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, 'missing selected supplier ' + filename):
+                gate.check_sources(self.root)
 
     def test_missing_selector_compiler_input(self):
         self.receipts()

@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import android.content.Context
 import android.view.View
 import android.view.ViewTreeObserver
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,7 +117,7 @@ internal class NativeHomeRangeContent(
         }
         paintRange(0.0, durationSeconds)
         view.tag = id
-        NativeLibraryRangeSlots.publish(id, view)
+        RangeViewSlots.publish(id, view)
     }
 
     var openingSource: NativeHomeRangeSource? = null
@@ -207,7 +208,7 @@ internal class NativeHomeRangeContent(
         input.waveformPosition = null
         for (end in listOf(false, true)) controls.endpoint(end).setOnTouchListener(null)
         controls.close()
-        NativeLibraryRangeSlots.retire(id)
+        RangeViewSlots.retire(id)
         view.removeOnAttachStateChangeListener(attach)
         view.removeOnLayoutChangeListener(layout)
         input.close()

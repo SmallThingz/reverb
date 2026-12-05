@@ -8,7 +8,7 @@ import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.reverb.NativeHomeRangeContent
 import app.smallthingz.reverb.NativeHomeTimelineAppearance
-import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.NativeLibraryRangeView
 import app.smallthingz.reverb.nativeHomeTimelineControls
 import org.junit.Assert.assertEquals
@@ -38,7 +38,7 @@ class NativeRangeTimelineAppearanceTest {
                 owner.bind(30.0, 120.0)
                 val defaults = NativeHomeTimelineAppearance()
                 val slot = defaults.waveformBounds(timeline, density)
-                NativeLibraryRangeSlots.mount(host, owner.id, slot.left, slot.top, slot.width(), slot.height())
+                RangeViewSlots.mount(host, owner.id, slot.left, slot.top, slot.width(), slot.height())
                 val wave = checkNotNull(host.findViewWithTag<NativeLibraryRangeView>(owner.id))
                 val controls = checkNotNull(nativeHomeTimelineControls(wave))
                 controls.mount(host, timeline) { target -> target.isAttachedToWindow && target.isShown }

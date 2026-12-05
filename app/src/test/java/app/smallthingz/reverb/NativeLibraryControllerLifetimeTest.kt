@@ -7,6 +7,7 @@ import android.os.Looper
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.LifecycleRegistry
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
@@ -340,7 +341,7 @@ class NativeLibraryControllerLifetimeTest {
                     assertNull(ReflectionHelpers.getField<Job?>(range, "load"))
                     assertTrue(decoder.isEmpty())
                     f.activity.get().setContentView(mount)
-                    NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
+                    RangeViewSlots.mount(mount, range.id, 0, 0, 300, 72)
                     assertTrue(range.view.isAttachedToWindow)
                     assertEquals(file, range.row)
                     val load = checkNotNull(ReflectionHelpers.getField<Job?>(range, "load"))

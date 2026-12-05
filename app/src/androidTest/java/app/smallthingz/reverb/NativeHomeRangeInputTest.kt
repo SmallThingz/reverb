@@ -10,6 +10,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,7 +85,7 @@ class NativeHomeRangeInputTest {
             try {
                 owner.bind(20.0, 80.0)
                 val width = (320 * context.resources.displayMetrics.density).toInt()
-                NativeLibraryRangeSlots.mount(parent, owner.id, 0, 0, width, 96)
+                RangeViewSlots.mount(parent, owner.id, 0, 0, width, 96)
                 val view = requireNotNull(parent.findViewWithTag<NativeLibraryRangeView>(owner.id))
                 view.layout(0, 0, width, 96)
                 fun touch(action: Int, fraction: Float) {

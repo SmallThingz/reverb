@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -161,7 +162,7 @@ abstract class InlineLibraryPlaybackEnvironment {
     }
 
     internal fun mount(range: NativeLibraryRange) {
-        NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 1000, 64)
+        RangeViewSlots.mount(mount, range.id, 0, 0, 1000, 64)
         assertSame(mount, range.view.parent)
         range.view.layout(0, 0, 1000, 64)
     }

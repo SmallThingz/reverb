@@ -11,7 +11,7 @@ import app.smallthingz.reverb.InlineRecordingPreviewShadow
 import app.smallthingz.reverb.InlineTrimWriterShadow
 import app.smallthingz.reverb.InlineTrimUiCallbackGate
 import app.smallthingz.reverb.NativeInlineTrimSave
-import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.PlaybackSessionOsShadow
 import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.RecordingPlayback
@@ -139,7 +139,7 @@ class NativeLibraryPlayerBindingTest : InlineLibraryPlaybackFixture() {
         val occupiedSlot = library.page().items.single { it.kind == "library-range" }.id
         val secondParent = FrameLayout(activity)
         (first.view.parent as ViewGroup).addView(secondParent)
-        NativeLibraryRangeSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
+        RangeViewSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
         assertSame(secondParent, first.view.parent)
         noStart()
 
@@ -148,7 +148,7 @@ class NativeLibraryPlayerBindingTest : InlineLibraryPlaybackFixture() {
         val replacement = checkNotNull(detail)
         assertNotSame(first, replacement)
         assertNull(first.view.parent)
-        NativeLibraryRangeSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
+        RangeViewSlots.mount(secondParent, occupiedSlot, 0, 0, 600, 64)
         assertEquals(0, secondParent.childCount)
         mount(replacement)
         assertTrue(replacement.view.isAttachedToWindow)

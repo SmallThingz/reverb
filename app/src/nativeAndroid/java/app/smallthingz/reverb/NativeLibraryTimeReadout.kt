@@ -5,9 +5,24 @@ import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTim
 
 import android.content.Context
 import android.text.TextUtils
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import app.smallthingz.nativecomponents.reverb.PlayerTime
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
+
+internal fun publishedRangeView(id: String): NativeLibraryRangeView? =
+    RangeViewSlots.published(id) as? NativeLibraryRangeView
+
+internal fun bindTimeReadout(id: String, contentHost: FrameLayout): NativeLibraryTimeReadout? {
+    val view = publishedRangeView(id) ?: return null
+    val rangePlane = view.parent as? FrameLayout ?: return null
+    if (!view.isAttachedToWindow || !contentHost.isAttachedToWindow ||
+        rangePlane.parent !== contentHost.parent) return null
+    return view.timeReadout?.also {
+        it.bind(contentHost, contentHost.findViewWithTag(id + ".position"), contentHost.findViewWithTag(id + ".duration"))
+    }
+}
 
 internal val NativeLibraryDetail.firstReadoutMillis get() = if (trimming) start else cursor
 internal val NativeLibraryDetail.lastReadoutMillis get() = if (trimming) end else duration

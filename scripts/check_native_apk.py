@@ -16,6 +16,9 @@ from zipfile import BadZipFile, ZipFile
 
 PACKAGE = 'app.smallthingz.reverb'
 APP = 'Lapp/smallthingz/reverb/'
+SUPPLIER = 'Lapp/smallthingz/nativecomponents/reverb/'
+LEGACY_RANGE_SLOTS = APP + 'NativeLibraryRangeSlots;'
+RANGE_VIEW_SLOTS = SUPPLIER + 'RangeViewSlots;'
 ACTIVITY = APP + 'MainActivity;'
 WINDOW = APP + 'NativeReverbWindow;'
 LISTENER = 'Lio/smallthingz/nativeui/RustActionListener;'
@@ -127,7 +130,7 @@ MANAGED = {
     ABOUT: {'onClick': f'({VIEW})V'},
     DIALOG: {'<init>': f'({CONTEXT}I)V'},
     CONFIRM_DIALOG: {'<init>': f'({CONTEXT}I)V', 'cancel': '()V'},
-    APP + 'NativeLibraryRangeSlots;': {'mount': f'({FRAME}{STRING}IIII)V'},
+    LEGACY_RANGE_SLOTS: {'mount': f'({FRAME}{STRING}IIII)V'},
     APP + 'ReverbToolbarIcons;': {'bind': f'({BUTTON}{STRING}IZI)V'},
     MATERIAL: {
         '<init>': f'([{DRAWABLE}IIIF)V', 'matches': f'({VIEW}IIIF)Z',
@@ -139,13 +142,13 @@ MANAGED = {
                'applyRadioState': '(Landroid/widget/CheckedTextView;ZZ)V'},
     WATCHER: {'<init>': '(J)V', 'afterTextChanged': '(Landroid/text/Editable;)V'},
 }
-STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, APP + 'NativeLibraryRangeSlots;', APP + 'ReverbToolbarIcons;'}
+STATIC_OWNERS = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, RENAME_FIELD, DURATION_WHEEL, TYPOGRAPHY, MATERIAL, SWITCH, DROPDOWN, SURFACE, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS, APP + 'ReverbToolbarIcons;'}
 DEX_OWNERS = {ACTIVITY, *EXPORTED, *MANAGED, *BRIDGES}
 
 
 # These owners are resolved with FindClass. The window instance itself is
 # passed to Rust, and the two generated listeners are loaded by dotted name.
-FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, APP + 'NativeLibraryRangeSlots;',
+FIND_CLASSES = {SETTINGS_DIAL, SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_APPEARANCE, TYPOGRAPHY, RENAME_FIELD, DIALOG, CONFIRM_DIALOG, MATERIAL, SWITCH, LEGACY_RANGE_SLOTS, RANGE_VIEW_SLOTS,
                 APP + 'ReverbToolbarIcons;'}
 
 
@@ -169,7 +172,6 @@ SURFACE_JNI_PREFIX = 'Java_org_smallthingz_ui_NativeSurfaceMaterial_'
 BLOB = APP + 'nativeui/NativeMeasuredBlob;'
 
 
-SUPPLIER = 'Lapp/smallthingz/nativecomponents/reverb/'
 SUPPLIER_ROOT = Path('native-components/app/reverb/android')
 RENDERER_SRC = SUPPLIER_ROOT / 'renderer/src'
 RENDERER = SUPPLIER + 'RendererBridge;'
@@ -218,6 +220,7 @@ CURRENT_MANAGED = MANAGED | {
     TYPOGRAPHY: MANAGED[TYPOGRAPHY] | {'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
+CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FILE_EXPORTS = {
     HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
                  'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
@@ -243,7 +246,8 @@ CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys()
 SUPPLIER_STATIC = SUPPLIER_OWNERS - {ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
-DEX_OWNERS.update((REFRESH_VIEWPORT, BINDER))
+DEX_OWNERS.update(CURRENT_MANAGED)
+DEX_OWNERS.add(REFRESH_VIEWPORT)
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE}
 
 
@@ -394,10 +398,22 @@ def check_incident_lookup(window, renderer):
             'missing incidentDetailHeights instance lookup on the window owner')
 
 
+def rust_static_lookups(renderer):
+    return re.findall(r'call_static_method\s*\(\s*jni_str!\("([^"]+)"\)\s*,\s*'
+                      r'jni_str!\("([^"]+)"\)\s*,\s*jni_sig!\("([^"]+)"\)', renderer)
+
+
+def check_range_mount_lookup(library):
+    # Don't satisfy mount_range's callback with an unrelated helper or a commented-out call.
+    library = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', library)
+    mount = re.search(r'^pub fn mount_range\b[^{]*\{(.*?)^\}', library, re.M | re.S)
+    expected = (RANGE_VIEW_SLOTS[1:-1], 'mount', CURRENT_MANAGED[RANGE_VIEW_SLOTS]['mount'])
+    require(mount and rust_static_lookups(mount[1]) == [expected] and LEGACY_RANGE_SLOTS[1:-1] not in library,
+            'missing or obsolete RangeViewSlots.mount lookup in mount_range')
+
+
 def check_static_lookups(renderer):
-    renderer = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', renderer)
-    calls = re.findall(r'call_static_method\s*\(\s*jni_str!\("([^"]+)"\)\s*,\s*'
-                       r'jni_str!\("([^"]+)"\)\s*,\s*jni_sig!\("([^"]+)"\)', renderer)
+    calls = rust_static_lookups(re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', renderer))
     require((TYPOGRAPHY[1:-1], 'measureTimestamp', CURRENT_MANAGED[TYPOGRAPHY]['measureTimestamp']) in calls,
             'missing Rust static lookup measureTimestamp')
     for owner in (SETTINGS_SELECTORS, SETTINGS_STORAGE, SETTINGS_DIAL):
@@ -481,7 +497,8 @@ def check_supplier_source(source, owner):
         require(bool(static) == (owner in SUPPLIER_STATIC) and method not in methods,
                 f'wrong receiver or overload {owner}.{method}')
         methods[method] = '(' + ''.join(descriptor(arg.split()[0]) for arg in args.split(',') if arg.strip()) + ')' + descriptor(result)
-    require(len(declarations) == len(re.findall(r'\bnative\b', source)) and methods == CURRENT_EXPORTS[owner],
+    expected = {} if owner == RANGE_VIEW_SLOTS else CURRENT_EXPORTS[owner]
+    require(len(declarations) == len(re.findall(r'\bnative\b', source)) and methods == expected,
             f'incompatible Java native declarations {owner}: {methods}')
 
 
@@ -518,11 +535,12 @@ def check_sources(receipts, variant='release', contract='current'):
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
                     check_static_lookups(renderer)
+                    check_range_mount_lookup((rust_src / 'library.rs').read_text())
                     bridge = (rust_src / 'lib.rs').read_text()
                     check_rust_signatures(bridge, RENDERER, CURRENT_METHODS)
         if suffix == 'JavaWithJavac' and contract == 'current':
             selected = {Path(name) for name in json.loads(receipt.read_text()).get('inputFiles', [])}
-            for owner in SUPPLIER_OWNERS:
+            for owner in SUPPLIER_OWNERS | {RANGE_VIEW_SLOTS}:
                 bridge = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (owner[1:-1] + '.java')
                 require(bridge in selected, f'missing selected supplier {bridge.name}')
                 check_supplier_source(bridge.read_text(), owner)
@@ -585,7 +603,7 @@ def class_blocks(lines):
             descriptor = header[1]
             body = []
         elif descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
-                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, FINE_SEEK, *CONTROL_SOURCES)))):
+                                          (SUPPLIER in line or any(owner in line for owner in (WINDOW, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
@@ -641,8 +659,10 @@ def check_dex(blocks, contract='current'):
     control_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
+    retired[LEGACY_RANGE_SLOTS] = {'mount'}
     retired[SUPPLIER + 'RoutePolicy;'] = {'apply'}
-    checked_owners = (SUPPLIER_OWNERS - {RENDERER}) | retired.keys() if contract == 'current' else control_owners
+    checked_owners = (SUPPLIER_OWNERS - {RENDERER} | retired.keys() | {RANGE_VIEW_SLOTS}
+                      if contract == 'current' else control_owners)
     control_call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
                               + '|'.join(map(re.escape, checked_owners)) + r')\.([^:]+):([^\s]+)')
     call = re.compile(r'\|[0-9a-f]+: invoke-([\w-]+)(?:/range)? [^\n]+, ('
@@ -652,6 +672,9 @@ def check_dex(blocks, contract='current'):
         require(not descriptor.startswith('Lsmallthingz/ui/'), f'obsolete Kotlin UI class {descriptor}')
         if contract == 'current':
             require(descriptor not in HOST_PROBES and descriptor.replace(SUPPLIER, APP) not in HOST_PROBES, f'host-only class in Android DEX: {descriptor}')
+            if descriptor == LEGACY_RANGE_SLOTS:
+                require(not re.search(r"name\s*: 'mount'\s+type\s*: '\(", body),
+                        'obsolete NativeLibraryRangeSlots.mount definition')
             if descriptor in (FINE_SEEK, MIGRATED[FINE_SEEK]):
                 probe = re.search(r"name\s*: '(geometry|sampleHorizontal)'", body)
                 require(not probe, f'host-only probe in Android DEX: {probe[1] if probe else ""}')
@@ -669,6 +692,11 @@ def check_dex(blocks, contract='current'):
         for opcode, owner, name, sig in control_call.findall(body):
             if contract == 'current' and owner in retired:
                 require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
+                continue
+            if contract == 'current' and owner == RANGE_VIEW_SLOTS:
+                if name == 'mount':
+                    require(opcode == 'static' and sig == managed[owner][name],
+                            f'incompatible RangeViewSlots.mount invocation in {descriptor}')
                 continue
             if contract == 'current' and owner == HOME_RANGE:
                 require(name == '<init>' or name in exported[owner],
@@ -712,7 +740,7 @@ def check_dex(blocks, contract='current'):
                 static = owner in SUPPLIER_STATIC or (owner in STATIC_OWNERS and name != '<init>') or (owner == LISTENER and name == 'applyRadioState')
                 require(match and ('STATIC' in flags) == static and ('NATIVE' in flags) == native
                         and ('ABSTRACT' in flags) == (owner == BINDER)
-                        and (owner != BINDER or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
+                        and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
         initializer = method_code(classes[HOME_RANGE], HOME_RANGE, '<clinit>', '()V')
@@ -818,6 +846,9 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
         extra = {symbol for symbol in defined if symbol.startswith('Java_')} - required
         require(not extra, f'{abi}: unexpected material JNI exports {sorted(extra)}')
     if library == RENDERER_LIB:
+        if contract == 'current':
+            require(LEGACY_RANGE_SLOTS[1:-1].encode() + b'\0' not in data,
+                    f'{abi}: obsolete NativeLibraryRangeSlots renderer lookup')
         for literal in sorted(lookup_literals(contract)):
             require(literal.encode() + b'\0' in data, f'{abi}: missing JNI lookup data {literal}')
 

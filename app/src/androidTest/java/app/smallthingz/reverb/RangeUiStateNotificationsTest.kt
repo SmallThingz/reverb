@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -181,7 +182,7 @@ class RangeUiStateNotificationsTest {
         root.addView(layer, FrameLayout.LayoutParams(320, 96))
         try {
             content.bind(.25, 1.75)
-            NativeLibraryRangeSlots.mount(layer, content.id, 0, 0, 320, 96)
+            RangeViewSlots.mount(layer, content.id, 0, 0, 320, 96)
             view = checkNotNull(layer.findViewWithTag(content.id))
             view.layout(0, 0, 320, 96)
             assertNull(content.onTargetSelected)

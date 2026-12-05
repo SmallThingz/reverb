@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.content.Context
 import android.os.SystemClock
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.nativecomponents.reverb.TrimGeometry
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -273,7 +274,7 @@ internal class NativeLibraryRange(
         bindWaveformInput()
         view.timeReadout = NativeLibraryTimeReadout(id, changed).also { it.update(this) }
         view.tag = id
-        NativeLibraryRangeSlots.publish(id, view)
+        RangeViewSlots.publish(id, view)
     }
     private var load: Job? = null
     private var waveformFinished = false
@@ -588,7 +589,7 @@ internal class NativeLibraryRange(
         generation++
         load?.cancel()
         try { preview.close() } finally {
-            NativeLibraryRangeSlots.retire(id)
+            RangeViewSlots.retire(id)
             view.close()
         }
     }

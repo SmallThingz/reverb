@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.ReverbService.BufferSlot.ONE_SHOT
 import app.smallthingz.reverb.nativeui.NativeMeasuredBlob
 import java.lang.reflect.Modifier
@@ -293,7 +294,7 @@ class NativeCaptureRangeHandoffTest : HomeRecorderFixture() {
                 wave = null
             }
             if (range != null) {
-                NativeLibraryRangeSlots.mount(host, range.id, 32, 300, 320, 100)
+                RangeViewSlots.mount(host, range.id, 32, 300, 320, 100)
                 wave = requireNotNull(host.findViewWithTag<NativeLibraryRangeView>(range.id))
             }
             fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)

@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import android.app.Application
 import android.os.Looper
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -39,7 +40,7 @@ abstract class RangeShuttleHomeFixture : HomeRecorderFixture() {
         val draft = ReflectionHelpers.getField<Any>(screen, "draft")
         assertSame(snapshot, ReflectionHelpers.getField<Any>(draft, "snapshot"))
         val content = ReflectionHelpers.getField<NativeHomeRangeContent>(draft, "content")
-        NativeLibraryRangeSlots.mount(mount, content.id, 0, 0, 240, 96)
+        RangeViewSlots.mount(mount, content.id, 0, 0, 240, 96)
         assertTrue(content.fineInputReady)
         val preview = ReflectionHelpers.getField<NativeHomeRangePreview>(draft, "preview")
         val deliver = ReflectionHelpers.getField<(Throwable?) -> Unit>(preview, "failed")

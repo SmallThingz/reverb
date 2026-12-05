@@ -18,6 +18,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -358,7 +359,7 @@ class NativeLibraryAutomaticWaveformTest {
         }
 
         fun attach(range: NativeLibraryRange) {
-            NativeLibraryRangeSlots.mount(mount, range.id, 0, 0, 300, 72)
+            RangeViewSlots.mount(mount, range.id, 0, 0, 300, 72)
             assertSame(mount, range.view.parent)
             assertTrue(range.view.isAttachedToWindow)
         }

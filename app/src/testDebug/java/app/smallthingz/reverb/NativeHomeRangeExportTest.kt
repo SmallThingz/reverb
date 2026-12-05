@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.view.View.MeasureSpec
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.ReverbService.BufferSlot.LOOPING
 import app.smallthingz.reverb.ReverbService.BufferSlot.ONE_SHOT
@@ -46,7 +47,7 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         callbacks.snapshotReply(snapshot)
         return wave()
     }
-    private fun mount(id: String) = FrameLayout(activity).apply { NativeLibraryRangeSlots.mount(this, id, 0, 0, 240, 96) }
+    private fun mount(id: String) = FrameLayout(activity).apply { RangeViewSlots.mount(this, id, 0, 0, 240, 96) }
     private fun assertClosed(snapshot: ReverbService.TimelineSnapshot) {
         // Home withdraws the view synchronously, then releases the service lease on its IO worker.
         repeat(500) {
@@ -62,7 +63,7 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
             val pinned = source.snapshot(8.0)
             val id = range(ONE_SHOT, pinned)
             screen.action("range.end", "3.75")
-            val view = requireNotNull(NativeLibraryRangeSlots.published(id))
+            val view = requireNotNull(RangeViewSlots.published(id))
             assertNull(screen.coveredRangePreviewPage())
             assertTrue(screen.coverRangeForLibrary())
             fun preview() = requireNotNull(screen.coveredRangePreviewPage())
@@ -80,7 +81,7 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
             val name = ComponentName(activity, ReverbService::class.java)
             connection.onServiceDisconnected(name)
             assertNull(screen.coveredRangePreviewPage())
-            assertNull(NativeLibraryRangeSlots.published(id))
+            assertNull(RangeViewSlots.published(id))
             connection.onServiceConnected(name, service.BackgroundRecorderBinder())
             assertNull(screen.coveredRangePreviewPage())
             assertClosed(pinned)

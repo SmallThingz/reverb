@@ -9,6 +9,7 @@ import android.content.Intent
 import android.widget.FrameLayout
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.Continuation
@@ -75,7 +76,7 @@ class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {
             assertFalse(parent.children.any { it === watcher })
             assertTrue(parent.isActive)
             assertNull(view.parent)
-            NativeLibraryRangeSlots.mount(slot, range.id, 0, 0, 200, 64)
+            RangeViewSlots.mount(slot, range.id, 0, 0, 200, 64)
             assertNull(view.parent)
             assertEquals(baseline, lifecycle.observerCount)
             awaitPreviewShutdown(player)
@@ -102,7 +103,7 @@ class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {
         }, knownRecordings = { listOf(row) }, refreshRecordings = { listOf(row) })
         fun detail() = field<NativeLibraryRange>(library, "range")
         fun mount(range: NativeLibraryRange) {
-            NativeLibraryRangeSlots.mount(hostView, range.id, 0, 0, 240, 64)
+            RangeViewSlots.mount(hostView, range.id, 0, 0, 240, 64)
             assertTrue(range.view.isAttachedToWindow)
         }
         fun awaitSamples(range: NativeLibraryRange): FloatArray {

@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.app.Application
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -46,7 +47,7 @@ abstract class HomeDurationFixture : HomeRecorderFixture() {
         stores += store
         callbacks.snapshotReply(ReverbService.TimelineSnapshot(store.RangeLease(store, emptyList(), 0, 1000L, seconds)))
         if (seconds.isFinite() && seconds > 0) {
-            NativeLibraryRangeSlots.mount(mount, content().id, 0, 0, 240, 96)
+            RangeViewSlots.mount(mount, content().id, 0, 0, 240, 96)
             assertEquals(1, mount.childCount)
         }
     }

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.time.Duration
 import org.junit.Assert.*
 import org.junit.Test
@@ -47,7 +48,7 @@ class InlinePlaybackVisibilityLifetimeTest : InlineLibraryPlaybackFixture() {
         assertNull(detail)
         assertNull(range.view.parent)
         val probe = FrameLayout(activity)
-        NativeLibraryRangeSlots.mount(probe, range.id, 0, 0, 100, 32)
+        RangeViewSlots.mount(probe, range.id, 0, 0, 100, 32)
         assertEquals(0, probe.childCount)
     }
 

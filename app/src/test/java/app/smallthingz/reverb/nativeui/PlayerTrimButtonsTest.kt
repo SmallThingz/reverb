@@ -20,6 +20,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.*
 import java.io.IOException
 import java.time.Duration
@@ -119,7 +120,7 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
             assertSame("current trim detail", range, detail)
             assertTrue(range.trimming)
             assertEquals(range.id, id)
-            assertSame("published waveform $id", range.view, NativeLibraryRangeSlots.published(id))
+            assertSame("published waveform $id", range.view, RangeViewSlots.published(id))
             assertSame("mounted waveform $id", range.view, view)
             assertSame(fields, view.parent)
             assertSame(fields.parent, content.parent)

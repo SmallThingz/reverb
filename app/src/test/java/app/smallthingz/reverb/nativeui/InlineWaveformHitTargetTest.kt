@@ -5,7 +5,7 @@ import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
-import app.smallthingz.reverb.NativeLibraryRangeSlots
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.NativeMotionEvents
 import org.junit.Assert.*
 import org.junit.Test
@@ -32,7 +32,7 @@ class InlineWaveformHitTargetTest : InlineLibraryPlaybackFixture() {
             val host = range.view.parent as FrameLayout
             host.addView(root)
             root.addView(player, FrameLayout.LayoutParams(left + clipEnd, height))
-            NativeLibraryRangeSlots.mount(player, range.id, left, 0, width, height)
+            RangeViewSlots.mount(player, range.id, left, 0, width, height)
             layout()
             assertTrue(range.view.isAttachedToWindow && range.view.isShown)
             assertEquals(width, range.view.width)

@@ -5,6 +5,7 @@ import android.media.AudioTrack
 import android.os.Looper
 import android.widget.FrameLayout
 import androidx.lifecycle.lifecycleScope
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -420,7 +421,7 @@ class RangeShuttleTransportTest : RangeShuttleHomeFixture() {
             owner = player
             val host = FrameLayout(activity)
             activity.setContentView(host)
-            NativeLibraryRangeSlots.mount(host, range.id, 0, 0, 240, 96)
+            RangeViewSlots.mount(host, range.id, 0, 0, 240, 96)
             range.restoreTrim(100, 900)
             awaitMainCondition { range.prepared }
             assertEquals(100, range.start)

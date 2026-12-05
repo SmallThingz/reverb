@@ -16,6 +16,7 @@ import android.view.View
 import android.widget.ScrollView
 import androidx.activity.BackEventCompat
 import androidx.lifecycle.Lifecycle
+import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import org.junit.Assert.*
@@ -636,7 +637,7 @@ class NativeActivityNotificationRangeTest {
         assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
         assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
         assertNull(home.coveredRangePreviewPage())
-        assertNull(NativeLibraryRangeSlots.published(slot))
+        assertNull(RangeViewSlots.published(slot))
         repeat(31) { advance(16) }
         advance(4)
         assertSameLibrary()
@@ -756,7 +757,7 @@ class NativeActivityNotificationRangeTest {
         assertNull(ReflectionHelpers.getField<Picture?>(motion, "home"))
         assertNull(ReflectionHelpers.getField<Any?>(renderer, "coveredHomeRange"))
         assertNull(home.coveredRangePreviewPage())
-        assertNull(NativeLibraryRangeSlots.published(slot))
+        assertNull(RangeViewSlots.published(slot))
         if (scenario == CoverCase.SETTLING) {
             assertEquals(1, completions)
         } else {
