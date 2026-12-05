@@ -235,6 +235,29 @@ class NativeSettingsDraftControlsTest {
         }
     }
 
+    @Test fun notificationWheelSettlesLastMoveEvenWhenUpReturnsToDownPosition() = openedSettings {
+        runOnDeviceMain {
+            val toggle = requireNotNull(control(R.string.feature_notification_save)) as CheckedTextView
+            if (!toggle.isChecked) assertTrue(toggle.performClick())
+        }
+        reveal("quick.duration")
+        runOnDeviceMain {
+            val wheel = mountedWheel("quick.duration")
+            if (wheel.seconds() != 10) assertTrue(wheel.setProgress(10f))
+            assertEquals(10, wheel.seconds())
+            val column = wheel.getChildAt(2)
+            val y = column.height * .85f
+            val moved = y - 56f * column.resources.displayMetrics.density
+            assertTrue(moved >= 0f)
+            val down = SystemClock.uptimeMillis()
+            assertTrue(touch(column, MotionEvent.ACTION_DOWN, down, 0, y))
+            assertTrue(touch(column, MotionEvent.ACTION_MOVE, down, 8, moved))
+            // Settings settles the last MOVE. Home resamples UP and would return to 10.
+            assertTrue(touch(column, MotionEvent.ACTION_UP, down, 16, y))
+        }
+        await("Last moved seconds value admitted on release") { mountedWheel("quick.duration").seconds() == 11 }
+    }
+
     @Test fun tileWheelUsesRepresentableStepsAndRetiresOldBufferAndOpening() = openedSettings {
         await("Create tile with available capacity") { control(R.string.tiles_ui_create)?.isEnabled == true }
         runOnDeviceMain { assertTrue(requireNotNull(control(R.string.tiles_ui_create)).performClick()) }

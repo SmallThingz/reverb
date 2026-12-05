@@ -2131,7 +2131,9 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt'))
+        controls.extend(str(dial / kt) for kt in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
+                                                    'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'NativeLibraryScreen.kt',
                                                        'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',
@@ -2331,6 +2333,20 @@ class PackageBoundaryTest(unittest.TestCase):
                 check(block.replace(field, wrong))
         with self.assertRaisesRegex(ValueError, 'immutable window field clearance'):
             check(block.replace(field, '').replace('  Instance fields', '  Static fields -\n' + field + '  Instance fields'))
+
+    def test_duration_wheel_selection(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        gate.check_duration_sources(inputs, root)
+        bounds, = (p for p in inputs if p.name == 'NativeHomeDurationBounds.kt')
+        for leaf in ('NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'):
+            owner, = (p for p in inputs if p.name == leaf)
+            for wrong in (inputs - {owner}, inputs | {bounds.with_name(leaf)}):
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed supplier duration'):
+                    gate.check_duration_sources(wrong, root)
+        with self.assertRaisesRegex(ValueError, 'missing selected duration bounds or adapter'):
+            gate.check_duration_sources(inputs - {bounds}, root)
 
     def test_missing_clearance_dial_compiler_input(self):
         owner = self.receipts()

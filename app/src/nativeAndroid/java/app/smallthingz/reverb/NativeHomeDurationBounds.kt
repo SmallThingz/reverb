@@ -4,18 +4,6 @@ import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
 
-/** The published bounds change with the endpoint. The begin callback belongs to one draft. */
-internal data class NativeHomeDurationModel(
-    val seconds: Double,
-    val maximum: Double,
-    val begin: () -> NativeHomeDurationEdit?,
-)
-
-/** Null ends a cancelled edit. Home checks the edit identity again at settlement. */
-internal fun interface NativeHomeDurationEdit {
-    fun finish(seconds: Double?)
-}
-
 internal class NativeHomeDurationBounds(
     val available: Double, val start: Float, val end: Float, val editingEnd: Boolean, cap: Double,
 ) {

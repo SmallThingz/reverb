@@ -753,6 +753,17 @@ def check_configured_ports(window):
             'wrong clearance measurement host')
 
 
+def check_duration_sources(inputs, root):
+    supplier = root / SUPPLIER_ROOT / 'kotlin' / SUPPLIER[1:-1]
+    app = root / 'app/src/nativeAndroid/java' / APP[1:-1]
+    names = ('NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt')
+    require({p for p in inputs if p.name in names} == {supplier / n for n in names},
+            'missing or shadowed supplier duration wheel/model')
+    require({app / n for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt', 'NativeReverbWindow.kt',
+                               'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt')} <= inputs,
+            'missing selected duration bounds or adapter')
+
+
 def check_control_sources(inputs):
     for owner, (kt, rs) in CONTROL_SOURCES.items():
         paths = [path for path in inputs if path.name == kt]
@@ -939,6 +950,8 @@ def check_sources(receipts, variant='release', contract='current'):
                 style = window.with_name('NativeCaptureControlStyle.kt')
                 require(style in inputs, 'missing selected capture control packet producer')
                 app_src = next(parent for parent in window.parents if parent.name == 'nativeAndroid').parent
+                if contract == 'current':
+                    check_duration_sources(inputs, app_src.parents[1])
                 rust_src = (app_src.parents[1] / RENDERER_SRC if contract == 'current'
                             else app_src / 'main/rust/reverb-ui/src')
                 renderer = (rust_src / 'window.rs').read_text()
