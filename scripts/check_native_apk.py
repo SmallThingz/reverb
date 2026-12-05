@@ -225,7 +225,39 @@ FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
 HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
 PRIVATE_NATIVES = {(ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
+PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
+GLYPH = SUPPLIER + 'NativeHomeGlyphDrawable;'
+IDS = SUPPLIER + 'HomeProjectionIds;'
+READOUT = PROJECTION[:-1] + '$Readout;'
+GLYPH_CTOR = '([Landroid/graphics/drawable/Drawable;FI)V'
+CAMERA = 'Landroid/graphics/Camera;'
+PROJECTION_EXPORTS = {
+    IDS: {'byteSize': '()I', 'resolve': '(' + BUFFER + ')Z'},
+    GLYPH: {'configure': '(' + BUFFER + CAMERA + 'FI)V', 'drawNative': '(' + BUFFER + CANVAS + ')V'},
+    PROJECTION: {'bindNative': '(' + BUFFER + 'Landroid/view/ViewGroup;' + STRING + 'FF' + 'Ljava/lang/Class;' * 5 + ')V',
+                 'poseNative': '(' + BUFFER + 'ZFF)V', 'unbindNative': '(' + BUFFER + ')V'},
+}
+PRIVATE_NATIVES.update((owner, name) for owner, methods in PROJECTION_EXPORTS.items() for name in methods)
+# Names resolved by GetFieldID/GetMethodID, not by managed callers.
+PROJECTION_FIELDS = {
+    READOUT: {'view': VIEW, 'alpha': 'F', 'distance': 'F'},
+    GLYPH: {'camera': CAMERA, 'angle': 'F', 'scale': 'F', 'visibleFace': 'Z'},
+    PROJECTION: {'hasPose': 'Z', 'renderedOne': 'Z', 'displayedOne': 'Z', 'degrees': 'F', 'depth': 'F',
+                 'readouts': 'Ljava/util/ArrayList;', 'glyphs': 'Ljava/util/ArrayList;'},
+}
+PROJECTION_CALLS = {
+    (IDS, 'get', '()' + BUFFER): [('static', SUPPLIER + 'ReverbNativeLibraries;', 'loadCore', '()V'),
+        ('static', IDS, 'byteSize', '()I'), ('static', IDS, 'resolve', '(' + BUFFER + ')Z')],
+    (GLYPH, '<init>', GLYPH_CTOR): [('static', IDS, 'get', '()' + BUFFER),
+        ('static', GLYPH, 'configure', PROJECTION_EXPORTS[GLYPH]['configure'])],
+    (GLYPH, 'draw', '(' + CANVAS + ')V'): [('direct', GLYPH, 'drawNative', PROJECTION_EXPORTS[GLYPH]['drawNative'])],
+    (GLYPH, 'drawLayers', '(' + CANVAS + ')V'): [('super', 'Landroid/graphics/drawable/LayerDrawable;', 'draw', '(' + CANVAS + ')V')],
+    (PROJECTION, '<init>', '()V'): [('static', IDS, 'get', '()' + BUFFER)],
+    **{(PROJECTION, name, sig): [('direct', PROJECTION, name+'Native', PROJECTION_EXPORTS[PROJECTION][name+'Native'])]
+       for name, sig in [('bind', '(Landroid/view/ViewGroup;' + STRING + 'FF)V'), ('pose', '(ZFF)V'), ('unbind', '()V')]},
+}
 FILE_EXPORTS = {
+    **PROJECTION_EXPORTS,
     HOME_BUFFER: {'bufferAddress': '(Ljava/nio/ByteBuffer;)J', 'change': '(JIIFJ)J', 'drag': '(JFF)J'},
     FEEDBACK_TIMEOUT: {'recommend': '(Landroid/view/accessibility/AccessibilityManager;IJZZZ)J'},
     HOME_RANGE: {'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
@@ -263,15 +295,15 @@ DETAIL_REVEAL = SUPPLIER + 'DetailRevealGeometry;'
 CURRENT_EXPORTS[DETAIL_REVEAL] = {'library': '(IIIIZZIIII)I', 'creation': '(IIII)I'}
 CURRENT_EXPORTS.update(FILE_EXPORTS)
 SUPPLIER_OWNERS = set(MIGRATED.values()) | FILE_EXPORTS.keys() | {DETAIL_REVEAL}
-SUPPLIER_STATIC = SUPPLIER_OWNERS - {HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
+SUPPLIER_STATIC = SUPPLIER_OWNERS - {GLYPH, PROJECTION, HOME_BUFFER, ROUTE_STACK, MIGRATED[RANGE], MIGRATED[APP + 'NativeLibraryRaster;']}
 DEX_OWNERS.update(CURRENT_EXPORTS)
 DEX_OWNERS.update(CURRENT_MANAGED)
-DEX_OWNERS.add(REFRESH_VIEWPORT)
+DEX_OWNERS.update((REFRESH_VIEWPORT, READOUT))
 CALL_OWNERS = {MIGRATED[old] for old in (FINE_SEEK, *CONTROL_SOURCES)} | {HOME_RANGE, DETAIL_REVEAL}
 
 
 def supplier_static(owner, name):
-    return owner in SUPPLIER_STATIC or (owner, name) == (HOME_BUFFER, 'bufferAddress')
+    return owner in SUPPLIER_STATIC or (owner, name) in {(HOME_BUFFER, 'bufferAddress'), (GLYPH, 'configure')}
 
 
 def contract_tables(contract):
@@ -497,13 +529,16 @@ def check_window_owner(source):
 def check_supplier_source(source, owner):
     source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
     name = owner[1:-1].rsplit('/', 1)[1]
-    require(declared_package(source) == SUPPLIER[1:-1].replace('/', '.') and
-            re.search(r'\bpublic\s+final\s+class\s+' + name + r'\b', source), f'wrong supplier class {owner}')
+    decl = re.search(r'\b(?:(public|private|protected)\s+)?final\s+class\s+' + name + r'\b', source)
+    require(declared_package(source) == SUPPLIER[1:-1].replace('/', '.') and decl and
+            decl[1] == (None if owner == IDS else 'public'), f'wrong supplier class {owner}')
     imports = {path.rsplit('.', 1)[1]: path.replace('.', '/') for path in
                re.findall(r'\bimport\s+([\w.]+);', source)}
     primitives = dict(zip('byte int long float double boolean void'.split(), 'BIJFDZV'))
 
     def descriptor(t):
+        if owner == PROJECTION and t == 'Class<?>':
+            return 'Ljava/lang/Class;'
         t = re.sub(r'<[\w.]+>', '', t)  # Erased collection element type.
         if t.endswith('[]'):
             return '[' + descriptor(t[:-2])
@@ -554,6 +589,12 @@ def check_sources(receipts, variant='release', contract='current'):
                     require(viewport in inputs, 'missing selected NativeLibraryRefreshViewport.kt')
                     check_refresh_source(viewport.read_text())
                     check_window_owner(window_source)
+                    check_projection_lookups(app_src.parents[1])
+                    icons = window.with_name('ReverbToolbarIcons.kt')
+                    require(icons in inputs, 'missing selected projection toolbar caller')
+                    for caller, owner in ((window_source, PROJECTION), (icons.read_text(), GLYPH)):
+                        require(re.search(r'^import\s+' + re.escape(owner[1:-1].replace('/', '.')) + r'\s*$', caller, re.M),
+                                f'missing projection supplier binding {owner}')
                     check_route_lookups((app_src.parents[1] / SUPPLIER_ROOT / 'route_policy.c').read_text())
                     require(window.parent / 'nativeui/NativeSettingsStorage.kt' in inputs, 'missing selected NativeSettingsStorage')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
@@ -677,11 +718,60 @@ def check_refresh_draw(classes):
             'missing or wrong direct LibraryRefreshJni.draw call in NativeLibraryRefreshViewport.draw(Canvas)')
 
 
+def check_projection_lookups(root):
+    source = (root / SUPPLIER_ROOT / 'cpp/home_projection.cpp').read_text()
+    source = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source)
+    found = {}
+    for part in re.split(r'\bCLASS\(', source)[1:]:
+        owner = re.match(r'PKG\s*"([^"]+)"\)', part)
+        if owner:
+            fields = dict(re.findall(r'FIELD\(\w+,\s*"([^"]+)",\s*"([^"]+)"\)', part))
+            methods = dict(re.findall(r'METHOD\(\w+,\s*"([^"]+)",\s*"([^"]+)"\)', part))
+            found[SUPPLIER + owner[1] + ';'] = fields, methods
+    targets = {GLYPH: {'drawLayers': '(' + CANVAS + ')V'}, PROJECTION: {}, READOUT: {'<init>': '(' + VIEW + ')V'}}
+    require(found == {o: (fields, targets[o]) for o, fields in PROJECTION_FIELDS.items()},
+            'wrong projection supplier JNI lookups')
+    rules = (root / 'native-components/platform/android/consumer-rules.pro').read_text()
+    rules = re.sub(r'#[^\n]*', '', rules)
+    for owner in targets:
+        require(re.search(r'^\s*-keep\s+class\s+' + re.escape(owner[1:-1].replace('/', '.')) +
+                          r'\s*\{\s*\*;\s*\}', rules, re.M), f'unkept projection JNI target {owner}')
+
+
+def check_projection(classes, external):
+    for owner in PROJECTION_EXPORTS:
+        body = classes.get(owner, '')
+        flags = re.search(r"^  Access flags\s*:\s*0x[0-9a-fA-F]+ \(([^)]*)\)", body, re.M)
+        require(flags and 'FINAL' in flags[1].split() and
+                (set(flags[1].split()) & {'PUBLIC','PRIVATE','PROTECTED'}) == (set() if owner == IDS else {'PUBLIC'}),
+                f'wrong projection owner access {owner}')
+        require(not method_code(body, owner, '<clinit>', '()V') and
+                not re.search(r"name\s*: '<clinit>'", body), f'unexpected projection class initializer {owner}')
+    for (owner, method, sig), calls in PROJECTION_CALLS.items():
+        code = method_code(classes[owner], owner, method, sig)
+        cursor = 0
+        for opcode, target, name, desc in calls:
+            hit = re.search(r'\|[0-9a-f]+: invoke-' + opcode + r'(?:/range)? [^\n]+, ' +
+                            re.escape(target + '.' + name + ':' + desc) + r'(?=\s|$)', code[cursor:])
+            require(hit, f'missing projection binding {owner}.{method} -> {target}.{name}')
+            cursor += hit.end()
+    for owner, fields in PROJECTION_FIELDS.items():
+        body = classes.get(owner, '')
+        section = re.search(r'^  Instance fields\s*-\s*\n(.*?)(?=^  \S|\Z)', body, re.M | re.S)
+        for name, sig in fields.items():
+            require(section and re.search(r"name\s*: '" + name + r"'\s+type\s*: '" + re.escape(sig) + "'", section[1]),
+                    f'missing projection field {owner}.{name}:{sig}')
+    require(method_code(classes[READOUT], READOUT, '<init>', '(' + VIEW + ')V'), 'missing projection readout constructor')
+    require(external == {(PROJECTION, '<init>'), (PROJECTION, 'bind'), (PROJECTION, 'pose'), (PROJECTION, 'unbind'),
+                         (GLYPH, '<init>')}, 'missing projection app caller')
+
+
 def check_dex(blocks, contract='current'):
     exported, managed = contract_tables(contract)
     classes = {}
     window_calls = set()
     control_calls = set()
+    projection_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
     retired = {owner: EXPORTED[owner] for owner in (FINE_SEEK, *CONTROL_SOURCES)}
     retired[LEGACY_RANGE_SLOTS] = {'mount'}
@@ -715,6 +805,15 @@ def check_dex(blocks, contract='current'):
                         f'incompatible {name} invocation in {descriptor}: {opcode} {sig}')
             window_calls.add((owner, name, sig))
         for opcode, owner, name, sig in control_call.findall(body):
+            if contract == 'current' and descriptor.startswith(APP) and owner in (PROJECTION, GLYPH):
+                target = APP + 'ReverbToolbarIcons;' if owner == GLYPH else WINDOW
+                if name in ('<init>', 'bind', 'pose', 'unbind'):
+                    expected = {'<init>': GLYPH_CTOR if owner == GLYPH else '()V',
+                                'bind': '(Landroid/view/ViewGroup;' + STRING + 'FF)V', 'pose': '(ZFF)V', 'unbind': '()V'}
+                    require((descriptor == target or (name == 'pose' and descriptor == WINDOW[:-1] + '$bufferPose$1;')) and
+                            sig == expected[name] and opcode == ('direct' if name == '<init>' else 'virtual'),
+                            f'wrong projection app caller {descriptor} -> {owner}.{name}')
+                    projection_calls.add((owner, name))
             if contract == 'current' and owner in retired:
                 require(name not in retired[owner], f'obsolete control invocation of {owner}.{name} in {descriptor}')
                 continue
@@ -767,6 +866,7 @@ def check_dex(blocks, contract='current'):
                         and (owner not in (BINDER, RANGE_VIEW_SLOTS) or 'PUBLIC' in flags), f'{owner} missing or incompatible method {name}{sig}')
 
     if contract == 'current':
+        check_projection(classes, projection_calls)
         initializer = method_code(classes[HOME_RANGE], HOME_RANGE, '<clinit>', '()V')
         require(re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? \{\}, '
                           + re.escape(SUPPLIER + 'ReverbNativeLibraries;.loadCore:()V') + r'(?=\s|$)', initializer),
@@ -861,6 +961,11 @@ def check_library(path, abi, ui=None, contract='current', *, report=None):
             symbol = 'Java_' + owner[1:-1].replace('/', '_') + '_' + name
             require(symbol in defined, f'{abi}: missing JNI export {symbol}')
     if contract == 'current' and library == MOVE_LIB:
+        projection_literals = {'drawLayers', '(' + CANVAS + ')V', '<init>', '(' + VIEW + ')V'}
+        for owner, fields in PROJECTION_FIELDS.items():
+            projection_literals.update((owner[1:-1], *fields, *fields.values()))
+        for literal in projection_literals:
+            require(literal.encode() + b'\0' in data, f'{abi}: missing projection JNI lookup {literal}')
         for literal in ROUTE_FIELDS.keys() | set(ROUTE_FIELDS.values()):
             require(literal.encode() + b'\0' in data, f'{abi}: missing route field lookup {literal}')
         for literal in (BINDER[1:-1], 'bind', CURRENT_MANAGED[BINDER]['bind'], 'java/lang/Integer', 'valueOf', '(I)' + INTEGER):

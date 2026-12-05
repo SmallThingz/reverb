@@ -70,6 +70,22 @@ def managed(owner):
                    else 'PUBLIC ABSTRACT' if owner == gate.BINDER else 'PUBLIC') for name, sig in gate.CURRENT_MANAGED.get(owner, {}).items())
 
 
+def projection_fixture(owner):
+    flags = 'FINAL' if owner == gate.IDS else 'PUBLIC FINAL'
+    body = f'  Access flags      : 0x0010 ({flags})\n  Instance fields   -\n'
+    for name, sig in gate.PROJECTION_FIELDS.get(owner, {}).items():
+        body += method(name, sig, 'FINAL')
+    body += '  Direct methods    -\n'
+    if owner == gate.READOUT:
+        body += callback(owner, '<init>').replace('()V', '('+gate.VIEW+')V') + '000001: |0000: return-void\n'
+    for (c, m, sig), calls in gate.PROJECTION_CALLS.items():
+        if c == owner:
+            body += callback(c, m).replace('()V', sig)
+            for op, t, n, desc in calls:
+                body += call(t, n, desc).replace('invoke-direct', 'invoke-'+op)
+    return body
+
+
 def other_classes():
     signature = '(' + gate.CANVAS + ')V'
     viewport = method('draw', signature, 'PUBLIC') + callback(gate.REFRESH_VIEWPORT, 'draw').replace('()V', signature)
@@ -84,6 +100,7 @@ def other_classes():
         dex_class(HOME_CALLER, ''.join(call(HOME_RANGE, n, s).replace('invoke-direct', 'invoke-static/range')
                                        for n, s in HOME_ABI.items())),
     ))
+    blocks.append(dex_class(gate.READOUT, projection_fixture(gate.READOUT)))
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
                                  'PRIVATE NATIVE' if (owner, name) in gate.PRIVATE_NATIVES else
@@ -92,6 +109,10 @@ def other_classes():
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.APP + 'ReverbToolbarIcons;':
+            natives += call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
+        if owner in gate.PROJECTION_EXPORTS:
+            natives = projection_fixture(owner) + natives
         if owner == gate.TYPOGRAPHY:
             natives += callback(owner, 'measureTimestamp') + call(gate.TIMESTAMP, 'measure',
                 gate.CURRENT_EXPORTS[gate.TIMESTAMP]['measure']).replace('invoke-direct', 'invoke-static/range')
@@ -124,7 +145,9 @@ def other_classes():
 
 def window():
     return dex_class(gate.WINDOW, ''.join(call(gate.RENDERER, name, sig).replace('invoke-direct', 'invoke-static')
-                                          for name, sig in gate.CURRENT_METHODS.items()) + managed(gate.WINDOW))
+                                          for name, sig in gate.CURRENT_METHODS.items()) + managed(gate.WINDOW)
+        + call(gate.PROJECTION, '<init>', '()V') + ''.join(call(gate.PROJECTION, n, sig).replace('invoke-direct', 'invoke-virtual')
+            for n, sig in [('bind', '(Landroid/view/ViewGroup;' + gate.STRING + 'FF)V'), ('pose', '(ZFF)V'), ('unbind', '()V')] ))
 
 
 def listener():
@@ -261,13 +284,49 @@ class DexBoundaryTest(unittest.TestCase):
         for owner in gate.SUPPLIER_OWNERS:
             source = (java / (owner[1:-1] + '.java')).read_text()
             gate.check_supplier_source(source, owner)
-            static = 'static ' if owner in gate.SUPPLIER_STATIC else ''
-            access, other = ('private ', 'public ') if owner in (gate.ROUTE_STACK, gate.FEEDBACK_TIMEOUT, gate.HOME_BUFFER) else ('public ', 'private ')
+            declaration = re.search(r'\b(public|private)\s+(static\s+)?native\s+', source)
+            access = declaration[1] + ' '
+            other = 'private ' if access == 'public ' else 'public '
+            static = declaration[2] or ''
             for wrong in (source.replace(access + static + 'native', other + static + 'native', 1),
                           source.replace(access + static + 'native', access + ('' if static else 'static ') + 'native', 1),
                           source.replace(access + static + 'native ', access + static, 1)):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     gate.check_supplier_source(wrong, owner)
+
+    def test_projection_contract_is_current_only(self):
+        for owner in gate.PROJECTION_EXPORTS:
+            self.assertIn(owner, gate.library_owners(gate.MOVE_LIB, 'current'))
+            self.assertNotIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+            for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+                self.assertNotIn(owner, gate.contract_tables(profile)[0])
+        root = Path(gate.__file__).resolve().parents[1]
+        ids = (root / gate.SUPPLIER_ROOT / 'java' / (gate.IDS[1:-1] + '.java')).read_text()
+        with self.assertRaisesRegex(ValueError, 'wrong supplier class'):
+            gate.check_supplier_source(ids.replace('final class HomeProjectionIds', 'public final class HomeProjectionIds'), gate.IDS)
+        with self.assertRaisesRegex(ValueError, 'incompatible Java native declarations'):
+            gate.check_supplier_source(ids.replace('boolean resolve', 'void resolve'), gate.IDS)
+
+    def test_projection_bindings_are_owner_and_method_local(self):
+        good = dict(fixture_blocks(listener()))
+        for (owner, method_name, sig), calls in gate.PROJECTION_CALLS.items():
+            for _, target, name, desc in calls:
+                ref = target + '.' + name + ':' + desc
+                bad = good[owner].replace(ref, ref.replace('.'+name+':', '.wrong:'))
+                self.assertNotEqual(bad, good[owner])
+                with self.subTest(owner=owner, method=method_name, ref=ref), self.assertRaises(ValueError):
+                    gate.check_dex((good | {owner: bad}).items())
+        for owner in gate.PROJECTION_EXPORTS:
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, 'initializer'):
+                gate.check_dex((good | {owner: good[owner] + method('<clinit>', '()V', 'STATIC')}).items())
+        for owner, fields in gate.PROJECTION_FIELDS.items():
+            for name in fields:
+                with self.subTest(field=name), self.assertRaisesRegex(ValueError, 'projection field'):
+                    gate.check_dex((good | {owner: good[owner].replace("name : '"+name+"'", "name : 'wrong'")}).items())
+        glyph = call(gate.GLYPH, '<init>', gate.GLYPH_CTOR)
+        toolbar = gate.APP + 'ReverbToolbarIcons;'
+        with self.assertRaisesRegex(ValueError, 'projection app caller'):
+            gate.check_dex((good | {toolbar: good[toolbar].replace(glyph, ''), gate.ACTIVITY: good[gate.ACTIVITY]+glyph}).items())
 
     def test_both_reveal_paths_must_reach_native_geometry(self):
         owner = 'Lfixture/RevealCaller;'
@@ -467,6 +526,10 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
+        src = src.replace('class NativeReverbWindow {', 'class NativeReverbWindow { '
+            + pkg + 'NativeHomeBufferProjection projection = new ' + pkg + 'NativeHomeBufferProjection(); '
+            + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
+        src = src.replace('class ReverbToolbarIcons {', 'class ReverbToolbarIcons { Object glyph() { return new ' + pkg + 'NativeHomeGlyphDrawable(null,1f,160); } ')
         sources['App.java'] = src
         sources['HomeRangeCaller.java'] = HOME_CALLER_JAVA
         sources.pop('NativeMeasuredBlob.java')
@@ -496,6 +559,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         defaults = {'I': '0', 'J': '0L', 'F': '0f', 'D': '0d', 'Z': 'false'}
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
+            if owner in gate.PROJECTION_EXPORTS:
+                continue  # Private entries are exercised by the production Java wrappers.
             if owner == gate.HOME_BUFFER:
                 calls.append(f'{target} motion = {target}.create(0); {target}.dragStarted(motion); {target}.dragged(motion,1f,2f);')
                 continue
@@ -559,6 +624,17 @@ def dump_fixture_classes(directory, android, d8_classpath=()):
 
 @unittest.skipUnless(os.getenv('D8') and os.getenv('ANDROID_JAR'), 'set D8 and ANDROID_JAR for SDK fixtures')
 class CompiledDexBoundaryTest(unittest.TestCase):
+    def test_compiled_projection_owners(self):
+        java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
+        android = os.environ['ANDROID_JAR']
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-classpath', android, '-d', directory,
+                            *(java / (o[1:-1] + '.java') for o in (*gate.PROJECTION_EXPORTS, HOME_LOADER))], check=True)
+            real = dump_fixture_classes(directory, android)
+        self.assertEqual(set(real), {*gate.PROJECTION_EXPORTS, gate.READOUT, HOME_LOADER})
+        gate.check_dex((dict(fixture_blocks(listener())) | real).items())
+
     def test_compiled_range_view_slots(self):
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         production = java / (gate.RANGE_VIEW_SLOTS[1:-1] + '.java')
@@ -704,9 +780,10 @@ class NativeFineSeekPuck {
             invocations = set(re.findall(r'\|[0-9a-f]+: invoke-(static|virtual|direct)(?:/range)? [^\n]+, (L[^;]+;)\.([^:]+):(\S+)',
                                          '\n'.join(good.values())))
             for owner in gate.SUPPLIER_OWNERS:
-                opcode = 'static' if owner in gate.SUPPLIER_STATIC else 'virtual'
                 for name, sig in gate.CURRENT_EXPORTS[owner].items():
-                    self.assertIn(('direct' if (owner, name) == (gate.ROUTE_STACK, 'restore') else opcode, owner, name, sig), invocations)
+                    opcode = ('static' if gate.supplier_static(owner, name) else
+                              'direct' if (owner, name) in gate.PRIVATE_NATIVES else 'virtual')
+                    self.assertIn((opcode, owner, name, sig), invocations)
             for owner in gate.MIGRATED:
                 self.assertNotRegex(good.get(owner, ''), r'access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b')
             with self.assertRaisesRegex(ValueError, 'obsolete native DEX provider'):
@@ -1362,7 +1439,7 @@ class PackageBoundaryTest(unittest.TestCase):
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
-        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
+        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'ReverbToolbarIcons.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
                                                        'NativeSettingsSelectorSlots.kt', 'nativeui/NativeSettingsStorage.kt')]
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         for suffix, paths in [('Kotlin', [str(owner), *controls, *settings]),

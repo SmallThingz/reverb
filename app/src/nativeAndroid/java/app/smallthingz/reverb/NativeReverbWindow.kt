@@ -5,6 +5,7 @@ import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.nativecomponents.reverb.ReverbNativeLibraries
 
 import app.smallthingz.nativecomponents.reverb.RendererBridge
+import app.smallthingz.nativecomponents.reverb.NativeHomeBufferProjection
 import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.os.Bundle
@@ -213,7 +214,9 @@ internal class NativeReverbWindow(
     private var packetNeedsEncoding = false
     private var durationDraft: String? = null
     private val bufferProjection = NativeHomeBufferProjection()
-    private val bufferPose = bufferProjection::pose
+    private val bufferPose: (ReverbService.BufferSlot, Float, Float) -> Unit = { slot, angle, scale ->
+        bufferProjection.pose(slot == ReverbService.BufferSlot.ONE_SHOT, angle, scale)
+    }
 
     internal fun mountedHomeRange(): Pair<String, NativeLibraryRangeView>? {
         checkMain()

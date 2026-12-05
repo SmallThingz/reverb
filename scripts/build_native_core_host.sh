@@ -21,7 +21,8 @@ units=(cpp/no_replace_file_move.c cpp/shuttle_pcm.c route_policy.c capture_batch
 sources=("$java/ReverbNativeLibraries.java")
 classes+=(FeedbackTimeout HomeBufferMotion)
 units+=(cpp/feedback_timeout.cpp cpp/home_buffer_motion.cpp)
-for cls in "${classes[@]}"; do sources+=("$java/$cls.java"); done
+projection=(HomeProjectionIds NativeHomeBufferProjection NativeHomeGlyphDrawable)
+for cls in "${classes[@]}" "${projection[@]}"; do sources+=("$java/$cls.java"); done
 : "${ANDROID_JAR:?set ANDROID_JAR to the compile SDK platform android.jar}"
 [[ -r $ANDROID_JAR ]] || { echo "cannot read Android platform jar: $ANDROID_JAR" >&2; exit 1; }
 "$JAVA_HOME/bin/javac" -classpath "$ANDROID_JAR" -proc:none -h "$tmp" -d "$tmp" "${sources[@]}"
@@ -39,6 +40,9 @@ for i in "${!units[@]}"; do
 done
 "${CXX:-c++}" -std=c++17 "${flags[@]}" -include "$tmp/app_smallthingz_nativecomponents_reverb_ShuttlePcmJni.h" \
     -c "$src/cpp/shuttle_phase.cpp" -o "$tmp/shuttle_phase.o"
+headers=()
+for cls in "${projection[@]}"; do headers+=(-include "$tmp/app_smallthingz_nativecomponents_reverb_${cls}.h"); done
+"${CXX:-c++}" -std=c++17 "${flags[@]}" "${headers[@]}" -c "$src/cpp/home_projection.cpp" -o "$tmp/home_projection.o"
 lib=libreverb_file_move.so
 "${CXX:-c++}" -shared -Wl,-z,defs "-Wl,-soname,$lib" "$tmp"/*.o -lm -o "$tmp/$lib"
 awk '/^JNIEXPORT / {print $4}' "$tmp"/*.h | sort > "$tmp/expected"
