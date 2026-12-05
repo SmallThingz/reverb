@@ -129,15 +129,20 @@ def refresh_fixture(owner):
 def wheel_fixture():
     owner = gate.DURATION_WHEEL
     sig = '(' + gate.CANVAS + ')V'
-    bridge = gate.MIGRATED[owner]
-    return dex_class(owner, method('onDraw', sig, 'PROTECTED') +
-                     callback(owner, 'onDraw').replace(':()V', ':' + sig) +
-                     call(bridge, 'draw', gate.CURRENT_EXPORTS[bridge]['draw']).replace('invoke-direct', 'invoke-static/range'),
-                     gate.WHEEL_PARENT)
+    return dex_class(owner, refresh_method(owner, 'onDraw', sig, 'PROTECTED',
+                     [('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)]), gate.WHEEL_PARENT)
+
+
+def wheel_replay_fixture():
+    replay = gate.WHEEL_REPLAY
+    return dex_class(replay, refresh_method(replay, 'draw', gate.WHEEL_DRAW, 'PUBLIC', [
+        ('static/range', gate.WHEEL_BRIDGE, 'access$000', gate.WHEEL_PROJECT),
+        ('virtual/range', gate.CANVAS, 'drawLine', '(FFFF' + gate.PAINT + ')V'),
+        ('virtual/range', gate.CANVAS, 'drawText', '(' + gate.STRING + 'FF' + gate.PAINT + ')V')]))
 
 
 def other_classes():
-    blocks = [dex_class(gate.REFRESH_VIEWPORT), wheel_fixture()]
+    blocks = [dex_class(gate.REFRESH_VIEWPORT), wheel_fixture(), wheel_replay_fixture()]
     blocks.extend(dex_class(leaf, refresh_fixture(leaf), gate.VIEW) for leaf in REFRESH_LEAVES)
     load_core = '000000: 7100 0000 0000 |0000: invoke-static {}, ' + HOME_LOADER + '.loadCore:()V\n'
     blocks.extend((
@@ -168,6 +173,11 @@ def other_classes():
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.WHEEL_BRIDGE:
+            natives += refresh_method(owner, 'access$000', gate.WHEEL_PROJECT, 'STATIC SYNTHETIC', [
+                ('static/range', owner, 'project', gate.WHEEL_PROJECT)])
+            natives += refresh_method(owner, 'draw', gate.WHEEL_DRAW, 'PUBLIC STATIC', [
+                ('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)])
         if owner == gate.BRAND_PLATE:
             fields = ''.join(method(n, sig, 'PRIVATE') for n, sig in gate.BRAND_FIELDS.items())
             natives = '  Instance fields   -\n' + fields + '  Direct methods    -\n' + natives
@@ -198,7 +208,7 @@ def other_classes():
                       '000000: 1a00 0000 |0000: const-string v0, "smallthingz_ui_jni"\n'
                       '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
                       '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
-        blocks.append(dex_class(owner, interface + natives + managed(owner) + loader, parent))
+        blocks.append(dex_class(owner, interface + natives + ('' if owner == gate.WHEEL_BRIDGE else managed(owner)) + loader, parent))
     for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'NativeSettingsClearanceDial'),
                           (gate.COMPRESSION_SLIDER, 'NativeCompressionSlider')):
         owner = gate.MIGRATED[owner]
@@ -267,9 +277,10 @@ class DexBoundaryTest(unittest.TestCase):
         owner = gate.DURATION_WHEEL
         bridge = gate.MIGRATED[owner]
         wheel = good[owner]
-        wrong = wheel.replace(bridge + '.draw:', 'Ldecoy;.draw:')
+        replay = gate.WHEEL_REPLAY
+        wrong = wheel.replace(replay + '.draw:', 'Ldecoy;.draw:')
         for bad in (wrong, wheel.replace('.onDraw:', '.helper:'), wheel.replace('PROTECTED', 'STATIC'),
-                    wheel.replace(gate.WHEEL_PARENT, 'Ljava/lang/Object;'), wheel.replace('invoke-static', 'invoke-virtual'),
+                    wheel.replace(gate.WHEEL_PARENT, 'Ljava/lang/Object;'), wheel.replace('invoke-virtual', 'invoke-static'),
                     wheel.replace('(Landroid/graphics/Canvas;)V', '()V')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 gate.check_dex((good | {owner: bad}).items())
@@ -282,6 +293,28 @@ class DexBoundaryTest(unittest.TestCase):
         renamed = wheel_fixture().replace(owner, 'La/b;').replace(owner[1:-1].replace('/', '.'), 'a.b')
         del good[owner]
         gate.check_dex((good | dict(gate.class_blocks(io.StringIO(renamed.replace('PROTECTED', 'PUBLIC'))))).items())
+
+    def test_wheel_packet_has_one_private_projection_and_real_replay(self):
+        good = dict(fixture_blocks(listener()))
+        b, r = gate.WHEEL_BRIDGE, gate.WHEEL_REPLAY
+        replay, outer = good[r], good[b]
+        for before, after in [('access$000:', 'fake:'), ('invoke-static/range', 'invoke-virtual/range'),
+                              (gate.CANVAS + '.drawLine', 'Lother;.drawLine'), ('.drawText:', '.noText:'),
+                              (gate.WHEEL_PROJECT, '()I')]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                gate.check_dex((good | {r: replay.replace(before, after)}).items())
+        for before, after in [(b + '.project:', b + '.other:'), ('STATIC SYNTHETIC', 'STATIC'),
+                              (r + '.draw:', b + '.draw:'), ('PRIVATE STATIC NATIVE', 'PUBLIC STATIC NATIVE')]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                gate.check_dex((good | {b: outer.replace(before, after)}).items())
+        for name, sig in [('draw', gate.WHEEL_DRAW), ('project', '(I)I')]:
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                gate.check_dex((good | {b: outer + method(name, sig, 'PUBLIC STATIC NATIVE')}).items())
+        # A correct invocation in an unrelated method cannot repair an inert replay.
+        dead = replay.replace('access$000:', 'unused:') + refresh_method(r, 'dead', gate.WHEEL_DRAW, 'PUBLIC',
+                    [('static', b, 'access$000', gate.WHEEL_PROJECT)])
+        with self.assertRaises(ValueError):
+            gate.check_dex((good | {r: dead}).items())
 
     def test_range_view_mount_declaration(self):
         owner = gate.RANGE_VIEW_SLOTS
@@ -692,7 +725,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             NativeHomeDurationWheel(android.content.Context c) { super(c); }
             protected void onLayout(boolean changed,int l,int t,int r,int b) {}
             protected void onDraw(android.graphics.Canvas c) {
-                app.smallthingz.nativecomponents.reverb.HomeDurationBridge.draw(c,null,null,null,null,null,":",
+                new app.smallthingz.nativecomponents.reverb.HomeDurationBridge.Replay().draw(c,null,null,null,null,null,":",
                     0,0,1f,0,0f,0,0,0,0,0,0f,0f,0f);
             }""")
         sources['App.java'] = src
@@ -764,8 +797,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner not in gate.SUPPLIER_STATIC:
                 target += '.INSTANCE'
             for name, sig in gate.CURRENT_EXPORTS[owner].items():
-                if owner == gate.MIGRATED[gate.DURATION_WHEEL] and name == 'draw':
-                    continue  # Must come from the wheel callback itself.
+                if owner == gate.WHEEL_BRIDGE and name == 'project':
+                    continue  # Only the production replay calls the private projection.
                 args = re.findall(r'\[*(?:L[^;]+;|[BIJFDZ])', sig[1:sig.index(')')])
                 calls.append(f"{target}.{name}({', '.join(defaults.get(t, 'null') for t in args)});")
         sources['SupplierCaller.java'] = 'package fixture; class SupplierCaller { void call() {' + '\n'.join(calls) + '} }'
@@ -1825,9 +1858,15 @@ class DynamicMaterialLinkTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + name):
                 gate.check_surface_linkage('fixture', self.reports())
 
+    def test_wheel_renderer_no_longer_exports_draw(self):
+        obsolete = 'Java_app_smallthingz_nativecomponents_reverb_HomeDurationBridge_draw'
+        self.link(self.renderer, self.api_source(self.api + (obsolete,)))
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + obsolete):
+            gate.check_surface_linkage('fixture', self.reports())
+
     def test_wrong_file_move_and_dialog_providers(self):
         for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_createConfirmationDialog',
-                       'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
+                       'HomeDurationBridge_project', 'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):
@@ -1929,12 +1968,15 @@ class OfficialRunnerTest(unittest.TestCase):
         real = dict(gate.class_blocks(io.StringIO(dump)))
         owner = gate.DURATION_WHEEL
         bridge = gate.MIGRATED[owner]
-        self.assertIn(owner, real)
         self.assertIn(bridge, real)
-        good = dict(fixture_blocks(listener())) | real
-        gate.check_dex(good.items())
+        # Do not let a synthetic wheel, replay or bridge supply a missing edge in real DEX.
+        gate.check_wheel_draw(real)
+        good = dict(fixture_blocks(listener()))
+        for key in (owner, gate.WHEEL_REPLAY, bridge):
+            good.pop(key)
+        gate.check_dex((good | real).items())
         with self.assertRaisesRegex(ValueError, 'wheel onDraw'):
-            gate.check_dex((good | {owner: real[owner].replace(bridge + '.draw:', 'Ldecoy;.draw:')}).items())
+            gate.check_wheel_draw({k: v.replace('.onDraw:', '.wrong:') for k, v in real.items()})
 
     @unittest.skipUnless(os.getenv('REVERB_COMPILER_RECEIPT'), 'supply a qualification runner compiler receipt')
     def test_official_executed_compiler_manifest(self):

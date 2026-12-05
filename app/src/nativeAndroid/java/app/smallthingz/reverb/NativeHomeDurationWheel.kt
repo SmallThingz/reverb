@@ -45,6 +45,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
     private val profilePaint = textPaint(Typeface.BOLD)
     private val colonPaint = textPaint(Typeface.BOLD)
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var replay: HomeDurationBridge.Replay? = null
     private var valueBaseline = 0f
     private var profileBaseline = 0f
     private var colonBaseline = 0f
@@ -116,6 +117,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
     open fun release() {
         end(false)
         model = null
+        replay?.release()
         isEnabled = false
         for (child in cols) child.isEnabled = false
         invalidate()
@@ -161,7 +163,8 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
 
     override fun onDraw(canvas: Canvas) {
         if (model == null) return
-        HomeDurationBridge.draw(canvas, linePaint, colonPaint, valuePaint, profilePaint, names, ":",
+        val frame = replay ?: HomeDurationBridge.Replay().also { replay = it }
+        frame.draw(canvas, linePaint, colonPaint, valuePaint, profilePaint, names, ":",
             width, height, dp, column, position - rounded, faces[1], border, muted, ink, error,
             colonBaseline, valueBaseline, profileBaseline)
     }

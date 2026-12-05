@@ -210,7 +210,11 @@ REFRESH = SUPPLIER + 'LibraryRefreshJni;'
 REFRESH_VIEWPORT = APP + 'NativeLibraryRefreshViewport;'
 CANVAS = 'Landroid/graphics/Canvas;'
 PAINT = 'Landroid/graphics/Paint;'
-CURRENT_EXPORTS[MIGRATED[DURATION_WHEEL]]['draw'] = '(' + CANVAS + PAINT * 4 + '[[' + STRING + STRING + 'IIFIFIIIIIFFF)V'
+WHEEL_BRIDGE = MIGRATED[DURATION_WHEEL]
+WHEEL_REPLAY = WHEEL_BRIDGE[:-1] + '$Replay;'
+WHEEL_PROJECT = '([IIIFIFIIII)I'
+CURRENT_EXPORTS[WHEEL_BRIDGE]['project'] = WHEEL_PROJECT
+WHEEL_DRAW = '(' + CANVAS + PAINT * 4 + '[[' + STRING + STRING + 'IIFIFIIIIIFFF)V'
 PATH = 'Landroid/graphics/Path;'
 REFRESH_SURFACE = SUPPLIER + 'LibraryRefreshSurface;'
 REFRESH_MOUNT = SUPPLIER + 'LibraryRefreshMount;'
@@ -233,6 +237,7 @@ CURRENT_MANAGED = MANAGED | {
     TYPOGRAPHY: MANAGED[TYPOGRAPHY] | {'measureTimestamp': '(' + TIMESTAMP_ARGS + ')J'},
     BINDER: {'bind': '(Landroid/widget/TextView;)V'},
 }
+CURRENT_MANAGED[WHEEL_BRIDGE] = {'draw': WHEEL_DRAW}
 CURRENT_MANAGED[RANGE_VIEW_SLOTS] = CURRENT_MANAGED.pop(LEGACY_RANGE_SLOTS)
 FEEDBACK_TIMEOUT = SUPPLIER + 'FeedbackTimeout;'
 HOME_BUFFER = SUPPLIER + 'HomeBufferMotion;'
@@ -247,7 +252,7 @@ SETTINGS_CURVE = SUPPLIER + 'SettingsCurve;'
 BRAND_FIELDS = {'ink': 'Landroid/graphics/Paint;', 'clip': 'Landroid/graphics/Path;',
                 'bounds': 'Landroid/graphics/Rect;', 'grain': 'Landroid/graphics/drawable/BitmapDrawable;',
                 'foreground': BITMAP, **dict.fromkeys(('surface', 'backgroundId', 'mainId', 'accentId'), 'I')}
-PRIVATE_NATIVES = {(ABOUT_ROUTE, 'bindIds'), (BRAND_PLATE, 'bindIds'), (BRAND_PLATE, 'initialize')} | {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
+PRIVATE_NATIVES = {(WHEEL_BRIDGE, 'project'), (ABOUT_ROUTE, 'bindIds'), (BRAND_PLATE, 'bindIds'), (BRAND_PLATE, 'initialize')} | {(FEEDBACK_VISIBILITY, n) for n in ('bufferAddress', 'retarget', 'sample', 'clear')} | {
                    (LIBRARY_ATTACH, 'transition'), (LIBRARY_TOOLBAR, 'change'), (ROUTE_STACK, 'restore'), (FEEDBACK_TIMEOUT, 'recommend'),
                    (HOME_BUFFER, 'bufferAddress'), (HOME_BUFFER, 'change'), (HOME_BUFFER, 'drag')}
 PROJECTION = SUPPLIER + 'NativeHomeBufferProjection;'
@@ -732,7 +737,7 @@ WHEEL_PARENT = 'Landroid/view/ViewGroup;'
 
 def class_blocks(lines):
     descriptor = None
-    wheel_parent = False
+    wheel_parent = replay_code = False
     body = []
     for line in lines:
         header = line.startswith("  Class descriptor") and re.fullmatch(r"  Class descriptor\s*: '([^']+)'\s*", line)
@@ -740,15 +745,23 @@ def class_blocks(lines):
             if descriptor:
                 yield descriptor, ''.join(body)
             descriptor = header[1]
-            wheel_parent = False
+            wheel_parent = replay_code = False
             body = []
         elif line.startswith('  Superclass'):
             wheel_parent = line.rstrip().endswith("'" + WHEEL_PARENT + "'")
             if wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)):
                 body.append(line)
+        # In an obfuscated Replay, keep only the method with the stable draw argument list.
+        elif '|[' in line and line.rstrip().endswith(':' + WHEEL_DRAW):
+            replay_code = True
+            body.append(line)
+        elif replay_code and re.match(r'^[0-9a-f]+:', line):
+            body.append(line)
         elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)) or ('invoke-' in line and
                                           (SUPPLIER in line or any(owner in line for owner in (WINDOW, LEGACY_RANGE_SLOTS, FINE_SEEK, *CONTROL_SOURCES)))):
             body.append(line)
+        if not line[:1].isalnum():
+            replay_code = False
     require(descriptor, 'empty DEX class table')
     yield descriptor, ''.join(body)
 
@@ -788,19 +801,48 @@ def check_refresh_source(source):
             'missing mounted LibraryRefreshMount sampling or obsolete viewport draw')
 
 
-def wheel_paints(owner, body):
-    bridge = MIGRATED[DURATION_WHEEL]
-    if owner == bridge or bridge + '.draw:' not in body:
-        return False
+def check_wheel_draw(classes):
+    # The public compatibility overload anchors the replay target even if R8 renames it.
+    # Match exactly this pair of calls, never an arbitrary helper chain elsewhere in the DEX.
+    calls = re.compile(r'\|[0-9a-f]+: invoke-(\w+)(?:/range)? [^\n]+, (L[^;]+;)\.([^:]+):(\S+)')
+    def replay_calls(code):
+        return {(target, name) for op, target, name, sig in calls.findall(code)
+                if op == 'virtual' and sig == WHEEL_DRAW and target != WHEEL_BRIDGE}
+    bridge = classes[WHEEL_BRIDGE]
+    shared = replay_calls(method_code(bridge, WHEEL_BRIDGE, 'draw', WHEEL_DRAW))
+    if WHEEL_REPLAY in classes:
+        shared &= {(WHEEL_REPLAY, 'draw')}
     sig = '(' + CANVAS + ')V'
-    flags = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(sig)
-                      + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
-    access = set(flags[1].split()) if flags else set()
-    return (bool(access & {'PROTECTED', 'PUBLIC'}) and not access & {'STATIC', 'ABSTRACT', 'NATIVE'}
-            and re.search(r"^  Superclass\s*: '" + re.escape(WHEEL_PARENT) + "'", body, re.M)
-            and re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, '
-                          + re.escape(bridge + '.draw:' + CURRENT_EXPORTS[bridge]['draw']) + r'(?=\s|$)',
-                          method_code(body, owner, 'onDraw', sig)))
+    leaves = [DURATION_WHEEL] if DURATION_WHEEL in classes else classes
+    live = set()
+    for leaf in leaves:
+        body = classes[leaf]
+        if not re.search(r"^  Superclass\s*: '" + re.escape(WHEEL_PARENT) + "'", body, re.M):
+            continue
+        access = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(sig)
+                           + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+        flags = set(access[1].split()) if access else set()
+        if flags & {'PUBLIC', 'PROTECTED'} and not flags & {'STATIC', 'ABSTRACT', 'NATIVE'}:
+            live.update(shared & replay_calls(method_code(body, leaf, 'onDraw', sig)))
+    require(len(live) == 1, 'missing common Replay.draw in wheel onDraw and compatibility wrapper')
+    owner, name = live.pop()
+    code = method_code(classes.get(owner, ''), owner, name, WHEEL_DRAW)
+    project = ('static', WHEEL_BRIDGE, 'project', WHEEL_PROJECT)
+    instructions = calls.findall(code)
+    positions = []
+    for i, edge in enumerate(instructions):
+        if edge[:2] == project[:2] and edge[3] == WHEEL_PROJECT:
+            # javac --release 8 lowers nested-class access to a synthetic outer static forwarder.
+            accessor = edge[2]
+            if (edge == project or
+                (re.search(r"name\s*: '" + re.escape(accessor) + r"'\s+type\s*: '" + re.escape(WHEEL_PROJECT)
+                           + r"'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bSYNTHETIC\b", bridge)
+                 and calls.findall(method_code(bridge, WHEEL_BRIDGE, accessor, WHEEL_PROJECT)) == [project])):
+                positions.append(i)
+    require(len(positions) == 1, 'missing unique wheel projection in managed replay')
+    emitted = instructions[positions[0] + 1:]
+    for n, desc in [('drawLine', '(FFFF' + PAINT + ')V'), ('drawText', '(' + STRING + 'FF' + PAINT + ')V')]:
+        require(('virtual', CANVAS, n, desc) in emitted, 'missing Canvas.' + n + ' after wheel projection')
 
 
 def check_refresh_draw(classes):
@@ -893,7 +935,6 @@ def check_dex(blocks, contract='current'):
     window_calls = set()
     plate_curve_calls = set()
     pcm_caller = False
-    wheel_painters = set()
     control_calls = set()
     projection_calls = set()
     control_owners = CALL_OWNERS if contract == 'current' else (FINE_SEEK, *CONTROL_SOURCES)
@@ -921,9 +962,8 @@ def check_dex(blocks, contract='current'):
         if contract == 'current' and (descriptor in MIGRATED or descriptor.startswith(SUPPLIER) and descriptor not in SUPPLIER_OWNERS):
             stale = re.search(r"name\s*: '([^']+)'\s+type\s*: '[^']+'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bNATIVE\b", body)
             require(not stale, f'obsolete native DEX provider {descriptor}.{stale[1] if stale else ""}')
-        if contract == 'current' and wheel_paints(descriptor, body):
-            wheel_painters.add(descriptor)
-        classes[descriptor] = body if descriptor in DEX_OWNERS else ''
+        wheel_method = contract == 'current' and WHEEL_DRAW in body
+        classes[descriptor] = body if descriptor in DEX_OWNERS or wheel_method else ''
         for opcode, owner, name, sig in call.findall(body):
             if contract != 'current' and owner != WINDOW:
                 continue
@@ -1017,9 +1057,7 @@ def check_dex(blocks, contract='current'):
         callback = method_code(classes[TYPOGRAPHY], TYPOGRAPHY, 'measureTimestamp', managed[TYPOGRAPHY]['measureTimestamp'])
         require(('static', TIMESTAMP, 'measure', exported[TIMESTAMP]['measure']) in control_call.findall(callback),
                 'missing PlayerTimestampMeasure.measure call in measureTimestamp')
-        # Prefer the original owner; after R8 renaming identify its Android virtual callback.
-        require(DURATION_WHEEL in wheel_painters if DURATION_WHEEL in classes else bool(wheel_painters),
-                'missing HomeDurationBridge.draw in wheel onDraw(Canvas)')
+        check_wheel_draw(classes)
         check_refresh_draw(classes)
         route = classes[ROUTE_STACK]
         require(re.search(r"name\s*: '<init>'\s+type\s*: '\(\)V'\s+access\s*: 0x[0-9a-fA-F]+ \([^)]*\bPRIVATE\b", route),
