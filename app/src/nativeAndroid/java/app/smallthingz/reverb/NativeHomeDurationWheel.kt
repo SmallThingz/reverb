@@ -231,6 +231,8 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
         val fraction = fraction(index)
         val paint = if (index == 3) profilePaint else valuePaint
         val baseline = if (index == 3) profileBaseline else valueBaseline
+        // Low four bits color dividers. Each column then has seven bits, from -3 to +3.
+        val errors = faces[1] ushr (4 + 7 * index)
         for (offset in -3..3) {
             val relative = offset - fraction
             val distance = abs(relative)
@@ -238,11 +240,7 @@ internal open class NativeHomeDurationWheel(context: Context, private val settin
             val angle = relative * 42f * PI.toFloat() / 180f
             val cosine = cos(angle)
             if (cosine <= 0f) continue
-            val value = faces[base(index) + offset + 5]
-            val over = if (offset == 0) faces[1] and (1 shl index) != 0 else index < 3 &&
-                (if (index == 0) value else current(0)) * 3600.0 +
-                (if (index == 1) value else current(1)) * 60.0 + (if (index == 2) value else current(2)) >
-                (model?.maximum ?: 0.0)
+            val over = errors and (1 shl (offset + 3)) != 0
             val mix = (1f - distance / .85f).coerceIn(0f, 1f)
             paint.color = if (over) error else faceInk(mix)
             val fade = ((2.34f - distance) / .42f).coerceIn(0f, 1f)
