@@ -104,6 +104,36 @@ class InlineWaveformHitTargetTest : InlineLibraryPlaybackFixture() {
         assertEquals(2000, scene.range.end)
     }
 
+    @Test fun scrolledScaledHaloUsesTheCurrentCardInsetAtEachDown() {
+        val scene = Scene()
+        val view = scene.range.view
+        scene.range.interval(0, 2000)
+        view.pivotX = 0f
+        view.scaleX = 0.5f
+        scene.player.scrollTo(20, 0)
+        assertSame(scene.player, view.parent)
+        assertEquals(left, view.left)
+        assertEquals(20, scene.player.scrollX)
+        var clicks = 0
+        view.setOnClickListener { clicks++ }
+        fun sendAt(action: Int, localX: Float) =
+            scene.send(action, localX * view.scaleX - scene.player.scrollX)
+
+        // Both DOWNs hit the very same point beyond the transformed child.
+        val edge = width + 8f
+        view.trimCardInsetPx = 8
+        assertFalse(sendAt(MotionEvent.ACTION_DOWN, edge))
+        assertEquals(2000, scene.range.end)
+        assertEquals(0, clicks)
+        view.trimCardInsetPx = 9
+        assertTrue(sendAt(MotionEvent.ACTION_DOWN, edge))
+        assertTrue(sendAt(MotionEvent.ACTION_MOVE, width / 2f))
+        assertEquals(0, scene.range.start)
+        assertEquals(1000, scene.range.end)
+        assertTrue(sendAt(MotionEvent.ACTION_UP, width / 2f))
+        assertEquals(1, clicks)
+    }
+
     @Test fun ancestorClipStillRejectsExpandedTargetOutsideThePlayer() {
         val scene = Scene(clipEnd = width + 20)
         scene.dragFrom(width + 10f, expectedStart = false)

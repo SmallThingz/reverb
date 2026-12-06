@@ -2202,6 +2202,28 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed'):
                     gate.check_blob_sources(wrong, root, window)
 
+    def test_selected_waveform_input_route(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        window, = (p for p in paths if p.name == 'NativeReverbWindow.kt')
+        leaf, = (p for p in paths if p.name == 'NativeLibraryWaveformInput.kt')
+        check = lambda selected: gate.check_waveform_input_sources(selected, root, window)
+        check(paths)
+        old = window.with_name(leaf.name)
+        for wrong in (paths - {leaf}, paths - {leaf} | {old}, paths | {old}, paths - {window.with_name('NativeLibraryRangeView.kt')}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
+                check(wrong)
+        read = Path.read_text
+        for path, edge, diagnostic in ((window, 'wave.trimCardInsetPx =', 'placed card inset'),
+                (window.with_name('NativeLibraryRangeView.kt'), 'return it.touch(event)', 'mounted waveform input'),
+                (window.with_name('NativeLibraryRangeView.kt'), 'it.cancel(); return', 'mounted waveform input'),
+                (window.with_name('NativeLibraryRangeView.kt'), 'waveformInput?.detachHalo()', 'mounted waveform input'),
+                (leaf, 'return view.dispatchTouchEvent(local)', 'supplier input halo')):
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, '') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    check(paths)
+
     def test_selected_waveform_motion_origin(self):
         self.receipts()
         root = Path(gate.__file__).resolve().parents[1]
@@ -2237,7 +2259,7 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(dial / kt) for kt in ('NativeLibraryWaveformInput.kt', 'NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
         controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
                                                     'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',

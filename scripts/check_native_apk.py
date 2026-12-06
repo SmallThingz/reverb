@@ -695,6 +695,51 @@ def check_home_input_sources(inputs, root, window):
             'missing selected Home input caller')
 
 
+def check_waveform_input_sources(inputs, root, window):
+    owner = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeLibraryWaveformInput.kt')
+    view = window.with_name('NativeLibraryRangeView.kt')
+    detail = window.with_name('NativeLibraryRange.kt')
+    for path in (owner, view, detail, window):
+        require({p for p in inputs if p.stem == path.stem and p.suffix in ('.kt', '.java')} == {path},
+                f'missing or shadowed selected {path.name}')
+
+    def source(path):
+        return re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"', ' ', path.read_text())
+
+    def compact(text):
+        return re.sub(r'\s+', '', text)
+
+    def body(text, name):
+        match = re.search(r'^    (?:override |private )?fun ' + name + r'\(.*?^    \}', text, re.S | re.M)
+        return compact(match[0]) if match else ''
+
+    leaf, physical, caller, geometry = map(source, (owner, view, detail, window))
+    implementation, host = compact(leaf), compact(physical)
+    require(declared_package(owner.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            'interfaceWaveformTrimHost{valtrimCardInsetPx:Int?}' in implementation and
+            'whereV:View,V:WaveformTrimHost' in implementation and
+            'host.touchDelegate=it' in body(leaf, 'syncHalo') and
+            'if(it.host.touchDelegate===it)it.host.touchDelegate=it.previous' in body(leaf, 'detachHalo') and
+            'valinset=view.trimCardInsetPx?.coerceAtLeast(0)?.toFloat()' in implementation and
+            'returnview.dispatchTouchEvent(local)' in implementation, 'missing supplier input halo route')
+    require('importapp.smallthingz.nativecomponents.reverb.NativeLibraryWaveformInput' in host and
+            'importapp.smallthingz.nativecomponents.reverb.WaveformTrimHost' in host and
+            'overridevartrimCardInsetPx:Int?' in host and
+            'waveformInput?:NativeLibraryWaveformInput(this,cancelGesture).also{waveformInput=it}owner.bind(trimming,begin,move,finish)'
+            in body(physical, 'bindWaveformInput') and
+            'waveformInput?.let{returnit.touch(event)}' in body(physical, 'onTouchEvent') and
+            'waveformInput?.let{it.cancel();return}' in body(physical, 'cancelTouch') and
+            'waveformInput?.syncHalo()' in body(physical, 'onAttachedToWindow') and
+            all('waveformInput?.detachHalo()' in body(physical, n) for n in ('onDetachedFromWindow', 'close')),
+            'missing mounted waveform input routing')
+    require('view.bindWaveformInput(trimming,::beginGesture,::moveGesture,::finishGesture)' in body(caller, 'bindWaveformInput') and
+            'init{bindWaveformInput()' in compact(caller) and
+            'fieldsHost?.findViewWithTag<NativeLibraryRangeView>(items[waveIndex].id)' in body(geometry, 'bindTrimGeometry') and
+            'wave.trimCardInsetPx=if(cardLeft!=null&&waveLeft!=null)(waveLeft-cardLeft).coerceAtLeast(0)elsenull'
+            in body(geometry, 'bindTrimGeometry') and 'bindTrimGeometry(geometry)' in compact(geometry),
+            'missing Library input caller or placed card inset')
+
+
 def check_waveform_motion_sources(inputs, root, view):
     motion = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'NativeLibraryWaveformMotion.kt')
     for path in (motion, view):
@@ -1088,6 +1133,7 @@ def check_sources(receipts, variant='release', contract='current'):
                               ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
                     require(set(ranges) <= inputs, 'missing selected range display sources')
                     check_home_input_sources(inputs, app_src.parents[1], window)
+                    check_waveform_input_sources(inputs, app_src.parents[1], window)
                     check_waveform_motion_sources(inputs, app_src.parents[1], ranges[0])
                     check_display_sources(*(path.read_text() for path in ranges))
                     check_rust_signatures((rust_src / 'range.rs').read_text(), MIGRATED[RANGE], DISPLAY_BINDINGS,

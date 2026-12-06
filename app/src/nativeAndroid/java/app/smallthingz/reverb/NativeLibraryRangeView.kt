@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformInput
 import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion
+import app.smallthingz.nativecomponents.reverb.WaveformTrimHost
 import app.smallthingz.nativecomponents.reverb.HomeRangeEndpointGeometry
 import android.content.Context
 import android.content.res.Configuration
@@ -25,7 +27,7 @@ internal class NativeLibraryRangeView(
     private val cancelGesture: () -> Unit,
     private val finishGesture: (Float) -> Unit,
     private val onUnavailable: () -> Unit = {},
-) : View(context), AutoCloseable, HomeRangeEndpointGeometry {
+) : View(context), AutoCloseable, HomeRangeEndpointGeometry, WaveformTrimHost {
     private val handle = run {
         ReverbAndroidRuntime.ensureLoaded()
         raster.create()
@@ -35,8 +37,8 @@ internal class NativeLibraryRangeView(
         private set
     // A Library card is painted in the scene underneath the full-window input layer.
     // Its measured inset supplies the horizontal clip when there is no card ViewGroup.
-    var trimCardInsetPx: Int? = null
-    private var waveformInput: NativeLibraryWaveformInput? = null
+    override var trimCardInsetPx: Int? = null
+    private var waveformInput: NativeLibraryWaveformInput<NativeLibraryRangeView>? = null
     var timeReadout: NativeLibraryTimeReadout? = null
     private var touchPointer = MotionEvent.INVALID_POINTER_ID
     private var bitmap: Bitmap? = null
