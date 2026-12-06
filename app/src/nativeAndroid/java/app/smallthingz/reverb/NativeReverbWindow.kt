@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryTimeReadout
 import app.smallthingz.nativecomponents.reverb.NativeLibraryRenameField
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationModel
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationWheel
@@ -144,7 +145,7 @@ internal class NativeReverbWindow(
     internal val incidentsViewport: ScrollView?
         get() = scroll?.takeIf { started && !closed && !showingAbout && route == "incidents" }
     private var contentHost: FrameLayout? = null
-    private var readoutOwner: NativeLibraryTimeReadout? = null
+    private var readoutOwner: LibraryTimeReadout? = null
 
     private fun releaseReadouts() {
         readoutOwner?.unbindFrom(contentHost)

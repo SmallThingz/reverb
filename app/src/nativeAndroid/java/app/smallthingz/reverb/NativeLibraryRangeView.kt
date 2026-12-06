@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryTimeReadout
 import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformInput
 import app.smallthingz.nativecomponents.reverb.NativeLibraryWaveformMotion
 import app.smallthingz.nativecomponents.reverb.WaveformTrimHost
@@ -39,7 +40,7 @@ internal class NativeLibraryRangeView(
     // Its measured inset supplies the horizontal clip when there is no card ViewGroup.
     override var trimCardInsetPx: Int? = null
     private var waveformInput: NativeLibraryWaveformInput<NativeLibraryRangeView>? = null
-    var timeReadout: NativeLibraryTimeReadout? = null
+    var timeReadout: LibraryTimeReadout? = null
     private var touchPointer = MotionEvent.INVALID_POINTER_ID
     private var bitmap: Bitmap? = null
     private val geometry = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())

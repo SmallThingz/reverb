@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryTimeReadout
+import app.smallthingz.reverb.nativeui.ReverbAndroidTypography
 import android.content.Context
 import android.os.SystemClock
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
@@ -272,7 +274,10 @@ internal class NativeLibraryRange(
 
     init {
         bindWaveformInput()
-        view.timeReadout = NativeLibraryTimeReadout(id, changed).also { it.update(this) }
+        view.timeReadout = LibraryTimeReadout(
+            id, ReverbAndroidTypography.port(), R.string.recording_playback_preparing,
+            R.string.trim_start_accessibility, R.string.trim_end_accessibility, changed,
+        ).also { it.update(this) }
         view.tag = id
         RangeViewSlots.publish(id, view)
     }

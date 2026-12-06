@@ -209,12 +209,12 @@ class ReverbTextStyleTest {
         port.bindKind(readout, "library-player-time")
         val same = span(readout)
         readout.text = "2:34:56"
-        ReverbAndroidTypography.refreshPlayerTimestamp(readout)
+        ReverbAndroidTypography.port().refreshPlayerTimestamp(readout)
         assertSame(same, span(readout))
         assertEquals(readout.text.length, (readout.text as Spannable).getSpanEnd(same))
         port.bindKind(readout, "text")
         readout.text = "Other"
-        ReverbAndroidTypography.refreshPlayerTimestamp(readout)
+        ReverbAndroidTypography.port().refreshPlayerTimestamp(readout)
         assertEquals("Other", readout.text.toString())
         val plain = readout.text as? Spanned
         assertEquals(0, plain?.let { it.getSpans(0, it.length, LineHeightSpan::class.java).size } ?: 0)

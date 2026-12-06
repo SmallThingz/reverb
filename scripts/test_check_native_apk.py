@@ -1994,20 +1994,35 @@ class PackageBoundaryTest(unittest.TestCase):
                 gate.check_display_sources(*changed)
 
     def test_readout_refresh_edges(self):
-        root = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
-        label = (root / 'NativeLibraryTimeReadout.kt').read_text()
-        facade = (root / 'nativeui/ReverbAndroidTypography.java').read_text()
-        gate.check_readout_refresh(label, facade)
-        with self.assertRaisesRegex(ValueError, 'immutable typography port'):
-            gate.check_readout_refresh(label, facade.replace('R.dimen.native_editor_cursor_width',
-                                                            'R.integer.native_editor_selection_alpha'))
-        for wrong in (label.replace('!TextUtils.equals(target.text, text)', 'true'),
-                      label.replace('target.text = text', '// target.text = text'),
-                      label.replace('.refreshPlayerTimestamp(target)', '.refreshPlayerTimestamp(view)')):
-            with self.assertRaisesRegex(ValueError, 'Label.write'):
-                gate.check_readout_refresh(wrong, facade)
-        with self.assertRaisesRegex(ValueError, 'facade'):
-            gate.check_readout_refresh(label, facade.replace('PORT.refreshPlayerTimestamp(view);', ''))
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        window, = (p for p in paths if p.name == 'NativeReverbWindow.kt')
+        owner, = (p for p in paths if p.name == 'LibraryTimeReadout.kt')
+        facade = (window.parent / 'nativeui/ReverbAndroidTypography.java').read_text()
+        gate.check_readout_factory(facade)
+        for wrong in (facade.replace('R.dimen.native_editor_cursor_width', 'R.integer.native_editor_selection_alpha'),
+                      facade + 'public static void refreshPlayerTimestamp(TextView v) {}'):
+            with self.assertRaises(ValueError):
+                gate.check_readout_factory(wrong)
+        gate.check_readout_sources(paths, root, window)
+        for wrong in (paths - {owner}, paths | {window.with_name(owner.name)}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                gate.check_readout_sources(wrong, root, window)
+        read = Path.read_text
+        for path, edge, diagnostic in (
+                (window.with_name('NativeLibraryRange.kt'), 'ReverbAndroidTypography.port()', 'mounted readout'),
+                (window.with_name('NativeLibraryRange.kt'), 'R.string.trim_end_accessibility', 'linked resources'),
+                (window.with_name('NativeLibraryTimeReadout.kt'), 'it.bind(contentHost', 'bind/update'),
+                (window.with_name('NativeLibraryTimeReadout.kt'), 'detail.firstReadoutMillis, detail.lastReadoutMillis', 'bind/update'),
+                (window, 'readoutOwner = bindTimeReadout', 'mounted readout'),
+                (owner, 'first.write(this, trim, preparing)', 'label owner'),
+                (owner, '!TextUtils.equals(target.text, text)', 'Label.write'),
+                (owner, 'target.text = text', 'Label.write'),
+                (owner, 'refreshPlayerTimestamp(target)', 'Label.write')):
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    gate.check_readout_sources(paths, root, window)
 
     def test_settings_editor_mount_and_profile(self):
         root = Path(gate.__file__).resolve().parents[1]
@@ -2259,7 +2274,7 @@ class PackageBoundaryTest(unittest.TestCase):
         controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('NativeLibraryWaveformInput.kt', 'NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(dial / kt) for kt in ('LibraryTimeReadout.kt', 'NativeLibraryWaveformInput.kt', 'NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
         controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
                                                     'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
         settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
@@ -2405,7 +2420,7 @@ class PackageBoundaryTest(unittest.TestCase):
         for name, expected in (
                 ('NativeLibraryWindow.kt', 'missing selected Library window model/host'),
                 ('NativeLibraryWindowHost.kt', 'missing selected Library window model/host'),
-                ('NativeLibraryTimeReadout.kt', 'missing selected timestamp label')):
+                ('NativeLibraryTimeReadout.kt', 'missing or shadowed selected NativeLibraryTimeReadout.kt')):
             receipt.write_text(json.dumps(original | {'inputFiles': [p for p in original['inputFiles']
                                                                       if not p.endswith('/' + name)]}))
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):

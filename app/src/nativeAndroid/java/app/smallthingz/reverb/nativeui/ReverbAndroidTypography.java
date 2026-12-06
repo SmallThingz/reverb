@@ -17,10 +17,6 @@ public final class ReverbAndroidTypography {
         return PORT.measureTimestamp(plane, text, width, rtl);
     }
 
-    public static void refreshPlayerTimestamp(TextView view) {
-        PORT.refreshPlayerTimestamp(view);
-    }
-
     public static void bindAboutLabels(TextView name, TextView version) {
         PORT.bindRole(name, TextViewTypography.HEADLINE);
         PORT.bindRole(version, TextViewTypography.BODY_MEDIUM);

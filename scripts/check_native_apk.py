@@ -595,23 +595,50 @@ def check_range_mount_lookup(library):
             'missing or obsolete RangeViewSlots.mount lookup in mount_range')
 
 
-def check_readout_refresh(label, facade):
-    # Private Kotlin label / resource facade may be inlined by R8: check selected
-    # sources, not preserved private names or a synthetic SupplierCaller.
-    def code(source):
-        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', source))
+def check_readout_sources(inputs, root, window):
+    leaf = root / SUPPLIER_ROOT / 'kotlin' / (SUPPLIER[1:] + 'LibraryTimeReadout.kt')
+    adapter, ranges, view = (window.with_name(name + '.kt') for name in
+                             ('NativeLibraryTimeReadout', 'NativeLibraryRange', 'NativeLibraryRangeView'))
+    for path in (leaf, adapter, ranges, view, window):
+        require({p for p in inputs if p.stem == path.stem and p.suffix in ('.java', '.kt')} == {path},
+                f'missing or shadowed selected {path.name}')
 
-    label = label.partition('private class Label(')[2]
-    write = re.search(r'^        fun write\(trim: Boolean, preparing: Boolean\) \{(.*?)^        \}', label, re.M | re.S)
-    label = code(write[1]) if write else ''
-    edge = ('if(!TextUtils.equals(target.text,text)){target.text=text'
-            'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.refreshPlayerTimestamp(target)}')
-    require(edge in label and label.count('.refreshPlayerTimestamp(') == 1, 'missing changed-text Label.write refresh')
+    def code(path):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', path.read_text()))
+    owner, projection, live, physical, host = map(code, (leaf, adapter, ranges, view, window))
+    require(declared_package(leaf.read_text()) == 'app.smallthingz.nativecomponents.reverb' and
+            'classLibraryTimeReadout(' in owner and 'classNativeLibraryTimeReadout(' not in projection,
+            'missing supplier readout implementation')
+    require('importapp.smallthingz.nativecomponents.reverb.LibraryTimeReadout' in live and
+            'view.timeReadout=LibraryTimeReadout(id,ReverbAndroidTypography.port(),R.string.recording_playback_preparing,'
+            'R.string.trim_start_accessibility,R.string.trim_end_accessibility,changed,).also{it.update(this)}' in live and
+            'vartimeReadout:LibraryTimeReadout?' in physical and
+            'readoutOwner=bindTimeReadout(range.id,plane)' in host and 'readoutOwner?.unbindFrom(contentHost)' in host,
+            'missing mounted readout or linked resources/port')
+    require('returnview.timeReadout?.also{it.bind(contentHost,contentHost.findViewWithTag(id+".position"),'
+            'contentHost.findViewWithTag(id+".duration"))}' in projection and
+            'funLibraryTimeReadout.update(detail:NativeLibraryDetail)=update(detail.trimming,detail.readoutPreparing,'
+            'detail.firstReadoutMillis,detail.lastReadoutMillis)' in projection and
+            'if(view.hostResumed)view.timeReadout?.update(this)' in live, 'missing readout bind/update projection')
+    require('privatevaltypography:TextViewTypography' in owner and
+            'first=Label(id+".position",startBoundary)' in owner and 'last=Label(id+".duration",endBoundary)' in owner and
+            'first.attach(positionView)last.attach(durationView)first.write(this,trim,preparing)last.write(this,trim,false)' in owner and
+            'first.unit=afirst.write(this,trim,preparing)' in owner and 'last.unit=blast.write(this,trim,false)' in owner,
+            'disconnected readout label owner')
+    label = owner.partition('privateclassLabel(')[2].partition('privatevalfirst=')[0]
+    write = label.partition('funwrite(owner:LibraryTimeReadout,trim:Boolean,preparing:Boolean){')[2]
+    require('valtarget=view?.takeIf{it.tag==id}?:return' in write and
+            'valtext=libraryReadoutText(target.context,owner.preparingText,unit,trim,preparing)'
+            'if(!TextUtils.equals(target.text,text)){target.text=textowner.typography.refreshPlayerTimestamp(target)}' in write and
+            owner.count('.refreshPlayerTimestamp(') == 1, 'missing changed-text Label.write refresh')
+
+
+def check_readout_factory(facade):
+    facade = re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', '', facade))
     require('privatestaticfinalTextViewTypographyPORT=newTextViewTypography(R.id.native_text_binding,R.id.native_timestamp_measure,'
             'R.dimen.native_editor_cursor_width,R.integer.native_editor_selection_alpha);'
-            in code(facade) and 'publicstaticTextViewTypographyport(){returnPORT;}' in code(facade), 'missing immutable typography port')
-    require('publicstaticvoidrefreshPlayerTimestamp(TextViewview){PORT.refreshPlayerTimestamp(view);}'
-            in code(facade), 'missing timestamp refresh facade delegation')
+            in facade and 'publicstaticTextViewTypographyport(){returnPORT;}' in facade, 'missing immutable typography port')
+    require('refreshPlayerTimestamp(' not in facade, 'obsolete app timestamp refresh forwarder')
 
 
 def check_port_lookup(source, receiver, name, port=TEXT_PORT):
@@ -1176,9 +1203,8 @@ def check_sources(receipts, variant='release', contract='current'):
                     require(not any(p.name in ('ReverbToolbarIcons.kt', 'NativeSettingsStorage.kt') for p in inputs),
                             'obsolete selected app button owner')
                     require(window.parent / 'NativeSettingsSelectorSlots.kt' in inputs, 'missing selected NativeSettingsSelectorSlots')
-                    label = window.with_name('NativeLibraryTimeReadout.kt')
                     facade = window.parent / 'nativeui/ReverbAndroidTypography.java'
-                    require(label in inputs, 'missing selected timestamp label')
+                    check_readout_sources(inputs, app_src.parents[1], window)
                     check_editor_mount(renderer)
                     check_port_lookup(renderer, 'self.typography.as_obj()', 'measureTimestamp')
                     appearance = (rust_src / 'appearance.rs').read_text()
@@ -1210,7 +1236,8 @@ def check_sources(receipts, variant='release', contract='current'):
                     'missing or shadowed selected NativeMeasuredBlobRust.java')
             check_parcel_selection(selected, app_src.parents[1], kotlin=False)
             port = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')
-            require({facade, port} <= selected, 'missing selected timestamp facade/port')
+            require({p for p in selected if p.name in (facade.name, port.name)} == {facade, port},
+                    'missing or shadowed selected timestamp facade/port')
             require(not any(p.name in ('ReverbSettingsAppearance.java', 'ReverbSettingsAppearance.kt') for p in selected | inputs),
                     'obsolete selected app settings editor owner')
             factory = window.with_name('ReverbSwitchPorts.java')
@@ -1233,7 +1260,7 @@ def check_sources(receipts, variant='release', contract='current'):
                     {p for p in selected if p.name in ('ReverbSwitchMark.java', 'SwitchBinding.java', 'ReverbSwitchSpring.java')}
                     == {mark, binding}, 'wrong selected switch leaf/port')
             check_switch_factory(factory.read_text())
-            check_readout_refresh(label.read_text(), facade.read_text())
+            check_readout_factory(facade.read_text())
             sampler = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (ROW_SAMPLER[1:-1] + '.java')
             require(sampler in selected, 'missing selected supplier RecordingRowSampler.java')
             drawable = app_src.parents[1] / SUPPLIER_ROOT / 'java' / (SUPPLIER_MATERIAL[1:-1] + '.java')
