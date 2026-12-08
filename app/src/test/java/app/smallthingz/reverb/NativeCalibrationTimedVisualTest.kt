@@ -178,6 +178,22 @@ class NativeCalibrationTimedVisualTest {
         }
     }
 
+    @Test fun calibrationLabelInkTracksBaseCoverageAndPreferredColorOnOneButton() = mounted {
+        val button = bind("idle", null, null)
+        val light = 0xfffcfcfc.toInt()
+        val dark = 0xff0e0e0e.toInt()
+        val gray = 0xff717171.toInt()
+        // Same base and requested ink: the stronger grain range crosses the 4.5 threshold.
+        assertEquals(gray, button.settledLabelInk(light, 51, gray))
+        assertEquals(0xff000000.toInt(), button.settledLabelInk(light, 128, gray))
+        assertEquals(0xffffffff.toInt(), button.settledLabelInk(dark, 128, gray))
+        val readable = 0xffdddddd.toInt()
+        assertEquals(readable, button.settledLabelInk(dark, 128, readable))
+        assertEquals(0x61717171, button.settledLabelInk(dark, 128, 0x61717171))
+        assertEquals(gray, button.settledLabelInk(light, 0, gray))
+        assertEquals(gray, button.settledLabelInk(0x66fcfcfc, 128, gray))
+    }
+
     @Test fun onlyTimedCancelPaintsTheLeadingCloseAtReleasedSizeGapAndInk() = mounted {
         for (night in listOf(false, true)) for (rtl in listOf(false, true)) {
             dark = night
@@ -188,7 +204,11 @@ class NativeCalibrationTimedVisualTest {
             assertNull(button.compoundDrawablesRelative[0])
             assertSame(button, bind("timed", 0f))
             assertEquals(activity.getString(R.string.common_cancel), button.contentDescription)
-            val ink = NativeSurfaceMaterial.color(activity, dark, NativeSurfaceMaterial.NEUTRAL_INK)
+            val preferred = NativeSurfaceMaterial.color(activity, dark, NativeSurfaceMaterial.NEUTRAL_INK)
+            val material = button.background as ReverbMaterialBinding
+            val base = material.getDrawable(0) as android.graphics.drawable.GradientDrawable
+            val grain = material.getDrawable(1) as android.graphics.drawable.ShapeDrawable
+            val ink = NativeSurfaceMaterial.pageInk(requireNotNull(base.color).defaultColor, grain.paint.alpha, preferred).toInt()
             assertEquals(ink, button.currentTextColor)
             val actual = raster(button)
             val glyph = requireNotNull(button.compoundDrawablesRelative[0])
@@ -430,13 +450,18 @@ class NativeCalibrationTimedVisualTest {
         }
         assertTrue(inTraversal())
         val idle = NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration")
+        val hint = activity.getString(R.string.silence_calibration_hint)
+        assertTrue(press.contentDescription.contains(hint))
         press.bind(idle.copy(enabled = false))
+        assertEquals(idle.label, press.contentDescription)
         assertFalse(press.isFocusable)
         assertFalse(inTraversal())
         assertSame(press, bind("idle", null, sample = null, live = false))
         assertTrue(press.isEnabled)
+        assertEquals(activity.getString(R.string.silence_calibrate), press.contentDescription)
         assertFalse(inTraversal())
         assertSame(press, bind("idle", null, sample = null))
+        assertTrue(press.contentDescription.contains(hint))
         assertTrue(inTraversal())
         press.retire()
         assertFalse(press.isFocusable)
