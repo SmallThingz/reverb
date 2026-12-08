@@ -38,7 +38,8 @@ class NativeOnboardingPagerAccessibilityTest {
             val previous = if (rtl) right else left
             for (id in listOf(forward, next)) assertEquals("step=$at action=$id", at < 2, id in actual)
             for (id in listOf(backward, previous)) assertEquals("step=$at action=$id", at > 0, id in actual)
-            if (Build.VERSION.SDK_INT >= 29) assertTrue(actual.containsAll(listOf(pageLeft, pageRight)))
+            assertEquals(Build.VERSION.SDK_INT >= 29, pageLeft in actual)
+            assertEquals(Build.VERSION.SDK_INT >= 29, pageRight in actual)
         }
     }
 
@@ -64,6 +65,9 @@ class NativeOnboardingPagerAccessibilityTest {
             if (Build.VERSION.SDK_INT >= 29) reject(pageLeft)
             move(forward, 1)
             checkActions(1, rtl)
+            // Both neighbors exist here, so an API 28 rejection cannot be an edge refusal.
+            if (Build.VERSION.SDK_INT < 29) reject(pageLeft, pageRight)
+            reject(android.R.id.accessibilityActionShowOnScreen, AccessibilityNodeInfo.ACTION_SELECT)
             move(next, 2)
             checkActions(2, rtl)
             reject(forward, next)
