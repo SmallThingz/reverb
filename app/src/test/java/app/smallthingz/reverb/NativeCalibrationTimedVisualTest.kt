@@ -529,6 +529,44 @@ class NativeCalibrationTimedVisualTest {
         assertFalse(inTraversal())
     }
 
+    @Test fun cancelDuringBindCannotPlaceTheObsoleteRowOverTheNewPublication() = mounted {
+        for (replace in listOf(false, true)) {
+            val idle = NativeItem("calibration.press", activity.getString(R.string.silence_calibrate),
+                "idle", "settings-calibration")
+            val fresh = idle.copy(label = activity.getString(R.string.common_cancel), value = "timed",
+                calibrationSampleId = 8L, calibrationProgress = 1f)
+            val events = mutableListOf<String>()
+            lateinit var owner: NativeSettingsCalibrationSlots
+            fun place(item: NativeItem, left: Int) = owner.bindRow(layer, item, false,
+                intArrayOf(0, left, 4, left + 190, 58), 0, false, true, 0, 0) as NativeCalibrationPressButton?
+            var newest: NativeCalibrationPressButton? = null
+            owner = NativeSettingsCalibrationSlots(ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press,
+                clearanceDialResources, frames) { _, command ->
+                events += command
+                if (command == "cancel") {
+                    if (replace) owner.clear()
+                    newest = place(fresh, 21)
+                }
+            }
+            try {
+                val first = requireNotNull(place(idle, 0))
+                first.layout(0, 4, 190, 58)
+                val down = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_DOWN, 12f, 12f, 0)
+                try { assertTrue(first.dispatchTouchEvent(down)) } finally { down.recycle() }
+                assertNull(place(idle.copy(enabled = false), 73))
+                val current = requireNotNull(newest)
+                assertEquals(1, layer.childCount)
+                assertSame(current, layer.getChildAt(0))
+                if (replace) assertNull(first.parent) else assertSame(first, current)
+                assertEquals(21, (current.layoutParams as FrameLayout.LayoutParams).leftMargin)
+                assertEquals(fresh.label, current.text.toString())
+                assertEquals(fresh.label, current.contentDescription)
+                assertTrue(current.isEnabled && current.isFocusable)
+                assertEquals(listOf("down", "cancel"), events)
+            } finally { owner.clear() }
+        }
+    }
+
     @Test fun throwingStartReleasesOnlyItsPressAndDoesNotCancelAnUnconfirmedSample() = mounted {
         for (nested in listOf(false, true)) {
             val failure = IllegalStateException("start failed")

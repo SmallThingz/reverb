@@ -2988,8 +2988,8 @@ def check_calibration_label_typography_sources(app, owner, java, rust):
             'internalfunbindLabel(button:NativeCalibrationPressButton){'
             'typography?.bindRole(button,TextViewTypography.LABEL)}' in owner,
             'disconnected calibration label typography resource ownership')
-    require('if(!TextUtils.equals(text,item.label))text=item.labelif(retired)return'
-            'ids.bindLabel(this)if(retired)returnbindCancelGlyph()' in owner,
+    require('if(!TextUtils.equals(text,item.label))text=item.labelif(!current(pass))returnfalse'
+            'ids.bindLabel(this)if(!current(pass))returnfalsebindCancelGlyph()' in owner,
             'disconnected calibration label typography live text')
     require('overridefunonMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){'
             'if(!retired)ids.bindLabel(this)textDirection=if(layoutDirection==LAYOUT_DIRECTION_RTL)TEXT_DIRECTION_RTLelseTEXT_DIRECTION_LTRsizeActionContent(' in owner and
@@ -3014,6 +3014,8 @@ def check_calibration_pulse_sources(inputs, root):
                 and all(part in code for part in parts), 'disconnected calibration pulse: ' + path.name)
         return code
     owner = edges(lib / 'NativeCalibrationPressButton.kt', 'item:CalibrationActionItem',
+          'privatefuncurrent(pass:Long)=!retired&&publication==pass', 'valpass=++publication',
+          'if(!isEnabled||!live){cancelSample()if(!current(pass))returnfalse}',
           'valactive=(timed||holding)&&!retired&&live&&isAttachedToWindow&&isShown&&windowVisibility==VISIBLE',
           'if(active&&target!=null)fill.retarget(target)elsefill.snap(target?:0f)',
           'if(!active||target!=null||!ValueAnimator.areAnimatorsEnabled()){stopPulse()}elseif(heldPulse==null)',
@@ -3036,10 +3038,10 @@ def check_calibration_pulse_sources(inputs, root):
             (lib / 'NativeCalibrationPressButton.kt').read_text(),
             (root / SUPPLIER_ROOT / 'java' / (TEXT_PORT[1:-1] + '.java')).read_text(),
             (root / RENDERER_SRC / 'typography.rs').read_text())
-    edges(lib / 'NativeSettingsCalibrationSlots.kt','NativeCalibrationPressButton(layer.context,pressIds,progressClock)', 'press.bind(item,dark,preview=preview)')
+    edges(lib / 'NativeSettingsCalibrationSlots.kt','NativeCalibrationPressButton(layer.context,pressIds,progressClock)', 'valparent=press.parentif(!press.bindCurrent(item,dark,preview=preview)||button!==press||press.parent!==parent)returnnullpress')
     edges(lib / 'NativeOnboardingCalibrationBodySlots.kt', '"settings-calibration"->OnboardingPressSlot(context,pressIds)',
           'view=NativeCalibrationPressButton(context,ids)', 'bind(item:CalibrationActionItem,dark:Boolean,dispatch:((String)->Unit)?){'
-          'send=dispatchview.bind(item,dark,inputAllowed=dispatch!=null)')
+          'send=dispatchif(view.bindCurrent(item,dark,inputAllowed=dispatch!=null))view.exposeInput(dispatch!=null)')
     edges(app / 'NativeScreen.kt', 'overridevalcalibrationProgress:Float?', 'overridevalcalibrationSampleId:Long?',
           'CompressionActionItem,CalibrationActionItem', 'overridevalclearanceSession:', 'SettingsTileRowItem,ClearanceDialItem')
     edges(app / 'NativeReverbWindow.kt', 'NativeSettingsCalibrationSlots(ReverbCalibrationFaceIds.curve,ReverbCalibrationFaceIds.press,clearanceDialResources,dispatch=::dispatch,)',
