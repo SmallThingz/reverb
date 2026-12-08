@@ -392,6 +392,57 @@ class NativeCalibrationTimedVisualTest {
         assertEquals(listOf("down", "tap", "click", "click"), actions)
     }
 
+    @Test fun frameworkClickMustStillOwnTheVisibleAttachmentAfterItsListener() = mounted {
+        val button = bind("timed", .5f, sample = 19L)
+        var frameworkClicks = 0
+        button.setOnClickListener { frameworkClicks++; layer.visibility = View.INVISIBLE }
+        assertTrue(button.performClick())
+        assertFalse(button.isShown)
+        assertFalse(button.performClick())
+        assertEquals(1, frameworkClicks)
+        assertTrue(actions.isEmpty())
+
+        layer.visibility = View.VISIBLE
+        button.setOnClickListener {
+            frameworkClicks++
+            val params = button.layoutParams
+            layer.removeView(button)
+            layer.addView(button, params)
+        }
+        // The exact same sample, parent, and View are visible again before the listener returns.
+        // The old click was admitted, but the new attachment must not receive its action.
+        assertTrue(button.performClick())
+        assertTrue(button.isAttachedToWindow && button.isShown)
+        assertEquals(2, frameworkClicks)
+        assertTrue(actions.isEmpty())
+
+        button.setOnClickListener(null)
+        assertTrue(button.performClick())
+        assertEquals(listOf("click"), actions)
+    }
+
+    @Test fun calibrationTraversalFollowsItsBindingRatherThanItsPaint() = mounted {
+        val press = bind("idle", null, sample = null)
+        fun inTraversal(): Boolean {
+            val candidates = ArrayList<View>()
+            layer.addFocusables(candidates, View.FOCUS_FORWARD, View.FOCUSABLES_ALL)
+            return press in candidates
+        }
+        assertTrue(inTraversal())
+        val idle = NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration")
+        press.bind(idle.copy(enabled = false))
+        assertFalse(press.isFocusable)
+        assertFalse(inTraversal())
+        assertSame(press, bind("idle", null, sample = null, live = false))
+        assertTrue(press.isEnabled)
+        assertFalse(inTraversal())
+        assertSame(press, bind("idle", null, sample = null))
+        assertTrue(inTraversal())
+        press.retire()
+        assertFalse(press.isFocusable)
+        assertFalse(inTraversal())
+    }
+
     @Test fun frameworkClickThatRebindsToPreviewCannotDispatchTheLiveAction() = mounted {
         val press = bind("timed", .5f, sample = 19L)
         var frameworkClicks = 0
@@ -401,6 +452,7 @@ class NativeCalibrationTimedVisualTest {
         }
         assertTrue(press.performClick()) // Framework accepted the original live click.
         assertEquals(1, frameworkClicks)
+        assertFalse(press.isFocusable)
         assertTrue(press.isEnabled) // Preview keeps the enabled appearance, not the action.
         assertTrue(actions.isEmpty())
         assertFalse(press.performClick())

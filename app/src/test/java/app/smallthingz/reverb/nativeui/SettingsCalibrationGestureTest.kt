@@ -42,19 +42,27 @@ class SettingsCalibrationGestureTest {
 
 
     @Test fun releaseBoundaryAndSynchronousTimedPublication() {
-        val timeout = ViewConfiguration.getLongPressTimeout().toLong()
-        send(MotionEvent.ACTION_DOWN)
-        bind("holding")
-        send(MotionEvent.ACTION_UP, timeout - 1)
-        assertEquals(listOf("down", "tap"), events)
-        send(MotionEvent.ACTION_DOWN)
-        send(MotionEvent.ACTION_UP, 50)
-        assertEquals(listOf("down", "tap", "click"), events)
-        bind("idle")
-        send(MotionEvent.ACTION_DOWN)
-        bind("holding")
-        send(MotionEvent.ACTION_UP, timeout)
-        assertEquals(listOf("down", "tap", "click", "down", "release"), events)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            controller.get().setContentView(button)
+            button.layout(0, 0, 300, 100)
+            assertTrue(button.isAttachedToWindow && button.isShown)
+            val timeout = ViewConfiguration.getLongPressTimeout().toLong()
+            send(MotionEvent.ACTION_DOWN)
+            bind("holding")
+            send(MotionEvent.ACTION_UP, timeout - 1)
+            assertEquals(listOf("down", "tap"), events)
+            send(MotionEvent.ACTION_DOWN)
+            send(MotionEvent.ACTION_UP, 50)
+            assertEquals(listOf("down", "tap", "click"), events)
+            bind("idle")
+            send(MotionEvent.ACTION_DOWN)
+            bind("holding")
+            send(MotionEvent.ACTION_UP, timeout)
+            assertEquals(listOf("down", "tap", "click", "down", "release"), events)
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test fun parentInterceptionAndFocusLossCancelOnlyOnce() {

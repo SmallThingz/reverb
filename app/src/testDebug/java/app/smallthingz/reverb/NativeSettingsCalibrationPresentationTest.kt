@@ -73,8 +73,11 @@ class NativeSettingsCalibrationPresentationTest {
         touch(button, MotionEvent.ACTION_DOWN, 20f, 20f)
         touch(button, MotionEvent.ACTION_MOVE, 180f, 20f, 25)
         touch(button, MotionEvent.ACTION_UP, 180f, 20f, 40)
-        button.performClick()
-        assertEquals(listOf("down", "tap", "down", "release", "down", "cancel", "click"), events)
+        // This fixture drives raw touch directly on an unattached layer. A separate framework
+        // activation must not escape that unmounted button.
+        assertFalse(button.isAttachedToWindow)
+        assertFalse(button.performClick())
+        assertEquals(listOf("down", "tap", "down", "release", "down", "cancel"), events)
         slots.clear()
         assertEquals(0, layer.childCount)
     }
