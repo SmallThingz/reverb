@@ -254,6 +254,24 @@ class NativeOnboardingBackTest {
                     assertSame(next, footer.findViewWithTag<Button>("finish"))
                     assertNotSame(press, next.foreground)
                     assertNull(press.callback)
+                    val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    fun settleShadow() = main.idleFor(java.time.Duration.ofMillis(250))
+                    settleShadow()
+                    assertNull(next.stateListAnimator)
+                    assertEquals(0f, next.z, 0f)
+                    next.isHovered = true
+                    settleShadow()
+                    assertEquals(1f, next.elevation, 0f)
+                    assertEquals(0f, next.translationZ, 0f)
+                    next.isPressed = true
+                    settleShadow()
+                    assertEquals(0f, next.z, 0f)
+                    next.isPressed = false
+                    settleShadow()
+                    assertEquals(1f, next.z, 0f)
+                    footer.retire()
+                    settleShadow()
+                    assertEquals(0f, next.z, 0f)
                 } finally {
                     footer.retire()
                 }
