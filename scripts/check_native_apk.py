@@ -2566,7 +2566,7 @@ def check_physical_action_sources(inputs, root, *, java=False):
              'NativeOnboardingFooter(context,dark,typography()){id->',
              'footer.bind(next.footer,next.settledPage,next.pages.size)', 'footer.retire()')
     selected(kt / 'NativeOnboardingFooter.kt', 'funbind(next:List<PhysicalActionItem>', 'typography.bindKind(this,"onboarding-footer")',
-             'if(button.isEnabled)activate(id)')
+             'if(button.canActivate())activate(id)')
     selected(kt / 'NativeSettingsTileRows.kt', 'when(TileActionId.keyStart(item.id)){', '5->"settings-tile-label"',
              "valstart=TileActionId.keyStart(id)if(start>=0){require(id.length-33==start+1&&id[start]in'0'..'7')", "valslot=id[start]-'0'",
              'valindex=when(start){9->1;12->2;else->0}', 'parts[index]=offset', 'valfaces=arrayOf<View>(icon,title,duration,pin,remove)',

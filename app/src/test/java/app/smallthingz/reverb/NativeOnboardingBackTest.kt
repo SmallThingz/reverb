@@ -279,6 +279,26 @@ class NativeOnboardingBackTest {
                     send(MotionEvent.ACTION_MOVE, -12f)
                     release(12f)
                     assertEquals(listOf("next", "finish"), clicks)
+
+                    val accessibilityClick = android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
+                    fun assertUnavailable() {
+                        assertFalse(button.performClick())
+                        assertFalse(button.performAccessibilityAction(accessibilityClick, null))
+                        button.callOnClick()
+                        assertEquals(listOf("next", "finish"), clicks)
+                    }
+                    footer.visibility = View.INVISIBLE
+                    assertTrue(button.isAttachedToWindow)
+                    assertUnavailable()
+                    activity.setContentView(View(context))
+                    footer.visibility = View.VISIBLE
+                    assertFalse(button.isAttachedToWindow)
+                    assertUnavailable()
+                    activity.setContentView(footer)
+                    size(151)
+                    assertSame(button, footer.findViewWithTag<Button>("finish"))
+                    assertTrue(button.performAccessibilityAction(accessibilityClick, null))
+                    assertEquals(listOf("next", "finish", "finish"), clicks)
                 } finally {
                     footer.retire()
                 }
