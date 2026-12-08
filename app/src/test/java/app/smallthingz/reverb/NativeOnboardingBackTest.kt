@@ -383,7 +383,11 @@ class NativeOnboardingBackTest {
     fun footerRetainsThePressedActionThroughPaletteChangesInBothThemes() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
+        val previousScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
         try {
+            setScale.invoke(null, 1f)
             for (dark in listOf(false, true)) {
                 val theme = if (dark) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
                 val context = android.view.ContextThemeWrapper(activity, theme)
@@ -428,24 +432,42 @@ class NativeOnboardingBackTest {
                     assertEquals(24f, mask.cornerRadius, 0f)
                     assertNull(back.stateListAnimator)
                     assertEquals(0f, back.z, 0f)
+                    val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    val quietFill = requireNotNull(face.color).defaultColor
+                    val quietInk = next.currentTextColor
                     next.isPressed = true
                     bind(nextItem.copy(checked = true))
                     assertTrue(next.isPressed)
                     assertSame(press, next.foreground)
                     assertSame(face, next.background)
+                    assertEquals(quietFill, requireNotNull(face.color).defaultColor)
+                    assertEquals(quietInk, next.currentTextColor)
+                    main.idleFor(java.time.Duration.ofMillis(80))
+                    val halfway = requireNotNull(face.color).defaultColor
+                    assertNotEquals(quietFill, halfway)
+                    assertNotEquals(colors.primary, halfway)
+                    assertSame(press, next.foreground)
+                    main.idleFor(java.time.Duration.ofMillis(160))
                     assertEquals(colors.primary, requireNotNull(face.color).defaultColor)
+                    val preferred = org.smallthingz.ui.NativeSurfaceMaterial.color(context, dark,
+                        org.smallthingz.ui.NativeSurfaceMaterial.FILLED_INK)
+                    val ink = org.smallthingz.ui.NativeSurfaceMaterial.pageInk(colors.primary,
+                        org.smallthingz.ui.NativeSurfaceMaterial.foregroundGrainAlpha(dark), preferred).toInt()
+                    assertEquals(ink, next.currentTextColor)
                     size(352)
                     assertEquals(171, next.width)
                     assertEquals(99, press.radius)
                     bind(nextItem.copy(enabled = false))
                     assertFalse(next.isPressed)
                     assertSame(press, next.foreground)
+                    assertEquals(colors.primary, requireNotNull(face.color).defaultColor)
+                    main.idleFor(java.time.Duration.ofMillis(200))
+                    assertEquals((colors.onSurfaceVariant and 0xffffff) or (97 shl 24), next.currentTextColor)
                     assertEquals((colors.onSurface and 0xffffff) or (26 shl 24), requireNotNull(face.color).defaultColor)
                     bind(NativeItem("finish", "Finish"))
                     assertSame(next, footer.findViewWithTag<Button>("finish"))
                     assertNotSame(press, next.foreground)
                     assertNull(press.callback)
-                    val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
                     fun settleShadow() = main.idleFor(java.time.Duration.ofMillis(250))
                     settleShadow()
                     assertNull(next.stateListAnimator)
@@ -468,6 +490,7 @@ class NativeOnboardingBackTest {
                 }
             }
         } finally {
+            setScale.invoke(null, previousScale)
             controller.pause().stop().destroy()
         }
     }
