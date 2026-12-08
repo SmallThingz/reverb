@@ -3597,7 +3597,7 @@ class PackageBoundaryTest(unittest.TestCase):
         read = Path.read_text
         for java, task, owners in ((False, 'Kotlin', ('NativeOnboardingPagerViewport.kt', 'NativeOnboardingPagerReveal.kt')),
                                    (True, 'JavaWithJavac', ('NativeOnboardingPagerMotion.java', 'ReverbDurationScale.java', 'OnboardingPagerEdges.java',
-                                                           'OnboardingPagerPointer.java'))):
+                                                           'OnboardingPagerPointer.java', 'OnboardingPagerTouchInput.java', 'OnboardingPagerVelocity.java'))):
             paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
             check = lambda selected: gate.check_onboarding_pager_sources(selected, root, java=java)
             check(paths)
@@ -3614,13 +3614,14 @@ class PackageBoundaryTest(unittest.TestCase):
                     check(paths | {app / 'NativeOnboardingPagerMotion.kt'})
             mutations = ((owners[0], 'consumeLogicalDelta.consume(delta)'),
                          (owners[1], 'Build.VERSION.SDK_INT >= 33'), (owners[1], 'Settings.Global.ANIMATOR_DURATION_SCALE, 1f'),
-                         (owners[2], 'canvas.drawRenderNode(node)'), (owners[3], 'liftedId != id')) if java else (
+                         (owners[2], 'canvas.drawRenderNode(node)'), (owners[3], 'liftedId != id'),
+                         (owners[4], 'event.getHistoricalX(index, h)'), (owners[5], 'fit.slope(used)')) if java else (
                 ('NativeOnboardingScreen.kt', 'collectActions = index == publicationStep'),
                 ('NativeOnboardingScreen.kt', 'motionTarget = target'),
                 ('NativeOnboardingScreen.kt', 'NativeFormEntries(title, NativePage, collectActions)'),
                 (owners[0], 'ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()'),
-                (owners[0], 'if (speed.isNaN()) 0f else speed'),
-                (owners[0], '!pointer.canFlingAt(event.eventTime)'), (owners[0], 'getXVelocity(pointer.id())'), (owners[0], 'if (next >= 0) pointer.handOff('),
+                (owners[0], 'else if (pointer.moved())'),
+                (owners[0], '!pointer.canFlingAt(event.eventTime)'), (owners[0], 'touch.sample(event, index, true)'), (owners[0], 'if (next >= 0) pointer.handOff('),
                 (owners[0], 'edges.scroll(direction * deltaPx, true)'), (owners[0], 'current.onPosition(nextPage'),
                 ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible, target)'), (owners[0], 'model = null'))
             for name, edge in mutations:

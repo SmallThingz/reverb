@@ -1828,6 +1828,11 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
                  'returnSettings.Global.getFloat(context.getContentResolver(),Settings.Global.ANIMATOR_DURATION_SCALE,1f);}')
         selected(motion.with_name('OnboardingPagerPointer.java'), 'classOnboardingPagerPointer{',
                  'if(liftedId!=id||count<2)return-1;', 'floatdelta=x-lastX;', 'returnupX-downX;')
+        selected(motion.with_name('OnboardingPagerTouchInput.java'),
+                 'velocity.atOrigin(originX,starting);', 'event.getHistoricalX(index,h)', 'velocity.add(event.getEventTime(),point[0]);')
+        selected(motion.with_name('OnboardingPagerVelocity.java'),
+                 'positions[next]=rootX+offset;', 'if(age>100f||Math.abs(time-previous)>40L)break;',
+                 'floatvelocity=1000f*fit.slope(used);')
         selected(motion.with_name('OnboardingPagerEdges.java'),
                  'classOnboardingPagerEdges{', 'floatused=scrollPage.consume(available);',
                  'if(owner!=generation)returnpre+used;', 'if(!fromFling&&Math.abs(remainder)>.5f)',
@@ -1839,11 +1844,11 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
     kt = supplier / 'kotlin' / pkg
     selected(kt / 'NativeOnboardingPagerViewport.kt', 'packageapp.smallthingz.nativecomponents.reverb',
              'NativeOnboardingPagerReveal(this,', 'reveal.focusChanged(focused)', 'OnboardingViewport.geometry(px,w)',
-             'velocity?.computeCurrentVelocity(1000,ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat())',
-             'valspeed=velocity?.getXVelocity(pointer.id())?:0fif(speed.isNaN())0felsespeed',
-             'if(next>=0)pointer.handOff(event.getPointerId(next),event.getX(next),event.getY(next))',
+             'touch.estimate(ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat())',
+             'touch.sample(event,index,true)', 'elseif(pointer.moved()){touch.sample(event,index,false)}',
+             'if(next>=0)pointer.handOff(event.getPointerId(next),touch.x,touch.y)',
              'valphysicalVelocity=if(cancel||!pointer.canFlingAt(event.eventTime))0felse{',
-             'vardelta=pointer.move(event.getX(index),event.getY(index),event.eventTime)', 'elsepointer.upDistanceX(event.x)',
+             'vardelta=pointer.move(touch.x,touch.y,event.eventTime)', 'elsepointer.upDistanceX(touch.x)',
              'FlingFrame(NativeOnboardingPagerMotion(delta,admitted,sign<0),edgeStart)',
              'returndirection*edges.scroll(direction*deltaPx,true)', 'if(dragging&&delta!=0f&&childCount>1)edges.scroll(delta,false)',
              'returndirection*consumeLogicalDelta(direction*delta)', 'overridefundraw(canvas:Canvas)=edges.draw(canvas)',

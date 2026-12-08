@@ -172,6 +172,59 @@ class NativeOnboardingPagerInputTest {
         }
     }
 
+    private fun contactEvent(down: Long, time: Long, action: Int, touchY: Float,
+                             contacts: Array<out Pair<Int, Float>>): MotionEvent {
+        val properties = Array(contacts.size) { i -> MotionEvent.PointerProperties().apply {
+            id = contacts[i].first
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        } }
+        val coords = Array(contacts.size) { i -> MotionEvent.PointerCoords().apply {
+            x = contacts[i].second
+            y = touchY
+            pressure = 1f
+            size = 1f
+        } }
+        return MotionEvent.obtain(down, time, action, contacts.size,
+            properties, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+    }
+
+    @Test fun selectedHistoryAcrossHandoffDecidesTheSnap() {
+        for (rtl in listOf(false, true)) for (releaseDelay in listOf(1L, 41L)) {
+            withOnboardingPager(1, 320, 420, rtl) {
+                val expected = if (releaseDelay == 1L) 2 else 1
+                runOnDeviceMain {
+                    val rect = bounds(pageScroll())
+                    val decor = IntArray(2).also(activity.window.decorView::getLocationOnScreen)
+                    val first = rect.exactCenterX() - decor[0]
+                    val y = rect.exactCenterY() - decor[1]
+                    val forward = rect.width() * (if (rtl) 1f else -1f)
+                    val second = first + .32f * forward
+                    val down = SystemClock.uptimeMillis() - 100L
+                    fun send(ms: Long, action: Int, rowY: Float, vararg contacts: Pair<Int, Float>) {
+                        val e = contactEvent(down, down + ms, action, rowY, contacts)
+                        try { activity.dispatchTouchEvent(e) } finally { e.recycle() }
+                    }
+                    send(0L, MotionEvent.ACTION_DOWN, y, 4 to first)
+                    send(10L, MotionEvent.ACTION_MOVE, y, 4 to first + .10f * forward)
+                    val moved = first + .15f * forward
+                    send(20L, MotionEvent.ACTION_MOVE, y, 4 to moved)
+                    send(21L, MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                        y, 4 to moved, 9 to second)
+                    send(24L, MotionEvent.ACTION_POINTER_UP, y, 4 to moved, 9 to second)
+                    // The new owner's first movement is purely vertical. Its own X history is flat.
+                    send(30L, MotionEvent.ACTION_MOVE, y + 2f, 9 to second)
+                    assertEquals(1, pager.currentPage)
+                    assertTrue(pager.currentPageOffsetFraction in .01f..0.2f)
+                    send(30L + releaseDelay, MotionEvent.ACTION_UP, y + 2f, 9 to second)
+                }
+                await("selected-contact release settled on $expected") {
+                    step == expected && pager.settledPage == expected && lastPosition?.moving == false
+                }
+                runOnDeviceMain { assertTrue(actions.isEmpty()) }
+            }
+        }
+    }
+
     @Test fun activeDragContinuesAcrossPointerHandoff() {
         for (rtl in listOf(false, true)) withOnboardingPager(1, 320, 420, rtl) {
             val rect = onMain { bounds(pageScroll()) }
@@ -184,18 +237,7 @@ class NativeOnboardingPagerInputTest {
             val before = onMain { actions.toList() }
             var held = emptyList<Pair<Int, Float>>()
             fun send(action: Int, vararg contacts: Pair<Int, Float>) {
-                val properties = Array(contacts.size) { i -> MotionEvent.PointerProperties().apply {
-                    id = contacts[i].first
-                    toolType = MotionEvent.TOOL_TYPE_FINGER
-                } }
-                val coords = Array(contacts.size) { i -> MotionEvent.PointerCoords().apply {
-                    x = contacts[i].second
-                    y = touchY
-                    pressure = 1f
-                    size = 1f
-                } }
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, contacts.size,
-                    properties, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                val event = contactEvent(down, SystemClock.uptimeMillis(), action, touchY, contacts)
                 try {
                     instrumentation.sendPointerSync(event)
                     held = when (event.actionMasked) {
