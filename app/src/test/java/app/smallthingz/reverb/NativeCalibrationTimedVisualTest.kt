@@ -197,6 +197,7 @@ class NativeCalibrationTimedVisualTest {
     @Test fun onlyTimedCancelPaintsTheLeadingCloseAtReleasedSizeGapAndInk() = mounted {
         for (night in listOf(false, true)) for (rtl in listOf(false, true)) {
             dark = night
+            bind("idle", null, null, live = false) // Compare the settled glyph and label.
             layer.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             val button = bind("idle", null, null)
             assertNull(button.compoundDrawablesRelative[0])
@@ -306,6 +307,35 @@ class NativeCalibrationTimedVisualTest {
             assertNull(frames.next)
             assertFalse(button.isAttachedToWindow)
         }
+    }
+
+    @Test fun liveBodyRebindPreservesTheDisplayedFillAndInkUntilAFrameOrHide() = mounted {
+        dark = false
+        val press = bind("timed", 1f)
+        fun fill() = requireNotNull(((press.background as ReverbMaterialBinding)
+            .getDrawable(0) as android.graphics.drawable.GradientDrawable).color).defaultColor
+        val lightFill = fill()
+        val lightInk = press.currentTextColor
+        dark = true
+        assertSame(press, bind("timed", 1f))
+        assertEquals(lightFill, fill())
+        // Rebinding switches grain coverage immediately, but not the raw foreground.
+        val material = press.background as ReverbMaterialBinding
+        val alpha = (material.getDrawable(1) as android.graphics.drawable.ShapeDrawable).paint.alpha
+        val raw = NativeSurfaceMaterial.color(activity, false, NativeSurfaceMaterial.NEUTRAL_INK)
+        assertEquals(NativeSurfaceMaterial.pageInk(lightFill, alpha, raw).toInt(), press.currentTextColor)
+        layer.visibility = View.INVISIBLE
+        layer.visibility = View.VISIBLE
+        val darkFill = fill()
+        val darkInk = press.currentTextColor
+        assertNotEquals(lightFill, darkFill)
+        val preferred = NativeSurfaceMaterial.color(activity, true, NativeSurfaceMaterial.NEUTRAL_INK)
+        assertEquals(NativeSurfaceMaterial.pageInk(darkFill, alpha, preferred).toInt(), darkInk)
+        assertNotEquals(lightInk, darkInk)
+        assertSame(press, bind("timed", 1f, live = false))
+        assertEquals(darkFill, fill())
+        assertEquals(darkInk, press.currentTextColor)
+        assertTrue(actions.isEmpty())
     }
 
     @Test fun liveThemeSwitchStartsAtDisplayedOverlayAndHidingSettlesTheNewTint() = mounted {

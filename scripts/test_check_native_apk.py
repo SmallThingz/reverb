@@ -5073,7 +5073,7 @@ class PackageBoundaryTest(unittest.TestCase):
         for name, old, new in (
                 ('NativeCalibrationPressButton', 'pulse.repeatMode = ValueAnimator.REVERSE', 'pulse.repeatMode = ValueAnimator.RESTART'),
                 ('NativeCalibrationPressButton', 'if (heldPulse === pulse)', 'if (true)'),
-                ('NativeCalibrationPressButton', 'retired = true\n        settleProgressTint()', 'retired = true'),
+                ('NativeCalibrationPressButton', 'retired = true\n        settleColors()', 'retired = true'),
                 ('NativeCalibrationPressButton', 'pulse.duration = 900L', 'pulse.duration = 450L'),
                 ('NativeCalibrationPressButton', 'super.onDraw(canvas)', 'postInvalidateOnAnimation(); super.onDraw(canvas)'),
                 ('NativeReverbWindow', 'dialAllowed = dialAllowed', 'dialAllowed = true'),

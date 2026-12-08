@@ -234,7 +234,7 @@ for old, new in MIGRATED.items():
     elif old == RANGE:
         methods = methods | DISPLAY_BINDINGS | {'libraryBody': '(JIIFIII)' + BUFFER, 'prepareBody': '(JII[F)I', 'homeProgress': '(J[FI[FIZ)V', 'homeMotion': '(JFFFF)V'}
     elif old == SWITCH:
-        methods = methods | {'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J',
+        methods = methods | {'sampleColorPair': '(JJD)J', 'sineCoefficient': '(DD)D', 'durationMillis': '(DD)J', 'sampleSpring': '(DDDJ)J',
                              'advance': '([JJF)V', 'bindActive': '([JDIIIZ)V'}
     CURRENT_EXPORTS.setdefault(new, {}).update(methods)
 ROUTE_STACK = SUPPLIER + 'NativeRouteStack;'
@@ -3023,7 +3023,7 @@ def check_calibration_pulse_sources(inputs, root):
           'if(heldPulse===pulse){heldOpacity=it.animatedValueasFloatinvalidate()}',
           'progressPaint.alpha=(Color.alpha(progressColor)*heldOpacity).roundToInt()',
           'heldPulse=nullheldOpacity=.7fif(pulse!=null){pulse.removeAllUpdateListeners()pulse.cancel()}',
-          'funretire(){retired=truesettleProgressTint()stopPulse()', 'funonDetachedFromWindow(){settleProgressTint()stopPulse()',
+          'funretire(){retired=truesettleColors()stopPulse()', 'funonDetachedFromWindow(){settleColors()stopPulse()',
           'ViewCompat.setStateDescription(this,if(holding||timed)progress?.let',
           'cancelButtonPress=timedsampledPointer=event.getPointerId(0)')
     draw = owner.partition('overridefunonDraw(canvas:Canvas)')[2].partition('overridefun')[0]
