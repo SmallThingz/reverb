@@ -18,6 +18,7 @@ import android.graphics.Rect
 import android.text.BoringLayout
 import android.text.Layout
 import android.text.TextDirectionHeuristics
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -213,7 +214,8 @@ class NativeOnboardingBackTest {
                 val theme = if (dark) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
                 val context = android.view.ContextThemeWrapper(activity, theme)
                 val colors = NativeReaderPalette.resolve(context, dark)
-                val footer = NativeOnboardingFooter(context, dark, reverbTypography) {}
+                val clicks = mutableListOf<String>()
+                val footer = NativeOnboardingFooter(context, dark, reverbTypography) { clicks.add(it) }
                 activity.setContentView(footer)
                 try {
                     val backItem = NativeItem("back", "Back", enabled = false)
@@ -233,6 +235,21 @@ class NativeOnboardingBackTest {
                     val mask = press.findDrawableByLayerId(android.R.id.mask) as GradientDrawable
                     assertEquals(151, next.width)
                     assertEquals(48, next.height)
+                    fun tap(x: Float, y: Float): Boolean {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        fun dispatch(action: Int, time: Long): Boolean {
+                            val event = MotionEvent.obtain(now, time, action, x + next.left, y + next.top, 0)
+                            return try { footer.dispatchTouchEvent(event) } finally { event.recycle() }
+                        }
+                        val accepted = dispatch(MotionEvent.ACTION_DOWN, now)
+                        dispatch(MotionEvent.ACTION_UP, now)
+                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                        return accepted
+                    }
+                    assertFalse(tap(1f, 1f))
+                    assertTrue(clicks.isEmpty())
+                    assertTrue(tap(next.width / 2f, next.height / 2f))
+                    assertEquals(listOf("next"), clicks)
                     assertEquals(89, press.radius)
                     assertEquals(24f, mask.cornerRadius, 0f)
                     assertNull(back.stateListAnimator)
