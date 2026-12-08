@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingFooter
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
 
@@ -11,6 +12,8 @@ import android.animation.ValueAnimator
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.Rect
 import android.text.BoringLayout
 import android.text.Layout
@@ -195,6 +198,67 @@ class NativeOnboardingBackTest {
             assertSame(next, footer.findViewWithTag<Button>("next"))
         } finally {
             host.retire()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun footerRetainsThePressedActionThroughPaletteChangesInBothThemes() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        try {
+            for (dark in listOf(false, true)) {
+                val theme = if (dark) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
+                val context = android.view.ContextThemeWrapper(activity, theme)
+                val colors = NativeReaderPalette.resolve(context, dark)
+                val footer = NativeOnboardingFooter(context, dark, reverbTypography) {}
+                activity.setContentView(footer)
+                try {
+                    val backItem = NativeItem("back", "Back", enabled = false)
+                    val nextItem = NativeItem("next", "Continue")
+                    fun bind(item: NativeItem) = footer.bind(listOf(backItem, item), 0, 3)
+                    fun size(w: Int) {
+                        footer.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(160, View.MeasureSpec.AT_MOST))
+                        footer.layout(0, 0, w, footer.measuredHeight)
+                    }
+                    bind(nextItem)
+                    size(312)
+                    val back = requireNotNull(footer.findViewWithTag<Button>("back"))
+                    val next = requireNotNull(footer.findViewWithTag<Button>("next"))
+                    val face = next.background as GradientDrawable
+                    val press = next.foreground as RippleDrawable
+                    val mask = press.findDrawableByLayerId(android.R.id.mask) as GradientDrawable
+                    assertEquals(151, next.width)
+                    assertEquals(48, next.height)
+                    assertEquals(89, press.radius)
+                    assertEquals(24f, mask.cornerRadius, 0f)
+                    assertNull(back.stateListAnimator)
+                    assertEquals(0f, back.z, 0f)
+                    next.isPressed = true
+                    bind(nextItem.copy(checked = true))
+                    assertTrue(next.isPressed)
+                    assertSame(press, next.foreground)
+                    assertSame(face, next.background)
+                    assertEquals(colors.primary, requireNotNull(face.color).defaultColor)
+                    size(352)
+                    assertEquals(171, next.width)
+                    assertEquals(99, press.radius)
+                    bind(nextItem.copy(enabled = false))
+                    assertFalse(next.isPressed)
+                    assertSame(press, next.foreground)
+                    assertEquals((colors.onSurface and 0xffffff) or (26 shl 24), requireNotNull(face.color).defaultColor)
+                    bind(NativeItem("finish", "Finish"))
+                    assertSame(next, footer.findViewWithTag<Button>("finish"))
+                    assertNotSame(press, next.foreground)
+                    assertNull(press.callback)
+                } finally {
+                    footer.retire()
+                }
+            }
+        } finally {
             controller.pause().stop().destroy()
         }
     }
