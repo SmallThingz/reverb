@@ -206,6 +206,91 @@ class NativeOnboardingBackTest {
     @Test
     @Config(qualifiers = "en-rUS-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun footerCancelsDepartedPointersAndReplacedActions() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        try {
+            for (dark in listOf(false, true)) {
+                val theme = if (dark) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
+                val context = android.view.ContextThemeWrapper(activity, theme)
+                val clicks = mutableListOf<String>()
+                val footer = NativeOnboardingFooter(context, dark, reverbTypography) { clicks.add(it) }
+                activity.setContentView(footer)
+                try {
+                    fun bind(id: String) = footer.bind(listOf(NativeItem(id, id)), 0, 3)
+                    fun size(width: Int) {
+                        footer.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.AT_MOST))
+                        footer.layout(0, 0, width, footer.measuredHeight)
+                    }
+                    bind("next")
+                    size(151)
+                    val button = requireNotNull(footer.findViewWithTag<Button>("next"))
+                    assertFalse(button.defaultFocusHighlightEnabled)
+                    var downTime = 0L
+                    fun send(action: Int, vararg xs: Float) {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (action == MotionEvent.ACTION_DOWN) downTime = now
+                        val properties = Array(xs.size) { i -> MotionEvent.PointerProperties().apply {
+                            id = i
+                            toolType = MotionEvent.TOOL_TYPE_FINGER
+                        } }
+                        val points = Array(xs.size) { i -> MotionEvent.PointerCoords().apply {
+                            x = xs[i]
+                            y = button.height / 2f
+                            pressure = 1f
+                            size = 1f
+                        } }
+                        val event = MotionEvent.obtain(downTime, now, action, xs.size, properties, points,
+                            0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+                        try { assertTrue(button.dispatchTouchEvent(event)) } finally { event.recycle() }
+                    }
+                    fun release(x: Float) {
+                        send(MotionEvent.ACTION_UP, x)
+                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    }
+                    val middle = button.width / 2f
+                    send(MotionEvent.ACTION_DOWN, middle)
+                    send(MotionEvent.ACTION_MOVE, -1f)
+                    send(MotionEvent.ACTION_MOVE, middle)
+                    release(middle)
+                    assertTrue(clicks.isEmpty())
+
+                    send(MotionEvent.ACTION_DOWN, middle)
+                    val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+                    send(MotionEvent.ACTION_POINTER_DOWN or second, middle, button.width + 1f)
+                    send(MotionEvent.ACTION_POINTER_UP or second, middle, middle)
+                    release(middle)
+                    assertTrue(clicks.isEmpty())
+
+                    send(MotionEvent.ACTION_DOWN, middle)
+                    send(MotionEvent.ACTION_MOVE, button.width.toFloat())
+                    release(middle)
+                    assertEquals(listOf("next"), clicks)
+
+                    send(MotionEvent.ACTION_DOWN, middle)
+                    bind("finish")
+                    assertSame(button, footer.findViewWithTag<Button>("finish"))
+                    release(middle)
+                    assertEquals(listOf("next"), clicks)
+
+                    size(24)
+                    send(MotionEvent.ACTION_DOWN, 12f)
+                    send(MotionEvent.ACTION_MOVE, -12f)
+                    release(12f)
+                    assertEquals(listOf("next", "finish"), clicks)
+                } finally {
+                    footer.retire()
+                }
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun footerRetainsThePressedActionThroughPaletteChangesInBothThemes() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
