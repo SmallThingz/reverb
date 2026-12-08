@@ -529,6 +529,42 @@ class NativeCalibrationTimedVisualTest {
         assertFalse(inTraversal())
     }
 
+    @Test fun throwingStartReleasesOnlyItsPressAndDoesNotCancelAnUnconfirmedSample() = mounted {
+        for (nested in listOf(false, true)) {
+            val failure = IllegalStateException("start failed")
+            val events = mutableListOf<String>()
+            var throwOnce = true
+            lateinit var button: NativeCalibrationPressButton
+            fun touch(action: Int, time: Long) {
+                val e = MotionEvent.obtain(10L, time, action, 12f, 12f, 0)
+                try { assertTrue(button.dispatchTouchEvent(e)) } finally { e.recycle() }
+            }
+            button = NativeCalibrationPressButton(activity, ReverbCalibrationFaceIds.press, frames) { event ->
+                events += event
+                if (event == "down" && throwOnce) {
+                    throwOnce = false
+                    if (nested) touch(MotionEvent.ACTION_DOWN, 10L) // Same pointer id and timestamp.
+                    throw failure
+                }
+            }
+            layer.addView(button, 320, 64)
+            try {
+                button.layout(0, 0, 320, 64)
+                button.bind(NativeItem("calibration.press", activity.getString(R.string.silence_calibrate),
+                    "idle", "settings-calibration"), false)
+                assertSame(failure, assertThrows(IllegalStateException::class.java) { touch(MotionEvent.ACTION_DOWN, 10L) })
+                assertEquals(nested, button.isPressed)
+                touch(MotionEvent.ACTION_UP, 11L)
+                assertEquals(if (nested) listOf("down", "down", "tap") else listOf("down"), events)
+                assertTrue(button.performClick())
+                assertEquals("click", events.last())
+            } finally {
+                button.retire()
+                layer.removeView(button)
+            }
+        }
+    }
+
     @Test fun frameworkClickThatRebindsToPreviewCannotDispatchTheLiveAction() = mounted {
         val press = bind("timed", .5f, sample = 19L)
         var frameworkClicks = 0
