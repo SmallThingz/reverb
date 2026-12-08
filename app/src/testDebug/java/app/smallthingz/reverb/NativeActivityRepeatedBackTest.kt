@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
@@ -66,7 +69,7 @@ class NativeActivityRepeatedBackTest {
                 assertEquals(listOf("home", "incidents"), routes.snapshot())
                 assertEquals("incidents", activity.nativeScreenRoute())
 
-                val outgoing = field<Map<String, NativeScreen>>(activity, "owners").getValue("incidents")
+                val outgoing = field<Map<String, NativeScreen<NativePage>>>(activity, "owners").getValue("incidents")
                 dispatcher.onBackPressed()
                 assertTrue(motion.closingToHome)
                 assertEquals(listOf("home", "incidents"), routes.snapshot())
@@ -83,14 +86,14 @@ class NativeActivityRepeatedBackTest {
                 assertEquals("Repeated Back escaped the active closing animation", 0, exits)
                 assertFalse(activity.isFinishing)
                 assertEquals(listOf("home", "incidents"), routes.snapshot())
-                assertSame(outgoing, field<Map<String, NativeScreen>>(activity, "owners")["incidents"])
+                assertSame(outgoing, field<Map<String, NativeScreen<NativePage>>>(activity, "owners")["incidents"])
                 assertTrue(motion.closingToHome)
                 assertSame(close, field<ValueAnimator>(motion, "animator"))
 
                 close.end()
                 assertFalse(motion.moving)
                 assertEquals(listOf("home"), routes.snapshot())
-                assertFalse(field<Map<String, NativeScreen>>(activity, "owners").containsKey("incidents"))
+                assertFalse(field<Map<String, NativeScreen<NativePage>>>(activity, "owners").containsKey("incidents"))
                 assertEquals("home", activity.nativeScreenRoute())
                 dispatcher.onBackPressed()
                 assertEquals("Settled Home must delegate root Back exactly once", 1, exits)

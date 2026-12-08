@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
 import smallthingz.ui.components.NativeModalWindowRuntime
 import smallthingz.ui.components.waveform.ProgressiveWaveformData
 import smallthingz.ui.components.waveform.ProgressiveWaveformFrame

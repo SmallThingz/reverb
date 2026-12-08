@@ -15,8 +15,8 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import app.smallthingz.reverb.NativeAnchoredMenu
-import app.smallthingz.reverb.NativeAnchoredMenuModel
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.NativeBlobBinding
 import app.smallthingz.reverb.NativePage
@@ -111,7 +111,7 @@ class LibraryMenuPointerOriginTest {
         }
         private val controller get() = checkNotNull(field(window, "anchoredMenu"))
         private val menu get() = field(controller, "menu") as NativeAnchoredMenu?
-        private fun page(model: NativeAnchoredMenuModel? = null) = NativePage("Library",
+        private fun page(model: NativeAnchoredMenuModel<NativeItem>? = null) = NativePage("Library",
             listOf(NativeItem(recording, "Recording", kind = "library-recording")), anchoredMenu = model)
 
         init {

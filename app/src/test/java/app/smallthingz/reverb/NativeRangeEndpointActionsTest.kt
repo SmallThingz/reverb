@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionAnchor
 import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationEdit
 import android.app.Application
@@ -134,6 +136,63 @@ class NativeRangeEndpointActionsTest : HomeRecorderFixture() {
         controller.windowFocusChanged(true)
         pressLeft()
         assertRange(1.0, 2.0, editingEnd = true)
+    }
+
+    @Test fun standardClickDeliversOneEndEventOnlyWhileAdmitted() = withEndpoint {
+        val end = endpoint
+        val parent = end.parent as FrameLayout
+        val manager = activity.getSystemService(android.view.accessibility.AccessibilityManager::class.java)!!
+        val accessibility = org.robolectric.Shadows.shadowOf(manager)
+        val wasEnabled = manager.isEnabled
+        val previous = parent.accessibilityDelegate
+        val clicks = mutableListOf<Long>()
+        // Read the framework's source ID without an AccessibilityService connection.
+        fun nodeId(record: Any): Long = org.robolectric.util.ReflectionHelpers.callInstanceMethod(record, "getSourceNodeId")
+        try {
+            accessibility.setEnabled(true)
+            assertTrue(manager.isEnabled)
+            val expectedSource = nodeId(end.createAccessibilityNodeInfo())
+            val start = checkNotNull(nativeHomeTimelineControls(wave)).endpoint(false)
+            assertNotEquals(nodeId(start.createAccessibilityNodeInfo()), expectedSource)
+            // Observe the actual child's request to its direct mounted parent. Never install
+            // a click listener or delegate on the endpoint, or create/send an event for it.
+            parent.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onRequestSendAccessibilityEvent(host: android.view.ViewGroup, child: View,
+                    event: android.view.accessibility.AccessibilityEvent): Boolean {
+                    val allowed = previous?.onRequestSendAccessibilityEvent(host, child, event)
+                        ?: super.onRequestSendAccessibilityEvent(host, child, event)
+                    if (event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                        assertTrue(allowed)
+                        assertSame(parent, host)
+                        assertSame(end, child)
+                        assertSame(host, child.parent)
+                        clicks += nodeId(event)
+                    }
+                    return allowed
+                }
+            }
+            fun click() = end.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+            assertVisible(end)
+            assertRange(1.0, 3.0, editingEnd = false)
+            assertFalse(root.hasWindowFocus())
+            assertFalse(click())
+            assertTrue(clicks.isEmpty())
+            controller.windowFocusChanged(true)
+            assertTrue(end.hasWindowFocus())
+            assertFalse(end.createAccessibilityNodeInfo().isSelected)
+            assertTrue(click())
+            main.idleFor(Duration.ofMillis(50))
+            assertRange(1.0, 3.0, editingEnd = true)
+            assertTrue(end.createAccessibilityNodeInfo().isSelected)
+            assertEquals(listOf(expectedSource), clicks)
+            controller.windowFocusChanged(false)
+            assertFalse(click())
+            main.idleFor(Duration.ofMillis(50))
+            assertRange(1.0, 3.0, editingEnd = true)
+            assertEquals(listOf(expectedSource), clicks)
+        } finally {
+            try { parent.accessibilityDelegate = previous } finally { accessibility.setEnabled(wasEnabled) }
+        }
     }
 
     private fun withEndpoint(check: () -> Unit) {

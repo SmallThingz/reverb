@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.reverbTypography
+
 import android.app.Application
 import android.content.ContextWrapper
 import android.content.res.Resources
@@ -22,7 +24,7 @@ class SettingsEditorAppearanceBindingTest {
         val reads = mutableListOf<Int>()
         var width: Float? = null
         var alpha: Int? = null
-        val port = ReverbAndroidTypography.port()
+        val port = reverbTypography
         val res = object : Resources(app.assets, app.resources.displayMetrics, app.resources.configuration) {
             override fun getDimension(id: Int): Float {
                 if (id != R.dimen.native_editor_cursor_width) return super.getDimension(id)

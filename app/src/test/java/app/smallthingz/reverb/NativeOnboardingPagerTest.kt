@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerViewport
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerMotion
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Application
@@ -246,7 +250,7 @@ class NativeOnboardingPagerTest {
     @Test fun nonzeroVelocityFlingKeepsSpringSamplesAcrossPositiveScalesThenConsumesOnlyRemainder() {
         val motion = NativeOnboardingPagerMotion(440f, -500f, false)
         val deltas = mutableListOf<Float>()
-        val consume: (Float) -> Float = { deltas.add(it); it }
+        val consume = NativeOnboardingPagerMotion.DeltaConsumer { deltas.add(it); it }
         val start = 1_000_000_000L
         assertTrue(deltas.isEmpty())
         assertNull(motion.frame(start, 2f, consume))
@@ -299,10 +303,10 @@ class NativeOnboardingPagerTest {
         val motion = NativeOnboardingPagerMotion(880f, -2500f, false)
         val start = 1_000_000_000L
         var placed = 1120f
-        val consume: (Float) -> Float = { placed += it; it }
+        val consume = NativeOnboardingPagerMotion.DeltaConsumer { placed += it; it }
         assertNull(motion.frame(start, 1f, consume))
         assertNull(motion.frame(start + 150_000_000L, 1f, consume))
-        val residual = motion.frame(start + 166_000_000L, 0f) { consume(it - .4f) }
+        val residual = motion.frame(start + 166_000_000L, 0f) { consume.consume(it - .4f) }
         assertEquals(-2379.8218f, residual!!, .0001f)
         assertEquals(.4f, motion.remainingDistancePx, .0001f)
         assertEquals(2000, kotlin.math.round(placed).toInt())
@@ -351,7 +355,7 @@ class NativeOnboardingPagerTest {
     private class Scene(val activity: Activity) {
         private val root = FrameLayout(activity).also { activity.setContentView(it) }
         lateinit var pager: NativeOnboardingPagerViewport
-        private lateinit var model: NativeOnboardingPagerModel
+        private lateinit var model: NativeOnboardingPagerModel<NativePage, NativeItem>
         val reports = mutableListOf<Report>()
         val last get() = reports.last()
         private var rtl = false
@@ -371,7 +375,7 @@ class NativeOnboardingPagerTest {
             val pages = List(3) { NativePage(it.toString(), emptyList()) }
             repeat(pages.size) { pager.addView(FrameLayout(activity), FrameLayout.LayoutParams(-1, -1)) }
             root.addView(pager, FrameLayout.LayoutParams(0, 100))
-            model = NativeOnboardingPagerModel(pages, emptyList(), page, fraction, page, null, false,
+            model = NativeOnboardingPagerModel<NativePage, NativeItem>(pages, emptyList(), page, fraction, page, null, false,
                 false, List(3) { 0 }, true, onPosition = { current, offset, moving, _ ->
                     reports.add(Report(current, offset, pager.targetPage, moving))
                 }, onVertical = { _, _ -> })

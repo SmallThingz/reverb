@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativePanelDrag
+import app.smallthingz.nativecomponents.reverb.backPanelPose
+import app.smallthingz.nativecomponents.reverb.horizontalPanelSign
 import androidx.activity.BackEventCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

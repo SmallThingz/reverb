@@ -1,10 +1,13 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.ReverbCalibrationFaceIds
+
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+
 import android.app.Activity
 import android.app.Application
 import android.view.MotionEvent
 import android.view.ViewConfiguration
-import app.smallthingz.reverb.NativeCalibrationPressButton
 import app.smallthingz.reverb.NativeItem
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,7 +22,7 @@ import org.robolectric.annotation.Config
 class SettingsCalibrationGestureTest {
     private val events = mutableListOf<String>()
     private val item = NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration")
-    private val button: NativeCalibrationPressButton = NativeCalibrationPressButton(RuntimeEnvironment.getApplication()) { action ->
+    private val button: NativeCalibrationPressButton = NativeCalibrationPressButton(RuntimeEnvironment.getApplication(), ReverbCalibrationFaceIds.press) { action ->
         events += action
         if (action == "tap") bind("timed")
     }.apply { layout(0, 0, 300, 100); bind(item) }

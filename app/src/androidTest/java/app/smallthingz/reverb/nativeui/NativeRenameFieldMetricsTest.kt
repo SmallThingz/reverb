@@ -67,7 +67,7 @@ class NativeRenameFieldMetricsTest {
         lateinit var host: FrameLayout
         var renderer: NativeReverbWindow? = null
         var screen: NativeLibraryScreen? = null
-        val saveActions = mutableListOf<String>()
+        val editorSubmissions = mutableListOf<String>()
         fun views() = descendants(host)
         fun field() = views().filterIsInstance<EditText>().singleOrNull { (it.tag as? String)?.endsWith(".name-edit") == true }
         fun errorView() = views().filterIsInstance<TextView>().singleOrNull {
@@ -85,8 +85,11 @@ class NativeRenameFieldMetricsTest {
                         (viewportDp.second * density).roundToInt()))
                     activity.setContentView(frame)
                 }
-                val window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { id, value ->
-                    if (id.endsWith(".save")) saveActions += id
+                val window = NativeReverbWindow(activity, host, NativeBlobBinding(activity),
+                    onRenameEditorSubmit = { mount, raw ->
+                        editorSubmissions += raw
+                        screen?.submitRenameFromEditor(mount, raw) == true
+                    }) { id, value ->
                     requireNotNull(screen).action(id, value)
                     true
                 }
@@ -146,7 +149,7 @@ class NativeRenameFieldMetricsTest {
                 editor != null && editor.height > 0 && editor.hasWindowFocus() && host.findFocus() === editor &&
                     insets != null && insets.isVisible(ime) && insets.getInsets(ime).bottom > 0
             }
-            afterOpen?.invoke(host, requireNotNull(renderer), requireNotNull(screen), saveActions)
+            afterOpen?.invoke(host, requireNotNull(renderer), requireNotNull(screen), editorSubmissions)
             if (restoreFocus) {
                 lateinit var previous: EditText
                 runOnDeviceMain {
@@ -170,12 +173,13 @@ class NativeRenameFieldMetricsTest {
                     focused = requireNotNull(field())
                     assertTrue(focused.isFocused)
                     focused.editableText.clear()
+                    assertTrue(focused.isFocused && focused.isShown && focused.isAttachedToWindow && focused.hasWindowFocus())
                     val connection = requireNotNull(focused.onCreateInputConnection(EditorInfo()))
                     assertTrue(connection.performEditorAction(EditorInfo.IME_ACTION_DONE))
                 }
                 await("laid-out rename validation message") { errorView()?.height?.let { it > 0 } == true }
                 runOnDeviceMain {
-                    assertEquals(listOf((focused.tag as String).removeSuffix(".name-edit") + ".save"), saveActions)
+                    assertEquals(listOf(""), editorSubmissions)
                     assertSame(focused, field())
                     assertTrue(focused.isFocused)
                     assertEquals(0, focused.selectionStart)
@@ -215,11 +219,7 @@ class NativeRenameFieldMetricsTest {
                 val palette = NativeReaderPalette.resolve(expected, dark)
                 assertEquals(palette.onSurface, editor.currentTextColor)
                 assertEquals(palette.onSurfaceVariant, editor.currentHintTextColor)
-                val colors = expected.obtainStyledAttributes(intArrayOf(android.R.attr.textColorHighlight))
-                try {
-                    assertTrue(colors.hasValue(0))
-                    assertEquals(colors.getColor(0, 0), editor.highlightColor)
-                } finally { colors.recycle() }
+                assertEquals((palette.primary and 0x00ffffff) or (102 shl 24), editor.highlightColor)
                 // Sample both pixels of the 2dp focused outline at the fixture's 160dpi.
                 val image = Bitmap.createBitmap(editor.width, editor.height, Bitmap.Config.ARGB_8888)
                 try {
@@ -237,6 +237,7 @@ class NativeRenameFieldMetricsTest {
                     val buffer = editor.editableText
                     val before = buffer.toString()
                     val attrs = EditorInfo()
+                    assertTrue(editor.isFocused && editor.isShown && editor.isAttachedToWindow && editor.hasWindowFocus())
                     connection = requireNotNull(editor.onCreateInputConnection(attrs))
                     assertEquals(EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_FORCE_ASCII or
                         EditorInfo.IME_FLAG_NO_FULLSCREEN, attrs.imeOptions)
@@ -268,7 +269,7 @@ class NativeRenameFieldMetricsTest {
                 await("same rename session accepted IME Done and published validation") {
                     val item = route.page().items.single { it.id == editor.tag }
                     item.editorRestoreKey == key && item.validationError == host.context.getString(R.string.rename_recording_illegal_chars) &&
-                        saves == listOf(item.id.removeSuffix(".name-edit") + ".save")
+                        saves == listOf(item.value)
                 }
                 runOnDeviceMain {
                     cancel = descendants(host).filterIsInstance<Button>().single { it.text.toString() ==
@@ -329,12 +330,40 @@ class NativeRenameFieldMetricsTest {
 
     private fun top(view: View) = IntArray(2).also { view.getLocationOnScreen(it) }[1]
 
-    @Test fun supportingTextIsOutsideBorderHeightAndIncludedInTotal() = withRename(support = true) { editor, message ->
+    @Test fun supportingTextIsOutsideBorderHeightAndIncludedInTotal() = withRename(support = true, initiallyDark = false) { editor, message ->
         val support = requireNotNull(message)
+        val errorInk = 0xffb3261e.toInt() // released light error role
+        assertTrue(support.isShown && editor.isFocused)
+        assertEquals(errorInk, support.currentTextColor)
+        val outline = Bitmap.createBitmap(editor.width, editor.height, Bitmap.Config.ARGB_8888)
+        try {
+            editor.background.draw(Canvas(outline))
+            for (y in 0..1) assertEquals(errorInk, outline.getPixel(outline.width / 2, y))
+        } finally { outline.recycle() }
+        // Inline rename: field and support share the outer inset; the support does not
+        // repeat the editor's horizontal padding or the modal field's supporting-box inset.
         assertEquals(56, editor.height)
-        assertEquals(20, support.height)
+        assertEquals(16, editor.compoundPaddingLeft)
+        assertEquals(16, editor.compoundPaddingRight)
+        val group = editor.parent as ViewGroup
+        assertSame(group, support.parent)
+        assertEquals(editor.left, support.left)
+        assertEquals(editor.right, support.right)
+        assertEquals(group.width, support.width)
+        assertEquals(listOf(0, 0, 0, 0), listOf(support.paddingLeft, support.paddingTop,
+            support.paddingRight, support.paddingBottom))
+        assertFalse(support.includeFontPadding)
+        val expectedSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, support.resources.displayMetrics)
+        assertEquals(expectedSize, support.textSize, .01f)
+        val layout = requireNotNull(support.layout)
+        assertTrue(support.text.isNotEmpty() && layout.lineCount > 0)
+        assertEquals(support.width, layout.width)
+        assertEquals(support.text.length, layout.getLineVisibleEnd(layout.lineCount - 1))
+        for (i in 0 until layout.lineCount) assertEquals(0, layout.getEllipsisCount(i))
+        assertEquals(layout.height, support.measuredHeight)
+        assertEquals(support.measuredHeight, support.height)
         assertEquals(top(editor) + editor.height, top(support))
-        assertEquals(76, top(support) + support.height - top(editor))
+        assertEquals(editor.height + layout.height, group.height)
     }
 
     private fun measureHeight(view: View, maximum: Int): Int {

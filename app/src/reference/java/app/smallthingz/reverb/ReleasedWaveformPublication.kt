@@ -1,0 +1,4 @@
+package app.smallthingz.reverb
+
+internal typealias ProgressiveWaveformSnapshot = app.smallthingz.nativecomponents.reverb.ProgressiveWaveformSnapshot
+internal typealias ProgressiveWaveformAccumulator = app.smallthingz.nativecomponents.reverb.ProgressiveWaveformAccumulator

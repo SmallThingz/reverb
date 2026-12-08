@@ -6,7 +6,7 @@ import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
 import app.smallthingz.reverb.LibraryScreenFixture
-import app.smallthingz.reverb.NativeCatalogScrollView
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollView
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
 import org.junit.Test
@@ -30,7 +30,10 @@ internal class LibraryRevealFixture : AutoCloseable {
         library.start()
     }
 
-    fun present(height: Int, viewport: Int, width: Int = 400, rename: Boolean = false) {
+    fun present(height: Int, viewport: Int, width: Int = 400) = place(height, viewport, width, null)
+    fun presentRename(viewport: Int, width: Int = 400, outline: Int = 106) = place(0, viewport, width, outline)
+
+    private fun place(height: Int, viewport: Int, width: Int, renameOutline: Int?) {
         val page = library.page()
         val target = page.detailTarget
         view.detailReveal.update(target)
@@ -40,22 +43,31 @@ internal class LibraryRevealFixture : AutoCloseable {
         val geometry = mutableListOf(4000)
         if (target != null) {
             val indices = page.items.indices.filter { page.items[it].id.startsWith(target.key + ".") }
-            for ((order, index) in indices.withIndex()) {
-                val item = page.items[index]
-                val top = if (!rename) height * order / indices.size else when {
-                    item.id.endsWith(".name") -> 0
-                    item.id.endsWith(".name-edit") -> 42
-                    else -> height - 56
+            if (renameOutline == null) {
+                for ((order, index) in indices.withIndex()) {
+                    geometry.addAll(listOf(index, 0, origin + height * order / indices.size, width,
+                        origin + height * (order + 1) / indices.size))
                 }
-                val bottom = if (!rename) height * (order + 1) / indices.size else when {
-                    item.id.endsWith(".name") -> 42
-                    item.id.endsWith(".name-edit") -> 148
-                    else -> height
+            } else {
+                // Model the measured outline, optional adjacent support, and a paired footer.
+                val ids = indices.map { page.items[it].id.removePrefix(target.key + ".") }
+                val support = if ("name-error" in ids) 30 else 0
+                assertEquals(listOf("name-edit") + (if (support > 0) listOf("name-error") else emptyList()) +
+                    listOf("cancel", "save"), ids)
+                val footer = renameOutline + support + 6
+                for ((order, index) in indices.withIndex()) {
+                    val bounds = when (ids[order]) {
+                        "name-edit" -> listOf(0, origin, width, origin + renameOutline)
+                        "name-error" -> listOf(0, origin + renameOutline, width, origin + renameOutline + support)
+                        "cancel" -> listOf(0, origin + footer, (width - 6) / 2, origin + footer + 56)
+                        else -> listOf((width - 6) / 2 + 6, origin + footer, width, origin + footer + 56)
+                    }
+                    geometry.add(index)
+                    geometry.addAll(bounds)
                 }
-                geometry.addAll(listOf(index, 0, origin + top, width, origin + bottom))
             }
         }
-        val editor = if (rename) EditText(view.context).apply { setPadding(0, 42, 0, 0) } else null
+        val editor = if (renameOutline != null) EditText(view.context).apply { setPadding(0, 42, 0, 0) } else null
         view.detailReveal.bind(view, page.items, geometry.toIntArray(), editor) { placements++; true }
         view.viewTreeObserver.dispatchOnPreDraw()
     }

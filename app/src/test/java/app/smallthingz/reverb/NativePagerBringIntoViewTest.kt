@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.onboardingRevealDistance
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

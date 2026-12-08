@@ -6,7 +6,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.reverb.Contact
-import app.smallthingz.reverb.NativeLibraryPanelViewport
+import app.smallthingz.nativecomponents.reverb.NativeLibraryPanelViewport
 import app.smallthingz.reverb.NativeMotionEvents
 import app.smallthingz.reverb.NativeMotionHostFixture
 import org.junit.Assert.*

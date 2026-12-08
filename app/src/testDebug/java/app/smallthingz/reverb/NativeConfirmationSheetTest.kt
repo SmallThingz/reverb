@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
 import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
@@ -53,7 +56,7 @@ class NativeConfirmationSheetTest {
         val caller = listOf(NativeItem("nav:library", "Library"), NativeItem("home.record", "Record"))
         val page = NativePage("Home", caller, sheet = sheet)
         val calls = mutableListOf<String>()
-        val owner = object : NativeScreen {
+        val owner = object : NativeScreen<NativePage> {
             override fun page() = page
             override fun action(id: String, value: String) {
                 calls += id
@@ -61,11 +64,13 @@ class NativeConfirmationSheetTest {
             }
         }
         field("started").set(activity, true)
-        field("motion").set(activity, NativeScreenMotion(activity))
+        field("motion").set(activity, NativeScreenMotion(
+            activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+        ) { reverbButtonPresentation })
         field("root").set(activity, FrameLayout(activity))
         field("routes").set(activity, NativeRouteStack(false, null))
         @Suppress("UNCHECKED_CAST")
-        (field("owners").get(activity) as MutableMap<String, NativeScreen>)["home"] = owner
+        (field("owners").get(activity) as MutableMap<String, NativeScreen<NativePage>>)["home"] = owner
         field("presented").set(activity, page.copy(sheet = sheet.copy(actions = listOf(cancel, confirm.copy(enabled = false)))))
         for (id in listOf("nav:back", "nav:library", "home.record", confirm.id))
             assertFalse(id, activity.dispatchNativeAction(id, ""))

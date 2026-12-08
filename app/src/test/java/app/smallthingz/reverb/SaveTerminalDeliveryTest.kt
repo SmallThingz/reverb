@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.deliverTerminalResult
+import app.smallthingz.nativecomponents.reverb.deliverVisibleTerminalOrFallback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

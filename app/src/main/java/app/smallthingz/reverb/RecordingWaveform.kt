@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import app.smallthingz.nativecomponents.reverb.WaveformEnvelope
 import android.content.Context
 import android.os.ParcelFileDescriptor
@@ -533,10 +535,10 @@ internal fun readRecordingWaveformEnvelopeProgressive(
     pass: RangeWaveformPass,
     cleanup: RecordingReadCleanup,
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
-): FloatArray = withRecordingWavChannel(context, recording, cleanup) { channel ->
+): Unit = withRecordingWavChannel(context, recording, cleanup) { channel ->
     if (channelHasFlac(channel)) {
         cleanup.use(FlacPcmDecoder(channel, cleanup), release = { it.close() }) { decoder ->
-            samplePcmWaveformEnvelopeProgressive(decoder.info.pcmLayout, pass, { first, frames, scratch ->
+            streamPcmWaveformEnvelopeProgressive(decoder.info.pcmLayout, pass, { first, frames, scratch ->
                 var position = 0
                 decoder.readFrames(first, frames.toLong()) { bytes, offset, count ->
                     bytes.copyInto(scratch, position, offset, offset + count)
@@ -546,34 +548,33 @@ internal fun readRecordingWaveformEnvelopeProgressive(
         }
     } else {
         val layout = readWavPcmLayout(channel)
-        sampleWavWaveformEnvelopeProgressive(channel, layout, pass, onBucket)
+        streamWavWaveformEnvelopeProgressive(channel, layout, pass, onBucket)
     }
 }
 
-internal fun sampleWavWaveformEnvelopeProgressive(
+internal fun streamWavWaveformEnvelopeProgressive(
     channel: FileChannel,
     layout: WavPcmLayout,
     pass: RangeWaveformPass,
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
-): FloatArray {
+) {
     var probeBuffer: ByteBuffer? = null
-    return samplePcmWaveformEnvelopeProgressive(layout, pass, { first, frames, scratch ->
+    streamPcmWaveformEnvelopeProgressive(layout, pass, { first, frames, scratch ->
         val buffer = probeBuffer ?: ByteBuffer.wrap(scratch).also { probeBuffer = it }
         requireReadAt(channel, layout.dataOffsetBytes + first * layout.frameBytes, buffer, frames * layout.frameBytes)
     }, onBucket)
 }
 
 /** Both containers sample the same PCM positions and reuse one probe-sized buffer. */
-internal fun samplePcmWaveformEnvelopeProgressive(
+internal fun streamPcmWaveformEnvelopeProgressive(
     layout: WavPcmLayout,
     pass: RangeWaveformPass,
     readPcm: (first: Long, frames: Int, scratch: ByteArray) -> Unit,
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
-): FloatArray {
+) {
     val buckets = pass.bucketCount
-    val envelope = FloatArray(buckets)
     val totalFrames = layout.frameCount
-    if (totalFrames <= 0L) return envelope
+    if (totalFrames <= 0L) return
     val scratch = ByteArray(pass.framesPerProbe * layout.frameBytes)
 
     for (bucket in 0 until buckets) {
@@ -591,10 +592,8 @@ internal fun samplePcmWaveformEnvelopeProgressive(
             peak = maxOf(peak, WaveformEnvelope.peak(scratch, readFrames * layout.frameBytes, layout.sampleFormat.bytesPerSample))
         }
         val shaped = shapeWaveformMagnitude(peak.coerceIn(0f, 1f))
-        envelope[bucket] = shaped
         if (!onBucket(bucket, shaped)) break
     }
-    return envelope
 }
 
 internal fun requireReadAt(

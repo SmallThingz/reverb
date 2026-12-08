@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationSlots
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationWheel
 import androidx.activity.ComponentActivity
 import android.app.Application
 import android.content.Context
@@ -84,6 +87,81 @@ class NativeSettingsPublicationOwnerTest {
         assertEquals(31, f.owner.snapshot.quickSaveSeconds)
         assertEquals(listOf(31), f.published)
         assertNull(f.field().validationError)
+    }
+
+    @Test fun retainedPanelReentryRehydratesButSameRouteStopPreservesItsDraft() = Fixture().use { f ->
+        f.edit("0031")
+        val screen = f.screen
+        val oldActivation = f.owner.state.activation
+        val oldModel = requireNotNull(f.field().settingsDuration)
+        screen.stop() // Activity suspension, not navigation: the host still owns Settings.
+        assertSame(oldActivation, f.owner.state.activation)
+        assertTrue(f.owner.state.hasUnsavedChanges)
+        screen.start()
+        assertSame(oldActivation, f.owner.state.activation)
+        assertEquals("0031", f.field().value) // No explicit hydration on this path.
+        f.edit("30") // Keep the invalid overlay canonical-equal to the reopening baseline.
+        f.edit("invalid")
+        f.hide()
+        assertFalse(f.owner.state.active)
+        assertFalse(f.owner.state.interactionReady)
+        assertFalse(f.owner.acceptsInput(oldActivation))
+        f.resumeRetained()
+        assertSame(screen, f.screen)
+        assertNotSame(oldActivation, f.owner.state.activation)
+        assertFalse(f.owner.state.interactionReady)
+        val locked = f.screen.page()
+        assertFalse(locked.editorsReady)
+        assertFalse(locked.items.any { it.id == "loading" })
+        assertTrue(locked.items.any { it.id == "audio.title" })
+        assertTrue(locked.items.any { it.id == "storage.title" })
+        val lockedDuration = locked.items.single { it.id == "quick.duration" }
+        assertEquals("30", lockedDuration.value)
+        val lockedModel = requireNotNull(lockedDuration.settingsDuration)
+        assertNull(lockedModel.readOwner())
+        val bodyActions = locked.items.filter { it.kind !in listOf("text", "heading") &&
+            it.id !in listOf("nav:back", "undo", "save") }
+        assertTrue(bodyActions.isNotEmpty())
+        assertTrue(bodyActions.all { !it.enabled })
+        val revision = f.owner.state.editRevision
+        f.screen.action("quick.duration", "32")
+        f.screen.action("quick.save", "")
+        assertEquals(revision, f.owner.state.editRevision)
+        assertEquals(30, f.owner.snapshot.quickSaveSeconds)
+        assertNull(oldModel.readOwner())
+        f.hydrate()
+        assertNull(oldModel.readOwner())
+        assertNull(lockedModel.readOwner())
+        assertNotNull(requireNotNull(f.field().settingsDuration).readOwner())
+        assertEquals("30", f.field().value)
+        assertNull(f.field().validationError)
+        f.edit("32")
+        assertEquals(32, f.owner.snapshot.quickSaveSeconds)
+    }
+
+    @Test fun hiddenAttemptOverridesStayLiveButNeverEnterANewPanelsSavedState() {
+        for (reenterBeforeFinish in listOf(false, true)) Fixture().use { f ->
+            f.edit("0031")
+            // A real UI attempt, not a disk commit or a mocked persistence authority.
+            val attempt = requireNotNull(f.owner.draft.beginPersistence())
+            f.hide()
+            assertTrue(f.owner.state.persisting)
+            val hidden = f.screen.saveState()
+            assertFalse(hidden.containsKey("rawEditors"))
+            assertFalse(hidden.containsKey("editorModels"))
+            if (reenterBeforeFinish) f.resumeRetained()
+            f.owner.draft.finishPersistence(attempt)
+            if (reenterBeforeFinish) {
+                assertEquals("0031", f.field().value)
+                assertEquals(31, f.owner.snapshot.quickSaveSeconds)
+            } else {
+                assertFalse(f.screen.saveState().containsKey("rawEditors"))
+                f.resumeRetained()
+                assertFalse(f.owner.state.interactionReady)
+                f.hydrate()
+                assertEquals("30", f.field().value)
+            }
+        }
     }
 
     @Test fun hideReopenRevokesInputAndRetiresServiceAndPageOwners() = Fixture().use { f ->
@@ -262,6 +340,31 @@ class NativeSettingsPublicationOwnerTest {
         }
     }
 
+    @Test fun pauseWithoutStopRevokesInvalidRawDraftBackConfirmation() = Fixture().use { f ->
+        f.edit("invalid")
+        assertFalse(f.owner.state.hasUnsavedChanges)
+        assertNotNull(f.field().validationError)
+        val revision = f.owner.state.editRevision
+        val armedAt = SystemClock.uptimeMillis()
+        f.screen.back()
+        assertEquals(0, f.navigations)
+        assertTrue(f.screen.page().items.any { it.id == "back.hint" })
+
+        f.pauseAndResumeWithoutStop {
+            assertFalse(f.screen.page().items.any { it.id == "back.hint" })
+        }
+        assertFalse(f.screen.page().items.any { it.id == "back.hint" })
+        assertTrue(SystemClock.uptimeMillis() - armedAt in 0L..2_000L)
+        assertEquals(revision, f.owner.state.editRevision)
+        f.screen.back()
+        assertEquals(0, f.navigations)
+        assertEquals("invalid", f.field().value)
+        assertTrue(f.screen.page().items.any { it.id == "back.hint" })
+        f.screen.back()
+        assertEquals(1, f.navigations)
+        assertFalse(f.owner.state.hasUnsavedChanges)
+    }
+
     private class Fixture : LifecycleOwner, AutoCloseable {
         private val activity = run {
             // The legacy Robolectric window session samples APP_VISIBLE when the decor is registered.
@@ -289,10 +392,11 @@ class NativeSettingsPublicationOwnerTest {
         val published = mutableListOf<Int>()
         var renderFailure: RuntimeException? = null
         private var retired = false
+        var navigations = 0
         val owner = NativeSettingsOwner(context, root, lifecycle, scope, true,
             isPanelActive = { panelActive }, onThemePreview = {}, releaseInputFocus = {},
-            launchDirectory = { error("Unexpected directory launch") }, onBack = {})
-        var screen = settingsTestScreen(activity.get(), owner)
+            launchDirectory = { error("Unexpected directory launch") }, onBack = { navigations++ })
+        var screen = settingsTestScreen(activity.get(), owner, currentRoute = { panelActive })
             private set
         init {
             hydrate()
@@ -379,19 +483,29 @@ class NativeSettingsPublicationOwnerTest {
             assertTrue(field().enabled)
             screen.action("quick.duration", raw)
         }
+        fun pauseAndResumeWithoutStop(whilePaused: () -> Unit) {
+            activity.pause()
+            lifecycle.currentState = Lifecycle.State.STARTED
+            whilePaused()
+            activity.resume().windowFocusChanged(true)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+        }
         fun hide() {
-            screen.stop()
             panelActive = false
+            screen.stop()
             mounted = false
             slots.clear()
             boundDuration = null
-            owner.setActive(false)
         }
         fun reopen() {
             panelActive = true
-            owner.setActive(true)
+            screen = settingsTestScreen(activity.get(), owner, currentRoute = { panelActive }, start = false)
+            screen.start()
             hydrate()
-            screen = settingsTestScreen(activity.get(), owner)
+        }
+        fun resumeRetained() {
+            panelActive = true
+            screen.start()
         }
         fun retire() {
             if (retired) return
@@ -414,9 +528,12 @@ internal fun settingsTestScreen(
     hostActivity: ComponentActivity,
     owner: NativeSettingsOwner,
     saved: Bundle? = null,
+    currentRoute: () -> Boolean = { true },
+    start: Boolean = true,
 ): NativeSettingsScreen {
     val screen = NativeSettingsScreen(object : NativeScreenHost {
         override val activity = hostActivity
+        override val isCurrentRoute get() = currentRoute()
         override fun invalidate() {}
         override fun previewTheme(mode: AppThemeMode?) {}
         override fun navigate(route: String) = error("Unexpected navigation to $route")
@@ -425,7 +542,7 @@ internal fun settingsTestScreen(
     })
     saved?.let(screen::restoreState)
     NativeSettingsScreen::class.java.getDeclaredField("owner").apply { isAccessible = true }.set(screen, owner)
-    screen.start()
+    if (start) screen.start()
     return screen
 }
 

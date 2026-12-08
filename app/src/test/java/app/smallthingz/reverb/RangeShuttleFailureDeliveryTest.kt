@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
 import android.app.Application
 import android.os.Looper
 import android.widget.FrameLayout

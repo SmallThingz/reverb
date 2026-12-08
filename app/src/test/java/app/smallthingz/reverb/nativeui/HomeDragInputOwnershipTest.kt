@@ -1,5 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.reverb.R
+import app.smallthingz.reverb.reverbButtonPresentation
 import app.smallthingz.nativecomponents.reverb.NativeMeasuredBlob
 
 import android.os.SystemClock
@@ -13,7 +16,6 @@ import app.smallthingz.reverb.HomeClearServiceShadow
 import app.smallthingz.reverb.HomeRecorderFixture
 import app.smallthingz.reverb.NativeMotionEvents
 import app.smallthingz.reverb.NativePage
-import app.smallthingz.reverb.NativeScreenMotion
 import app.smallthingz.reverb.admitsNativeHomePull
 import app.smallthingz.reverb.RetentionMode
 import app.smallthingz.reverb.ReverbService.BufferSlot
@@ -34,7 +36,9 @@ import org.robolectric.util.ReflectionHelpers
     instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class HomeDragInputOwnershipTest : HomeRecorderFixture() {
-    private val host = NativeScreenMotion(activity)
+    private val host = NativeScreenMotion(
+        activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+    ) { reverbButtonPresentation }
     private val layer = FrameLayout(activity)
     private var presented: NativePage? = null
     private val touch = NativeMotionEvents(host::dispatchTouchEvent)

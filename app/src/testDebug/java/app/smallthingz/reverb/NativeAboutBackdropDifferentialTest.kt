@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeAboutBackdrop
+
 import android.os.Bundle
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -56,12 +58,12 @@ class NativeAboutBackdropDifferentialTest {
             check(state.containsKey("packet") == (bytes.size <= 65536))
             check(state.containsKey("scroll") == (bytes.size <= 65536))
             if (bytes.size <= 65536) check(state.getByteArray("packet") === bytes && state.getInt("scroll") == scroll)
-            fun read(bundle: Bundle) = NativeAboutBackdrop.restore(bundle)?.let { Triple(it.route, it.page, it.scroll) }
+            fun read(bundle: Bundle) = restoreNativeAboutBackdrop(bundle)?.let { Triple(it.route, it.page, it.scroll) }
             check(read(state) == expected)
             // Restore is its own input boundary. Bypass save, including with an oversized valid-looking packet.
             check(read(Bundle().apply { putByteArray("packet", bytes); putInt("scroll", scroll) }) == expected)
         }
-        check(NativeAboutBackdrop.restore(null) == null)
+        check(restoreNativeAboutBackdrop(null) == null)
         check(!NativeAboutBackdrop.save(null, 7).containsKey("scroll"))
         listOf(0, 1, 31, 32, 33, 63, 64, 65, 200).forEach { compare(packet(it), it - 32) }
         val good = packet(3)
@@ -84,5 +86,25 @@ class NativeAboutBackdropDifferentialTest {
             damaged[at] = random.nextInt(256).toByte()
             compare(damaged, random.nextInt())
         }
+    }
+
+    @Test fun invalidTailCannotPublishAPartialBackdropAndValidRowsAreNotRebuilt() {
+        val good = packet(3)
+        val rows = mutableListOf<NativeItem>()
+        var pages = 0
+        fun restore(bytes: ByteArray) = NativeAboutBackdrop.restore(
+            Bundle().apply { putByteArray("packet", bytes); putInt("scroll", 17) },
+            { id, label, value, kind, enabled, checked ->
+                NativeItem(id, label, value, kind, enabled, checked).also { rows.add(it) }
+            },
+            { title, items -> pages++; NativePage(title, items) },
+        )
+        // Truncate only the last byte: the first two rows would be available to a streaming decoder.
+        check(restore(good.copyOf(good.size - 1)) == null)
+        check(rows.isEmpty() && pages == 0)
+        val restored = requireNotNull(restore(good))
+        check(restored.route == "library" && restored.scroll == 17 && pages == 1)
+        check(rows.map { it.id } == listOf("id:0", "id:1", "id:2"))
+        check(restored.page.items.size == rows.size && rows.indices.all { restored.page.items[it] === rows[it] })
     }
 }

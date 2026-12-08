@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
@@ -419,12 +420,12 @@ internal fun encodeRetentionRecoveryConfiguration(configuration: RetentionConfig
 
 internal fun decodeRetentionRecoveryConfiguration(bytes: ByteArray): RetentionConfiguration? {
     if (bytes.size != RETENTION_RECOVERY_FILE_BYTES) return null
-    if (readIntLittleEndian(bytes, 0) != RETENTION_RECOVERY_MAGIC) return null
-    if (readIntLittleEndian(bytes, 4) != RETENTION_RECOVERY_VERSION) return null
-    if (readIntLittleEndian(bytes, RETENTION_RECOVERY_CRC_OFFSET) != crc32(bytes, 0, RETENTION_RECOVERY_CRC_OFFSET)) {
+    val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    if (buffer.getInt(0) != RETENTION_RECOVERY_MAGIC) return null
+    if (buffer.getInt(4) != RETENTION_RECOVERY_VERSION) return null
+    if (buffer.getInt(RETENTION_RECOVERY_CRC_OFFSET) != crc32(bytes, 0, RETENTION_RECOVERY_CRC_OFFSET)) {
         return null
     }
-    val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     buffer.position(8)
     val mode = RetentionMode.fromStorageOrNull(buffer.int) ?: return null
     val oneShotSeconds = buffer.long
@@ -600,12 +601,6 @@ private fun crc32(bytes: ByteArray, offset: Int, count: Int): Int = CRC32().run 
     update(bytes, offset, count)
     value.toInt()
 }
-
-private fun readIntLittleEndian(bytes: ByteArray, offset: Int): Int =
-    (bytes[offset].toInt() and 0xff) or
-        ((bytes[offset + 1].toInt() and 0xff) shl 8) or
-        ((bytes[offset + 2].toInt() and 0xff) shl 16) or
-        (bytes[offset + 3].toInt() shl 24)
 
 private const val RETENTION_RECOVERY_FILE_NAME = "retention-config.v1"
 private const val RETENTION_RECOVERY_MAGIC = 0x5254524e // RTRN

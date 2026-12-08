@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
 import app.smallthingz.nativecomponents.reverb.NativeConfirmationWindow
 import app.smallthingz.reverb.confirmationWindowResources
@@ -15,7 +17,6 @@ import app.smallthingz.reverb.NativeConfirmationSheet
 import app.smallthingz.reverb.NativeItem
 import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.NativeReverbWindow
-import app.smallthingz.reverb.NativeScreen
 import app.smallthingz.reverb.R
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowViewRootImpl
@@ -65,8 +66,8 @@ class NativeCaptureDiscardSheetTest {
         controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home")) })
         val clearLabel = activity.getString(R.string.clear_buffer)
         val route = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes").current
-        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen>>(activity, "owners")
-        owners[route] = object : NativeScreen {
+        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen<NativePage>>>(activity, "owners")
+        owners[route] = object : NativeScreen<NativePage> {
             override fun page() = page
             override fun action(id: String, value: String) {
                 events.add(id)

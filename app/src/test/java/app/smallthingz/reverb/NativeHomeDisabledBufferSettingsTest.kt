@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.content.ComponentName

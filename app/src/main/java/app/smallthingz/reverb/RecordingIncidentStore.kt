@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.throwAfterClosePreservingPrimary
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context

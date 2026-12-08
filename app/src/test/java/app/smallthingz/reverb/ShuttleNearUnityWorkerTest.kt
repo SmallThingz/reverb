@@ -83,7 +83,7 @@ class ShuttleNearUnityWorkerTest {
         val mismatches = mutableListOf<String>()
         try {
             val wav = File(root.toFile(), "frame-index.wav").apply {
-                writeBytes(buildWavHeaderBytes(hz, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(hz, 2, pcm.size.toLong()) + pcm)
             }
             val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L, 1_000L,
                 wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
@@ -189,7 +189,7 @@ class ShuttleNearUnityWorkerTest {
                     repeat(channels) { ch -> pcm.putShort(voicedSample(frame, hz, ch).toShort()) }
                 }
                 val wav = File(root.toFile(), "voiced-$channels.wav").apply {
-                    writeBytes(buildWavHeaderBytes(hz, channels, PcmSampleFormat.PCM_16, pcm.capacity().toLong()) +
+                    writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(hz, channels, pcm.capacity().toLong()) +
                         pcm.array())
                 }
                 val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L, 1_000L,
@@ -283,7 +283,7 @@ class ShuttleNearUnityWorkerTest {
             if (saved) {
                 val wav = File(root.toFile(), "saved.wav").apply {
                     outputStream().use { output ->
-                        output.write(buildWavHeaderBytes(SAMPLE_RATE, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()))
+                        output.write(PcmSampleFormat.PCM_16.wavEncoding.header(SAMPLE_RATE, 2, pcm.size.toLong()))
                         output.write(pcm)
                     }
                 }

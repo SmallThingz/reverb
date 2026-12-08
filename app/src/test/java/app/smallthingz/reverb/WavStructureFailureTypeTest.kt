@@ -9,7 +9,7 @@ import org.junit.Test
 
 class WavStructureFailureTypeTest {
     @Test fun readFailureIsNotMalformedContent() = fixture { file ->
-        file.writeBytes(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, 2) + byteArrayOf(0, 0))
+        file.writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, 2) + byteArrayOf(0, 0))
         val access = RandomAccessFile(file, "r")
         val channel = access.channel
         access.close()
@@ -18,7 +18,7 @@ class WavStructureFailureTypeTest {
 
     @Test fun malformedReadableStructureIsSeparatelyClassified() = fixture { file ->
         for (bytes in listOf(byteArrayOf(1, 2),
-            buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, 2) + byteArrayOf(0, 0, 3))) {
+            PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, 2) + byteArrayOf(0, 0, 3))) {
             file.writeBytes(bytes)
             RandomAccessFile(file, "r").use { access ->
                 assertThrows(InvalidWavStructureException::class.java) { readWavPcmLayout(access.channel) }

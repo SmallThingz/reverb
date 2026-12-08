@@ -12,7 +12,7 @@ import android.widget.FrameLayout
 import android.widget.Scroller
 import androidx.core.view.NestedScrollingParent2
 import androidx.core.view.ViewCompat
-import app.smallthingz.reverb.NativeCatalogScrollView
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollView
 import app.smallthingz.reverb.NativeMotionEvents
 import kotlin.math.exp
 import kotlin.math.roundToInt

@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsCommitBarrier
+import app.smallthingz.nativecomponents.reverb.NotificationDurationBinding
+import app.smallthingz.nativecomponents.reverb.NotificationDurationCommit
+import app.smallthingz.nativecomponents.reverb.NotificationDurationInteractionState
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeOpening
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
 import app.smallthingz.nativecomponents.reverb.NativeLibraryRaster
 
 import android.animation.ValueAnimator
@@ -36,7 +39,7 @@ class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {
     private inline fun <reified T> field(owner: Any, name: String): T = ReflectionHelpers.getField(owner, name)
     private fun scopeJob(owner: Any) = checkNotNull(field<CoroutineScope>(owner, "scope").coroutineContext[Job])
 
-    @Test fun rangeCloseRetiresPendingFramesCollectorsAndLifecycleObserver() {
+    @Test fun rangeCloseRetiresCollectorsAndLifecycleObserverWithoutFabricatedOpening() {
         val lifecycle = activity.lifecycle as LifecycleRegistry
         val parent = checkNotNull(activity.lifecycleScope.coroutineContext[Job])
         val baseline = lifecycle.observerCount
@@ -54,11 +57,13 @@ class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {
             .apply { isAccessible = true }
         try {
             setScale.invoke(null, 1f)
-            // Supply the measured source geometry while the actual draft's view is mounted.
+            // A hand-written window coordinate is not an authenticated captured-root body source.
             opening.prepare(NativeHomeRangeSource(40f, 60f, 20f, checkNotNull(view.windowToken)))
             view.layout(0, 0, 260, 96)
-            val animation = field<ValueAnimator>(opening, "animation")
-            assertTrue(animation.isStarted)
+            assertTrue(opening.readyToSample())
+            assertNull(field<ValueAnimator?>(opening, "animation"))
+            assertFalse(opening.blocking)
+            assertEquals(1f, view.alpha, 0f)
             assertTrue(watcher.isActive && contentJob.isActive)
             assertTrue(lifecycle.observerCount > baseline)
             assertTrue(parent.children.any { it === watcher })
@@ -70,7 +75,6 @@ class NativePlaybackOwnerLifetimeTest : HomeDurationFixture() {
             controller.pause().resume()
             main.idle()
             assertEquals(afterClose, publications)
-            assertFalse(animation.isStarted)
             assertNull(field<ValueAnimator?>(opening, "animation"))
             assertTrue(watcher.isCancelled && contentJob.isCancelled)
             assertFalse(parent.children.any { it === watcher })

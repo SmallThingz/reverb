@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import app.smallthingz.nativecomponents.reverb.WaveformEnvelope
 import android.content.Context
 import android.os.Build

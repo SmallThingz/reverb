@@ -7,9 +7,9 @@ import android.graphics.Rect
 import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.reverb.NativeHomeRangeContent
-import app.smallthingz.reverb.NativeHomeTimelineAppearance
+import app.smallthingz.nativecomponents.reverb.NativeHomeTimelineAppearance
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
-import app.smallthingz.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
 import app.smallthingz.reverb.nativeHomeTimelineControls
 import org.junit.Assert.assertEquals
 import org.junit.Test

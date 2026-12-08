@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.WavPayloadWriter
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -148,7 +149,7 @@ class WavAudioFileWriterTest {
         )
         val maxRiffDataBytes = 0xFFFF_FFFFL - (44L - 8L)
         val maxAlignedDataBytes = maxRiffDataBytes - maxRiffDataBytes % 2L
-        val writtenField = WavAudioFileWriter::class.java.getDeclaredField("totalSampleBytesWritten")
+        val writtenField = WavPayloadWriter::class.java.getDeclaredField("totalSampleBytesWritten")
         writtenField.isAccessible = true
         writtenField.setLong(writer, maxAlignedDataBytes - 2L)
 
@@ -165,19 +166,17 @@ class WavAudioFileWriterTest {
     @Test
     fun wavHeaderRejectsOverflowingRiffGeometry() {
         assertThrows(IllegalArgumentException::class.java) {
-            buildWavHeaderBytes(
-                sampleRate = 8_000,
-                channelCount = 1,
-                sampleFormat = PcmSampleFormat.PCM_16,
-                dataSize = Long.MAX_VALUE,
+            PcmSampleFormat.PCM_16.wavEncoding.header(
+                8_000,
+                1,
+                Long.MAX_VALUE,
             )
         }
         assertThrows(IllegalArgumentException::class.java) {
-            buildWavHeaderBytes(
-                sampleRate = 8_000,
-                channelCount = 1,
-                sampleFormat = PcmSampleFormat.PCM_16,
-                dataSize = Long.MAX_VALUE - 1L,
+            PcmSampleFormat.PCM_16.wavEncoding.header(
+                8_000,
+                1,
+                Long.MAX_VALUE - 1L,
             )
         }
     }

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec

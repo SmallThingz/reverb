@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilenceCurveEdit
+import app.smallthingz.nativecomponents.reverb.SilenceCurveGesture
+import app.smallthingz.nativecomponents.reverb.SilenceCurvePlot
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+import app.smallthingz.nativecomponents.reverb.silenceFrequencyFraction
+
 import android.content.Context
 import android.os.Bundle
 import android.view.KeyEvent

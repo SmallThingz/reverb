@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekClock
 import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
 
 import android.view.Choreographer
@@ -83,7 +86,7 @@ class RangeInputOwnershipTest : HomeEndpointFixture() {
 
     private inner class Puck(duration: Float = 276f) : NativeFineSeekClock, AutoCloseable {
         private val root = activity.findViewById<FrameLayout>(android.R.id.content)
-        private val view = NativeFineSeekPuck(activity, this)
+        private val view = NativeFineSeekPuck(activity, R.string.player_play, R.string.player_pause, this)
         private var callback: Choreographer.FrameCallback? = null
         private var nanos = 1L
         val commits = mutableListOf<Float>()

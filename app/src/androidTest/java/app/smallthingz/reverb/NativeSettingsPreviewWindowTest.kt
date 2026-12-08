@@ -1,5 +1,17 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurve
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+
+import app.smallthingz.nativecomponents.reverb.NativeCompressionSlider
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationWheel
+import app.smallthingz.nativecomponents.reverb.NotificationDurationInteractionState
 import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -95,7 +107,9 @@ class NativeSettingsPreviewWindowTest {
     @Test fun retainedAndDetachedSettingsPreviewsPaintMountedFacesWithoutOpeningAnEditor() = withNativeDropdownDevice {
         lateinit var motion: NativeScreenMotion
         runOnDeviceMain {
-            motion = NativeScreenMotion(activity).apply {
+            motion = NativeScreenMotion(
+                activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+            ) { reverbButtonPresentation }.apply {
                 preview = { null }
                 admitsHome = { _, _ -> false }
                 navigate = { error("Preview navigated to $it") }

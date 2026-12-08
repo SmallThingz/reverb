@@ -1,5 +1,11 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySegments
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollView
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -34,9 +40,14 @@ internal class CatalogWindowFixture(count: Int = 80) : AutoCloseable {
     val board = FrameLayout(activity)
     private val outer = FrameLayout(activity)
     val actions = mutableListOf<String>()
+    val renameSubmissions = mutableListOf<Pair<app.smallthingz.nativecomponents.reverb.NativeLibraryRenameMount, String>>()
     var route = "library"
-    var screen: NativeScreen = library.screen
-    val window = NativeReverbWindow(activity, board, NativeBlobBinding(activity)) { id, value ->
+    var screen: NativeScreen<NativePage> = library.screen
+    val window = NativeReverbWindow(activity, board, NativeBlobBinding(activity),
+        onRenameEditorSubmit = { mount, raw ->
+            renameSubmissions += mount to raw
+            route == "library" && screen === library.screen && library.screen.submitRenameFromEditor(mount, raw)
+        }) { id, value ->
         actions += id
         if (id == "nav:back") route = "home" else screen.action(id, value)
         true

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.silenceFrequencyFraction
+
 import smallthingz.ui.text.view.ParagraphView
 import android.app.Application
 import android.app.Instrumentation

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.RecordingOpenResultDelivery
 import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
 
 import android.content.ActivityNotFoundException

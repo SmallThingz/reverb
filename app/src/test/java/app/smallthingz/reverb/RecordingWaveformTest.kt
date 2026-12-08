@@ -181,7 +181,7 @@ class RecordingWaveformTest {
                         finite.putFloat(canonical[index])
                     }
                 }
-                val header = buildWavHeaderBytes(8_000, channels, PcmSampleFormat.PCM_FLOAT, raw.capacity().toLong())
+                val header = PcmSampleFormat.PCM_FLOAT.wavEncoding.header(8_000, channels, raw.capacity().toLong())
                 source.writeBytes(header + raw.array())
                 reference.writeBytes(header + finite.array())
                 FileInputStream(source).channel.use { actualChannel ->
@@ -251,7 +251,7 @@ class RecordingWaveformTest {
                         }
                     }
                 }
-                file.writeBytes(buildWavHeaderBytes(8_000, channels, format, pcm.capacity().toLong()) + pcm.array())
+                file.writeBytes(format.wavEncoding.header(8_000, channels, pcm.capacity().toLong()) + pcm.array())
                 FileInputStream(file).use { input ->
                     var validations = 0
                     RecordingPcm16Reader(
@@ -385,7 +385,7 @@ class RecordingWaveformTest {
         val file = testFile("pcm8-padded-${System.nanoTime()}.wav")
         val payload = byteArrayOf(1, 2, 3)
         file.writeBytes(
-            buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_8, payload.size.toLong()) +
+            PcmSampleFormat.PCM_8.wavEncoding.header(8_000, 1, payload.size.toLong()) +
                 payload + byteArrayOf(0),
         )
         try {
@@ -403,7 +403,7 @@ class RecordingWaveformTest {
     fun wavLayoutAcceptsFloatFactChunkContainer() {
         val file = testFile("float-wave-${System.nanoTime()}.wav")
         val payload = ByteArray(8)
-        file.writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_FLOAT, payload.size.toLong()) + payload)
+        file.writeBytes(PcmSampleFormat.PCM_FLOAT.wavEncoding.header(8_000, 1, payload.size.toLong()) + payload)
         try {
             FileInputStream(file).channel.use { channel ->
                 val layout = readWavPcmLayout(channel)
@@ -420,11 +420,10 @@ class RecordingWaveformTest {
         val file = testFile("partial-frame-${System.nanoTime()}.wav")
         val payload = byteArrayOf(1, 2, 3)
         file.writeBytes(
-            buildWavHeaderBytes(
-                sampleRate = 8_000,
-                channelCount = 1,
-                sampleFormat = PcmSampleFormat.PCM_16,
-                dataSize = payload.size.toLong(),
+            PcmSampleFormat.PCM_16.wavEncoding.header(
+                8_000,
+                1,
+                payload.size.toLong(),
             ) + payload + byteArrayOf(0),
         )
         try {
@@ -442,7 +441,7 @@ class RecordingWaveformTest {
         val file = testFile("riff-trailing-${System.nanoTime()}.wav")
         val payload = byteArrayOf(1, 0, 2, 0)
         file.writeBytes(
-            buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, payload.size.toLong()) +
+            PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, payload.size.toLong()) +
                 payload + byteArrayOf(99),
         )
         try {
@@ -459,7 +458,7 @@ class RecordingWaveformTest {
         val file = testFile("riff-padding-${System.nanoTime()}.wav")
         val payload = byteArrayOf(1, 2, 3)
         file.writeBytes(
-            buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_8, payload.size.toLong()) + payload,
+            PcmSampleFormat.PCM_8.wavEncoding.header(8_000, 1, payload.size.toLong()) + payload,
         )
         try {
             assertThrows(IOException::class.java) {
@@ -474,7 +473,7 @@ class RecordingWaveformTest {
     fun wavLayoutRejectsInconsistentDeclaredByteRate() {
         val file = testFile("riff-byte-rate-${System.nanoTime()}.wav")
         val payload = byteArrayOf(1, 0, 2, 0)
-        val bytes = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, payload.size.toLong()) + payload
+        val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, payload.size.toLong()) + payload
         // PCM RIFF fmt payload begins at byte 20; byte-rate is bytes 28..31.
         bytes[28] = 0
         bytes[29] = 0
@@ -744,11 +743,10 @@ class RecordingWaveformTest {
         val file = testFile("wave-${System.nanoTime()}.wav")
         FileOutputStream(file).use { output ->
             output.write(
-                buildWavHeaderBytes(
-                    sampleRate = sampleRate,
-                    channelCount = 1,
-                    sampleFormat = PcmSampleFormat.PCM_16,
-                    dataSize = payload.size.toLong(),
+                PcmSampleFormat.PCM_16.wavEncoding.header(
+                    sampleRate,
+                    1,
+                    payload.size.toLong(),
                 ),
             )
             output.write(payload)

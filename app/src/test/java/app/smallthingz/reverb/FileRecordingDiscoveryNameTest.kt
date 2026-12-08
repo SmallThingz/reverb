@@ -148,7 +148,7 @@ class FileRecordingDiscoveryNameTest {
         Base64.getMimeDecoder().decode(FLAC_FIXTURE)
     } else {
         val pcm = ByteArray(1_600) { (it * 7).toByte() }
-        buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm
     }
 
     private fun inDirectory(block: (File) -> Unit) {

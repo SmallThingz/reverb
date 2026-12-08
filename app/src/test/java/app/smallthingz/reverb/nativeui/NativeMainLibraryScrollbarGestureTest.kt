@@ -1,5 +1,10 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRefreshViewport
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRefreshPull
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentUris
@@ -205,7 +210,7 @@ class NativeMainLibraryScrollbarGestureTest {
                 controller.create(Bundle().apply { putStringArrayList(NATIVE_ROUTES, arrayListOf("home", "library")) })
                     .start().resume().visible().windowFocusChanged(true)
                 val activity = controller.get()
-                fun owners() = field<Map<String, NativeScreen>>(activity, "owners")
+                fun owners() = field<Map<String, NativeScreen<NativePage>>>(activity, "owners")
                 fun visible(): RecordingEntity? {
                     val library = owners()["library"] ?: return null
                     return field<List<LibraryListItem>>(library, "sections")

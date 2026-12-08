@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownSlots
+import app.smallthingz.nativecomponents.reverb.NativeSettingsPreviewFaces
+import app.smallthingz.nativecomponents.reverb.settingsDropdownRow
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Intent
 import android.os.SystemClock
@@ -99,7 +105,7 @@ class ReverbGrainPolicyWindowTest {
         assertEquals(if (dark) 128 else 51, style.grainAlpha)
         assertEquals(if (dark) 255 else 56, reader.pageGrainAlpha)
         val layer = FrameLayout(themed)
-        val slots = NativeSettingsDropdownSlots { _, _ -> error("Unexpected Settings action") }
+        val slots = NativeSettingsDropdownSlots(R.string.open_options, R.string.native_dropdown_previous_option, R.string.native_dropdown_next_option) { _, _ -> error("Unexpected Settings action") }
         val item = NativeItem("choice.rate", "Rate", "48 kHz", kind = "settings-dropdown",
             dropdown = NativeSettingsDropdownModel(listOf("44", "48"), listOf("44.1 kHz", "48 kHz"), 1))
         val bounds = intArrayOf(64, 0, 0, 0, 192, 64)
@@ -130,7 +136,10 @@ class ReverbGrainPolicyWindowTest {
         assertNotEquals("Last row closes the lower seam", option[1], rounded[1])
         assertNotEquals("Anchor retains its side border", option[2], middle[2])
         val previewLayer = FrameLayout(themed)
-        val preview = NativeSettingsPreviewFaces(previewLayer)
+        val preview = NativeSettingsPreviewFaces(
+                previewLayer, ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press, clearanceDialResources,
+                R.string.compression_faster, R.string.compression_smaller, reverbTypography,
+            )
         try {
             preview.place(listOf(item), bounds, dark, 1f)
             val face = previewLayer.getChildAt(0)

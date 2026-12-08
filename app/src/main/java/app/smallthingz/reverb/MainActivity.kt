@@ -1,5 +1,19 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.deliverFeedbackEvent
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeAboutScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeScreenResultHost
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.NativeLibraryDetailBack
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRenameMount
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRevealPlacement
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeBack
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBack
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import app.smallthingz.nativecomponents.reverb.EntryPolicy.restoreRoutes
@@ -40,7 +54,8 @@ class MainActivity : ReverbEntryWindow() {
     private lateinit var motion: NativeScreenMotion
     private lateinit var root: FrameLayout
     private lateinit var insetHost: NativeWindowInsetsFrame
-    private val blobBinding by lazy { NativeBlobBinding(this) }
+    private var rangeGeometryRoot: FrameLayout? = null
+    private val blobBinding by lazy { NativeBlobBinding(this) { rangeGeometryRoot } }
     private val incidentHistory by lazy(LazyThreadSafetyMode.NONE) { NativeIncidentHistory(this) }
     private lateinit var renderer: NativeReverbWindow
     private var onboardingBack: NativeOnboardingBack? = null
@@ -49,10 +64,10 @@ class MainActivity : ReverbEntryWindow() {
     private var librarySelectionBack: NativeLibraryDetailBack<NativeLibrarySelectionBackTarget>? = null
     private enum class BackTarget { ONBOARDING, HOME_RANGE, LIBRARY_SELECTION, LIBRARY_DETAIL, PANEL }
     private var backContextRevision = 0L
-    private var trackedPanel: NativeScreen? = null
+    private var trackedPanel: NativeScreen<NativePage>? = null
     private lateinit var routes: NativeRouteStack
     private lateinit var theme: ThemePresentationOwner
-    private val owners = mutableMapOf<String, NativeScreen>()
+    private val owners = mutableMapOf<String, NativeScreen<NativePage>>()
     private var coveredHomeRange: NativeHomeScreen? = null
     private val feedbackVisible = MutableStateFlow(false)
     private val displayNightObserver get() = (application as ReverbApplication).displayNightObserver
@@ -163,7 +178,9 @@ class MainActivity : ReverbEntryWindow() {
 
     override fun mountRecorderWindow(savedInstanceState: Bundle?) {
         insetHost = NativeWindowInsetsFrame(this)
-        motion = NativeScreenMotion(this)
+        motion = NativeScreenMotion(
+            this, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+        ) { reverbButtonPresentation }
         root = motion.content
         insetHost.addView(motion, FrameLayout.LayoutParams(-1, -1))
         pendingState = migratedNativeScreenStates(savedStateRegistry, savedInstanceState) ?: Bundle()
@@ -176,7 +193,12 @@ class MainActivity : ReverbEntryWindow() {
             savedInstanceState?.getStringArrayList(STATE_REQUESTS), ::owner)
         val feedbackHost = FrameLayout(this)
         renderer = NativeReverbWindow(this, root, blobBinding, feedbackHost = feedbackHost,
-            admitsLibraryBodyDismiss = ::admitsLibraryBodyDismiss, didDismissLibrary = ::dismissLibraryFromBody) { id, value ->
+            admitsLibraryBodyDismiss = ::admitsLibraryBodyDismiss, didDismissLibrary = ::dismissLibraryFromBody,
+            admitsIncidentOccurrenceMenu = {
+                (owners["incidents"] as? NativeIncidentsScreen)?.admitsOccurrenceMenu == true
+            },
+            onRenameEditorSubmit = ::dispatchNativeRenameEditorSubmit,
+        ) { id, value ->
             dispatchNativeAction(id, value)
         }
         motion.admitsHomeOrigin = ::canRevealHomePanel
@@ -187,10 +209,12 @@ class MainActivity : ReverbEntryWindow() {
         }
         motion.preview = ::panelPreview
         motion.movementChanged = ::updateFeedbackVisibility
-        setContentView(FrameLayout(this).apply {
+        val outer = FrameLayout(this).apply {
             addView(insetHost, FrameLayout.LayoutParams(-1, -1))
             addView(feedbackHost, FrameLayout.LayoutParams(-1, -1))
-        })
+        }
+        rangeGeometryRoot = outer
+        setContentView(outer)
         publishTheme()
         if (savedInstanceState != null && routes.current != "onboarding") {
             restoreReleasedHomePermissions(this, savedInstanceState, pendingState.getBundle("home")) {
@@ -217,7 +241,7 @@ class MainActivity : ReverbEntryWindow() {
                     else -> BackTarget.PANEL
                 }
                 if (target != BackTarget.PANEL) return
-                val route = routes.current.takeIf { started && routes.snapshot().dropLast(1).lastOrNull() == "home" &&
+                val route = routes.current.takeIf { started && routes.previousRoute() == "home" &&
                     owner().previewsRouteBack }
                 // Pin the logical owner even before the new Library page gets its first frame.
                 if (route != null) trackedPanel = owner()
@@ -267,7 +291,7 @@ class MainActivity : ReverbEntryWindow() {
                         libraryDetailBack?.pressed() == true)) return
                 val screen = owner()
                 val route = routes.current
-                if (started && routes.snapshot().dropLast(1).lastOrNull() == "home" && screen.previewsRouteBack) {
+                if (started && routes.previousRoute() == "home" && screen.previewsRouteBack) {
                     val revisionAtCommit = backContextRevision
                     val finish: () -> Unit = {
                         if (started && !closed && backContextRevision == revisionAtCommit && owners[route] === screen &&
@@ -281,7 +305,7 @@ class MainActivity : ReverbEntryWindow() {
                 if (screen.back()) {
                     motion.cancelBack()
                     requestRender()
-                } else if (routes.snapshot().size > 1) {
+                } else if (routes.previousRoute() != null) {
                     changeRoute(change = routes::back)
                 } else {
                     isEnabled = false
@@ -385,7 +409,7 @@ class MainActivity : ReverbEntryWindow() {
         return screen.use { renderer.motionPreview(route, it.page()) }
     }
 
-    private fun owner(name: String = routes.current): NativeScreen = owners.getOrPut(name) {
+    private fun owner(name: String = routes.current): NativeScreen<NativePage> = owners.getOrPut(name) {
         val host = screenHost(name)
         val screen = when (name) {
             "settings" -> NativeSettingsScreen(host)
@@ -404,9 +428,9 @@ class MainActivity : ReverbEntryWindow() {
             "home" -> NativeHomeScreen(host, blobBinding, incidentHistory).also { home ->
                 homeRangeBack = NativeHomeRangeBack(root, renderer::mountedHomeRange,
                     home::beginRangeBack, home::cancelRangeBack, home::commitRangeBack,
-                    home::closeRangeWithoutMotion)
+                    home::closeRangeWithoutMotion, home::acquireRangeBackBody)
             }
-            "about" -> NativeAboutScreen(host)
+            "about" -> createNativeAboutScreen(host)
             else -> error("Unknown native screen $name")
         }
         pendingState.getBundle(name)?.let(screen::restoreState)
@@ -479,7 +503,7 @@ class MainActivity : ReverbEntryWindow() {
     internal fun nativeNavigationObservation(): Pair<String, android.view.View?>? {
         if (!::routes.isInitialized || closed) return null
         val route = routes.current
-        return route to if (route == "about") (owners[route] as? NativeAboutScreen)?.mountedCloseControl() else motion
+        return route to if (route == "about") (owners[route] as? NativeAboutScreen<*>)?.mountedCloseControl() else motion
     }
     internal fun nativeLibraryViewport(): android.view.View? =
         if (nativeScreenRoute() == "library") renderer.libraryViewport else null
@@ -499,8 +523,18 @@ class MainActivity : ReverbEntryWindow() {
     internal fun dispatchNativeAction(id: String, value: String): Boolean {
         if (!started || closed || isFinishing || motion.moving) return false
         val page = presented ?: return false
+        if (routes.current == "home" && id == "export.cancel" && !renderer.admitsSavingCancel()) return false
         page.sheet?.let { sheet ->
-            if (!sheet.admits(id) || !renderer.consumeConfirmationAction(id)) return false
+            val progress = sheet.clearProgress
+            if (!sheet.admits(id) || !renderer.consumeConfirmationAction(id, progress)) return false
+            if (progress != null) {
+                if (routes.current != "home") return false
+                val home = owners["home"] as? NativeHomeScreen ?: return false
+                presented = null
+                val accepted = home.cancelClearProgress(progress)
+                requestRender()
+                return accepted
+            }
             // The next frame may publish another sheet over the same route.
             // A second tap must not reuse the just-dispatched confirmation.
             presented = null
@@ -536,6 +570,19 @@ class MainActivity : ReverbEntryWindow() {
         val screen = owner()
         if (id.startsWith("nav:")) changeRoute { routes.navigate(id.removePrefix("nav:")) }
         else screen.action(id, value)
+        requestRender()
+        return true
+    }
+
+    private fun dispatchNativeRenameEditorSubmit(mount: NativeLibraryRenameMount, draft: String): Boolean {
+        if (!started || closed || isFinishing || motion.moving || routes.current != "library" ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        val page = presented ?: return false
+        // The live name can change before the next publication; the mounted entry cannot.
+        if (page.renameLiveMount !== mount || page.sheet != null || page.anchoredMenu != null ||
+            page.items.none { it.id == mount.fieldId && it.kind == "edit" && it.enabled }) return false
+        val library = owners["library"] as? NativeLibraryScreen ?: return false
+        if (!library.submitRenameFromEditor(mount, draft)) return false
         requestRender()
         return true
     }
@@ -634,7 +681,7 @@ class MainActivity : ReverbEntryWindow() {
         librarySelectionBack?.clear()
     }
 
-    private fun refreshPanelBackEligibility(screen: NativeScreen) {
+    private fun refreshPanelBackEligibility(screen: NativeScreen<NativePage>) {
         if ((trackedPanel === screen || motion.ownsPanelBack) && !screen.previewsRouteBack) {
             backContextRevision++
             trackedPanel = null

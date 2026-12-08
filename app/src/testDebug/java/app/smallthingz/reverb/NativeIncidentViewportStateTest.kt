@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeIncidentViewportState
 import android.app.Application
 import android.content.Intent
 import android.os.Bundle
@@ -61,7 +62,7 @@ class NativeIncidentViewportStateTest {
         val host = Host()
         val state = restored("b")
         state.bind(listOf("a", "b", "c"), host)
-        state.stop(host)
+        state.stop(host, host.isCurrentRoute)
         assertArrayEquals(intArrayOf(7, 31), state.saved().getIntArray("incidents_position"))
         state.bind(emptyList(), host)
         state.bind(listOf("b", "a"), host)
@@ -75,7 +76,7 @@ class NativeIncidentViewportStateTest {
         state.bind(history, host)
         // The user scrolls after restoration. Chooser entry must capture the current placement.
         host.measured = intArrayOf(6, 19)
-        state.stop(host)
+        state.stop(host, host.isCurrentRoute)
 
         // The chooser replaces history in the same window and fits without scrolling.
         host.measured = intArrayOf(0, 0)
@@ -98,7 +99,7 @@ class NativeIncidentViewportStateTest {
             state.bind(rows, host)
             if (routeLeft) {
                 host.isCurrentRoute = false
-                state.stop(host)
+                state.stop(host, host.isCurrentRoute)
             } else state.bind(emptyList(), host)
             host.measured = intArrayOf(1, 17)
             state.capture(host)
@@ -106,6 +107,54 @@ class NativeIncidentViewportStateTest {
             host.isCurrentRoute = true
             state.bind(rows, host)
             assertEquals(listOf(2 to 0, 0 to 0), host.requests)
+        }
+    }
+
+    @Test fun restoredMeasuredAndSavedPairsNeverAliasTheLogicalAnchor() {
+        val state = NativeIncidentViewportState()
+        val host = Host()
+        val rows = listOf("a", "b", "c")
+        val input = Bundle().apply {
+            putIntArray("incidents_position", intArrayOf(1, 23))
+            putString("incident_anchor", "b")
+        }
+        state.restore(input)
+        requireNotNull(input.getIntArray("incidents_position")).fill(99)
+        state.bind(rows, host)
+        state.bind(rows.toMutableList(), host)
+        assertEquals(listOf(1 to 23), host.requests)
+        assertArrayEquals(intArrayOf(1, 23), state.saved().getIntArray("incidents_position"))
+
+        val measured = intArrayOf(2, 17)
+        host.measured = measured
+        state.capture(host)
+        host.measured = null // The next bind cannot reconfirm or replace this capture.
+        measured.fill(88)
+        val output = state.saved()
+        assertArrayEquals(intArrayOf(2, 17), output.getIntArray("incidents_position"))
+        assertEquals("c", output.getString("incident_anchor"))
+        requireNotNull(output.getIntArray("incidents_position")).fill(77)
+        state.bind(listOf("c", "a", "b"), host)
+        assertEquals(listOf(1 to 23, 0 to 17), host.requests)
+        // A requested placement isn't a measured placement yet.
+        assertArrayEquals(intArrayOf(2, 17), state.saved().getIntArray("incidents_position"))
+        host.measured = intArrayOf(0, 11)
+        state.capture(host)
+        val confirmed = state.saved()
+        assertArrayEquals(intArrayOf(0, 11), confirmed.getIntArray("incidents_position"))
+        assertEquals("c", confirmed.getString("incident_anchor"))
+
+        for (invalid in listOf(null, intArrayOf(1), intArrayOf(-1, 4), intArrayOf(0, -1))) {
+            state.restore(confirmed)
+            state.restore(Bundle().apply {
+                putIntArray("incidents_position", invalid)
+                putString("incident_anchor", "b")
+            })
+            val empty = state.saved() // Fresh Bundle: no requirement to remove caller-owned keys.
+            assertNull(empty.getIntArray("incidents_position"))
+            assertNull(empty.getString("incident_anchor"))
+            state.bind(rows, host)
+            assertEquals(0 to 0, host.requests.last())
         }
     }
 }

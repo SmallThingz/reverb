@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingThrowable
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -242,5 +244,28 @@ class RecordingReadCleanupTest {
         assertSame(primary, observed)
         assertEquals(listOf(terminal), observed.suppressed.toList())
         assertEquals(1, owner.closes)
+    }
+
+    @Test
+    fun identicalOpenAndCloseFailureIsReportedOnceWithoutSelfSuppression() {
+        val detail = IOException("earlier detail")
+        val shared = IOException("shared failure").apply { addSuppressed(detail) }
+        val reports = mutableListOf<Throwable>()
+        val cleanup = RecordingReadCleanup {
+            reports += it
+            throw AssertionError("reporter failed")
+        }
+
+        // The same open failure is not itself a cleanup report when closing succeeds.
+        for (closeFails in listOf(false, true)) {
+            val owner = Owner(if (closeFails) shared else null)
+            val observed = assertThrows(IOException::class.java) {
+                cleanup.open(owner) { throw shared }
+            }
+            assertSame(shared, observed)
+            assertEquals(1, owner.closes)
+            assertEquals(listOf(detail), observed.suppressed.toList())
+            assertEquals(if (closeFails) listOf(shared) else emptyList(), reports)
+        }
     }
 }

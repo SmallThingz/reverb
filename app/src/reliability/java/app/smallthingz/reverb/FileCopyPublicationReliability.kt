@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove.NoReplaceMoveUnsupported
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
@@ -39,7 +40,7 @@ internal fun verifyFileCopyPublicationBackend(context: Context, report: StringBu
     check(closeProof is ErrnoException && closeProof.errno == OsConstants.EBADF)
     report.appendLine("COPY_BACKEND writer_stream_channel_and_raw_fd_closed=true close_repeated=noop")
     val pcm = ByteArray(65_536) { (it * 13 + 9).toByte() }
-    val bytes = buildWavHeaderBytes(16_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+    val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(16_000, 1, pcm.size.toLong()) + pcm
     fun staging(name: String): Pair<File, StableOutputFingerprint> {
         val file = createLocalStagingFile(directory, name, StagingOutputKind.COPY).file
         FileOutputStream(file).use { it.write(bytes); it.fd.sync() }

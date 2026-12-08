@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -7,7 +9,7 @@ import org.junit.Test
 class DebugUiControlsTest {
     @Test fun observationUsesEnabledNativeButtonsAndIgnoresDisplayLabels() {
         val settings = DebugUiControl.SETTINGS
-        val entries = NativeFormEntries("Home")
+        val entries = NativeFormEntries("Home", NativePage)
         var clicks = 0
         entries.button(settings.nativeId, "Translated title") { clicks++ }
         entries.button("erase", DebugUiControl.INCIDENTS.id) { error("Unexpected dispatch") }

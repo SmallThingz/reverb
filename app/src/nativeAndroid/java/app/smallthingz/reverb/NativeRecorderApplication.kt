@@ -6,19 +6,20 @@ import android.os.LocaleList
 import android.os.Process
 import android.util.Log
 import kotlin.system.exitProcess
+import org.smallthingz.ui.DisplayAreaNightObserver
 
 class ReverbApplication : Application() {
     private var notificationChannelLocales: LocaleList? = null
 
     // One main-thread-created token for this Application/process; never an Activity owner.
-    internal var displayNightObserver: RecorderDisplayNightObserver? = null
+    internal var displayNightObserver: DisplayAreaNightObserver? = null
         private set
 
     override fun onCreate() {
         super.onCreate()
         installUnexpectedErrorHandler()
         try {
-            displayNightObserver = RecorderDisplayNightObserver.create(this)
+            displayNightObserver = DisplayAreaNightObserver.create(this)
         } catch (error: RuntimeException) {
             // Reconciliation clears any old forced mirror when independence is unavailable.
             Log.w("ReverbTheme", "Independent display night observation unavailable", error)

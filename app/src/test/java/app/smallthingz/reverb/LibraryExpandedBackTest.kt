@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
+import app.smallthingz.nativecomponents.reverb.NativeWindowActionFocus
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.graphics.Rect
@@ -361,7 +363,7 @@ class LibraryExpandedBackTest : InlineLibraryPlaybackFixture() {
         val toolbar = library.page().items.filter { it.id.startsWith("nav:") }
         assertEquals(listOf("nav:back", "nav:about", "nav:settings"), toolbar.map { it.id })
         assertTrue(toolbar.none { it.enabled })
-        val local = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+        val local = ReflectionHelpers.getField<NativeInlineTrimSave<RecordingEntity>>(library, "trimSave")
         assertNotNull(local.active)
         refreshCatalog(b)
         assertNull(original.view.parent)

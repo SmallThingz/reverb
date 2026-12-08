@@ -170,4 +170,80 @@ class NativeLibrarySavedViewportTest {
         assertTrue(detail.seeks.isEmpty())
         assertTrue(f.starts.isEmpty())
     }
+
+    @Test fun failedStopCaptureRetiresOnlyThatRevealAndRestoresItAtTheVerifiedNewIndex() {
+        fun row(name: String) = LibraryListItem.Recording(RecordingEntity(
+            id = name, displayName = name, mimeType = "audio/wav", startedAtMillis = 1,
+            durationMillis = 2000, sizeBytes = 8000, codecSummary = "PCM",
+            directoryId = "fixture", storageType = RecordingStorageType.FILE, fileIdentity = "fixture-$name"))
+        val a = row("a")
+        val b = row("b")
+        val head = LibraryListItem.Header("Day")
+        val rows = listOf(head, a, b)
+        val ids = listOf("day", "a.open", "b.open")
+        val fault = IllegalStateException("synthetic capture")
+        var refuseCapture = false
+        var captures = 0
+        val requests = mutableListOf<app.smallthingz.nativecomponents.reverb.NativeLibraryRevealPlacement>()
+        val indices = mutableListOf<Int>()
+        val host = object : app.smallthingz.nativecomponents.reverb.NativeLibraryViewport.Host {
+            override fun viewportPosition(rows: List<String>): IntArray? {
+                captures++
+                if (refuseCapture) throw fault
+                return null // No new measurement: saving may not invent an ordinal from a reveal.
+            }
+            override fun restoreViewport(rows: List<String>, index: Int, offset: Int) {
+                fail("Unexpected numeric fallback $index/$offset")
+            }
+            override fun restoreLibraryReveal(rows: List<String>, index: Int,
+                placement: app.smallthingz.nativecomponents.reverb.NativeLibraryRevealPlacement) {
+                assertEquals(rows[index], placement.rowId)
+                assertEquals(b.recording.id, placement.recordingIdToSave)
+                indices += index
+                requests += placement // Placement remains outstanding until the visual host finishes it.
+            }
+        }
+        fun owner() = app.smallthingz.nativecomponents.reverb.NativeLibraryViewport(host, ReverbLibraryViewportDomain)
+        val original = owner()
+        original.restore(legacy(b.recording.id).apply {
+            getBundle("library_position")!!.putIntArray("list", intArrayOf(0, 31))
+        })
+        original.bind(ids, rows, true, { it == b.recording.id }, null)
+        val old = requests.single()
+        assertTrue(old.active)
+        assertEquals(listOf(2), indices)
+        refuseCapture = true
+        assertSame(fault, assertThrows(IllegalStateException::class.java) { original.stop() })
+        assertEquals(1, captures)
+        assertFalse(old.active)
+        refuseCapture = false
+        val saved = Bundle().also(original::save)
+        fun assertPending(state: Bundle) {
+            val position = requireNotNull(state.getBundle("library_position"))
+            assertEquals(b.recording.id, position.getString("pending_reveal"))
+            assertArrayEquals(intArrayOf(0, 31), position.getIntArray("list"))
+            assertEquals(90, position.getInt("empty"))
+        }
+        assertPending(saved)
+        val restored = owner()
+        restored.restore(saved)
+        restored.bind(ids.take(2), rows.take(2), false, { error("Unverified presence query") }, null)
+        assertEquals(1, requests.size)
+        assertPending(Bundle().also(restored::save))
+
+        val reordered = listOf(ids[0], ids[2], ids[1])
+        restored.bind(reordered, listOf(head, b, a), true, { it == b.recording.id }, null)
+        assertEquals(listOf(2, 1), indices)
+        val fresh = requests.last()
+        assertNotSame(old, fresh)
+        assertEquals(old.rowId, fresh.rowId)
+        old.finish()
+        assertTrue(fresh.active)
+        fresh.finish()
+        restored.bind(reordered, listOf(head, b, a), true, { it == b.recording.id }, null)
+        assertEquals(2, requests.size)
+        val finished = requireNotNull(Bundle().also(restored::save).getBundle("library_position"))
+        assertFalse(finished.containsKey("pending_reveal"))
+        assertArrayEquals(intArrayOf(0, 31), finished.getIntArray("list"))
+    }
 }

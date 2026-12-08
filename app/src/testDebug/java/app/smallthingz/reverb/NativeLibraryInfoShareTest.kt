@@ -151,4 +151,74 @@ class NativeLibraryInfoShareTest {
             assertNull(shadowOf(f.host.activity).nextStartedActivity)
         }
     }
+
+    @Test fun localeNotificationMountingAnotherVisibleAnchorWinsOverReturningOuterMount() {
+        val io = RowIo()
+        LibraryScreenFixture(io).use { f ->
+            val activity = f.host.activity
+            val group = android.widget.FrameLayout(activity)
+            val a = android.widget.TextView(activity)
+            val b = android.widget.TextView(activity)
+            group.addView(a)
+            group.addView(b)
+            activity.setContentView(group)
+            assertTrue(listOf(a, b).all { it.isAttachedToWindow && it.isShown &&
+                it.windowVisibility == android.view.View.VISIBLE })
+
+            // Switch only this owner's Resources between two genuine configuration contexts.
+            // Do not mutate Activity/application Resources, Locale.default or device settings.
+            fun resources(locale: java.util.Locale) = activity.createConfigurationContext(
+                android.content.res.Configuration(activity.resources.configuration).apply { setLocale(locale) }
+            ).resources
+            var local = resources(java.util.Locale.ENGLISH)
+            val context = object : android.content.ContextWrapper(activity) {
+                override fun getResources(): android.content.res.Resources = local
+            }
+            val job = kotlinx.coroutines.Job()
+            val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate + job)
+            var replace = false
+            var notifications = 0
+            var reads = 0
+            lateinit var owner: app.smallthingz.nativecomponents.reverb.NativeLibraryInfoPresentation<RecordingEntity>
+            owner = app.smallthingz.nativecomponents.reverb.NativeLibraryInfoPresentation(context, scope, io,
+                R.string.recording_details_loading, { first, second -> first === second }, { it.id },
+                { _, row -> assertSame(f.a, row); reads++; "synthetic-$reads" }, {
+                    notifications++
+                    if (replace) {
+                        replace = false
+                        owner.mount(b)
+                    }
+                })
+            try {
+                owner.bind(f.a)
+                owner.mount(a)
+                f.idle()
+                assertEquals(1, io.queued)
+                io.runNext()
+                f.idle()
+                assertEquals("synthetic-1", owner.location)
+                assertEquals(1, notifications)
+
+                local = resources(java.util.Locale.FRENCH)
+                replace = true
+                owner.mount(a) // Locale change notifies synchronously; the callback mounts B on the same row.
+                assertFalse(replace)
+                assertEquals(2, notifications)
+                group.removeView(a)
+                assertFalse(a.isAttachedToWindow)
+                assertTrue(b.isAttachedToWindow && b.isShown)
+                f.idle()
+                assertEquals(context.getString(R.string.recording_details_loading), owner.location)
+                assertEquals(1, io.queued)
+                io.runNext()
+                f.idle()
+                assertEquals("synthetic-2", owner.location)
+                assertEquals(2, reads)
+                assertEquals(3, notifications)
+                assertEquals(0, io.queued)
+            } finally {
+                try { owner.close() } finally { job.cancel() }
+            }
+        }
+    }
 }

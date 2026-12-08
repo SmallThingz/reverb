@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingThrowable
 import android.os.SystemClock
 import java.io.IOException
 import org.junit.Assert.*

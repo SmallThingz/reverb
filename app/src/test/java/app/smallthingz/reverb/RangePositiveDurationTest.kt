@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.DurationBounds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -91,7 +92,7 @@ class RangePositiveDurationTest : HomeEndpointFixture() {
             val start = longDuration - 1f
             setValues(start, longDuration)
             select(end)
-            val bounds = NativeHomeDurationBounds(longDuration.toDouble(), start, longDuration, end, .125)
+            val bounds = DurationBounds(longDuration.toDouble(), start, longDuration, end, .125)
             val expected = requireNotNull(bounds.resizedEndpoint(0.0))
             val edit = requireNotNull(requireNotNull(wheel()).begin())
             select(!end)

@@ -9,5 +9,6 @@ public final class SwitchMarkInspection {
     public static int left(int travel, double position, boolean rtl) {
         return ReverbSwitchMark.thumbLeft(travel, position, rtl);
     }
+    public static float durationScale(android.content.Context context) { return ReverbDurationScale.read(context); }
     private SwitchMarkInspection() {}
 }

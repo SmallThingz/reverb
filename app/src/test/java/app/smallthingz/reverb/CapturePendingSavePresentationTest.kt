@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
+import app.smallthingz.nativecomponents.reverb.HomeSavingSummary
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.content.ComponentName
@@ -78,7 +81,10 @@ abstract class HomeRecorderFixture {
         }
     }
     internal val activity = controller.get()
-    internal val blob = NativeBlobBinding(activity)
+    internal val blob = NativeBlobBinding(activity) {
+        val content = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+        if (content != null && content.childCount == 1) content.getChildAt(0) else null
+    }
     internal var onInvalidated: () -> Unit = {}
     internal val screen = NativeHomeScreen(object : NativeScreenHost {
         override val activity get() = this@HomeRecorderFixture.activity
@@ -110,6 +116,14 @@ abstract class HomeRecorderFixture {
         activity.connections.single().onServiceConnected(ComponentName(activity, ReverbService::class.java),
             recorder.BackgroundRecorderBinder())
     }
+    internal fun assertNoncancellableSaving(page: NativePage) {
+        val saving = requireNotNull(page.homeCaptureSummary as? HomeSavingSummary)
+        assertEquals(activity.getString(R.string.saving), saving.title)
+        assertEquals(activity.getString(R.string.app_name), saving.appName)
+        assertEquals(activity.getString(R.string.in_progress), saving.inProgress)
+        assertFalse(page.items.any { it.id == "home.status" || it.id == "export.cancel" })
+    }
+
     internal fun poll() = main.idleFor(510, MILLISECONDS)
 }
 
@@ -130,7 +144,7 @@ class CapturePendingSavePresentationTest : HomeRecorderFixture() {
         fun item(id: String) = screen.page().items.single { it.id == id }
         service.reads.single().idleRecorder()
         val duration = item("home.primary")
-        val size = item("home.secondary")
+        assertFalse(screen.page().items.any { it.id == "home.secondary" })
         var firstSavingPage: NativePage? = null
         onInvalidated = {
             val page = screen.page()
@@ -144,30 +158,36 @@ class CapturePendingSavePresentationTest : HomeRecorderFixture() {
             service.snapshotReply(ReverbService.TimelineSnapshot(store.RangeLease(store, emptyList(), 0, 1000, 1.0)))
         }
 
-        val saving = activity.getString(R.string.saving)
-        val firstItems = requireNotNull(firstSavingPage).items
-        assertEquals(saving, firstItems.single { it.id == "home.status" }.label)
+        val first = requireNotNull(firstSavingPage)
+        assertNoncancellableSaving(first)
+        val firstItems = first.items
         assertFalse(firstItems.single { it.id == "home.full.one" }.enabled)
         assertFalse(firstItems.single { it.id == "home.capture.one" }.enabled)
         onInvalidated = {}
-        assertEquals(saving, item("home.status").label)
+        assertNoncancellableSaving(screen.page())
         assertFalse(item("nav:library").enabled)
         assertSame(duration, item("home.primary"))
-        assertSame(size, item("home.secondary"))
+        assertFalse(screen.page().items.any { it.id == "home.secondary" })
         var answered = service.reads.size
         repeat(600) {
             main.idleFor(17, MILLISECONDS)
             activity.window.decorView.viewTreeObserver.dispatchOnPreDraw()
             while (answered < service.reads.size) service.reads[answered++].idleRecorder()
-            assertEquals(saving, item("home.status").label)
+            assertNoncancellableSaving(screen.page())
             assertFalse(item("nav:library").enabled)
         }
         assertTrue("Expected idle service polls during presentation", answered > 1)
 
         service.exportReceiver.saveQueued("durable-job")
         assertTrue(item("nav:library").enabled)
-        assertFalse(screen.page().items.any { it.id == "home.status" })
+        screen.page().let { page ->
+            assertFalse(page.homeCaptureSummary is HomeSavingSummary)
+            assertFalse(page.items.any { it.id == "home.status" })
+        }
         main.idleFor(2000, MILLISECONDS)
-        assertFalse(screen.page().items.any { it.id == "home.status" })
+        screen.page().let { page ->
+            assertFalse(page.homeCaptureSummary is HomeSavingSummary)
+            assertFalse(page.items.any { it.id == "home.status" })
+        }
     }
 }

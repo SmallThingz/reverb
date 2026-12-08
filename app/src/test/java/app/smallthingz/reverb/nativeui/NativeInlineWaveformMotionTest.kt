@@ -147,7 +147,9 @@ class NativeInlineWaveformMotionTest {
     @Test fun detachedLoadingMotionWaitsWithoutIntegratingHiddenTimeAndKeepsLatestTargets() {
         val clock = ManualFrames()
         val published = mutableListOf<NativeWaveformFrame>()
-        val motion = recordingMotion(clock, { 1f }) { published += it }
+        var reads = 0
+        var scale = 1f
+        val motion = recordingMotion(clock, { reads++; scale }) { published += it }
         try {
             motion.bind(.5f, .25f, loading = true, morphStarted = true)
 
@@ -159,22 +161,32 @@ class NativeInlineWaveformMotionTest {
             assertEquals(.1f, visible.wobblePhaseSeconds, .000001f)
             assertTrue(visible.morphProgress > 0f && visible.morphProgress < 1f)
 
+            val beforeHide = reads
             motion.setPresentationActive(false)
+            scale = 0f
             assertEquals(0, clock.pendingCount)
+            motion.bind(.75f, .5f, loading = true, morphStarted = true)
             motion.bind(1f, 1f, loading = true, morphStarted = true)
             clock.frame(20_000_000_000L)
             assertEquals(0, clock.pendingCount)
             assertEquals(visibleCount, published.size)
 
+            assertEquals(beforeHide, reads)
+            scale = 2f
             motion.setPresentationActive(true)
+            assertEquals(beforeHide + 1, reads)
             motion.setPresentationActive(true)
+            assertEquals(beforeHide + 1, reads)
 
             assertEquals(1, clock.pendingCount)
             clock.frame(30_000_000_000L)
             assertEquals(visibleCount, published.size)
             assertEquals(visible, published.last())
+            assertEquals(beforeHide + 2, reads)
+            scale = .5f
             clock.frame(30_100_000_000L)
-            assertEquals(.2f, published.last().wobblePhaseSeconds, .000001f)
+            assertEquals(beforeHide + 3, reads)
+            assertEquals(.3f, published.last().wobblePhaseSeconds, .000001f)
             assertTrue(published.last().morphProgress > visible.morphProgress)
             assertTrue(published.last().morphProgress < 1f)
             clock.frame(31_000_000_000L)

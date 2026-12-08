@@ -228,7 +228,7 @@ class ProviderVerificationRetryTest {
     private fun fixture(body: (Fixture) -> Unit) {
         val app = RuntimeEnvironment.getApplication()
         val root = Files.createTempDirectory(app.cacheDir.toPath(), "provider-verification-").toFile()
-        val bytes = buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, 4L) + byteArrayOf(1, 2, 3, 4)
+        val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, 4L) + byteArrayOf(1, 2, 3, 4)
         val payload = File(root, "payload").apply { writeBytes(bytes) }
         val id = UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE
         val uri = Uri.parse("content://media/external/audio/media/${id.coerceAtLeast(1L)}")

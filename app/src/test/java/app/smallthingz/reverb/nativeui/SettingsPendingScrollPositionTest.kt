@@ -1,9 +1,30 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.SettingsPendingScrollPosition
+import app.smallthingz.nativecomponents.reverb.settingsReadingSubject
+import app.smallthingz.nativecomponents.reverb.settingsReadingIndex
+import app.smallthingz.nativecomponents.reverb.settingsReadingOffset
+import org.smallthingz.ui.NativeListSavedPosition
+import org.smallthingz.ui.NativePendingListPosition
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SettingsPendingScrollPositionTest {
+    @Test fun readingSubjectSurvivesWarningRemovalAndDoesNotRetargetAMissingSection() {
+        val before = listOf("restart.battery", "theme", "choice.mode", "audio.title", "tiles.title", "storage.title")
+        val saved = intArrayOf(2, 23)
+        val subject = settingsReadingSubject(before, saved)
+        assertEquals("retention", subject)
+        val reordered = listOf("storage.title", "audio.title", "theme", "tiles.title", "choice.mode")
+        val index = settingsReadingIndex(reordered, saved, subject)
+        assertEquals(4, index)
+        assertEquals(23, settingsReadingOffset(saved, index, subject))
+        assertEquals(-1, settingsReadingIndex(reordered.dropLast(1), saved, subject))
+        assertEquals(2, settingsReadingIndex(reordered, saved, null)) // legacy numeric state
+        assertEquals(4, settingsReadingIndex(reordered, intArrayOf(9, 23), null))
+        assertEquals(0, settingsReadingOffset(intArrayOf(9, 23), 4, null))
+    }
+
     @Test fun repeatedRecreationBeforeFirstLayoutPreservesRestoredAnchor() {
         val expected = NativeListSavedPosition(4, 73)
         val first = SettingsPendingScrollPosition(expected)

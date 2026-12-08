@@ -104,12 +104,19 @@ class ReverbHomeBufferMotionTest {
 
     @Test fun cancellingUnmovedDragDoesNotLeavePhantomFrameWork() {
         val motion = Motion.create(Motion.ONE_SHOT)
+        assertTrue(Motion.settled(motion))
         Motion.dragStarted(motion)
+        assertEquals(0f, Motion.degrees(motion), 0f)
+        assertFalse(Motion.running(motion))
+        assertFalse(Motion.settled(motion))
         Motion.dragCancelled(motion, 0f)
+        assertTrue(Motion.settled(motion))
         assertFalse(Motion.running(motion))
         assertEquals(Motion.NONE, Motion.frame(motion, 1_000_000_000L, 0f))
         Motion.requestSelection(motion, Motion.LOOPING, 0f)
+        assertFalse(Motion.settled(motion))
         assertEquals(Motion.LOOPING, Motion.frame(motion, 1_016_000_000L, 0f))
+        assertTrue(Motion.settled(motion))
     }
 
     private fun returningFromCancelledSwipe(initial: Int): Motion =

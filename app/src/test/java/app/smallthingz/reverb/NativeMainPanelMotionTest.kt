@@ -179,4 +179,69 @@ class NativeMainPanelMotionTest {
             open(route); assertFalse(motion.moving); assertNull(animator)
         } finally { setter.invoke(null, original) }
     }
+
+    @Test fun homePullCommitsTheLastPaintedMoveNotNewDistanceOnLift() {
+        for (route in listOf("settings", "library")) {
+            for ((move, lift) in listOf(.10f to .14f, .14f to .10f, .10f to .10f, .14f to .14f)) {
+                NativeMotionHostFixture().use { f ->
+                    val host = f.motion
+                    assertTrue(host.isAttachedToWindow && host.hasWindowFocus())
+                    val height = host.height
+                    assertEquals(1000, height)
+                    val slop = ViewConfiguration.get(f.activity).scaledTouchSlop
+                    val blue = android.graphics.Color.BLUE
+                    val red = android.graphics.Color.RED
+                    val green = android.graphics.Color.GREEN
+                    host.content.setBackgroundColor(red)
+                    val preview = host.recordContent()
+                    host.content.setBackgroundColor(blue)
+                    host.preview = { requested -> assertEquals(route, requested); preview }
+                    host.navigate = { requested ->
+                        assertEquals(route, requested)
+                        f.open(requested)
+                        host.content.setBackgroundColor(green)
+                    }
+                    val strip = android.graphics.Bitmap.createBitmap(1, height, android.graphics.Bitmap.Config.ARGB_8888)
+                    try {
+                        f.pull(route, MotionEvent.ACTION_DOWN, 0f)
+                        f.pull(route, MotionEvent.ACTION_MOVE, slop + height * move)
+                        assertEquals(listOf("home"), f.routes.snapshot())
+                        assertTrue(host.moving)
+                        host.draw(android.graphics.Canvas(strip))
+                        val settings = route == "settings"
+                        val commit = move > .12f
+                        val scrimStart = java.lang.Math.round(58f * host.resources.displayMetrics.density)
+                        val top = minOf(height / 20, scrimStart / 2)
+                        assertTrue(top in 0 until scrimStart)
+                        assertEquals(if (settings) red else blue, strip.getPixel(0, top))
+                        assertEquals(if (settings) blue else red, strip.getPixel(0, height * 19 / 20))
+                        fun checkLayer(y: Int, panel: Boolean) {
+                            val color = strip.getPixel(0, y)
+                            if (panel || settings) assertEquals(if (panel) red else blue, color)
+                            else {
+                                // Library dims exposed Home below its stationary header. Check the
+                                // backing plane here; exact material coverage is a separate oracle.
+                                assertEquals(255, android.graphics.Color.alpha(color))
+                                assertTrue(android.graphics.Color.blue(color) > android.graphics.Color.red(color) &&
+                                    android.graphics.Color.blue(color) > android.graphics.Color.green(color))
+                            }
+                        }
+                        val edge = java.lang.Math.round(height * (if (settings) move else 1f - move))
+                        checkLayer(edge - 2, settings)
+                        checkLayer(edge + 2, !settings)
+                        checkLayer(if (settings) height * 12 / 100 else height * 88 / 100, commit)
+
+                        f.pull(route, MotionEvent.ACTION_UP, slop + height * lift)
+                        f.settle()
+                        assertFalse(host.moving)
+                        assertEquals(if (commit) listOf("home", route) else listOf("home"), f.routes.snapshot())
+                        assertEquals(if (commit) 1 else 0, f.navigationCount)
+                        strip.eraseColor(android.graphics.Color.TRANSPARENT)
+                        host.draw(android.graphics.Canvas(strip))
+                        assertEquals(if (commit) green else blue, strip.getPixel(0, height / 2))
+                    } finally { strip.recycle() }
+                }
+            }
+        }
+    }
 }

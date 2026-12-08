@@ -79,10 +79,27 @@ internal class NativePanelFrames(val route: String, width: Int = 500) : AutoClos
         motion.draw(Canvas(strip))
         val edge = (length * (1f - expected)).roundToInt()
         val panelColor = if (route == "incidents") incidentsColor(expected) else Color.RED
+        val partialLibrary = vertical && expected > 0f && expected < 1f
+        val top = (58f * motion.resources.displayMetrics.density).roundToInt()
+        val tone = if (partialLibrary && android.os.Build.VERSION.SDK_INT in 31..33)
+            motion.context.getColor(android.R.color.system_neutral2_1000) else Color.BLACK
+        val coverage = (82f * expected).roundToInt() // Released .32 alpha, then layer pose.
+        fun overBlue(component: Int, background: Int) =
+            (component * coverage + background * (255 - coverage) + 127) / 255
+        val stationary = Color.rgb(overBlue(Color.red(tone), 0), overBlue(Color.green(tone), 0),
+            overBlue(Color.blue(tone), 255))
         for (i in 0 until length) {
             if (i < edge - 1 || i >= edge + 1 || expected == 0f || expected == 1f) {
                 val pixel = if (vertical) strip.getPixel(0, i) else strip.getPixel(i, 0)
-                assertEquals("pixel $i at $expected", if (i < edge) Color.BLUE else panelColor, pixel)
+                if (partialLibrary && i >= top && i < edge) {
+                    // Only the stationary scrim has an intermediate alpha. Integer premultiplied
+                    // source-over can differ from the rounded straight-channel reference by one.
+                    assertTrue("scrim pixel $i at $expected: expected $stationary, got $pixel",
+                        Color.alpha(pixel) == 255 &&
+                            kotlin.math.abs(Color.red(pixel) - Color.red(stationary)) <= 1 &&
+                            kotlin.math.abs(Color.green(pixel) - Color.green(stationary)) <= 1 &&
+                            kotlin.math.abs(Color.blue(pixel) - Color.blue(stationary)) <= 1)
+                } else assertEquals("pixel $i at $expected", if (i < edge) Color.BLUE else panelColor, pixel)
             }
         }
     }

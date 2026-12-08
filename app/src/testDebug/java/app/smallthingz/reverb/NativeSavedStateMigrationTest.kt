@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsDirectoryPickerState
+import app.smallthingz.nativecomponents.reverb.Released012SavedUiKeys
 import app.smallthingz.nativecomponents.reverb.EntryPolicy.restoreRoutes
 import android.app.Application
 import android.app.Activity
@@ -99,8 +101,10 @@ class NativeSavedStateMigrationTest {
             putSerializable("picker", arrayListOf(true, true, false, ""))
         }
         val received = mutableListOf<Uri?>()
-        registerMigratedDirectoryResult(registry, settings) { received.add(it) }?.unregister()
-        registerMigratedDirectoryResult(registry, settings) { received.add(it) }?.unregister()
+        val handoff = restoredSettingsDirectoryPicker(settings, freshKey = "fresh")
+        assertEquals("original", handoff.launcherKey)
+        registerSettingsDirectoryResult(registry, handoff.launcherKey) { received.add(it) }.unregister()
+        registerSettingsDirectoryResult(registry, handoff.launcherKey) { received.add(it) }.unregister()
         assertEquals(listOf(uri), received)
     }
 
@@ -242,14 +246,15 @@ class NativeSavedStateMigrationTest {
             })
         }
         val settings = requireNotNull(migratedNativeScreenStates(Owner().savedStateRegistry, saved)?.getBundle("settings"))
-        @Suppress("UNCHECKED_CAST", "DEPRECATION")
-        val picker = SettingsDirectoryPickerState.restore(settings.getSerializable("picker") as ArrayList<Any>)
+        val handoff = restoredSettingsDirectoryPicker(settings, freshKey = "fresh")
+        assertEquals("old-picker", handoff.launcherKey)
+        val picker = SettingsDirectoryPickerState.restore(requireNotNull(handoff.savedPicker))
         picker.setPanelActive(true)
         var deliveries = 0
-        val registration = requireNotNull(registerMigratedDirectoryResult(next, settings) { uri ->
+        val registration = registerSettingsDirectoryResult(next, handoff.launcherKey) { uri ->
             deliveries++
             picker.receiveResult(uri?.toString())
-        })
+        }
         registration.unregister()
         assertEquals(1, deliveries)
         assertNull(picker.takePendingResult(hydrated = true))
@@ -265,5 +270,82 @@ class NativeSavedStateMigrationTest {
         val states = migratedNativeScreenStates(Owner().savedStateRegistry, saved)
         assertTrue(requireNotNull(states).isEmpty)
         assertEquals(listOf("home"), restoreRoutes(false, saved, states).snapshot())
+    }
+
+    @Test fun parcelledNativeMainFiltersLibraryRevealSlotsIndependentlyOfScrollPresence() {
+        // The released bounds count UTF-16 code units, not code points or encoded bytes.
+        val id = "🎙".repeat(8192)
+        val token = "🎙".repeat(64)
+        for (hasEmpty in listOf(false, true)) {
+            val before = Owner()
+            before.savedStateRegistry.registerSavedStateProvider("sibling") {
+                Bundle().apply { putString("cursor", "untouched") }
+            }
+            val saved = throughParcel(before.save().apply {
+                putBundle("native_main_saveable", Bundle().apply {
+                    putIntArray("incidents_position", intArrayOf(3, 19))
+                    putBundle("library_position", Bundle().apply {
+                        putIntArray("list", if (hasEmpty) intArrayOf(7) else intArrayOf(0, 27))
+                        if (hasEmpty) putInt("empty", 0)
+                        putString("pending_reveal", if (hasEmpty) id else id + "x")
+                        putString("cancelled_reveal_token", if (hasEmpty) token + "x" else token)
+                    })
+                })
+            })
+            val restored = Owner(saved)
+            val states = requireNotNull(migratedNativeScreenStates(restored.savedStateRegistry, saved))
+            val position = requireNotNull(states.getBundle("library")?.getBundle("library_position"))
+            if (hasEmpty) {
+                assertFalse(position.containsKey("list"))
+                assertEquals(0, position.getInt("empty", -1))
+                assertEquals(id, position.getString("pending_reveal"))
+                assertFalse(position.containsKey("cancelled_reveal_token"))
+            } else {
+                assertArrayEquals(intArrayOf(0, 27), position.getIntArray("list"))
+                assertFalse(position.containsKey("empty"))
+                assertFalse(position.containsKey("pending_reveal"))
+                assertEquals(token, position.getString("cancelled_reveal_token"))
+            }
+            assertArrayEquals(intArrayOf(3, 19), states.getBundle("incidents")?.getIntArray("incidents_position"))
+            val next = Owner(throughParcel(restored.save()))
+            assertEquals("untouched", next.savedStateRegistry.consumeRestoredStateForKey("sibling")?.getString("cursor"))
+        }
+    }
+
+    @Test fun secondRegistrySaveDistinguishesMissingProviderSlotFromRejectedWrappedValue() {
+        val root = "SaveableStateRegistry:-1"
+        val main = "12yje4gxvitua"
+        val capture = "-x054okhhwefm"
+        val slot = ReverbService.BufferSlot.ONE_SHOT
+        val ordinalLookalike = slot.storageCode.toInt()
+        for (entry in listOf(null, ParcelableSnapshotMutableState(null, 1),
+            ParcelableSnapshotMutableState(ordinalLookalike, 1), ParcelableSnapshotMutableState(slot, 1))) {
+            val old = Owner()
+            old.savedStateRegistry.registerSavedStateProvider(root) {
+                Bundle().apply {
+                    putParcelableArrayList(main, arrayListOf(null, null, null, null, ParcelableSnapshotMutableState(true, 1)))
+                    putParcelableArrayList(capture, arrayListOf(entry))
+                    putString("foreign-provider", "keep")
+                }
+            }
+            val saved = throughParcel(old.save())
+            val restored = Owner(saved)
+            val screens = requireNotNull(migratedNativeScreenStates(restored.savedStateRegistry, saved))
+            assertEquals(listOf("home", "library"), restoreRoutes(false, saved, screens).snapshot())
+            if (entry?.savedValue === slot) {
+                assertEquals(slot.storageCode, requireNotNull(screens.getBundle("home")).get("buffer"))
+            } else assertNull(screens.getBundle("home"))
+
+            val again = Owner(throughParcel(restored.save()))
+            val remainder = requireNotNull(again.savedStateRegistry.consumeRestoredStateForKey(root))
+            assertEquals("keep", remainder.getString("foreign-provider"))
+            assertFalse(remainder.containsKey(main))
+            if (entry == null || entry.savedValue === slot) {
+                assertFalse(remainder.containsKey(capture))
+            } else {
+                val kept = requireNotNull(remainder.getParcelableArrayList<ParcelableSnapshotMutableState>(capture))
+                assertEquals(entry.savedValue, requireNotNull(kept.single()).savedValue)
+            }
+        }
     }
 }

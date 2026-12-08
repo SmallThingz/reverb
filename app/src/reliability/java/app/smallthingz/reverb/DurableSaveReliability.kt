@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
@@ -162,7 +163,7 @@ internal fun verifyDurableProviderTimeout(
         session.configure(ExportFormat.WAV)
         source.append()
         val pcm = durableQaPcm(0, DURABLE_QA_FRAMES)
-        val expected = buildWavHeaderBytes(DURABLE_QA_RATE, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val expected = PcmSampleFormat.PCM_16.wavEncoding.header(DURABLE_QA_RATE, 1, pcm.size.toLong()) + pcm
         fun verifyOutput(recording: RecordingEntity) {
             val bytes = checkNotNull(openRecordingInputStream(context, recording)).use { it.readBytes() }
             check(bytes.contentEquals(expected)) { "Durable provider output changed the WAV header or original PCM" }

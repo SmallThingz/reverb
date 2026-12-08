@@ -226,4 +226,42 @@ class NativeLibraryToolbarGlyphMotionTest {
         panel.cancel(); glyph(0f)
         panel.commitBack(); settled(); glyph(1f)
     }
+
+    @Test fun detachedPreviewDoesNotTakeTheReplacementButtonsSavedVectorAlpha() = checkpoints {
+        fun art(tag: String): android.graphics.drawable.Drawable {
+            val button = requireNotNull(motion.content.findViewWithTag<Button>(tag))
+            val layers = button.foreground as android.graphics.drawable.LayerDrawable
+            return layers.getDrawable(layers.numberOfLayers - 1)
+        }
+        fun drawLive() {
+            val picture = Picture()
+            val canvas = picture.beginRecording(motion.width, motion.height)
+            try { motion.draw(canvas) } finally { picture.endRecording() }
+        }
+
+        val home = art("nav:incidents")
+        home.alpha = 73
+        open()
+        assertEquals("Home vector separated for the source picture", 0, home.alpha)
+        val back = art("nav:back")
+        assertNotSame(home, back)
+        back.alpha = 149
+        panel.seek(.4f)
+        drawLive()
+        assertEquals("Replaced drawable restores its own alpha", 73, home.alpha)
+        assertEquals(0, back.alpha)
+
+        // The fixture binds a different real Home Button, separates it, and records it
+        // into a detached Picture. It must neither release nor take over the live hold.
+        assertNotNull(motion.preview("home"))
+        assertEquals(0, back.alpha)
+        drawLive()
+        assertSame(back, art("nav:back"))
+        assertEquals(0, back.alpha)
+        settled()
+        assertEquals("library", host.routes.current)
+        assertSame(back, art("nav:back"))
+        assertEquals(149, back.alpha)
+        assertEquals(73, home.alpha)
+    }
 }

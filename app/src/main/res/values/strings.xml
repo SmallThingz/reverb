@@ -6,6 +6,8 @@
     <string name="recording_playback_channel">Recording playback</string>
     <string name="recording_playback_preparing">Preparing audio</string>
     <string name="recording_playback_playing">Playing recording</string>
+    <string name="native_library_row_playing">Playing</string>
+    <string name="native_library_row_playing_details">Playing · %1$s</string>
     <string name="recording_playback_paused">Playback paused</string>
     <string name="recording_playback_stop">Stop playback</string>
     <string name="recording_playback_failed">Could not play recording.</string>

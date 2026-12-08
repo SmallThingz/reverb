@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.graphics.Picture
@@ -15,7 +16,9 @@ import org.robolectric.Robolectric
 internal class NativeMotionHostFixture(beforeWindowFocus: ((View) -> Unit)? = null) : AutoCloseable {
     private val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     val activity = owner.get()
-    val motion = NativeScreenMotion(activity)
+    val motion = NativeScreenMotion(
+        activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+    ) { reverbButtonPresentation }
     val routes = NativeRouteStack(false, null)
     val touch = NativeMotionEvents(motion::dispatchTouchEvent)
     var navigationCount = 0

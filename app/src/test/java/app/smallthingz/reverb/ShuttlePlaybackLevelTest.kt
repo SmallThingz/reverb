@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import android.app.Application
 import java.io.File
 import java.nio.ByteBuffer
@@ -205,7 +206,7 @@ class ShuttlePlaybackLevelTest {
             val pcm = fixturePcm(durationSeconds, channels)
             if (saved) {
                 val wav = File(root.toFile(), "level.wav").apply {
-                    writeBytes(buildWavHeaderBytes(SOURCE_RATE, channels, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                    writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(SOURCE_RATE, channels, pcm.size.toLong()) + pcm)
                 }
                 val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
                     durationSeconds * 1_000L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))

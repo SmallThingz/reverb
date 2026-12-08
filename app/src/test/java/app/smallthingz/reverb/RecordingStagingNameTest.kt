@@ -100,7 +100,7 @@ class RecordingStagingNameTest {
         val sourceName = "🎙".repeat(62) + "a.wav" // 253 UTF-8 bytes, with surrogate pairs intact.
         assertEquals(253, utf8Size(sourceName))
         val pcm = ByteArray(320) { (it * 7).toByte() }
-        val bytes = buildWavHeaderBytes(16_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(16_000, 1, pcm.size.toLong()) + pcm
         val source = File(directory, "short.wav").apply { writeBytes(bytes) }
         val renamed = File(directory, sourceName)
         Files.move(source.toPath(), renamed.toPath())

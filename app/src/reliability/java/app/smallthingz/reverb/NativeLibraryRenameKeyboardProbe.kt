@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
 import android.app.Application
 import android.app.Instrumentation
 import android.graphics.Rect

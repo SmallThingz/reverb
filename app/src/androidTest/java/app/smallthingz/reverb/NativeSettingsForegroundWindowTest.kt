@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+
+import app.smallthingz.nativecomponents.reverb.NativeSettingsTileSection
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationWheel
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -69,17 +73,26 @@ class NativeSettingsForegroundWindowTest {
     }
 
     private fun checkGrain(scene: View, target: View, patch: Rect, ink: Int? = null, expectedFill: Int? = null): IntArray {
-        val material = target.background as? LayerDrawable ?: error("Missing layered foreground on ${target.javaClass.name}")
-        val grain = (0 until material.numberOfLayers).map { material.getDrawable(it) }
-            .filterIsInstance<ShapeDrawable>().single { it.paint.shader != null }
-        val alpha = grain.paint.alpha
+        val (grain, fill) = if (target is NativeSettingsTileSection) {
+            fun paint(name: String) = NativeSettingsTileSection::class.java.getDeclaredField(name).run {
+                isAccessible = true
+                get(target) as android.graphics.Paint
+            }
+            paint("grain") to paint("fill").color
+        } else {
+            val material = target.background as? LayerDrawable ?: error("Missing layered foreground on ${target.javaClass.name}")
+            val layer = (0 until material.numberOfLayers).map { material.getDrawable(it) }
+                .filterIsInstance<ShapeDrawable>().single { it.paint.shader != null }
+            layer.paint to requireNotNull((material.getDrawable(0) as GradientDrawable).color).defaultColor
+        }
+        assertNotNull(grain.shader)
+        val alpha = grain.alpha
         assertTrue(alpha > 0)
         val actual = pixels(scene, patch)
-        val flat = try { grain.paint.alpha = 0; pixels(scene, patch) } finally { grain.paint.alpha = alpha }
+        val flat = try { grain.alpha = 0; pixels(scene, patch) } finally { grain.alpha = alpha }
         assertEquals("Patch must contain only the target fill when its grain is removed", 1, flat.toSet().size)
         if (expectedFill != null) assertEquals("Released calibration fill", expectedFill, flat.first())
-        val base = material.getDrawable(0) as GradientDrawable
-        assertEquals(requireNotNull(base.color).defaultColor, flat.first())
+        assertEquals(fill, flat.first())
         assertTrue("The actual control plane must reveal this material", actual.indices.count { actual[it] != flat[it] } > actual.size / 20)
         if (ink != null) assertTrue(actual.all { ColorUtils.calculateContrast(ink, it) >= 4.5 })
         assertArrayEquals(actual, pixels(scene, patch))
@@ -170,6 +183,56 @@ class NativeSettingsForegroundWindowTest {
             }
         }
 
+    @Test fun mountedCalibrationPlateUsesReleasedCapsuleAtPublishedHeight() = withNativeDropdownDevice {
+        await("silence toggle") { screen.page().items.any { it.id == "silence" && it.enabled } }
+        runOnDeviceMain { if (!item("silence").checked) screen.action("silence", "") }
+        await("laid-out material") {
+            descendants(surface).filterIsInstance<NativeCalibrationPressButton>().singleOrNull()?.let {
+                it.isAttachedToWindow && it.width > 0 && it.height > 0 && it.background is ReverbMaterialBinding
+            } == true
+        }
+        runOnDeviceMain {
+            val face = descendants(surface).filterIsInstance<NativeCalibrationPressButton>().single()
+            val w = face.width
+            val h = face.height
+            val base = (face.background as ReverbMaterialBinding).getDrawable(0) as GradientDrawable
+            assertEquals(Rect(0, 0, w, h), base.bounds)
+            val plate = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val whole = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                // Isolate actual fill, then exercise the whole control's software path, not HW clipping.
+                base.draw(Canvas(plate))
+                face.draw(Canvas(whole))
+                val r = minOf(w, h) / 2.0
+                val old = 12.0 * face.resources.displayMetrics.density
+                fun margin(radius: Double, x: Int, y: Int) = radius - Math.hypot(
+                    maxOf(0.0, radius - x - .5), maxOf(0.0, radius - y - .5))
+                var shoulder = 0
+                var interior = 0
+                for (y in 1 until r.toInt()) for (x in 1 until r.toInt()) {
+                    val released = margin(r, x, y)
+                    if (margin(old, x, y) > 1.5 && released < -1.5) {
+                        for (side in 0..1) {
+                            val px = if (side == 0) x else w - x - 1
+                            assertEquals("base shoulder ($px,$y)", 0, Color.alpha(plate.getPixel(px, y)))
+                            assertEquals("face shoulder ($px,$y)", 0, Color.alpha(whole.getPixel(px, y)))
+                        }
+                        shoulder++
+                    } else if (released > 2.0) {
+                        assertTrue(Color.alpha(plate.getPixel(x, y)) > 0)
+                        assertTrue(Color.alpha(whole.getPixel(x, y)) > 0)
+                        interior++
+                    }
+                }
+                assertTrue("no AA-safe 12dp-only shoulder at published ${w}x${h}", shoulder > 0)
+                assertTrue("no painted interior", interior > 0)
+            } finally {
+                plate.recycle()
+                whole.recycle()
+            }
+        }
+    }
+
     @Test fun calibrationProgressReusesMaterialAndRetiredPressCannotCancelAnotherSample() =
         withNativeDropdownDevice {
             await("silence toggle") { screen.page().items.any { it.id == "silence" && it.enabled } }
@@ -239,7 +302,10 @@ class NativeSettingsForegroundWindowTest {
             await("enabled create action") { screen.page().items.any { it.id == "tile.create" && it.enabled } }
             fun sample(control: View): IntArray {
                 val scene = scene()
-                val group = groupFor(control)
+                val parents = generateSequence(control.parent) { it.parent }.toList()
+                val group = parents.filterIsInstance<NativeSettingsTileSection>().single()
+                assertTrue(parents.any { it === if (control is Button) group.nativePane else group.fieldPane })
+                assertTrue(bounds(scene, group).contains(bounds(scene, control)))
                 val rect = bounds(scene, control)
                 val x = rect.left + (4 * control.resources.displayMetrics.density).roundToInt()
                 return checkGrain(scene, group, Rect(x, rect.centerY() - 8, x + 3, rect.centerY() + 8))

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.content.Context
 import java.io.Closeable
 

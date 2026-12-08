@@ -1,5 +1,9 @@
 package app.smallthingz.reverb.quicksaveisolated
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager

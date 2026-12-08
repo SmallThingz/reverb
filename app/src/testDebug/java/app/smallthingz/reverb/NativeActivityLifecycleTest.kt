@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.app.Application
 import android.app.KeyguardManager
@@ -52,7 +54,7 @@ class NativeActivityLifecycleTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
         val activity = controller.get()
         val boot = ReflectionHelpers.getStaticField<StartedMainOwners>(BootResumeActivity::class.java, "startedMains")
-        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen<NativePage>>>(activity, "owners")
         val home = owners.getValue("home") as NativeHomeScreen
         val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
         val error = IllegalStateException("injected departing screen failure")
@@ -61,7 +63,7 @@ class NativeActivityLifecycleTest {
         val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
         assertTrue(routes.openSavedRecordingLibrary())
         ReflectionHelpers.setField(activity, "coveredHomeRange", home)
-        owners["library"] = object : NativeScreen {
+        owners["library"] = object : NativeScreen<NativePage> {
             override fun page() = NativePage("Library", emptyList())
             override fun action(id: String, value: String) = Unit
             override fun stop() { throw error }
@@ -144,7 +146,7 @@ class NativeActivityLifecycleTest {
         val host = MainActivity::class.java.getDeclaredMethod("screenHost", String::class.java)
             .apply { isAccessible = true }.invoke(activity, "library") as NativeScreenHost
         val catalog = CompletableDeferred<List<RecordingEntity>>()
-        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<MutableMap<String, NativeScreen<NativePage>>>(activity, "owners")
         val library = NativeLibraryScreen(host, knownRecordings = { emptyList() }, refreshRecordings = { catalog.await() },
             playSaved = { _, _ -> fail("Playback before catalog verification") })
         owners["library"] = library

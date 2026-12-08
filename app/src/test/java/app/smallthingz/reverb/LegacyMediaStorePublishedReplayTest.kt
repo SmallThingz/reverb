@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.app.Application
 import android.content.ContentProvider
 import android.content.Context
@@ -31,7 +32,7 @@ class LegacyMediaStorePublishedReplayTest {
     private fun replay(generation: Long?, alterPayload: Boolean) =
         DurableSaveCoordinatorAdmissionTest().withFixture { context, root, store, pcm ->
             val uri = Uri.parse("content://media/external/audio/media/41")
-            val wav = buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+            val wav = PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, pcm.size.toLong()) + pcm
             val payload = File(root, "published.wav").apply { writeBytes(wav) }
             val type = RecordingStorageType.MEDIASTORE
             // Both inputs produced this exact five-field wire format before the upgrade.

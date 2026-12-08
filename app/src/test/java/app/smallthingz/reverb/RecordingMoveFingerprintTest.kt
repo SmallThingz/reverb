@@ -156,7 +156,7 @@ class RecordingMoveFingerprintTest {
     }
 
     private class MoveFixture(val app: Application, val provider: CoordinatorMediaProvider, val output: File) {
-        val bytes = buildWavHeaderBytes(1_000, 1, PcmSampleFormat.PCM_16, 8L) + ByteArray(8)
+        val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(1_000, 1, 8L) + ByteArray(8)
         val updatesAtTargetRead = mutableListOf<Int>()
         var onTargetRead: (Int) -> Unit = {}
         val sourceFile: File get() = provider.output(provider.sentinelUri)

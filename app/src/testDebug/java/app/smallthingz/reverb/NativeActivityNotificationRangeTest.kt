@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeFooter
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
@@ -327,7 +331,7 @@ class NativeActivityNotificationRangeTest {
                 assertTrue(activity.dispatchNativeAction("range.end", "3.75"))
                 fun edited() = item("range.start")?.value == "1.25" && item("range.end")?.value == "3.75"
                 await("edited range endpoints") { edited() }
-                val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+                val owners = ReflectionHelpers.getField<Map<String, NativeScreen<NativePage>>>(activity, "owners")
                 val home = owners.getValue("home") as NativeHomeScreen
                 fun currentDraft(): Any? = ReflectionHelpers.getField(home, "draft")
                 val draft = requireNotNull(currentDraft())
@@ -539,7 +543,7 @@ class NativeActivityNotificationRangeTest {
                                       connection: ServiceConnection, slot: String) {
         val activity = controller.get()
         val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
-        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen<NativePage>>>(activity, "owners")
         val host = motion.content
         val wave = requireNotNull(host.findViewWithTag<View>(slot))
         val footer = requireNotNull(host.findViewWithTag<NativeHomeRangeFooter>("range.footer"))
@@ -649,7 +653,7 @@ class NativeActivityNotificationRangeTest {
                                      renderer: NativeReverbWindow, home: NativeHomeScreen,
                                      connection: ServiceConnection, slot: String) {
         val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
-        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen<NativePage>>>(activity, "owners")
         val library = owners.getValue("library")
         val dispatcher = activity.onBackPressedDispatcher
         val start = BackEventCompat(1f, 10f, 0f, BackEventCompat.EDGE_LEFT)

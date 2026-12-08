@@ -80,7 +80,7 @@ class StagedRecoverySuppressionTest {
 
         fun wav(name: String): File = File(root, name).apply {
             val pcm = ByteArray(160)
-            writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+            writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm)
         }
 
         private fun knownRecording(file: File): RecordingEntity {

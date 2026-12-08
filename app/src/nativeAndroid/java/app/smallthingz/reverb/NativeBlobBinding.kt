@@ -1,9 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
+import app.smallthingz.nativecomponents.reverb.HomeRangeRootGeometry
 import app.smallthingz.nativecomponents.reverb.HomeBufferMotion as Motion
 import android.view.Choreographer
 import android.graphics.Rect
-import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -25,7 +26,10 @@ private fun bufferSlot(slot: Int) = when (slot) {
 }
 
 /** Shared by one activity's Home service owner and retained renderer. All methods run on the UI thread. */
-internal class NativeBlobBinding(private val activity: ComponentActivity) {
+internal class NativeBlobBinding(
+    private val activity: ComponentActivity,
+    private val geometryRoot: () -> View? = { null },
+) {
     private val owner = CaptureServiceUiOwner()
     private val audition = NativeBlobAudition()
     private var view: NativeMeasuredBlob? = null
@@ -45,6 +49,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
     private var saving = false
     private val motion = Motion.create(selectedBuffer.motionSlot())
     val renderedBuffer get() = bufferSlot(Motion.renderedBuffer(motion))
+    val bufferSettled get() = Motion.settled(motion)
     var onRenderedBufferChanged: (() -> Unit)? = null
     var onBufferPose: ((ReverbService.BufferSlot, Float, Float) -> Unit)? = null
     private var presentedBuffer = selectedBuffer
@@ -130,11 +135,15 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         if (!blob.isAttachedToWindow || !blob.isShown) return null
         val radius = blob.measuredBaseRadius()
         if (radius <= 0f) return null
+        val root = geometryRoot()
+        val capturedGeometry = root?.let { HomeRangeRootGeometry.Capture.from(blob, it) }
         val location = IntArray(2)
         blob.getLocationInWindow(location)
         val cx = location[0] + (blob.width + blob.paddingLeft - blob.paddingRight) * .5f
         val cy = location[1] + (blob.height + blob.paddingTop - blob.paddingBottom) * .5f
-        return NativeHomeRangeSource(cx, cy, radius, blob.windowToken)
+        if (view !== blob || !blob.isAttachedToWindow || !blob.isShown) return null
+        val geometry = capturedGeometry.takeIf { geometryRoot() === root && it?.window == blob.windowToken }
+        return NativeHomeRangeSource(cx, cy, radius, blob.windowToken, geometry)
     }
 
     fun hit(rawX: Float, rawY: Float): Boolean {
@@ -188,6 +197,27 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         lease = owner.visualizationLease(service, activity, target, callback, true) {
             target.submitFrame(0f, ReverbService.VisualizationFrame.EMPTY.bins, false)
         }
+    }
+
+    /** Certifies the direct layer order without lending any of the owned views. */
+    fun ownsSavingLayers(layers: FrameLayout, content: FrameLayout, fields: FrameLayout,
+                         id: String, receiptCard: View?, requireMountedBlob: Boolean): Boolean {
+        if (id != "home.capture.one" && id != "home.capture.loop") return false
+        val blob = view
+        val swipe = swipeSurface
+        if (blob == null && (requireMountedBlob || swipe != null || receiptCard != null)) return false
+        if (blob != null && (mountedId != id || !blob.isAttachedToWindow)) return false
+        fun stationary(child: View): Boolean = child.matrix.isIdentity &&
+            child.translationX == 0f && child.translationY == 0f &&
+            child.elevation == 0f && child.translationZ == 0f && child.scrollX == 0 && child.scrollY == 0
+        fun at(index: Int, child: View): Boolean =
+            child.parent === layers && layers.getChildAt(index) === child && stationary(child)
+        if (!stationary(layers) || content.left != 0 || content.top != 0 || fields.left != 0 || fields.top != 0) return false
+        var index = 0
+        if (blob != null && !at(index++, blob)) return false
+        if (swipe != null && !at(index++, swipe)) return false
+        if (receiptCard != null && !at(index++, receiptCard)) return false
+        return at(index++, content) && at(index, fields) && layers.childCount == index + 1
     }
 
     fun mount(layer: FrameLayout, item: NativeItem, left: Int, top: Int, right: Int, bottom: Int,
@@ -273,8 +303,7 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         }
         target.setBufferPose(Motion.degrees(motion), Motion.depthScale(motion))
         scheduleMotion()
-        val colors = blobColors(dark, full)
-        target.setMaterial(colors[0], colors[1], colors[2], !recording, bufferEnabled || full)
+        target.bindHomeMaterial(dark, full, !recording, bufferEnabled || full)
         sync()
     }
 
@@ -290,25 +319,5 @@ internal class NativeBlobBinding(private val activity: ComponentActivity) {
         swipeSurface?.let { (it.parent as? FrameLayout)?.removeView(it) }
         swipeSurface = null
         (old.parent as? FrameLayout)?.removeView(old)
-    }
-
-    private fun blobColors(dark: Boolean, filled: Boolean): IntArray {
-        return if (Build.VERSION.SDK_INT >= 34) {
-            intArrayOf(if (dark) android.R.color.system_primary_dark else android.R.color.system_primary_light,
-                if (dark) android.R.color.system_tertiary_dark else android.R.color.system_tertiary_light,
-                if (filled && dark) android.R.color.system_primary_container_dark
-                else if (filled) android.R.color.system_primary_container_light
-                else if (dark) android.R.color.system_surface_container_highest_dark
-                else android.R.color.system_surface_container_highest_light).map(activity::getColor).toIntArray()
-        } else if (Build.VERSION.SDK_INT >= 31) {
-            intArrayOf(if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600,
-                if (dark) android.R.color.system_accent3_200 else android.R.color.system_accent3_600,
-                if (filled && dark) android.R.color.system_accent1_700 else if (filled) android.R.color.system_accent1_100
-                else if (dark) android.R.color.system_neutral2_600 else android.R.color.system_neutral2_100)
-                .map(activity::getColor).toIntArray().also {
-                    if (dark && !filled) it[2] = android.content.res.ColorStateList.valueOf(it[2]).withLStar(22f).defaultColor
-                }
-        } else if (dark) intArrayOf(0xffd0bcff.toInt(), 0xffefb8c8.toInt(), if (filled) 0xff4f378b.toInt() else 0xff36343b.toInt())
-        else intArrayOf(0xff6750a4.toInt(), 0xff7d5260.toInt(), if (filled) 0xffeaddff.toInt() else 0xffe6e0e9.toInt())
     }
 }

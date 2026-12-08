@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.app.Application
@@ -154,7 +157,7 @@ class NativeMainIncidentsMotionAdmissionTest {
     private class Mounted(val activity: MainActivity, val store: Store) {
         val motion: NativeScreenMotion = ReflectionHelpers.getField(activity, "motion")
         val routes: NativeRouteStack = ReflectionHelpers.getField(activity, "routes")
-        private val owners: Map<String, NativeScreen> = ReflectionHelpers.getField(activity, "owners")
+        private val owners: Map<String, NativeScreen<NativePage>> = ReflectionHelpers.getField(activity, "owners")
         val screen get() = owners.getValue("incidents") as NativeIncidentsScreen
         val pose: Float get() = ReflectionHelpers.getField(motion, "pose")
         val animator: ValueAnimator? get() = ReflectionHelpers.getField(motion, "animator")
@@ -377,6 +380,46 @@ class NativeMainIncidentsMotionAdmissionTest {
         assertEquals("incidents", routes.current)
         assertTrue(screen.previewsRouteBack)
         assertFalse(motion.moving)
+        assertTrue(store.deleted.isEmpty())
+    }
+
+    @Test
+    @Config(application = ReverbApplication::class, qualifiers = "w360dp-h640dp-mdpi")
+    fun staleEntryAccessibilityClickCannotRestartExitOrPopASettledReplacement() = withMounted {
+        open()
+        val shell = motion
+        val caller = screen
+        fun advertisesBack(): Boolean {
+            val node = shell.createAccessibilityNodeInfo()
+            return try { AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList }
+            finally { node.recycle() }
+        }
+        assertTrue(shell.isAttachedToWindow && shell.hasWindowFocus())
+        assertTrue(advertisesBack())
+        assertTrue(shell.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertTrue(shell.closingToHome)
+        hold(.5f)
+        val exit = requireNotNull(animator)
+        val released = pose
+        assertFalse(advertisesBack())
+        // An accessibility client can ask for yesterday's advertised action by ID.
+        assertFalse(shell.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertSame(exit, animator)
+        assertEquals(released, pose, 0f)
+        assertSame(caller, screen)
+        assertEquals("incidents", routes.current)
+        settle(0f)
+        assertEquals(listOf("home"), routes.snapshot())
+
+        open()
+        assertSame(shell, motion)
+        assertTrue(advertisesBack())
+        settle(1f)
+        assertFalse(advertisesBack())
+        assertFalse(shell.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(listOf("home", "incidents"), routes.snapshot())
+        enterSelection()
+        assertFalse(screen.previewsRouteBack)
         assertTrue(store.deleted.isEmpty())
     }
 }

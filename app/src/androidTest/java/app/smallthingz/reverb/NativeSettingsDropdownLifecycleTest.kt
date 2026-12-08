@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownWindow
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -108,6 +110,64 @@ class NativeSettingsDropdownLifecycleTest {
             assertEquals(callsAtBlur, actions.size)
             assertTrue(anchor(id).performClick())
             assertNotSame(opening, requireNotNull(popup()))
+        }
+    }
+
+    @Test fun retiredOptionCannotCommitOrDismissReplacementOnTheSameEnabledAnchor() = withNativeDropdownDevice {
+        val id = "choice.rate"
+        reveal(id)
+        lateinit var face: ViewGroup
+        lateinit var old: FrameLayout
+        lateinit var fresh: FrameLayout
+        lateinit var retiredOption: View
+        fun alternative(overlay: FrameLayout): View? {
+            val panel = overlay.getChildAt(1) as ViewGroup
+            val labels = requireNotNull(item(id).dropdown).labels
+            return (0 until panel.childCount).map(panel::getChildAt).firstOrNull {
+                it.isFocusable && !it.isSelected && it.contentDescription?.toString() in labels
+            }
+        }
+        runOnDeviceMain {
+            face = anchor(id)
+            assertTrue(face.performClick())
+            old = requireNotNull(popup())
+        }
+        await("Original nonselected rate can accept input") { alternative(old) != null }
+        runOnDeviceMain {
+            retiredOption = requireNotNull(alternative(old))
+            val original = requireNotNull(item(id).dropdown)
+            val revision = settingsOwner.state.editRevision
+            presentation = { page -> page.copy(items = page.items.map { row ->
+                if (row.id != id) row else {
+                    val m = requireNotNull(row.dropdown)
+                    row.copy(dropdown = m.copy(keys = m.keys.reversed(), labels = m.labels.reversed(),
+                        selected = m.keys.lastIndex - m.selected))
+                }
+            }) }
+            invalidate()
+            assertFalse(old.isAttachedToWindow)
+            assertSame(face, anchor(id))
+            assertTrue(face.isEnabled && face.performClick())
+            fresh = requireNotNull(popup())
+            assertNotSame(old, fresh)
+            retiredOption.performClick()
+            old.getChildAt(0).performClick()
+            assertFalse(old.getChildAt(1).performAccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS, null))
+            assertSame(fresh, popup())
+            assertTrue(fresh.isAttachedToWindow)
+            assertEquals(original, item(id).dropdown)
+            assertEquals(revision, settingsOwner.state.editRevision)
+            assertTrue(actions.isEmpty())
+        }
+        await("Replacement nonselected rate can accept input") { alternative(fresh) != null }
+        runOnDeviceMain {
+            val option = requireNotNull(alternative(fresh))
+            val model = requireNotNull(item(id).dropdown)
+            val index = model.labels.indexOf(option.contentDescription.toString())
+            assertTrue(index in model.keys.indices && index != model.selected)
+            assertTrue(option.performClick())
+            assertEquals(listOf(id to model.keys[index]), actions)
+            assertEquals(model.keys[index], requireNotNull(item(id).dropdown).let { it.keys[it.selected] })
         }
     }
 }

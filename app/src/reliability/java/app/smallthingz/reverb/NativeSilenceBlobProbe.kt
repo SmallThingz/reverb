@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import smallthingz.ui.components.blob.AudioReactiveBlobView
 import smallthingz.ui.components.blob.NativeAudioBlobAppearance
 import android.app.Application

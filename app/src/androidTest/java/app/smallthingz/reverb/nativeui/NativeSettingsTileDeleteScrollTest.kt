@@ -57,6 +57,7 @@ class NativeSettingsTileDeleteScrollTest {
         }
         runOnDeviceMain {
             val delete = requireNotNull(surface.findViewWithTag<Button>(id))
+            assertEquals(activity.getString(R.string.tiles_ui_delete), delete.contentDescription?.toString())
             assertTrue(delete.performClick())
         }
         await("focused tile deletion prompt") { dialog(this)?.window?.decorView?.hasWindowFocus() == true }

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeCompressionSlider
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
@@ -141,7 +143,7 @@ class NativeSettingsCompressionSliderTest {
         val xy = IntArray(2).also(input::getLocationOnScreen)
         val expansion = (10 * density).roundToInt()
         val visualHeight = (44 * density).roundToInt()
-        val top = xy[1] + ((input.height - visualHeight) / 2f).roundToInt()
+        val top = xy[1]
         val bounds = Rect()
         val node = input.createAccessibilityNodeInfo()
         try { node.getBoundsInScreen(bounds) } finally { node.recycle() }
@@ -150,11 +152,12 @@ class NativeSettingsCompressionSliderTest {
         val pad = (12 * density).roundToInt()
         assertEquals(inset, input.left)
         assertEquals(root.width - inset, input.right)
-        assertEquals(pad, input.top)
-        assertEquals((48 * density).roundToInt(), input.height)
+        val rowHeight = maxOf((48 * density).roundToInt(), visualHeight)
+        assertEquals(pad + ((rowHeight - visualHeight) / 2f).roundToInt(), input.top)
+        assertEquals(visualHeight, input.height)
         assertTrue(faster.isShown && smaller.isShown && faster.height > 0 && smaller.height > 0)
-        assertEquals(input.bottom, faster.top)
-        assertEquals(input.bottom, smaller.top)
+        assertEquals(pad + rowHeight, faster.top)
+        assertEquals(pad + rowHeight, smaller.top)
         val left = if (rtl) smaller else faster
         val right = if (rtl) faster else smaller
         assertEquals(inset, left.left)
@@ -201,9 +204,9 @@ class NativeSettingsCompressionSliderTest {
         val inactive = Color.rgb(dim(Color.red(secondary)), dim(Color.green(secondary)), dim(Color.blue(secondary)))
         val activeSample = materialSample(input, primary, dark)
         val inactiveSample = materialSample(input, inactive, dark)
-        val image = Bitmap.createBitmap(input.width, input.height, Bitmap.Config.ARGB_8888)
+        val image = Bitmap.createBitmap(input.width, input.height + 2, Bitmap.Config.ARGB_8888)
         try {
-            input.draw(Canvas(image))
+            input.draw(Canvas(image).apply { translate(0f, 1f) })
             val density = input.resources.displayMetrics.density
             val thumbWidth = ((if (grabbed) 2 else 4) * density).roundToInt()
             val trackWidth = input.width - thumbWidth
@@ -218,7 +221,7 @@ class NativeSettingsCompressionSliderTest {
             fun physicalX(logicalX: Int) = if (rtl) input.width - 1 - logicalX else logicalX
             fun pixel(part: String, logicalX: Int, y: Int, color: Int) {
                 val x = physicalX(logicalX)
-                assertEquals("$part at ($x, $y) for level $level, dark=$dark", color, image.getPixel(x, y))
+                assertEquals("$part at ($x, $y) for level $level, dark=$dark", color, image.getPixel(x, y + 1))
             }
             val thumbHeight = (44 * density).roundToInt()
             val bodyTop = ((input.height - thumbHeight) / 2f).roundToInt()
@@ -273,6 +276,24 @@ class NativeSettingsCompressionSliderTest {
             val root = slider(id)
             val input = root.input()
             assertBand(root, rtl = false)
+            val viewport = generateSequence(input.parent) { it.parent }.filterIsInstance<ScrollView>().first()
+            val oldScroll = viewport.scrollY
+            val oldPosition = IntArray(2).also(input::getLocationOnScreen)
+            val viewportPosition = IntArray(2).also(viewport::getLocationOnScreen)
+            val clipTop = viewportPosition[1] + if (viewport.clipToPadding) viewport.paddingTop else 0
+            try {
+                viewport.scrollTo(viewport.scrollX, oldScroll + oldPosition[1] - clipTop + 1)
+                val visible = Rect()
+                assertTrue(input.getLocalVisibleRect(visible))
+                assertTrue("Exercise a genuinely clipped physical body", visible.top in 1 until input.height)
+                val position = IntArray(2).also(input::getLocationOnScreen)
+                val node = input.createAccessibilityNodeInfo()
+                try {
+                    val bounds = Rect().also(node::getBoundsInScreen)
+                    assertEquals(position[1] + visible.top, bounds.top)
+                    assertEquals(position[1] + visible.bottom, bounds.bottom)
+                } finally { node.recycle() }
+            } finally { viewport.scrollTo(viewport.scrollX, oldScroll) }
             renderer.setDark(false)
             assertRaster(input, 2, dark = false)
             val revision = settingsOwner.state.editRevision
@@ -386,6 +407,24 @@ class NativeSettingsCompressionSliderTest {
         return touch(surface, down, action, child[0] - host[0] + x, child[1] - host[1] + input.height / 2f)
     }
 
+    private fun NativeDropdownDeviceFixture.hostPointer(input: View, down: Long, action: Int,
+                                                         x: Float, y: Float, tool: Int, throughHost: Boolean = true): Boolean {
+        val child = IntArray(2).also(input::getLocationOnScreen)
+        val target = if (throughHost) surface else input
+        val host = IntArray(2).also(target::getLocationOnScreen)
+        val properties = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = tool })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = child[0] - host[0] + x
+            this.y = child[1] - host[1] + y
+            pressure = 1f; size = 1f
+        })
+        val source = if (tool == MotionEvent.TOOL_TYPE_MOUSE) InputDevice.SOURCE_MOUSE else InputDevice.SOURCE_TOUCHSCREEN
+        val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, properties, coords,
+            0, if (tool == MotionEvent.TOOL_TYPE_MOUSE) MotionEvent.BUTTON_PRIMARY else 0,
+            1f, 1f, 0, 0, source, 0)
+        return try { target.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+
     @Test fun rtlTapAndDragKeepTheSameOwnerUntilCancel() = withNativeDropdownDevice {
         val id = openSlider(View.LAYOUT_DIRECTION_RTL)
         runOnDeviceMain {
@@ -394,6 +433,29 @@ class NativeSettingsCompressionSliderTest {
             val width = input.width.toFloat()
             val halfThumb = (4f * input.resources.displayMetrics.density).roundToInt() / 2f
             // Raw pointer stops span the thumb center endpoints, independently of raster tick placement.
+            val marginY = -(48f * input.resources.displayMetrics.density - input.height) / 4f
+            assertTrue(marginY < 0f)
+            val seven = width - (halfThumb + (width - 2f * halfThumb) * 7f / 8f)
+            val near = SystemClock.uptimeMillis()
+            val beforeNear = settingsOwner.state.editRevision
+            assertFalse(hostPointer(input, near, MotionEvent.ACTION_DOWN, seven, marginY,
+                MotionEvent.TOOL_TYPE_FINGER, throughHost = false))
+            assertTrue(actions.isEmpty())
+            assertEquals(beforeNear, settingsOwner.state.editRevision)
+            assertTrue(hostPointer(input, near, MotionEvent.ACTION_DOWN, seven, marginY, MotionEvent.TOOL_TYPE_FINGER))
+            assertTrue(actions.isEmpty())
+            assertTrue(hostPointer(input, near, MotionEvent.ACTION_UP, seven, marginY, MotionEvent.TOOL_TYPE_FINGER))
+            assertEquals(listOf(id to "7"), actions)
+            assertEquals(beforeNear + 1, settingsOwner.state.editRevision)
+            assertRange(input, 7)
+            val mouse = SystemClock.uptimeMillis()
+            hostPointer(input, mouse, MotionEvent.ACTION_DOWN, width - seven, marginY, MotionEvent.TOOL_TYPE_MOUSE)
+            hostPointer(input, mouse, MotionEvent.ACTION_UP, width - seven, marginY, MotionEvent.TOOL_TYPE_MOUSE)
+            assertEquals(listOf(id to "7"), actions)
+            assertEquals(beforeNear + 1, settingsOwner.state.editRevision)
+            assertRange(input, 7)
+            assertTrue(progress(input, 2f))
+            actions.clear()
             val logicalTie = halfThumb + (width - 2f * halfThumb) * (4.5f / 8f)
             val tap = SystemClock.uptimeMillis()
             assertTrue(hostTouch(input, tap, MotionEvent.ACTION_DOWN, width - logicalTie))
@@ -684,7 +746,9 @@ class NativeSettingsCompressionSliderTest {
         val originalFlags = requireNotNull(automation.serviceInfo).flags
         lateinit var motion: NativeScreenMotion
         runOnDeviceMain {
-            motion = NativeScreenMotion(activity).apply {
+            motion = NativeScreenMotion(
+                activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+            ) { reverbButtonPresentation }.apply {
                 admitsHome = { _, _ -> false }
                 navigate = { error("Unexpected preview navigation to $it") }
                 preview = { route -> renderer.motionPreview(route, NativePage("", emptyList())) }
@@ -842,6 +906,64 @@ class NativeSettingsCompressionSliderTest {
                 (alpha shl 24) or (if (sample < 13) 0 else 0xffffff)
             }
             Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888).apply { density = Bitmap.DENSITY_NONE }
+        }
+    }
+
+    @Test fun renderingAnInertCompressionFaceDoesNotStealTheLivePendingTap() = withNativeDropdownDevice {
+        val id = openSlider()
+        runOnDeviceMain {
+            val input = bindMidpoint(id)
+            val live = slider(id)
+            val clip = live.parent
+            val revision = settingsOwner.state.editRevision
+            val down = SystemClock.uptimeMillis()
+            val x = input.width - 1f
+            assertTrue(hostTouch(input, down, MotionEvent.ACTION_DOWN, x))
+            assertTrue(actions.isEmpty())
+
+            // This is picture preparation, not a covering Back gesture. Request a different
+            // scene so the renderer cannot satisfy it by drawing the mounted Settings viewport.
+            val page = screen.page()
+            // Use the real heading and neighbors but keep this section in the unscrolled
+            // preview's viewport. Identical pages except for the slider's published level.
+            val section = page.items.filter { it.id in setOf("audio.title", "flac", id, "silence") }
+            assertEquals(listOf("audio.title", "flac", id, "silence"), section.map { it.id })
+            val previewId = "compression.level.inert"
+            fun strips(level: Int): List<IntArray> {
+                val items = section.map { if (it.id == id) it.copy(id = previewId, value = level.toString()) else it }
+                val picture = requireNotNull(renderer.motionPreview("settings", page.copy(items = items)))
+                // Sample two full-height physical columns without allocating a screen bitmap.
+                return listOf(picture.width / 3, 2 * picture.width / 3).map { x ->
+                    val image = Bitmap.createBitmap(1, picture.height, Bitmap.Config.ARGB_8888)
+                    try {
+                        val canvas = Canvas(image)
+                        canvas.translate(-x.toFloat(), 0f)
+                        canvas.drawPicture(picture)
+                        IntArray(image.height).also { image.getPixels(it, 0, 1, 0, 0, 1, image.height) }
+                    } finally { image.recycle() }
+                }
+            }
+            val low = strips(1)
+            val high = strips(7)
+            val repeatLow = strips(1)
+            for (i in low.indices) assertArrayEquals(low[i], repeatLow[i])
+            assertTrue("Both sides of the inert track must repaint for the different level",
+                low[0].indices.count { y -> low.indices.all { low[it][y] != high[it][y] } } >= 2)
+            assertNull(surface.findViewWithTag<View>(previewId))
+            assertSame(live, slider(id))
+            assertSame(clip, live.parent)
+            assertSame(input, live.input())
+            assertRange(input, 4)
+            assertEquals(revision, settingsOwner.state.editRevision)
+            assertTrue(actions.isEmpty())
+
+            // A fresh click here would miss a cancellation of the original DOWN. Finish that
+            // exact stream, through the same host, and require the current Settings owner to edit.
+            assertTrue(hostTouch(input, down, MotionEvent.ACTION_UP, x))
+            assertEquals(listOf(id to "8"), actions)
+            assertEquals(revision + 1, settingsOwner.state.editRevision)
+            assertEquals(8, settingsOwner.snapshot.flacCompression)
+            assertRange(input, 8)
         }
     }
 }

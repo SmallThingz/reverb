@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.acknowledgeFeedbackEvent
+import app.smallthingz.nativecomponents.reverb.deliverFeedbackEvent
+
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin

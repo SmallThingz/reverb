@@ -22,12 +22,15 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 # These masks reproduce MaterialRoundedPaths.kt at the released supplier c337da02.
 # The theme glyphs have 16dp intrinsic bounds; the folder and reset actions have 24dp.
-RELEASED_SETTINGS_MASKS = {
+RELEASED_MASKS = {
     'reverb_icon_folder': 'f52f9d7ed996d5cfd8a09f7ad86e2c7325853f5b41128f3d60de9a46ac55604f',
     'reverb_icon_restart_alt': 'a77cca838ea8e5ac98c159e5c92d350ca209b4b544cabc3fdff7329f2c2c14c0',
     'reverb_theme_dark': '20b98f5342e5a1e02963ecad0ed8e3b38243b95c3a5bbf2bb0af1318f38f4794',
     'reverb_theme_light': '8ce7c59f745e19ce704c1a16fd814fa8cb8063266e7d3722a9e30b051404ca77',
     'reverb_theme_system': 'c3b5679f77d403a25944170d1eba6a97842ec62ec1c378fd81625aed98dcde99',
+    # Released recording summary disc vectors (24dp).
+    'reverb_icon_audio_file': '55e1acb33619bdf029ffbc453a3adb8627bb48d8f24ce7f21cdd766e9776ab23',
+    'reverb_icon_play': 'f8895669b310b06cf0621e20384c7d4e4c1738c562c2391f364ab64de66611ec',
 }
 
 def material_sources():
@@ -79,7 +82,7 @@ class AppIconOwnershipTest(unittest.TestCase):
             drawable / 'reverb_splash_vector.xml',
         }
         allowed.update(drawable / (name + '.xml') for name in PLATFORM_ICON_HASHES)
-        for name, digest in RELEASED_SETTINGS_MASKS.items():
+        for name, digest in RELEASED_MASKS.items():
             path = drawable / (name + '.xml')
             self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest(), name)
             allowed.add(path)
@@ -91,15 +94,15 @@ class AppIconOwnershipTest(unittest.TestCase):
 
     def test_button_bootstrap_uses_released_resource_order(self):
         bootstrap = (ROOT / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbWindowBootstrap.kt').read_text()
-        init = re.search(r'val\s+reverbButtonPresentation\s*=\s*ButtonPresentation\((.*?)^\)', bootstrap, re.S | re.M)
+        init = re.search(r'val\s+buttons\s*=\s*ButtonPresentation\((.*?)^\s*\)', bootstrap, re.S | re.M)
         self.assertIsNotNone(init)
         args = [re.sub(r'\s+', '', arg) for arg in init[1].split(',') if arg.strip()]
         icons = ('warning settings format_list_bulleted arrow_back save export_range delete close check undo share '
                  'select_all info edit content_cut folder restart_alt').split()
-        self.assertEqual(['ReverbAndroidTypography.port()', 'R.id.reverb_toolbar_icon_binding',
+        self.assertEqual(['reverbTypography', 'R.id.reverb_toolbar_icon_binding',
                           'R.id.native_settings_storage', *('R.drawable.reverb_icon_' + icon for icon in icons),
                           'R.drawable.reverb_brand_plate', 'R.drawable.ic_launcher_foreground',
-                          'R.color.reverb_brand_outline'], args)
+                          'R.color.reverb_brand_outline', 'R.drawable.reverb_icon_add'], args)
 
     def test_icon_adapters_do_not_generate_paths(self):
         sources = ROOT / 'app/src'

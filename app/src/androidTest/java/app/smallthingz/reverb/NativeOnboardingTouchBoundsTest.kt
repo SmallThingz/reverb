@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
+
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.SystemClock
@@ -43,7 +45,7 @@ class NativeOnboardingTouchBoundsTest {
                     assertEquals(421 / 160f, resources.displayMetrics.density, .00001f)
                     // Give the actual clipping layers room on every side. The captured
                     // origin (63,153) is relative to the mounted pager host, not the display.
-                    val surface = pager.parent as NativeOnboardingPagerHost
+                    val surface = pager.parent as NativeOnboardingPagerHost<*, *>
                     surface.layout(surface.left, surface.top, surface.left + 1150, surface.top + 2350)
                     pager.layout(0, 0, 1150, 2150)
                     viewport.layout(63, 153, 63 + if (small) 104 else 954, 153 + if (small) 104 else 1954)

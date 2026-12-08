@@ -1,6 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
-import app.smallthingz.reverb.onboardingPreviewCoordinate
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPreviewLayers.onboardingPreviewCoordinate
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

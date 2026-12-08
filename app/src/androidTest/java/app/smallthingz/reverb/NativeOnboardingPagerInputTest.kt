@@ -255,6 +255,50 @@ class NativeOnboardingPagerInputTest {
             await("fresh Space activates Continue once") { step == 2 && actions.count { it == "next" } == 1 }
         }
 
+    @Test fun cancellingBackDoesNotRearmTheHeldContinueKey() = withOnboardingPager(1, 320, 480, false) {
+        fun next() = requireNotNull(host.findViewWithTag<View>("next"))
+        if (!onMain { next().isEnabled }) {
+            runOnDeviceMain {
+                assertTrue(requireNotNull(control(R.string.onboarding_one_shot_title))
+                    .performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+            }
+            await("Continue enabled on Buffers") { next().isEnabled }
+        }
+        instrumentation.setInTouchMode(false)
+        val footer = onMain { next().also { assertTrue(it.requestFocus()) } }
+        val before = onMain { actions.toList() }
+        val held = KeyEvent(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN,
+            KeyEvent.KEYCODE_SPACE, 0)
+        instrumentation.sendKeySync(held)
+        try {
+            runOnDeviceMain {
+                assertTrue(footer.isFocused)
+                assertEquals(before, actions)
+                val back = app.smallthingz.nativecomponents.reverb.NativeOnboardingBack(screen, window::mountedOnboardingPager)
+                try {
+                    assertTrue(back.start(androidx.activity.BackEventCompat(0f, 0f, .4f, androidx.activity.BackEventCompat.EDGE_LEFT)))
+                    assertEquals(pager.width * .4f, pager.getChildAt(1).translationX, .001f)
+                } finally { back.cancel() }
+            }
+            await("same enabled Continue after predictive cancellation") {
+                step == 1 && pager.admitsActions && next() === footer && footer.isEnabled &&
+                    pager.getChildAt(1).translationX == 0f
+            }
+            runOnDeviceMain { assertTrue(footer.requestFocus()) }
+        } finally {
+            instrumentation.sendKeySync(KeyEvent.changeAction(held, KeyEvent.ACTION_UP))
+        }
+        instrumentation.waitForIdleSync()
+        runOnDeviceMain {
+            assertEquals(before, actions)
+            assertEquals(1, step)
+            assertSame(footer, next())
+            assertTrue(footer.isFocused)
+        }
+        key(KeyEvent.KEYCODE_SPACE)
+        await("fresh key owns one navigation") { step == 2 && actions.drop(before.size) == listOf("next") }
+    }
+
     @Test fun tabAndShiftTabTraverseBufferChoicesWithoutActivatingThem() = withOnboardingPager(1, 320, 340, false) {
         val first = R.string.onboarding_one_shot_title
         val second = R.string.onboarding_looping_title
@@ -363,5 +407,45 @@ class NativeOnboardingPagerInputTest {
         runOnDeviceMain {
             assertEquals(listOf("next", "buffer.one", "back"), actions.drop(before))
         }
+    }
+
+    @Test fun spaceStartedInsideBackCannotCompleteAfterCancellation() = withOnboardingPager(1, 320, 480, false) {
+        fun next() = requireNotNull(host.findViewWithTag<View>("next"))
+        if (!onMain { next().isEnabled }) {
+            runOnDeviceMain {
+                assertTrue(requireNotNull(control(R.string.onboarding_one_shot_title))
+                    .performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+            }
+            await("Continue enabled on Buffers") { next().isEnabled }
+        }
+        instrumentation.setInTouchMode(false)
+        val footer = onMain { next().also { assertTrue(it.requestFocus()) } }
+        val before = onMain { actions.toList() }
+        runOnDeviceMain {
+            val time = SystemClock.uptimeMillis()
+            val down = KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SPACE, 0)
+            val back = app.smallthingz.nativecomponents.reverb.NativeOnboardingBack(screen, window::mountedOnboardingPager)
+            // One UI turn: no deferred model publication between admission, new DOWN and cancellation.
+            try {
+                try {
+                    assertTrue(back.start(androidx.activity.BackEventCompat(0f, 0f, .4f, androidx.activity.BackEventCompat.EDGE_LEFT)))
+                    assertEquals(pager.width * .4f, pager.getChildAt(1).translationX, .001f)
+                    activity.dispatchKeyEvent(down)
+                } finally { back.cancel() }
+                assertSame(footer, next())
+                assertTrue(footer.requestFocus())
+            } finally {
+                activity.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+            }
+        }
+        instrumentation.waitForIdleSync()
+        runOnDeviceMain {
+            assertEquals(before, actions)
+            assertEquals(1, step)
+            assertSame(footer, next())
+            assertTrue(footer.isFocused)
+        }
+        key(KeyEvent.KEYCODE_SPACE)
+        await("fresh key owns one navigation") { step == 2 && actions.drop(before.size) == listOf("next") }
     }
 }

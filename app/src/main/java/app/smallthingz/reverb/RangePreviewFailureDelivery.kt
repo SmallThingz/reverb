@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.configureOwnedResourceOrRelease
 /** Retain the actual setup-release failure even when configuration never returns the owner. */
 internal inline fun <Owner> configureRangePreviewTrackOrRelease(
     owner: Owner,

@@ -19,12 +19,15 @@ class HomeFineShuttleProbe {
     var rate = Float.NaN
     var from = Double.NaN
     var until = Double.NaN
+    var afterStart: (() -> Unit)? = null
+    var afterStop: (() -> Unit)? = null
     var stops = 0
 
     @Implementation fun startShuttle(snapshot: ReverbService.TimelineSnapshot, atSeconds: Double,
                                      rate: Float, fromSeconds: Double, untilSeconds: Double) {
         pinned = snapshot
         updateShuttle(atSeconds, rate, fromSeconds, untilSeconds)
+        afterStart.also { afterStart = null }?.invoke()
     }
     @Implementation fun updateShuttle(atSeconds: Double, rate: Float, fromSeconds: Double, untilSeconds: Double) {
         position = atSeconds
@@ -32,7 +35,10 @@ class HomeFineShuttleProbe {
         from = fromSeconds
         until = untilSeconds
     }
-    @Implementation fun stopShuttle() { stops++ }
+    @Implementation fun stopShuttle() {
+        stops++
+        afterStop.also { afterStop = null }?.invoke()
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -99,5 +105,50 @@ class NativeHomeFineSeekOwnerTest : HomeDurationFixture() {
         assertEquals(3, audio.stops)
         assertFalse(last.finish())
         assertFalse(last.commit(.5f, 0f))
+    }
+
+    @Test fun failingHomeStartPreservesPrimaryAndDoesNotRetireReentrantReplacement() {
+        openRange(60.0)
+        select(true, 50.0)
+        select(false, 10.0)
+        val draft = ReflectionHelpers.getField<Any>(screen, "draft")
+        val fine = ReflectionHelpers.getField<Any>(draft, "fine")
+        val preview = ReflectionHelpers.getField<NativeHomeRangePreview>(draft, "preview")
+        val audio = Shadow.extract<HomeFineShuttleProbe>(
+            ReflectionHelpers.getField<TimelineAudioPreviewController>(preview, "player"))
+        val binding = model()
+        val primary = IllegalStateException("start")
+        val secondary = IllegalArgumentException("cleanup")
+        lateinit var failedOwner: app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+        lateinit var replacement: app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+        val stops = audio.stops
+        audio.afterStart = {
+            // begin never returns this resource to the caller. Retain it only to challenge
+            // late delivery after the exception, without replacing the production controller.
+            failedOwner = ReflectionHelpers.getField(fine, "active")
+            throw primary
+        }
+        audio.afterStop = {
+            replacement = requireNotNull(binding.begin(-.25f))
+            throw secondary
+        }
+        val thrown = runCatching { binding.begin(.5f) }.exceptionOrNull()
+        assertSame(primary, thrown)
+        assertSame(secondary, primary.suppressed.single())
+        assertNotSame(failedOwner, replacement)
+        assertEquals(stops + 1, audio.stops)
+        assertFalse(failedOwner.commit(1f, .04f))
+        assertFalse(failedOwner.shuttle(.75f, 1f))
+        assertFalse(failedOwner.finish())
+        failedOwner.cancel()
+        assertEquals(10.0, endpoint(false), 0.0)
+        assertEquals(-.25f, audio.rate, 0f)
+        assertEquals(stops + 1, audio.stops)
+        assertTrue(replacement.commit(1f, .04f))
+        assertTrue(replacement.shuttle(.75f, .25f))
+        assertEquals(11.0, endpoint(false), 0.0)
+        assertEquals(11.25, audio.position, 0.0)
+        replacement.cancel()
+        assertEquals(stops + 2, audio.stops)
     }
 }

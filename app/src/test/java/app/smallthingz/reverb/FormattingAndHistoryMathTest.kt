@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.acknowledgeFeedbackEvent
+import app.smallthingz.nativecomponents.reverb.enqueueFeedbackEvent
+
+import app.smallthingz.nativecomponents.reverb.SaveUiCallbackGate
+import app.smallthingz.reverb.CaptureSaveStatus.Saved
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 
 import android.content.pm.ServiceInfo
@@ -2311,11 +2318,10 @@ class FormattingAndHistoryMathTest {
             val frameBytes = sampleFormat.bytesPerSample.toLong()
             val payloadBudget = exportPayloadLimitBytes(ExportFormat.WAV, sampleFormat)
             val alignedPayload = payloadBudget - payloadBudget % frameBytes
-            val header = buildWavHeaderBytes(
-                sampleRate = 8_000,
-                channelCount = 1,
-                sampleFormat = sampleFormat,
-                dataSize = alignedPayload,
+            val header = sampleFormat.wavEncoding.header(
+                8_000,
+                1,
+                alignedPayload,
             )
             val paddedPayload = alignedPayload + (alignedPayload and 1L)
             val fileBytes = header.size.toLong() + paddedPayload
@@ -2323,11 +2329,10 @@ class FormattingAndHistoryMathTest {
 
             val nextPayload = alignedPayload + frameBytes
             assertThrows(IllegalArgumentException::class.java) {
-                buildWavHeaderBytes(
-                    sampleRate = 8_000,
-                    channelCount = 1,
-                    sampleFormat = sampleFormat,
-                    dataSize = nextPayload,
+                sampleFormat.wavEncoding.header(
+                    8_000,
+                    1,
+                    nextPayload,
                 )
             }
         }
@@ -2552,11 +2557,12 @@ class FormattingAndHistoryMathTest {
     @Test
     fun detachedSaveUiGateDropsDeadUiCallbacks() {
         val events = mutableListOf<String>()
-        val gate = SaveUiCallbackGate(
+        val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
             setSaving = { events += "saving=$it" },
             onStatus = { events += "status=${it?.javaClass?.simpleName ?: "null"}" },
             onError = { events += "error=$it" },
             onSaved = { events += "saved" },
+            savedStatus = ::Saved,
         )
         val recording = RecordingEntity(
             id = "id",

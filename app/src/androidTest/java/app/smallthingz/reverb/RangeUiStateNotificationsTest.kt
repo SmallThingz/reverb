@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionAnchor
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryTimeInput
 
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
@@ -46,7 +50,7 @@ class RangeUiStateNotificationsTest {
         file = File.createTempFile("range-notifications-", ".wav", context.cacheDir)
         val pcm = ByteArray(32_000)
         file.outputStream().use {
-            it.write(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()))
+            it.write(PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, pcm.size.toLong()))
             it.write(pcm)
         }
         val recording = RecordingEntity(file.path, file.name, "audio/wav", 1, 2000, file.length(),
@@ -58,7 +62,7 @@ class RangeUiStateNotificationsTest {
             activity = host
             val routes = field(host, "routes").get(host) as NativeRouteStack
             val owners = field(host, "owners").get(host) as Map<*, *>
-            (owners[routes.current] as? NativeScreen)?.stop()
+            (owners[routes.current] as? NativeScreen<*>)?.stop()
             field(host, "routes").set(host, NativeRouteStack(false, listOf("home", "library")))
             library = MainActivity::class.java.getDeclaredMethod("owner", String::class.java)
                 .apply { isAccessible = true }.invoke(host, "library") as NativeLibraryScreen

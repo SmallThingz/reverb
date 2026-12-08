@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerViewport
 import android.app.Application
 import android.graphics.Rect
 import android.view.KeyEvent
@@ -186,7 +187,7 @@ class NativeOnboardingMembershipTest {
             move(last, from)
             assertMembership(from)
             val id = listOf("permission.ALL_FILES", "buffer.one", "silence")[from]
-            val label = listOf(R.string.all_files_access_title, R.string.onboarding_one_shot_title, R.string.silence_title)[from]
+            val label = listOf(R.string.settings_all_files_optional, R.string.onboarding_one_shot_title, R.string.silence_title)[from]
             val source = focusSource(from, "from=$from to=$to direction=FORWARD id=$id") { body, rows ->
                 val item = rows.items.singleOrNull { it.id == id && it.enabled } ?: return@focusSource null
                 assertEquals(activity.getString(label), item.label)

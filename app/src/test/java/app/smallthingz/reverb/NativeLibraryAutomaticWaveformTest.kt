@@ -59,6 +59,61 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLibraryAutomaticWaveformTest {
 
+    @Test fun viewResetRetiresPendingUploadAndFrameButZeroBuiltLoadingCanRestart() {
+        // Use the existing class-level raster/layers shadows, NOT the cache/provider Fixture.
+        val activity = visibleWaveformActivity()
+        val root = FrameLayout(activity.get())
+        val view = app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView(activity.get(),
+            R.string.range_export_duration, R.id.native_home_timeline_controls, { _, _ -> }, {}, {})
+        val priorScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val layers = AutomaticWaveformLayersShadow
+        fun motion(): NativeLibraryWaveformMotion? = ReflectionHelpers.getField(view, "waveformMotion")
+        val data = floatArrayOf(.2f, .6f)
+        try {
+            setScale.invoke(null, 1f)
+            activity.get().setContentView(root)
+            root.addView(view, 120, 48)
+            view.layout(0, 0, 120, 48)
+            layers.reset()
+            view.waveformProgress(data, 0, data, 0, true, true)
+            val old = requireNotNull(motion())
+            view.waveformProgress(data, 1, data, 1, true, true)
+            assertTrue(old.framePending)
+            view.clearWaveformProgress()
+            assertNull(motion())
+            assertFalse(old.framePending)
+            assertEquals(1, layers.retirements)
+            view.draw(Canvas())
+            assertNull(layers.samples)
+            view.clearWaveformProgress()
+            assertEquals(1, layers.retirements)
+
+            view.waveformProgress(data, 0, data, 0, true, true)
+            assertNotSame(old, requireNotNull(motion()))
+            view.waveformProgress(data, 2, data, 1, true, true)
+            view.draw(Canvas())
+            assertEquals(2 to 1, layers.samples)
+            root.removeView(view) // Already retired natively; arrays ordinarily retained for reattach.
+            assertEquals(2, layers.retirements)
+            view.waveformProgress(data, 0, data, 0, false, false) // Legacy reset sentinel
+            assertEquals(2, layers.retirements)
+            assertNull(ReflectionHelpers.getField<FloatArray?>(view, "lastDetail"))
+            view.close()
+            view.waveformProgress(data, 2, data, 2, true, true)
+            view.clearWaveformProgress()
+            assertNull(motion())
+            assertEquals(2, layers.retirements)
+        } finally {
+            try { view.close() } finally {
+                setScale.invoke(null, priorScale)
+                activity.pause().stop().destroy()
+                layers.reset()
+            }
+        }
+    }
+
     @Test fun automaticWarmCacheWaitsForProofThenUsesLatestSameRevisionCacheWithoutOpeningReader() =
         Fixture(warmCache = true).use { f ->
             val range = f.range
@@ -267,16 +322,7 @@ class NativeLibraryAutomaticWaveformTest {
         private val waveformIo: CoroutineDispatcher = Dispatchers.IO,
     ) : AutoCloseable {
         private val app: Application = RuntimeEnvironment.getApplication()
-        private val activity = run {
-            // Legacy graphics reads ADD_FLAG_APP_VISIBLE when setup registers the decor.
-            val option = "robolectric.areWindowsMarkedVisible"
-            val previous = System.setProperty(option, "true")
-            try {
-                Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
-            } finally {
-                if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
-            }
-        }
+        private val activity = visibleWaveformActivity()
         private val mount = FrameLayout(activity.get())
         private val priorScale = ValueAnimator.getDurationScale()
         private val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
@@ -286,7 +332,7 @@ class NativeLibraryAutomaticWaveformTest {
         private val dao = database.recordingDao()
         private val payload = File.createTempFile("automatic-waveform-", ".wav", app.cacheDir).apply {
             val pcm = ByteArray(8_000 * 2) { index -> if (index % 2 == 0) 0 else 0x40 }
-            writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+            writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm)
         }
         val provider = CountingWaveformProvider(payload)
         val verified: RecordingEntity
@@ -602,6 +648,17 @@ class NativeLibraryAutomaticWaveformTest {
     }
 }
 
+private fun visibleWaveformActivity() = run {
+    // Legacy graphics reads ADD_FLAG_APP_VISIBLE when setup registers the decor.
+    val option = "robolectric.areWindowsMarkedVisible"
+    val previous = System.setProperty(option, "true")
+    try {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
+    } finally {
+        if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+    }
+}
+
 /** Record the values the Android range actually supplies to its native renderer. */
 @Implements(className = "app.smallthingz.nativecomponents.reverb.RangeLayers", isInAndroidSdk = false)
 @Suppress("UNUSED_PARAMETER")
@@ -618,12 +675,15 @@ internal class AutomaticWaveformLayersShadow {
         frames += NativeWaveformFrame(morph, coarse, detail, phase)
     }
     @Implementation fun body(handle: Long, w: Int, h: Int, density: Float, ink: Int, accent: Int): ByteBuffer? = null
+    @Implementation fun libraryBody(handle: Long, w: Int, h: Int, density: Float, primary: Int, track: Int, tertiary: Int): ByteBuffer? = null
+    @Implementation fun prepareBody(handle: Long, w: Int, h: Int, packet: FloatArray): Int = 0 // Same refusal as null legacy body; not a graphics implementation.
     @Implementation fun releaseBody(handle: Long) {}
-    @Implementation fun retireWaveform(handle: Long) {}
+    @Implementation fun retireWaveform(handle: Long) { retirements++ }
 
     companion object {
         var samples: Pair<Int, Int>? = null
         val frames = mutableListOf<NativeWaveformFrame>()
-        fun reset() { samples = null; frames.clear() }
+        var retirements = 0
+        fun reset() { samples = null; frames.clear(); retirements = 0 }
     }
 }

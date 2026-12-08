@@ -1,10 +1,14 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
+import app.smallthingz.nativecomponents.reverb.IdentityFrameMailbox
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.content.ComponentName
 import android.view.View.MeasureSpec
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.DurationBounds
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.ReverbService.BufferSlot.LOOPING
@@ -256,7 +260,7 @@ class NativeHomeRangeExportTest : HomeRecorderFixture() {
         assertTrue(end.toDouble() > cap)
         for (request in listOf(-1.0, 1.0)) {
             fun resize(editEnd: Boolean) = requireNotNull(
-                NativeHomeDurationBounds(72_000.0, 0f, end, editEnd, cap).resizedEndpoint(request))
+                DurationBounds(72_000.0, 0f, end, editEnd, cap).resizedEndpoint(request))
             assertEquals(Math.nextDown(end).toDouble(), resize(true), 0.0)
             val start = resize(false)
             assertTrue(start > 0.0)

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.readHomeRangeWaveform
+
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.Closeable
@@ -52,7 +54,7 @@ class RangeWaveformFailureTest {
         var publications = 0
         val input = reader { closes++ }
         val job = launch {
-            readHomeRangeWaveform(null, { pass, bucket ->
+            readHomeRangeWaveform(RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, { it.bucketCount }, null, { pass, bucket ->
                 assertEquals(RangeWaveformPass.COARSE, pass)
                 passes++
                 input.use {
@@ -62,7 +64,7 @@ class RangeWaveformFailureTest {
                     }
                     throw expected
                 }
-            }, { _, _ -> publications++ }, { reports.add(it) })
+            }, { _, _, _ -> publications++ }, { reports.add(it) })
         }
         job.invokeOnCompletion { finishes++ }
         job.join()
@@ -86,7 +88,7 @@ class RangeWaveformFailureTest {
         var finishes = 0
         val input = reader(expected) { closes++ }
         val job = launch {
-            readHomeRangeWaveform(null, { pass, bucket ->
+            readHomeRangeWaveform(RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, { it.bucketCount }, null, { pass, bucket ->
                 assertEquals(RangeWaveformPass.COARSE, pass)
                 passes++
                 input.use {
@@ -94,7 +96,7 @@ class RangeWaveformFailureTest {
                     assertTrue(bucket(0, .4f))
                     floatArrayOf(.4f)
                 }
-            }, { _, _ -> error("published data from a reader that failed to close") }, { reports.add(it) })
+            }, { _, _, _ -> error("published data from a reader that failed to close") }, { reports.add(it) })
         }
         job.invokeOnCompletion { finishes++ }
         job.join()
@@ -120,7 +122,7 @@ class RangeWaveformFailureTest {
             var publications = 0
             val input = reader { closes++ }
             val job = launch {
-                readHomeRangeWaveform(null, { _, bucket ->
+                readHomeRangeWaveform(RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, { it.bucketCount }, null, { _, bucket ->
                     input.use {
                         assertEquals(0, it.read())
                         entered.countDown()
@@ -128,7 +130,7 @@ class RangeWaveformFailureTest {
                         if (checkBucket) bucket(0, .5f)
                         throw IOException("read failed after owner cancellation")
                     }
-                }, { _, _ -> publications++ }, { reports++ })
+                }, { _, _, _ -> publications++ }, { reports++ })
             }
             job.invokeOnCompletion { finishes++ }
             try {
@@ -154,8 +156,8 @@ class RangeWaveformFailureTest {
             var reports = 0
             val input = reader { closes++ }
             val observed = try {
-                readHomeRangeWaveform(null, { _, _ -> input.use { throw expected } },
-                    { _, _ -> error("unexpected publication") }, { reports++ })
+                readHomeRangeWaveform(RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, { it.bucketCount }, null, { _, _ -> input.use { throw expected } },
+                    { _, _, _ -> error("unexpected publication") }, { reports++ })
                 null
             } catch (error: Throwable) {
                 error

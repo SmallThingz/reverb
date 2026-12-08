@@ -1,5 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRefreshViewport
+import app.smallthingz.nativecomponents.reverb.NativeLibraryInfoPanel
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
@@ -210,6 +213,32 @@ class NativeLibraryInfoWheelTest {
         }
     }
 
+    @Test fun openingInfoCancelsAnAlreadyOwnedBodyPullWithoutRevokingItsRefreshBinding() = MountedLibraryInfo().use { f ->
+        val viewport = f.viewport
+        assertTrue(viewport.isAttachedToWindow)
+        assertFalse(viewport.canScrollVertically(-1))
+        var requests = 0
+        viewport.bindRefresh(false) { requests++ }
+        fun pull() {
+            f.drag(viewport, MotionEvent.ACTION_DOWN, 180f)
+            f.drag(viewport, MotionEvent.ACTION_MOVE, 680f)
+        }
+        pull()
+        f.open()
+        assertTrue(f.backdrop().isAttachedToWindow)
+        f.drag(viewport, MotionEvent.ACTION_UP, 680f)
+        assertEquals(0, requests)
+        assertEquals(LibraryDetailMode.INFO, f.library.page().detailTarget?.mode)
+
+        f.dismiss()
+        assertSame(viewport, f.viewport)
+        assertNull(f.library.page().detailTarget)
+        pull()
+        assertEquals(0, requests)
+        f.drag(viewport, MotionEvent.ACTION_UP, 680f)
+        assertEquals(1, requests)
+    }
+
     private class ObservedEdge(context: Context) : EdgeEffect(context) {
         var pulls = 0
         val absorbs = mutableListOf<Int>()
@@ -252,10 +281,10 @@ internal class MountedLibraryInfo(io: CoroutineDispatcher = Dispatchers.Main.imm
         else android.R.style.Theme_Material_Light_NoActionBar)
     val host = FrameLayout(themed)
     val body = FrameLayout(themed)
-    val viewport = NativeLibraryRefreshViewport(themed, { false }, { error("Unexpected dismiss") })
+    val viewport = NativeLibraryRefreshViewport(themed, R.string.template_percent, R.string.in_progress, { false }, { error("Unexpected dismiss") })
     private val content = FrameLayout(themed)
     val location = TextView(themed)
-    private val panel = NativeLibraryInfoPanel(library.screen::action)
+    private val panel = NativeLibraryInfoPanel(R.string.close, library.screen::action)
     private var clock = SystemClock.uptimeMillis()
     private var down = clock
 

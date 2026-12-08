@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import android.app.Application
 import android.os.Handler
 import android.os.Looper

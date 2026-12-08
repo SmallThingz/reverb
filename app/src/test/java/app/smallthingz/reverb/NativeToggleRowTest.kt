@@ -67,7 +67,7 @@ class NativeToggleRowTest {
         row.isChecked = checked
         row.isEnabled = enabled
         row.isSelected = checked
-        ReverbSwitchPorts.binding().bind(row, density, checked, enabled, track, thumb, Color.GRAY, Color.BLACK, tile, grainAlpha)
+        reverbSwitchBinding.bind(row, density, checked, enabled, track, thumb, Color.GRAY, Color.BLACK, tile, grainAlpha)
     }
 
     private val mark get() = requireNotNull(row.checkMarkDrawable)

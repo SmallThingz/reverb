@@ -120,7 +120,7 @@ class MetadataLessSafVerificationTest {
         val shadow = MetadataLessSafVerificationOsShadow
         try {
             val pcm = byteArrayOf(1, 2, 3, 4)
-            val prefix = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
+            val prefix = PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong())
             val payload = Files.write(root.resolve("payload.wav"), prefix + pcm)
             val tree = Uri.parse("content://reverb.saf.${root.fileName}/tree/root")
             val uri = DocumentsContract.buildDocumentUriUsingTree(tree, "staged")

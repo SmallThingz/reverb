@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekModel
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekClock
+import app.smallthingz.nativecomponents.reverb.NativeWindowFineSeek
 import android.app.Activity
 import android.graphics.PointF
 import android.os.SystemClock
@@ -71,7 +77,7 @@ internal class NativeFineSeekRateFixture(
         }
     }
 
-    private class ObservedPuck(context: Activity, clock: Frames) : NativeFineSeekPuck(context, clock) {
+    private class ObservedPuck(context: Activity, clock: Frames) : NativeFineSeekPuck(context, R.string.player_play, R.string.player_pause, clock) {
         var afterInvalidate: (() -> Unit)? = null
         override fun invalidate() {
             super.invalidate()
@@ -215,8 +221,8 @@ internal class NativeFineSeekRateFixture(
             return
         }
         val item = NativeItem("library.fine-seek", "Fine adjust", kind = "fine-seek", fineSeek = model)
-        slot.bind(root, item, model, false, intArrayOf(0, 0, 0, geometry.width, geometry.height), 0, null)
-        val mounted = checkNotNull(slot.preview(item))
+        slot.bind(root, item.id, item.label, model, false, intArrayOf(0, 0, 0, geometry.width, geometry.height), 0, null)
+        val mounted = checkNotNull(slot.preview(item.id, item.fineSeek))
         if (!::puck.isInitialized || puck !== mounted) {
             puck = mounted
             // Install the clock on the slot's actual replacement before its first DOWN.

@@ -1,5 +1,10 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowHost
+
+import app.smallthingz.nativecomponents.reverb.NativeLibraryTrimAppearance
+import app.smallthingz.nativecomponents.reverb.NativeWindowActionFocus
 import app.smallthingz.nativecomponents.reverb.NativeConfirmationDialog
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -246,7 +251,7 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
                         TextView(activity).apply {
                             layoutDirection = dir
                             text = sourceLabel.text.toString()
-                            ReverbAndroidTypography.bind(this, kind)
+                            reverbTypography.bindKind(this, kind)
                             measure(View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST), unspecified)
                         }
                     // The released three-child row measures the icon, plain title, then timestamp.
@@ -431,11 +436,19 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
             startRenderer()
             openMounted(a)
             enterTrim()
+            val originalCancel = button("cancel")
+            val originalSave = button("save")
             fun place(direction: Int): List<Rect> {
                 root.layoutDirection = direction
                 render()
                 assertEquals(width, root.width)
+                assertSame(originalCancel, button("cancel"))
+                assertSame(originalSave, button("save"))
                 return listOf(button("cancel"), button("save")).map { view ->
+                    assertSame(fields, view.parent)
+                    val params = view.layoutParams as FrameLayout.LayoutParams
+                    assertEquals(android.view.Gravity.LEFT or android.view.Gravity.TOP, params.gravity)
+                    assertEquals(requestedBounds(view), Rect(view.left, view.top, view.right, view.bottom))
                     assertTrue(view.width >= 48 && view.height >= 48)
                     val label = requireNotNull(view.layout)
                     assertTrue(label.width > 0 && label.lineCount > 0)
@@ -494,9 +507,19 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         assertFalse("Before keyboard [$beforeKeyboard], after [${focusState()}]", save.isInTouchMode)
         assertTrue(focusState(), save.requestFocus())
         val held = down(save)
+        val saveParams = save.layoutParams
+        val cancelParams = cancel.layoutParams
+        val saveRect = requestedBounds(save)
+        val cancelRect = requestedBounds(cancel)
         repeat(20) {
             publish(retained(a, it))
             render()
+            assertSame(saveParams, save.layoutParams)
+            assertSame(cancelParams, cancel.layoutParams)
+            assertEquals(saveRect, requestedBounds(save))
+            assertEquals(cancelRect, requestedBounds(cancel))
+            assertEquals(saveRect, Rect(save.left, save.top, save.right, save.bottom))
+            assertEquals(cancelRect, Rect(cancel.left, cancel.top, cancel.right, cancel.bottom))
         }
         assertSame(save, button("save"))
         assertSame(cancel, button("cancel"))
@@ -587,5 +610,86 @@ class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
         assertFalse(retiredCancel.performClick())
         assertFalse(target.isAttachedToWindow)
         assertSame(touched, InlineTrimWriterShadow.held)
+    }
+
+    @Test fun detachedTrimPreviewCannotLendItsHeadingHeightToTheLiveCatalog() {
+        startRenderer()
+        val first = library.page().items.first { it.kind == "library-recording" }
+        val range = openMounted(listOf(a, b).single { it.displayName == first.label })
+        enterTrim()
+        val live = library.page()
+        val model = requireNotNull(live.libraryWindow)
+        val nextId = model.slots[model.itemRows.getValue(range.id) + 1].id
+        val catalog = ReflectionHelpers.getField<NativeLibraryWindowHost>(window, "catalog")
+        val metrics = ReflectionHelpers.getField<app.smallthingz.nativecomponents.reverb.LibraryWindowBridge.TrimMetrics>(
+            window, "trimHeading")
+        val id = actionId("trim-heading")
+        val title = requireNotNull(content.findViewWithTag<TextView>(id))
+        val stamp = requireNotNull(content.findViewWithTag<TextView>("$id.interval"))
+        val mark = requireNotNull(title.compoundDrawablesRelative[0])
+        val titleText = title.text.toString()
+        val stampText = stamp.text.toString()
+        val height = metrics.metrics()[3]
+        assertEquals(maxOf(title.measuredHeight, stamp.measuredHeight, mark.bounds.height()), height)
+        val next = requireNotNull(catalog.revealY(nextId))
+        val waveTop = range.view.top
+        val shortStamp = requestedBounds(stamp)
+        val alternate = live.copy(items = live.items.map { item ->
+            if (item.id == id) item.copy(label = "First line\nSecond line\nThird line") else item
+        })
+
+        val picture = requireNotNull(window.motionPreview("library", alternate))
+        // Check before presenting anything live again: a later bind can repair a stolen glyph.
+        assertSame(title, content.findViewWithTag<TextView>(id))
+        assertSame(stamp, content.findViewWithTag<TextView>("$id.interval"))
+        assertSame(mark, title.compoundDrawablesRelative[0])
+        assertEquals(titleText, title.text.toString())
+        assertEquals(stampText, stamp.text.toString())
+        assertEquals(height, metrics.metrics()[3])
+        assertEquals(next, requireNotNull(catalog.revealY(nextId)))
+
+        // Positive control: this exact preview payload really needs a taller heading. The
+        // catalog must move the following recording by that one delta, not accrue it twice.
+        window.present("library", alternate)
+        val taller = metrics.metrics()[3]
+        assertTrue("Alternate title must change physical height", taller > height)
+        assertEquals(next + taller - height, requireNotNull(catalog.revealY(nextId)))
+        // Sample only the unchanged interval's opaque ink, not the waveform (the fixture
+        // shadows its raster). Both packets place this leaf in content-local picture pixels.
+        val tallStamp = requestedBounds(stamp)
+        assertEquals(shortStamp.left, tallStamp.left)
+        assertEquals(stamp.width, tallStamp.width())
+        assertEquals(stamp.height, tallStamp.height())
+        assertTrue(tallStamp.top > shortStamp.top)
+        val raster = Bitmap.createBitmap(picture.width, picture.height, Bitmap.Config.ARGB_8888)
+        val ink = Bitmap.createBitmap(stamp.width, stamp.height, Bitmap.Config.ARGB_8888)
+        try {
+            assertTrue(Rect(0, 0, raster.width, raster.height).contains(tallStamp))
+            assertTrue(Rect(0, 0, raster.width, raster.height).contains(shortStamp))
+            Canvas(raster).drawPicture(picture)
+            stamp.draw(Canvas(ink))
+            val color = stamp.currentTextColor
+            assertEquals(255, Color.alpha(color))
+            var samples = 0
+            var shortMisses = 0
+            for (y in 0 until ink.height) for (x in 0 until ink.width) {
+                if (ink.getPixel(x, y) != color) continue
+                ++samples
+                assertEquals("Preview misplaced interval ink at $x,$y", color,
+                    raster.getPixel(tallStamp.left + x, tallStamp.top + y))
+                if (raster.getPixel(shortStamp.left + x, shortStamp.top + y) != color) ++shortMisses
+            }
+            assertTrue("Mounted interval must actually paint opaque text", samples > 0)
+            assertTrue("Short live placement must not match the preview", shortMisses > 0)
+        } finally {
+            ink.recycle()
+            raster.recycle()
+        }
+        render()
+        assertSame(range.view, fields.findViewWithTag<NativeLibraryRangeView>(range.id))
+        assertSame(title, content.findViewWithTag<TextView>(id))
+        assertEquals(height, metrics.metrics()[3])
+        assertEquals(waveTop, range.view.top)
+        assertEquals(next, requireNotNull(catalog.revealY(nextId)))
     }
 }

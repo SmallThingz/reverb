@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekModel
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationModel
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationWheel
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
@@ -214,6 +217,33 @@ class NativeHomeRangeWindowTest {
                 assertNull(view.parent)
                 draft.close()
                 assertTrue(replacement.isAttachedToWindow)
+
+                // A framework click listener may synchronously replace the editor session
+                // before performClick returns to the physical puck's captured toggle.
+                val calls = mutableListOf<String>()
+                val before = page(next) { calls += "old toggle" }
+                window.present("home", before)
+                val tag = next.id + ".fine-seek"
+                val oldPuck = requireNotNull(frame.findViewWithTag<NativeFineSeekPuck>(tag))
+                assertTrue(oldPuck.hasWindowFocus())
+                val after = before.copy(items = before.items.map { item ->
+                    val model = item.fineSeek
+                    if (model == null) item else item.copy(fineSeek = model.copy(
+                        interactionKey = Any(), toggle = { calls += "new toggle" }))
+                })
+                oldPuck.setOnClickListener {
+                    calls += "framework click"
+                    window.present("home", after)
+                }
+                assertTrue(oldPuck.performClick())
+                assertEquals(listOf("framework click"), calls)
+                val livePuck = requireNotNull(frame.findViewWithTag<NativeFineSeekPuck>(tag))
+                assertNotSame(oldPuck, livePuck)
+                assertNull(oldPuck.parent)
+                assertTrue(livePuck.isAttachedToWindow)
+                assertFalse(oldPuck.performClick())
+                assertTrue(livePuck.performClick())
+                assertEquals(listOf("framework click", "new toggle"), calls)
                 window.setStarted(false)
                 assertNull(replacement.parent)
                 assertNull(window.mountedHomeRange())
@@ -374,6 +404,85 @@ class NativeHomeRangeWindowTest {
             runOnDeviceMain {
                 try { opened?.close() } finally { owner?.close(); activity.finish() }
             }
+        }
+    }
+
+    @Test fun retainedFooterPaintsDistinctBufferGlyphsAtLogicalStartAndExposesCurrentLabel() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        lateinit var host: FrameLayout
+        lateinit var window: NativeReverbWindow
+        var opened: NativeReverbWindow? = null
+        var retained: View? = null
+        fun dp(n: Int) = (n * activity.resources.displayMetrics.density).roundToInt()
+        try {
+            runOnDeviceMain {
+                host = FrameLayout(activity)
+                val root = FrameLayout(activity)
+                root.addView(host, FrameLayout.LayoutParams(dp(280), dp(420)))
+                activity.setContentView(root)
+                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { _, _ -> true }
+                opened = window
+                window.setStarted(true)
+            }
+            val ltr = mutableListOf<IntArray>()
+            for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+                for ((index, resource) in listOf(R.string.buffer_one_shot, R.string.buffer_loop).withIndex()) {
+                    val label = activity.getString(resource)
+                    runOnDeviceMain {
+                        host.layoutDirection = direction
+                        window.present("home", NativePage("Range Export", listOf(
+                            NativeItem("range.preparing", "Preparing", kind = "text"),
+                            NativeItem("range.buffer", label, kind = "text"),
+                            NativeItem("draft.cancel", "Cancel"), NativeItem("range.submit", "Export"))))
+                    }
+                    instrumentation.waitForIdleSync()
+                    runOnDeviceMain {
+                        val footer = requireNotNull(host.findViewWithTag<View>("range.footer"))
+                        assertSame(host, footer.parent)
+                        if (retained == null) retained = footer else assertSame(retained, footer)
+                        val buffer = requireNotNull(footer.findViewWithTag<android.widget.TextView>("range.buffer"))
+                        assertSame(footer, buffer.parent)
+                        assertTrue(buffer.isAttachedToWindow && buffer.isShown)
+                        val node = buffer.createAccessibilityNodeInfo()
+                        try { assertEquals(label, node.text.toString()) } finally { node.recycle() }
+
+                        // Crop the real footer, not the drawable: a physical-left glyph in RTL
+                        // would leave this logical-start patch empty or containing trailing text.
+                        val size = dp(16)
+                        assertTrue(buffer.width >= buffer.paddingLeft + size + buffer.paddingRight)
+                        val x = if (direction == View.LAYOUT_DIRECTION_LTR) buffer.left + buffer.paddingLeft
+                            else buffer.right - buffer.paddingRight - size
+                        val y = buffer.top + buffer.paddingTop +
+                            (buffer.height - buffer.paddingTop - buffer.paddingBottom - size) / 2
+                        val image = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                        val pixels = IntArray(size * size)
+                        try {
+                            val canvas = Canvas(image)
+                            canvas.translate(-x.toFloat(), -y.toFloat())
+                            footer.draw(canvas)
+                            image.getPixels(pixels, 0, size, 0, 0, size, size)
+                        } finally { image.recycle() }
+                        // Compare ink, not background colors from the underlying window edge.
+                        // Both vectors leave their top-left corner clear. Text colors may
+                        // be translucent: compare composited contrast, not raw tint equality.
+                        val clear = pixels.first()
+                        val ink = pixels.map { color ->
+                            val contrast = maxOf(kotlin.math.abs(android.graphics.Color.red(color) - android.graphics.Color.red(clear)),
+                                kotlin.math.abs(android.graphics.Color.green(color) - android.graphics.Color.green(clear)),
+                                kotlin.math.abs(android.graphics.Color.blue(color) - android.graphics.Color.blue(clear)))
+                            if (contrast > 40) 1 else 0
+                        }.toIntArray()
+                        assertTrue("Expected glyph ink and clear space", ink.any { it == 1 } && ink.any { it == 0 })
+                        if (direction == View.LAYOUT_DIRECTION_LTR) ltr.add(ink)
+                        else assertArrayEquals(ltr[index], ink)
+                    }
+                }
+            }
+            assertFalse("Rebinding the mode must change the painted glyph", ltr[0].contentEquals(ltr[1]))
+        } finally {
+            runOnDeviceMain { try { opened?.close() } finally { activity.finish() } }
         }
     }
 }

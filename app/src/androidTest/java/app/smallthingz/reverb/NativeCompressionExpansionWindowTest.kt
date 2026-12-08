@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
+
+import app.smallthingz.nativecomponents.reverb.NativeCompressionExpansion
+
+import app.smallthingz.nativecomponents.reverb.NativeCompressionClip
+import app.smallthingz.nativecomponents.reverb.NativeCompressionSlider
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Choreographer
@@ -43,7 +49,7 @@ class NativeCompressionExpansionWindowTest {
 
     // Deliver only the callback the mounted production owner actually requested. Keep the two
     // time inputs local to that owner; the device animator setting and other windows keep running.
-    private class Frames(val owner: NativeCompressionExpansion) {
+    private class Frames(val owner: NativeCompressionExpansion<NativePage, NativeItem>) {
         private val pending = owner.javaClass.getDeclaredField("pending").apply { isAccessible = true }
         private val deliver = owner.javaClass.getDeclaredMethod("deliver", Choreographer.FrameCallback::class.java,
             Long::class.javaPrimitiveType, Float::class.javaPrimitiveType).apply { isAccessible = true }
@@ -62,7 +68,7 @@ class NativeCompressionExpansionWindowTest {
     } == true
 
     /** Runs entirely in one main-thread turn against each route's real publisher and renderer. */
-    private fun exercise(root: ViewGroup, owner: NativeCompressionExpansion, page: () -> NativePage,
+    private fun exercise(root: ViewGroup, owner: NativeCompressionExpansion<NativePage, NativeItem>, page: () -> NativePage,
                          publish: () -> Unit, retireRoute: () -> Unit) {
         val face = requireNotNull(slider(root))
         val clip = face.parent as NativeCompressionClip
@@ -186,7 +192,7 @@ class NativeCompressionExpansionWindowTest {
         }
         await("settled physical Settings slider") { settled(surface) }
         runOnDeviceMain {
-            exercise(surface, renderer.field("compressionExpansion") as NativeCompressionExpansion,
+            exercise(surface, renderer.field("compressionExpansion") as NativeCompressionExpansion<NativePage, NativeItem>,
                 screen::page, ::invalidate, { renderer.present("incidents", NativePage("", emptyList())) })
         }
     }
@@ -204,9 +210,9 @@ class NativeCompressionExpansionWindowTest {
         withOnboardingPager(2, 360, 540, true, saved = saved) {
             await("settled physical Audio slider") { settled(pageScroll()) }
             runOnDeviceMain {
-                val pagerHost = views().filterIsInstance<NativeOnboardingPagerHost>().single()
+                val pagerHost = views().filterIsInstance<NativeOnboardingPagerHost<*, *>>().single()
                 val bodies = pagerHost.field("bodies") as List<*>
-                val owner = requireNotNull(bodies[2]).field("compression") as NativeCompressionExpansion
+                val owner = requireNotNull(bodies[2]).field("compression") as NativeCompressionExpansion<NativePage, NativeItem>
                 exercise(pageScroll(), owner, { requireNotNull(screen.page().onboardingPager).pages[2] },
                     { window.present("onboarding", screen.page()) },
                     { window.present("incidents", NativePage("", emptyList())) })

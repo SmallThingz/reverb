@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
 import android.content.Intent
 import android.graphics.PointF
 import android.graphics.Rect
@@ -31,7 +33,7 @@ class NativeAnchoredMenuWindowTest {
         val calls = mutableListOf<String>()
         val short = NativeAnchoredMenuModel("row", listOf(NativeItem("edit", "Edit")), "cancel")
         val long = short.copy(actions = List(80) { NativeItem("item-$it", "Item $it", enabled = it != 78) })
-        fun open(model: NativeAnchoredMenuModel, origin: PointF?) =
+        fun open(model: NativeAnchoredMenuModel<NativeItem>, origin: PointF?) =
             assertTrue(menu.show(anchor, origin, model, false, { true }, { calls.add(it) }))
         fun waitForFocus() {
             val until = SystemClock.uptimeMillis() + 5000

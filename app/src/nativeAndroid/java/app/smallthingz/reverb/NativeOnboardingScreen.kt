@@ -1,5 +1,24 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.onboardingViewportSnapshot
+
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+import app.smallthingz.nativecomponents.reverb.grantedOnboardingPermissionRows
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackOwner
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackPhase
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBodySlot
+import app.smallthingz.nativecomponents.reverb.nativeOnboardingCalibrationSlot
+import app.smallthingz.nativecomponents.reverb.nativeOnboardingClearanceSlot
+import app.smallthingz.nativecomponents.reverb.nativeOnboardingCompressionSlot
 import android.content.Context
 import android.os.Bundle
 import androidx.activity.result.ActivityResultLauncher
@@ -13,10 +32,17 @@ import kotlinx.coroutines.launch
 import app.smallthingz.reverb.nativeui.isReadyForHighlightedContinue
 import app.smallthingz.reverb.nativeui.OnboardingPageContentState
 import app.smallthingz.reverb.nativeui.OnboardingPermission
+import app.smallthingz.reverb.nativeui.OnboardingPermissionStatus
 import app.smallthingz.reverb.nativeui.SettingsSilenceActions
 import app.smallthingz.reverb.nativeui.SettingsSilenceState
 
-internal class NativeOnboardingScreen(private val host: NativeScreenHost) : NativeScreen, NativeOnboardingBackOwner {
+internal fun createReverbOnboardingSlot(context: Context, kind: String): NativeOnboardingBodySlot<NativeItem>? =
+    if (kind == "settings-clearance") nativeOnboardingClearanceSlot(context, clearanceDialResources)
+    else nativeOnboardingCalibrationSlot<NativeItem>(
+        context, kind, ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press,
+    ) ?: nativeOnboardingCompressionSlot(context, kind, R.string.compression_faster, R.string.compression_smaller, reverbTypography)
+
+internal class NativeOnboardingScreen(private val host: NativeScreenHost) : NativeScreen<NativePage>, NativeOnboardingBackOwner {
     private val activity get() = host.activity
     private var restored: Bundle? = null
     private var backPhase: NativeOnboardingBackPhase? = null
@@ -29,7 +55,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var generation = 0L
     private var reportedPage = -1
     private var publishedStep = -1
-    private var bodyForm: NativeFormEntries? = null
+    private var bodyForm: NativeFormEntries<NativeItem, NativePage>? = null
     private val vertical = IntArray(3)
     private var editorScroll = 0
     private var scrollRow: String? = null
@@ -37,7 +63,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var active = false
     private var owner: NativeOnboardingScreenOwner? = null
     private val launchers = mutableListOf<ActivityResultLauncher<String>>()
-    private var form: NativeFormEntries? = null
+    private var form: NativeFormEntries<NativeItem, NativePage>? = null
     private var feedbackObserver: Job? = null
     private var error: String? = null
     private var editing: String? = null
@@ -78,11 +104,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         captureScroll()
         putInt("step", step)
         putInt("editor_scroll", editorScroll)
-        putBundle("native_onboarding_viewport", Bundle().apply {
-            putInt("page", currentPage)
-            putFloat("offset", offsetFraction)
-            putIntArray("vertical", vertical.copyOf())
-        })
+        putBundle("native_onboarding_viewport",
+            onboardingViewportSnapshot(currentPage, offsetFraction, vertical.copyOf()))
         putString("field", editing)
         putString("raw", raw)
         putString("curve", originalCurve)
@@ -146,7 +169,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         return queue.firstOrNull { it.tone == FeedbackTone.ERROR && it.message.startsWith(operation) }
     }
 
-    private fun bindFailure(form: NativeFormEntries) {
+    private fun bindFailure(form: NativeFormEntries<NativeItem, NativePage>) {
         val event = firstFailure(AppFeedbackCenter.events.value) ?: return
         val dismiss = "failure.dismiss.${event.id}"
         form.confirmation(activity.getString(R.string.error), event.message,
@@ -156,7 +179,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             }), dismissId = dismiss)
     }
 
-    private fun publishPage(form: NativeFormEntries): NativePage {
+    private fun publishPage(form: NativeFormEntries<NativeItem, NativePage>): NativePage {
         bindFailure(form)
         val page = form.page()
         val first = page.items.firstOrNull()?.id ?: return page
@@ -244,39 +267,45 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
 
     override fun page(): NativePage {
         val titles = listOf(R.string.onboarding_permissions_title, R.string.onboarding_title, R.string.recording_settings_title)
-        val result = NativeFormEntries(activity.getString(titles[step]))
-        form = result
-        val current = owner
-        val state = current?.snapshot?.page
+        val sampledOwner = owner
+        val sampledState = sampledOwner?.snapshot?.page
+        form = null
         reportPage()
+        // Reporting can synchronously publish owner state; pick the step after that edge
+        // and never mix a retired owner's sample with a replacement owner's form.
+        val publicationStep = step
+        val current = owner
+        val state = if (current === sampledOwner) sampledState else current?.snapshot?.page
+        val result = NativeFormEntries(activity.getString(titles[publicationStep]), NativePage)
+        form = result
         if (current == null || state == null) {
             bindFailure(result)
             val progress = NativeItem("loading", activity.getString(R.string.in_progress), kind = "onboarding-progress", enabled = false)
             return result.page(editorsReady = false).copy(title = "", items = listOf(progress))
         }
-        if (step == 2 && editing != null) {
+        if (publicationStep == 2 && editing != null) {
             editorPage(result, current, state)
             return publishPage(result)
         }
         if (!state.skipSilence || state.silenceState?.calibrating != false) fitSession = null
-        val forms = titles.mapIndexed { index, title -> body(index, activity.getString(title), current, state) }
-        publishedStep = step
-        bodyForm = forms[step]
+        val forms = titles.mapIndexed { index, title ->
+            body(index, activity.getString(title), current, state, collectActions = index == publicationStep)
+        }
         val bodies = forms.map { it.page() }
         val ready = admitsBody()
         with(result) {
             error?.let { text("feedback", it) }
-            button("back", activity.getString(R.string.onboarding_back), enabled = step > 0 && ready) { move(step - 1) }
+            button("back", activity.getString(R.string.onboarding_back), enabled = publicationStep > 0 && ready) { move(step - 1) }
             val hasBuffer = state.oneShotEnabled || state.loopingEnabled
-            if (step < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
-                enabled = ready && (step != 1 || hasBuffer),
-                checked = step != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
+            if (publicationStep < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
+                enabled = ready && (publicationStep != 1 || hasBuffer),
+                checked = publicationStep != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
             else button("finish", activity.getString(R.string.onboarding_get_started), enabled = ready && hasBuffer) { current.finish() }
         }
         bindFailure(result)
         val footer = result.page()
         val revision = generation
-        val pager = NativeOnboardingPagerModel(bodies, footer.items, currentPage, offsetFraction, step,
+        val pager = NativeOnboardingPagerModel(bodies, footer.items, currentPage, offsetFraction, publicationStep,
             targetPage, moving, visible, vertical.toList(), pagerEnabled(), onPosition = position@{ page, offset, inMotion, shown ->
                 if (revision != generation || !active || editing != null || page !in 0..2 || !offset.isFinite()) return@position
                 if (!shown) {
@@ -308,37 +337,23 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             }, onVertical = { page, offset ->
                 if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
                     vertical[page] = offset.coerceAtLeast(0)
-            }, clearanceSession = fitSession)
-        return footer.copy(items = bodies[step].items + footer.items, onboardingPager = pager)
+            }, clearanceSession = fitSession, grantedPermissionRows = with(state.permissions) {
+                grantedOnboardingPermissionRows(microphoneAllowed, notificationsAllowed, batteryOptimizationAllowed)
+            })
+        publishedStep = publicationStep
+        bodyForm = forms[publicationStep]
+        return footer.copy(items = bodies[publicationStep].items + footer.items, onboardingPager = pager)
     }
 
     private fun body(page: Int, title: String, current: NativeOnboardingScreenOwner,
-                     state: OnboardingPageContentState): NativeFormEntries {
-        return NativeFormEntries(title).apply {
+                     state: OnboardingPageContentState, collectActions: Boolean): NativeFormEntries<NativeItem, NativePage> {
+        return NativeFormEntries(title, NativePage, collectActions).apply {
             val actions = current.actions
             val ready = state.interactionEnabled
             when (page) {
                 0 -> {
-                    val p = state.permissions
                     text("intro", activity.getString(R.string.onboarding_permissions_body))
-                    fun permission(permission: OnboardingPermission, label: Int, granted: Boolean, detail: String = "") {
-                        button("permission.${permission.name}", activity.getString(label),
-                            if (granted) activity.getString(R.string.onboarding_allowed) else detail,
-                            ready && !granted) { actions.requestPermission(permission) }
-                    }
-                    permission(OnboardingPermission.MICROPHONE, R.string.onboarding_microphone_title, p.microphoneAllowed,
-                        activity.getString(R.string.onboarding_microphone_body))
-                    if (p.storageRequired) permission(OnboardingPermission.STORAGE, R.string.storage_settings_title, p.storageAllowed,
-                        activity.getString(R.string.onboarding_storage_body))
-                    if (p.allFilesAvailable) permission(OnboardingPermission.ALL_FILES, R.string.all_files_access_title, p.allFilesAllowed,
-                        activity.getString(R.string.all_files_access_body))
-                    if (p.recoveryRequired && !p.allFilesAllowed) permission(OnboardingPermission.RECOVERY,
-                        R.string.recording_recovery_title, p.recoveryAllowed, activity.getString(R.string.recording_recovery_body))
-                    if (p.notificationPermissionRequired) permission(OnboardingPermission.NOTIFICATIONS,
-                        R.string.onboarding_notifications_title, p.notificationsAllowed, activity.getString(R.string.onboarding_notifications_body))
-                    permission(OnboardingPermission.BATTERY, R.string.onboarding_background_title, p.batteryOptimizationAllowed,
-                        activity.getString(R.string.onboarding_background_body))
-                    restartPermission(activity, p.overlayAllowed, ready) { actions.requestPermission(OnboardingPermission.OVERLAY) }
+                    permissionRows(activity, state.permissions, ready, actions.requestPermission)
                 }
                 1 -> {
                     toggle("buffer.one", activity.getString(R.string.onboarding_one_shot_title), state.oneShotEnabled,
@@ -384,7 +399,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         }
     }
 
-    private fun NativeFormEntries.compressionControl(current: NativeOnboardingScreenOwner, state: OnboardingPageContentState) {
+    private fun NativeFormEntries<NativeItem, NativePage>.compressionControl(current: NativeOnboardingScreenOwner, state: OnboardingPageContentState) {
         if (!state.outputCompression) {
             compressionSession = null
             return
@@ -411,7 +426,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         }
     }
 
-    private fun NativeFormEntries.calibrationControls(current: NativeOnboardingScreenOwner,
+    private fun NativeFormEntries<NativeItem, NativePage>.calibrationControls(current: NativeOnboardingScreenOwner,
         state: OnboardingPageContentState, silence: SettingsSilenceState, commands: SettingsSilenceActions) {
         val config = silence.config
         val revision = current.editRevision
@@ -488,7 +503,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         host.invalidate()
     }
 
-    private fun editorPage(result: NativeFormEntries, owner: NativeOnboardingScreenOwner, state: OnboardingPageContentState) {
+    private fun editorPage(result: NativeFormEntries<NativeItem, NativePage>, owner: NativeOnboardingScreenOwner, state: OnboardingPageContentState) {
         val field = editing ?: return
         val label = when (field) {
             "level" -> "FLAC compression level (0–8)"
@@ -612,8 +627,41 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     }
 }
 
-internal fun NativeFormEntries.restartPermission(context: Context, granted: Boolean, ready: Boolean, request: () -> Unit) {
+internal fun NativeFormEntries<NativeItem, NativePage>.permissionRows(
+    context: Context,
+    p: OnboardingPermissionStatus,
+    ready: Boolean,
+    request: (OnboardingPermission) -> Unit,
+) {
+    fun row(permission: OnboardingPermission, title: Int, granted: Boolean, requestEnabled: Boolean, detail: Int? = null) {
+        val body = when {
+            granted -> context.getString(R.string.onboarding_allowed)
+            detail != null -> context.getString(detail)
+            else -> ""
+        }
+        button("permission.${permission.name}", context.getString(title), body, enabled = requestEnabled) { request(permission) }
+    }
+    row(OnboardingPermission.MICROPHONE, R.string.onboarding_microphone_title, p.microphoneAllowed,
+        requestEnabled = ready && !p.microphoneAllowed, detail = R.string.onboarding_microphone_body)
+    if (p.storageRequired && !p.storageAllowed) {
+        row(OnboardingPermission.STORAGE, R.string.storage_settings_title, granted = false, requestEnabled = ready)
+    }
+    if (p.recoveryRequired && !p.recoveryAllowed && !p.allFilesAllowed) {
+        row(OnboardingPermission.RECOVERY, R.string.settings_audio_read_missing, granted = false, requestEnabled = ready)
+    }
+    if (p.allFilesAvailable && !p.allFilesAllowed) {
+        row(OnboardingPermission.ALL_FILES, R.string.settings_all_files_optional, granted = false, requestEnabled = ready)
+    }
+    row(OnboardingPermission.NOTIFICATIONS, R.string.onboarding_notifications_title, p.notificationsAllowed,
+        requestEnabled = ready && p.notificationPermissionRequired && !p.notificationsAllowed,
+        detail = R.string.onboarding_notifications_body)
+    row(OnboardingPermission.BATTERY, R.string.onboarding_background_title, p.batteryOptimizationAllowed,
+        requestEnabled = ready && !p.batteryOptimizationAllowed, detail = R.string.onboarding_background_body)
+    restartPermission(context, p.overlayAllowed, ready) { request(OnboardingPermission.OVERLAY) }
+}
+
+internal fun NativeFormEntries<NativeItem, NativePage>.restartPermission(context: Context, granted: Boolean, ready: Boolean, request: () -> Unit) {
+    if (granted) return
     button("permission.${OnboardingPermission.OVERLAY.name}", context.getString(R.string.onboarding_restart_resume_title),
-        context.getString(if (granted) R.string.onboarding_allowed else R.string.onboarding_restart_resume_body),
-        ready && !granted, click = request)
+        context.getString(R.string.onboarding_restart_resume_body), ready, click = request)
 }

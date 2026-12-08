@@ -1,14 +1,15 @@
 package app.smallthingz.reverb.nativeui
 
 import android.app.Application
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
 import app.smallthingz.reverb.MountedLibraryWindow
-import app.smallthingz.reverb.NativeLibraryWindowState
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowState
 import android.view.View
 import app.smallthingz.reverb.LibraryScreenFixture
 import app.smallthingz.reverb.NativeItem
-import app.smallthingz.reverb.NativeLibrarySlot
-import app.smallthingz.reverb.NativeLibraryWindow
-import app.smallthingz.reverb.NativeLibraryWindowHost
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindow
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowHost
 import app.smallthingz.reverb.NativePage
 import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.RecordingPlaybackState
@@ -119,7 +120,16 @@ class NativeLibraryListUpdatesTest {
         menu(b, "rename")
         val renamed = page()
         sameCatalog(initial, renamed)
-        assertEquals(b.displayName, renamed.item("name").label)
+        val anchor = initial.summaries().values.single { it.label == b.displayName }.id
+        val stem = anchor.removeSuffix(".open")
+        val slot = initial.window.slots.indexOfFirst { it.id == anchor }
+        assertTrue(slot >= 0)
+        assertEquals(stem, renamed.detailTarget?.key)
+        assertEquals(LibraryDetailMode.RENAME, renamed.detailTarget?.mode)
+        val replacement = renamed.items.filter { it.id.startsWith("$stem.") }
+        assertEquals(listOf("$stem.name-edit", "$stem.cancel", "$stem.save"), replacement.map(NativeItem::id))
+        assertTrue(replacement.all { renamed.window.itemRows[it.id] == slot })
+        assertEquals(b.displayName.substringBeforeLast('.', b.displayName), replacement.first().value)
         assertFalse(renamed.items.any { it.id.endsWith(".location") })
         assertEquals(row(a).id, initial.summaries().values.single { it.label == a.displayName }.id)
         assertEquals(renamed, page())

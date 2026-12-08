@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.configureOwnedResourceOrRelease
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingException
+import app.smallthingz.nativecomponents.reverb.IdentityFrameMailbox
 import app.smallthingz.nativecomponents.reverb.EntryPolicy.launchIntent
 
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
@@ -51,6 +57,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.function.BiConsumer
 
 internal const val MAX_PENDING_DURABLE_SAVE_ADMISSIONS = 4
 
@@ -230,41 +237,6 @@ internal fun quickTileStartedLifetimeMayStop(
     !settingsRuntimeActive &&
     !retentionActive
 
-internal class IdentityOwnerRegistry<T : Any> {
-    private val owners = ArrayList<T>()
-
-    @Volatile
-    private var active: T? = null
-
-    fun current(): T? = active
-
-    @Synchronized
-    fun register(owner: T): Boolean {
-        owners.removeAll { it === owner }
-        val changed = active !== owner
-        owners += owner
-        active = owner
-        return changed
-    }
-
-    @Synchronized
-    fun unregister(owner: T): Boolean {
-        val wasActive = active === owner
-        owners.removeAll { it === owner }
-        if (wasActive) active = owners.lastOrNull()
-        return wasActive
-    }
-
-    @Synchronized
-    fun clearAll() {
-        owners.clear()
-        active = null
-    }
-
-    @Synchronized
-    fun size(): Int = owners.size
-}
-
 @SuppressLint("ImplicitSamInstance")
 open class ReverbService : Service() {
     @Volatile
@@ -421,7 +393,7 @@ open class ReverbService : Service() {
     private var configuredCaptureSnapshot: RecorderConfigurationSnapshot? = null
 
     private val visualizationCallbacks = IdentityFrameMailbox<VisualizationCallback, VisualizationFrame>()
-    private val deliverVisualizationFrame: (VisualizationCallback, VisualizationFrame) -> Unit = { callback, frame ->
+    private val deliverVisualizationFrame: BiConsumer<VisualizationCallback, VisualizationFrame> = BiConsumer { callback, frame ->
         if (visualizationFrameMayDeliver(frame.captureCommandGeneration, frame.captureContinuityGeneration,
                 listeningCommandGeneration.get(), captureContinuityGeneration.get(), serviceDestroying)) {
             callback.frame(frame)

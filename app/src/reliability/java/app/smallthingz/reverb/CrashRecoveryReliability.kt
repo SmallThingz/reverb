@@ -106,7 +106,7 @@ private fun verifyNativeExportAfterProcessDeath(context: Context) {
         check(provider.mode == ReliabilityDocumentsProvider.Mode.RENAME_NEW_ID)
         val saved = listOutputDirectoryRecordings(context, tree).single { it.displayName == details[1] }
         val pcm = ByteArray(3200) { (it * 19 + 3).toByte() }
-        val expected = buildWavHeaderBytes(16000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val expected = PcmSampleFormat.PCM_16.wavEncoding.header(16000, 1, pcm.size.toLong()) + pcm
         val recovered = requireNotNull(openRecordingInputStream(context, saved)).use { it.readBytes() }
         check(recovered.contentEquals(expected)) { "Restart lost or changed the verified native-identity export" }
         check(provider.deleteCalls == 0)

@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.app.Application
 import android.content.*
 import android.os.Looper

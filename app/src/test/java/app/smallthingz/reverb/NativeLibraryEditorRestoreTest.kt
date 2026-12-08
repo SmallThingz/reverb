@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowState
+
+import app.smallthingz.nativecomponents.reverb.editorKeysById
+import app.smallthingz.nativecomponents.reverb.editorModelsByRestoreKey
+import app.smallthingz.nativecomponents.reverb.NativeLibraryEditors
 import android.app.Application
 import org.junit.Assert.*
 import org.junit.Test
@@ -35,6 +41,39 @@ class NativeLibraryEditorRestoreTest {
         assertEquals(4, keys.toSet().size)
         assertEquals(keys, fields.map { key(revision(), field = it) })
         assertFalse(NativeLibraryEditors.forPage(revision, "session", true, true).ready)
+    }
+
+    @Test fun restoreLookupUsesFinalEditPerIdThenLatestModelForTheSharedKey() {
+        val old = NativeItem("a", "Old", kind = "edit", editorRestoreKey = "old")
+        val a = old.copy(label = "Current A", editorRestoreKey = "k")
+        val b = a.copy(id = "b", label = "Current B")
+        val tail = a.copy(kind = "text", editorRestoreKey = "not-an-edit")
+        for ((items, winner) in listOf(listOf(old, b, a, tail) to a, listOf(old, a, b, tail) to b)) {
+            val keys = editorKeysById(items)
+            assertEquals(mapOf("a" to "verified/k", "b" to "verified/k"), keys)
+            val models = editorModelsByRestoreKey(items)
+            assertEquals(setOf("verified/k"), models.keys)
+            assertSame(winner, models["verified/k"])
+            assertFalse(models.containsKey("verified/old"))
+        }
+    }
+
+    @Test fun fallbackAndVerifiedKeysStayDistinctEvenForEmptyVerifiedText() {
+        val fallback = NativeItem("k", "Fallback", kind = "edit")
+        val verified = fallback.copy(id = "v", editorRestoreKey = "k")
+        val empty = fallback.copy(id = "e", editorRestoreKey = "")
+        val note = NativeItem("note", "Not editable", kind = "text", editorRestoreKey = "unused")
+        val items = listOf(fallback, verified, empty, note)
+        assertEquals(mapOf("k" to "field/k", "v" to "verified/k", "e" to "verified/"), editorKeysById(items))
+        val models = editorModelsByRestoreKey(items)
+        assertEquals(3, models.size)
+        assertSame(fallback, models["field/k"])
+        assertSame(verified, models["verified/k"])
+        assertSame(empty, models["verified/"])
+        for (noEdits in listOf(emptyList(), listOf(note))) {
+            assertTrue(editorKeysById(noEdits).isEmpty())
+            assertTrue(editorModelsByRestoreKey(noEdits).isEmpty())
+        }
     }
 
     @Test fun aReusedPathOrRetiredEditorCannotInheritADraft() {

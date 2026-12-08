@@ -138,7 +138,7 @@ class RecordingConversionAdmissionTest {
         val admitted = withAdmittedRecordingFrameRange(layout, ExportFormat.WAV, 0L, frames - 1L) { it }
         assertEquals(frames - 1L, admitted.frameCount)
         assertEquals(PcmSampleFormat.PCM_FLOAT, admitted.sampleFormat)
-        val header = buildWavHeaderBytes(layout.sampleRate, layout.channelCount, admitted.sampleFormat,
+        val header = admitted.sampleFormat.wavEncoding.header(layout.sampleRate, layout.channelCount,
             admitted.frameCount * layout.frameBytes)
         assertEquals(58, header.size)
         assertEquals(4_294_967_294L, header.size - 8L + admitted.frameCount * layout.frameBytes)

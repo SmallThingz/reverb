@@ -1,5 +1,15 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRenameMount
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindow
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowHost
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
+import app.smallthingz.nativecomponents.reverb.LibraryDetailTarget
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
@@ -27,7 +37,8 @@ class NativeRendererResourceWindowTest {
     private val page = NativePage("Library", listOf(
         NativeItem(field, "Name", "partial draft", "edit", editorRestoreKey = "verified/recording/session"),
     ), libraryWindow = NativeLibraryWindow(1L, slots, 0, 1, mapOf(field to 0)) { _, _, _ -> },
-        detailTarget = LibraryDetailTarget("resource-row", LibraryDetailMode.RENAME))
+        detailTarget = LibraryDetailTarget("resource-row", LibraryDetailMode.RENAME),
+        renameLiveMount = NativeLibraryRenameMount(field, "resource-session", "fixture-recording"))
     private var publication = page
 
     private fun read(owner: Any, name: String): Any? =
@@ -36,9 +47,9 @@ class NativeRendererResourceWindowTest {
     private fun install(activity: MainActivity, onAction: (String) -> Unit = {}): NativeReverbWindow {
         val routes = read(activity, "routes") as NativeRouteStack
         @Suppress("UNCHECKED_CAST")
-        val owners = read(activity, "owners") as MutableMap<String, NativeScreen>
+        val owners = read(activity, "owners") as MutableMap<String, NativeScreen<NativePage>>
         owners[routes.current]?.stop()
-        owners.put("library", object : NativeScreen {
+        owners.put("library", object : NativeScreen<NativePage> {
             override fun page() = publication
             override fun action(id: String, value: String) = onAction(id)
         })?.close()

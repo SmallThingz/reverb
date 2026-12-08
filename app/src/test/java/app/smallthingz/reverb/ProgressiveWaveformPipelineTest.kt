@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ProgressiveWaveformSnapshot
+import app.smallthingz.nativecomponents.reverb.buildProgressiveWaveform
+
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -28,6 +31,7 @@ class ProgressiveWaveformPipelineTest {
         val delivered = mutableListOf<Pair<RangeWaveformPass, ProgressiveWaveformSnapshot>>()
         val job = scope.launch {
             buildProgressiveWaveform(
+                RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, RangeWaveformPass::bucketCount,
                 readPass = { pass, emit ->
                     val index = pass.ordinal
                     reads[index].incrementAndGet()
@@ -94,6 +98,7 @@ class ProgressiveWaveformPipelineTest {
         var publications = 0
         val job = scope.launch {
             buildProgressiveWaveform(
+                RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, RangeWaveformPass::bucketCount,
                 readPass = { pass, emit ->
                     try {
                         entered.countDown()
@@ -147,6 +152,7 @@ class ProgressiveWaveformPipelineTest {
         var coarseComplete = false
         val job = scope.launch {
             buildProgressiveWaveform(
+                RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL, RangeWaveformPass::bucketCount,
                 readPass = { pass, emit ->
                     reads.incrementAndGet()
                     repeat(pass.bucketCount) { check(emit(it, .5f)) }

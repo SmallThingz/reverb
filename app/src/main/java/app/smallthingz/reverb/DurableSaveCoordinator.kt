@@ -498,7 +498,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             return proof
         }
         val request = record.request
-        val headerSize = buildWavHeaderBytes(request.sampleRate, request.channelCount, request.sampleFormat, 0L).size
+        val headerSize = request.sampleFormat.wavEncoding.validatedHeaderSize(request.sampleRate, request.channelCount, 0L)
         val bodySize = proof.digest.byteCount - headerSize
         if (bodySize <= 0 || bodySize % (request.channelCount * request.sampleFormat.bytesPerSample) != 0L) {
             return null // A partial header or a short physical write can end before a complete frame.
@@ -514,10 +514,10 @@ internal class DurableSaveCoordinator private constructor(private val context: C
         val request = record.request
         if (request.format != ExportFormat.WAV) return false
         val format = request.sampleFormat
-        val emptyHeader = buildWavHeaderBytes(request.sampleRate, request.channelCount, format, 0L)
-        val bodySize = observed.byteCount - emptyHeader.size
+        val headerSize = format.wavEncoding.validatedHeaderSize(request.sampleRate, request.channelCount, 0L)
+        val bodySize = observed.byteCount - headerSize
         if (bodySize <= 0 || bodySize > 0xffff_ffffL) return false
-        val header = ByteArray(emptyHeader.size)
+        val header = ByteArray(headerSize)
         val uri = target.uri ?: return false
         val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return false
         ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { DataInputStream(it).readFully(header) }
@@ -527,7 +527,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
         val dataSize = if (declared == 0L) bodySize else declared
         val frameBytes = request.channelCount * format.bytesPerSample
         if (dataSize % frameBytes != 0L || (declared != 0L && bodySize != declared + (declared and 1L)) ||
-            !header.contentEquals(buildWavHeaderBytes(request.sampleRate, request.channelCount, format, declared))
+            !header.contentEquals(format.wavEncoding.header(request.sampleRate, request.channelCount, declared))
         ) return false
 
         val digest = MessageDigest.getInstance("SHA-256")

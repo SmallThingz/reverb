@@ -57,7 +57,7 @@ internal fun verifyCatalogOutputSuppression(
     val token = UUID.randomUUID().toString()
     val file = File(legacyDirectory, "catalog-suppression-$token.wav")
     val pcm = ByteArray(3_200) { (it * 17 + 11).toByte() }
-    val bytes = buildWavHeaderBytes(16_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+    val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(16_000, 1, pcm.size.toLong()) + pcm
     var failure: Throwable? = null
     var ownedFileIdentity: String? = null
     try {

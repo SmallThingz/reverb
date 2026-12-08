@@ -89,7 +89,7 @@ class PcmNormalizerResamplingTest {
             assertArrayEquals(interleaved(2), normalize(file, checksum, format, 1, format, 2,
                 frames = codes.size, targetFrames = codes.size))
         }
-        withPcm(buildWavHeaderBytes(48000, 1, format, mono.size.toLong()) + mono) { file, _ ->
+        withPcm(format.wavEncoding.header(48000, 1, mono.size.toLong()) + mono) { file, _ ->
             FileInputStream(file).channel.use { channel ->
                 val layout = readWavPcmLayout(channel)
                 assertArrayEquals(mono, readWavPcm16Range(channel, layout, 0.0, layout.durationSeconds, 48000))
@@ -103,7 +103,7 @@ class PcmNormalizerResamplingTest {
         val data = pcm16(-11, 11, -20000, 20000, -30000, 30000, -22, 22)
         val rate = 8192
         val format = PcmSampleFormat.PCM_16
-        withPcm(buildWavHeaderBytes(rate, 2, format, data.size.toLong()) + data) { file, _ ->
+        withPcm(format.wavEncoding.header(rate, 2, data.size.toLong()) + data) { file, _ ->
             FileInputStream(file).channel.use { channel ->
                 val layout = readWavPcmLayout(channel)
                 val bounds = PcmPreviewFrameRange(1, 3)
@@ -146,7 +146,7 @@ class PcmNormalizerResamplingTest {
             assertArrayEquals(expected, normalize(file, checksum, format, 2, PcmSampleFormat.PCM_16,
                 firstFrame = 1, frames = 5, targetFrames = 5))
         }
-        withPcm(buildWavHeaderBytes(rate, 2, format, data.size.toLong()) + data) { file, _ ->
+        withPcm(format.wavEncoding.header(rate, 2, data.size.toLong()) + data) { file, _ ->
             FileInputStream(file).channel.use { channel ->
                 val layout = readWavPcmLayout(channel)
                 RecordingPcm16Reader(channel, { true }, {}, layout).use { reader ->
@@ -248,7 +248,7 @@ class PcmNormalizerResamplingTest {
     @Test fun savedWavAuditionUsesFilteredHaloAndPreservesOppositeStereoChannels() {
         for (format in PcmSampleFormat.entries) for (channels in 1..2) {
             val data = pcm(format, channels, frames = 9600)
-            withPcm(buildWavHeaderBytes(48000, channels, format, data.size.toLong()) + data) { file, _ ->
+            withPcm(format.wavEncoding.header(48000, channels, data.size.toLong()) + data) { file, _ ->
                 FileInputStream(file).channel.use { channel ->
                     val layout = readWavPcmLayout(channel)
                     val output = readWavPcm16Range(channel, layout, 0.05, 0.15, 16000)

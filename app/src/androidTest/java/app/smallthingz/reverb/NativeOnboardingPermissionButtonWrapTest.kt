@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+
+import app.smallthingz.nativecomponents.reverb.grantedOnboardingPermissionRows
+import app.smallthingz.reverb.nativeui.OnboardingPermissionStatus
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -48,13 +55,13 @@ class NativeOnboardingPermissionButtonWrapTest {
                 })
                 assertNotEquals(english.getString(R.string.onboarding_restart_resume_title), label)
                 assertNotEquals(english.getString(R.string.onboarding_restart_resume_body), detail)
-                val form = NativeFormEntries(french.getString(R.string.onboarding_permissions_title)).apply {
+                val form = NativeFormEntries(french.getString(R.string.onboarding_permissions_title), NativePage).apply {
                     restartPermission(french, granted = false, ready = true) { requests++ }
                 }
                 val page = form.page()
                 assertEquals(id, page.items.single().id)
                 val empty = NativePage("", emptyList())
-                val pager = NativeOnboardingPagerModel(listOf(page, empty, empty), emptyList(), currentPage = 0,
+                val pager = NativeOnboardingPagerModel<NativePage, NativeItem>(listOf(page, empty, empty), emptyList(), currentPage = 0,
                     offsetFraction = 0f, settledPage = 0, targetPage = null, moving = false, visible = true,
                     vertical = listOf(0, 0, 0), enabled = true, onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> })
                 val density = activity.resources.displayMetrics.density
@@ -124,6 +131,132 @@ class NativeOnboardingPermissionButtonWrapTest {
             runOnDeviceMain {
                 assertEquals(listOf(id), actions)
                 assertEquals(1, requests)
+            }
+        } finally {
+            runOnDeviceMain { try { window?.close() } finally { activity.finish() } }
+        }
+    }
+
+    @Test fun grantedMicrophoneProjectsPassiveNodeOnlyUntilNextPublication() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, ComponentActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as ComponentActivity
+        lateinit var host: FrameLayout
+        var window: NativeReverbWindow? = null
+        val allowed = activity.getString(R.string.onboarding_allowed)
+        val mic = activity.getString(R.string.onboarding_microphone_title)
+        val detail = activity.getString(R.string.onboarding_microphone_body)
+        val notification = activity.getString(R.string.onboarding_notifications_title)
+        val battery = activity.getString(R.string.onboarding_background_title)
+        fun faces(v: View): Sequence<Button> = sequence {
+            if (v is Button) yield(v)
+            if (v is ViewGroup) for (i in 0 until v.childCount) yieldAll(faces(v.getChildAt(i)))
+        }
+        fun body() = requireNotNull(host.findViewWithTag<View>("onboarding.page.0"))
+        fun face(title: String) = faces(body()).single { it.text.toString().substringBefore('\n') == title }
+        lateinit var grantedPage: NativePage
+        fun awaitPlaced() {
+            val until = SystemClock.uptimeMillis() + 5000
+            do {
+                instrumentation.waitForIdleSync()
+                var ready = false
+                runOnDeviceMain {
+                    val pager = host.findViewWithTag<app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerViewport>("onboarding.pager")
+                    val viewport = host.findViewWithTag<View>("onboarding.page.0")
+                    val leaf = viewport?.let { faces(it).firstOrNull { b -> b.text.toString().substringBefore('\n') == mic } }
+                    ready = pager != null && pager.currentPage == 0 && pager.settledPage == 0 &&
+                        pager.currentPageOffsetFraction == 0f && leaf != null && leaf.isAttachedToWindow &&
+                        leaf.isShown && leaf.hasWindowFocus() && leaf.width > 0 && leaf.height > 0 && !leaf.isLayoutRequested
+                }
+                if (ready) return
+            } while (SystemClock.uptimeMillis() < until)
+            fail("Permission page 0 did not settle with a shown, window-focused microphone row")
+        }
+        fun publish(granted: Boolean) {
+            val status = OnboardingPermissionStatus(granted, false, false, false, false,
+                false, false, false, true, overlayAllowed = true)
+            val form = NativeFormEntries("Permissions", NativePage)
+            form.permissionRows(activity, status, ready = true) { error("Unexpected permission request") }
+            val page = form.page()
+            assertEquals(!granted, page.items.single { it.id == "permission.MICROPHONE" }.enabled)
+            val empty = NativePage("", emptyList())
+            val pager = NativeOnboardingPagerModel<NativePage, NativeItem>(listOf(page, empty, empty),
+                emptyList(), currentPage = 0, offsetFraction = 0f, settledPage = 0, targetPage = null,
+                moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
+                onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> },
+                grantedPermissionRows = grantedOnboardingPermissionRows(status.microphoneAllowed,
+                    status.notificationsAllowed, status.batteryOptimizationAllowed))
+            val publication = page.copy(onboardingPager = pager)
+            if (granted) grantedPage = publication
+            requireNotNull(window).present("onboarding", publication)
+        }
+        fun stock(button: Button, enabled: Boolean) {
+            assertEquals(enabled, button.isEnabled)
+            val node = button.createAccessibilityNodeInfo()
+            try {
+                assertEquals(Button::class.java.name, node.className.toString())
+                assertEquals(enabled, node.isEnabled)
+                if (enabled) assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                assertNotEquals(allowed, AccessibilityNodeInfoCompat.wrap(node).stateDescription?.toString())
+            } finally { node.recycle() }
+        }
+        try {
+            runOnDeviceMain {
+                host = FrameLayout(activity)
+                activity.setContentView(host)
+                window = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { _, _ ->
+                    error("Unexpected Window action")
+                }
+                window!!.setStarted(true)
+                publish(true)
+            }
+            awaitPlaced()
+            runOnDeviceMain {
+                val button = face(mic)
+                assertFalse(button.isEnabled)
+                assertEquals("$mic\n$allowed", button.text.toString())
+                val visible = Rect()
+                assertTrue(button.getLocalVisibleRect(visible))
+                assertEquals(Rect(0, 0, button.width, button.height), visible)
+                val point = IntArray(2).also(button::getLocationOnScreen)
+                val node = button.createAccessibilityNodeInfo()
+                try {
+                    val compat = AccessibilityNodeInfoCompat.wrap(node)
+                    assertEquals(View::class.java.name, node.className.toString())
+                    assertEquals(mic, node.text?.toString())
+                    assertEquals(allowed, compat.stateDescription?.toString())
+                    assertTrue(node.isVisibleToUser && node.isEnabled && compat.isScreenReaderFocusable)
+                    assertFalse(node.isClickable || node.isLongClickable || node.isCheckable || node.isFocusable)
+                    assertFalse(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS })
+                    assertFalse(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                    val bounds = Rect().also(node::getBoundsInScreen)
+                    assertEquals(Rect(point[0], point[1], point[0] + button.width, point[1] + button.height), bounds)
+                } finally { node.recycle() }
+                stock(face(notification), false)
+                stock(face(battery), true)
+                // Withdraw only the semantic grant. Keep the very same body pages,
+                // items, visible strings, enabled flags, callbacks and pager position.
+                val previous = requireNotNull(grantedPage.onboardingPager)
+                assertTrue(previous.grantedPermissionRows != 0)
+                requireNotNull(window).present("onboarding", grantedPage.copy(
+                    onboardingPager = previous.copy(grantedPermissionRows = 0)))
+            }
+            awaitPlaced()
+            runOnDeviceMain {
+                val unchanged = face(mic)
+                assertEquals("$mic\n$allowed", unchanged.text.toString())
+                stock(unchanged, false)
+                val plain = unchanged.createAccessibilityNodeInfo()
+                try { assertNull(AccessibilityNodeInfoCompat.wrap(plain).stateDescription) }
+                finally { plain.recycle() }
+                publish(false)
+            }
+            awaitPlaced()
+            runOnDeviceMain {
+                val current = face(mic)
+                assertEquals("$mic\n$detail", current.text.toString())
+                stock(current, true)
+                assertFalse(faces(body()).any { it.text.toString() == "$mic\n$allowed" })
             }
         } finally {
             runOnDeviceMain { try { window?.close() } finally { activity.finish() } }

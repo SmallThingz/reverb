@@ -1,11 +1,16 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.SettingsCommitBarrier
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+internal val processSettingsCommitBarrier = SettingsCommitBarrier()
 
 /**
  * Mechanical durable IO/runtime slice of released SettingsScreen. UI admission and raw-field

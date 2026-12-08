@@ -3,6 +3,12 @@ package app.smallthingz.reverb;
 import app.smallthingz.nativecomponents.reverb.SwitchMarkInspection;
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding;
 import android.app.Activity;
+import android.animation.ValueAnimator;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.provider.Settings;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.ColorDrawable;
@@ -22,6 +28,44 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
 @org.robolectric.annotation.Config(sdk = 28, manifest = org.robolectric.annotation.Config.NONE)
 public class ReverbSwitchBindingTest {
+    // Local Robolectric resolver only. These tests do not establish linkage on a device.
+    @Test @Config(sdk = {28, 32}, application = android.app.Application.class)
+    public void configuredScaleIsNumericAndReadAgainOnTheSameContext() {
+        Context context = RuntimeEnvironment.getApplication();
+        ContentResolver resolver = context.getContentResolver();
+        String key = Settings.Global.ANIMATOR_DURATION_SCALE;
+        String prior = Settings.Global.getString(resolver, key);
+        try {
+            Settings.Global.putString(resolver, key, null);
+            assertNull(Settings.Global.getString(resolver, key));
+            assertEquals(1f, SwitchMarkInspection.durationScale(context), 0f);
+            for (float scale : new float[]{0f, .5f, 2f}) {
+                assertTrue(Settings.Global.putFloat(resolver, key, scale));
+                assertEquals(scale, SwitchMarkInspection.durationScale(context), 0f);
+            }
+        } finally {
+            Settings.Global.putString(resolver, key, prior);
+        }
+    }
+
+    @Test @Config(sdk = 33, application = android.app.Application.class)
+    public void publicAnimatorGetterWinsOverDifferentConfiguredScale() {
+        Context context = RuntimeEnvironment.getApplication();
+        ContentResolver resolver = context.getContentResolver();
+        String key = Settings.Global.ANIMATOR_DURATION_SCALE;
+        String prior = Settings.Global.getString(resolver, key);
+        float framework = ValueAnimator.getDurationScale();
+        float other = framework == .5f ? 2f : .5f;
+        try {
+            assertTrue(Settings.Global.putFloat(resolver, key, other));
+            assertEquals(other, Settings.Global.getFloat(resolver, key, -1f), 0f);
+            assertEquals(framework, ValueAnimator.getDurationScale(), 0f);
+            assertEquals(framework, SwitchMarkInspection.durationScale(context), 0f);
+        } finally {
+            Settings.Global.putString(resolver, key, prior);
+        }
+    }
+
     @Test public void rowOwnsRippleAndRoleWhileThumbSizeSurvivesStateAndThemeChanges() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         CheckedTextView row = new CheckedTextView(activity);
@@ -29,7 +73,7 @@ public class ReverbSwitchBindingTest {
         for (boolean dark : new boolean[]{false, true}) {
             for (boolean checked : new boolean[]{false, true}) {
                 row.setChecked(checked);
-                ReverbSwitchPorts.binding().bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
+                ReverbWindowBootstrapKt.getReverbSwitchBinding().bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
                 Drawable mark = row.getCheckMarkDrawable();
                 assertEquals(33, SwitchMarkInspection.diameter(mark));
                 assertEquals(72, mark.getIntrinsicWidth());
@@ -45,7 +89,7 @@ public class ReverbSwitchBindingTest {
         root.addView(row);
         Drawable mark = row.getCheckMarkDrawable();
         Object ripple = row.getBackground();
-        ReverbSwitchPorts.binding().bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
+        ReverbWindowBootstrapKt.getReverbSwitchBinding().bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
         assertSame(mark, row.getCheckMarkDrawable());
         assertSame(ripple, row.getBackground());
         root.removeView(row);
@@ -66,9 +110,9 @@ public class ReverbSwitchBindingTest {
         CheckedTextView row = new CheckedTextView(parent.getContext());
         parent.addView(row);
         Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
-        ReverbSwitchPorts.binding().bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
+        ReverbWindowBootstrapKt.getReverbSwitchBinding().bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
         keepMark[0] = row.getCheckMarkDrawable();
-        ReverbSwitchPorts.binding().bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
+        ReverbWindowBootstrapKt.getReverbSwitchBinding().bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
         parent.removeView(row);
         return new WeakReference<>(row, retired);
     }

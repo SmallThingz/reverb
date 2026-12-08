@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekModel
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekClock
 import android.content.Intent
 import android.graphics.Matrix
 import android.os.SystemClock
@@ -28,7 +32,7 @@ class NativeFineSeekTransformWindowTest {
             runOnDeviceMain {
                 root = FrameLayout(activity)
                 parent = FrameLayout(activity)
-                puck = NativeFineSeekPuck(activity, object : NativeFineSeekClock {
+                puck = NativeFineSeekPuck(activity, R.string.player_play, R.string.player_pause, object : NativeFineSeekClock {
                     override fun post(frame: Choreographer.FrameCallback) { scheduled = frame }
                     override fun remove(frame: Choreographer.FrameCallback) { if (scheduled === frame) scheduled = null }
                 })

@@ -71,7 +71,7 @@ class NativeCaptureBufferRestorationTest {
                 screen.restoreState(saved)
                 connect(service)
                 selection(viewed)
-                assertEquals("—", item("home.primary").label)
+                assertFalse(screen.page().items.any { it.id == "home.primary" || it.id == "home.secondary" })
                 main.idle()
                 assertEquals(formatShortFileSize(0), item("home.primary").label)
                 selection(viewed)
@@ -122,7 +122,7 @@ class NativeCaptureBufferRestorationTest {
         withHome {
             connect(service)
             assertFalse(screen.saveState().containsKey("buffer"))
-            assertEquals("—", item("home.primary").label)
+            assertFalse(screen.page().items.any { it.id == "home.primary" || it.id == "home.secondary" })
             screen.action("home.select.one", "")
             selection(ONE_SHOT)
             main.idle()
@@ -185,7 +185,7 @@ class NativeCaptureBufferRestorationTest {
                 poll()
                 poll()
                 deliver()
-                assertEquals("—", item("home.primary").label)
+                assertFalse(screen.page().items.any { it.id == "home.primary" || it.id == "home.secondary" })
                 assertFalse(screen.saveState().containsKey("buffer"))
             }
             ReflectionHelpers.setField(service, "captureInitializationPending", false)
@@ -229,7 +229,7 @@ class NativeCaptureBufferRestorationTest {
         retired.reply(99f)
         repeat(24) { poll() }
         assertEquals(4, reads.size)
-        assertEquals("—", item("home.primary").label)
+        assertFalse(screen.page().items.any { it.id == "home.primary" || it.id == "home.secondary" })
         current.awaitingStorage()
         poll()
         assertEquals(5, reads.size)

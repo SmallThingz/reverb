@@ -43,7 +43,7 @@ class RecordingTrimContainerTest {
         for (format in PcmSampleFormat.entries) for (channels in 1..2) {
             val frameBytes = channels * format.bytesPerSample
             val pcm = ByteArray(1_024 * frameBytes) { (it * 31).toByte() }
-            val encoded = buildWavHeaderBytes(8_000, channels, format, pcm.size.toLong()) + pcm
+            val encoded = format.wavEncoding.header(8_000, channels, pcm.size.toLong()) + pcm
             withSource(encoded, ".flac") { file ->
                 FileInputStream(file).channel.use { source ->
                     val layout = requireNotNull(readWavTrimLayoutOrNull(source))
@@ -63,7 +63,7 @@ class RecordingTrimContainerTest {
     @Test fun malformedNonFlacDoesNotBecomeAConversionFallback() {
         for (bytes in listOf(
             byteArrayOf(1, 2, 3),
-            buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, 1_600L),
+            PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, 1_600L),
         )) {
             withSource(bytes, ".flac") { file ->
                 FileInputStream(file).channel.use { source ->

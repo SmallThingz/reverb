@@ -149,7 +149,7 @@ class MediaStoreStagingObservationTest {
                 if (provider.generation != null) listOf("query") else emptyList()
             assertEquals(creation, provider.events)
             val pcm = byteArrayOf(1, 2, 3, 4)
-            val header = buildWavHeaderBytes(48_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
+            val header = PcmSampleFormat.PCM_16.wavEncoding.header(48_000, 1, pcm.size.toLong())
             val wav = header + pcm
             val descriptor = openWritableParcelFileDescriptor(app, target)
             ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
@@ -292,7 +292,7 @@ class MediaStoreStagingObservationTest {
         val stagingName = stagingOutputName(finalName, "token", "previous-process", StagingOutputKind.EXPORT_TRACKED)
         assertTrue(resolveStagingOutputRecovery(stagingName) { null } == null)
         val pcm = ByteArray(160) { it.toByte() }
-        val wav = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val wav = PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm
         val size = wav.size.toLong()
         val id = provider.uri.toString()
         val type = RecordingStorageType.MEDIASTORE

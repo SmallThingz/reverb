@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SaveUiCallbackGate
+import app.smallthingz.reverb.CaptureSaveStatus.Saved
+import app.smallthingz.nativecomponents.reverb.FeedbackDeadlines.dismissSavedFeedbackAfterTimeout
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout.Policy as FeedbackTimeoutPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -26,7 +29,9 @@ class CaptureSaveFeedbackVisibilityTest {
             val fallbacks = mutableListOf<RecordingEntity>()
             var saved = 0
             var terminals = 0
-            val gate = SaveUiCallbackGate({}, {}, {}, { saved++ })
+            val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
+            {}, {}, {}, { saved++ }, savedStatus = ::Saved,
+        )
             val receiver = SaveResultReceiver(gate,
                 object : ReverbService.AudioFileReceiver {
                     override fun fileReady(recording: RecordingEntity) { fallbacks += recording }
@@ -200,7 +205,9 @@ class CaptureSaveFeedbackVisibilityTest {
     fun throwingAdmissionUiStillDetachesAndPreservesTerminalFallback() {
         val primary = IllegalStateException("admission callback failed")
         val fallback = mutableListOf<RecordingEntity>()
-        val gate = SaveUiCallbackGate({}, { throw primary }, {}, {})
+        val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
+            {}, { throw primary }, {}, {}, savedStatus = ::Saved,
+        )
         var retired = 0
         val receiver = SaveResultReceiver(gate,
             object : ReverbService.AudioFileReceiver {
@@ -222,7 +229,9 @@ class CaptureSaveFeedbackVisibilityTest {
         val fallbackIds = mutableListOf<String>()
         var terminals = 0
         fun newReceiver() = SaveResultReceiver(
-            uiCallbacks = SaveUiCallbackGate({}, { status = it }, {}, {}, { visible }),
+            uiCallbacks = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
+                {}, { status = it }, {}, {}, { visible }, savedStatus = ::Saved,
+            ),
             fallback = object : ReverbService.AudioFileReceiver {
                 override fun fileReady(recording: RecordingEntity) { fallbackIds += recording.id }
                 override fun fileFailed(message: String, error: Throwable?) = Unit
@@ -254,7 +263,9 @@ class CaptureSaveFeedbackVisibilityTest {
         val primary = IllegalStateException("callback failed")
         val fallback = mutableListOf<RecordingEntity>()
         var terminals = 0
-        val gate = SaveUiCallbackGate({}, { throw primary }, {}, {}, canDisplay = { true })
+        val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
+            {}, { throw primary }, {}, {}, canDisplay = { true }, savedStatus = ::Saved,
+        )
         val receiver = SaveResultReceiver(
             uiCallbacks = gate,
             fallback = object : ReverbService.AudioFileReceiver {
@@ -281,7 +292,9 @@ class CaptureSaveFeedbackVisibilityTest {
         val exportFailure = java.io.IOException("Disk full")
         val failures = mutableListOf<Pair<String, Throwable?>>()
         var terminals = 0
-        val gate = SaveUiCallbackGate({}, {}, { throw primary }, {}, canDisplay = { true })
+        val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
+            {}, {}, { throw primary }, {}, canDisplay = { true }, savedStatus = ::Saved,
+        )
         val receiver = SaveResultReceiver(
             uiCallbacks = gate,
             fallback = object : ReverbService.AudioFileReceiver {
@@ -402,13 +415,14 @@ class CaptureSaveFeedbackVisibilityTest {
         val savedFallback = mutableListOf<RecordingEntity>()
         val queuedSuccess = mutableListOf<RecordingEntity>()
         val failedFallback = mutableListOf<String>()
-        val gate = SaveUiCallbackGate(
+        val gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
             setSaving = { saving = it; events += "saving:$it" },
             onStatus = { status = it; events += "status:${it?.javaClass?.simpleName ?: "null"}" },
             onError = { events += "error:$it" },
             onSaved = { refreshes++; events += "saved" },
             canDisplay = canDisplay,
             onHiddenSaved = { queuedSuccess += it },
+            savedStatus = ::Saved,
         )
         val receiver = SaveResultReceiver(
             uiCallbacks = gate,

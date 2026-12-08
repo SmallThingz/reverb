@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.closeRejectedOwnerOrThrow
+import app.smallthingz.nativecomponents.reverb.openChildOrCloseOwner
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove.NoReplaceMoveUnsupported
 import android.database.Cursor
 import android.content.ClipData
 import android.content.ContentUris
@@ -1234,9 +1241,9 @@ internal fun publishStagedFile(
     expectedFingerprint: StableOutputFingerprint? = null,
     onUnexpectedPublishedFile: ((File, CopyDigest) -> Boolean)? = null,
     onUnprotectedUnexpectedPublish: ((File) -> Unit)? = null,
-    moveFile: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    moveFile: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
     copyOnUnsupported: ((File) -> PublishedStagedFile)? = null,
-    recoveryMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    recoveryMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
     readFingerprint: (File) -> StableOutputFingerprint? = ::readStableFileOutputFingerprint,
     beforeMove: (File) -> Unit = {},
 ): PublishedStagedFile {
@@ -4275,7 +4282,7 @@ private fun renameFileRecordingOwned(
         val target = File(parent, uniqueName)
         try {
             try {
-                attemptRecordingRenameMove { moveFileWithoutOverwrite(source, target) }
+                attemptRecordingRenameMove { NoReplaceFileMove.moveFileWithoutOverwrite(source, target) }
             } catch (_: NoReplaceMoveUnsupported) {
                 return copiedRecording(copyFileForPublication(ContextFileCopyPublicationStore(context),
                     DefaultFileCopyPublicationIo, source, target, displayName, expected, FileCopyPurpose.RENAME))
@@ -4361,7 +4368,7 @@ internal fun confirmFileRenameDurability(
     source: File,
     target: File,
     syncDirectory: (File) -> Unit = ::forceRecordingDirectoryDurable,
-    rollbackMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    rollbackMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
 ) {
     val parent = source.parentFile ?: throw IOException("Recording source has no parent")
     try {
@@ -4388,7 +4395,7 @@ internal fun preserveUnexpectedRenameTarget(
     moved: File,
     originalDisplayName: String,
     onUnexpectedMovedFile: ((File, CopyDigest) -> Boolean)? = null,
-    moveFile: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    moveFile: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
 ): Boolean {
     val suppressed = if (onUnexpectedMovedFile == null) false else {
         val suppressionDigest = readStableFileOutputFingerprint(moved)?.digest ?: runCatching {

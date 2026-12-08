@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -70,7 +71,7 @@ class StoragePathStateTest {
         try {
             val payload = ByteArray(160)
             val target = File(root, "target.wav").apply {
-                writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, payload.size.toLong()) + payload)
+                writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, payload.size.toLong()) + payload)
             }
             val link = File(root, ".reverb-export-test.pending")
             Files.createSymbolicLink(link.toPath(), target.toPath().toAbsolutePath())
@@ -88,7 +89,7 @@ class StoragePathStateTest {
         try {
             val payload = ByteArray(160)
             val file = File(root, ".reverb-export-test.pending").apply {
-                writeBytes(buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, payload.size.toLong()) + payload)
+                writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, payload.size.toLong()) + payload)
             }
             val pathIdentity = resolveFileIdentity(file)
             val descriptorIdentity = FileInputStream(file).use { resolveFileDescriptorIdentity(it.fd) }

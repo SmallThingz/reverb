@@ -2,6 +2,15 @@
 
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LegacyReverbSavedState
+import app.smallthingz.nativecomponents.reverb.Released012SavedUiKeys
+import app.smallthingz.nativecomponents.reverb.restoreReleased012SavedUi
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySavedScrollPosition
+import app.smallthingz.nativecomponents.reverb.NativeMainSavedNavigation
+import app.smallthingz.nativecomponents.reverb.NativeMainScreenSavedState
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingViewportSavedState
+import app.smallthingz.nativecomponents.reverb.SettingsListSavedPosition
+import org.smallthingz.ui.NativeListSavedPosition
 import android.app.Application
 import android.app.Instrumentation
 import android.os.Bundle
@@ -15,9 +24,6 @@ import androidx.lifecycle.LifecycleRegistry
 import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
-import app.smallthingz.reverb.nativeui.NativeLibrarySavedScrollPosition
-import app.smallthingz.reverb.nativeui.NativeListSavedPosition
-import app.smallthingz.reverb.nativeui.SettingsListSavedPosition
 import java.io.File
 import java.util.UUID
 import org.json.JSONArray
@@ -141,6 +147,7 @@ private fun LegacyProbeRegistry.importLegacy(
     onboardingPresent: Boolean = false,
     viewport: NativeOnboardingViewportSavedState? = null,
 ): LegacyReverbSavedState = restoreReleased012SavedUi(
+    ReverbReleasedUiValues,
     savedStateRegistry, nativeMain, nativeMainPresent, directoryKey, directoryPresent,
     onboardingPresent, viewport, onboardingPresent,
 )

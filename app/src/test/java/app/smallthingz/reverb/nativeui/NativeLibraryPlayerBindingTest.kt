@@ -1,16 +1,17 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
 import android.app.NotificationManager
 import android.content.Context
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import app.smallthingz.reverb.AppFeedbackCenter
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
 import app.smallthingz.reverb.InlineTrimWriterShadow
-import app.smallthingz.reverb.InlineTrimUiCallbackGate
-import app.smallthingz.reverb.NativeInlineTrimSave
+import app.smallthingz.nativecomponents.reverb.InlineTrimUiCallbackGate
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import app.smallthingz.reverb.PlaybackSessionOsShadow
 import app.smallthingz.reverb.RecordingEntity
@@ -69,9 +70,9 @@ class NativeLibraryPlayerBindingTest : InlineLibraryPlaybackFixture() {
         val receipt = checkNotNull(InlineTrimWriterShadow.pending)
         write.acquireReservation()
         assertTrue(recordingMutations.isActive(row.id))
-        val trim = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+        val trim = ReflectionHelpers.getField<NativeInlineTrimSave<RecordingEntity>>(library, "trimSave")
         val receiver = checkNotNull(trim.active)
-        val callbacks = ReflectionHelpers.getField<InlineTrimUiCallbackGate>(receiver, "uiCallbacks")
+        val callbacks = ReflectionHelpers.getField<InlineTrimUiCallbackGate<RecordingEntity>>(receiver, "uiCallbacks")
         parent.removeView(range.view)
         assertSame(receipt, InlineTrimWriterShadow.pending)
         assertSame(receiver, trim.active)

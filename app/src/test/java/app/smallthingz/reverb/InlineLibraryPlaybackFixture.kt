@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.InlinePlaybackSeekQueue
+import app.smallthingz.nativecomponents.reverb.RecordingPlaybackOwnership
+import app.smallthingz.nativecomponents.reverb.NativeLibraryDetailBack
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import android.animation.ValueAnimator
@@ -224,7 +227,7 @@ abstract class InlineLibraryPlaybackEnvironment {
         exercise: (RecordingEntity, NativeLibraryRange, ShadowMediaPlayer, InlinePlaybackSeekQueue) -> Unit) {
         require(durationMillis > 0)
         val dataBytes = durationMillis * 8L * PcmSampleFormat.PCM_16.bytesPerSample // 8 mono frames per millisecond
-        val header = buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, dataBytes)
+        val header = PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, dataBytes)
         val file = File.createTempFile("inline-authority-", ".wav", app.cacheDir)
         val controller = Robolectric.buildService(RecordingPlaybackService::class.java)
         val service = controller.get()
@@ -351,6 +354,8 @@ internal class InlineRangeLayersShadow {
     @Implementation fun motion(handle: Long, morph: Float, coarse: Float, detail: Float, phase: Float) {}
     @Implementation fun retireWaveform(handle: Long) {}
     @Implementation fun body(handle: Long, width: Int, height: Int, density: Float, ink: Int, accent: Int): ByteBuffer? = null
+    @Implementation fun libraryBody(handle: Long, w: Int, h: Int, density: Float, primary: Int, track: Int, tertiary: Int): ByteBuffer? = null
+    @Implementation fun prepareBody(handle: Long, w: Int, h: Int, packet: FloatArray): Int = 0 // Same refusal as null legacy body; not a graphics implementation.
     @Implementation fun releaseBody(handle: Long) {}
 }
 
@@ -367,7 +372,10 @@ internal class InlineRecordingPreviewShadow {
         val updates = mutableListOf<Pair<Double, Float>>()
     }
 
+    var onStopOnce: (() -> Unit)? = null
     private var activeShuttle: Shuttle? = null
+    var startFault: Exception? = null
+    var stopFault: Throwable? = null
 
     @Implementation fun startRecordingShuttle(context: Context, recording: RecordingEntity,
         atSeconds: Double, rate: Float, onStarted: () -> Unit, onFailureAfterStart: () -> Unit,
@@ -376,6 +384,7 @@ internal class InlineRecordingPreviewShadow {
         activeShuttle?.stopped = true
         activeShuttle = Shuttle(recording, atSeconds, ordinaryAuthority, onStarted, onFailureAfterStart)
             .also(shuttles::add)
+        startFault?.let { startFault = null; throw it }
     }
 
     @Implementation fun updateShuttle(atSeconds: Double, rate: Float, fromSeconds: Double, untilSeconds: Double) {
@@ -385,6 +394,8 @@ internal class InlineRecordingPreviewShadow {
     @Implementation fun stopShuttle() {
         activeShuttle?.stopped = true
         activeShuttle = null
+        stopFault?.let { stopFault = null; throw it }
+        onStopOnce?.let { callback -> onStopOnce = null; callback() }
     }
 
     @Implementation fun prepareRecording(context: Context, recording: RecordingEntity, onPrepared: (Int) -> Unit,

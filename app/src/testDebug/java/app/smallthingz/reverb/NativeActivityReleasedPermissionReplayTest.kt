@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import android.Manifest.permission.RECORD_AUDIO
 import android.Manifest.permission.WRITE_EXTERNAL_STORAGE
 import android.app.Activity
@@ -156,7 +158,7 @@ class NativeActivityReleasedPermissionReplayTest {
     }
 
     private fun state(activity: MainActivity): Bundle {
-        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen<NativePage>>>(activity, "owners")
         return requireNotNull(owners.getValue("home").saveState())
     }
 

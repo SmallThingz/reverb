@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove.NoReplaceMoveUnsupported
 import android.content.Context
 import java.io.File
 import java.io.IOException
@@ -9,7 +11,7 @@ internal fun moveClaimForRecovery(
     context: Context,
     claim: File,
     destination: File,
-    nativeMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    nativeMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
 ) = FileCopyPublications.withSource(claim) {
     if (!recordingFileStorageIdIsManaged(context, claim.absolutePath) ||
         !recordingFileStorageIdIsManaged(context, destination.absolutePath)) {

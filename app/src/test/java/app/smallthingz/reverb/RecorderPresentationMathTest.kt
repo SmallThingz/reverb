@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.backPanelPose
+import app.smallthingz.nativecomponents.reverb.panelRevealProgress as supplierPanelRevealProgress
+import app.smallthingz.nativecomponents.reverb.shouldCommitPanelReveal as supplierShouldCommitPanelReveal
+import app.smallthingz.nativecomponents.reverb.shouldComposeMainPanel as supplierShouldComposeMainPanel
+import app.smallthingz.nativecomponents.reverb.nativeLibraryDismissEdge
+import app.smallthingz.nativecomponents.reverb.horizontalPanelSign
 import app.smallthingz.nativecomponents.reverb.HomeBufferMotion as Motion
 import androidx.activity.BackEventCompat
 import app.smallthingz.nativecomponents.reverb.TrimGeometry
@@ -82,16 +88,16 @@ class RecorderPresentationMathTest {
 
     @Test
     fun panelRevealProgress_tracksDragDistanceContinuously() {
-        assertEquals(0f, panelRevealProgress(-10f, 100f), 0.0001f)
-        assertEquals(0.25f, panelRevealProgress(25f, 100f), 0.0001f)
-        assertEquals(1f, panelRevealProgress(150f, 100f), 0.0001f)
-        assertEquals(0f, panelRevealProgress(25f, 0f), 0.0001f)
-        assertFalse(shouldCommitPanelReveal(0.119f))
-        assertTrue(shouldCommitPanelReveal(0.12f))
-        assertFalse(shouldComposeMainPanel(previouslyComposed = false, visible = false, progress = 0f))
-        assertTrue(shouldComposeMainPanel(previouslyComposed = false, visible = true, progress = 0f))
-        assertTrue(shouldComposeMainPanel(previouslyComposed = false, visible = false, progress = 0.001f))
-        assertTrue(shouldComposeMainPanel(previouslyComposed = true, visible = false, progress = 0f))
+        assertEquals(0f, supplierPanelRevealProgress(-10f, 100f), 0.0001f)
+        assertEquals(0.25f, supplierPanelRevealProgress(25f, 100f), 0.0001f)
+        assertEquals(1f, supplierPanelRevealProgress(150f, 100f), 0.0001f)
+        assertEquals(0f, supplierPanelRevealProgress(25f, 0f), 0.0001f)
+        assertFalse(supplierShouldCommitPanelReveal(0.119f))
+        assertTrue(supplierShouldCommitPanelReveal(0.12f))
+        assertFalse(supplierShouldComposeMainPanel(previouslyComposed = false, visible = false, progress = 0f))
+        assertTrue(supplierShouldComposeMainPanel(previouslyComposed = false, visible = true, progress = 0f))
+        assertTrue(supplierShouldComposeMainPanel(previouslyComposed = false, visible = false, progress = 0.001f))
+        assertTrue(supplierShouldComposeMainPanel(previouslyComposed = true, visible = false, progress = 0f))
     }
 
     @Test

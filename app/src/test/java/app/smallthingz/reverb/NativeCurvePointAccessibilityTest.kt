@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.nativeOnboardingCalibrationSlot
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurve
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCalibrationSlots
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
+import app.smallthingz.nativecomponents.reverb.SilenceCurvePlot
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import android.app.Activity
 import android.app.Application
 import android.os.Build
@@ -33,11 +40,13 @@ class NativeCurvePointAccessibilityTest {
         val model = NativeSettingsCurveModel(points, 0, null, 20_000, 7L)
         val item = NativeItem("curve.graph", label, kind = "settings-curve", curve = model)
         val observed = mutableListOf<String>()
-        val settings = NativeSettingsCalibrationSlots { id, payload ->
+        val settings = NativeSettingsCalibrationSlots(ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press, clearanceDialResources) { id, payload ->
             assertEquals(item.id, id)
             observed += payload
         }
-        val slot = if (onboarding) requireNotNull(nativeOnboardingCalibrationSlot(activity, item.kind)) else null
+        val slot = if (onboarding) requireNotNull(nativeOnboardingCalibrationSlot<NativeItem>(
+            activity, item.kind, ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press,
+        )) else null
         try {
             activity.setContentView(layer)
             if (slot == null) settings.bind(layer, item, false, intArrayOf(0, 0, 0, 360, 245), 0)

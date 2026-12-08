@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.ShuttlePcmWorker
 import java.io.IOException
 import java.io.InterruptedIOException
 import kotlin.math.PI
@@ -8,6 +9,13 @@ import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
+
+internal object ShuttlePcmBinding {
+    @JvmField val worker = ShuttlePcmWorker(
+        { PcmRateConverter.kernelTableForShuttle() },
+        Runnable { checkPcmConversionNotInterrupted() },
+    )
+}
 
 private const val PCM_KERNEL_LOBES = 32.0
 internal const val PCM_MAX_FILTER_RADIUS = 4096

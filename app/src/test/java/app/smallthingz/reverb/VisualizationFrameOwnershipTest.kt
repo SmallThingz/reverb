@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.IdentityFrameMailbox
 import java.nio.ByteBuffer
 import org.junit.Assert.*
 import org.junit.Test

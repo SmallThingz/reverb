@@ -199,4 +199,37 @@ class ShuttlePcmSignalQualityTest {
         for (index in 64 until end) sum += values[index].toDouble() * values[index]
         return sqrt(sum / (end - 64))
     }
+
+    @Test fun overLimitShuttleGrainRetainsManagedAdmissionAndCanRetryOnTheSameThread() {
+        val frames = 6914 // one beyond the native shuttle's source-frame limit
+        val source = pcm16(frames, 2) { frame, channel ->
+            if (frame < frames / 2) (if (channel == 0) 9000 else -4000)
+            else (if (channel == 0) -7000 else 2000)
+        }
+        val revoked = IllegalStateException("retired shuttle owner")
+        var result: ByteArray? = null
+        var sampleChecks = 0
+        val thrown = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            withPcmConversionAdmission({
+                // Fail only inside the real fallback FIR, not at scope entry or native admission.
+                if (Thread.currentThread().stackTrace.any {
+                    it.className == PcmRateConverter::class.java.name && it.methodName == "sample"
+                } && ++sampleChecks == 2) throw revoked
+            }) {
+                result = transformShuttlePcm16(source, -4f, 2)
+            }
+        }
+        org.junit.Assert.assertSame(revoked, thrown)
+        org.junit.Assert.assertNull(result)
+        val reverse = withPcmConversionAdmission({}) { transformShuttlePcm16(source, -4f, 2) }
+        val forward = transformShuttlePcm16(reverseFrames(source, 2), 4f, 2)
+        assertArrayEquals(forward, reverse)
+        val left = samples(reverse, 2, 0)
+        val right = samples(reverse, 2, 1)
+        assertEquals((frames / shuttleAudibleSpeed(-4f)).roundToInt(), left.size)
+        assertEquals(-7000, left.first().toInt())
+        assertEquals(2000, right.first().toInt())
+        assertEquals(9000, left.last().toInt())
+        assertEquals(-4000, right.last().toInt())
+    }
 }

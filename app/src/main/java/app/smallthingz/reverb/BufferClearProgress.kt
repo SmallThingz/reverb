@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import android.content.Context
+import app.smallthingz.nativecomponents.reverb.NativeClearProgress
+import kotlin.math.roundToInt
+
 internal enum class BufferClearPhase {
     STARTING,
     RUNNING,
@@ -40,6 +44,32 @@ internal fun bufferClearProgressFraction(status: BufferClearStatus): Float? {
             .coerceIn(0f, 1f)
     }
     return null
+}
+
+/** Presentation only. The caller lends the current connection/operation identity. */
+internal fun BufferClearStatus.toHomeClearProgress(context: Context, owner: Any): NativeConfirmationSheet? {
+    if (!phase.isActive) return null
+    val fraction = bufferClearProgressFraction(this)
+    val detail = if (totalBytes > 0L) context.getString(R.string.clear_buffer_progress_detail,
+        ((checkNotNull(fraction) * 100f).toInt()).coerceIn(0, 100), formatShortFileSize(remainingBytes))
+    else context.getString(R.string.clear_buffer_progress_starting)
+    val state = if (fraction == null) context.getString(R.string.in_progress) else {
+        val percent = when (fraction) {
+            0f -> 0
+            1f -> 100
+            else -> (fraction * 100f).roundToInt().coerceIn(1, 99)
+        }
+        context.getString(R.string.template_percent, percent)
+    }
+    val cancelling = phase == BufferClearPhase.CANCELLING
+    val cancel = NativeItem("clear.cancel.$operationId",
+        context.getString(if (cancelling) R.string.clear_buffer_cancelling else R.string.cancel), enabled = !cancelling)
+    return NativeConfirmationSheet(
+        context.getString(if (bufferSlot == ReverbService.BufferSlot.ONE_SHOT) R.string.clear_one_shot_progress_title
+            else R.string.clear_loop_progress_title),
+        detail, listOf(cancel), dismissId = "clear.progress.blocked",
+        clearProgress = NativeClearProgress(owner, operationId, fraction, state, context.getString(R.string.clear_buffer_cancel_note)),
+    )
 }
 
 internal fun bufferClearCancellationTerminal(

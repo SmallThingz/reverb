@@ -30,13 +30,16 @@ internal class NativeIncidentSelection {
             val incident = row.incident
             // A less complete read can remount the row. Keep known process/session evidence
             // so a later process reusing its PID cannot inherit the selection.
-            val target = if (reference == null) incident else incident.copy(
-                pid = if (incident.pid <= 0 && reference.pid > 0) reference.pid else incident.pid,
-                processStartedAtMillis = if (incident.processStartedAtMillis <= 0 && reference.processStartedAtMillis > 0)
-                    reference.processStartedAtMillis else incident.processStartedAtMillis,
-                captureArmedAtMillis = if (incident.captureArmedAtMillis <= 0 && reference.captureArmedAtMillis > 0)
-                    reference.captureArmedAtMillis else incident.captureArmedAtMillis,
-            )
+            val target = if (reference == null) incident else {
+                val pid = if (incident.pid <= 0 && reference.pid > 0) reference.pid else incident.pid
+                val started = if (incident.processStartedAtMillis <= 0 && reference.processStartedAtMillis > 0)
+                    reference.processStartedAtMillis else incident.processStartedAtMillis
+                val armed = if (incident.captureArmedAtMillis <= 0 && reference.captureArmedAtMillis > 0)
+                    reference.captureArmedAtMillis else incident.captureArmedAtMillis
+                if (pid == incident.pid && started == incident.processStartedAtMillis && armed == incident.captureArmedAtMillis)
+                    incident
+                else incident.copy(pid = pid, processStartedAtMillis = started, captureArmedAtMillis = armed)
+            }
             if (next.put(row.key, target) != null) ambiguous.add(row.key)
         }
         for (key in ambiguous) next.remove(key)
@@ -66,15 +69,24 @@ internal class NativeIncidentSelection {
     fun restore(state: Bundle) {
         clear()
         val refs = state.getBundle("incident_selection_refs")
-        for (key in state.getStringArrayList("selection").orEmpty()) {
+        if (refs == null && state.containsKey("incident_selection_refs")) return
+        val keys: List<*> = state.getStringArrayList("selection") ?: return
+        if (keys.any { it !is String }) return
+        for (entry in keys) {
+            val key = entry as String
             val fields = refs?.getLongArray(key)
             if (fields == null) {
-                selected[key] = null
+                // A missing reference is legacy state; a present malformed one is not.
+                if (refs?.containsKey(key) != true) selected[key] = null
                 continue
             }
             if (fields.size != 6) continue
-            val kind = RecordingIncidentKind.fromStorageCode(fields[0].toByte()) ?: continue
-            val ref = RecordingIncident(kind = kind, occurredAtMillis = fields[1], pid = fields[2].toInt(),
+            val code = fields[0]
+            val pid = fields[2]
+            if (code !in Byte.MIN_VALUE.toLong()..Byte.MAX_VALUE.toLong() ||
+                pid !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) continue
+            val kind = RecordingIncidentKind.fromStorageCode(code.toByte()) ?: continue
+            val ref = RecordingIncident(kind = kind, occurredAtMillis = fields[1], pid = pid.toInt(),
                 processStartedAtMillis = fields[3], captureArmedAtMillis = fields[4], observationId = fields[5])
             selected[key] = ref
         }

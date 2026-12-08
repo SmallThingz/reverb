@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
 import android.app.NotificationManager
 import android.content.Context
 import android.view.View
@@ -78,7 +82,7 @@ class NativeLibraryTrimSaveOwnershipTest : InlineLibraryPlaybackFixture() {
         assertEquals(a, editor.row)
         assertTrue(editor.view.isAttachedToWindow && editor.view.isShown)
         assertEquals("Library window at provider completion", View.VISIBLE, editor.view.windowVisibility)
-        val slot = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+        val slot = ReflectionHelpers.getField<NativeInlineTrimSave<RecordingEntity>>(library, "trimSave")
         val receiver = requireNotNull(slot.active)
         // Observe admission synchronously. The real fallback posts on a separate IO scope.
         val fileReady = ReflectionHelpers.getField<(RecordingEntity) -> Unit>(receiver, "onDetachedSuccess")

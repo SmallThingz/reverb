@@ -307,7 +307,7 @@ class NativeTransactionFixtureIsolationTest {
 
     private fun wav(): ByteArray {
         val pcm = ByteArray(1_600) { (it * 17).toByte() }
-        return buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        return PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm
     }
 
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()

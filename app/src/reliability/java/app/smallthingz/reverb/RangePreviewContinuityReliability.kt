@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.throwAfterClosePreservingPrimary
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import android.app.Application
@@ -1393,7 +1395,7 @@ private fun qualifyNativeShuttlePcm(result: JSONObject) {
                     .put("source_step_bits", java.lang.Long.toHexString(step.toRawBits()))
                     .put("input_sha256", sha(input)).put("passed", false)
                 cases.put(row)
-                val actual = checkNotNull(ShuttlePcmNative.filter(input, first, frames, channels, reverse,
+                val actual = checkNotNull(ShuttlePcmBinding.worker.filter(input, first, frames, channels, reverse,
                     outputs, sampleFrames, step)) { "Native FIR unavailable for $row" }
                 val expected = reference.copyOf(sampleFrames * channels)
                 check(actual.size == expected.size) { "Native FIR output size: $row" }
@@ -1412,7 +1414,7 @@ private fun qualifyNativeShuttlePcm(result: JSONObject) {
     var linearGates = 0
     for (channels in 1..2) for (reverse in listOf(false, true)) {
         val input = ByteArray(31 * channels * 2) { (it * 73).toByte() }
-        check(ShuttlePcmNative.filter(input, 0, 31, channels, reverse, 31, 31, 1.0) == null) {
+        check(ShuttlePcmBinding.worker.filter(input, 0, 31, channels, reverse, 31, 31, 1.0) == null) {
             "Unit-step shuttle must retain the Kotlin linear path"
         }
         linearGates++

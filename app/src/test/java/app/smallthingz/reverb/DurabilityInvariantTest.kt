@@ -1021,7 +1021,7 @@ class DurabilityInvariantTest {
     @Test
     fun stagingWavRecovery_requiresExactCompleteContainerBytes() {
         val payload = ByteArray(8_820) { index -> ((index * 17 + 3) and 0xff).toByte() }
-        val header = buildWavHeaderBytes(44_100, 1, PcmSampleFormat.PCM_16, payload.size.toLong())
+        val header = PcmSampleFormat.PCM_16.wavEncoding.header(44_100, 1, payload.size.toLong())
         val complete = header + payload
 
         val observation = requireNotNull(readRecoverableStagingWav(ByteArrayInputStream(complete)))
@@ -1031,7 +1031,7 @@ class DurabilityInvariantTest {
         assertEquals(0L, readRecoverableStagingWavDurationMillis(ByteArrayInputStream(complete.copyOf(complete.size - 1))))
         assertEquals(0L, readRecoverableStagingWavDurationMillis(ByteArrayInputStream(complete + byteArrayOf(0))))
 
-        val placeholder = buildWavHeaderBytes(44_100, 1, PcmSampleFormat.PCM_16, 0L) + payload
+        val placeholder = PcmSampleFormat.PCM_16.wavEncoding.header(44_100, 1, 0L) + payload
         assertEquals(0L, readRecoverableStagingWavDurationMillis(ByteArrayInputStream(placeholder)))
 
         val unsupportedFormat = complete.clone().also { it[20] = 2 }
@@ -1042,10 +1042,9 @@ class DurabilityInvariantTest {
         assertEquals(0L, readRecoverableStagingWavDurationMillis(ByteArrayInputStream(inconsistentBlockAlign)))
 
         val partialFramePayload = payload + byteArrayOf(1)
-        val partialFrame = buildWavHeaderBytes(
+        val partialFrame = PcmSampleFormat.PCM_16.wavEncoding.header(
             44_100,
             1,
-            PcmSampleFormat.PCM_16,
             partialFramePayload.size.toLong(),
         ) + partialFramePayload + byteArrayOf(0)
         assertEquals(0L, readRecoverableStagingWavDurationMillis(ByteArrayInputStream(partialFrame)))
@@ -1054,7 +1053,7 @@ class DurabilityInvariantTest {
     @Test
     fun wavOutputVerification_returnsWholeDigestAndRejectsChangedOrExtraBytes() {
         val payload = ByteArray(8_820) { index -> ((index * 31 + 5) and 0xff).toByte() }
-        val header = buildWavHeaderBytes(44_100, 1, PcmSampleFormat.PCM_16, payload.size.toLong())
+        val header = PcmSampleFormat.PCM_16.wavEncoding.header(44_100, 1, payload.size.toLong())
         val complete = header + payload
         val payloadDigest = sha256(ByteArrayInputStream(payload))
         val expectedFull = sha256(ByteArrayInputStream(complete))
@@ -2722,7 +2721,7 @@ class DurabilityInvariantTest {
     @Test
     fun wavHeaderBuilder_emitsExactPcmAndFloatContainerMetadata() {
         val pcmDataBytes = 192_000L
-        val pcm = buildWavHeaderBytes(48_000, 2, PcmSampleFormat.PCM_16, pcmDataBytes)
+        val pcm = PcmSampleFormat.PCM_16.wavEncoding.header(48_000, 2, pcmDataBytes)
         assertEquals(44, pcm.size)
         assertArrayEquals("RIFF".toByteArray(), pcm.copyOfRange(0, 4))
         assertArrayEquals("WAVE".toByteArray(), pcm.copyOfRange(8, 12))
@@ -2735,7 +2734,7 @@ class DurabilityInvariantTest {
         assertEquals(pcmDataBytes.toInt(), pcmBuffer.getInt(40))
 
         val floatDataBytes = 192_001L
-        val floatHeader = buildWavHeaderBytes(48_000, 1, PcmSampleFormat.PCM_FLOAT, floatDataBytes)
+        val floatHeader = PcmSampleFormat.PCM_FLOAT.wavEncoding.header(48_000, 1, floatDataBytes)
         assertEquals(58, floatHeader.size)
         assertArrayEquals("fact".toByteArray(), floatHeader.copyOfRange(38, 42))
         assertArrayEquals("data".toByteArray(), floatHeader.copyOfRange(50, 54))

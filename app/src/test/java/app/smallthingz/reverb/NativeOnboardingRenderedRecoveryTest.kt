@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.Manifest
 import android.app.Application
@@ -96,6 +101,7 @@ class NativeOnboardingRenderedRecoveryTest {
             f.awaitError("onboarding controlled read")
             f.await("hydration retries the durable read") { retriedRead.entered.count == 0L }
             val retrySpinner = f.assertLoading("retry", retriedRead)
+            assertSame(initialSpinner, retrySpinner)
             assertFalse(f.shown())
             retriedRead.release()
             f.awaitPage(0)
@@ -311,7 +317,7 @@ class NativeOnboardingRenderedRecoveryTest {
         lateinit var screen: NativeOnboardingScreen
         lateinit var content: FrameLayout
         private lateinit var window: NativeReverbWindow
-        private lateinit var mounted: NativeScreen
+        private lateinit var mounted: NativeScreen<NativePage>
         private lateinit var blob: NativeBlobBinding
         private var route = "onboarding"
         private var closed = false

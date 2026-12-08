@@ -1,40 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionAnchor
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangePreviewClock
+import app.smallthingz.nativecomponents.reverb.NativeHomeFineSeek
 import android.os.SystemClock
-import kotlin.math.roundToInt
-
-/** Maps the transport's seconds to the same bounded integer axis used by the Home waveform. */
-internal class NativeHomeRangePreviewClock(
-    private val duration: Double, private val from: Double, private val end: Double,
-    private val identity: Any,
-) {
-    private val ticks = (duration * 1_000).roundToInt().coerceAtLeast(1)
-    private val realtimeAxis = duration * 1_000 <= Int.MAX_VALUE.toDouble()
-    private fun coordinate(seconds: Double) = (seconds / duration * ticks).roundToInt()
-    private val first = coordinate(from)
-    private val last = coordinate(end)
-    private var latest: PreviewPlaybackSample? = null
-
-    fun sample(value: PreviewPlaybackSample, epoch: Long): PlaybackPositionAnchor {
-        latest = value
-        val position = coordinate(value.positionSeconds.coerceIn(from, end))
-        val queued = coordinate(value.queuedUntilSeconds.coerceIn(from, end)).coerceAtLeast(position)
-        return PlaybackPositionAnchor(position, value.sampledAtElapsedRealtimeMillis, realtimeAxis,
-            queued, epoch, identity, first)
-    }
-
-    fun paused(now: Long, epoch: Long): PlaybackPositionAnchor? {
-        val sample = latest ?: return null
-        val position = sample.positionSeconds.coerceIn(from, end)
-        val queued = sample.queuedUntilSeconds.coerceIn(position, end)
-        val at = sample.sampledAtElapsedRealtimeMillis
-        val elapsedSeconds = if (at >= 0 && now >= at) (now - at) / 1_000.0 else 0.0
-        val stopped = coordinate(minOf(position + elapsedSeconds, queued))
-        return PlaybackPositionAnchor(stopped, now, false, coordinate(queued), epoch, identity, first)
-    }
-
-    fun finished(now: Long, epoch: Long) = PlaybackPositionAnchor(last, now, false, last, epoch, identity, first)
-}
 
 /** Playback borrows the draft snapshot. Only transport clock samples advance the waveform cursor. */
 internal class NativeHomeRangePreview(
@@ -43,7 +12,7 @@ internal class NativeHomeRangePreview(
     private val changed: () -> Unit,
     private val failed: (Throwable?) -> Unit,
     releaseFailed: (Throwable) -> Unit,
-) : AutoCloseable {
+) : AutoCloseable, NativeHomeFineSeek.Preview {
     // The controller filters by transport generation before dispatching on main. Home's
     // gesture can end after the worker posts its failure but before main receives it.
     private var shuttleOwned = false
@@ -61,10 +30,10 @@ internal class NativeHomeRangePreview(
     private var anchor: PlaybackPositionAnchor? = null
     private var clock: NativeHomeRangePreviewClock? = null
     private var closed = false
-    var playing = false
+    override var playing = false
         private set
 
-    fun toggle(start: Double, end: Double, endBoundary: Boolean) {
+    override fun toggle(start: Double, end: Double, endBoundary: Boolean) {
         if (closed) return
         if (playing) {
             pause()
@@ -82,7 +51,8 @@ internal class NativeHomeRangePreview(
         val accepted = player.play(snapshot, from, end,
             onStarted = {},
             onClockSample = { sample ->
-                if (epoch == token) show(session.sample(sample, token))
+                if (epoch == token) show(session.sample(
+                    sample.positionSeconds, sample.sampledAtElapsedRealtimeMillis, sample.queuedUntilSeconds, token))
             },
             onFinished = {
                 if (epoch == token) {
@@ -124,22 +94,22 @@ internal class NativeHomeRangePreview(
         changed()
     }
 
-    fun resetCursor() {
+    override fun resetCursor() {
         pause()
         if (anchor != null) show(null)
     }
 
-    fun startShuttle(position: Double, rate: Float, start: Double, end: Double) {
+    override fun startShuttle(position: Double, rate: Float, start: Double, end: Double) {
         if (closed) return
         shuttleOwned = true
         player.startShuttle(snapshot, position, rate, start, end)
     }
 
-    fun updateShuttle(position: Double, rate: Float, start: Double, end: Double) {
+    override fun updateShuttle(position: Double, rate: Float, start: Double, end: Double) {
         if (shuttleOwned) player.updateShuttle(position, rate, start, end)
     }
 
-    fun stopShuttle() {
+    override fun stopShuttle() {
         if (!shuttleOwned) return
         shuttleOwned = false
         player.stopShuttle()

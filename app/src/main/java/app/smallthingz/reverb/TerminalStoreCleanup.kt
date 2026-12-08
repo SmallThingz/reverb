@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+
 /**
  * A terminal cleanup owns its failures independently of the retiring Service/UI binding.
  * Attempt every stage before reporting once; cleanup failures cannot replace the first cause.
@@ -11,19 +13,9 @@ internal fun runTerminalStoreCleanup(
     closeOneShotStore: () -> Unit = {},
     onFailure: (Throwable) -> Unit,
 ) {
-    var failure: Throwable? = null
-    fun attempt(action: () -> Unit) {
-        try {
-            action()
-        } catch (error: Throwable) {
-            val primary = failure
-            if (primary == null) failure = error
-            else if (primary !== error) primary.addSuppressed(error)
-        }
-    }
-    attempt(seal)
-    attempt(releaseInput)
-    attempt(closeLoopingStore)
-    attempt(closeOneShotStore)
+    var failure = closePreservingPrimaryFailure(null, seal)
+    failure = closePreservingPrimaryFailure(failure, releaseInput)
+    failure = closePreservingPrimaryFailure(failure, closeLoopingStore)
+    failure = closePreservingPrimaryFailure(failure, closeOneShotStore)
     failure?.let(onFailure)
 }

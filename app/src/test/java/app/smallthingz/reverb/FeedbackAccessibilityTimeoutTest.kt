@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackEvent
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.acknowledgeFeedbackEvent
+import app.smallthingz.nativecomponents.reverb.deliverFeedbackEvent
+
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout.Policy as FeedbackTimeoutPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart

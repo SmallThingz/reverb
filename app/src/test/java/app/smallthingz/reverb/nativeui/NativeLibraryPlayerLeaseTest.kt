@@ -9,7 +9,7 @@ import android.view.ViewGroup
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
 import app.smallthingz.reverb.InlineTrimWriterShadow
-import app.smallthingz.reverb.NativeInlineTrimSave
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
 import app.smallthingz.reverb.NativeLibraryDetail
 import app.smallthingz.reverb.NativeLibraryRange
 import app.smallthingz.reverb.RecordingEntity
@@ -62,7 +62,7 @@ class NativeLibraryPlayerLeaseTest : InlineLibraryPlaybackFixture() {
             InlineRecordingPreviewShadow.preparations.single().ready(range.duration)
             action("save")
             val accepted = checkNotNull(InlineTrimWriterShadow.held)
-            val trim = ReflectionHelpers.getField<NativeInlineTrimSave>(library, "trimSave")
+            val trim = ReflectionHelpers.getField<NativeInlineTrimSave<RecordingEntity>>(library, "trimSave")
             val receiver = checkNotNull(trim.active)
             val queued = checkNotNull(pending())
             (range.view.parent as ViewGroup).removeView(range.view)

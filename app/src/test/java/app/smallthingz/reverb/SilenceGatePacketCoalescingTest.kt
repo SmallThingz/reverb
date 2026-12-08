@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer

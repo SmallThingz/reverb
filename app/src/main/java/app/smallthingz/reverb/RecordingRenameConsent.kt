@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove.NoReplaceMoveNameTooLong
 import android.content.IntentSender
 import androidx.lifecycle.ViewModel
 import java.util.Collections
@@ -58,6 +59,13 @@ internal class RecordingRenameDefiniteFailure(
     cause: Throwable,
     val expectedConsentRejection: RecordingRenameConsentRejection? = null,
 ) : IOException(message, cause)
+
+/** Only the initial rename move owns this unchanged-source rejection, never rollback or copy. */
+internal inline fun <T> attemptRecordingRenameMove(move: () -> T): T = try {
+    move()
+} catch (failure: NoReplaceMoveNameTooLong) {
+    throw RecordingRenameDefiniteFailure("Recording name is too long for this filesystem", failure)
+}
 
 internal enum class RecordingRenameConsentRejection { DENIED, HOST_RETIRED }
 

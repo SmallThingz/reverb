@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
 import android.content.Context
 import android.os.CancellationSignal
 import androidx.core.net.toUri
@@ -62,36 +63,4 @@ internal inline fun handleInlinePlaybackError(
     if (!ownsPlaybackResources) return
     releaseResources()
     if (shouldReportFailure) reportFailure()
-}
-
-// MediaPlayer seeks are asynchronous. Serialize them so an older completion cannot
-// start playback or expose its stale position to the trim-end monitor.
-internal class InlinePlaybackSeekQueue {
-    var pending: Boolean = false
-        private set
-    var resume: Boolean = false
-    private var queuedPosition: Int? = null
-
-    fun request(position: Int, resumePlayback: Boolean): Int? {
-        resume = resumePlayback
-        if (pending) {
-            queuedPosition = position
-            return null
-        }
-        pending = true
-        return position
-    }
-
-    fun completed(): Int? {
-        val next = queuedPosition
-        queuedPosition = null
-        if (next == null) pending = false
-        return next
-    }
-
-    fun cancel() {
-        pending = false
-        queuedPosition = null
-        resume = false
-    }
 }

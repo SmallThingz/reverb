@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SaveUiCallbackGate
+import app.smallthingz.reverb.CaptureSaveStatus.Saved
 import smallthingz.ui.reverb.home.ReverbCaptureSaveStatus
 import smallthingz.ui.reverb.home.ReverbCaptureSaveStatusView
 import smallthingz.ui.components.NativeModalWindowRuntime
@@ -248,7 +250,7 @@ private fun verifyMaterialHomePending(
     var saving = true
     var status: CaptureSaveStatus? = CaptureSaveStatus.Saving(false)
     var error: String? = null
-    lateinit var gate: SaveUiCallbackGate
+    lateinit var gate: SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>
     var failure: Throwable? = null
     try {
         nativeParityOnMain(instrumentation) {
@@ -273,10 +275,11 @@ private fun verifyMaterialHomePending(
             val view = ReverbCaptureSaveStatusView(host, environment, buttons, runtime.scope) {}
             card = view
             host.fixtureRoot.addView(view, FrameLayout.LayoutParams(-1, -2))
-            gate = SaveUiCallbackGate(
+            gate = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
                 setSaving = { saving = it },
                 onStatus = { status = it; render(it) },
                 onError = { error = it }, onSaved = {},
+                savedStatus = ::Saved,
             )
             render(status)
             check(view.visibility == View.VISIBLE) { "Saving cue was deferred" }
@@ -315,8 +318,8 @@ private fun verifyMaterialHomePending(
             saving = true
             status = CaptureSaveStatus.Saving(false)
             render(status)
-            val failure = SaveUiCallbackGate({ saving = it }, { status = it; render(it) },
-                { error = it }, { throw AssertionError("Failure reported saved") })
+            val failure = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>({ saving = it }, { status = it; render(it) },
+                { error = it }, { throw AssertionError("Failure reported saved") }, savedStatus = ::Saved)
             check(failure.failed("Synthetic admission failure"))
             check(!saving && status == null && error == "Synthetic admission failure")
         }

@@ -150,7 +150,7 @@ class ShuttleUnityPlaybackTest {
         }
         return File.createTempFile("shuttle-unity", ".wav").apply {
             outputStream().use { output ->
-                output.write(buildWavHeaderBytes(sourceRate, 2, format, data.size.toLong()))
+                output.write(format.wavEncoding.header(sourceRate, 2, data.size.toLong()))
                 output.write(data)
             }
         }

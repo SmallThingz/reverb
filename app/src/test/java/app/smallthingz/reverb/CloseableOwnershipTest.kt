@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.closeRejectedOwnerOrThrow
+import app.smallthingz.nativecomponents.reverb.configureOwnedResourceOrRelease
+import app.smallthingz.nativecomponents.reverb.openChildOrCloseOwner
+import app.smallthingz.nativecomponents.reverb.throwAfterClosePreservingPrimary
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import java.io.Closeable
 import java.io.IOException
 import org.junit.Assert.assertEquals

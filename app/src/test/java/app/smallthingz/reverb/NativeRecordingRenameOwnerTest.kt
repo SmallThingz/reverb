@@ -10,6 +10,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
+import org.robolectric.util.ReflectionHelpers
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -32,18 +33,18 @@ class NativeRecordingRenameOwnerTest {
         f.enrich("provider-enriched.wav", "PCM 24")
         assertEquals(draft, f.field())
 
-        f.edit("")
+        f.edit("bad/name")
         f.submit()
         val invalid = f.field()
-        assertEquals("", invalid.value)
-        assertEquals(f.invalidName, invalid.validationError)
+        assertEquals("bad/name", invalid.value)
+        assertEquals(f.illegalName, invalid.validationError)
         f.enrich("later-enrichment.wav", "PCM 24")
         assertEquals(invalid, f.field())
         f.assertValidation()
     }
 
     @Test fun revokedPresentationCannotEditOrSubmitAndReadmissionRetainsDraft() = Fixture().use { f ->
-        f.edit("")
+        f.edit("bad/name")
         val draft = f.field()
         f.admitted = false
         f.submit()
@@ -58,7 +59,7 @@ class NativeRecordingRenameOwnerTest {
     }
 
     @Test fun inactiveAndPausedOwnersRejectNewInputWithoutDiscardingTheirDraft() = Fixture().use { f ->
-        f.edit("")
+        f.edit("bad/name")
         val draft = f.field()
         f.screen.stop()
         f.edit("inactive")
@@ -81,7 +82,7 @@ class NativeRecordingRenameOwnerTest {
 
     private class Fixture(verified: Boolean = true) : AutoCloseable {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible().windowFocusChanged(true)
-        val invalidName = activity.get().getString(R.string.rename_recording_invalid)
+        val illegalName = activity.get().getString(R.string.rename_recording_illegal_chars)
         var admitted = true
         var mutations = 0
         private var scans = 0
@@ -131,13 +132,15 @@ class NativeRecordingRenameOwnerTest {
                 recording.storageType, recording.fileIdentity)) { error("Playback bypassed the rename editor") }
             idle()
             assertTrue(scans > before)
-            assertTrue(screen.page().items.any { it.id.endsWith(".name") && it.label == name })
+            val selected = ReflectionHelpers.getField<Any>(screen, "selected")
+            assertEquals(fieldId.removeSuffix(".name-edit"), ReflectionHelpers.getField<String>(selected, "key"))
+            assertEquals(recording, ReflectionHelpers.getField<RecordingEntity>(selected, "recording"))
         }
 
         fun assertValidation() {
             val page = screen.page()
-            assertEquals(invalidName, page.items.single { it.id == fieldId }.validationError)
-            assertEquals(invalidName, page.items.single { it.id.endsWith(".name-error") }.label)
+            assertEquals(illegalName, page.items.single { it.id == fieldId }.validationError)
+            assertEquals(illegalName, page.items.single { it.id.endsWith(".name-error") }.label)
             assertTrue(page.items.single { it.id == saveId }.enabled)
             assertEquals(0, mutations)
         }

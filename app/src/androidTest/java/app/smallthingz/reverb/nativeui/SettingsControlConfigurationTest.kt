@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownSlots
 import android.content.res.Configuration
 import android.view.View
 import android.view.ViewGroup
@@ -44,7 +45,7 @@ class SettingsControlConfigurationTest {
                 configure(Configuration(original).apply { setLocale(Locale.FRENCH); fontScale = 1.8f })
                 assertNotEquals(before, caption(rows.getValue("channels")).text.toString())
                 assertNotEquals(englishOpen, activity.getString(R.string.open_options))
-                val reference = NativeSettingsDropdownSlots { _, _ -> fail("Unexpected reference click") }
+                val reference = NativeSettingsDropdownSlots(R.string.open_options, R.string.native_dropdown_previous_option, R.string.native_dropdown_next_option) { _, _ -> fail("Unexpected reference click") }
                 try {
                     val layer = FrameLayout(activity)
                     for ((name, res) in labels) {

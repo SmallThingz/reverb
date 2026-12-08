@@ -19,7 +19,10 @@ RANGE_MOUNT_SIG = '(Landroid/widget/FrameLayout;Ljava/lang/String;IIII)V'
 HOME_RANGE = 'Lapp/smallthingz/nativecomponents/reverb/HomeRangeMath;'
 HOME_LOADER = 'Lapp/smallthingz/nativecomponents/reverb/ReverbNativeLibraries;'
 HOME_CALLER = 'Lfixture/HomeRangeCaller;'
+BOUNDS_LEAF = HOME_RANGE[:-1] + '$DurationBounds;'
+MAX_SIG = '(DFFZD)D'
 HOME_ABI = {
+    'restoreRememberedRange': '(FJJ)J',
     'rangeSnapshotStartSeconds': '(DFF)D', 'rangeSnapshotEndSeconds': '(DFF)D',
     'snapshotLength': '(DFF)D', 'homeRangeEndpointsValid': '(DDD)Z',
     'limits': '(DZ[D)V', 'moved': '(DZDDD[D)V', 'resizedEndpoint': '(DFFZDD)D',
@@ -28,9 +31,11 @@ HOME_CALLER_JAVA = '''package fixture;
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath;
 class HomeRangeCaller {
     static void exercise(double d, float start, float end, boolean editingEnd, double requested, double[] out) {
+        HomeRangeMath.restoreRememberedRange((float)d, 1000L, 0L);
         HomeRangeMath.rangeSnapshotStartSeconds(d, start, end);
         HomeRangeMath.rangeSnapshotEndSeconds(d, start, end);
         HomeRangeMath.snapshotLength(d, start, end);
+        new HomeRangeMath.DurationBounds(d, start, end, editingEnd, requested).resizedEndpoint(requested);
         HomeRangeMath.homeRangeEndpointsValid(d, start, end);
         HomeRangeMath.limits(d, editingEnd, out);
         double lower = out[0], upper = out[1];
@@ -78,7 +83,7 @@ def callback(owner, name):
 def managed(owner):
     return ''.join(method(name, sig, 'PRIVATE' if owner == gate.WINDOW and name == 'incidentDetailHeights' else 'PUBLIC STATIC' if
                    (owner in gate.STATIC_OWNERS and name != '<init>') or name == 'applyRadioState'
-                   else 'PUBLIC ABSTRACT' if owner == gate.BINDER else 'PUBLIC') for name, sig in gate.CURRENT_MANAGED.get(owner, {}).items())
+                   else 'PUBLIC ABSTRACT' if owner in (gate.BINDER, gate.TRIM_METRICS) else 'PUBLIC') for name, sig in gate.CURRENT_MANAGED.get(owner, {}).items())
 
 
 def projection_fixture(owner):
@@ -146,9 +151,23 @@ def other_classes():
     blocks = [dex_class(gate.REFRESH_VIEWPORT), wheel_fixture(), wheel_replay_fixture()]
     blocks.extend(dex_class(leaf, refresh_fixture(leaf), gate.VIEW) for leaf in REFRESH_LEAVES)
     load_core = '000000: 7100 0000 0000 |0000: invoke-static {}, ' + HOME_LOADER + '.loadCore:()V\n'
+    blocks.append(dex_class('Lfixture/LibraryPaint;', call(gate.MIGRATED[gate.RANGE], 'prepareBody', '(JII[F)I').replace('invoke-direct', 'invoke-virtual/range')
+            + call(gate.MIGRATED[gate.RANGE], 'homeProgress', '(J[FI[FIZ)V').replace('invoke-direct', 'invoke-virtual/range')
+            + call(gate.MIGRATED[gate.RANGE], 'homeMotion', '(JFFFF)V')
+                            .replace('invoke-direct', 'invoke-virtual/range')))
+    blocks.append(dex_class(gate.SUPPLIER + 'SelectionSampleFixture;', call(gate.SELECTION_COLORS, 'sample', '([I)V')
+                            .replace('invoke-direct', 'invoke-static')))
+    blocks.append(dex_class('Lfixture/TileMeasureCaller;', call(gate.QUICK_LAYOUT, 'measure', gate.CURRENT_EXPORTS[gate.QUICK_LAYOUT]['measure'])
+                            .replace('invoke-direct', 'invoke-static/range')))
+    blocks.append(dex_class('Lfixture/GlyphCaller;', call(gate.LIBRARY_TOOLBAR, 'alignContour128', '([F[FZ)V')
+                            .replace('invoke-direct', 'invoke-static')))
+    blocks.append(dex_class('Lfixture/SilenceCaller;', call(gate.VIS_FFT, gate.SILENCE_FFT, gate.SILENCE_FFT_SIG)
+                            .replace('invoke-direct', 'invoke-static')))
     blocks.extend((
         dex_class(HOME_RANGE, ''.join(method(n, s, 'PUBLIC STATIC NATIVE') for n, s in HOME_ABI.items())
-                  + callback(HOME_RANGE, '<clinit>') + load_core),
+                  + method('durationMaximum', MAX_SIG, 'STATIC NATIVE') + callback(HOME_RANGE, '<clinit>') + load_core),
+        dex_class('Lapp/smallthingz/nativecomponents/reverb/FixtureBoundsCaller;',
+                  call(HOME_RANGE, 'durationMaximum', MAX_SIG).replace('invoke-direct', 'invoke-static/range')),
         dex_class('Lfixture/RevealCaller;',
                   call(gate.DETAIL_REVEAL, 'library', '(IIIIZZIIII)I').replace('invoke-direct', 'invoke-static/range') +
                   call(gate.DETAIL_REVEAL, 'creation', '(IIII)I').replace('invoke-direct', 'invoke-static')),
@@ -184,6 +203,8 @@ def other_classes():
                   for name, sig in (('shape', '(FZZF[F[F)V'), ('baseRadius', '(FZZF)F')))))
     native = gate.MIGRATED[gate.SWITCH]
     feedback = gate.MIGRATED[gate.ABOUT]
+    blocks.append(dex_class('Lfixture/AboutCaller;', call(feedback, gate.ABOUT_CREATE, gate.ABOUT_CREATE_SIG)
+                            .replace('invoke-direct', 'invoke-static/range')))
     blocks.append(dex_class('Lfixture/Footer;', ''.join(call(feedback, m, gate.CURRENT_EXPORTS[feedback][m])
                   .replace('invoke-direct', 'invoke-static/range') for m in ('addAction', 'layoutActions'))))
     blocks.append(dex_class('Lfixture/SwitchLeaf;', ''.join(call(native, m, gate.CURRENT_EXPORTS[native][m])
@@ -194,11 +215,17 @@ def other_classes():
     for owner in (gate.CURRENT_EXPORTS.keys() | gate.CURRENT_MANAGED.keys()) - {gate.WINDOW, gate.SETTINGS_DIAL, HOME_RANGE, *gate.BRIDGES}:
         natives = ''.join(method(name, sig, 'PRIVATE STATIC NATIVE' if (owner, name) in gate.PRIVATE_NATIVES and gate.supplier_static(owner, name) else
                                  'PRIVATE NATIVE' if (owner, name) in gate.PRIVATE_NATIVES else
+                                 'STATIC NATIVE' if owner == gate.SELECTION_COLORS else
                                  'PUBLIC STATIC NATIVE' if gate.supplier_static(owner, name) else
                                  'PUBLIC NATIVE' if owner in gate.SUPPLIER_OWNERS else
                                  'PUBLIC FINAL NATIVE' if owner in gate.CONTROL_SOURCES else
                                  'STATIC NATIVE' if owner in gate.STATIC_OWNERS else 'PRIVATE NATIVE')
                           for name, sig in gate.CURRENT_EXPORTS.get(owner, {}).items())
+        if owner == gate.ABOUT_ROUTE:
+            natives += method('repositoryPalette', gate.ABOUT_PALETTE, 'PRIVATE')
+        if owner == gate.HOME_BODY:
+            natives += ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-static/range')
+                               for name, sig in gate.HOME_BODY_ABI.items())
         if owner == gate.WHEEL_BRIDGE:
             natives += refresh_method(owner, 'access$000', gate.WHEEL_PROJECT, 'STATIC SYNTHETIC', [
                 ('static/range', owner, 'project', gate.WHEEL_PROJECT)])
@@ -246,7 +273,7 @@ def other_classes():
                       '000004: 7110 0000 0000 |0002: invoke-static {v0}, Ljava/lang/System;.loadLibrary:(Ljava/lang/String;)V\n'
                       '00000a: 7120 0000 0000 |0005: invoke-static {v0, v1}, ' + owner + '.colorNative:(ZI)I\n')
         blocks.append(dex_class(owner, interface + natives + ('' if owner == gate.WHEEL_BRIDGE else managed(owner)) + loader, parent))
-    for owner, caller in ((gate.FINE_SEEK, 'NativeFineSeekPuck'), (gate.CLEARANCE_DIAL, 'FixtureClearanceCaller'),
+    for owner, caller in ((gate.FINE_SEEK, 'FixtureFineSeekCaller'), (gate.CLEARANCE_DIAL, 'FixtureClearanceCaller'),
                           (gate.COMPRESSION_SLIDER, 'NativeCompressionSlider')):
         owner = gate.MIGRATED[owner]
         calls = ''.join(call(owner, name, sig).replace('invoke-direct', 'invoke-static')
@@ -440,14 +467,16 @@ class DexBoundaryTest(unittest.TestCase):
     def test_range_view_mount_declaration(self):
         owner = gate.RANGE_VIEW_SLOTS
         good = dict(fixture_blocks(listener()))
-        gate.check_dex((good | {owner: method('mount', RANGE_MOUNT_SIG, 'PUBLIC STATIC')}).items())
+        methods = gate.CURRENT_MANAGED[owner]
+        gate.check_dex(good.items())
         with self.assertRaisesRegex(ValueError, 'RangeViewSlots'):
             gate.check_dex((k, v) for k, v in good.items() if k != owner)
-        for sig, flags in ((RANGE_MOUNT_SIG.replace('IIII', 'III'), 'PUBLIC STATIC'),
-                           *((RANGE_MOUNT_SIG, f) for f in ('PUBLIC', 'STATIC', 'PRIVATE STATIC',
-                                                           'PUBLIC STATIC NATIVE'))):
-            with self.subTest(sig=sig, flags=flags), self.assertRaisesRegex(ValueError, 'mount'):
-                gate.check_dex((good | {owner: method('mount', sig, flags)}).items())
+        for name, sig in methods.items():
+            others = ''.join(method(n, s, 'PUBLIC STATIC') for n, s in methods.items() if n != name)
+            for wrong in ('', method(name, sig.replace('IIII', 'III'), 'PUBLIC STATIC'),
+                          *(method(name, sig, flag) for flag in ('PUBLIC', 'STATIC', 'PRIVATE STATIC', 'PUBLIC STATIC NATIVE'))):
+                with self.subTest(name=name, method=wrong), self.assertRaisesRegex(ValueError, name):
+                    gate.check_dex((good | {owner: others + wrong}).items())
 
     def test_range_view_mount_secondary_calls_and_legacy_owner(self):
         old, new = gate.LEGACY_RANGE_SLOTS, gate.RANGE_VIEW_SLOTS
@@ -474,6 +503,7 @@ class DexBoundaryTest(unittest.TestCase):
         for name, sig in HOME_ABI.items():
             # In particular [D is not [F, and resize takes two floats followed by ZDD.
             wrong_sig = (sig.replace('[D', '[F') if '[D' in sig else
+                         '(FDJ)J' if name == 'restoreRememberedRange' else
                          '(DFFZFD)D' if name == 'resizedEndpoint' else sig.replace('D', 'F', 1))
             decl = method(name, sig, 'PUBLIC STATIC NATIVE')
             self.assertIn(decl, bridge)
@@ -484,6 +514,27 @@ class DexBoundaryTest(unittest.TestCase):
         stale = method('homeRangeMinimumSeconds', '(D)F', 'PUBLIC STATIC NATIVE')
         with self.assertRaisesRegex(ValueError, 'unexpected native methods.*homeRangeMinimumSeconds'):
             gate.check_dex((good | {HOME_RANGE: bridge + stale}).items())
+
+    def test_bounds_maximum_dex(self):
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        decl = method('durationMaximum', MAX_SIG, 'STATIC NATIVE')
+        for flags in ('PUBLIC STATIC NATIVE', 'PRIVATE STATIC NATIVE', 'PROTECTED STATIC NATIVE', 'NATIVE', 'STATIC'):
+            candidate = good | {HOME_RANGE: good[HOME_RANGE].replace(decl, method('durationMaximum', MAX_SIG, flags))}
+            if flags == 'PUBLIC STATIC NATIVE':  # Optimizer access widening.
+                gate.check_dex(candidate.items())
+            else:
+                with self.assertRaisesRegex(ValueError, 'durationMaximum'):
+                    gate.check_dex(candidate.items())
+        caller = 'Lapp/smallthingz/nativecomponents/reverb/FixtureBoundsCaller;'
+        outside = good | {'Lother/MaximumCaller;': good[caller]}
+        with self.assertRaisesRegex(ValueError, 'durationMaximum'):
+            gate.check_dex(outside.items())
+        gate.check_dex((outside | {HOME_RANGE: good[HOME_RANGE].replace(decl, method('durationMaximum', MAX_SIG, 'PUBLIC STATIC NATIVE'))}).items())
+        for name, message in (('access$000', 'unexpected HomeRangeMath invocation'), ('', 'missing control invocation')):
+            code = good[caller].replace('.durationMaximum:', '.' + name + ':') if name else ''
+            with self.assertRaisesRegex(ValueError, message):
+                gate.check_dex((good | {caller: code}).items())
 
     def test_home_range_requires_each_call(self):
         good = dict(fixture_blocks(listener()))
@@ -561,6 +612,11 @@ class DexBoundaryTest(unittest.TestCase):
             source = (java / (owner[1:-1] + '.java')).read_text()
             gate.check_supplier_source(source, owner)
             declaration = re.search(r'\b(public|private)\s+(static\s+)?native\s+', source)
+            if owner == gate.SELECTION_COLORS:
+                for replacement in ('private static native', 'public static native', 'protected static native', 'native'):
+                    with self.assertRaises(ValueError):
+                        gate.check_supplier_source(source.replace('static native', replacement), owner)
+                continue
             access = declaration[1] + ' '
             other = 'private ' if access == 'public ' else 'public '
             static = declaration[2] or ''
@@ -637,17 +693,144 @@ class DexBoundaryTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing control invocation.*' + name):
                 gate.check_dex((blocks | {owner: blocks[owner].replace('.' + name + ':', '.notUsed:')}).items())
 
+
+
+    def test_refresh_scale_wake_source(self):
+        path = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / (gate.SUPPLIER[1:] + 'NativeLibraryRefreshViewport.kt')
+        raw = path.read_text()
+        gate.check_refresh_scale_wake_source(raw)
+        for old, new in (
+                ('isAttachedToWindow && isShown && windowVisibility == VISIBLE', 'isAttachedToWindow'),
+                ('if (!canSampleRefresh()) return', 'if (false) return'),
+                ('if (scaleWatch !== this || indicator !== mounted) return', 'if (false) return'),
+                ('scaleWatch = null // A queued callback', '// A queued callback'),
+                ('watchRefreshScale(mounted)', 'Unit /* watchRefreshScale(mounted) */'),
+                ('Settings.Global.ANIMATOR_DURATION_SCALE', 'Settings.Global.TRANSITION_ANIMATION_SCALE'),
+                ('if (visible) VISIBLE else INVISIBLE', 'VISIBLE'),
+                ('super.onVisibilityChanged(changedView, visibility)\n        requestRefreshSample()', 'super.onVisibilityChanged(changedView, visibility)')):
+            self.assertEqual(1, raw.count(old), old)
+            with self.subTest(edge=old), self.assertRaisesRegex(ValueError, 'refresh scale wake'):
+                gate.check_refresh_scale_wake_source(raw.replace(old, new))
+
+    def test_refresh_clock_zero_resume_source(self):
+        path = Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'library_refresh.rs'
+        raw = path.read_text()
+        gate.check_refresh_clock_source(raw)
+        for old, new in (
+                (' || self.play==i64::MAX', ''),
+                ('!was_spinner || scale==0.', '!was_spinner || scale>0.'),
+                ('/f64::from(scale)', '/1.'),
+                ('self.spinner_ms+dt', 'dt'),
+                ('(after.contains(&Leaf::Spinner)&&scale>0.)', '(after.contains(&Leaf::Spinner))')):
+            self.assertEqual(1, raw.count(old), old)
+            with self.subTest(edge=old), self.assertRaisesRegex(ValueError, 'refresh clock zero/resume'):
+                gate.check_refresh_clock_source(raw.replace(old, new))
+
+    def test_uncover_editor_restore_preserves_live_focus(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1]
+        supplier = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        paths = {app / name for name in ('NativeLibraryScreen.kt', 'NativeReverbWindow.kt')}
+        paths |= {supplier / name for name in ('NativeLibraryEditors.kt', 'NativeLibraryViewport.kt', 'MountedEditorSnapshot.kt')}
+        gate.check_library_editor_sources(paths, root)
+        path = app / 'NativeReverbWindow.kt'
+        read = Path.read_text
+        raw = read(path)
+        for old, new in (
+                ('restoreEditors(preserveLiveFocus = true)', 'restoreEditors()'),
+                ('private fun restoreEditors(preserveLiveFocus: Boolean = false)',
+                 'private fun restoreEditors(preserveLiveFocus: Boolean = true)'),
+                ('this.preserveLiveFocus == preserveLiveFocus', 'true'),
+                ('deferredEditorRestore = EditorRestoreOwner(saved, publication, layer, destination, preserveLiveFocus)',
+                 'deferredEditorRestore = EditorRestoreOwner(saved, publication, layer, destination, false)'),
+                ('if (focused && owner.preserveLiveFocus && editor.isFocused) continue',
+                 'if (focused && owner.preserveLiveFocus) continue'),
+                ('if (focused && owner.preserveLiveFocus && editor.isFocused) continue', 'Unit')):
+            self.assertEqual(1, raw.count(old), old)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected library editor'):
+                    gate.check_library_editor_sources(paths, root)
+
+    def test_current_bootstrap_library_independence(self):
+        # Parser regression, not linked ELF or Android loader evidence.
+        def report(exports=(), imports=(), needed=(), soname=None):
+            lines = ["Symbol table '.dynsym'", 'Dynamic section at offset 0']
+            lines += [f'(NEEDED) Shared library: [{lib}]' for lib in needed]
+            if soname:
+                lines += [f'(SONAME) Library soname: [{soname}]']
+            for i, (section, name) in enumerate([('12', x) for x in exports] + [('UND', x) for x in imports], 1):
+                lines += [f'{i}: 0 8 FUNC GLOBAL DEFAULT {section} {name}']
+            return '\n'.join(lines)
+        renderer = report(exports=sorted(gate.SURFACE_C_API))
+        core = report()
+        shim = report(exports=[gate.SURFACE_JNI_PREFIX + x for x in gate.EXPORTED[gate.SURFACE]],
+                      imports=sorted(gate.SURFACE_C_API), needed=[gate.RENDERER_LIB])
+        good = {gate.RENDERER_LIB: renderer, gate.MOVE_LIB: core, gate.SURFACE_LIB: shim}
+        gate.check_surface_linkage('fixture', good)
+        helper, alias = 'libbootstrap-helper.so', 'libbootstrap-alias.so'
+        for owner, dependency, reason in (
+                (gate.RENDERER_LIB, gate.MOVE_LIB, 'renderer bootstrap depends on core'),
+                (gate.MOVE_LIB, gate.RENDERER_LIB, 'core bootstrap depends on renderer'),
+                (gate.MOVE_LIB, gate.SURFACE_LIB, 'core bootstrap depends on renderer')):
+            for through in (None, helper, alias):
+                changed = dict(good)
+                changed[owner] += f'\n(NEEDED) Shared library: [{through or dependency}]'
+                if through:
+                    changed[helper] = report(needed=[dependency], soname=alias)
+                with self.subTest(owner=owner, through=through):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        gate.check_surface_linkage('fixture', changed)
+                    gate.check_surface_linkage('fixture', changed, gate.LINKED_SHIM_CAPTURE)
+        for lib in (gate.RENDERER_LIB, helper):
+            for binding in ('GLOBAL', 'WEAK'):
+                changed = dict(good)
+                changed[lib] = changed.get(lib, report()) + (
+                    f'\n99: 0 0 FUNC {binding} DEFAULT UND reverb_paint_spinner_pose10_v1')
+                with self.subTest(lib=lib, binding=binding), self.assertRaisesRegex(ValueError, 'private painter'):
+                    gate.check_surface_linkage('fixture', changed)
+
+    def test_refresh_painter_source_and_header_dependencies(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        platform = root / gate.SUPPLIER_ROOT
+        gate.check_refresh_painter_sources(root)
+        read = Path.read_text
+        cases = (
+            (platform / 'cpp/spinner_pose_painter.h', 'visibility("hidden")', 'visibility("default")'),
+            (platform / 'cpp/spinner_pose_painter.h', 'pose[10]', 'pose[17]'),
+            (platform / 'cpp/library_refresh.cpp', 'GetFloatArrayRegion(pose,0,17,p)', 'GetFloatArrayRegion(pose,0,10,p)'),
+            (platform / 'cpp/library_refresh.cpp', 'grain,p,color,p);', 'grain,p,color,nullptr);'),
+            (platform / 'cpp/library_refresh.cpp', 'grain,pose,color,nullptr);', 'grain,pose,color,pose);'),
+            (platform / 'cpp/library_refresh.cpp', '!p || e->ExceptionCheck()', '!p'),
+            (root / 'scripts/build_native_core_host.sh', 'cpp/library_refresh.cpp', 'cpp/disconnected.cpp'),
+            (platform / 'reverb-android.cmake',
+             '"${reverb_app_platform}/cpp/library_refresh.cpp"\n    "${reverb_app_platform}/cpp/player_time.cpp"',
+             '"${reverb_app_platform}/cpp/disconnected.cpp"\n    "${reverb_app_platform}/cpp/player_time.cpp"'),
+            (root / 'scripts/native-core.gradle', "'cpp/*.h',", ''),
+            # A matching glob on another task must not satisfy this task's dependency.
+            (root / 'scripts/native-core.gradle', "'cpp/*.h',", "'elsewhere/*.h',"),
+        )
+        for path, old, new in cases:
+            raw = read(path)
+            self.assertEqual(1, raw.count(old), (path, old))
+            changed = raw.replace(old, new)
+            if path.name == 'native-core.gradle':
+                changed += "\ndef decoy = fileTree(platform) { include 'cpp/*.h' }\n"
+            with self.subTest(path=path.name, edge=old), patch.object(
+                    Path, 'read_text', lambda p: changed if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected refresh painter'):
+                    gate.check_refresh_painter_sources(root)
+
     def test_selected_refresh_mount_not_legacy_draw(self):
-        path = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeLibraryRefreshViewport.kt'
+        path = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / (gate.SUPPLIER[1:] + 'NativeLibraryRefreshViewport.kt')
         source = path.read_text()
         gate.check_refresh_source(source)
-        for old, new in (('nativecomponents.reverb.LibraryRefreshMount', 'other.LibraryRefreshMount'),
+        for old, new in (('package app.smallthingz.nativecomponents.reverb', 'package app.smallthingz.reverb'),
                          ('LibraryRefreshMount(this,', '/* LibraryRefreshMount(this, */ Decoy(this,'),
                          ('fun bindRefresh(', 'fun unused('),
                          ('sample(SystemClock.uptimeMillis())', 'Unit /* sample(SystemClock.uptimeMillis()) */'),
                          ('        sample(now)', '        Unit /* sample(now) */'),
                          ('viewTreeObserver.addOnPreDrawListener(sampleFrame)', 'Unit /* addOnPreDrawListener(sampleFrame) */'),
-                         ('indicator?.sample(', '/* indicator?.sample( */ indicator?.unused(')):
+                         ('mounted.sample(', '/* mounted.sample( */ mounted.unused(')):
             with self.subTest(old=old):
                 self.assertIn(old, source)
                 with self.assertRaises(ValueError):
@@ -672,7 +855,7 @@ class DexBoundaryTest(unittest.TestCase):
         for owner, name, sig, opcode in (
                 (gate.RENDERER, 'nativeOpen', gate.WINDOW_METHODS['nativeOpen'], 'static'),
                 (gate.WINDOW, 'nativeClose', '(J)V', 'direct'),
-                (gate.RENDERER, 'nativePresent', gate.CURRENT_METHODS['nativePresent'], 'virtual'),
+                (gate.RENDERER, 'nativePresent', gate.WINDOW_METHODS['nativePresent'], 'virtual'),
                 (gate.MIGRATED[gate.CLEARANCE_DIAL], 'close', '(J)V', 'virtual')):
             body = call(owner, name, sig).replace('invoke-direct', 'invoke-' + opcode)
             with self.subTest(owner=owner, name=name), self.assertRaisesRegex(ValueError, 'incompatible'):
@@ -782,21 +965,6 @@ def switch_core_classpath(directory):
     return path
 
 
-def check_compiled_switch_factory(dump):
-    # Plain javac fixture only: release R8 may inline the factory and its singleton field.
-    owner = 'app/smallthingz/nativecomponents/reverb/SwitchBinding'
-    def instructions(header):
-        body = re.search(header + r'\s*Code:\n((?:[ \t]+\d+:[^\n]+\n)+)', dump)
-        return re.findall(r'^\s*\d+: (\w+).*?(?:// (.*))?$', body[1], re.M) if body else []
-    expected = [('getstatic', 'Field PORT:L' + owner + ';'), ('areturn', '')]
-    init = [('new', 'class ' + owner), ('dup', '')] + [
-        ('getstatic', 'Field app/smallthingz/reverb/R$string.' + name + ':I')
-        for name in ('switch_role', 'state_on', 'state_off')] + [
-        ('invokespecial', 'Method ' + owner + '."<init>":(III)V'), ('putstatic', expected[0][1]), ('return', '')]
-    if instructions(r'SwitchBinding binding\(\);') != expected or instructions(r'static \{\};') != init:
-        raise ValueError('wrong compiled switch factory')
-
-
 def check_unshrunk_switch_edges(classes):
     # Only the pre-R8 fixture has stable private method names. Check the actual producer
     # methods so a call in SupplierCaller or an unrelated helper cannot qualify the leaf.
@@ -808,8 +976,8 @@ def check_unshrunk_switch_edges(classes):
             (port, 'bind', bind, 'static', mark, 'bind', leaf_bind),
             (mark, 'bind', leaf_bind, 'direct', mark, 'update', update),
             (mark, 'update', update, 'static', native, 'bindActive', '([JDIIIZ)V'),
-            (mark, 'doFrame', '(J)V', 'direct', mark, 'sample', '(J)V'),
-            (mark, 'sample', '(J)V', 'static', native, 'advance', '([JJF)V')):
+            (mark, 'doFrame', '(J)V', 'direct', mark, 'sample', '(JF)V'),
+            (mark, 'sample', '(JF)V', 'static', native, 'advance', '([JJF)V')):
         body = gate.method_code(classes.get(owner, ''), owner, method, sig)
         gate.require(re.search(r'\|[0-9a-f]+: invoke-' + opcode + r'(?:/range)? [^\n]+, '
                                + re.escape(target + '.' + name + ':' + desc) + r'(?=\s|$)', body),
@@ -850,6 +1018,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             class NativeMeasuredBlob {native void shape(float s,boolean compact,boolean visuallyEnabled,float a,float[] bins,float[] points);}""",
         'NativeSurfaceMaterial.java': """package org.smallthingz.ui;
             public class NativeSurfaceMaterial {
+                public static final NativeSurfaceMaterial INSTANCE = new NativeSurfaceMaterial();
+                public int defaultError(boolean dark) {return dark ? 0xfff2b8b5 : 0xffb3261e;}
                 static {
                     try {
                         System.loadLibrary("smallthingz_ui_jni");
@@ -914,17 +1084,28 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
 
         # Current builds compile the drawable from the supplier Java source set below.
         # Pure Java ABI fixture, not the production Kotlin dial or bootstrap.
+        src = src.replace('class NativeFineSeekPuck {', 'class FixtureFineSeekCaller {')  # Current ABI fixture only.
         src = src.replace('class NativeSettingsClearanceDial {', 'class FixtureClearanceCaller {')
         sources['ClearanceDialResources.java'] = ('package ' + pkg.rstrip('.') + '; '
-            + 'public final class ClearanceDialResources { public int maximumLabelHeight(android.widget.FrameLayout host,int width,boolean rtl){return width;} }')
+            + 'public final class ClearanceDialResources { public int maximumLabelHeight(android.widget.FrameLayout host,int width,boolean rtl){return width;} public long measureCalibrationRow(android.widget.FrameLayout host,int width,int actionWidth,boolean rtl,boolean onboarding){return 0L;} }')
         src = re.sub(r'^class NativeConfirmation(?:Dialog|Window)\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbSwitchMark\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class ReverbMaterialBinding\b.*?^}', '', src, flags=re.M | re.S)
         src = re.sub(r'^class NativeLibraryRangeSlots .*$', '', src, flags=re.M)  # historical fixture only
         src = re.sub(r'(?:(?:public|private|static|final)\s+)*native\s+[^{;]+;', '', src)
-        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openConfigured(w,f,f,f,getClassLoader(),new ' + pkg + 'ReverbWindowBindings('
-                          + 'app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),ReverbSwitchPorts.binding(),new ' + pkg + 'ClearanceDialResources(),new ' + pkg + 'ButtonPresentation(app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),' + ','.join(['1'] * 22) + ')))')
-        src = src.replace('w.nativePresent', pkg + 'RendererBridge.nativePresent').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
+        # This Java-only caller exercises real supplier constructors and JNI. It is not the Kotlin bootstrap.
+        text = 'new ' + pkg + 'TextViewTypography(1,2,8,9)'
+        switch = 'new ' + pkg + 'SwitchBinding(5,6,7)'
+        src = src.replace('w.nativeOpen(f,f,f,getClassLoader())', pkg + 'RendererBridge.openConfigured(w,f,f,f,getClassLoader(),new '
+                          + pkg + 'ReverbWindowBindings(' + text + ',' + switch + ',new ' + pkg + 'ClearanceDialResources(),new '
+                          + pkg + 'ButtonPresentation(' + text + ',' + ','.join(['1'] * 22) + '),1))')
+        src = src.replace('private int[] incidentDetailHeights() {return new int[0];} ', '')
+        src = src.replace('w.nativeClose(h);', pkg + 'RendererBridge.refitIncidentDetails(h,1,2,1f,false,true,1f,12,4,60,new int[]{1}); '+ pkg + 'RendererBridge.refitSettingsTiles(h,1,2,1f,false,true,1f,12,4,60,new int[10]); '+ pkg + 'RendererBridge.attachSettingsTileSection(h,f,f); ' + pkg + 'RendererBridge.compressionTextSurface(h,new int[0],0); ' + pkg + 'RendererBridge.readRecordingSection(h,new int[0],new int[7]); ' + pkg + 'RendererBridge.recordingSectionRoots(h,new int[0]); ' + pkg + 'RendererBridge.attachSettingsRecordingSection(h,f,f,f); ' + pkg + 'RendererBridge.recordingSectionPalette(h,f,new int[0],0,0L,1f,false,0,0,new int[2]); w.nativeClose(h);')
+        src = src.replace('private int[] captureControlInputs() {return new int[11];} ', '')
+        src = src.replace('1f,false,true,1f,12,4,60);', '1f,false,true,1f,12,4,60,null);')
+        src = src.replace('w.nativePresent', pkg + 'RendererBridge.presentWithCapture').replace('w.nativeClose', pkg + 'RendererBridge.nativeClose')
+        src = src.replace('slider.draw(id, pixels, 1, 2, 3, 4, 51);',
+                          'slider.draw(id, new float[57]); slider.colors(id,0,1L,1f,1f,true,1,2,3,4,5,new int[5]);')
         for var, cls in [('puck', 'NativeFineSeekRust'), ('dial', 'NativeClearanceDialRust'), ('slider', 'NativeCompressionSliderRust')]:
             src = src.replace(var + '.', pkg + cls + '.')
         src = src.replace('class NativeReverbWindow {', 'class NativeReverbWindow { '
@@ -932,6 +1113,11 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             + 'void place(FrameLayout v) { projection.bind(v,"",0f,0f); projection.pose(false,0f,1f); projection.unbind(); }')
         # The Java-only D8 fixture checks the static ABI; executed Kotlin inputs prove placement.
         src = re.sub(r'^class NativeLibraryRenameField \{.*?^}', '', src, flags=re.M | re.S)
+        src = re.sub(r'^class NativeSettingsSelectorSlots \{.*?^}', '', src, flags=re.M | re.S)
+        sources['NativeSettingsSelectorSlots.java'] = ('package ' + pkg.rstrip('.') + '; public final class NativeSettingsSelectorSlots {'
+            'public static int[] measure(android.widget.FrameLayout layer,String id,int width,boolean rtl,int tag){return new int[]{width};}}')
+        sources['NativeLibraryTrimButtons.java'] = ('package ' + pkg.rstrip('.') + '; public final class NativeLibraryTrimButtons {'
+            'public static long measureParts(android.widget.FrameLayout layer,int width){return width;}}')
         sources['NativeLibraryRenameField.java'] = ('package ' + pkg.rstrip('.') + '; public final class NativeLibraryRenameField {'
             'public static long measureParts(android.widget.FrameLayout layer,int width){return width;}}')
         sources.pop('ReverbSettingsAppearance.java', None)
@@ -950,9 +1136,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
         sources.pop('NativeMeasuredBlob.java')
         root = Path(gate.__file__).resolve().parents[1]
         java = root / gate.SUPPLIER_ROOT / 'java'
-        sources['ReverbSwitchPorts.java'] = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
-        sources['ReverbAndroidTypography.java'] = (root / 'app/src/nativeAndroid/java' /
-            (gate.TYPOGRAPHY[1:-1] + '.java')).read_text()
+        sources.pop('ReverbAndroidTypography.java', None)  # Historical fixture only.
         sources['R.java'] = '''package app.smallthingz.reverb;
             public final class R {
                 public static final class string { public static final int template_percent=3, in_progress=4;
@@ -966,7 +1150,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if path == java / (gate.SUPPLIER[1:] + 'ReverbEntryWindow.java'):
                 continue  # Managed Activity; this JNI fixture has no AndroidX activity classpath.
             sources[path.name] = path.read_text()
-        sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.reverb;
+        sources['NativeLibraryRefreshViewport.java'] = '''package app.smallthingz.nativecomponents.reverb;
             import app.smallthingz.nativecomponents.reverb.LibraryRefreshMount;
             class NativeLibraryRefreshViewport extends android.view.View {
                 NativeLibraryRefreshViewport(android.content.Context c) { super(c); }
@@ -982,12 +1166,18 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             'orientation(600);', 'launchIntent(null);', 'restoreRoutes(false, null, null);'))
         for owner in sorted(gate.SUPPLIER_OWNERS - gate.CALL_OWNERS - {gate.RENDERER, gate.REFRESH, gate.TIMESTAMP}):
             target = owner[1:-1].replace('/', '.')
-            if owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
+            if owner == gate.SELECTION_COLORS:
+                sources['SelectionSampleFixture.java'] = ('package app.smallthingz.nativecomponents.reverb; '
+                    'final class SelectionSampleFixture { static void run(int[] p) { RecordingSelectionColors.sample(p); } }')
+                continue
+            if owner == gate.HOME_BODY or owner in REFRESH_RENDERER or owner in gate.PROJECTION_EXPORTS:
                 continue  # Private entries are exercised by the production Java wrappers.
             if owner == gate.MIGRATED[gate.TYPOGRAPHY]:
                 calls.append(f'{target}.convert(1f,1f,1f,false);')  # Retained ABI; resolve uses the real port.
                 continue
             if owner == gate.VIS_FFT:
+                calls.append(target + '.transform256(new float[256],new float[256],new float[128],new float[128]);')
+                calls.append(target + '.silencePowersBitReversed(new double[514],new double[512],new double[256],new double[256],1.0);')
                 sources['AudioVisualizationAnalyzer.java'] = (
                     'package app.smallthingz.reverb; class PcmSampleFormat {} '
                     'class CaptureReadIdentity {} class CaptureIoCoordinator {static class Input {}} '
@@ -1021,7 +1211,7 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
                 sources['AttachCaller.java'] = ATTACH_CALLER_JAVA
                 continue
             if owner == gate.LIBRARY_TOOLBAR:
-                calls.append(f'new {target}().sample(.5f, true, false);')
+                calls.append(f'new {target}().sample(.5f, true, false); {target}.alignContour128(new float[256],new float[256],false);')
                 continue
             if owner == gate.HOME_BUFFER:
                 calls.append(f'{target} motion = {target}.create(0); {target}.dragStarted(motion); {target}.dragged(motion,1f,2f);')
@@ -1065,32 +1255,23 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
     subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '8', '-Xlint:-options', '-classpath', compile_cp, '-d', directory,
                     *(directory / name for name in sources)], check=True)
     d8_classpath = ['--classpath', str(core)] if core else []
-    if supplier:
-        dump = subprocess.check_output([os.environ.get('JAVAP', 'javap'), '-p', '-c', '-classpath', directory,
-                                        'app.smallthingz.reverb.ReverbSwitchPorts'], text=True)
-        check_compiled_switch_factory(dump)
-        facade = subprocess.check_output([os.environ.get('JAVAP', 'javap'), '-p', '-c', '-classpath', directory,
-            'app.smallthingz.reverb.nativeui.ReverbAndroidTypography'], text=True)
-        gate.require(re.search(r'invokespecial\s+#\d+\s+// Method app/smallthingz/nativecomponents/reverb/'
-                               r'TextViewTypography\."<init>":\(IIII\)V', facade.partition('static {};')[2]),
-                     'missing four-resource typography factory constructor')
     if compiler_cp:
         stdlib = os.environ['REVERB_KOTLIN_STDLIB']
         d8_classpath += ['--classpath', stdlib]
-        stubs = directory / 'CatalogDependencies.kt'
-        stubs.write_text('''package app.smallthingz.reverb
+        # ABI scaffolding for the current compiled viewport fixture, not a source-origin witness.
+        catalog = directory / 'CatalogDependencies.kt'
+        catalog.write_text('''package app.smallthingz.nativecomponents.reverb
             internal open class NativeCatalogScrollView(c: android.content.Context): android.widget.ScrollView(c) {
                 var pinnedHeaderHeight = 0
                 var darkThumb = false
                 fun canStartThumbDrag(x: Float, y: Float) = false
                 fun cancelCatalogMotion() {}
             }
-            internal object ReverbAndroidRuntime { fun ensureLoaded() {} }
         ''')
-        product = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        product = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
         subprocess.run(['java', '-Xmx384m', '-cp', compiler_cp, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
                         '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
-                        os.pathsep.join((android, str(directory), stdlib)), '-d', directory, stubs,
+                        os.pathsep.join((android, str(directory), stdlib)), '-d', directory, catalog,
                         product / 'NativeLibraryPanelViewport.kt', product / 'NativeLibraryRefreshViewport.kt'], check=True)
     blocks = dump_fixture_classes(directory, android, d8_classpath)
     if supplier:
@@ -1161,7 +1342,15 @@ class CompiledDexBoundaryTest(unittest.TestCase):
                             '-d', directory, caller, *(java / (o[1:-1] + '.java') for o in (HOME_RANGE, HOME_LOADER))],
                            check=True)
             real = dump_fixture_classes(directory, android)
-        self.assertEqual(real.keys(), {HOME_RANGE, HOME_LOADER, HOME_CALLER})
+        self.assertEqual(real.keys(), {HOME_RANGE, HOME_LOADER, HOME_CALLER, BOUNDS_LEAF})
+        # Unshrunk production class, not a release name or optimization constraint.
+        ctor = gate.method_code(real[BOUNDS_LEAF], BOUNDS_LEAF, '<init>', '(DFFZD)V')
+        resize = gate.method_code(real[BOUNDS_LEAF], BOUNDS_LEAF, 'resizedEndpoint', '(D)Ljava/lang/Double;')
+        pattern = r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, ' + re.escape(HOME_RANGE) + r'\.([^:]+):(\S+)'
+        self.assertEqual(re.findall(pattern, ctor), [('snapshotLength', '(DFF)D'), ('durationMaximum', MAX_SIG)])
+        self.assertEqual(re.findall(pattern, resize), [('resizedEndpoint', '(DFFZDD)D')])
+        self.assertRegex(real[HOME_RANGE], r"name\s*: 'durationMaximum'\s+type\s*: '\(DFFZD\)D'\s+"
+                         r"access\s*: 0x[0-9a-fA-F]+ \(STATIC NATIVE\)")
         good = dict(fixture_blocks(listener())) | real
         gate.check_dex(good.items())
         calls = re.findall(r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, ' + re.escape(HOME_RANGE)
@@ -1354,7 +1543,7 @@ class NativeFineSeekPuck {
                         gate.check_dex((good | {gate.ROUTE_STACK: wrong}).items())
             # Storage.measure exists in both sets. It cannot fulfill the missing selector callback.
             with self.assertRaisesRegex(ValueError, 'missing DEX definition .*NativeSettingsSelectorSlots'):
-                gate.check_dex({owner: body for owner, body in good.items() if owner != gate.SETTINGS_SELECTORS}.items())
+                gate.check_dex({owner: body for owner, body in good.items() if owner != gate.SELECTOR_SLOTS}.items())
             # The four-color predecessor and the foreground-grain ABI share an ELF short name.
             grain_owner = gate.MIGRATED[gate.COMPRESSION_SLIDER]
             old_sig = re.search(r"name\s*: 'draw'\s+type\s*: '([^']+)'", before_height[gate.COMPRESSION_SLIDER])[1]
@@ -1387,20 +1576,8 @@ class NativeFineSeekPuck {
                     gate.check_dex((good | {gate.FINE_SEEK: body}).items())
                 gate.check_dex((before_height | {gate.FINE_SEEK: body}).items(), gate.INCIDENT_CAPTURE)
             body = good[gate.WINDOW]
-            header = r"(name\s*: 'captureControlInputs'\s+type\s*: ')\(\)\[I('\s+access\s*: 0x[0-9a-f]+ \()[^)]*\)"
-            for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'), ('()[I', 'PRIVATE NATIVE')):
-                wrong, hits = re.subn(header, r'\g<1>' + sig + r'\g<2>' + flags + ')', body)
-                self.assertEqual(hits, 1)
-                with self.assertRaisesRegex(ValueError, 'captureControlInputs'):
-                    gate.check_dex((good | {gate.WINDOW: wrong}).items())
-            incident = header.replace('captureControlInputs', 'incidentDetailHeights')
-            for sig, flags in (('()[J', 'PRIVATE'), ('()[I', 'PRIVATE STATIC'),
-                               ('()[I', 'PRIVATE NATIVE'), ('()[I', 'PUBLIC')):
-                wrong, hits = re.subn(incident, r'\g<1>' + sig + r'\g<2>' + flags + ')', body)
-                self.assertEqual(hits, 1)
-                with self.assertRaisesRegex(ValueError, 'incidentDetailHeights'):
-                    gate.check_dex((good | {gate.WINDOW: wrong}).items())
-            caller_owner = gate.APP + 'NativeFineSeekPuck;'
+            self.assertNotRegex(body, r"name\s*: 'incidentDetailHeights'")
+            caller_owner = gate.APP + 'FixtureFineSeekCaller;'
             for name in ('create', 'step', 'close'):
                 wrong = good[caller_owner].replace(gate.MIGRATED[gate.FINE_SEEK] + '.' + name + ':', 'Lother/Owner;.' + name + ':')
                 self.assertNotEqual(wrong, good[caller_owner])
@@ -1461,7 +1638,7 @@ class NativeFineSeekPuck {
                 bad = d8_fixture(root / ('native-' + label), variant, typography=True)
                 with self.assertRaisesRegex(ValueError, 'obsolete app clearance owner'):
                     gate.check_dex((good | {gate.SETTINGS_DIAL: bad[gate.SETTINGS_DIAL]}).items())
-                with self.assertRaisesRegex(ValueError, 'NativeSettingsSelectorSlots.*measure'):
+                with self.assertRaisesRegex(ValueError, 'obsolete app selector owner'):
                     gate.check_dex((good | {gate.SETTINGS_SELECTORS: bad[gate.SETTINGS_SELECTORS]}).items())
                 for owner, name in ((gate.FINE_SEEK, 'create'), (gate.FINE_SEEK, 'close'), (gate.FINE_SEEK, 'step'),
                                     (gate.RANGE, 'progress'), (gate.RANGE, 'motion'),
@@ -1477,8 +1654,8 @@ class NativeFineSeekPuck {
                     with self.subTest(method=name, change=label), self.assertRaisesRegex(ValueError, name):
                         gate.check_dex((good | {owner: wrong}).items())
             for owner, name, signature in (
-                (gate.CLEARANCE_PORT, 'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I'),
-                (gate.SETTINGS_SELECTORS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'),
+                (gate.CLEARANCE_PORT, 'measureCalibrationRow', '(Landroid/widget/FrameLayout;IIZZ)J'),
+                (gate.SELECTOR_SLOTS, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;IZI)[I'),
                 (gate.BUTTON_PORT, 'measure', '(Landroid/widget/FrameLayout;Ljava/lang/String;ILjava/lang/String;IZ)[I'),
                 (gate.BUTTON_PORT, 'bind', '(Landroid/widget/Button;IIZI)V'),
                 (gate.BUTTON_PORT, 'bindStorage', '(Landroid/widget/Button;IIZIZIII)V'),
@@ -1723,7 +1900,7 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_home_range_exports_only_in_current_small_core(self):
         core = 'libreverb_file_move.so'
         exports, _ = gate.contract_tables('current')
-        self.assertEqual(exports[HOME_RANGE], HOME_ABI)
+        self.assertEqual(exports[HOME_RANGE], HOME_ABI | {'durationMaximum': MAX_SIG})
         self.assertIn(HOME_RANGE, gate.library_owners(core, 'current'))
         for other in ('libreverb_ui.so', 'libsmallthingz_ui_jni.so'):
             self.assertNotIn(HOME_RANGE, gate.library_owners(other, 'current'))
@@ -1737,7 +1914,12 @@ class PackageBoundaryTest(unittest.TestCase):
                    for owner in gate.library_owners(core, 'current') for name in exports[owner]}
         path = self.root / core
         path.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
-        for name in HOME_ABI:
+        maximum = 'Java_app_smallthingz_nativecomponents_reverb_HomeRangeMath_durationMaximum'
+        misplaced = {gate.RENDERER_LIB: "Symbol table '.dynsym'\nDynamic section at offset 0\n"
+                      + '1: 0 8 FUNC GLOBAL DEFAULT 12 ' + maximum}
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + maximum):
+            gate.check_surface_linkage('fixture', misplaced)
+        for name in exports[HOME_RANGE]:
             missing = 'Java_app_smallthingz_nativecomponents_reverb_HomeRangeMath_' + name
             table = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols - {missing})
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing JNI export ' + missing):
@@ -1770,6 +1952,7 @@ class PackageBoundaryTest(unittest.TestCase):
         decoy = rust.replace('fn mount_range(', 'fn unused(')
         for change, wrong in (('owner', rust.replace(new, old)), ('name', rust.replace('"mount"', '"publish"')),
                               ('signature', rust.replace(RANGE_MOUNT_SIG, '()V')),
+                              ('inset args', rust.replace('&args)?;', '&args[..6])?;')),
                               ('dispatch', rust.replace('call_static_method', 'call_method')),
                               ('outside', decoy + '\npub fn mount_range() {\n}')):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'mount'):
@@ -1797,9 +1980,9 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(abi=abi, symbol=symbol), self.assertRaisesRegex(ValueError, symbol):
                     gate.check_library(path, abi, report=broken)
             for literal in (gate.SUPPLIER_MATERIAL[1:-1], gate.RANGE_VIEW_SLOTS[1:-1], 'bindRecordingRow', 'clearance',
-                            'maximumLabelHeight', '(Landroid/widget/FrameLayout;IZ)I',
-                            'app/smallthingz/reverb/NativeSettingsSelectorSlots',
-                            '(Landroid/widget/FrameLayout;Ljava/lang/String;IZ)[I'):
+                            'measureCalibrationRow', '(Landroid/widget/FrameLayout;IIZZ)J',
+                            gate.SELECTOR_SLOTS[1:-1],
+                            '(Landroid/widget/FrameLayout;Ljava/lang/String;IZI)[I'):
                 path.write_bytes(header + b'\0'.join(s.encode() for s in literals - {literal}) + b'\0')
                 with self.subTest(abi=abi, literal=literal), self.assertRaisesRegex(ValueError, re.escape(literal)):
                     gate.check_library(path, abi, report=table)
@@ -1812,6 +1995,386 @@ class PackageBoundaryTest(unittest.TestCase):
             path.write_bytes(header + b'\0'.join(s.encode() for s in literals | {gate.LEGACY_RANGE_SLOTS[1:-1]}) + b'\0')
             with self.subTest(abi=abi), self.assertRaisesRegex(ValueError, 'NativeLibraryRangeSlots'):
                 gate.check_library(path, abi, report=table)
+
+    def test_quick_tile_measure_refit_abi(self):
+        kernel, renderer = gate.QUICK_LAYOUT, gate.RENDERER
+        self.assertEqual('(IFZZLapp/smallthingz/nativecomponents/reverb/ReverbQuickTileLayout$Receiver;[I)V',
+                         gate.CURRENT_EXPORTS[kernel]['measure'])
+        self.assertEqual('(JIIFZZFIII[I)[I', gate.CURRENT_METHODS['refitSettingsTiles'])
+        blocks = dict(fixture_blocks(listener()))
+        gate.check_dex(blocks.items())
+        for owner, old, new in ((kernel, "'measure'", "'probe'"), (renderer, "'refitSettingsTiles'", "'oldOnly'"),
+                                (renderer, "'attachSettingsTileSection'", "'oldOnly'"),
+                                ('Lfixture/TileMeasureCaller;', 'invoke-static/range', 'invoke-virtual/range'),
+                                (gate.WINDOW, '.refitSettingsTiles:', '.refitIncidentDetails:')):
+            self.assertIn(old, blocks[owner])
+            with self.assertRaises(ValueError):
+                gate.check_dex((k,v.replace(old,new) if k == owner else v) for k,v in blocks.items())
+        lib = self.root / gate.RENDERER_LIB
+        lib.write_bytes(b'\x7fELF\x02\x01'+bytes(10)+b'\x03\x00\x3e\x00')
+        symbols = {'Java_' + cls[1:-1].replace('/', '_') + '_' + name
+                   for cls in gate.library_owners(lib.name, 'current') for name in gate.CURRENT_EXPORTS[cls]}
+        for owner, name in ((kernel,'measure'),(renderer,'refitSettingsTiles'),(renderer,'attachSettingsTileSection')):
+            short = 'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+            with self.assertRaisesRegex(ValueError, 'missing JNI export '+short):
+                gate.check_library(lib, 'x86_64', report='\n'.join('FUNC GLOBAL DEFAULT 1 '+n for n in symbols - {short}))
+            with self.assertRaisesRegex(ValueError, 'unexpected JNI definition'):
+                gate.check_surface_linkage('fixture', {gate.MOVE_LIB:"Symbol table '.dynsym'\nDynamic section at offset 0\n1: 0 8 FUNC GLOBAL DEFAULT 12 "+short})
+
+    def test_physical_action_selected_owners(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, names in ((True, 'JavaWithJavac', ('TileActionId.java', 'ReverbQuickTileLayout.java')), (False, 'Kotlin',
+                ('PhysicalActionItem.kt', 'NativeLibraryTrimButtons.kt', 'NativeSettingsTileRows.kt', 'NativeSettingsSectionSurface.kt', 'NativeOnboardingFooter.kt', 'ReverbPageWire.kt', 'NativeFormEntries.kt'))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            by_name = {p.name: p for p in paths}
+            check = lambda inputs: gate.check_physical_action_sources(inputs, root, java=java)
+            check(paths)
+            for name in names:
+                for wrong in (paths - {by_name[name]}, paths | {self.root / name}):
+                    with self.assertRaisesRegex(ValueError, 'physical action source'):
+                        check(wrong)
+            if java:
+                kernel = root / gate.RENDERER_SRC / 'quick_tile_layout.rs'
+                for old, wrong in (('mode(w), w.size()', 'mode(h), h.size()'),
+                                   ('get_object_class(&receiver)', 'get_object_class(&out)'),
+                                   ('failed = Some(err);', 'let _ = err;'),
+                                   ('measured.slot_bounds(size, direction)', 'measured.slot_bounds(size, LayoutDirection::LeftToRight)')):
+                    raw = read(kernel)
+                    self.assertIn(old, raw)
+                    with patch.object(Path,'read_text',lambda p: raw.replace(old,wrong) if p == kernel else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'physical action'):
+                            check(paths)
+                fit = root / gate.RENDERER_SRC / 'settings.rs'
+                for old, wrong in (('i64::from(top) + i64::from(w[1])', 'i64::from(top) + 48'),
+                                   ('item.id.strip_prefix(prefix) == Some(key)', 'true')):
+                    raw = read(fit)
+                    self.assertIn(old, raw)
+                    with patch.object(Path,'read_text',lambda p: raw.replace(old,wrong) if p == fit else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'physical action'):
+                            check(paths)
+                window = root / gate.RENDERER_SRC / 'window.rs'
+                for old, wrong in (('child_at(env, &controls, witness.slot)', 'child_at(env, &controls, 0)'),
+                                   ('natural_heading = Some((w, h))', 'natural_heading = Some((w, 48))')):
+                    raw = read(window)
+                    self.assertIn(old, raw)
+                    with patch.object(Path, 'read_text', lambda p: raw.replace(old, wrong) if p == window else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'physical action'):
+                            check(paths)
+                for path, old, wrong in (
+                        (window, 'Some(action.0) != create_token || !env.is_same_object(parent, tile_controls)',
+                         'Some(action.0) != create_token || !env.is_same_object(parent, &controls)'),
+                        (window, 'witness.width, witness.height)?', 'witness.width, 48)?'),
+                        (fit, 'width, height, MeasuredTile::Create)', 'width, height, MeasuredTile::Loading)'),
+                        (fit, 'MeasuredTile::Loading => ("tile.loading", "text"', 'MeasuredTile::Loading => ("tile.loading", "button"'),
+                        (root / gate.RENDERER_SRC / 'catalog.rs', 'rows.is_prefix_button(slot) &&', ''),
+                        (window, 'action.0 == self.tokens[index] && *bound_enabled == enabled', '*bound_enabled == enabled'),
+                        (window, 'jni_str!("libraryRetry")', 'jni_str!("tileCreate")'),
+                        (window, 'jni_str!("tileRetry")', 'jni_str!("tileCreate")'),
+                        (by_name['ButtonPresentation.java'], 'return tileAction(button, maxWidth, dark, rtl, TextAction.SETTINGS_RETRY);',
+                         'return tileAction(button, maxWidth, dark, rtl, TextAction.SETTINGS_CREATE);'),
+                        (by_name['ButtonPresentation.java'], 'TextViewTypography.TILE_CREATE', 'TextViewTypography.BODY_SMALL')):
+                    raw = read(path)
+                    self.assertIn(old, raw)
+                    with patch.object(Path, 'read_text', lambda p: raw.replace(old, wrong) if p == path else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'physical action'):
+                            check(paths)
+                for retired in ('ReverbAndroidTypography.java', 'ReverbSwitchPorts.java'):
+                    with self.assertRaisesRegex(ValueError, 'obsolete physical action facade bind'):
+                        check(paths | {self.root / retired})
+                continue
+            for path, edge in (
+                    (by_name['NativeLibraryTrimButtons.kt'], 'if (stacked) -first else first'),
+                    (by_name['NativeSettingsTileRows.kt'], "val slot = id[start] - '0'"),
+                    (by_name['NativeSettingsTileRows.kt'], 'row.bounds.copyInto(packet, dst + 2, 13, 21)'),
+                    (by_name['NativeSettingsTileRows.kt'], 'dispatch.invoke(button.tag as String, ""') ,
+                    (by_name['ReverbPageWire.kt'], 'NativeSettingsTileRows.kind(item) ?: item.kind'),
+                    (by_name['NativeReverbWindow.kt'], 'encodeReverbPage(route, title, items, live = true)'),
+                    (by_name['NativeFormEntries.kt'], 'tileRow = row'),
+                    (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeScreen.kt', 'validationError = validationError, tileRow = tileRow'),
+                    (by_name['ReverbWindowBootstrap.kt'], 'R.drawable.reverb_icon_add,'),
+                    (by_name['NativeSettingsScreen.kt'], 'duration = formatDurationInput(option.seconds)'),
+                    (by_name['NativeReverbWindow.kt'], 'refitSettingsTiles(temporary, width, height'),
+                    (by_name['NativeReverbWindow.kt'], 'tileRows.prepare(tileSection.fieldPane, placedItems, packet'),
+                    (by_name['NativeReverbWindow.kt'], '?: headingOnlyTileRefit(visual.items, geometry)'),
+                    (by_name['NativeReverbWindow.kt'], 'geometry[at] == heading'),
+                    (by_name['NativeSettingsTileSection.kt'], 'count == geometry.size - suffix - 6'),
+                    (by_name['NativeSettingsTileSection.kt'], 'NativeSettingsSectionSurface(context, 20f)'),
+                    (by_name['NativeSettingsSectionSurface.kt'], 'content.addView(fieldPane, LayoutParams(-1, -1))'),
+                    (by_name['NativeSettingsSectionSurface.kt'], 'if (save >= 0) canvas.clipPath(softwareClip)'),
+                    (by_name['NativeSettingsSectionSurface.kt'], 'drawStandaloneRim(canvas, border, width, height, radius, density)'),
+                    (by_name['NativeSettingsSectionSurface.kt'], 'words[offset + i] - top'),
+                    (by_name['NativeReverbWindow.kt'], 'previewTileSection.placeFromGeometry(visual.items, geometry, dark)'),
+                    (by_name['NativeReverbWindow.kt'], 'tileSection.placeFromGeometry(placedItems, geometry, dark)'),
+                    (by_name['NativeReverbWindow.kt'], 'attachSettingsTileSection(temporary, previewTileSection, previewTileSection.nativePane)'),
+                    (root / gate.RENDERER_SRC / 'window.rs', 'children: &tile_children'),
+                    (by_name['NativeReverbWindow.kt'], 'previewTrim?.place(visual.items, geometry)'),
+                    (by_name['NativeOnboardingPagerHost.kt'], 'footer.bind(next.footer,'),
+                    (root / gate.RENDERER_SRC / 'window.rs', gate.TRIM_BUTTONS[1:-1]),
+                    (root / gate.RENDERER_SRC / 'window.rs', '(parts >> 32) as i32')):
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'physical action'):
+                        check(paths)
+
+            path = by_name['NativeSettingsSectionSurface.kt']
+            raw = read(path)
+            order = 'content.addView(nativePane, LayoutParams(-1, -1))\n        content.addView(fieldPane, LayoutParams(-1, -1))'
+            swapped = 'content.addView(fieldPane, LayoutParams(-1, -1))\n        content.addView(nativePane, LayoutParams(-1, -1))'
+            self.assertEqual(raw.count(order), 1)
+            with patch.object(Path, 'read_text', lambda p: raw.replace(order, swapped) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'physical action'):
+                    check(paths)
+
+    def test_incident_refit_current_abi(self):
+        owner, name = gate.RENDERER, 'refitIncidentDetails'
+        sig = '(JIIFZZFIII[I)[I'
+        self.assertEqual(gate.CURRENT_METHODS[name], sig)
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        body = good[owner]
+        for bad, diagnostic in (
+                (good | {owner: body.replace(sig, '(J[BIIFZZFIII[I)[I')}, name),
+                (good | {owner: body + method(name, sig, 'PUBLIC STATIC NATIVE')}, 'overloaded refitIncidentDetails'),
+                (good | {gate.WINDOW: good[gate.WINDOW] + method('incidentDetailHeights', '()[I', 'PRIVATE')}, 'retired window incidentDetailHeights'),
+                (good | {gate.WINDOW: good[gate.WINDOW].replace(name + ':', 'orphan:')}, 'missing invocation'),
+                (good | {gate.WINDOW: good[gate.WINDOW] + call(gate.WINDOW, 'incidentDetailHeights', '()[I')}, 'retired window incidentDetailHeights invocation')):
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ValueError, diagnostic):
+                gate.check_dex(bad.items())
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = {'Java_' + o[1:-1].replace('/', '_') + '_' + n for o in gate.library_owners(gate.RENDERER_LIB, 'current')
+                   for n in gate.CURRENT_EXPORTS[o]}
+        prefix = 'Java_' + owner[1:-1].replace('/', '_') + '_'
+        literals = gate.lookup_literals()
+        path = self.root / gate.RENDERER_LIB
+        for names, strings, error in ((symbols, literals, None),
+                (symbols - {prefix + name}, literals, 'missing JNI export'),
+                (symbols, literals | {'incidentDetailHeights'}, 'retired incidentDetailHeights lookup')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in strings) + b'\0')
+            report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in names)
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
+
+    def test_capture_present_current_abi(self):
+        owner = gate.RENDERER
+        old = gate.WINDOW_METHODS['nativePresent']
+        sig = old.replace(')', '[I)')
+        self.assertEqual(gate.CURRENT_EXPORTS[owner]['presentWithCapture'], sig)
+        self.assertNotIn('nativePresent', gate.CURRENT_EXPORTS[owner])
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        caller = 'Lapp/smallthingz/reverb/NativeReverbWindow;'
+        for bad, diagnostic in ((good | {owner: good[owner] + method('nativePresent', old, 'PUBLIC STATIC NATIVE')}, 'retired RendererBridge'),
+                (good | {owner: good[owner] + method('presentWithCapture', old, 'PUBLIC STATIC NATIVE')}, 'overloaded presentWithCapture'),
+                (good | {owner: good[owner].replace(sig, old)}, 'presentWithCapture'),
+                (good | {gate.WINDOW: good[gate.WINDOW] + method('captureControlInputs', '()[I', 'PRIVATE')}, 'retired window capture callback'),
+                (good | {caller: good[caller] + call(owner, 'nativePresent', old)}, 'retired nativePresent')):
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ValueError, diagnostic):
+                gate.check_dex(bad.items())
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = {'Java_' + o[1:-1].replace('/', '_') + '_' + n for o in gate.library_owners(gate.RENDERER_LIB, 'current')
+                   for n in gate.CURRENT_EXPORTS[o]}
+        prefix = 'Java_' + owner[1:-1].replace('/', '_') + '_'
+        literals = gate.lookup_literals()
+        path = self.root / gate.RENDERER_LIB
+        for names, strings, error in ((symbols, literals, None),
+                (symbols | {prefix + 'nativePresent'}, literals, 'retired renderer capture presentation export'),
+                (symbols - {prefix + 'presentWithCapture'} | {prefix + 'nativePresent'}, literals, 'missing JNI export'),
+                (symbols, literals | {'captureControlInputs'}, 'retired window capture callback lookup')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in strings) + b'\0')
+            report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in names)
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
+
+    def test_trim_heading_probe_and_release_abi(self):
+        owner = gate.LIBRARY_WINDOW
+        old = '(J[BIIFZZFIIIII)[I'
+        sig = old.replace(')', gate.TRIM_METRICS + ')')
+        self.assertEqual(gate.CURRENT_EXPORTS[owner]['presentWithTrim'], sig)
+        self.assertNotIn('present', gate.CURRENT_EXPORTS[owner])
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        caller = 'Lfixture/CatalogCaller;'
+        for bad, diagnostic in ((good | {owner: good[owner] + method('present', old, 'PUBLIC STATIC NATIVE')}, 'retired LibraryWindowBridge'),
+                (good | {owner: good[owner] + method('presentWithTrim', old, 'PUBLIC STATIC NATIVE')}, 'overloaded presentWithTrim'),
+                (good | {owner: good[owner].replace(sig, old)}, 'presentWithTrim'),
+                (good | {gate.TRIM_METRICS: good[gate.TRIM_METRICS].replace('PUBLIC ABSTRACT', 'PUBLIC STATIC')}, 'metrics'),
+                (good | {caller: good[caller] + call(owner, 'present', old)}, 'retired LibraryWindowBridge')):
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ValueError, diagnostic):
+                gate.check_dex(bad.items())
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = {'Java_' + o[1:-1].replace('/', '_') + '_' + n for o in gate.library_owners(gate.RENDERER_LIB, 'current')
+                   for n in gate.CURRENT_EXPORTS[o]}
+        prefix = 'Java_' + owner[1:-1].replace('/', '_') + '_'
+        literals = gate.lookup_literals()
+        path = self.root / gate.RENDERER_LIB
+        for names, strings, error in ((symbols, literals, None),
+                (symbols | {prefix + 'present'}, literals, 'obsolete library presentation export'),
+                (symbols - {prefix + 'presentWithTrim'} | {prefix + 'present'}, literals, 'missing JNI export'),
+                (symbols, literals | {'libraryTrimMetrics'}, 'obsolete trim callback lookup'),
+                (symbols, literals - {'metrics'}, 'missing JNI lookup')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in strings) + b'\0')
+            report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in names)
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
+
+    def test_trim_heading_live_and_preview_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task in ((False, 'Kotlin'), (True, 'JavaWithJavac')):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            check = lambda inputs: gate.check_trim_heading_sources(inputs, root, java=java)
+            selected = {p.name: p for p in paths}
+            check(paths)
+            leaf = selected['LibraryWindowBridge.java' if java else 'NativeLibraryTrimAppearance.kt']
+            for wrong in (paths - {leaf}, paths | {self.root / leaf.name}):
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed trim heading'):
+                    check(wrong)
+            changes = ((selected['RecordingRowRipple.java'], 'super(tint, null, new ColorDrawable(Color.WHITE))', 'super(tint, null, null)'),
+                       (root / gate.RENDERER_SRC / 'recording_row.rs', 'jni_str!("' + gate.ROW_RIPPLE[1:-1] + '")',
+                        'jni_str!("android/graphics/drawable/RippleDrawable")'),
+                       (root / gate.RENDERER_SRC / 'lib.rs', 'prior,&trim_metrics', 'prior,&window'),
+                       (root / gate.RENDERER_SRC / 'window.rs', 'let metrics = library_sample', 'let metrics = cached'),
+                       (root / gate.RENDERER_SRC / 'window.rs', 'control_gap, heading_height, heading_gap] = values',
+                        'heading_height, control_gap, heading_gap] = values')) if java else (
+                       (leaf, 'style.metrics(measuredHeight)', 'style.metrics(-1)'),
+                       (selected['RecordingSummaryPlane.kt'], 'inert != interactiveMount', 'true'),
+                       (selected['RecordingSummaryPlane.kt'], 'actionLabelsDirty = false\n        recipient.notifySubtreeAccessibilityStateChanged', 'recipient.notifySubtreeAccessibilityStateChanged'),
+                       (selected['RecordingSummaryPlane.kt'], 'publishActionLabelChanges()\n    return geometry', 'return geometry'),
+                       (selected['RecordingSummaryPlane.kt'], 'closePreservingPrimaryFailure(null, closeScene)', 'null'),
+                       (selected['NativeReverbWindow.kt'], 'fields.closeRecordingSummaryScene', 'fields.close'),
+                       (selected['NativeLibraryScreen.kt'], 'recordingSummary = summary, recordingSelectionActive = recordingSelectionActive',
+                        'recordingSummary = summary, recordingSelectionActive = item.key in marked'),
+                       (selected['RecordingSummaryPlane.kt'], 'else if (!row.recordingSelectionActive) 0', 'else if (!selected) 0'),
+                       (selected['RecordingSummaryPlane.kt'], 'current === previous && current.installed', 'current.installed'),
+                       (selected['RecordingSummaryPlane.kt'], 'lease.sample.face.stopSelectionMotion()', 'Unit'),
+                       (selected['NativeRecordingSummary.kt'], 'RecordingSelectionColors.sample(packet)', 'Unit'),
+                       (root / gate.RENDERER_SRC / 'catalog.rs', 'slot.checked_sub(1).is_some_and(|s| rows.is_finished_recording(s))', 'slot > 0'),
+                       (root / gate.RENDERER_SRC / 'window.rs', 'i32::from(edges).into()', '0.into()'),
+                       (root / gate.RENDERER_SRC / 'window.rs', 'interactive_mount.into()', 'false.into()'),
+                       (root / gate.RENDERER_SRC / 'recording_row.rs', 'drawn.get_element(e,0)', 'drawn.get_element(e,1)'),
+                       (leaf, 'headingHeightPx, (headingBottomGapDp', '-1, (headingBottomGapDp'),
+                       (selected['NativeReverbWindow.kt'], '0, height, previewHeading)', '0, height, trimHeading)'),
+                       (selected['NativeReverbWindow.kt'], 'viewport.height, trimHeading)', 'viewport.height, null)'),
+                       (selected['NativeReverbWindow.kt'], 'previewCatalog.model?.itemRows) { presentPreview(null)', 'null) { presentScene(null)'))
+            for path, old, new in changes:
+                self.assertIn(old, read(path))
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'trim heading'):
+                        check(paths)
+
+    def test_selector_slots_current_abi(self):
+        owner, old = gate.SELECTOR_SLOTS, gate.SETTINGS_SELECTORS
+        sig = '(Landroid/widget/FrameLayout;Ljava/lang/String;IZI)[I'
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for flags in ('PUBLIC', 'PRIVATE STATIC', 'PUBLIC STATIC NATIVE'):
+            with self.assertRaisesRegex(ValueError, 'measure|obsolete native DEX provider'):
+                gate.check_dex((good | {owner: good[owner].replace('PUBLIC STATIC', flags)}).items())
+        with self.assertRaisesRegex(ValueError, 'duplicate DEX class'):
+            gate.check_dex((*good.items(), (owner, good[owner])))
+        with self.assertRaisesRegex(ValueError, 'measure'):
+            gate.check_dex((good | {owner: good[owner].replace(sig, '(I)J')}).items())
+        with self.assertRaisesRegex(ValueError, 'obsolete app selector owner'):
+            gate.check_dex((good | {old: ''}).items())
+        stale = dex_class('Lother/SelectorCaller;', call(old, 'measure', gate.MANAGED[old]['measure']))
+        with self.assertRaisesRegex(ValueError, 'obsolete app selector invocation'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
+        with self.assertRaisesRegex(ValueError, 'missing DEX definition'):
+            gate.check_dex(((k, v) for k, v in good.items() if k != owner))
+        self.assertNotIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        literals = gate.lookup_literals()
+        self.assertTrue({owner[1:-1], 'measure', sig} <= literals)
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = ('Java_' + o[1:-1].replace('/', '_') + '_' + n
+                   for o in gate.library_owners(gate.RENDERER_LIB, 'current') for n in gate.CURRENT_EXPORTS[o])
+        report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols)
+        path = self.root / gate.RENDERER_LIB
+        for lookup, error in ((literals, None), (literals - {owner[1:-1]}, 'missing JNI lookup'),
+                              (literals | {old[1:-1]}, 'obsolete app selector')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in lookup) + b'\0')
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
+
+
+    def test_selected_selector_sections(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        port = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeSettingsSelectorSlots.kt'
+        roster = {port, *(app / (name + '.kt') for name in ('NativeScreen', 'NativeSettingsScreen', 'ReverbWindowBootstrap', 'NativeReverbWindow'))}
+        gate.check_selector_sources(roster, root)
+        for wrong in (roster - {port}, roster | {app / port.name}):
+            with self.assertRaisesRegex(ValueError, 'missing selected NativeSettingsSelectorSlots'):
+                gate.check_selector_sources(wrong, root)
+        original = Path.read_text
+        aggregate = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'ReverbWindowBindings.java'
+        gate.check_selector_aggregate({aggregate}, aggregate)
+        with patch.object(Path, 'read_text', return_value=original(aggregate).replace('this.selectorTag = selectorTag;', 'this.selectorTag = 0;')), self.assertRaisesRegex(ValueError, 'wrong configured selector tag'):
+            gate.check_selector_aggregate({aggregate}, aggregate)
+        for path, old, new in ((port, 'getTag(selectorTag)', 'getTag(width)'), (port, 'if (pair)', 'if (!pair)'),
+                               (port, 'sections.getOrPut(key)', 'sections.getOrPut("theme")'),
+                               (app / 'ReverbWindowBootstrap.kt', 'buttons,\n        R.id.native_settings_selectors', 'buttons,\n        1'),
+                               (root / gate.RENDERER_SRC / 'window.rs', 'self.selector_tag.into()', 'width.into()'),
+                               (root / gate.RENDERER_SRC / 'settings_selectors.rs', 'measure("tile.buffer.ONE_SHOT"', 'measure("theme"')):
+            raw = original(path)
+            self.assertIn(old, raw)
+            with patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else original(p)), self.assertRaisesRegex(ValueError, 'disconnected selector'):
+                gate.check_selector_sources(roster, root)
+
+    def test_physical_trim_successor_abi(self):
+        owner, old = gate.TRIM_BUTTONS, gate.OLD_TRIM_BUTTONS
+        sig = '(Landroid/widget/FrameLayout;I)J'
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for flags in ('PUBLIC', 'PRIVATE STATIC', 'PUBLIC STATIC NATIVE'):
+            with self.assertRaisesRegex(ValueError, 'measureParts|obsolete native DEX provider'):
+                gate.check_dex((good | {owner: good[owner].replace('PUBLIC STATIC', flags)}).items())
+        with self.assertRaisesRegex(ValueError, 'duplicate DEX class'):
+            gate.check_dex((*good.items(), (owner, good[owner])))
+        with self.assertRaisesRegex(ValueError, 'measureParts'):
+            gate.check_dex((good | {owner: good[owner].replace(sig, '(I)J')}).items())
+        with self.assertRaisesRegex(ValueError, 'obsolete trim footer owner'):
+            gate.check_dex((good | {old: ''}).items())
+        stale = dex_class('Lother/TrimCaller;', call(old, 'measureParts', sig))
+        with self.assertRaisesRegex(ValueError, 'obsolete trim footer invocation'):
+            gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
+        with self.assertRaisesRegex(ValueError, 'missing DEX definition'):
+            gate.check_dex(((k, v) for k, v in good.items() if k != owner))
+        self.assertNotIn(owner, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        literals = gate.lookup_literals()
+        self.assertTrue({owner[1:-1], 'measureParts', sig} <= literals)
+        abi, (elf_class, machine) = next(iter(gate.ABIS.items()))
+        header = b'\x7fELF' + bytes([elf_class, 1]) + bytes(10) + b'\x03\x00' + machine.to_bytes(2, 'little')
+        symbols = ('Java_' + o[1:-1].replace('/', '_') + '_' + n
+                   for o in gate.library_owners(gate.RENDERER_LIB, 'current') for n in gate.CURRENT_EXPORTS[o])
+        report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols)
+        path = self.root / gate.RENDERER_LIB
+        for lookup, error in ((literals, None), (literals - {owner[1:-1]}, 'missing JNI lookup'),
+                              (literals | {old[1:-1]}, 'obsolete trim footer')):
+            path.write_bytes(header + b'\0'.join(s.encode() for s in lookup) + b'\0')
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_library(path, abi, report=report)
+            else:
+                gate.check_library(path, abi, report=report)
 
     def test_rename_measurement_is_a_successor_managed_lookup(self):
         literals = {'app/smallthingz/nativecomponents/reverb/NativeLibraryRenameField', 'measureParts',
@@ -1852,6 +2415,22 @@ class PackageBoundaryTest(unittest.TestCase):
         field, = (p for p in inputs if p.name == 'NativeLibraryRenameField.kt')
         catalog, renderer = ((root / gate.RENDERER_SRC / (name + '.rs')).read_text() for name in ('catalog', 'window'))
         gate.check_rename_sources(inputs, root, window, renderer, catalog)
+        read = Path.read_text
+        for path, old, wrong, error in (
+            (window, 'previewCatalog.model != null, dark, null, reverbTypography',
+             'previewCatalog.model != null, dark, null, otherTypography', 'missing rename window edge'),
+            (window, 'dark, ::dispatch, reverbTypography, liveMount = renameLiveMount, submit = renameEditorSubmit)',
+             'dark, ::dispatch, otherTypography, liveMount = renameLiveMount, submit = renameEditorSubmit)', 'missing rename window edge'),
+            (window, 'liveMount = renameLiveMount, submit = renameEditorSubmit)', 'liveMount = null, submit = renameEditorSubmit)', 'missing rename window edge'),
+            (window, 'submit = renameEditorSubmit)', 'submit = null)', 'missing rename window edge'),
+            (field, 'typography.bindRole(support, TextViewTypography.BODY_SMALL)',
+             'typography.bindRole(editor, TextViewTypography.BODY_SMALL)', 'missing rename support typography'),
+        ):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: source.replace(old, wrong) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, error):
+                    gate.check_rename_sources(inputs, root, window, renderer, catalog)
         for wrong in (inputs - {field}, inputs | {window.with_name(field.name)}):
             with self.assertRaisesRegex(ValueError, 'selected NativeLibraryRenameField'):
                 gate.check_rename_sources(wrong, root, window, renderer, catalog)
@@ -1873,7 +2452,7 @@ class PackageBoundaryTest(unittest.TestCase):
         src = Path(gate.__file__).resolve().parents[1] / 'app/src'
         for owner, filename, replacements in (
             (gate.MIGRATED[gate.CLEARANCE_DIAL], 'clearance_dial.rs', [('JClass', 'JObject'), ('JFloatArray', 'JIntArray')]),
-            (gate.MIGRATED[gate.COMPRESSION_SLIDER], 'compression_slider.rs', [('JClass', 'JObject'), ('JByteBuffer', 'JByteArray')]),
+            (gate.MIGRATED[gate.COMPRESSION_SLIDER], 'compression_slider.rs', [('JClass', 'JObject'), ('JFloatArray', 'JIntArray')]),
             (gate.RENDERER, 'lib.rs', [('JClass', 'JObject'), ('compression_height_px: jint', 'compression_height_px: jlong'), ('loader: JClassLoader', 'loader: JObject')]),
         ):
             rust = (src.parents[1] / gate.RENDERER_SRC / filename).read_text()
@@ -1903,10 +2482,10 @@ class PackageBoundaryTest(unittest.TestCase):
 
     def test_current_switch_port(self):
         root = Path(gate.__file__).resolve().parents[1]
-        factory = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbSwitchPorts.java').read_text()
+        factory = (root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ReverbWindowBootstrap.kt').read_text()
         gate.check_switch_factory(factory)
         for wrong in (factory.replace('R.string.state_on', 'R.string.state_off'),
-                      factory.replace('return PORT;', 'return null;')):
+                      factory.replace('get() = SwitchPort.value', 'get() = reverbSwitchBinding')):
             with self.assertRaisesRegex(ValueError, 'switch resource factory'):
                 gate.check_switch_factory(wrong)
         self.assertNotIn('openWithTypography', gate.CURRENT_METHODS)
@@ -1983,8 +2562,8 @@ class PackageBoundaryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Rust signatures'):
                 gate.check_rust_signatures(rust.replace(old, new), owner, gate.DISPLAY_BINDINGS, 'bindDisplay|displayActive')
         src = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
-        view, library, home = [(src / (name + '.kt')).read_text() for name in
-                              ('NativeLibraryRangeView', 'NativeLibraryRange', 'NativeHomeRangeContent')]
+        view = gate.range_view_source(root).read_text()
+        library, home = [(src / (name + '.kt')).read_text() for name in ('NativeLibraryRange', 'NativeHomeRangeContent')]
         gate.check_display_sources(view, library, home)
         for changed in ((view.replace('if (libraryDisplayBound)', 'if (true)'), library, home),
                         (view, library.replace('view.bindLibrary(', 'view.bind('), home),
@@ -1999,30 +2578,385 @@ class PackageBoundaryTest(unittest.TestCase):
         paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
         window, = (p for p in paths if p.name == 'NativeReverbWindow.kt')
         owner, = (p for p in paths if p.name == 'LibraryTimeReadout.kt')
-        facade = (window.parent / 'nativeui/ReverbAndroidTypography.java').read_text()
+        facade = window.with_name('ReverbWindowBootstrap.kt').read_text()
         gate.check_readout_factory(facade)
         for wrong in (facade.replace('R.dimen.native_editor_cursor_width', 'R.integer.native_editor_selection_alpha'),
                       facade + 'public static void refreshPlayerTimestamp(TextView v) {}'):
             with self.assertRaises(ValueError):
                 gate.check_readout_factory(wrong)
         gate.check_readout_sources(paths, root, window)
+        with self.assertRaisesRegex(ValueError, 'retired selected'):
+            gate.check_readout_sources(paths | {window.with_name('NativeLibraryTimeReadout.kt')}, root, window)
         for wrong in (paths - {owner}, paths | {window.with_name(owner.name)}):
             with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
                 gate.check_readout_sources(wrong, root, window)
         read = Path.read_text
+        commit = ('            val trimMount = stagedTrimReadout\n'
+                  '            val trimAttempt = trimKeyAttempt\n'
+                  '            if (trimMount != null && trimAttempt != null && trimKeyHost != null &&\n'
+                  '                trimMount.content === trimKeyHost && trimMount.matchesScene() &&\n'
+                  '                trimKeyHost.isTrimKeyAttemptCurrent(trimAttempt)) {\n'
+                  '                committedTrimReadout = trimMount\n'
+                  '                trimKeysCompleted = bindCommittedTrimReadout(trimAttempt)\n'
+                  '            }\n')
+        cleanup = '        } finally {\n            if (layoutUpdating && updatingPass == pass) updating = false\n'
+        raw = read(window)
+        self.assertEqual(raw.count(commit), 1)
+        self.assertEqual(raw.count(cleanup), 1)
+        failed = raw.replace(commit, '').replace(cleanup, cleanup + commit)
+        with patch.object(Path, 'read_text', lambda p: failed if p == window else read(p)):
+            with self.assertRaisesRegex(ValueError, 'trim boundary commit'):
+                gate.check_readout_sources(paths, root, window)
+        indexed = 'captureTrimReadoutMount(it, readoutIndex)'
+        self.assertEqual(read(window).count(indexed), 1)
+        with patch.object(Path, 'read_text', lambda p: read(p).replace(indexed, 'captureTrimReadoutMount(it, 0)') if p == window else read(p)):
+            with self.assertRaisesRegex(ValueError, 'trim boundary commit'):
+                gate.check_readout_sources(paths, root, window)
+        direct = 'host.parent === controls'
+        self.assertEqual(read(owner).count(direct), 1)
+        with patch.object(Path, 'read_text', lambda p: read(p).replace(direct, 'host.parent === outer') if p == owner else read(p)):
+            with self.assertRaisesRegex(ValueError, 'timestamp controls lease'):
+                gate.check_readout_sources(paths, root, window)
         for path, edge, diagnostic in (
-                (window.with_name('NativeLibraryRange.kt'), 'ReverbAndroidTypography.port()', 'mounted readout'),
+                (window.with_name('NativeLibraryRange.kt'), 'reverbTypography', 'mounted readout'),
                 (window.with_name('NativeLibraryRange.kt'), 'R.string.trim_end_accessibility', 'linked resources'),
-                (window.with_name('NativeLibraryTimeReadout.kt'), 'it.bind(contentHost', 'bind/update'),
-                (window.with_name('NativeLibraryTimeReadout.kt'), 'detail.firstReadoutMillis, detail.lastReadoutMillis', 'bind/update'),
+                (window, 'trimKeyHost.isTrimKeyAttemptCurrent(trimAttempt)', 'trim boundary commit'),
+                (window, 'return publishCommittedTrimKeys(mount, readout, expectedAttempt)', 'trim boundary commit'),
+                (window, 'content.publishTrimKeys(readout, mount.range, boundaries, mount, expectedAttempt)', 'trim boundary commit'),
+                (owner, 'it.bind(contentHost', 'bind/update'),
+                (owner, 'rangePlane.parent !== contentHost.parent', 'bind/update'),
+                (window.with_name('NativeLibraryRange.kt'), 'detail.firstReadoutMillis, detail.lastReadoutMillis', 'bind/update'),
                 (window, 'readoutOwner = bindTimeReadout', 'mounted readout'),
                 (owner, 'first.write(this, trim, preparing)', 'label owner'),
                 (owner, '!TextUtils.equals(target.text, text)', 'Label.write'),
                 (owner, 'target.text = text', 'Label.write'),
+                (owner, 'target.text = text\n                if (view !== target || target.tag != id) return', 'Label.write'),
+                (owner, 'refreshPlayerTimestamp(target)\n                if (view !== target || target.tag != id) return', 'Label.write'),
                 (owner, 'refreshPlayerTimestamp(target)', 'Label.write')):
             with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     gate.check_readout_sources(paths, root, window)
+
+    def test_recording_detached_preview_uses_final_partition(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        check = lambda paths=inputs: gate.check_recording_preview_sources(paths, root)
+        check()
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        window = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeReverbWindow.kt'
+        face = kt / 'NativeSettingsPreviewFaces.kt'
+        wheel = kt / 'NativeSettingsDurationSlots.kt'
+        section = kt / 'NativeSettingsRecordingSection.kt'
+        read = Path.read_text
+        for path, old, new in (
+            (window, 'previewRecordingSection.attachToWindow(temporary)', 'Unit'),
+            (window, 'validationPass == ownerPass && items === ownerItems', 'true'),
+            (window, 'NativeSettingsRecordingReceipt.read(temporary, visual.items, geometry, IntArray(7))', 'NativeSettingsRecordingReceipt.read(handle, visual.items, geometry, IntArray(7))'),
+            (window, 'previewRecordingDuration?.close()', 'Unit'),
+            (window, 'drawingPreview = wasDrawingPreview', 'drawingPreview = false'),
+            (window, 'if (updatingPass == previewUpdatingPass) updating = restoreUpdating', 'updating = restoreUpdating'),
+            (window, 'restoreUpdating = wasUpdating && ownsPreviewScene()', 'restoreUpdating = wasUpdating'),
+            (face, 'val target = if (inRecording) checkNotNull(section).fieldPane else layer', 'val target = layer'),
+            (face, 'Math.subtractExact(geometry[at + 1], originX)', 'geometry[at + 1]'),
+            (wheel, 'recording.output === geometry && recording.publication === items', 'true'),
+            (wheel, 'if ((skipTile && item.id == "tile.seconds") || recording?.containsOffset(at) == true) continue', 'if (skipTile && item.id == "tile.seconds") continue'),
+            (section, 'if (!ownsPreviewRows(outer, receipt)) return false\n        if (!preparePreviewAutoStartDivider(receipt)) return false\n        paintReceipt = receipt', 'paintReceipt = receipt'),
+            (kt / 'NativeSettingsRecordingReceipt.kt', 'nativeParent.getChildAt(child) !== view', 'false'),
+            (kt / 'NativeSettingsRecordingReceipt.kt', 'view.parent !== fieldPane', 'false')):
+            source = read(path)
+            # The duration tuple appears in both mount and post-tree-draw admission; remove both.
+            self.assertGreaterEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Recording preview'): check()
+        with self.assertRaisesRegex(ValueError, 'Recording preview'):
+            check(inputs - {section})
+
+    def test_settings_section_draw_cleanup_preserves_primary_source(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        path = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeSettingsSectionSurface.kt'
+        raw = path.read_text()
+        gate.check_settings_section_draw_source(raw)
+        for old, new in (
+            ('drawFailure = failure', 'drawFailure = null'),
+            ('throw failure', 'Unit'),
+            ('closePreservingPrimaryFailure(drawFailure)', 'closePreservingPrimaryFailure(null)'),
+            ('if (save >= 0) canvas.restoreToCount(save)', 'canvas.restoreToCount(save)'),
+            ('if (drawFailure == null && terminalFailure != null) throw terminalFailure',
+             'if (terminalFailure != null) throw terminalFailure'),
+            ('if (drawFailure == null && terminalFailure != null) throw terminalFailure', 'Unit'),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(edge=old):
+                with self.assertRaisesRegex(ValueError, 'Settings section draw cleanup'):
+                    gate.check_settings_section_draw_source(raw.replace(old, new))
+
+    def test_recording_section_paint_uses_applied_owner(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        java = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1]
+        window = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeReverbWindow.kt'
+        section = kt / 'NativeSettingsRecordingSection.kt'
+        surface = kt / 'NativeSettingsSectionSurface.kt'
+        face = kt / 'NativeSettingsPreviewFaces.kt'
+        material = java / 'ReverbMaterialBinding.java'
+        check = lambda paths=inputs: gate.check_recording_section_text_paint(paths, root)
+        check()
+        read = Path.read_text
+        for path, old, new in (
+            (material, 'paint < 0 || (paint >>> 40) != 0', 'false'),
+            (material, 'owner.sample(endpoint, face, clip) != paint', 'false'),
+            (material, 'last != owner || lastFill != fill || lastAlpha != alpha || lastInk != preferred', 'false'),
+            (material, 'last = null; section = null;', 'last = null;'),
+            (surface, 'grain.shader !== grainShader', 'false'),
+            (surface, 'val color = fill.color', 'val color = 0xff000000.toInt()'),
+            (surface, 'grain.alpha.toLong() shl 32', '51L shl 32'),
+            (section, 'paintReceipt === receipt && !isAttachedToWindow', 'true'),
+            (section, 'face.parent === clip && clip.parent === fieldPane', 'true'),
+            (section, 'endpoint.parent === face && current()', 'true'),
+            (section, 'retirePreviewTextSurface() // An attached/re-detached view is never the old detached preview.', 'Unit'),
+            (face, 'face.bindTextSurface(surface)', 'Unit'),
+            (window, 'previewRecordingSection?.retirePreviewTextSurface()', 'Unit')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Recording paint'): check()
+        with self.assertRaisesRegex(ValueError, 'Recording paint'): check(inputs - {surface})
+
+    def test_duration_preview_retirement_preserves_draw_failure_and_borrowed_wheel_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        duration = kt / 'NativeSettingsDurationSlots.kt'
+        ownership = kt / 'CloseableOwnership.kt'
+        helper = kt / 'ClosePreservingPrimaryFailure.kt'
+        check = lambda paths=inputs: gate.check_duration_preview_retirement_sources(paths, root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (duration, 'if (!released) {', 'if (true) {'),
+            (duration, 'released = true // Claim once', 'released = false // Claim once'),
+            (duration, 'if (face.parent === layer) layer.removeView(face)', 'layer.removeView(face)'),
+            (duration, 'release = { if (live == null) it.release() }', 'release = { it.release() }'),
+            (duration, 'if (live == null) {', 'if (true) {'),
+            (duration, 'drawFailure = failure', 'drawFailure = null'),
+            (duration, 'closePreservingPrimaryFailure(drawFailure) { canvas.restoreToCount(save) }', 'null'),
+            (duration, 'if (drawFailure == null && terminalFailure != null) throw terminalFailure', 'Unit'),
+            (ownership, 'primaryFailure = error', 'primaryFailure = null'),
+            (helper, 'closeError !== primary', 'true')):
+            source = read(path); self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Duration preview retirement'): check()
+        for path in (duration, ownership, helper):
+            with self.subTest(missing=path.name), self.assertRaisesRegex(ValueError, 'Duration preview retirement'): check(inputs - {path})
+            with self.subTest(shadow=path.name), self.assertRaisesRegex(ValueError, 'Duration preview retirement'): check(inputs | {self.root / path.name})
+
+    def test_preview_leaf_retirement_keeps_nested_cleanup_independent_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        preview = kt / 'NativeSettingsPreviewFaces.kt'
+        calibration = kt / 'NativeSettingsCalibrationSlots.kt'
+        compression = kt / 'CompressionSliderFace.kt'
+        check = lambda paths=inputs: gate.check_preview_leaf_retirement_sources(paths, root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (preview, 'if (closed) return false', 'if (closed) return true'),
+            (preview, 'check(!closed) { "Closed Settings preview faces" }', 'Unit'),
+            (preview, 'closed = true', 'closed = false'),
+            (preview, 'val oldCompression = compression', 'val oldCompression: NativeCompressionSlider? = null'),
+            (preview, 'failure = closePreservingPrimaryFailure(failure) { oldCompression?.close() }', 'oldCompression?.close()'),
+            (preview, 'failure = closePreservingPrimaryFailure(failure) { oldDial?.close() }', 'Unit'),
+            (calibration, 'val old = dial ?: return\n        dial = null', 'val old = dial ?: return'),
+            (calibration, 'if (old.parent === parent)', 'if (true)'),
+            (calibration, 'val oldButton = button', 'val oldButton: NativeCalibrationPressButton? = null'),
+            (calibration, 'if (oldCurve?.parent === curveParent)', 'if (true)'),
+            (calibration, 'oldButton?.retire()', 'Unit'),
+            (compression, 'closePreservingPrimaryFailure(null) { oldSurface?.retire() }', 'null'),
+            (compression, 'failure = closePreservingPrimaryFailure(failure) { leaf.close() }', 'Unit')):
+            source = read(path); self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Preview leaf retirement'): check()
+        for path in (preview, calibration, compression):
+            with self.subTest(missing=path.name), self.assertRaisesRegex(ValueError, 'Preview leaf retirement'): check(inputs - {path})
+            with self.subTest(shadow=path.name), self.assertRaisesRegex(ValueError, 'Preview leaf retirement'): check(inputs | {self.root / path.name})
+
+    def test_preview_cleanup_retains_primary_and_attempts_all_original_owners_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeReverbWindow.kt'
+        helper = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'ClosePreservingPrimaryFailure.kt'
+        check = lambda paths=inputs: gate.check_preview_cleanup_sources(paths, root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (app, 'NativeLibraryWindowHost().also { ownedPreviewCatalog = it }', 'NativeLibraryWindowHost()'),
+            (app, 'previewFailure = failure', 'previewFailure = null'),
+            (app, 'failure = closePreservingPrimaryFailure(failure) { previewRecordingSection?.stopPalette() }', 'previewRecordingSection?.stopPalette()'),
+            (app, 'fields.closeRecordingSummaryScene { RendererBridge.nativeClose(temporary) }', 'Unit'),
+            (app, 'if (updatingPass == previewUpdatingPass) updating = restoreUpdating', 'updating = restoreUpdating'),
+            (app, 'failure = closePreservingPrimaryFailure(failure) { previewSelectors?.clear() }', 'previewSelectors?.clear()'),
+            (app, 'failure = closePreservingPrimaryFailure(failure) { previewRecordingSection?.releasePreviewAutoStartDivider() }', 'previewRecordingSection?.releasePreviewAutoStartDivider()'),
+            (app, 'if (previewFailure == null && terminalFailure != null) throw terminalFailure', 'Unit'),
+            (helper, 'closeError !== primary', 'true')):
+            source=read(path); self.assertEqual(source.count(old),1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p:source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'Preview cleanup'): check()
+        with self.assertRaisesRegex(ValueError,'Preview cleanup'): check(inputs-{helper})
+
+    def test_recording_auto_start_foreground_exact_single_row_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        base = root / gate.SUPPLIER_ROOT
+        java = base / 'java' / gate.SUPPLIER[1:-1] / 'RecordingRowForeground.java'
+        section = base / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeSettingsRecordingSection.kt'
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeReverbWindow.kt'
+        check = lambda paths=inputs: gate.check_recording_auto_start_foreground_sources(paths, root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (java, 'if (current()) canvas.drawLine', 'if (true) canvas.drawLine'),
+            (java, 'if (row.getForeground() != this) return;', 'if (false) return;'),
+            (java, 'paint.setStrokeWidth(1f);', 'paint.setStrokeWidth(row.getResources().getDisplayMetrics().density);'),
+            (section, 'receipt.rowEndOffset(last) != at + 5', 'false'),
+            (section, 'item.id != "restart.auto"', 'item.id != "flac"'),
+            (section, 'row.bottom.toLong() == words[at + 4].toLong() - receipt.top', 'true'),
+            (section, 'autoStartDivider?.color(appliedSectionBorderColor())', 'autoStartDivider?.color(0)'),
+            (app, 'previewRecordingSection?.stopPreviewAutoStartDivider()', 'Unit'),
+            (app, 'failure = closePreservingPrimaryFailure(failure) { previewRecordingSection?.releasePreviewAutoStartDivider() }', 'previewRecordingSection?.releasePreviewAutoStartDivider()')):
+            source=read(path); self.assertEqual(source.count(old),1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p:source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'Recording row foreground'): check()
+        with self.assertRaisesRegex(ValueError,'Recording row foreground'): check(inputs-{java})
+
+    def test_recording_warning_managed_port_signature_and_keep(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        appearance = root / gate.RENDERER_SRC / 'appearance.rs'
+        keep = root / 'native-components/platform/android/consumer-rules.pro'
+        check = lambda: gate.check_recording_warning_port_sources(root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (appearance, 'jni_str!("bindRecordingWarning"), jni_sig!("(Landroid/widget/TextView;ZZ)V")',
+             'jni_str!("bindRecordingWarning"), jni_sig!("(Landroid/widget/TextView;Z)V")'),
+            (keep, 'public void bindRecordingWarning(android.widget.TextView, boolean, boolean);', '')):
+            source = read(path); self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p:source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'bindRecordingWarning|Recording warning'): check()
+
+    def test_recording_warning_actual_wrapper_and_measured_child_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeSettingsScreen.kt'
+        win = root / gate.RENDERER_SRC / 'window.rs'
+        fit = root / gate.RENDERER_SRC / 'settings.rs'
+        typo = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'TextViewTypography.java'
+        check = lambda paths=inputs: gate.check_recording_warning_sources(paths, root)
+        check(); read = Path.read_text
+        for path, old, new in (
+            (app, 'flac && value.sampleFormat != PcmSampleFormat.PCM_16', 'flac'),
+            (win, 'theme, "settings-recording-warning", false, enabled', 'theme, "text", false, enabled'),
+            (win, 'row: env.new_global_ref(&child)?,', 'row: env.new_global_ref(parent)?,'),
+            (win, 'natural_warning = Some((index, witness.cap, w, h));', 'natural_warning = Some((index, witness.cap, witness.cap, h));'),
+            (fit, 'let left = if scene.rtl { width.checked_sub(side)', 'let left = if false { width.checked_sub(side)'),
+            (fit, 'width.checked_sub(side.checked_mul(2).ok_or_else(bad)?).ok_or_else(bad)?.max(0)', 'width'),
+            (typo, 'NativeSurfaceMaterial.INSTANCE.defaultError(dark)', 'NativeSurfaceMaterial.INSTANCE.defaultError(false)')):
+            source=read(path); self.assertEqual(source.count(old),1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p:source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'Recording warning'): check()
+        with self.assertRaisesRegex(ValueError,'Recording warning'): check(inputs-{app})
+
+    def test_recording_composite_receipt_uses_final_publication(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        receipt = kt / 'NativeSettingsRecordingReceipt.kt'
+        section = kt / 'NativeSettingsRecordingSection.kt'
+        producer = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / 'NativeSettingsScreen.kt'
+        expansion = kt / 'NativeCompressionExpansion.kt'
+        check = lambda: gate.check_recording_composite_sources(inputs, root)
+        check()
+        read = Path.read_text
+        for path, old, new in (
+            (producer, 'publishCompression(this, o, ready)', 'Unit'),
+            (producer, 'if (items.size < 2) return', 'if (items.isEmpty()) return'),
+            (expansion, 'add(index + 1, item)', 'add(index, item)'),
+            (receipt, 'ReverbRecordingSectionSpan.rowStep(step, item.id, item.kind)', '1'),
+            (receipt, 'if (nextGroup != group)', 'if (true)'),
+            (receipt, 'rows[rowCount * 2] = at', 'rows[rowCount * 2] = first'),
+            (receipt, 'if (!ReverbRecordingSectionSpan.rowsComplete(step)) return null', 'Unit'),
+            (receipt, 'rows[rowCount * 2] = end', 'rows[rowCount * 2] = first'),
+            (section, 'receipt.bottom, noDividers, 0, dark', 'receipt.bottom, intArrayOf(receipt.top), 0, dark')):
+            source=read(path)
+            self.assertEqual(source.count(old),1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p:source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'Recording composite'): check()
+
+    def test_recording_palette_source_owner_and_abi(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        driver = kt / 'NativeSettingsRecordingPalette.kt'
+        section = kt / 'NativeSettingsRecordingSection.kt'
+        surface = kt / 'NativeSettingsSectionSurface.kt'
+        renderer = root / gate.RENDERER_SRC
+        java = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'RendererBridge.java'
+        check = lambda paths=inputs: gate.check_recording_palette_sources(paths, root)
+        check()
+        read = Path.read_text
+        for path, old, new in (
+            (driver, '!preview && attempted', 'attempted'),
+            (driver, '!running || closed || preview', '!running || closed'),
+            (driver, '!closed && sequence == call && receipt === captured && owns.current(captured)', '!closed'),
+            (driver, 'if (sequence == call && receipt === captured && !closed)', 'if (!closed)'),
+            (driver, 'running || needsSync', 'running'),
+            (driver, 'if (frame !== this || closed) return', 'if (closed) return'),
+            (section, 'NativeSurfaceMaterial.DIVIDER), preview = true', 'NativeSurfaceMaterial.DIVIDER), preview = false'),
+            (section, 'previewInkOwner?.invalidateSurfaceInk()', 'invalidate()'),
+            (surface, 'if (fillChanged) onSectionFillChanged()', 'Unit'),
+            (renderer / 'window.rs', 'host.palette_serial.checked_add(1)', 'Some(0)'),
+            (renderer / 'window.rs', 'serial.is_some_and(|s| s != host.palette_serial)', 'false'),
+            (renderer / 'lib.rs', 'window.recording_palette_current(env, &shell, &scene, Some(serial))?;', ''),
+            (java, 'int operation, long nowNanos, float scale', 'int operation, int nowNanos, float scale')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaises(ValueError): check()
+        with self.assertRaisesRegex(ValueError, 'Recording palette'): check(inputs - {driver})
+
+    def test_recording_roots_exact_java_array(self):
+        # Source parser only: no modeled compile receipt or emitted descriptor claim.
+        root = Path(gate.__file__).resolve().parents[1]
+        bridge = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'RendererBridge.java'
+        raw = bridge.read_text()
+        gate.check_supplier_source(raw, gate.RENDERER)
+        result = 'android.view.View[] recordingSectionRoots'
+        self.assertEqual(raw.count(result), 1)
+        for wrong in ('android.view.View', 'android.widget.TextView[]', 'Object[]', 'android.view.View[][]'):
+            with self.subTest(result=wrong), self.assertRaisesRegex(ValueError, 'Java native declarations'):
+                gate.check_supplier_source(raw.replace(result, wrong + ' recordingSectionRoots'), gate.RENDERER)
+        imported = raw.replace('import android.widget.FrameLayout;', 'import android.widget.FrameLayout;\nimport android.view.View;')
+        gate.check_supplier_source(imported.replace(result, 'View[] recordingSectionRoots'), gate.RENDERER)
+
+    def test_recording_native_row_snapshot(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        source = (root / gate.RENDERER_SRC / 'window.rs').read_text()
+        gate.check_recording_section_roots(source)
+        for old, new in [
+                ('prepared_recording_root = Some(env.new_global_ref(root)?);', 'prepared_recording_root = None;'),
+                ('RecordingRowSource::Control(recording_children.len())', 'RecordingRowSource::Control(0)'),
+                ('!env.is_same_object(&view, saved.as_obj())? || !env.is_same_object(&actual, parent)?', 'false'),
+                ('if let Some(receipt) = &prepared_recording_section { receipt.check_rows(env, self, host)?; }', ''),
+                ('views.set_element(env, i + 1, view.as_obj())?;', 'views.set_element(env, i, view.as_obj())?;'),
+                ('views.set_element(env, 0, receipt.root.as_obj())?;', '')]:
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'Recording'):
+                gate.check_recording_section_roots(source.replace(old, new))
 
     def test_settings_editor_mount_and_profile(self):
         root = Path(gate.__file__).resolve().parents[1]
@@ -2033,6 +2967,13 @@ class PackageBoundaryTest(unittest.TestCase):
                          ('if self.page.route == "settings"', 'if true')]:
             with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'settings editor binding'):
                 gate.check_editor_mount(renderer.replace(old, new))
+        for old, new in [
+                ('if in_recording { section.field_pane.as_obj() } else { self.fields_host.as_obj() }', 'self.fields_host.as_obj()'),
+                ('bind_child_bounds(env, field_parent, field.view(), bounds)?;', 'bind_child_bounds(env, self.fields_host.as_obj(), field.view(), bounds)?;'),
+                ('self.bridge.mount(env, field_parent, &node, move |edit| {', 'self.bridge.mount(env, self.fields_host.as_obj(), &node, move |edit| {')]:
+            self.assertEqual(renderer.count(old), 1)
+            with self.subTest(parent=new), self.assertRaisesRegex(ValueError, 'Recording editor parent'):
+                gate.check_editor_mount(renderer.replace(old, new))
         historical = gate.contract_tables(gate.INCIDENT_CAPTURE)[1]
         self.assertEqual(historical[gate.SETTINGS_APPEARANCE], {'bindEditor': '(Landroid/widget/EditText;I)V'})
         self.assertNotIn(gate.SETTINGS_APPEARANCE, gate.CURRENT_MANAGED)
@@ -2042,6 +2983,175 @@ class PackageBoundaryTest(unittest.TestCase):
                           '(Landroid/widget/EditText;I)V').replace('invoke-direct', 'invoke-static'))
         with self.assertRaisesRegex(ValueError, 'obsolete app settings editor invocation'):
             gate.check_dex((*good.items(), *gate.class_blocks(io.StringIO(stale))))
+
+    def test_calibration_row_keeps_the_exact_virtual_measurement_entry(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        rules = (root / 'app/proguard.cfg').read_text()
+        gate.check_calibration_row_retention_source(rules)
+        for old, new in (
+            ('public long measureCalibrationRow', 'public int measureCalibrationRow'),
+            ('public long measureCalibrationRow', 'public static long measureCalibrationRow'),
+            ('int, int, boolean, boolean);', 'int, boolean, boolean);'),
+            ('nativecomponents.reverb.ClearanceDialResources', 'nativecomponents.reverb.OtherResources'),
+            ('-keepclassmembers class app.smallthingz.nativecomponents.reverb.ClearanceDialResources', ''),
+        ):
+            self.assertEqual(rules.count(old), 1)
+            with self.subTest(edge=old), self.assertRaisesRegex(ValueError, 'calibration row JNI retention'):
+                gate.check_calibration_row_retention_source(rules.replace(old, new))
+
+    def test_calibration_row_uses_stable_localized_measurements_and_real_reservation(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        shared = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        paths = [root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ClearanceDialBinding.kt',
+                 shared / 'ClearanceDialResources.kt', shared / 'NativeCalibrationPressButton.kt',
+                 root / gate.RENDERER_SRC / 'window.rs', root / gate.RENDERER_SRC / 'clearance_dial.rs']
+        raw = [p.read_text() for p in paths]
+        gate.check_calibration_row_measurement_sources(*raw)
+        for i, old, new in (
+            (0, 'R.string.common_cancel, R.string.cancel,', 'R.string.common_cancel, R.string.common_cancel,'),
+            (1, 'typography, 0, 0, 0, 0)', 'typography, 1, 1, 1, 1)'),
+            (1, 'cached.config == config', 'true'),
+            (1, 'cached.width == actionWidth', 'true'),
+            (1, 'cached.onboarding == onboarding', 'true'),
+            (1, 'val icon = (20 * density).roundToInt()', 'val icon = 0'),
+            (1, 'val padding = 2 * (12 * density).roundToInt()', 'val padding = 12'),
+            (1, '(actionWidth - padding - icon - gap)', '(actionWidth - padding)'),
+            (1, 'actionLabelHeight(label, releaseLabel, textWidth, icon, vertical)', '0'),
+            (1, 'if (onboarding) onboardingCancelLabel else cancelLabel', 'cancelLabel'),
+            (1, 'label.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))', 'label.measure(widthSpec, widthSpec)'),
+            (1, 'action.toLong() and 0xffff_ffffL', 'action.toLong()'),
+            (2, 'isSingleLine = false', 'isSingleLine = true'),
+            (2, 'Gravity.CENTER_VERTICAL or Gravity.START', 'Gravity.TOP or Gravity.START'),
+            (2, 'else TEXT_DIRECTION_LTR', 'else TEXT_DIRECTION_RTL'),
+            (3, 'measureCalibrationRow', 'maximumLabelHeight'),
+            (3, '(Landroid/widget/FrameLayout;IIZZ)J', '(Landroid/widget/FrameLayout;IZ)I'),
+            (3, '(self.page.route == "onboarding").into()', 'false.into()'),
+            (4, 'if width < 0', 'if width <= 0'),
+            (4, 'fit_height.max(action_height)', 'fit_height'),
+            (4, '(height - action_height) / 2', '0'),
+            (4, 'if typed_pair.is_some() { fit_height } else { height }', 'height'),
+            (4, 'if typed_pair.is_none() && extra == 0', 'if extra <= 0'),
+            (4, '*bottom += extra;', '*bottom += 0;'),
+        ):
+            self.assertEqual(raw[i].count(old), 1)
+            changed = raw.copy(); changed[i] = changed[i].replace(old, new)
+            with self.subTest(source=paths[i], edge=old), self.assertRaisesRegex(ValueError, 'calibration row'):
+                gate.check_calibration_row_measurement_sources(*changed)
+
+    def test_calibration_label_typography_uses_shared_font_without_moving_content(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = [root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ClearanceDialBinding.kt',
+                 root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeCalibrationPressButton.kt',
+                 root / gate.SUPPLIER_ROOT / 'java' / (gate.TEXT_PORT[1:-1] + '.java'),
+                 root / gate.RENDERER_SRC / 'typography.rs']
+        raw = [p.read_text() for p in paths]
+        gate.check_calibration_label_typography_sources(*raw)
+        for i, old, new in (
+            (0, 'R.string.silence_calibration_hint,\n        reverbTypography,', 'R.string.silence_calibration_hint,'),
+            (1, 'private val typography: TextViewTypography?', 'private var typography: TextViewTypography?'),
+            (1, 'this(closeGlyph, sampling, hint, null)', 'this(closeGlyph, sampling, hint, typography)'),
+            (1, 'typography?.bindRole(button, TextViewTypography.LABEL)', 'typography?.bindClearanceLabel(button, false)'),
+            (1, 'TextViewTypography.LABEL', 'TextViewTypography.BODY_SMALL'),
+            (1, '!TextUtils.equals(text, item.label)', 'text != item.label'),
+            (1, '        ids.bindLabel(this)\n        if (retired) return\n        bindCancelGlyph()', '        bindCancelGlyph()'),
+            (1, '        ids.bindLabel(this)\n        if (retired) return', '        ids.bindLabel(this)'),
+            (1, '        if (!retired) ids.bindLabel(this)\n', ''),
+            (2, 'int paragraphDirection = token == LIBRARY_DATE_HEADER', 'int paragraphDirection = token == LABEL'),
+            (3, 'Self::Label => Recipe::new(14., 20., 600, 0.1, Default, false)',
+                 'Self::Label => Recipe::new(14., 20., 500, 0.1, Default, false)'),
+        ):
+            self.assertEqual(raw[i].count(old), 1)
+            changed = raw.copy()
+            changed[i] = changed[i].replace(old, new)
+            with self.subTest(source=paths[i], edge=old), self.assertRaisesRegex(ValueError, 'calibration label typography'):
+                gate.check_calibration_label_typography_sources(*changed)
+
+    def test_clearance_label_typography_uses_real_port_and_both_probes(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        shared = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        paths = [root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/ClearanceDialBinding.kt',
+                 shared / 'ClearanceDialResources.kt', shared / 'ClearanceDial.kt',
+                 root / gate.SUPPLIER_ROOT / 'java' / (gate.TEXT_PORT[1:-1] + '.java'),
+                 root / gate.RENDERER_SRC / 'typography.rs']
+        raw = [p.read_text() for p in paths]
+        gate.check_clearance_label_typography_sources(*raw)
+        for i, old, new in (
+            (0, 'SILENCE_DEFAULT_CLEARANCE_DB,\n    reverbTypography,', 'SILENCE_DEFAULT_CLEARANCE_DB,'),
+            (1, 'private val typography: TextViewTypography?', 'private var typography: TextViewTypography?'),
+            (1, 'maximum, defaultValue, null)', 'maximum, defaultValue, typography)'),
+            (1, 'label.layoutDirection == View.LAYOUT_DIRECTION_RTL', 'false'),
+            (1, '            bindValueLabel(this)\n', ''),
+            (2, '        if (generation != expected) return\n        spec.bindValueLabel(label)\n',
+                 '        if (generation != expected) return\n'),
+            (2, '        label.layoutDirection = layoutDirection\n        spec.bindValueLabel(label)\n', ''),
+            (2, '        if (generation != expected || closed) return\n', ''),
+            (2, '        spec.bindValueLabel(maximumLabel)\n', ''),
+            (2, '        spec.bindValueLabel(maximumLabel)\n        maximumLabel.measure(atMost, unspecified)',
+                 '        maximumLabel.measure(atMost, unspecified)\n        spec.bindValueLabel(maximumLabel)'),
+            (3, 'bind(view, LABEL, null, rtl ? View.TEXT_DIRECTION_RTL : View.TEXT_DIRECTION_LTR);',
+                 'bind(view, BODY_SMALL, null, rtl ? View.TEXT_DIRECTION_RTL : View.TEXT_DIRECTION_LTR);'),
+            (3, 'bind(view, LABEL, null, rtl ? View.TEXT_DIRECTION_RTL : View.TEXT_DIRECTION_LTR);',
+                 'bind(view, LABEL, null, rtl ? View.TEXT_DIRECTION_LTR : View.TEXT_DIRECTION_RTL);'),
+            (4, 'Self::Label => Recipe::new(14., 20., 600, 0.1, Default, false)',
+                 'Self::Label => Recipe::new(14., 20., 500, 0.1, Default, false)'),
+        ):
+            self.assertEqual(raw[i].count(old), 1)
+            changed = raw.copy()
+            changed[i] = changed[i].replace(old, new)
+            with self.subTest(source=paths[i], edge=old), self.assertRaisesRegex(ValueError, 'clearance label typography'):
+                gate.check_clearance_label_typography_sources(*changed)
+
+    def test_typography_terminal_line_boundary_source(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        path = root / gate.SUPPLIER_ROOT / 'java' / (gate.TEXT_PORT[1:-1] + '.java')
+        raw = path.read_text()
+        gate.check_typography_terminal_line_source(raw)
+        for old, new in [(' || end == 0', ''), (" || text.charAt(end - 1) == '\\n'", ''), ("text.charAt(end - 1) == '\\n'", "text.charAt(end - 1) != '\\n'")]:
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(edge=old), self.assertRaisesRegex(ValueError, 'typography terminal-line'):
+                gate.check_typography_terminal_line_source(raw.replace(old, new))
+
+    def test_library_header_direction_uses_existing_directed_paragraph_source(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        path = root / gate.SUPPLIER_ROOT / 'java' / (gate.TEXT_PORT[1:-1] + '.java')
+        raw = path.read_text()
+        gate.check_library_header_direction_source(raw)
+        for old, new in (
+            ('int paragraphDirection = token == LIBRARY_DATE_HEADER', 'int paragraphDirection = true'),
+            ('view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL', 'false'),
+            ('? View.TEXT_DIRECTION_RTL : View.TEXT_DIRECTION_LTR) : 0;',
+             '? View.TEXT_DIRECTION_LTR : View.TEXT_DIRECTION_RTL) : 0;'),
+            ('bind(view, token, null, paragraphDirection);', 'bind(view, token, null, 0);'),
+            ('boolean recording = token == RECORDING_TITLE || paragraphDirection != 0;',
+             'boolean recording = token == RECORDING_TITLE;'),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(edge=old), self.assertRaisesRegex(ValueError, 'Library header'):
+                gate.check_library_header_direction_source(raw.replace(old, new))
+
+    def test_library_date_header_port(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = [root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeLibraryScreen.kt',
+                 root / gate.RENDERER_SRC / 'catalog.rs', root / gate.RENDERER_SRC / 'window.rs',
+                 root / gate.SUPPLIER_ROOT / 'java' / (gate.TEXT_PORT[1:-1] + '.java'),
+                 root / 'native-components/platform/android/consumer-rules.pro']
+        sources = [p.read_text() for p in paths]
+        gate.check_library_date_header(*sources)
+        name = 'measureLibraryDateHeader'
+        for i, old, new in ((1, 'MeasuredParts::LibraryHeader(children[0], class)', 'MeasuredParts::Timestamp(children[0])'),
+                            (1, 'rows.is_prefix_text(slot) &&', ''),
+                            (2, '=> "library-recovery-header"', '=> "library-date-header"'),
+                            (2, name, 'measureTimestamp'), (3, 'timestampTag, dateHeaderBinder);', 'timestampTag, timestampBinder);'),
+                            (4, name, 'measureTimestamp')):
+            altered = sources.copy()
+            self.assertIn(old, altered[i])
+            altered[i] = altered[i].replace(old, new)
+            with self.subTest(source=paths[i]), self.assertRaises(ValueError):
+                gate.check_library_date_header(*altered)
+        blocks = dict(fixture_blocks(listener()))
+        owner = gate.TEXT_PORT
+        with self.assertRaisesRegex(ValueError, name):
+            gate.check_dex((blocks | {owner: blocks[owner].replace(name, 'unusedDate')}).items())
 
     def test_timestamp_lookup_and_nullable_result(self):
         root = Path(gate.__file__).resolve().parents[1]
@@ -2063,8 +3173,8 @@ class PackageBoundaryTest(unittest.TestCase):
     def test_settings_static_lookups_in_successor_only(self):
         renderer = (Path(gate.__file__).resolve().parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
         gate.check_static_lookups(renderer)
-        for owner, other in ((gate.SETTINGS_SELECTORS, gate.SETTINGS_STORAGE),):
-            for name, sig in gate.MANAGED[owner].items():
+        for owner, other in ((gate.SELECTOR_SLOTS, gate.SETTINGS_STORAGE),):
+            for name, sig in gate.CURRENT_MANAGED[owner].items():
                 self.assertTrue({owner[1:-1], name, sig} <= gate.lookup_literals())
                 for old, new in ((owner[1:-1], other[1:-1]), ('call_static_method', 'call_method'), (sig, '()I')):
                     with self.subTest(owner=owner, method=name, change=new), self.assertRaisesRegex(ValueError, 'missing Rust static lookup'):
@@ -2075,19 +3185,96 @@ class PackageBoundaryTest(unittest.TestCase):
                 self.assertNotIn(owner[1:-1], gate.lookup_literals(contract))
 
     def test_capture_control_packet_order_and_bound(self):
-        src = Path(gate.__file__).resolve().parents[1] / 'app/src'
-        managed = src / 'nativeAndroid/java/app/smallthingz/reverb'
-        style = (managed / 'NativeCaptureControlStyle.kt').read_text()
-        window = (managed / 'NativeReverbWindow.kt').read_text()
-        rust = (src.parents[1] / gate.RENDERER_SRC / 'window.rs').read_text()
-        gate.check_capture_packet(style, window, rust)
-        for changed, native in ((style.replace('actionSizeDp, one, loop)', 'actionSizeDp, loop, one)'), rust),
-                                (style, rust.replace('[0; 11]', '[0; 12]'))):
-            with self.assertRaisesRegex(ValueError, 'capture control packet'):
-                gate.check_capture_packet(changed, window, native)
-        self.assertNotIn('captureControlInputs', gate.CURRENT_EXPORTS[gate.RENDERER])
-        self.assertIn('captureControlInputs', gate.lookup_literals())
-        self.assertNotIn('captureControlInputs', gate.lookup_literals(gate.RENAME_CAPTURE))
+        root = Path(gate.__file__).resolve().parents[1]
+        window = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt'
+        style = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeCaptureControlStyle.kt'
+        rust = root / gate.RENDERER_SRC
+        roster = {style, window}
+        gate.check_current_capture(roster, root, window)
+        java = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'RendererBridge.java'
+        gate.check_supplier_source(java.read_text(), gate.RENDERER)
+        gate.check_rust_signatures((rust / 'lib.rs').read_text(), gate.RENDERER, gate.CURRENT_METHODS)
+        for wrong in (roster - {style}, roster | {window.with_name(style.name)}):
+            with self.assertRaisesRegex(ValueError, 'selected capture control packet'):
+                gate.check_current_capture(wrong, root, window)
+        original = Path.read_text
+        for path, old, new, count in (
+                (window, 'previewCaptureMeasure.presentMeasuredCapture(content', 'captureMeasure.presentMeasuredCapture(content', 1),
+                (window, 'presentScene(bytes, words, sceneHandle, sceneDark)', 'presentScene(bytes, words)', 1),
+                (window, 'captureWords: IntArray? = presentMeasurementRequest(route)', 'captureWords: IntArray? = null', 2),
+                (style, 'finishPresent(initialRequest)', 'finishPresent(null)', 1),
+                (style, 'if (accessory == null || !accessoryFitReady(request, ticket, fit)) return null',
+                 'if (accessory == null) return null', 1),
+                (style, 'val admitted = accessory.admitsTerminal(first)', 'val admitted = true', 1),
+                (style, '!accessory.acceptsResult(first, result)', 'false', 1),
+                (style, 'present(null, fit)', 'present(null, request)', 1),
+                (style, 'choices != 3', 'choices == 0', 1),
+                (rust / 'window/home_readout.rs', 'r.shape == shape', 'true', 1),
+                (rust / 'window/home_readout.rs', 'geometry[20] = ticket', 'geometry[20] = 0', 1),
+                (window, '"home" -> captureMeasure.borrowForPresent()', '"home" -> null', 1),
+                (window, 'tileGutterDp, 0, null)', 'tileGutterDp, 0, captureMeasure.borrowForPresent())', 1),
+                (style, 'discardIconReceipt()\n        return words', 'discardIconReceipt()\n        return words.copyOf()', 1),
+                (style, ' || phase != (if (finalized) 4 else 3)', '', 1),
+                (style, 'words[ONE_HEIGHT] = one.measuredHeight', 'words[ONE_HEIGHT] = loop.measuredHeight', 1),
+                (style, 'words[LOOP_HEIGHT] = -1', 'words[LOOP_HEIGHT] = 0', 1),
+                (rust / 'window.rs', 'i.id.starts_with("home.capture.")', 'true', 1),
+                (rust / 'window.rs', 'density, dialog, role,', 'density, dialog, None,', 1),
+                (rust / 'window.rs', 'LibraryLabel::OrdinaryDuration) => Some(theme.muted)', 'LibraryLabel::OrdinaryDuration) => None', 1),
+                (rust / 'window.rs', 'LibraryLabel::TrimSelected) => Some(theme.accent)', 'LibraryLabel::TrimSelected) => Some(theme.ink)', 1),
+                (rust / 'window.rs', 'rename.map(|_| if enabled', 'None.map(|_| if enabled', 1),
+                (rust / 'window.rs', 'self.callbacks.actions.borrow_mut().revoke_offer();', '()', 1),
+                (rust / 'window.rs', '[0; 11]', '[0; 10]', 1),
+                (rust / 'lib.rs', 'Some((&capture_words, capture_words.len(env)?))', 'None', 1)):
+            raw = original(path)
+            self.assertIn(old, raw)
+            with self.subTest(file=path.name, old=old, count=count), patch.object(
+                    Path, 'read_text', lambda p: (new.join(raw.rsplit(old, 1)) if count == 2 else raw.replace(old, new, 1)) if p == path else original(p)):
+                with self.assertRaisesRegex(ValueError, 'capture'):
+                    gate.check_current_capture(roster, root, window)
+
+    def test_mounted_incident_detail_refit_sources(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        window = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt'
+        owner = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeIncidentDetailMeasure.kt'
+        roster = {owner, window}
+        rust = root / gate.RENDERER_SRC
+        gate.check_current_incident_details(roster, root, window)
+        java = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'RendererBridge.java'
+        gate.check_supplier_source(java.read_text(), gate.RENDERER)
+        gate.check_rust_signatures((rust / 'lib.rs').read_text(), gate.RENDERER, gate.CURRENT_METHODS)
+        for wrong in (roster - {owner}, roster | {window.with_name(owner.name)}):
+            with self.assertRaisesRegex(ValueError, 'incident measure input'):
+                gate.check_current_incident_details(wrong, root, window)
+        original = Path.read_text
+        for path, old, new in (
+                (window, 'changedHeights(visual.items, content, geometry)', 'changedHeights(items, content, geometry)'),
+                (window, 'changedHeights(items, checkNotNull(contentHost), geometry)', 'changedHeights(items, content, geometry)'),
+                (window, 'if (heights != null) geometry = RendererBridge.refitIncidentDetails(', 'if (heights != null) RendererBridge.refitIncidentDetails('),
+                (window, 'refitIncidentDetails(\n                    temporary', 'refitIncidentDetails(\n                    handle'),
+                (owner, 'getChildAt(first + index)', 'getChildAt(first + slot)'),
+                (owner, 'geometry[offset + 3].toLong() - geometry[offset + 1]', 'geometry[offset + 4].toLong() - geometry[offset + 2]'),
+                (owner, 'heights[slot] = height', 'heights[0] = height'),
+                (rust / 'lib.rs', 'None, capture, None, None, request', 'None, None, capture, None, request'),
+                (rust / 'lib.rs', 'prior,&trim_metrics)),None,None', 'prior,&trim_metrics)),None,Some(&heights)'),
+                (rust / 'lib.rs', 'None, None, Some(&heights)', 'None, Some(&heights), None'),
+                (owner, 'tag == GROUP_FIT || tag == DAY_FIT', 'tag == DAY_FIT'),
+                (owner, 'tag == DAY_FIT && day(item)', 'tag != 0 && day(item)'),
+                (window, 'intArrayOf(INCIDENT_DAY_HEADING_FIT)', 'intArrayOf(INCIDENT_HEADING_FIT)'),
+                (owner, 'maxOf(headingFloor, text.measuredHeight)', 'text.measuredHeight'),
+                (owner, 'if (tagged) heights[priorSlot++] = tag', 'if (tagged) heights[priorSlot++] = 0'),
+                (window, 'offset == geometry.lastIndex', 'true'),
+                (rust / 'window.rs', 'prior_incident.filter(|(_, old)| *old == metrics)', 'prior_incident'),
+                (rust / 'window.rs', 'if !counts.accepts_len(len, offered)', 'if len == 0'),
+                (rust / 'window.rs', 'tag == crate::incidents::DAY_FIT && crate::incidents::day_heading(item)', 'crate::incidents::day_heading(item)'),
+                (rust / 'incidents.rs', 'packet.first().copied() != offered', 'false'),
+                (rust / 'incidents.rs', 'i32::try_from(bottom)', 'i32::try_from(top)'),
+                (rust / 'incidents.rs', 'previous >= *index', 'previous > *index'),
+                (rust / 'incidents.rs', 'filter(|h| *h >= 0)', 'filter(|_| true)')):
+            raw = original(path)
+            self.assertIn(old, raw)
+            with self.subTest(path=path.name, old=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new, 1) if p == path else original(p)):
+                with self.assertRaisesRegex(ValueError, 'incident'):
+                    gate.check_current_incident_details(roster, root, window)
 
     def test_incident_heights_use_managed_window_receiver(self):
         name = 'incidentDetailHeights'
@@ -2097,7 +3284,8 @@ class PackageBoundaryTest(unittest.TestCase):
         for broken in (rust.replace('.owner.', '.dialog.'), rust.replace('()[I', '()[J')):
             with self.assertRaisesRegex(ValueError, name):
                 gate.check_incident_lookup(window, broken)
-        self.assertIn(name, gate.lookup_literals())
+        self.assertIn(name, gate.lookup_literals(gate.INCIDENT_CAPTURE))
+        self.assertNotIn(name, gate.lookup_literals())
         self.assertNotIn(name, gate.CURRENT_EXPORTS[gate.RENDERER])
         self.assertNotIn(name, gate.lookup_literals(gate.RENAME_CAPTURE))
 
@@ -2217,6 +3405,405 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed'):
                     gate.check_blob_sources(wrong, root, window)
 
+    def test_home_body_renderer_sources(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        self.receipts()
+        java = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        gate.check_home_body_renderer(java, root)
+        owner, = (p for p in java if p.name == 'HomeRangeBackBody.java')
+        pose, = (p for p in java if p.name == 'HomeRangePose.java')
+        painter, = (p for p in java if p.name == 'HomeRangeBodyPainter.java')
+        with self.assertRaisesRegex(ValueError, 'missing or shadowed HomeRangeBodyPainter'):
+            gate.check_home_body_renderer(java - {painter}, root)
+        with self.assertRaisesRegex(ValueError, 'missing or shadowed HomeRangePose'):
+            gate.check_home_body_renderer(java - {pose}, root)
+        with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+            gate.check_home_body_renderer(java - {owner}, root)
+        read = Path.read_text
+        for path, old, new, diagnostic in ((owner, 'float start, float end', 'double start, float end', 'Java native declarations'),
+                (owner, 'if (id != 0) drop(id);', 'id = 0;', 'disconnected Home body lease'),
+                (owner, 'emphasisColor, coarseBuilt, detailBuilt, detailAvailable, coarseFront, detailFront, phase);', 'emphasisColor, coarseBuilt, detail.length, detailAvailable, coarseFront, detailFront, phase);', 'disconnected Home body lease'),
+                (root / gate.RENDERER_SRC / 'range/home_back_body.rs', 'b, detail_built, detail_available', 'b, m as i32, true', 'accepted progressive frame'),
+                (root / gate.RENDERER_SRC / 'range/home_back_body.rs', '|| coarse_built as usize > n || detail_built as usize > m', '', 'accepted progressive frame'),
+                (root / gate.RENDERER_SRC / 'range/home_back_body.rs', 'id: i64, morph: f32', 'id: i32, morph: f32', 'incompatible Rust signatures')):
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    gate.check_home_body_renderer(java, root)
+        native = root / gate.RENDERER_SRC / 'range/home_back_body.rs'
+        for path, old, new, diagnostic in (
+                (owner, 'lastMorph = Float.NaN;\n        long id = handle;', 'long id = handle;', 'Home body lease'),
+                (native, 'PreparedWaveform::Empty => 1', 'PreparedWaveform::Empty => 0', 'Home contour copy-out'),
+                (native, 'Rc::ptr_eq(v, &owner)', 'true', 'Home contour copy-out'),
+                (native, 'output.len(env)? != 512', 'output.len(env)? < 1', 'Home contour copy-out'),
+                (painter, ' | Paint.DITHER_FLAG', '', 'Home Android contour painter'),
+                (painter, 'if (kind == 1) return;', 'if (kind == 0) return;', 'Home Android contour painter'),
+                (painter, 'path.lineTo(width * i / denominator, center + amplitudes[offset + i]);', 'path.lineTo(width, center);', 'Home Android contour painter'),
+                (painter, '.24f), alpha(body, .32f)', '.24f), alpha(body, .30f)', 'Home Android material'),
+                (painter, 'Math.min(detailFront, coarseFront)', 'detailFront', 'Home Android material'),
+                (painter, 'Math.rint(fraction * 255f)', 'Math.round(fraction * 255f)', 'Home Android material'),
+                (painter, 'restore(canvas, selectedSave, selectedFailure);', 'restore(canvas, selectedSave, null);', 'Home Canvas failure restoration')):
+            self.assertIn(old, read(path))
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    gate.check_home_body_renderer(java, root)
+        self.assertEqual(gate.CURRENT_EXPORTS[gate.HOME_BODY], {'open': '([F[FFFIIFIIIIIZFFF)J', 'paint': '(JF[F)I', 'drop': '(J)V'})
+        self.assertIn(gate.HOME_BODY, gate.library_owners(gate.RENDERER_LIB, 'current'))
+        self.assertNotIn(gate.HOME_BODY, gate.library_owners(gate.MOVE_LIB, 'current'))
+        prefix = 'Java_' + gate.HOME_BODY[1:-1].replace('/', '_') + '_'
+        for name in gate.HOME_BODY_ABI:
+            wrong_dso = {gate.MOVE_LIB: "Symbol table '.dynsym'\nDynamic section at offset 0\n"
+                         + '1: 0 8 FUNC GLOBAL DEFAULT 12 ' + prefix + name}
+            with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + prefix + name):
+                gate.check_surface_linkage('fixture', wrong_dso)
+        for profile in (gate.CAPTURE, gate.STATIC_SHIM_CAPTURE, *gate.CAPTURE_IDENTITIES):
+            self.assertNotIn(gate.HOME_BODY, gate.contract_tables(profile)[0])
+
+    def test_onboarding_back_preview_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        read = Path.read_text
+        for java, task, owners in ((False, 'Kotlin', ('NativeOnboardingBack.kt',)),
+                                   (True, 'JavaWithJavac', ('NativeOnboardingPreviewText.java', 'NativeOnboardingPreviewLayers.java'))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            selected = {p.name: p for p in paths}
+            check = lambda inputs: gate.check_onboarding_back_sources(inputs, root, java=java)
+            check(paths)
+            for name in owners:
+                for wrong in (paths - {selected[name]}, paths | {(app / name).with_suffix('.kt')}):
+                    with self.assertRaisesRegex(ValueError, 'back-preview'):
+                        check(wrong)
+            mutations = ((owners[0], 'child.setAccessibilityDelegate(this)'), (owners[0], 'layers = projection.current()'),
+                         (owners[1], 'requireNonNull(foreground, "foreground")')) if java else (
+                ('MainActivity.kt', 'NativeOnboardingBack(screen, renderer::mountedOnboardingPager)'),
+                ('NativeReverbWindow.kt', 'it.hasWindowFocus() && it.pager.width > 0'),
+                ('NativeOnboardingPagerHost.kt', 'previewText.bind(content)'),
+                ('NativeOnboardingPagerHost.kt', 'it.preview === viewport'),
+                ('NativeOnboardingScreen.kt', 'commit && ownsBackPhase(phase)'))
+            for name, edge in mutations:
+                path = selected[name]
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected back-preview edge'):
+                        check(paths)
+
+    def test_wav_header_selected_producers(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, names in ((True, 'JavaWithJavac', ('WavEncoding.java', 'WavPayloadWriter.java')),
+                (False, 'Kotlin', ('RecorderPreferences.kt', 'WavAudioFileWriter.kt', 'DurableSaveCoordinator.kt'))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            selected = {p.name: p for p in paths}
+            check = lambda inputs: gate.check_wav_header_sources(inputs, root, java=java)
+            check(paths)
+            for name in names:
+                for wrong in (paths - {selected[name]}, paths | {self.root / name}):
+                    with self.assertRaisesRegex(ValueError, 'WAV'):
+                        check(wrong)
+            if java:
+                writer = selected['WavPayloadWriter.java']
+                mutations = (
+                    (writer, 'output.write(buffer) <= 0', 'output.write(buffer) < 0'),
+                    (writer, 'payloadWriteFailure = primary;', 'payloadWriteFailure = null;'),
+                    (writer, 'writeHeader(totalSampleBytesWritten);', 'writeHeader(0);'),
+                    (writer, 'finalizedDigest = digest.digest();', 'finalizedDigest = new byte[0];'),
+                    (writer, 'protected final void finishWav()', 'protected final synchronized void finishWav()'))
+            else:
+                coordinator = selected['DurableSaveCoordinator.kt']
+                mutations = (
+                    (coordinator, 'request.sampleFormat.wavEncoding.validatedHeaderSize(request.sampleRate, request.channelCount, 0L)', 'request.sampleFormat.wavEncoding.headerSize'),
+                    (coordinator, 'val headerSize = format.wavEncoding.validatedHeaderSize(request.sampleRate, request.channelCount, 0L)', 'val headerSize = format.wavEncoding.headerSize'),
+                    (selected['WavAudioFileWriter.kt'], '@Synchronized\n    override fun write(', 'override fun write('),
+                    (selected['WavAudioFileWriter.kt'], '= finishWav()', '= worker.finishWav()'),
+                    (coordinator, 'readFully(header)', 'readFully(ByteArray(header.size))'),
+                    (coordinator, '!header.contentEquals(', 'false && !header.contentEquals('))
+            for path, old, new in mutations:
+                original = read(path)
+                self.assertEqual(original.count(old), 1, old)
+                with self.subTest(edge=old), patch.object(Path, 'read_text',
+                        lambda p: original.replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'WAV header edge'):
+                        check(paths)
+
+    def test_library_row_intent_selected_and_live(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        for java, task, name in ((False, 'Kotlin', 'NativeLibraryScreen.kt'), (True, 'JavaWithJavac', 'LibraryRowGesture.java')):
+            inputs = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            check = lambda paths: gate.check_library_row_intent(paths, root, java=java)
+            check(inputs)
+            path, = (p for p in inputs if p.name == name)
+            for wrong in (inputs - {path}, inputs | {app / 'NativeLibraryRowGesture.kt'}, inputs | {app / 'LibraryRowGesture.java'}):
+                with self.assertRaisesRegex(ValueError, 'row intent'):
+                    check(wrong)
+            if not java:
+                read = Path.read_text
+                text = read(path)
+                edge = 'LibraryRowGesture.resolve(gesture, marked.isNotEmpty())'
+                self.assertIn(edge, text)
+                # The supplier symbol still appears, but its answer cannot reach live dispatch.
+                dead = text.replace(edge, 'null.also { ' + edge + ' }')
+                with patch.object(Path, 'read_text', lambda p: dead if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected live row intent'):
+                        check(inputs)
+
+    def test_home_timeline_actual_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in paths}
+        check = lambda inputs: gate.check_home_timeline_sources(inputs, root)
+        check(paths)
+        leaf = selected['NativeHomeTimelineControls.kt']
+        old = selected['NativeReverbWindow.kt'].with_name(leaf.name)
+        for wrong in (paths - {leaf}, paths - {leaf} | {old}, paths | {old}, paths - {selected['NativeHomeRangeContent.kt']}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed Home timeline'):
+                check(wrong)
+        read = Path.read_text
+        for name, edge in (
+                ('NativeHomeRangeContent.kt', 'NativeHomeTimelineControls(view, durationSeconds,'),
+                ('NativeHomeRangeContent.kt', 'edit = input::editEndpoint'),
+                ('NativeHomeRangeContent.kt', 'laterLabelId = R.string.range_endpoint_later'),
+                ('NativeHomeTimelineControls.kt', 'place(view, wave.left'),
+                ('NativeReverbWindow.kt', 'controls?.mount(parent, timeline)'),
+                ('NativeReverbWindow.kt', '.waveformBounds(slot, view.resources.displayMetrics.density)'),
+                ('NativeReverbWindow.kt', 'controls?.unmount()')):
+            path = selected[name]
+            self.assertIn(edge, read(path))
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'missing Home timeline edge'):
+                    check(paths)
+
+    def test_onboarding_pager_real_frame_route(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        read = Path.read_text
+        for java, task, owners in ((False, 'Kotlin', ('NativeOnboardingPagerViewport.kt', 'NativeOnboardingPagerReveal.kt')),
+                                   (True, 'JavaWithJavac', ('NativeOnboardingPagerMotion.java', 'ReverbDurationScale.java'))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            check = lambda selected: gate.check_onboarding_pager_sources(selected, root, java=java)
+            check(paths)
+            if not java:
+                gate.check_onboarding_accessibility_sources(paths, root)  # same actual supplier viewport marker
+            selected = {p.name: p for p in paths}
+            for name in owners:
+                old = (app / name).with_suffix('.kt')
+                for wrong in (paths - {selected[name]}, paths | {old}, paths - {selected[name]} | {old}):
+                    with self.assertRaisesRegex(ValueError, 'pager'):
+                        check(wrong)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'pager motion'):
+                    check(paths | {app / 'NativeOnboardingPagerMotion.kt'})
+            mutations = ((owners[0], 'consumeLogicalDelta.consume(delta)'),
+                         (owners[1], 'Build.VERSION.SDK_INT >= 33'), (owners[1], 'Settings.Global.ANIMATOR_DURATION_SCALE, 1f')) if java else (
+                ('NativeOnboardingScreen.kt', 'collectActions = index == publicationStep'),
+                ('NativeOnboardingScreen.kt', 'NativeFormEntries(title, NativePage, collectActions)'),
+                (owners[0], '= consumeLogicalDelta(deltaPx)'), (owners[0], 'current.onPosition(nextPage'),
+                ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible)'), (owners[0], 'model = null'))
+            for name, edge in mutations:
+                path = selected[name]
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'missing pager edge'):
+                        check(paths)
+            if not java:
+                gate.check_onboarding_accessibility_sources(paths, root)  # same actual supplier viewport marker
+
+    def test_onboarding_accessibility_origin(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        app = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
+        read = Path.read_text
+        for java, task, names in (
+                (False, 'Kotlin', ('NativeReverbWindow.kt', 'NativeOnboardingPagerHost.kt', 'NativeOnboardingPagerViewport.kt')),
+                (True, 'JavaWithJavac', ('NativeOnboardingRowAccessibility.java',))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            selected = {p.name: p for p in paths}
+            check = lambda inputs: gate.check_onboarding_accessibility_sources(inputs, root, java=java)
+            check(paths)
+            for name in names:
+                for wrong in (paths - {selected[name]}, paths | {app / 'shadow' / name}):
+                    with self.subTest(task=task, name=name), self.assertRaisesRegex(ValueError, 'onboarding accessibility'):
+                        check(wrong)
+            with self.assertRaisesRegex(ValueError, 'onboarding accessibility'):
+                check(paths | {app / 'NativeOnboardingRowAccessibility.kt'})
+            mutations = (('NativeOnboardingRowAccessibility.java', 'super.onInitializeAccessibilityNodeInfo'),) if java else (
+                ('NativeReverbWindow.kt', 'onboardingKeys?.let'), ('NativeReverbWindow.kt', 'NativeOnboardingRowAccessibility.INSTANCE'),
+                ('NativeOnboardingPagerHost.kt', 'NativeOnboardingRowAccessibility.PagerHost'),
+                ('NativeOnboardingPagerViewport.kt', 'NativeOnboardingRowAccessibility.PagerViewport'))
+            for name, old in mutations:
+                path = selected[name]
+                self.assertIn(old, read(path))
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, 'wrong') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'onboarding accessibility'):
+                        check(paths)
+
+    def test_incident_gesture_mounted_source(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        check = lambda selected: gate.check_incident_gesture_sources(selected, root)
+        check(paths)
+        selected = {p.name: p for p in paths}
+        window = selected['NativeReverbWindow.kt']
+        leaf = selected['NativeIncidentGestures.kt']
+        for wrong in (paths - {leaf}, paths | {window.with_name(leaf.name)}, paths - {leaf} | {window.with_name(leaf.name)},
+                      paths - {window}, paths - {selected['NativeScreen.kt']}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed incident'):
+                check(wrong)
+        read = Path.read_text
+        for path, old, occurrence in (
+                (selected['NativeScreen.kt'], ', IncidentGestureItem', 0),
+                (window, 'bindIncidentGestures(controls)', 0),
+                (leaf, 'selecting || !item.id.startsWith("row.")', 0),
+                (window, 'currentPublication() && incidentOccurrenceMenuAllowed()', 0),
+                (window, 'value != "context.open" || incidentOccurrenceMenuAllowed()', 0),
+                (window, 'items === published', 0),
+                (window, 'incidentFrame?.let(NativeIncidentGestures::clear)', 0),
+                (window, 'incidentFrame?.let(NativeIncidentGestures::clear)', 1)):
+            parts = read(path).split(old)
+            self.assertGreater(len(parts), occurrence + 1)
+            changed = old.join(parts[:occurrence + 1]) + 'wrong' + old.join(parts[occurrence + 1:])
+            with self.subTest(edge=old, occurrence=occurrence), patch.object(Path, 'read_text', lambda p: changed if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'physical incident gesture|item port|window route'):
+                    check(paths)
+
+    def test_action_focus_origin_and_window(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, name, edge in (
+                (False, 'Kotlin', 'NativeReverbWindow.kt', 'updating && !drawingPreview && view is android.widget.Button'),
+                (True, 'JavaWithJavac', 'NativeWindowActionFocus.java', 'button.setOnKeyListener(next)')):
+            inputs = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            path, = (p for p in inputs if p.name == name)
+            check = lambda paths: gate.check_action_focus_sources(paths, root, java=java)
+            check(inputs)
+            old = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeWindowActionFocus.kt'
+            for wrong in (inputs - {path}, inputs | {old}, inputs - {path} | {old.with_suffix('.java')}):
+                with self.assertRaisesRegex(ValueError, 'missing.*action-focus'):
+                    check(wrong)
+            self.assertIn(edge, read(path))
+            with patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'missing action-focus edge'):
+                    check(inputs)
+
+    def test_catalog_mounted_source_selection(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, names, mutations in (
+                (False, 'Kotlin', ('NativeCatalogScrollView.kt', 'NativeLibraryReveal.kt', 'NativeLibraryPanelViewport.kt'),
+                 (('NativeLibraryReveal.kt', 'if (!canPlace())', 'if (false)'),
+                  ('NativeReverbWindow.kt', 'bind(viewport, items, geometry, editor)', 'bind(viewport, emptyList(), geometry, editor)'),
+                  ('NativeReverbWindow.kt', 'host.addView(viewport, 0,', 'host.addView(dummy, 0,'),
+                  ('NativeLibraryPanelViewport.kt', ': NativeCatalogScrollView(context)', ': ShadowScrollView(context)'))),
+                (True, 'JavaWithJavac', ('NativeCatalogScrollMotion.java', 'CatalogScrollMotionJni.java', 'DetailRevealGeometry.java'),
+                 (('NativeCatalogScrollMotion.java', 'CatalogScrollMotionJni.sample(', 'dummy('),))):
+            paths = {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+            selected = {p.name: p for p in paths}
+            def check(inputs):
+                gate.check_catalog_sources(inputs, root, java=java)
+            check(paths)
+            for name in names:
+                other = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/shadow' / name
+                for wrong in (paths - {selected[name]}, paths | {other}, paths - {selected[name]} | {other}):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed Catalog'):
+                        check(wrong)
+            for name, old, new in mutations:
+                path = selected[name]
+                self.assertIn(old, read(path))
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'missing Catalog edge'):
+                        check(paths)
+
+    def test_home_root_geometry_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in inputs}
+        check = lambda: gate.check_home_transition_sources(inputs, root, selected['NativeReverbWindow.kt'])
+        check()
+        read = Path.read_text
+        for name, old, new in (
+                ('MainActivity.kt', 'rangeGeometryRoot = outer', 'rangeGeometryRoot = root'),
+                ('NativeBlobBinding.kt', 'HomeRangeRootGeometry.Capture.from(blob, it) }', 'HomeRangeRootGeometry.Capture.from(blob, it) ?: return null }'),
+                ('HomeRangeRootGeometry.kt', 'node.matrix.mapRect(bounds)', 'Unit'),
+                ('HomeRangeRootGeometry.kt', '!toRoot(view, host, localToHost)', '!toRoot(view, root, localToHost)'),
+                ('HomeRangeRootGeometry.kt', 'localToHost.postTranslate(host.scrollX.toFloat(), host.scrollY.toFloat())', 'Unit'),
+                ('HomeRangeRootGeometry.kt', 'localBounds.width() * .5f, localBounds.height() * .5f', 'target.width() * .5f, target.height() * .5f'),
+                ('NativeHomeRangeBackMotion.kt', 'if (!available()) { bodyFailed(this, epoch); return }', 'if (!available()) return'),
+                ('NativeHomeRangeBackMotion.kt', 'canvas.restoreToCount(saved)', 'Unit')):
+            path = selected[name]
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path,'read_text',lambda p: source.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError,'transition edge|Home body'):
+                    check()
+        with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+            gate.check_home_transition_sources(inputs - {selected['HomeRangeRootGeometry.kt']}, root, selected['NativeReverbWindow.kt'])
+
+    def test_home_transition_physical_body(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in paths}
+        window = selected['NativeReverbWindow.kt']
+        check = lambda: gate.check_home_transition_sources(paths, root, window)
+        check()
+        read = Path.read_text
+        for name, old, new in (
+                ('MainActivity.kt', ', home::acquireRangeBackBody', ''),
+                ('NativeHomeRangeBack.kt', 'if (view is NativeLibraryRangeView)', 'if (false)'),
+                ('NativeLibraryRangeView.kt', 'HomeRangeBackBody.acquireFrame(drawn.coarse, drawn.detail', 'HomeRangeBackBody.acquireFrame(null, null'),
+                ('NativeLibraryRangeView.kt', 'drawn.primary = libraryPrimary\n        drawn.track = libraryTrack\n        drawn.emphasis = libraryEmphasis', 'drawn.primary = libraryPrimary\n        drawn.track = libraryTrack\n        drawn.emphasis = libraryMarker'),
+                ('NativeHomeRangeContent.kt', 'body.draw(canvas, bounds, morph)', 'true'),
+                ('NativeHomeRangeContent.kt', 'homeRangeBackMorph(1f - raw)) ?: return null', 'homeRangeBackMorph(1f - raw)) ?: return dummyLease'),
+                ('NativeHomeRangeOpening.kt', 'PathInterpolator(.4f, 0f, .2f, 1f)', 'android.view.animation.LinearInterpolator()'),
+                ('NativeHomeRangeOpening.kt', 'captured.root as? ViewGroup', 'target.rootView as? ViewGroup'),
+                ('NativeHomeRangeOpening.kt', 'visual >= .96f', 'visual >= .90f'),
+                ('NativeHomeRangeOpening.kt', 'view.drawHomeOpeningBody(canvas, this, a, morph, w, h, density)', '0L'),
+                ('NativeHomeRangeOpening.kt', 'if (stamp < 0) decline(this)', 'Unit'),
+                ('NativeHomeRangeOpening.kt', 'val previous = animation\n        val shape = body ?: return', 'val previous = animation\n        val shape = checkNotNull(body)'),
+                ('NativeHomeRangeOpening.kt', 'if (handBack) requestSamples()', 'Unit'),
+                ('NativeLibraryRangeView.kt', 'if (drawn != null && drawn.opening === owner) drawn.valid = false', 'Unit'),
+                ('NativeLibraryRangeView.kt', '!closed && drawn.valid && homeDrawn === drawn', '!closed && homeDrawn === drawn'),
+                ('NativeLibraryRangeView.kt', '}, morph, rootPose = true)', '}, morph)'),
+                ('NativeHomeRangeBackMotion.kt', 'heldVisual = old.visual', 'heldVisual = homeRangeBackMorph(old.visual)'),
+                ('NativeHomeRangeBackMotion.kt', 'acquire(nextAnchor) ?: return false', 'acquire(nextAnchor) ?: return start(view, source, raw)'),
+                ('NativeHomeRangeBackMotion.kt', 'if (bodyEpoch == epoch && frame == null) complete()', 'complete()'),
+                ('NativeHomeRangeBackMotion.kt', 'if (!body.layer.draw(canvas, rect, morph, cx, cy, w, height, liveAlpha)) {',
+                 'canvas.drawPicture(checkNotNull(picture), rect)')):
+            path = selected[name]
+            self.assertEqual(read(path).count(old), 1)
+            with self.subTest(change=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Home body|transition edge'):
+                    check()
+
+    def test_selected_home_transition_path(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in inputs}
+        window = selected['NativeReverbWindow.kt']
+        check = lambda paths: gate.check_home_transition_sources(paths, root, window)
+        check(inputs)
+        for name in ('NativeHomeRangeOpening.kt', 'NativeHomeRangeBackMotion.kt', 'NativeHomeRangeBack.kt'):
+            for wrong in (inputs - {selected[name]}, inputs | {window.with_name(name)}):
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
+                    check(wrong)
+        read = Path.read_text
+        for name, edge in (('NativeHomeScreen.kt', 'content.openFrom(d.openingSource)'),
+                           ('NativeHomeRangeBack.kt', 'if (active != null) motion.progress(raw)'),
+                           ('MainActivity.kt', 'release { homeRangeBack?.clear() }'),
+                           ('NativeHomeRangeBackMotion.kt', 'current.body.layer.close()')):
+            with self.subTest(name=name), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == selected[name] else read(p)):
+                with self.assertRaisesRegex(ValueError, 'missing transition edge'):
+                    check(inputs)
+
     def test_selected_waveform_input_route(self):
         self.receipts()
         root = Path(gate.__file__).resolve().parents[1]
@@ -2226,18 +3813,182 @@ class PackageBoundaryTest(unittest.TestCase):
         check = lambda selected: gate.check_waveform_input_sources(selected, root, window)
         check(paths)
         old = window.with_name(leaf.name)
-        for wrong in (paths - {leaf}, paths - {leaf} | {old}, paths | {old}, paths - {window.with_name('NativeLibraryRangeView.kt')}):
+        for wrong in (paths - {leaf}, paths - {leaf} | {old}, paths | {old}, paths - {gate.range_view_source(root)}):
             with self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
                 check(wrong)
         read = Path.read_text
-        for path, edge, diagnostic in ((window, 'wave.trimCardInsetPx =', 'placed card inset'),
-                (window.with_name('NativeLibraryRangeView.kt'), 'return it.touch(event)', 'mounted waveform input'),
-                (window.with_name('NativeLibraryRangeView.kt'), 'it.cancel(); return', 'mounted waveform input'),
-                (window.with_name('NativeLibraryRangeView.kt'), 'waveformInput?.detachHalo()', 'mounted waveform input'),
+        for path, edge, diagnostic in ((gate.range_view_source(root), 'trimCardInsetPx = pixels', 'placed card inset'),
+                (gate.range_view_source(root), 'return it.touch(event)', 'mounted waveform input'),
+                (gate.range_view_source(root), 'it.cancel(); return', 'mounted waveform input'),
+                (gate.range_view_source(root), 'waveformInput?.detachHalo()', 'mounted waveform input'),
                 (leaf, 'return view.dispatchTouchEvent(local)', 'supplier input halo')):
             with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, '') if p == path else read(p)):
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     check(paths)
+
+    def test_library_waveform_current_abi(self):
+        owner = gate.MIGRATED[gate.RANGE]
+        self.assertEqual('(JII[F)I', gate.CURRENT_EXPORTS[owner]['prepareBody'])
+        self.assertEqual('(JIIFIII)Ljava/nio/ByteBuffer;', gate.CURRENT_EXPORTS[owner]['libraryBody'])
+        self.assertEqual('(JIIFII)Ljava/nio/ByteBuffer;', gate.CURRENT_EXPORTS[owner]['body'])
+        blocks = dict(fixture_blocks(listener()))
+        gate.check_dex(blocks.items())
+        for cls, old, new in ((owner, "'prepareBody'", "'unusedBody'"),
+                              ('Lfixture/LibraryPaint;', '.prepareBody:', '.body:'),
+                              ('Lfixture/LibraryPaint;', 'invoke-virtual/range', 'invoke-static/range')):
+            self.assertIn(old, blocks[cls])
+            with self.assertRaises(ValueError):
+                gate.check_dex((k, v.replace(old, new) if k == cls else v) for k, v in blocks.items())
+        lib = self.root / gate.RENDERER_LIB
+        lib.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        symbols = {'Java_' + cls[1:-1].replace('/', '_') + '_' + name
+                   for cls in gate.library_owners(lib.name, 'current') for name in gate.CURRENT_EXPORTS[cls]}
+        new = 'Java_app_smallthingz_nativecomponents_reverb_RangeLayers_prepareBody'
+        with self.assertRaisesRegex(ValueError, 'missing JNI export ' + new):
+            gate.check_library(lib, 'x86_64', report='\n'.join('FUNC GLOBAL DEFAULT 1 ' + n for n in symbols - {new}))
+
+        misplaced = "Symbol table '.dynsym'\nDynamic section at offset 0\n1: 0 8 FUNC GLOBAL DEFAULT 12 " + new
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition'):
+            gate.check_surface_linkage('fixture', {gate.MOVE_LIB: misplaced})
+
+    def test_range_waveform_owned_samples(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, name, changes in (
+                (False, 'Kotlin', 'NativeLibraryRangeView', (
+                    ('NativeHomeRangeContent', 'R.string.range_export_duration', 'R.string.close'),
+                    ('NativeLibraryRange', 'R.id.native_home_timeline_controls', '0'),
+                    ('NativeLibraryRangeView', 'ReverbNativeLibraries.loadRenderer()', ''),
+                    ('NativeLibraryRangeView', 'retain(lastDetail, detail)', 'retain(lastCoarse, coarse)'),
+                    ('NativeLibraryRangeView', 'detailBuiltCount != detailBuilt', 'false'),
+                    ('NativeLibraryRangeView', 'checkNotNull(lastDetail)', 'checkNotNull(lastCoarse)'),
+                    ('NativeReverbWindow', 'wave.setLibraryPalette(dark)', 'wave.setLibraryPalette(!dark)'),
+                    ('NativeLibraryRangeView', 'val paletteChanged = !libraryPaletteValid', 'val paletteChanged = libraryPaletteValid'),
+                    ('NativeLibraryRangeView', 'libraryPrimary, libraryTrack, libraryEmphasis', 'libraryPrimary, libraryEmphasis, libraryTrack'),
+                    ('NativeLibraryRangeView', 'sampledAt, libraryMarker)', 'sampledAt, libraryTrack)'),
+                    ('NativeLibraryRangeView', 'layers.prepareBody(handle, w, h, words)', '0'))),
+                (True, 'JavaWithJavac', 'WaveformSampleCopies', (
+                    ('WaveformSampleCopies', 'floatToRawIntBits', 'floatToIntBits'),
+                    ('WaveformSampleCopies', 'return incoming.clone();', 'return incoming;')))):
+            inputs = {Path(p) for p in json.loads(read(self.root / ('executed-compileRelease' + suffix + '.json')))['inputFiles']}
+            check = lambda selected: gate.check_range_waveform_sources(selected, root, java=java)
+            check(inputs)
+            owner, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {owner}, inputs | {self.root / owner.name}):
+                with self.assertRaisesRegex(ValueError, 'wrong selected range waveform'):
+                    check(wrong)
+            for stem, edge, mutation in changes:
+                path, = (p for p in inputs if p.stem == stem)
+                raw = read(path)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(edge, mutation) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected range waveform'):
+                        check(inputs)
+
+    def test_live_waveform_geometry_publication_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        java = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseJavaWithJavac.json'))['inputFiles']}
+        view, = (p for p in inputs if p.name == 'NativeLibraryRangeView.kt')
+        native = root / gate.RENDERER_SRC / 'range.rs'
+        painter, = (p for p in java if p.name == 'HomeRangeBodyPainter.java')
+        checks = lambda: (gate.check_range_waveform_sources(inputs, root), gate.check_range_waveform_sources(java, root, java=True), gate.check_home_body_renderer(java, root))
+        checks()
+        for path, old, new in (
+                (view, 'if (value && bodyRevision < Long.MAX_VALUE) bodyRevision++', 'if (value) bodyRevision = 0'),
+                (view, 'closed || drawingBody || width', 'closed || width'),
+                (view, 'if (painter.canRecord()) painter.recordLive() else null', 'painter.recordLive()'),
+                (view, 'if (bodyDirty || painter !== retained)', 'if (bodyDirty || painter !== retained || picture == null)'),
+                (view, 'bodyPicture = recorded', 'bodyPicture = picture'),
+                (view, 'if (!currentBody(pass, w, h, density)) return', 'if (closed) return'),
+                (native, 'self.body_revision.checked_add(1)?', 'self.body_revision.wrapping_add(1)'),
+                (native, 'self.detail_available = detail_available;', 'self.detail_available = self.has_waveform;'),
+                (native, 'model.body_revision == revision', 'true'),
+                (native, 'let _ = self.advance_body_revision(); // Legacy raster also updates the shared prepared geometry.', ''),
+                (native, 'frame.wobble_phase_seconds.to_bits() == phase.to_bits()', 'true'),
+                (painter, 'if (!validLive(next, words)) return false;', ''),
+                (painter, 'preparePath(next, words, 7);', 'preparePath(next, words, 0);'),
+                (painter, 'else shader(canvas, unresolved, 1f);', 'else solid(body);'),
+                (painter, 'picture.endRecording();', 'picture.getWidth();')):
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaises(ValueError): checks()
+
+    def test_home_progressive_publication_and_frozen_frame_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in inputs}
+        check = lambda: gate.check_range_waveform_sources(inputs, root)
+        check()
+        read = Path.read_text
+        producer = root / 'native-components/app/reverb/android-coroutines/kotlin' / gate.SUPPLIER[1:-1] / 'ProgressiveWaveform.kt'
+        for path, old, new in (
+                (producer, 'worker.await()', ''),
+                (producer, 'currentCoroutineContext().ensureActive()\n            onPassFinished(pass)', 'onPassFinished(pass)'),
+                (selected['NativeHomeWaveformReader.kt'], 'onPassFinished = { pass ->', 'onPassStarted = { pass ->'),
+                (selected['NativeHomeWaveformReader.kt'], 'owner.ensureActive()\n                onSnapshot', 'onSnapshot'),
+                (selected['NativeHomeRangeContent.kt'], 'reading === attempt', 'true'),
+                (selected['NativeHomeRangeContent.kt'], 'CoroutineStart.LAZY', 'CoroutineStart.DEFAULT'),
+                (selected['NativeLibraryRangeView.kt'], 'layers.homeMotion(handle, homeMorph, revealCoarse, revealDetail, revealPhase)', 'layers.motion(handle, homeMorph, revealCoarse, revealDetail, revealPhase)'),
+                (selected['NativeLibraryRangeView.kt'], 'drawn.phase = if (homeProgress) revealPhase else 0f', 'drawn.phase = 0f'),
+                (selected['NativeLibraryRangeView.kt'], '(!homeProgress || homePresentationActive)', 'true')):
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old,new) if p==path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected range waveform'): check()
+
+    def test_home_waveform_completed_pass_provenance(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        selected = {p.name: p for p in inputs}
+        check = lambda: gate.check_range_waveform_sources(inputs, root)
+        check()
+        read = Path.read_text
+        for name, old, new in (
+                ('NativeHomeWaveformReader.kt', 'onSamples(pass, checkNotNull(coarse), samples)', 'onSamples(coarsePass, checkNotNull(coarse), samples)'),
+                ('NativeHomeRangeContent.kt', 'detailAvailable = true // Pass start, not first nonzero detail bucket.', 'detailAvailable = false'),
+                ('NativeLibraryRangeView.kt', ' && detailBuiltCount == detailBuilt', ''),
+                ('NativeLibraryRangeView.kt', 'detailBuiltCount = detailBuilt\n        if (!sameCoarse)', 'detailBuiltCount = detail.size\n        if (!sameCoarse)'),
+                ('NativeLibraryRangeView.kt', 'drawn.detailBuilt = detailBuiltCount', 'drawn.detailBuilt = lastDetail!!.size'),
+                ('NativeLibraryRangeView.kt', 'layers.progress(handle, coarse, coarseBuiltCount, detail, detailBuiltCount)', 'raster.waveform(handle, coarse, detail)')):
+            path = selected[name]
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected range waveform'):
+                    check()
+        reader = selected['NativeHomeWaveformReader.kt']
+        with self.assertRaisesRegex(ValueError, 'wrong selected range waveform source'):
+            gate.check_range_waveform_sources(inputs - {reader}, root)
+
+    def test_home_waveform_palette_current_and_frozen(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        check = lambda: gate.check_range_waveform_sources(inputs, root)
+        check()
+        view, = (p for p in inputs if p.stem == 'NativeLibraryRangeView')
+        read = Path.read_text
+        source = read(view)
+        for old, new in (
+                ('libraryPaint = mode != 0\n            libraryPaletteValid = false', 'libraryPaint = mode != 0'),
+                ('if (!libraryPaint || libraryDark != dark)', 'if (libraryDark != dark)'),
+                ('if (libraryPaint) refreshLibraryPalette() else refreshPalette()', 'refreshLibraryPalette()'),
+                ('refreshPalette(NativeSurfaceMaterial.isDark(context))', 'refreshPalette(false)'),
+                ('refreshPalette(libraryDark ?: NativeSurfaceMaterial.isDark(context))', 'refreshPalette(false)'),
+                ('drawn.primary = libraryPrimary\n        drawn.track = libraryTrack\n        drawn.emphasis = libraryEmphasis', 'drawn.primary = libraryPrimary\n        drawn.track = libraryTrack\n        drawn.emphasis = libraryMarker'),
+                ('HomeRangeBodyPainter(w, h, density, 0f, 1f,\n                libraryPrimary, libraryTrack, libraryEmphasis, false)',
+                 'HomeRangeBodyPainter(w, h, density, 0f, 1f, libraryMarker, libraryTrack, libraryEmphasis, false)')):
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == view else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected range waveform'):
+                    check()
 
     def test_selected_waveform_motion_origin(self):
         self.receipts()
@@ -2246,7 +3997,14 @@ class PackageBoundaryTest(unittest.TestCase):
         view, = (p for p in paths if p.name == 'NativeLibraryRangeView.kt')
         motion, = (p for p in paths if p.name == 'NativeLibraryWaveformMotion.kt')
         gate.check_waveform_motion_sources(paths, root, view)
-        old = view.with_name(motion.name)
+        read = Path.read_text
+        source = read(view)
+        origin = 'ReverbDurationScale.read(this@NativeLibraryRangeView.context)'
+        self.assertEqual(source.count(origin), 1)
+        with patch.object(Path, 'read_text', lambda p: source.replace(origin, '1f') if p == view else read(p)):
+            with self.assertRaisesRegex(ValueError, 'missing mounted waveform motion sink'):
+                gate.check_waveform_motion_sources(paths, root, view)
+        old = next(p for p in paths if p.name == 'NativeReverbWindow.kt').with_name(motion.name)
         for wrong in (paths - {view}, paths - {motion}, paths - {motion} | {old}, paths | {old}):
             with self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
                 gate.check_waveform_motion_sources(wrong, root, view)
@@ -2264,6 +4022,36 @@ class PackageBoundaryTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed selected ' + name):
                     gate.check_home_input_sources(wrong, root, window)
 
+    def test_selected_fine_seek_owner(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        paths = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        window, = (p for p in paths if p.name == 'NativeReverbWindow.kt')
+        check = lambda selected: gate.check_fine_seek_sources(selected, root, window)
+        check(paths)
+        for name in ('NativeFineSeekPuck', 'NativeFineSeekModel', 'NativeFineSeekGesture', 'ClosePreservingPrimaryFailure',
+                     'NativeWindowFineSeek', 'NativeHomeFineSeek', 'NativeFineSeekPosition'):
+            selected, = (p for p in paths if p.stem == name)
+            old = window.with_name(selected.name)
+            for wrong in (paths - {selected}, paths | {old}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed selected'):
+                    check(wrong)
+        puck, = (p for p in paths if p.name == 'NativeFineSeekPuck.kt')
+        read = Path.read_text
+        for path, edge, diagnostic in ((window, 'fineSeek.bind(checkNotNull(fieldsHost)', 'mounted fine seek'),
+                (window, 'R.string.player_play', 'play/pause resources'),
+                (window, 'fineSeek.preview(item.id, item.fineSeek)', 'mounted fine seek'),
+                (puck.with_name('NativeWindowFineSeek.kt'), 'current?.interactionKey == model.interactionKey', 'mounted fine seek'),
+                (puck.with_name('NativeHomeFineSeek.kt'), 'if (gesture.current()) pauseCurrent()', 'Home fine seek'),
+                (window.with_name('NativeHomeScreen.kt'), 'pauseCurrent = { RecordingPlayback.pauseCurrent() }', 'Home fine seek'),
+                (window.with_name('NativeLibraryRange.kt'), 'RecordingPlayback.isScrubCurrent(row, authority)', 'precision owner'),
+                (window.with_name('NativeLibraryRange.kt'), 'position.project(seconds, pendingSeconds', 'precision owner'),
+                (puck, 'ReverbNativeLibraries.loadRenderer()', 'lazy physical'), (puck, 'NativeFineSeekRust.step(handle', 'lazy physical')):
+            self.assertIn(edge, read(path))
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    check(paths)
+
     def receipts(self):
         owner = self.root / 'NewRunnerBasedControl.kt'
         owner.write_text('package app.smallthingz.reverb\n// smallthingz.ui.Legacy')
@@ -2271,29 +4059,80 @@ class PackageBoundaryTest(unittest.TestCase):
         with ZipFile(jar, 'w') as archive:
             archive.writestr('io/smallthingz/nativeui/RustActionListener.class', b'fixture')
         directory = Path(gate.__file__).resolve().parents[1] / 'app/src/nativeAndroid/java/app/smallthingz/reverb'
-        controls = [str(directory / kt) for kt, _ in gate.CONTROL_SOURCES.values()]
+        controls = [str(directory / kt) for owner, (kt, _) in gate.CONTROL_SOURCES.items() if owner != gate.COMPRESSION_SLIDER]
         controls.extend(str(directory / kt) for kt in ('ReverbWindowBootstrap.kt', 'NativeBlobBinding.kt'))
         dial = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
-        controls.extend(str(dial / kt) for kt in ('LibraryTimeReadout.kt', 'NativeLibraryWaveformInput.kt', 'NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
-        controls.extend(str(directory / n) for n in ('NativeHomeDurationBounds.kt', 'NativeHomeScreen.kt',
-                                                    'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt'))
-        settings = [str(directory / name) for name in ('NativeReverbWindow.kt', 'NativeHomeRangeFooter.kt', 'NativeLibraryToolbarGlyph.kt', 'NativeCaptureControlStyle.kt', 'NativeLibraryRefreshViewport.kt',
-                                                       'NativeSettingsSelectorSlots.kt', 'NativeLibraryScreen.kt',
-                                                       'NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeLibraryTimeReadout.kt',
-                                                       'NativeLibraryRangeView.kt', 'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
+        controls.extend(str(dial / kt) for kt in ('NativeCompressionSlider.kt', 'NativeSettingsCompressionSlot.kt', 'CompressionActionItem.kt',
+                                                  'NativeLibraryPinnedToolbar.kt', 'NativeLibrarySelectionToolbar.kt', 'NativeLibraryDetailBack.kt',
+                                                  'NativeLibraryDetailBackVisuals.kt',
+                                                  'NativeLibraryToolbarGlyph.kt', 'NativeBackIncidentPath.kt', 'NativeHomeRangeFooter.kt', 'NativeFeedbackOverlay.kt'))
+        controls.extend((str(directory / 'NativeRecorderApplication.kt'), str(directory / 'BootCaptureResumeHost.kt'),
+                         str(Path(gate.__file__).resolve().parents[1] / 'native-components/platform/android-coroutines/DisplayAreaNightObserver.kt')))
+        controls.extend((str(dial / 'NativeLibraryViewport.kt'), str(dial / 'NativeLibraryEditors.kt'), str(dial / 'MountedEditorSnapshot.kt'), str(dial / 'RecordingPlaybackPresentation.kt'),
+                         str(directory / 'PlaybackMediaSource.kt')))
+        controls.extend(str(dial / name) for name in ('NativeCompressionExpansion.kt', 'NativeScreenRequests.kt', 'NativeScreenResultHost.kt'))
+        controls.extend(str(dial / n) for n in ('NativeLibraryWindow.kt', 'NativeLibraryWindowHost.kt', 'NativeMainScreenSavedState.kt', 'SavedNavigationModels.kt', 'NativeLibrarySavedScrollPosition.kt'))
+        controls.append(str(Path(gate.__file__).resolve().parents[1] / 'native-components/platform/android/NativeListViewportPosition.kt'))
+        controls.extend((str(dial / 'NativeAboutScreen.kt'), str(dial / 'NativeAboutBackdrop.kt'),
+                         str(dial / 'NativeScreenLifecycle.kt'), str(directory / 'ReverbAboutBindings.kt'), str(directory / 'NativeSavedStateMigration.kt'), str(dial / 'NativeOnboardingBodySlots.kt'), str(dial / 'NativeOnboardingLoading.kt'), str(dial / 'NativeOnboardingCalibrationBodySlots.kt'),
+                         str(dial / 'NativeCalibrationPressButton.kt'), str(dial / 'NativeSettingsCalibrationSlots.kt'), str(dial / 'NativeSettingsPreviewFaces.kt'),
+                         str(dial / 'NativeSettingsCurve.kt'), str(dial / 'SilenceCurveGesture.kt'),
+                         str(dial / 'SilenceCurvePoints.kt'), str(dial / 'NativeFrequencyCurveSurface.kt')))
+        controls.extend(str(dial / kt) for kt in ('NativeFineSeekPuck.kt', 'NativeFineSeekModel.kt',
+                                                  'NativeFineSeekGesture.kt', 'ClosePreservingPrimaryFailure.kt', 'CloseableOwnership.kt'))
+        controls.extend(str(dial / kt) for kt in ('NativeIncidentDetailMeasure.kt', 'NativeCaptureControlStyle.kt', 'NativeSettingsSelectorSlots.kt', 'LibraryTimeReadout.kt', 'TrimTimestampContent.kt', 'NativeLibraryWaveformInput.kt', 'NativeLibraryWaveformMotion.kt', 'NativeHomeRangeInput.kt', 'ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeMeasuredBlob.kt', 'NativeLibraryRenameField.kt', 'NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'))
+        controls.extend(str(directory / n) for n in ('NativeHomeScreen.kt', 'CaptureExportDelivery.kt', 'RememberedExportRange.kt'))
+        controls.extend(str(dial / n) for n in ('NativeSettingsCreationReveal.kt', 'NativeSettingsPinnedToolbar.kt',
+                                                'NativeSettingsDropdownSlots.kt', 'NativeSettingsDropdownWindow.kt', 'MountedSceneBounds.kt',
+                                                'NativeSettingsDurationSlots.kt', 'NativeSettingsDurationWheel.kt',
+                                                'NativeSettingsRecordingSection.kt', 'NativeSettingsRecordingReceipt.kt', 'NativeSettingsRecordingPalette.kt',
+                                                'AndroidNotificationSaveSettings.kt'))
+        settings = [str(directory / name) for name in ('NativeReverbWindow.kt',
+                                                       'NativeSettingsScreen.kt', 'NativeLibraryScreen.kt',
+                                                       'NativeLibraryRange.kt', 'NativeHomeRangeContent.kt')]
+        live = Path(gate.__file__).resolve().parents[1] / 'native-components/app/reverb/android-coroutines/kotlin' / gate.SUPPLIER[1:-1]
+        settings.extend(str(live / name) for name in ('NativeLibraryInfoPresentation.kt', 'RecordingFeedback.kt', 'NativeHomeWaveformReader.kt', 'ProgressiveWaveform.kt'))
+        settings.append(str(dial / 'NativeLibraryRangeView.kt'))
+        settings.append(str(Path(gate.__file__).resolve().parents[1] / 'native-components/platform/android/NativeSurfaceMaterial.kt'))
+        for name in ('ChoiceStyle.kt', 'ChoiceRow.kt'):
+            settings.append(str(Path(gate.__file__).resolve().parents[1] / 'native-components/platform/android' / name))
         java = Path(gate.__file__).resolve().parents[1] / gate.SUPPLIER_ROOT / 'java'
         panel = str(java.parent / 'panel/java' / (gate.SUPPLIER[1:] + 'NativeAnchoredMenuPanel.java'))
         modal = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'NativeConfirmationWindow.kt'))
+        settings.extend(str(dial / name) for name in ('NativeScreenMotion.kt', 'NativePanelDrag.kt', 'MainPanelPolicy.kt', 'NativeWindowInsetsFrame.kt',
+                                                     'NativeWindowFineSeek.kt', 'NativeHomeFineSeek.kt', 'NativeFineSeekPosition.kt'))
         settings.extend(str(directory / name) for name in ('NativeScreen.kt', 'NativeConfirmationSheet.kt'))
+        settings.extend(str(dial / n) for n in ('SettingsTileRowItem.kt','NativeSettingsTileSection.kt','NativeSettingsSectionSurface.kt','ReverbPageWire.kt'))
         access = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'AndroidAccessSettings.kt'))
         face = str(java.parent / 'kotlin' / (gate.SUPPLIER[1:] + 'CompressionSliderFace.kt'))
+        main = Path(gate.__file__).resolve().parents[1] / 'app/src/main/java/app/smallthingz/reverb'
+        controls.extend((str(main / 'RecordingPlayback.kt'), str(main / 'RecordingPlaybackService.kt'), str(dial / 'PlaybackTransportClock.kt'),
+                         str(directory / 'NativeHomeRangePreview.kt')))
+        controls.extend(str(dial / n) for n in ('LegacyReverbSavedState.kt', 'LegacyReverbSavedStateRegistry.kt'))
+        controls.extend((str(main / 'SettingsDraftRestoration.kt'), str(directory / 'AndroidQuickSettingsTilesControls.kt')))
+        settings.extend(str(main / (name + '.kt')) for name in ('DocumentNativeIdentity', 'OptionalRecordingProbeCleanup', 'BufferedExportWork'))
+        controls.extend(str(dial / (name + '.kt')) for name in ('CloseableOwnership', 'RecordingReadCleanup'))
+        settings.extend(str(main / (name + '.kt')) for name in ('ReverbService', 'CaptureReadIdentity', 'RecordingRenameConsent', 'RecordingFiles', 'RecordingRepository', 'DeletionClaimCopyRecovery',
+                                                               'PcmRateConverter', 'PcmConversionAdmission', 'RangeExportAudio', 'ShuttlePhaseAlignment',
+                                                               'SilenceGate', 'RecorderPreferences', 'WavAudioFileWriter', 'DurableSaveCoordinator',
+                                                               'NativeSettingsOwner', 'NativeQuickSettingsTilesOwner'))
+        settings.extend(str(dial / (name + '.kt')) for name in ('NativeLibraryTrimAppearance', 'RecordingSummaryPlane', 'NativeRecordingSummary', 'PhysicalActionItem', 'NativeLibraryTrimButtons', 'NativeOnboardingFooter', 'NativeSettingsTileRows'))
+        settings.extend((str(dial / 'NativeOnboardingBack.kt'), str(dial / 'NativeHomeTimelineControls.kt'), str(dial / 'NativeOnboardingPagerHost.kt'), str(dial / 'NativeOnboardingPagerViewport.kt'),
+                         str(dial / 'NativeOnboardingPagerReveal.kt'), str(dial / 'NativeOnboardingPagerModel.kt'),
+                         str(directory / 'NativeOnboardingScreen.kt'),
+                         str(dial / 'NativeFormEntries.kt'), str(dial / 'NativeIncidentGestures.kt'), str(dial / 'NativeCatalogScrollView.kt'), str(dial / 'NativeLibraryReveal.kt'),
+                         str(dial / 'NativeLibraryPanelViewport.kt'), str(dial / 'NativeLibraryRefreshViewport.kt'),
+                         str(dial / 'NativeLibraryInfoPanel.kt')))
+        settings.extend((str(dial / 'HomeRangeRootGeometry.kt'), str(dial / 'NativeHomeRangeOpening.kt'), str(dial / 'NativeHomeRangeBackMotion.kt'),
+                         str(dial / 'NativeHomeRangeBack.kt'),
+                         str(Path(gate.__file__).resolve().parents[1] / 'app/src/main/java/app/smallthingz/reverb/MainActivity.kt')))
         parcel = java.parent / 'legacy-parcel'
         readers = [str(parcel / 'java/androidx/compose/runtime' / name) for name in
                    ('ParcelableSnapshotMutableState.java', 'ParcelableSnapshotMutableIntState.java')]
         unwrap = str(parcel / 'kotlin/app/smallthingz/reverb/LegacyReleasedStateValue.kt')
-        for suffix, paths in [('Kotlin', [str(owner), str(directory / 'NativeAnchoredMenu.kt'), *controls, *settings, *readers, unwrap, panel, access, face, modal]),
-                              ('JavaWithJavac', [str(directory / 'nativeui/ReverbAndroidTypography.java'), str(directory / 'ReverbSwitchPorts.java'),
-                                                *map(str, java.rglob('*.java')), *readers, panel])]:
+        for suffix, paths in [('Kotlin', [str(owner), str(dial / 'NativeAnchoredMenu.kt'), str(dial / 'NativeWindowAnchoredMenu.kt'),
+                                       str(directory / 'NativeIncidentsScreen.kt'), *controls, *settings, *readers, unwrap, panel, access, face, modal]),
+                              ('JavaWithJavac', [*map(str, java.rglob('*.java')), *readers, panel])]:
             task = 'compileRelease' + suffix
             (self.root / f'executed-{task}.json').write_text(json.dumps(
                 {'task': ':app:' + task, 'inputFiles': paths}))
@@ -2401,17 +4240,665 @@ class PackageBoundaryTest(unittest.TestCase):
             self.assertIn('cancel', managed[gate.CONFIRM_DIALOG])
         self.assertNotIn('createConfirmationDialog', gate.CURRENT_EXPORTS[feedback])
 
+    def test_anchored_menu_selected_publication(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, edges in (
+                (False, 'Kotlin', {'NativeAnchoredMenu': 'current === this && anchorVisible()',
+                                   'NativeWindowAnchoredMenu': 'if (permit != id) return false',
+                                   'NativeScreen': 'val anchoredMenu: NativeAnchoredMenuModel<NativeItem>',
+                                   'NativeLibraryScreen': 'NativeAnchoredMenuModel(id, options, dismiss)',
+                                   'NativeIncidentsScreen': 'anchoredMenu = publishedMenu',
+                                   'NativeReverbWindow': 'frame.getChildAt(frame.childCount - items.size + index) === view',
+                                   'MainActivity': 'renderer.consumeAnchoredMenuAction(id)'}),
+                (True, 'JavaWithJavac', {'NativeAnchoredMenuPanel': 'row.setOnClickListener(null)',
+                                         'DialogFeedbackJni': 'Button mountAction(LinearLayout column'})):
+            paths = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            check = lambda inputs: gate.check_anchored_menu_sources(inputs, root, java=java)
+            check(paths)
+            mutations = []
+            for name, edge in edges.items():
+                path, = (p for p in paths if p.stem == name)
+                for wrong in (paths - {path}, paths | {self.root / path.name}):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'wrong selected anchored-menu'):
+                        check(wrong)
+                mutations.append((path, edge))
+            if java:
+                mutations.extend(((root / gate.RENDERER_SRC / 'anchored_menu.rs', '(id == action).then_some(&listener)'),
+                                  (root / 'native-ui/crates/native-ui/src/android/semantics.rs', 'button.set_on_click_listener(env, listener)')))
+            else:
+                mutations.extend((next(p for p in paths if p.stem == name), edge) for name, edge in (
+                    ('NativeReverbWindow', 'activity, ::menuRouteLive, ::ownsMenuRow, onAction'),
+                    ('MainActivity', '(owners["incidents"] as? NativeIncidentsScreen)?.admitsOccurrenceMenu == true'),
+                    ('NativeReverbWindow', '!incidentSelecting && admitsIncidentOccurrenceMenu()'),
+                    ('NativeWindowAnchoredMenu', 'dispatch(id, action?.value.orEmpty())'),
+                    ('NativeAnchoredMenu', 'surface.addAction(button, item.id, item.checked)')))
+            for path, edge in mutations:
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected anchored-menu'):
+                        check(paths)
+
+    def test_panel_motion_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_panel_motion_sources(paths, root)
+        check(inputs)
+        for name in ('NativeScreenMotion', 'NativePanelDrag', 'MainPanelPolicy'):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'wrong selected panel motion'):
+                    check(wrong)
+        for name, edge in (('MainActivity', 'admitsNativeHomePull(routes.current, presented)'),
+                           ('NativeScreen', 'it.kind == "edit"'), ('NativeScreenMotion', 'navigate(target)'),
+                           ('NativePanelDrag', 'shouldCommitPanelReveal(progress)')):
+            path, = (p for p in inputs if p.stem == name and
+                     (name != 'NativeScreen' or 'src/nativeAndroid/' in p.as_posix()))
+            self.assertIn(edge, read(path))
+            with patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'disconnected') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected panel motion'):
+                    check(inputs)
+
+        motion, = (p for p in inputs if p.stem == 'NativeScreenMotion')
+        raw = read(motion)
+        draw = raw.index('override fun dispatchDraw(canvas: Canvas)')
+        for edge, wrong in (
+                ('canvas.clipRect(0, libraryScrimTop, width, height)', 'canvas.clipRect(0, 0, width, height)'),
+                ('canvas.drawColor((alpha shl 24) or libraryScrimRgb)', 'resolveLibraryScrim(); canvas.drawColor(libraryScrimRgb)'),
+                ('draw(false, dy = height * (1f - pose))', 'draw(false)'),
+        ):
+            self.assertIn(edge, raw[draw:])
+            changed = raw[:draw] + raw[draw:].replace(edge, wrong, 1)
+            with patch.object(Path, 'read_text', lambda p: changed if p == motion else read(p)):
+                with self.assertRaisesRegex(ValueError, 'stationary scrim'):
+                    check(inputs)
+        terminal = raw.index('MotionEvent.ACTION_UP -> {', raw.index('override fun dispatchTouchEvent'))
+        at = raw.index('pose = drag.progress', terminal)
+        stale = raw[:at] + 'drag.move(event.y)\n                    ' + raw[at:]
+        with patch.object(Path, 'read_text', lambda p: stale if p == motion else read(p)):
+            with self.assertRaisesRegex(ValueError, 'terminal sample'):
+                check(inputs)
+
+    def test_library_glyph_selected_scene(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for task, names in (('Kotlin', ('NativeLibraryToolbarGlyph', 'NativeBackIncidentPath', 'NativeScreenMotion',
+                                         'NativeReverbWindow', 'ReverbWindowBootstrap', 'MainActivity')),
+                            ('JavaWithJavac', ('ButtonPresentation', 'LibraryToolbarMotion'))):
+            paths = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            java = task != 'Kotlin'
+            check = lambda inputs: gate.check_library_glyph(inputs, root, java=java)
+            check(paths)
+            for name in names:
+                path, = (p for p in paths if p.stem == name)
+                for wrong in (paths - {path}, paths | {self.root / path.name}):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'wrong selected Library glyph'):
+                        check(wrong)
+            if java:
+                continue
+            for name, edge, substitute in (
+                    ('MainActivity', 'R.drawable.reverb_icon_arrow_back', 'R.drawable.reverb_icon_warning'),
+                    ('NativeScreenMotion', 'arrowBackId, warningId, buttons', 'warningId, arrowBackId, buttons'),
+                    ('NativeScreenMotion', 'libraryGlyph.separate(content, opening)', 'libraryGlyph.separate(content, !opening)'),
+                    ('NativeScreenMotion', 'detached = true', 'detached = false'),
+                    ('NativeReverbWindow', 'prepareLibraryGlyphPreview(route, layers)', 'prepareLibraryGlyphPreview(route, host)'),
+                    ('NativeBackIncidentPath', 'if (progress <= 0f) back else incident', 'if (progress <= 0f) incident else back'),
+                    ('NativeBackIncidentPath', 'return original', 'return target'),
+                    ('NativeLibraryToolbarGlyph', 'heldArt?.alpha = heldAlpha', 'heldArt?.alpha = 255'),
+                    ('NativeLibraryToolbarGlyph', 'heldArt = drawable', 'heldArt = null'),
+                    ('library_toolbar_motion', 'cost < bestCost', 'cost <= bestCost'),
+                    ('library_toolbar_motion', '++offset', 'offset += 2'),
+                    ('library_toolbar_motion', 'SetFloatArrayRegion(sampled', 'SetFloatArrayRegion(target')):
+                path = (root / gate.SUPPLIER_ROOT / 'cpp/library_toolbar_motion.cpp' if name == 'library_toolbar_motion' else
+                        next(p for p in paths if p.stem == name))
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, substitute) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected Library glyph'):
+                        check(paths)
+
+    def test_library_glyph_current_abi(self):
+        good = dict(fixture_blocks(listener()))
+        owner, caller, sig = gate.LIBRARY_TOOLBAR, 'Lfixture/GlyphCaller;', '([F[FZ)V'
+        gate.check_dex(good.items())
+        for bad, why in (({k:v for k,v in good.items() if k != caller}, 'missing external Library glyph'),
+                         (good | {owner:good[owner].replace(sig, '([F[F)V')}, 'alignContour128'),
+                         (good | {caller:good[caller].replace(sig, '([F[F)V')}, 'incompatible control invocation')):
+            with self.assertRaisesRegex(ValueError, why):
+                gate.check_dex(bad.items())
+        short = 'Java_' + owner[1:-1].replace('/', '_') + '_alignContour128'
+        symbols = {'Java_' + o[1:-1].replace('/', '_') + '_' + n for o in gate.library_owners(gate.MOVE_LIB, 'current')
+                   for n in gate.CURRENT_EXPORTS[o]}
+        self.assertIn(short, symbols)
+        core = self.root / gate.MOVE_LIB
+        core.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        with self.assertRaisesRegex(ValueError, 'missing JNI export ' + short):
+            gate.check_library(core, 'x86_64', report='\n'.join('FUNC GLOBAL DEFAULT 12 ' + n for n in symbols - {short}))
+        table = "Symbol table '.dynsym'\nDynamic section at offset 0\n1: 0 8 FUNC GLOBAL DEFAULT 12 " + short
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition'):
+            gate.check_surface_linkage('fixture', {gate.RENDERER_LIB: table})
+
+    def test_detail_back_selected_mount(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        check = lambda paths: gate.check_library_detail_back_sources(paths, root)
+        check(inputs)
+        read = Path.read_text
+        for name, edges in (
+                ('MainActivity', ('renderer::libraryDetailBackFrame', 'renderer::librarySelectionBackFrame')),
+                ('NativeLibraryScreen', ('current.detail === detail', 'target.detail.leaveTrim()')),
+                ('NativeReverbWindow', ('Mount(fields, controls, groups, model.itemRows, slot)', 'detailBackVisuals.beforeLayout()')),
+                ('NativeLibraryDetailBackVisuals', ('mounted.itemRows[id] == mounted.slot', 'if (!matched) return', 'view.clipBounds = clip')),
+                ('NativeLibraryDetailBack', ('if (commitCurrent) commit(old) else cancelOwner(old)', 'if (owner === token) complete()'))):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'wrong selected detail Back'):
+                    check(wrong)
+            for edge in edges:
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected detail Back'):
+                        check(inputs)
+
+    def test_library_viewport_planes_selected(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        check = lambda paths: gate.check_library_viewport_planes(paths, root)
+        check(inputs)
+        read = Path.read_text
+        for name, edge in (('NativeLibraryPanelViewport', 'toolbarId = -1\n                        dismiss()'),
+                           ('NativeLibraryRefreshViewport', '!nativeLibraryDismissEdge(e.x, width)'),
+                           ('NativeLibraryInfoPanel', 'locationView?.let(model::mount)'),
+                           ('NativeReverbWindow', 'window.itemRows[id]'),
+                           ('NativeLibraryInfoPresentation', 'describeLocation(context.applicationContext, row)'),
+                           ('NativeLibraryInfoPresentation', 'fallbackId(row)'),
+                           ('NativeLibraryScreen', 'sameRevision = ::sameLibraryInfoRevision')):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.subTest(origin=name), self.assertRaisesRegex(ValueError, 'wrong selected viewport plane'):
+                    check(wrong)
+            self.assertIn(edge, read(path))
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected viewport'):
+                    check(inputs)
+        # Only mounted leaf callbacks are positive DEX evidence. The viewport itself may be renamed.
+        blocks = dict(fixture_blocks(listener()))
+        de_named = {k:v for k,v in blocks.items() if k != gate.REFRESH_VIEWPORT}
+        gate.check_refresh_draw(de_named)
+        for shapes in (blocks, de_named):
+            with self.assertRaisesRegex(ValueError, 'retired app refresh viewport'):
+                gate.check_refresh_draw(shapes | {gate.OLD_REFRESH_VIEWPORT: ''})
+        with self.assertRaisesRegex(ValueError, 'obsolete NativeLibraryRefreshViewport.draw'):
+            gate.check_refresh_draw(blocks | {gate.REFRESH_VIEWPORT: blocks[gate.REFRESH_VIEWPORT] +
+                                    refresh_method(gate.REFRESH_VIEWPORT, 'draw', DRAW_CANVAS, 'PUBLIC',
+                                                   [('virtual', gate.REFRESH_SURFACE, 'paintLeaf', PAINT_LEAF)])})
+
+    def test_library_toolbar_selected_presentations(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        check = lambda paths: gate.check_library_toolbar_sources(paths, root)
+        check(inputs)
+        read = Path.read_text
+        for name in ('NativeLibraryPinnedToolbar', 'NativeLibrarySelectionToolbar', 'PhysicalActionItem', 'NativeCatalogScrollView',
+                     'NativeReverbWindow', 'NativeLibraryScreen', 'NativeScreen', 'NativeLibraryPanelViewport'):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.subTest(origin=name), self.assertRaisesRegex(ValueError, 'wrong selected Library toolbar input'):
+                    check(wrong)
+        for name, old, new in (
+                ('NativeReverbWindow', 'libraryHeader = NativeLibraryPinnedToolbar', 'libraryHeader = NativeLibrarySelectionToolbar'),
+                ('NativeReverbWindow', 'this@NativeReverbWindow, controls, backdrop, fields', 'this@NativeReverbWindow, backdrop, controls, fields'),
+                ('NativeReverbWindow', 'NativePage("", toolbar)', 'NativePage("", items)'),
+                ('NativeReverbWindow', 'selectionToolbar.rebind(contentHost)', 'selectionToolbar.rebind(fieldsHost)'),
+                ('NativeLibrarySelectionToolbar', 'decorations.overlay.add(paint)', 'controls.overlay.add(paint)'),
+                ('NativeLibraryPinnedToolbar', 'bar.dispatchTouchEvent(cancel)', 'viewport.dispatchTouchEvent(cancel)'),
+                ('NativeLibraryScreen', 'selectionBack = it', 'selectionBack = null')):
+            path, = (p for p in inputs if p.stem == name)
+            self.assertIn(old, read(path))
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected Library toolbar'):
+                    check(inputs)
+
+    def test_physical_compression_selected_mounts(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        check = lambda paths: gate.check_physical_compression(paths, root)
+        check(inputs)
+        read = Path.read_text
+        for name, edge in (('CompressionActionItem', 'editorRestoreKey'), ('NativeScreen', 'CompressionActionItem'),
+                ('NativeCompressionSlider', 'bindFace(item.id'), ('NativeSettingsCompressionSlot', 'probe.measuredHeight'),
+                ('NativeSettingsPreviewFaces', 'slider.bind(item, dark, null)'), ('NativeReverbWindow', 'compressionSlot.place('),
+                ('NativeOnboardingPagerHost', 'slots.place(rows.items(page), geometry'), ('NativeOnboardingBodySlots', 'entry.slot.bind(item, dark,'),
+                ('NativeOnboardingScreen', 'nativeOnboardingCompressionSlot(context, kind,'),
+                ('CompressionSliderFace', 'NativeCompressionSliderRust.draw(')):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'wrong selected'):
+                    check(wrong)
+            self.assertIn(edge, read(path))
+            with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected compression'):
+                    check(inputs)
+
+    def test_compression_endpoint_typography_and_real_callers(self):
+        self.receipts()
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        root = Path(gate.__file__).resolve().parents[1]
+        check = lambda: gate.check_physical_compression(inputs, root)
+        check()
+        read = Path.read_text
+        for name, old, new in (
+                ('CompressionSliderFace', 'typography.bindRole(this, TextViewTypography.BODY_SMALL)', 'typography.bindRole(this, TextViewTypography.BODY_LARGE)'),
+                ('CompressionSliderFace', 'typography.bindRole(faster, TextViewTypography.BODY_SMALL)', 'typography.bindRole(smaller, TextViewTypography.BODY_SMALL)'),
+                ('CompressionSliderFace', 'typography.bindRole(smaller, TextViewTypography.BODY_SMALL)', 'typography.bindRole(faster, TextViewTypography.BODY_SMALL)'),
+                ('CompressionSliderFace', 'Layout.BREAK_STRATEGY_SIMPLE', 'Layout.BREAK_STRATEGY_HIGH_QUALITY'),
+                ('CompressionSliderFace', 'Layout.HYPHENATION_FREQUENCY_NONE', 'Layout.HYPHENATION_FREQUENCY_FULL'),
+                ('CompressionSliderFace', 'setLineSpacing(0f, 1f)', 'setLineSpacing(1f, 1f)'),
+                ('CompressionSliderFace', 'TEXT_DIRECTION_RTL else TEXT_DIRECTION_LTR', 'TEXT_DIRECTION_FIRST_STRONG'),
+                ('NativeOnboardingScreen', 'R.string.compression_smaller, reverbTypography)', 'R.string.compression_smaller)'),
+                ('NativeSettingsCompressionSlot', 'fasterId, smallerId, typography)', 'fasterId, smallerId)'),
+                ('NativeSettingsPreviewFaces', 'fasterId, smallerId, typography,', 'fasterId, smallerId,')):
+            path, = (p for p in inputs if p.stem == name)
+            source = read(path)
+            self.assertIn(old, source)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected compression'):
+                    check()
+
+    def test_compression_physical_body_and_near_hit_source_contract(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        face, = (p for p in inputs if p.name == 'CompressionSliderFace.kt')
+        check = lambda: gate.check_physical_compression(inputs, root)
+        check()
+        read = Path.read_text
+        source = read(face)
+        for old, new in (
+                ('max(dp(44), dp(16))', 'dp(48)'),
+                ('val rowHeight = max(dp(48), leaf.measuredHeight)', 'val rowHeight = leaf.measuredHeight'),
+                ('val y = top + rowHeight', 'val y = top + leaf.measuredHeight'),
+                ('fun expand() { bounds.left -= extra; bounds.right += extra }',
+                 'fun expand() { bounds.left -= extra; bounds.right += extra; bounds.top += 2 }'),
+                ('event.x + scrollX < nearVisible.left', 'event.x < nearVisible.left'),
+                ('if (accepted && nearEpoch == epoch && leaf.gestureActive)', 'if (accepted)'),
+                ('onFilterTouchEventForSecurity(event) && dispatchNear(event, admit)', 'dispatchNear(event, admit)'),
+                ('if (!accepted && nearEpoch == epoch) leaf.cancelGesture()', 'Unit'),
+                ('finally { event.offsetLocation(-dx, -dy) }', 'finally {}'),
+                ('authorizedNearDown === event && !nearDownConsumed', 'true'),
+                ('!(expanded && acceptsNearDown(event))', '!acceptsNearDown(event)'),
+                ('if (!x.isFinite() || !y.isFinite()) return false', 'if (!x.isFinite()) return false'),
+                ('(48f * density - height) / 2f', '(48 * density).roundToInt() / 2f')):
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == face else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected compression'):
+                    check()
+
+    def test_compression_color_owner_scale_and_retirement(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        check = lambda paths=inputs: gate.check_compression_color_motion(paths, root)
+        check()
+        base = root / gate.SUPPLIER_ROOT
+        face = base / 'kotlin' / gate.SUPPLIER[1:-1] / 'CompressionSliderFace.kt'
+        scale = base / 'java' / gate.SUPPLIER[1:-1] / 'ColorAnimationScale.java'
+        rust = root / gate.RENDERER_SRC / 'compression_slider.rs'
+        read = Path.read_text
+        for wrong in (inputs - {scale}, inputs | {self.root / scale.name}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed compression color'): check(wrong)
+        for path, old, new in (
+                (rust, 'body: ViewColorTransition<4>', 'body: ViewColorTransition<5>'),
+                (rust, '[active, inactive, thumb, tick]', '[thumb, active, inactive, tick]'),
+                (rust, 'ink: ViewColorTransition<1>', 'ink: ViewColorTransition<4>'),
+                (rust, 'colors.ink.displayed()[0].0 as i32', 'ink'),
+                (rust, 'i32::from(colors.body.running()) | (i32::from(colors.ink.running()) << 1)',
+                       'i32::from(colors.ink.running()) | (i32::from(colors.body.running()) << 1)'),
+                (face, 'now, scale, labelScale, shown,', 'now, labelScale, scale, shown,'),
+                (face, 'endpointInkPublished = false // A partial setter', 'endpointInkPublished = true // A partial setter'),
+                (face, 'active = oldActive', 'active = active'),
+                (rust, 'colors.ink.retarget(next_ink, now, ink_scale, visible)', 'colors.ink.snap(next_ink)'),
+                (face, 'if (newInk) inkScale.retryOnNewTarget()', 'if (newTarget) inkScale.retryOnNewTarget()'),
+                (face, 'runningColors and 2 != 0 || newInk || needsColorSync', 'runningColors and 1 != 0'),
+                (face, 'publishEndpointInk.accept(displayedColors[4])', 'publishEndpointInk.accept(mutedInk)'),
+                (rust, 'colors.body.retarget(next, now, scale, visible)', 'colors.body.snap(next)'),
+                (rust, 'colors.body.frame(now, scale, visible)', 'colors.body.frame(now, 1f32, visible)'),
+                (rust, 'output.len(env)? != 5', 'output.len(env)? < 5'),
+                (face, 'val changed = level != value || isEnabled != interactive', 'val changed = true'),
+                (face, 'if (newTarget) colorScale.retryOnNewTarget()', 'colorScale.retryOnNewTarget()'),
+                (face, '!colorsInitialized || needsColorSync || newTarget || newInk || colorsRunning', '!colorsInitialized || newTarget'),
+                (face, 'sampledColors.copyInto(displayedColors)', 'Unit'),
+                (face, 'if (colorRun !== this) return', 'if (closed) return'),
+                (face, 'colorRun = null // Revoke', 'colorRun = retired // Revoke'),
+                (face, 'if (operation == 0) needsColorSync = false', 'needsColorSync = false'),
+                (face, 'attempt { heldParent?.requestDisallowInterceptTouchEvent(false) }',
+                       'attempt { parent?.requestDisallowInterceptTouchEvent(false) }'),
+                (face, 'needsColorSync = true', 'needsColorSync = false'),
+                (face, 'if (!closed && !closing && colorsRunning)', 'if (!closed)'),
+                (face, 'sampleColors(2, 0L)', 'sampleColors(1, 0L)'),
+                (face, 'handle = 0 // Claim', 'handle = retired // Claim'),
+                (face, 'displayedColors[2], displayedColors[0], displayedColors[1], displayedColors[3]',
+                       'displayedColors[0], displayedColors[1], displayedColors[2], displayedColors[3]'),
+                (scale, 'platformFrame(scale, ValueAnimator.areAnimatorsEnabled())', 'normalize(scale)'),
+                (scale, '!enabled ? 0f : cached == 0f ? 1f : cached', '!enabled ? 0f : cached'),
+                (scale, 'catch (SecurityException ignored) { denied = true; }', 'catch (SecurityException ignored) {}'),
+                (scale, 'Math.min(delayMillis * 2, 30000)', '1000'),
+                (scale, 'observer.refresh(); // Close', '/* no refresh */ // Close')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'compression color'):
+                    check()
+
+    def test_compression_text_surface_final_output_and_applied_paint(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        check = lambda: gate.check_compression_text_surface(inputs, root)
+        check()
+        base = root / gate.SUPPLIER_ROOT
+        paint = base / 'java' / gate.SUPPLIER[1:-1] / 'ReverbMaterialBinding.java'
+        face = base / 'kotlin' / gate.SUPPLIER[1:-1] / 'CompressionSliderFace.kt'
+        slot = base / 'kotlin' / gate.SUPPLIER[1:-1] / 'NativeSettingsCompressionSlot.kt'
+        native = root / gate.RENDERER_SRC / 'window.rs'
+        window = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/NativeReverbWindow.kt'
+        read = Path.read_text
+        for path, old, new in (
+            (paint, 'root.getParent() == parent', 'true'),
+            (paint, 'plane.getChildAt(slot) == group', 'true'),
+            (paint, '!current() || (preferred', 'false || (preferred'),
+            (paint, 'colors.getColorForState(solid.getState(), colors.getDefaultColor())', 'applied.fill'),
+            (paint, 'lastAlpha != alpha', 'false'),
+            (paint, 'NativeSurfaceMaterial.pageInk(fill, alpha, preferred)', 'NativeSurfaceMaterial.pageInk(fill, 255, preferred)'),
+            (face, 'if (surfaceInkAdmitted) textSurface?.ink(raw, this, this@CompressionSliderFace, surfaceClip) ?: raw else raw', 'textSurface?.ink(raw, this, this@CompressionSliderFace, surfaceClip) ?: raw'),
+            (face, 'if (boundPalette && !surfaceInkAdmitted)', 'if (!surfaceInkAdmitted)'),
+            (slot, 'pendingTextSurface?.retire()', 'Unit'),
+            (slot, 'placement == attempt && slider === face && published === item', 'true'),
+            (slot, 'if (placement != attempt) { it.close(); return null }', 'if (false) { it.close(); return null }'),
+            (slot, 'clip?.parent?.let { it !== layer } != true', 'true'),
+            (slot, 'wrapper.parent === layer && face.parent === wrapper', 'true'),
+            (slot, 'Math.subtractExact(geometry[at + 1], originX)', 'geometry[at + 1]'),
+            (native, 'compression_group.is_some_and(|(_, slot)| slot == *owned)', 'true'),
+            (paint, 'clip.getParent() != fields', 'false'),
+            (native, '!env.is_same_object(output, w.output.as_obj())?', 'false'),
+            (native, '!Rc::ptr_eq(&w.page, &self.page)', 'false'),
+            (native, 'env.is_same_object(&fields_parent, self.backdrop.as_obj())?', 'true'),
+            (native, 'compression_group = Some((index, groups.len() - 1));', 'compression_group = Some((index, 0));'),
+            (native, 'self.compression_surface.borrow_mut().take();', '/* stale retained */'),
+            (window, 'compressionSlot.clearTextSurface()', 'Unit'),
+            (window, 'RendererBridge.compressionTextSurface(filledHandle, geometry, geometry[offset])', 'RendererBridge.compressionTextSurface(filledHandle, geometry.clone(), geometry[offset])')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'compression text surface'): check()
+
+    def test_recording_title_measured_recipe_and_one_use_witness(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        check = lambda paths=inputs: gate.check_recording_title_sources(paths, root)
+        check()
+        java = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1]
+        helper = java / 'TextViewTypography.java'
+        for wrong in (inputs - {helper}, inputs | {self.root / helper.name}):
+            with self.assertRaisesRegex(ValueError, 'Recording title source'): check(wrong)
+        native = root / gate.RENDERER_SRC / 'window.rs'
+        scene = root / gate.RENDERER_SRC / 'scenes.rs'
+        typography = java / 'TextViewTypography.java'
+        read = Path.read_text
+        for path, old, new in (
+            (root / gate.RENDERER_SRC / 'typography.rs', 'Self::RecordingTitle => Recipe::new(19., 26., 500, 0., Default, true)', 'Self::RecordingTitle => Recipe::new(16., 24., 500, 0., Default, false)'),
+            (typography, 'view.setTextDirection(installedDirection);', ''),
+            (typography, 'rtl ? View.TEXT_DIRECTION_RTL : View.TEXT_DIRECTION_LTR', 'View.TEXT_DIRECTION_LTR'),
+            (typography, 'view.setTextAlignment(View.TEXT_ALIGNMENT_GRAVITY);', ''),
+            (typography, '(priorParagraph instanceof RecordingParagraphBinding) != recording', 'false'),
+            (typography, 'current.setSpan(binding.leading, 0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);', ''),
+            (native, 'self.recording_heading.take().filter(|_| self.callbacks.rows_committed.get())', 'self.recording_heading.take()'),
+            (native, 'witness.index != index', 'false'),
+            (native, '!Rc::ptr_eq(&self.page, &window.page)', 'false'),
+            (native, '!env.is_same_object(&child_parent, &controls)?', 'false'),
+            (native, '(i32::MIN | witness.cap)', '(i32::MIN | witness.cap.min(26))'),
+            (native, 'natural_recording = Some((index, w, h));', 'natural_recording = Some((index, w, 26));'),
+            (native, 'self.recording_heading = prepared_recording;', 'self.recording_heading = None;'),
+            (scene, 'let side = scene.dp(16.);', 'let side = scene.dp(16.).min(scene.width / 8);'),
+            (scene, 'scene.width - side - width', 'side'),
+            (scene, 'row.bottom + inset - (scaled_y(body_row_bottom + scene.dp(4.)) + offset)', 'height - scene.dp(44.)')):
+            source = read(path)
+            self.assertIn(old, source)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Recording title'): check()
+
+    def test_recording_group_surface_excludes_title_and_keeps_generic_recipe(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        check = lambda: gate.check_compression_text_surface(inputs, root)
+        check()
+        appearance = root / gate.RENDERER_SRC / 'appearance.rs'
+        native = root / gate.RENDERER_SRC / 'window.rs'
+        paint = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'ReverbMaterialBinding.java'
+        read = Path.read_text
+        for path, old, new in (
+            (appearance, 'RECORDING_GROUP_RADIUS: f32 = 16.0', 'RECORDING_GROUP_RADIUS: f32 = 20.0'),
+            (appearance, 'GROUP_RADIUS: f32 = 20.0', 'GROUP_RADIUS: f32 = 16.0'),
+            (appearance, 'Self::RecordingGroup => 5', 'Self::RecordingGroup => 1'),
+            (native, 'item.id == "audio.title" && item.kind == "heading"', 'item.id == "audio.title"'),
+            (native, 'recording_pending = true;\n                            split_group = true;\n                            continue;', 'recording_pending = true;'),
+            (native, '(item.id == "flac" && item.kind == "toggle")', 'item.kind == "compression-slider"'),
+            (native, '"choice.channels" | "choice.sample"', '"choice.sample"'),
+            (native, 'scene.placements.get(ordinal + 1).and_then(|&(i, _)| self.page.items.get(i)).is_some_and(recording_start)', 'true'),
+            (native, 'if recording_group == Some(slot) { Material::RecordingGroup } else { Material::Group }', 'Material::RecordingGroup'),
+            (paint, '(kind != 1 && kind != 5)', '(kind != 1)')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old,new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'Recording group surface'): check()
+
+    def test_compression_android_painter_selection_and_packet(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        check = lambda paths: gate.check_compression_android_painter(paths, root)
+        check(inputs)
+        read = Path.read_text
+        for name in ('CompressionSliderCanvas', 'NativeCompressionSliderRust'):
+            path, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'missing or shadowed compression Android'):
+                    check(wrong)
+        painter, = (p for p in inputs if p.stem == 'CompressionSliderCanvas')
+        bridge, = (p for p in inputs if p.stem == 'NativeCompressionSliderRust')
+        rust = root / gate.RENDERER_SRC / 'compression_slider.rs'
+        for path, old, new in (
+                (painter, 'new float[57]', 'new float[56]'),
+                (painter, 'Paint.FILTER_BITMAP_FLAG', '0'),
+                (painter, 'canvas.translate(geometry[55], geometry[56])', 'canvas.translate(0, 0)'),
+                (painter, 'circle(canvas, 19, active, activeTick)', 'circle(canvas, 19, inactive, activeTick)'),
+                (painter, 'restore(canvas, saved, primary)', 'canvas.restore()'),
+                (painter, 'Path.Direction.CCW', 'Path.Direction.CW'),
+                (bridge, 'float[] geometry', 'java.nio.ByteBuffer geometry'),
+                (rust, 'output.len(env)? != PAINT_WORDS', 'output.len(env)? < PAINT_WORDS'),
+                (rust, 'let Some(words) = words else { return Ok(false) };\n        output.set_region(env, 0, &words)?',
+                       'let Some(words) = words else { return Ok(false) };\n        output.set_region(env, 1, &words)?')):
+            source = read(path)
+            self.assertEqual(source.count(old), 1)
+            with self.subTest(old=old), patch.object(Path, 'read_text', lambda p: source.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected compression'):
+                    check(inputs)
+        self.assertEqual(gate.CURRENT_EXPORTS[gate.MIGRATED[gate.COMPRESSION_SLIDER]]['draw'], '(J[F)Z')
+        self.assertEqual(gate.EXPORTED[gate.COMPRESSION_SLIDER]['draw'], '(JLjava/nio/ByteBuffer;IIIII)Z')
+
     def test_selected_compression_slider_face(self):
         self.receipts()
         receipt = self.root / 'executed-compileReleaseKotlin.json'
         inputs = {Path(p) for p in json.loads(receipt.read_text())['inputFiles']}
         face, = (p for p in inputs if p.name == 'CompressionSliderFace.kt')
-        slider, = (p for p in inputs if p.name == 'NativeCompressionSlider.kt')
-        shadow = slider.with_name(face.name)
+        shadow = self.root / face.name
         gate.check_control_sources(inputs)
         for changed in (inputs - {face}, (inputs - {face}) | {shadow}, inputs | {shadow}):
             with self.assertRaisesRegex(ValueError, 'wrong selected CompressionSliderFace'):
                 gate.check_control_sources(changed)
+
+    def test_playback_transport_selected_in_service_and_library(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix in ((True, 'JavaWithJavac'), (False, 'Kotlin')):
+            ps = {Path(p) for p in json.loads(read(self.root / ('executed-compileRelease' + suffix + '.json')))['inputFiles']}
+            check = lambda inputs: gate.check_playback_transport(inputs, root, java=java)
+            check(ps)
+            cases = [('RecordingPlaybackOwnership', 'current(token) && transportIntentRevision == intentToken'),
+                     ('InlinePlaybackSeekQueue', 'Integer completed()')] if java else [
+                ('RecordingPlaybackPresentation', 'wantsPlayback -> RecordingPlaybackPhase.PREPARING'),
+                ('RecordingPlaybackService', 'currentPlayer(token, current) && ownership.seeks.pending'),
+                ('NativeLibraryRange', 'recordingPlaybackPhase(service.playing, service.wantsPlayback)')]
+            for stem, edge in cases:
+                p, = (v for v in ps if v.stem == stem)
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                    check(ps - {p})
+                raw = read(p)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda v: raw.replace(edge, 'elsewhere') if v == p else read(v)), self.assertRaises(ValueError):
+                    check(ps)
+
+    def test_measured_curve_label_plan_reaches_native_draw(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, stem in ((True, 'JavaWithJavac', 'FrequencyCurveLabels'),
+                                   (False, 'Kotlin', 'NativeFrequencyCurveSurface')):
+            inputs = {Path(p) for p in json.loads(read(self.root / ('executed-compileRelease' + suffix + '.json')))['inputFiles']}
+            check = lambda ps: gate.check_curve_text_geometry(ps, root, java=java)
+            owner, = (p for p in inputs if p.stem == stem)
+            check(inputs)
+            for bad in (inputs - {owner}, inputs | {self.root / owner.name}):
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                    check(bad)
+            cpp = root / gate.SUPPLIER_ROOT / 'cpp/settings_curve.cpp'
+            cases = [(owner, 'm[HZ] = l;'), (owner, 'x + w <= last - gap')] if java else [
+                (owner, 'FrequencyCurveLabels.place('), (cpp, 'measured=metricCount==labelEnd'),
+                (cpp, 'm[6]+m[7]'), (cpp, 'm[dbLabelsAt+i]'), (cpp, 'V(paint,size,ticks); V(paint,color,muted);')]
+            for path, edge in cases:
+                raw = read(path)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'broken') if p == path else read(p)), self.assertRaises(ValueError):
+                    check(inputs)
+
+    def test_playback_visibility_reaches_current_service_scheduler(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix in ((True, 'JavaWithJavac'), (False, 'Kotlin')):
+            ps = {Path(p) for p in json.loads(read(self.root / ('executed-compileRelease' + suffix + '.json')))['inputFiles']}
+            check = lambda files: gate.check_playback_observation(files, root, java=java)
+            check(ps)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'retired'):
+                    check(ps | {self.root / 'PlaybackPositionObservers.kt'})
+            cases = [('PlaybackPositionObservers', 'table.put(first, Boolean.TRUE)')] if java else [
+                ('NativeLibraryScreen', 'resumed && attached && range != null'),
+                ('RecordingPlaybackService', 'main.post(progress)'), ('RecordingPlayback', 'service?.positionObservationChanged()')]
+            for stem, edge in cases:
+                owner, = (p for p in ps if p.stem == stem)
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                    check(ps - {owner})
+                raw = read(owner)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'detached') if p == owner else read(p)), self.assertRaises(ValueError):
+                    check(ps)
+
+    def test_revoked_curve_stream_keeps_consuming_until_terminal(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task in ((True, 'JavaWithJavac'), (False, 'Kotlin')):
+            inputs = {Path(p) for p in json.loads(read(self.root / ('executed-compileRelease' + task + '.json')))['inputFiles']}
+            check = lambda files: gate.check_frequency_stream(files, root, java=java)
+            check(inputs)
+            cases = (('FrequencyCurveInputView', 'releaseTo(DRAINING)'), ('FrequencyCurveInputView', 'hasCurvePointer() && finishCurveDrag()'),
+                     ('FrequencyCurveInputView', 'releaseTo(IDLE);\n        super.onDetachedFromWindow()')) if java else (
+                     ('NativeFrequencyCurveSurface', 'FrequencyCurveInputView(context)'), ('NativeSettingsCurve', 'model?.revision != next.revision'))
+            for stem, edge in cases:
+                owner, = (p for p in inputs if p.stem == stem)
+                for wrong in (inputs - {owner}, inputs | {self.root / owner.name}):
+                    with self.assertRaisesRegex(ValueError, 'missing or shadowed curve input'):
+                        check(wrong)
+                raw = read(owner)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'wrong') if p == owner else read(p)), self.assertRaises(ValueError):
+                    check(inputs)
+
+    def test_editor_commits_the_live_selection_for_both_hosts(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda files: gate.check_frequency_plot(files, root)
+        check(inputs)
+        for stem, edge in (
+                ('NativeSettingsCurve', 'item.enabled && inputAllowed'),
+                ('NativeSettingsCurve', 'if (event.isShiftPressed) gesture.adjustFrequency(step)'),
+                ('NativeSettingsCurve', 'ids.higherHzId -> gesture.adjustFrequency(1)'),
+                ('NativeSettingsCalibrationSlots', 'graph.bind(item, dark)'),
+                ('ClearanceDialBinding', 'previousId = R.id.silence_curve_previous_point_action'),
+                ('NativeOnboardingCalibrationBodySlots', 'inputAllowed = dispatch != null'),
+                ('NativeScreen', ', FrequencyCurveItem'),
+                ('SilenceCurveGesture', 'fun finishSelection(): Boolean = endDrag {}'),
+                ('SilenceCurveGesture', 'current.hz != hz || current.db != db'),
+                ('SilenceCurvePoints', 'fun defaultSilenceCurvePoints()')):
+            owner, = (p for p in inputs if p.stem == stem)
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed graph'):
+                check(inputs - {owner})
+            source = read(owner)
+            self.assertIn(edge, source)
+            with patch.object(Path, 'read_text', lambda p: source.replace(edge, 'disconnected') if p == owner else read(p)), self.assertRaises(ValueError):
+                check(inputs)
+
+    def test_frequency_plot_draws_bound_samples_with_shared_roles(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        surface, = (p for p in inputs if p.stem == 'NativeFrequencyCurveSurface')
+        actor, = (p for p in inputs if p.stem == 'NativeSettingsCurve')
+        cpp = root / gate.SUPPLIER_ROOT / 'cpp/settings_curve.cpp'
+        check = lambda ps: gate.check_frequency_plot(ps, root)
+        check(inputs)
+        for bad in (inputs - {actor}, inputs - {surface}, inputs | {self.root / surface.name}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed graph'):
+                check(bad)
+        for owner, edge in ((surface, 'NativeSurfaceMaterial.FILLED_FILL'), (surface, 'packedCurvePoints(), bins'),
+                            (actor, 'bindPlot(next.peaks'), (cpp, 'enabled?accent:muted'), (cpp, 'tint(muted,66)')):
+            raw = read(owner)
+            self.assertIn(edge, raw)
+            with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'wrong') if p == owner else read(p)), self.assertRaises(ValueError):
+                check(inputs)
+
+    def test_shared_library_window_packet_and_lease_owners(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        window, = (p for p in inputs if p.stem == 'NativeReverbWindow')
+        check = lambda ps: gate.check_library_window_owners(ps, root, window)
+        check(inputs)
+        for stem, edge in (('NativeLibraryWindow', 'LibraryWindowBridge.retainPage('),
+                           ('NativeLibraryWindowHost', 'out.writeLong(page(m).token)')):
+            owner, = (p for p in inputs if p.stem == stem)
+            for bad in (inputs - {owner}, inputs | {window.with_name(owner.name)}):
+                with self.assertRaisesRegex(ValueError, 'missing selected Library window'):
+                    check(bad)
+            raw = read(owner)
+            self.assertIn(edge, raw)
+            with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'unwired') if p == owner else read(p)), self.assertRaises(ValueError):
+                check(inputs)
 
     def test_missing_library_window_host_input(self):
         self.receipts()
@@ -2420,7 +4907,7 @@ class PackageBoundaryTest(unittest.TestCase):
         for name, expected in (
                 ('NativeLibraryWindow.kt', 'missing selected Library window model/host'),
                 ('NativeLibraryWindowHost.kt', 'missing selected Library window model/host'),
-                ('NativeLibraryTimeReadout.kt', 'missing or shadowed selected NativeLibraryTimeReadout.kt')):
+                ('LibraryTimeReadout.kt', 'missing or shadowed selected LibraryTimeReadout.kt')):
             receipt.write_text(json.dumps(original | {'inputFiles': [p for p in original['inputFiles']
                                                                       if not p.endswith('/' + name)]}))
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
@@ -2450,8 +4937,18 @@ class PackageBoundaryTest(unittest.TestCase):
         inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
         root = Path(gate.__file__).resolve().parents[1]
         gate.check_control_sources(inputs)
+        bootstrap, = (p for p in inputs if p.name == 'ReverbWindowBootstrap.kt')
+        source = bootstrap.read_text()
+        gate.check_window_resource_getters(source)
+        for name, target in (('reverbWindowBindings', 'bindings'), ('reverbSettingsSelectorResources', 'selectors')):
+            line, = (line for line in source.splitlines() if line.startswith('internal val ' + name + ':'))
+            self.assertIn('get() = WindowResources.' + target, line)
+            wrong = line.replace('WindowResources.' + target, 'error("disconnected")')
+            for decoy in ('// ' + line, '/*\n' + line + '\n*/'):
+                with self.subTest(name=name, decoy=decoy), self.assertRaisesRegex(ValueError, 'disconnected window resource'):
+                    gate.check_window_resource_getters(source.replace(line, decoy + '\n' + wrong))
         adapter, = (p for p in inputs if p.name == 'ClearanceDialBinding.kt')
-        for filename in ('ClearanceDial.kt', 'ClearanceDialResources.kt'):
+        for filename in ('ClearanceDial.kt', 'ClearanceDialResources.kt', 'NativeSettingsCalibrationSlots.kt'):
             face, = (p for p in inputs if p.name == filename)
             for wrong in (inputs - {face}, inputs | {adapter.with_name(filename)}, inputs | {adapter.with_name('NativeSettingsClearanceDial.kt')}):
                 with self.assertRaisesRegex(ValueError, 'wrong selected clearance'):
@@ -2477,19 +4974,983 @@ class PackageBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'immutable window field clearance'):
             check(block.replace(field, '').replace('  Instance fields', '  Static fields -\n' + field + '  Instance fields'))
 
+    def test_visualization_mailbox_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, edges in (
+                (False, 'Kotlin', {'ReverbService': ('read.belongsToVisualizationEpoch(registration.epoch)',
+                                                  'visualizationCallbacks.publish(registration, frame)',
+                                                  'visualizationCallbacks.dispatchPending(deliverVisualizationFrame)',
+                                                  'mainHandler.post(this)'),
+                                   'CaptureReadIdentity': ('visualizationEpoch == epoch',)}),
+                (True, 'JavaWithJavac', {'IdentityFrameMailbox': ('registration.pending.set(frame)', 'isCurrent(r)) consume.accept'),
+                                         'IdentityOwnerRegistry': ('owners.get(i) == owner',)})):
+            paths = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            check = lambda inputs: gate.check_visualization_mailbox(inputs, root, java=java)
+            check(paths)
+            for name, needles in edges.items():
+                path, = (p for p in paths if p.stem == name)
+                for wrong in (paths - {path}, paths | {self.root / path.name}):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'wrong selected visualization mailbox'):
+                        check(wrong)
+                for edge in needles:
+                    self.assertIn(edge, read(path))
+                    new = 'active.pending.set(frame)' if edge == 'registration.pending.set(frame)' else 'unwired'
+                    with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, new) if p == path else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'disconnected'):
+                            check(paths)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'retired visualization mailbox'):
+                    check(paths | {path.with_name('IdentityFrameMailbox.kt')})
+
+    def test_about_repository_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task in ((False, 'Kotlin'), (True, 'JavaWithJavac')):
+            receipt = self.root / ('executed-compileRelease' + task + '.json')
+            inputs = {Path(p) for p in json.loads(read(receipt))['inputFiles']}
+            check = lambda paths: gate.check_about_repository_sources(paths, root, java=java)
+            check(inputs)
+            src, = (p for p in inputs if p.stem == ('AboutRepositoryRow' if java else 'NativeAboutScreen'))
+            for wrong in (inputs - {src}, inputs | {self.root / src.name}):
+                with self.assertRaisesRegex(ValueError, 'About repository input'):
+                    check(wrong)
+            for path, old, new in ((
+                    (src, 'implements AboutRoute.RepositoryPalette', 'implements Runnable'),
+                    (src.parent / 'AboutRoute.java', 'instanceof RepositoryPalette', 'instanceof AboutRepositoryRow'),
+                    (root / 'scripts/build_native_core_host.sh', 'classes+=(AboutRoute)', 'classes+=(AboutRepositoryRow)'),
+                    (src, 'getChildAt(2) != slug', 'getChildAt(1) != slug'),
+                    (src, 'bindRole(slug, TextViewTypography.BODY_SMALL)', 'bindRole(title, TextViewTypography.BODY_SMALL)'),
+                    (src, 'rtl ? start - width : start', 'start'),
+                    (src.parent / 'AboutRoute.java', 'valueOf(muted), dark', 'valueOf(primary), dark'),
+                    (root / gate.RENDERER_SRC / 'about.rs', 'row_text(env, &row, &slug)', 'row_text(env, &row, &repository_title)'),
+                    (root / gate.SUPPLIER_ROOT / 'cpp/about_route.cpp', 'id.repositoryPalette,link,dark', 'id.repositoryPalette,link,false'),
+                ) if java else ((src, '"SmallThingz/reverb"', '"wrong"'),)):
+                raw = read(path)
+                self.assertIn(old, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)), self.assertRaises(ValueError):
+                    check(inputs)
+
+    def test_home_readout_formatter_and_shared_owner(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, name, disconnects in (
+            (True, 'JavaWithJavac', [('NativeHomeReadouts', 'Float.floatToIntBits(seconds)')]),
+            (False, 'Kotlin', [('NativeHomeScreen', 'NativeHomeReadouts(ReverbBufferReadoutRows)'),
+                               ('NativeHomeScreen', 'if (recording || b.full)'),
+                               ('CaptureExportDelivery', 'secondary?.let { NativeItem("home.secondary"')]),
+        ):
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{name}.json'))['inputFiles']}
+            check = lambda paths: gate.check_home_buffer_readouts(paths, root, java=java)
+            check(inputs)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'retired Home'):
+                    check(inputs | {self.root / 'NativeHomeReadouts.kt'})
+            for stem, edge in disconnects:
+                owner, = (p for p in inputs if p.stem == stem)
+                for bad in (inputs - {owner}, inputs | {self.root / owner.name}):
+                    with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                        check(bad)
+                raw = read(owner)
+                self.assertIn(edge, raw)
+                with patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'unwired') if p == owner else read(p)), self.assertRaisesRegex(ValueError, 'disconnected Home'):
+                    check(inputs)
+
+    def test_selected_calibration_pulse_lifecycle(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_calibration_pulse_sources(paths, root)
+        check(inputs)
+        owner, = (p for p in inputs if p.stem == 'NativeCalibrationPressButton')
+        for wrong in (inputs - {owner}, inputs | {self.root / owner.name}):
+            with self.assertRaisesRegex(ValueError, 'calibration pulse'):
+                check(wrong)
+        for name, old, new in (
+                ('NativeCalibrationPressButton', 'pulse.repeatMode = ValueAnimator.REVERSE', 'pulse.repeatMode = ValueAnimator.RESTART'),
+                ('NativeCalibrationPressButton', 'if (heldPulse === pulse)', 'if (true)'),
+                ('NativeCalibrationPressButton', 'pulse.duration = 900L', 'pulse.duration = 450L'),
+                ('NativeCalibrationPressButton', 'super.onDraw(canvas)', 'postInvalidateOnAnimation(); super.onDraw(canvas)'),
+                ('NativeReverbWindow', 'dialAllowed = dialAllowed', 'dialAllowed = true'),
+                ('NativeSettingsCalibrationSlots', 'press.bind(item, dark, preview = preview)', 'press.bind(item, dark)'),
+                ('ClearanceDialBinding', 'R.string.silence_sampling', 'R.string.silence_calibration_hint'),
+                ('NativeOnboardingCalibrationBodySlots', 'inputAllowed = dispatch != null', 'inputAllowed = true')):
+            p, = (f for f in inputs if f.stem == name)
+            raw = read(p)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda f: raw.replace(old, new) if p == f else read(f)):
+                with self.assertRaisesRegex(ValueError, 'calibration pulse'):
+                    check(inputs)
+
+    def test_shared_onboarding_pager_lifecycle(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        paths = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        for check in (gate.check_onboarding_pager_sources, gate.check_onboarding_back_sources,
+                      gate.check_onboarding_accessibility_sources, gate.check_physical_action_sources,
+                      gate.check_physical_compression, gate.check_compression_expansion_sources):
+            check(paths, root)
+        for name in ('NativeOnboardingPagerModel', 'NativeOnboardingPagerHost', 'NativeOnboardingBodySlots', 'NativeOnboardingLoading'):
+            owner, = (p for p in paths if p.stem == name)
+            for wrong in (paths - {owner}, paths | {self.root / owner.name}):
+                with self.assertRaisesRegex(ValueError, 'pager source'):
+                    gate.check_onboarding_pager_sources(wrong, root)
+        for name, edge in (('NativeOnboardingBodySlots', 'entry.token === token'),
+                           ('NativeOnboardingPagerHost', 'placedRevision == sceneRevision && matchesViewport()'),
+                           ('NativeReverbWindow', 'createSlot = ::createReverbOnboardingSlot'),
+                           ('NativeReverbWindow', 'onboardingLoading?.mounted != true'),
+                           ('NativeOnboardingLoading', 'indicator = it'),
+                           ('NativeOnboardingLoading', 'ViewCompat.setStateDescription(spinner, label)')):
+            path, = (p for p in paths if p.stem == name)
+            self.assertIn(edge, read(path))
+            with patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'wrong') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'missing pager edge'):
+                    gate.check_onboarding_pager_sources(paths, root)
+
+    def test_compression_reveal_uses_shared_owner_on_both_routes(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, owner, cuts in [
+                (False, 'Kotlin', 'NativeCompressionExpansion', [
+                    ('NativeScreen', 'item.copy(enabled = false)'),
+                    ('NativeOnboardingPagerHost', 'NativeCompressionExpansion(viewport, rows)'),
+                    ('NativeReverbWindow', 'compressionExpansion.bind(page, "flac")'),
+                    ('NativeCompressionExpansion', 'if (pending !== callback) return')]),
+                (True, 'JavaWithJavac', 'CompressionRevealSpring', [('CompressionRevealSpring', 'goal + position * decay')])]:
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            check = lambda paths: gate.check_compression_expansion_sources(paths, root, java=java)
+            check(inputs)
+            path, = (p for p in inputs if p.stem == owner)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'compression motion'):
+                    check(wrong)
+            for name, fragment in cuts:
+                path, = (p for p in inputs if p.stem == name)
+                self.assertIn(fragment, read(path))
+                with patch.object(Path, 'read_text', lambda p: read(p).replace(fragment, 'disconnected') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected compression'):
+                        check(inputs)
+
+    def test_about_ownership_selected_kotlin_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda: gate.check_about_repository_sources(inputs, root)
+        check()
+        gate.check_screen_result_sources(inputs, root)
+        gate.check_onboarding_back_sources(inputs, root)
+        for name, old, new in (
+                ('NativeAboutScreen', 'publish(version)', 'error("no page")'),
+                ('ReverbAboutBindings', 'R.id.about_handle', 'R.id.about_scroll'),
+                ('NativeAboutBackdrop', 'AboutBackdrop.replay(bytes', 'unvalidated(bytes'),
+                ('NativeReverbWindow', 'scroll === viewport', 'true'),
+                ('MainActivity', 'createNativeAboutScreen(host)', 'owner("home")')):
+            path, = (p for p in inputs if p.stem == name)
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(name=name), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'disconnected About'):
+                    check()
+
+    def test_about_repository_current_abi(self):
+        blocks = dict(fixture_blocks(listener()))
+        gate.check_dex(blocks.items())
+        for owner, token in ((gate.MIGRATED[gate.ABOUT], gate.ABOUT_CREATE),
+                             ('Lfixture/AboutCaller;', gate.ABOUT_CREATE),
+                             (gate.ABOUT_ROW, 'bind'), (gate.ABOUT_ROUTE, 'repositoryPalette')):
+            self.assertIn(token, blocks[owner])
+            bad = dict(blocks)
+            bad[owner] = bad[owner].replace(token, 'missingFixtureMethod')
+            with self.assertRaises(ValueError):
+                gate.check_dex(bad.items())
+
+    def test_saved_ui_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_saved_ui_sources(paths, root)
+        check(inputs)
+        for name in ('NativeListViewportPosition', 'SavedNavigationModels', 'NativeMainScreenSavedState', 'NativeLibrarySavedScrollPosition',
+                     'LegacyReverbSavedState', 'LegacyReverbSavedStateRegistry'):
+            path, = (p for p in inputs if p.stem == name)
+            for bad in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'saved UI'):
+                    check(bad)
+        with self.assertRaisesRegex(ValueError, 'saved UI'):
+            check(inputs | {self.root / 'SavedScrollModels.kt'})
+        unwrap, = (p for p in inputs if p.stem == 'LegacyReleasedStateValue')
+        qa = root / 'app/src/reliability/java/app/smallthingz/reverb' / unwrap.name
+        with self.assertRaisesRegex(ValueError, 'saved UI'):
+            check((inputs - {unwrap}) | {qa})
+        for name, old, new in (('native-core', 'NativeListViewportPosition.kt', 'Ignored.kt'),
+                               ('NativeSavedStateMigration', 'restored.main?.toBundle()', 'Bundle()'),
+                               ('LegacyReverbSavedStateRegistry', 'root?.get(key)', 'null'),
+                               ('LegacyReverbSavedStateRegistry', 'SaveableStateRegistry:Dialog:$uuid', 'SaveableStateRegistry:Dialog:fixed'),
+                               ('LegacyReverbSavedState', 'if (result != null) consume(slot)', 'if (true) consume(slot)'),
+                               ('LegacyReverbSavedState', 'remaining.takeUnless', 'values.takeUnless'),
+                               ('LegacyReverbSavedState', 'policy.bufferSlot(policy.unwrap(it))', 'policy.bufferSlot(it)'),
+                               ('LegacyReverbSavedState', 'policy.acceptsTile(it)', 'true'),
+                               ('LegacyReverbSavedState', 'policy.acceptsDraft(it)', 'policy.acceptsTile(it)'),
+                               ('NativeSavedStateMigration', 'import app.smallthingz.nativecomponents.reverb.Released012UiValues',
+                                'import wrong.Released012UiValues'),
+                               ('LegacyReverbSavedState', 'navigation.copy(showIncidents = it)', 'navigation.copy(showLibrary = it)'),
+                               ('NativeMainScreenSavedState', 'if (it.containsKey("empty")) it.getInt("empty") else null', 'it.getInt("empty")'),
+                               ('NativeMainScreenSavedState', 'it.getString("pending_reveal")', 'bundle.getString("pending_reveal")'),
+                               ('NativeMainScreenSavedState', 'value?.takeIf { it.size == 2 }', 'value?.takeIf { it.size >= 2 }'),
+                               ('NativeMainScreenSavedState', 'writeSettingsReadingPosition(this, it.copyOf(), subject)', 'writeSettingsReadingPosition(this, it, subject)'),
+                               ('NativeSettingsScreen', 'if (active && !closed && host.isCurrentRoute) activity.currentFocus?.clearFocus()',
+                                'activity.currentFocus?.clearFocus()'),
+                               ('NativeSettingsScreen', 'active && !closed && host.isCurrentRoute) activity.currentFocus?.clearFocus()',
+                                '!closed && host.isCurrentRoute) activity.currentFocus?.clearFocus()'),
+                               ('NativeSettingsScreen', 'active && !closed && host.isCurrentRoute) activity.currentFocus?.clearFocus()',
+                                'active && host.isCurrentRoute) activity.currentFocus?.clearFocus()'),
+                               ('NativeSettingsScreen', 'active && !closed && host.isCurrentRoute) activity.currentFocus?.clearFocus()',
+                                'active && !closed) activity.currentFocus?.clearFocus()'),
+                               ('NativeSettingsScreen', 'o == null || !o.state.hydrated', 'o == null || !ready'),
+                               ('NativeSettingsScreen', 'val editable = ready && !o.state.persisting', 'val editable = !o.state.persisting'),
+                               ('NativeSettingsScreen', 'if (ready && restorePosition)', 'if (restorePosition)'),
+                               ('NativeSettingsScreen', 'if (ready && pendingRetentionTarget != null)', 'if (pendingRetentionTarget != null)'),
+                               ('NativeSettingsScreen', 'val editable = ready && !state.persisting', 'val editable = !state.persisting'),
+                               ('NativeSettingsScreen', 'if (!ready) null else o.notificationEditRevision()', 'o.notificationEditRevision()'),
+                               ('NativeSettingsScreen', 'if (!ready) null else inline.wheelOwner(maximum)', 'inline.wheelOwner(maximum)'),
+                               ('NativeSettingsScreen', 'defaultEnabled = ready', 'defaultEnabled = true'),
+                               ('NativeSettingsScreen', 'enabled = ready && !inline.target.busy', 'enabled = !inline.target.busy'),
+                               ('NativeSettingsScreen', 'ready && choice.loaded && !choice.saving', 'choice.loaded && !choice.saving'),
+                               ('NativeSettingsScreen', 'result.page(editorsReady = ready &&', 'result.page(editorsReady ='),
+                               ('NativeSettingsScreen', 'it.setActive(true)', 'Unit'),
+                               ('NativeSettingsScreen', 'if (!host.isCurrentRoute) it.setActive(false)', 'Unit'),
+                               ('NativeSettingsScreen', 'if (!host.isCurrentRoute) it.setActive(false)', 'it.setActive(false)'),
+                               ('NativeSettingsScreen', '!current.active && !current.persisting', '!current.active'),
+                               ('NativeSettingsScreen', 'owner?.state?.active == false', 'false'),
+                               ('NativeSettingsScreen', 'o.start {\n                discardInactiveEditorOverrides(o)', 'o.start {\n                Unit'),
+                               ('NativeSettingsScreen', 'if (active && !closed && host.isCurrentRoute) {\n                        readyToLeave = true',
+                                'if (true) {\n                        readyToLeave = true'),
+                               ('NativeSettingsScreen', 'restoredSettingsReadingPosition(state)', 'null'),
+                               ('NativeSettingsScreen', 'retainedSettingsReadingPosition(saved)', 'saved'),
+                               ('NativeSettingsScreen', 'settingsReadingIndex(sectionRows, saved, positionSubject)', 'saved[0]'),
+                               ('NativeSettingsScreen', 'if (index < 0)', 'if (false)'),
+                               ('NativeSettingsScreen', 'position = intArrayOf(index, offset)', 'position = saved'),
+                               ('NativeReverbWindow', 'request.rows.any { id -> items.none { it.id == id } }', 'false'),
+                               ('NativeMainScreenSavedState', 'restoredSettingsReadingSubject(saved))', 'null)'),
+                               ('MainActivity', 'pendingState.putBundle("settings", settingsPosition)', 'pendingState.remove("settings")')):
+            path = root / 'scripts/native-core.gradle' if name == 'native-core' else next(p for p in inputs if p.stem == name)
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'saved UI'):
+                    check(inputs)
+
+    def test_settings_reading_subject_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseJavaWithJavac.json'))['inputFiles']}
+        check = lambda paths: gate.check_saved_ui_sources(paths, root, java=True)
+        check(inputs)
+        path, = (p for p in inputs if p.stem == 'SettingsReadingPosition')
+        for bad in (inputs - {path}, inputs | {self.root / path.name}):
+            with self.assertRaisesRegex(ValueError, 'saved UI'): check(bad)
+        raw = read(path)
+        for old, new in (('return found;', 'return previous;'),
+                         ('if (found >= 0) return -1;', 'if (found >= 0) return found;'),
+                         ('subject != null || previous == index', 'previous == index')):
+            self.assertEqual(1, raw.count(old))
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'saved UI'): check(inputs)
+
+    def test_production_screen_state_entries_share_selected_suppliers(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        kt = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        java = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseJavaWithJavac.json'))['inputFiles']}
+        def check():
+            gate.check_saved_ui_sources(kt, root)
+            gate.check_saved_ui_sources(java, root, java=True)
+            gate.check_onboarding_pager_sources(kt, root)
+            gate.check_onboarding_pager_sources(java, root, java=True)
+            gate.check_screen_result_sources(kt, root)
+            gate.check_screen_result_sources(java, root, java=True)
+        check()
+        for name in ('MainActivity', 'NativeOnboardingScreen', 'NativeSettingsScreen',
+                     'NativeSavedStateMigration', 'NativeMainScreenSavedState'):
+            path, = (p for p in kt if p.stem == name)
+            for wrong in (kt - {path}, kt | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'saved UI'):
+                    gate.check_saved_ui_sources(wrong, root)
+        entry, = (p for p in java if p.stem == 'ReverbEntryWindow')
+        with self.assertRaisesRegex(ValueError, 'saved UI'):
+            gate.check_saved_ui_sources(java - {entry}, root, java=True)
+        for name, old, new in (
+                ('MainActivity', '"onboarding" -> NativeOnboardingScreen(host)', '"onboarding" -> NativeSettingsScreen(host)'),
+                ('MainActivity', 'pendingState.getBundle(name)?.let(screen::restoreState)', 'Unit'),
+                ('MainActivity', 'screen.saveState()?.let { putBundle(route, it) }', 'Unit'),
+                ('NativeOnboardingScreen', 'onboardingViewportSnapshot(currentPage, offsetFraction, vertical.copyOf())',
+                 'onboardingViewportSnapshot(currentPage, offsetFraction, vertical)'),
+                ('NativeSavedStateMigration', 'onboardingViewportSnapshot(it.page, it.offsetFraction, it.verticalPositions.toIntArray())', 'Bundle()'),
+                ('NativeMainScreenSavedState', 'putFloat("offset", offset)', 'putFloat("offset", 0f)'),
+                ('ReverbEntryWindow', 'super.onCreate(savedState);', '/* disconnected registry restoration */')):
+            path, = (p for p in kt | java if p.stem == name)
+            raw = read(path)
+            self.assertEqual(1, raw.count(old))
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaises((ValueError, AssertionError)): check()
+        manifest = root / 'app/src/main/AndroidManifest.xml'
+        raw = read(manifest)
+        with patch.object(Path, 'read_text', lambda p: raw.replace('android.intent.category.LAUNCHER', 'fixture.NO_LAUNCHER') if p == manifest else read(p)):
+            with self.assertRaisesRegex(ValueError, 'saved UI'): check()
+
+    def test_screen_result_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, owners, changes in (
+            (True, 'JavaWithJavac', ['NativeRouteStack'], [('NativeRouteStack', 'depth - 2', 'depth - 1'),
+                 ('NativeRouteStack', 'entries[i] == id', 'i == id')]),
+            (False, 'Kotlin', ['NativeScreenRequests', 'NativeScreenResultHost', 'NativeScreenLifecycle'], [
+                 ('NativeScreenRequests', '=== caller', '!= null'),
+                 ('NativeScreenRequests', 'pending.remove(key)', 'pending[key]'),
+                 ('NativeScreenRequests', 'routes.containsRoute(request.route)', 'true'),
+                 ('NativeScreenResultHost', 'request.key in launchers', 'false'),
+                 ('NativeScreenResultHost', 'registering = false', 'registering = true'),
+                 ('NativeScreenResultHost', 'if (inCallback) launchedCode', 'if (false) launchedCode'),
+                 ('MainActivity', 'resultHost.restoreRegistrations()', 'Unit'),
+                 ('MainActivity', 'routes.previousRoute() == "home"', 'routes.current == "home"')])):
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{suffix}.json'))['inputFiles']}
+            check = lambda paths: gate.check_screen_result_sources(paths, root, java=java)
+            check(inputs)
+            for name in owners:
+                owner, = (p for p in inputs if p.stem == name)
+                for wrong in (inputs - {owner}, inputs | {self.root / owner.name}):
+                    with self.assertRaisesRegex(ValueError, 'screen result'):
+                        check(wrong)
+            for name, old, new in changes:
+                path = next(p for p in inputs if p.stem == name)
+                raw = read(path)
+                self.assertIn(old, raw)
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'screen result'):
+                        check(inputs)
+
+    def test_library_editor_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, owner, changes in (
+            (True, 'JavaWithJavac', 'LibraryEditorRevision', [('LibraryEditorRevision', 'frame, identity);', 'frame, id);'),
+                ('LibraryEditorRevision', 'putInt(0, utf8.length)', 'putInt(0, value.length())'),
+                ('LibraryEditorRevision', 'putLong(8, durationMillis)', 'putLong(8, bytes)'),
+                ('LibraryEditorRevision', 'getUrlEncoder().withoutPadding()', 'getEncoder()')]),
+            (False, 'Kotlin', 'NativeLibraryEditors', [('NativeLibraryEditors', 'catalogReady && !rangeLoading', 'catalogReady'),
+                ('NativeLibraryScreen', 'selected?.editorRevision, editorOwner', 'selected?.editorRevision, null'),
+                ('NativeLibraryScreen', 'handlers[id] = run', 'handlers[restoreKey] = run'),
+                ('NativeLibraryViewport', 'domain.revision(it) == position.getString("anchor_revision")', 'true'),
+                ('NativeLibraryScreen', 'NativeLibraryViewport(host, ReverbLibraryViewportDomain)', 'dummy(host)'),
+                ('NativeReverbWindow', 'val item = models[key]', 'val item = models.values.firstOrNull()'),
+                ('MountedEditorSnapshot', 'models.putIfAbsent(item.savedEditorKey(), item)', 'models[item.savedEditorKey()] = item'),
+                ('NativeReverbWindow', 'items === owner.publication', 'true'),
+                ('NativeReverbWindow', 'layer.findViewWithTag<View>(item.id) !== editor', 'false')])):
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{suffix}.json'))['inputFiles']}
+            check = lambda paths: gate.check_library_editor_sources(paths, root, java=java)
+            check(inputs)
+            path, = (p for p in inputs if p.stem == owner)
+            for bad in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'library editor'):
+                    check(bad)
+            if not java:
+                view = next(p for p in inputs if p.name == 'NativeLibraryViewport.kt')
+                stale = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1] / view.name
+                for bad in (inputs - {view}, inputs | {stale}, inputs - {view} | {stale}):
+                    with self.assertRaisesRegex(ValueError, 'library editor'):
+                        check(bad)
+            for name, old, new in changes:
+                path = next(p for p in inputs if p.stem == name)
+                raw = read(path)
+                self.assertIn(old, raw)
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'library editor'):
+                        check(inputs)
+
+    def test_incident_viewport_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, changes in (
+            (True, 'JavaWithJavac', [('NativeIncidentViewportState', 'measured[0] >= rows.size()', 'false'),
+                                    ('NativeIncidentViewportState', 'rows.get(index)', 'rows.get(0)'),
+                                    ('NativeIncidentViewportState', 'anchor == null ? -1 : rows.indexOf(anchor)', 'rows.indexOf(anchor)'),
+                                    ('NativeIncidentViewportState', 'rows, anchored, offset', 'rows, index, offset')]),
+            (False, 'Kotlin', [('NativeIncidentsScreen', '!choosingDay && deleting == null', '!choosingDay'),
+                               ('NativeIncidentsScreen', 'viewport.stop(host, host.isCurrentRoute)', 'viewport.stop(host, true)'),
+                               ('MainActivity', 'renderer.viewportPosition(destination, rows)', 'null'),
+                               ('MainActivity', 'screen.saveState()?.let', 'null?.let'),
+                               ('NativeReverbWindow', 'measuredIncidentRows != request.rows', 'false')])):
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{suffix}.json'))['inputFiles']}
+            check = lambda paths: gate.check_incident_viewport_sources(paths, root, java=java)
+            check(inputs)
+            owner = next(p for p in inputs if p.stem == ('NativeIncidentViewportState' if java else 'NativeIncidentsScreen'))
+            for bad in (inputs - {owner}, inputs | {self.root / owner.name}):
+                with self.assertRaisesRegex(ValueError, 'incident viewport'):
+                    check(bad)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'incident viewport'):
+                    check(inputs | {self.root / 'NativeIncidentViewportState.kt'})
+            for name, old, new in changes:
+                path = next(p for p in inputs if p.stem == name)
+                raw = read(path)
+                self.assertIn(old, raw)
+                with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'incident viewport'):
+                        check(inputs)
+
+    def test_display_night_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_display_night_sources(paths, root)
+        check(inputs)
+        observer, = (p for p in inputs if p.stem == 'DisplayAreaNightObserver')
+        for bad in (inputs - {observer}, inputs | {self.root / observer.name},
+                    inputs | {self.root / 'RecorderDisplayNightObserver.kt'}, inputs | {self.root / 'ReverbApplication.kt'}):
+            with self.assertRaisesRegex(ValueError, 'display night'):
+                check(bad)
+        for name, old, new in (('native-core', 'platform/android-coroutines', 'platform/android'),
+                               ('NativeRecorderApplication', 'DisplayAreaNightObserver.create(this)', 'null'),
+                               ('DisplayAreaNightObserver', 'area.registerComponentCallbacks(it)', 'context.registerComponentCallbacks(it)'),
+                               ('DisplayAreaNightObserver', 'it.resample()', 'Unit'),
+                               ('DisplayAreaNightObserver', 'newConfig.isDisplayDark()', 'false'),
+                               ('MainActivity', 'displayNightObserver?.dark?.value ?:', 'null ?:'),
+                               ('BootCaptureResumeHost', '.nativeIsDark(displayDark)', '.nativeIsDark(false)')):
+            path = root / 'scripts/native-core.gradle' if name == 'native-core' else next(p for p in inputs if p.stem == name)
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'display night'):
+                    check(inputs)
+
+    def test_renderer_production_feature_contract(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        check = lambda: gate.check_renderer_feature_contract(root)
+        check()
+        read = Path.read_text
+        manifest = root / 'app/src/main/rust/reverb-ui/Cargo.toml'
+        entry = root / 'app/src/main/cpp/CMakeLists.txt'
+        link = root / gate.SUPPLIER_ROOT / 'reverb-android.cmake'
+        for path, old, new in (
+                (manifest, '["reverb"]', '["reverb", "mail"]'),
+                (manifest, 'default-features = false', 'default-features = true'),
+                (manifest, '["raster", "text-field-declaration"]', '["raster", "linux-jvm-host"]'),
+                (manifest, '[features]', '[features]\ndefault = ["fine-seek-host-probes"]'),
+                (manifest, '[dependencies]', """[target.'cfg(target_os="android")'.dependencies.extra]
+package = "native-ui"
+features = ["linux-jvm-host"]
+[dependencies]"""),
+                (entry, '/app/src/main/rust/reverb-ui', '/app/src/test/rust/reverb-ui'),
+                (link, 'cargo build ${reverb_std_flags}', 'cargo build --all-features ${reverb_std_flags}'),
+                (link, 'set(reverb_std_flags)', 'set(reverb_std_flags --features fine-seek-host-probes)'),
+                (link, '--manifest-path "${reverb_crate}/Cargo.toml"', '--manifest-path "${reverb_repo}/Cargo.toml"')):
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=new), patch.object(Path,'read_text',lambda p: raw.replace(old,new) if p == path else read(p)):
+                with self.assertRaises(ValueError):
+                    check()
+        for selector in ('cfg(target_os = "android")', 'cfg(unix)', 'cfg(not(target_os = "linux"))'):
+            extra = f"\n[target.'{selector}'.dependencies]\nunreviewed = '1'\n"
+            with self.subTest(selector=selector), patch.object(Path,'read_text',lambda p: read(p) + extra if p == manifest else read(p)):
+                with self.assertRaisesRegex(ValueError, 'unreviewed direct production'):
+                    check()
+        extra = """\n[target.'cfg(target_os = "linux")'.dependencies]
+native-ui = {path="../../../../../native-ui/crates/native-ui", features=["linux-jvm-host"]}
+[target.'cfg(target_os = "android")'.dev-dependencies]
+test-only = "1"
+"""
+        with patch.object(Path,'read_text',lambda p: read(p) + extra if p == manifest else read(p)):
+            check()
+
+    def test_shell_surfaces_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_shell_surfaces(paths, root)
+        check(inputs)
+        for name in ('NativeFeedbackOverlay', 'NativeHomeRangeFooter', 'RecordingFeedback'):
+            owner, = (p for p in inputs if p.stem == name)
+            for wrong in (inputs - {owner}, inputs | {self.root / owner.name}):
+                with self.assertRaisesRegex(ValueError, 'shell surface'):
+                    check(wrong)
+        with self.assertRaisesRegex(ValueError, 'shell surface'):
+            check(inputs | {self.root / 'AppFeedback.kt'})
+        retired = root / 'app/src/nativeAndroid/java/app/smallthingz/reverb/RecordingFeedback.kt'
+        owner, = (p for p in inputs if p.name == retired.name)
+        with self.assertRaisesRegex(ValueError, 'shell surface'):
+            check((inputs - {owner}) | {retired})
+        for name, old in (('MainActivity', 'acknowledge = AppFeedbackCenter::acknowledge'),
+                          ('NativeOnboardingScreen', 'AppFeedbackCenter.acknowledgeDisplayed(event)'),
+                          ('RecordingFeedback', 'containsControls = false'),
+                          ('NativeReverbWindow', 'footer?.bind(items, actionFocus)'),
+                          ('NativeReverbWindow', 'R.drawable.ic_qs_one_shot'), ('NativeReverbWindow', 'it.tone.name'),
+                          ('NativeHomeRangeFooter', 'isAttachedToWindow && isEnabled'),
+                          ('NativeHomeRangeFooter', 'keys.bind(export, "home", "range.submit")'),
+                          ('NativeReverbWindow', 'reverbTypography'), ('NativeFeedbackOverlay', 'childCount == 1'),
+                          ('NativeFeedbackOverlay', 'getChildAt(0)'), ('NativeFeedbackOverlay', 'TextViewTypography.BODY_MEDIUM'),
+                          ('NativeFeedbackOverlay', 'toneName(it)'), ('NativeFeedbackOverlay', 'next === card'),
+                          ('NativeFeedbackOverlay', 'motion.frame(timeNanos, ReverbDurationScale.read(host.context))')):
+            path, = (p for p in inputs if p.stem == name)
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(edge=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, 'DISCONNECTED') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'shell surface'):
+                    check(inputs)
+
+        overlay, = (p for p in inputs if p.stem == 'NativeFeedbackOverlay')
+        renderer = root / gate.RENDERER_SRC / 'feedback.rs'
+        for path, old, new in ((overlay, 'shieldTouch(this, label)', 'shieldTouch(host, label)'),
+                               (overlay, 'label.setOnTouchListener', 'face.setOnTouchListener'),
+                               (overlay, 'if (card !== face)', 'if (card === face)'),
+                               (overlay, 'MotionEvent.ACTION_DOWN ->', 'MotionEvent.ACTION_MOVE ->'),
+                               (overlay, 'fill.cornerRadius', '16f'),
+                               (overlay, 'else -> accepted', 'else -> true'),
+                               (overlay, 'var accepted = false', 'label.isClickable = true; var accepted = false'),
+                               (renderer, 'Material::Feedback(fill)', 'Material::Group'),
+                               (renderer, '(fill, ink) = feedback_palette', '(ink, fill) = feedback_palette'),
+                               (renderer, 'ink as i32', 'fill as i32'),
+                               (renderer, '&context, dark, &tone', '&parent, dark, &tone'),
+                               (renderer, 'mod feedback_palette;', 'mod unused_palette;'),
+                               (renderer.with_name('feedback_palette.rs'), 'read(fill)?, read(ink)?', 'read(ink)?, read(fill)?'),
+                               (renderer.with_name('appearance.rs'), 'Self::Feedback(fill) => (fill, 18.0)', 'Self::Feedback(_) => (theme.group, 18.0)'),
+                               (renderer.with_name('appearance.rs'), 'let grouped = matches!(material, Material::Group | Material::RecordingGroup);',
+                                'let grouped = matches!(material, Material::Group | Material::RecordingGroup | Material::Feedback(_));'),
+                               (overlay, 'MATCH_PARENT, WRAP_CONTENT', 'WRAP_CONTENT, WRAP_CONTENT'),
+                               (renderer, '(-1).into(), (-2).into()', '(-2).into(), (-2).into()'),
+                               (renderer, 'start.into(), inset.into(), inset.into()', 'inset.into(), inset.into(), start.into()')):
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(geometry=new), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'shell surface'):
+                    check(inputs)
+
+    def test_playback_clock_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, suffix, name, mutations in (
+                (True, 'JavaWithJavac', 'PlaybackPositionMath', [('PlaybackPositionMath', 'now < sampled')]),
+                (False, 'Kotlin', 'PlaybackTransportClock', [('PlaybackTransportClock', 'next.epoch < previous.epoch'),
+                     ('PlaybackTransportClock', 'else heldPositionMillis'), ('NativeHomeRangePreview', 'renderAnchor(next)'),
+                     ('NativeLibraryRange', 'state.playbackAnchor?.positionAt'), ('RecordingPlaybackService', 'playbackAnchor = anchor')])):
+            inputs = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{suffix}.json'))['inputFiles']}
+            check = lambda paths: gate.check_playback_clock_sources(paths, root, java=java)
+            check(inputs)
+            owner, = (p for p in inputs if p.stem == name)
+            negatives = [inputs - {owner}, inputs | {self.root / owner.name}]
+            if not java:
+                negatives.append(inputs | {self.root / 'RecordingPlaybackClock.kt'})
+            for paths in negatives:
+                with self.assertRaisesRegex(ValueError, 'playback clock'):
+                    check(paths)
+            for stem, edge in mutations:
+                path, = (p for p in inputs if p.stem == stem)
+                raw = read(path)
+                self.assertIn(edge, raw)
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: raw.replace(edge, 'DISCONNECTED') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'playback clock'):
+                        check(inputs)
+            if not java:
+                preview, = (p for p in inputs if p.stem == 'NativeHomeRangePreview')
+                raw = read(preview)
+                # Both seconds arguments have the same type; a swap must break the producer edge.
+                swapped = re.sub(r'sample\.(positionSeconds|queuedUntilSeconds)\b',
+                                 lambda m: 'sample.' + ('queuedUntilSeconds' if m[1] == 'positionSeconds' else 'positionSeconds'), raw)
+                self.assertNotEqual(raw, swapped)
+                with patch.object(Path, 'read_text', lambda p: swapped if p == preview else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'playback clock consumer: NativeHomeRangePreview'):
+                        check(inputs)
+
+    def test_recording_cleanup_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        inputs = {Path(p) for p in json.loads(read(self.root / 'executed-compileReleaseKotlin.json'))['inputFiles']}
+        check = lambda paths: gate.check_recording_cleanup_sources(paths, root)
+        check(inputs)
+        owner, = (p for p in inputs if p.stem == 'RecordingReadCleanup')
+        for paths in (inputs - {owner}, inputs | {self.root / owner.name},
+                      inputs | {self.root / 'RecordingCleanupOracleNames.kt'},
+                      inputs | {self.root / 'RecorderResourceCleanup.kt'}):
+            with self.assertRaisesRegex(ValueError, 'recording cleanup'):
+                check(paths)
+        for name, old in (('DocumentNativeIdentity', 'release = { it.close() }'),
+                          ('OptionalRecordingProbeCleanup', 'recordUnexpectedErrorInBackground(appContext, source, error)'),
+                          ('CloseableOwnership', 'closePreservingPrimaryFailure(primaryFailure) { release(owner) }'),
+                          ('ClosePreservingPrimaryFailure', 'closeError !== primary'),
+                          ('native-core', 'OptionalRecordingProbeCleanup')):
+            path = root / 'scripts/native-core.gradle' if name == 'native-core' else next(p for p in inputs if p.stem == name)
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(name=name), patch.object(Path, 'read_text', lambda p: raw.replace(old, 'RecordingReadCleanup') if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'recording cleanup'):
+                    check(inputs)
+
+    def test_no_replace_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, edges in (
+                (False, 'Kotlin', {'RecordingRenameConsent': 'catch (failure: NoReplaceMoveNameTooLong)',
+                                   'RecordingFiles': 'attemptRecordingRenameMove { NoReplaceFileMove.moveFileWithoutOverwrite',
+                                   'RecordingRepository': 'restoreMove(claim, original)',
+                                   'DeletionClaimCopyRecovery': 'catch (_: NoReplaceMoveUnsupported)'}),
+                (True, 'JavaWithJavac', {'NoReplaceFileMove': 'if (status == NO_REPLACE_MOVE_NAME_TOO_LONG)',
+                                         'NoReplaceMoveJni': None})):
+            paths = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            def check(inputs):
+                gate.check_no_replace_sources(inputs, root, java=java)
+            check(paths)
+            mutations = []
+            for name, edge in edges.items():
+                origin, = (p for p in paths if p.stem == name)
+                for wrong in (paths - {origin}, paths | {self.root / origin.name}):
+                    with self.subTest(origin=name), self.assertRaisesRegex(ValueError, 'missing or shadowed no-replace'):
+                        check(wrong)
+                if edge:
+                    mutations.append((origin, edge))
+            if java:
+                adapter, = (p for p in paths if p.stem == 'NoReplaceFileMove')
+                mutations.extend(((adapter, 'if (loadFailure != null) throw new IOException'),
+                                  (adapter, 'NoReplaceMoveJni.renameNoReplace(directory, oldName, newName)'),
+                                  (root / gate.SUPPLIER_ROOT / 'cpp/no_replace_file_move.c', 'close(directory) != 0 && result <= 0')))
+            else:
+                with self.assertRaisesRegex(ValueError, 'retired no-replace'):
+                    check(paths | {self.root / 'NoReplaceFileMove.kt'})
+            for path, edge in mutations:
+                self.assertIn(edge, read(path))
+                with self.subTest(edge=edge), patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == path else read(p)):
+                    with self.assertRaisesRegex(ValueError, 'disconnected no-replace'):
+                        check(paths)
+
+    def test_shuttle_worker_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        read = Path.read_text
+        for java, task, edges in (
+                (False, 'Kotlin', {'RangeExportAudio': 'ShuttlePcmBinding.worker.openRun()',
+                                   'ShuttlePhaseAlignment': 'ShuttlePcmBinding.worker.coarsePhase',
+                                   'PcmRateConverter': 'PcmRateConverter.kernelTableForShuttle()',
+                                   'PcmConversionAdmission': 'pcmConversionAdmission.get()?.invoke()'}),
+                (True, 'JavaWithJavac', {'ShuttlePcmWorker': 'kernelTable.get(), admission',
+                                         'ShuttlePcmJni': None})):
+            paths = {Path(p) for p in json.loads(read(self.root / f'executed-compileRelease{task}.json'))['inputFiles']}
+            def check(inputs):
+                gate.check_shuttle_worker_sources(inputs, root, java=java)
+            check(paths)
+            for name, edge in edges.items():
+                origin, = (p for p in paths if p.stem == name)
+                for wrong in (paths - {origin}, paths | {self.root / origin.name}):
+                    with self.subTest(origin=name), self.assertRaisesRegex(ValueError, 'missing or shadowed shuttle'):
+                        check(wrong)
+                if edge:
+                    self.assertIn(edge, read(origin))
+                    with patch.object(Path, 'read_text', lambda p: read(p).replace(edge, 'unwired') if p == origin else read(p)):
+                        with self.assertRaisesRegex(ValueError, 'disconnected shuttle'):
+                            check(paths)
+            if not java:
+                with self.assertRaisesRegex(ValueError, 'retired or shadow shuttle'):
+                    check(paths | {origin.with_name('ShuttlePcmNative.kt')})
+
+    def test_silence_fft_selected_sources(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        def roster(task):
+            return {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+        kt = root / 'app/src/main/java/app/smallthingz/reverb/SilenceGate.kt'
+        platform = root / gate.SUPPLIER_ROOT
+        java = platform / 'java' / (gate.VIS_FFT[1:-1] + '.java')
+        for task, path in [('Kotlin', kt), ('JavaWithJavac', java)]:
+            inputs = roster(task)
+            is_java = path == java
+            gate.check_silence_fft_sources(inputs, root, java=is_java)
+            for wrong in (inputs - {path}, inputs | {self.root / path.name}):
+                with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                    gate.check_silence_fft_sources(wrong, root, java=is_java)
+        gate.check_supplier_source(java.read_text(), gate.VIS_FFT)
+        roster_kt = roster('Kotlin')
+        raw_java = java.read_text().replace('double[] real', 'float[] real')
+        with self.assertRaisesRegex(ValueError, 'native declarations'):
+            gate.check_supplier_source(raw_java, gate.VIS_FFT)
+        read = Path.read_text
+        call = 'VisualizationFft.silencePowersBitReversed(real, imaginary, cosine, sine, scale)'
+        for path, old, new in (
+                (kt, call, 'if (false) ' + call), (kt, call, 'VisualizationFft.transform256(real, imaginary, cosine, sine)'),
+                (kt, 'real[reverse[index].toInt()]', 'real[index]'), (kt, 'imaginary.fill(0.0)', 'Unit'),
+                (platform / 'cpp/visualization_fft.c', 'silence_butterflies(n, re, im, cs, sn);', '(void)n;'),
+                (kt, 'DoubleArray(size + 2)', 'DoubleArray(size)'), (kt, 'real[binCount + bin]', 'real[bin]'),
+                (kt, 'power >= rawPower(i - 1)', 'power >= real[i - 1]'),
+                (kt, 'rawPower(nyquistBin - bin + 1)', 'real[nyquistBin - bin + 1]'),
+                (kt, 'real[bin] -= projectedReal', 'real[binCount + bin] -= projectedReal'),
+                (kt, 'cosine, sine, scale)', 'cosine, sine, 1.0)'),
+                (platform / 'cpp/visualization_fft.c', 're[half + 1 + i] =', 're[i] ='),
+                (platform / 'cpp/visualization_fft.c', 'i == 0 || i == half', 'i == 0'),
+                (platform / 'cpp/visualization_fft.c', 'length <= n; length *= 2', 'length < n; length *= 2'),
+                (platform / 'reverb-android.cmake', 'cpp/visualization_fft.c" PROPERTIES', 'cpp/unused.c" PROPERTIES'),
+                (root / 'scripts/build_native_core_host.sh', 'cpp/visualization_fft.c', 'cpp/unused.c'),
+                (root / 'scripts/build_native_core_host.sh', '-ffp-contract=off', '-ffp-contract=fast')):
+            raw = read(path)
+            self.assertIn(old, raw)
+            with self.subTest(path=path.name, old=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, 'silence FFT'):
+                    gate.check_silence_fft_sources(roster_kt, root)
+
+    def test_silence_fft_current_abi(self):
+        owner, name, sig = gate.VIS_FFT, gate.SILENCE_FFT, '([D[D[D[DD)V'
+        caller = 'Lfixture/SilenceCaller;'
+        good = dict(fixture_blocks(listener()))
+        gate.check_dex(good.items())
+        for bad, why in (({k: v for k, v in good.items() if k != caller}, 'missing external silence FFT'),
+                         (good | {owner: good[owner] + method('silenceRealBitReversed', '([D[D[D[D)V', 'PUBLIC STATIC NATIVE')}, 'unexpected native methods'),
+                         (good | {caller: good[caller] + call(owner, 'silenceRealBitReversed', '([D[D[D[D)V').replace('invoke-direct', 'invoke-static')}, 'obsolete silence FFT invocation'),
+                         (good | {owner: good[owner].replace(sig, '([F[F[F[F)V')}, name),
+                         (good | {caller: good[caller].replace(sig, '([F[F[F[F)V')}, 'incompatible control invocation'),
+                         (good | {owner: good[owner] + method(name, '([F[F[F[F)V', 'PUBLIC STATIC NATIVE')}, 'ambiguous JNI export')):
+            with self.assertRaisesRegex(ValueError, why):
+                gate.check_dex(bad.items())
+        exports = gate.CURRENT_EXPORTS
+        short = 'Java_' + owner[1:-1].replace('/', '_') + '_' + name
+        symbols = {'Java_' + o[1:-1].replace('/', '_') + '_' + n for o in gate.library_owners(gate.MOVE_LIB, 'current') for n in exports[o]}
+        self.assertIn(short, symbols)
+        path = self.root / gate.MOVE_LIB
+        path.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00\x3e\x00')
+        report = '\n'.join('FUNC GLOBAL DEFAULT 12 ' + sym for sym in symbols - {short})
+        with self.assertRaisesRegex(ValueError, 'missing JNI export ' + short):
+            gate.check_library(path, 'x86_64', report=report)
+        dyn = "Symbol table '.dynsym'\nDynamic section at offset 0\n1: 0 8 FUNC GLOBAL DEFAULT 12 " + short
+        obsolete = short.replace('silencePowersBitReversed', 'silenceRealBitReversed')
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + obsolete):
+            gate.check_surface_linkage('fixture', {gate.MOVE_LIB: dyn + '\n2: 0 8 FUNC GLOBAL DEFAULT 12 ' + obsolete})
+        for library, symbol in ((gate.RENDERER_LIB, short), ('libother.so', short), (gate.MOVE_LIB, short + '__3D')):
+            table = "Symbol table '.dynsym'\nDynamic section at offset 0\n1: 0 8 FUNC GLOBAL DEFAULT 12 " + symbol
+            with self.assertRaisesRegex(ValueError, 'unexpected JNI definition'):
+                gate.check_surface_linkage('fixture', {library: table})
+
+    def test_settings_toolbar_reveal_selection(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1]
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        toolbar, reveal = kt / 'NativeSettingsPinnedToolbar.kt', kt / 'NativeSettingsCreationReveal.kt'
+        screen, window = app / 'NativeSettingsScreen.kt', app / 'NativeReverbWindow.kt'
+        gate.check_settings_toolbar_reveal_sources(inputs, root)
+        for owner in (toolbar, reveal):
+            for wrong in (inputs - {owner}, inputs | {app / owner.name}):
+                with self.subTest(name=owner.name), self.assertRaisesRegex(ValueError, 'shadowed Settings toolbar/reveal'):
+                    gate.check_settings_toolbar_reveal_sources(wrong, root)
+        original = Path.read_text
+        for path, before, after in (
+                (window, 'pinnedToolbar.bind(controls, viewport, placedItems', 'pinnedToolbar.bind(host, viewport, placedItems'),
+                (toolbar, 'clipBelowToolbar(controls.getChildAt(i), lowerEdge)', 'Unit'),
+                (toolbar, 'view.dispatchTouchEvent(copy)', 'source.dispatchTouchEvent(copy)'),
+                (screen, 't.editorState.target === opened.target', 'true'),
+                (kt / 'NativeSettingsSelectorSlots.kt', 'SelectorSection(tileLayer.context, "tile.buffer", tileBufferIds,', 'SelectorSection(layer.context, "tile.buffer", tileBufferIds,'),
+                (kt / 'NativeSettingsSelectorSlots.kt', 'dispatch).also { tileLayer.addView(it) }', 'dispatch).also { layer.addView(it) }'),
+                (screen, 'settingsCreationReveal = creationReveal.takeIf { ready }', 'settingsCreationReveal = creationReveal'),
+                (window, 'creationReveal === reveal && scroll === viewport', 'scroll === viewport'),
+                (reveal, '"tile.buffer.capsule"', '"tile.cancel"'),
+                (reveal, '!pending || !live() || !isCurrent()', '!pending || !live()'),
+                (reveal, 'viewport.scrollTo(0, destination)', 'viewport.scrollTo(0, leading)')):
+            raw = original(path)
+            self.assertIn(before, raw)
+            with self.subTest(path=path.name, edge=before), patch.object(Path, 'read_text', lambda p: raw.replace(before, after) if p == path else original(p)):
+                with self.assertRaisesRegex(ValueError, 'Settings toolbar/reveal'):
+                    gate.check_settings_toolbar_reveal_sources(inputs, root)
+
+    def test_settings_dropdown_source_selection(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        def roster(task):
+            return {Path(p) for p in json.loads((self.root / f'executed-compileRelease{task}.json').read_text())['inputFiles']}
+        kotlin, java = roster('Kotlin'), roster('JavaWithJavac')
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1]
+        kt = root / gate.SUPPLIER_ROOT / 'kotlin' / gate.SUPPLIER[1:-1]
+        slots, modal = kt / 'NativeSettingsDropdownSlots.kt', kt / 'NativeSettingsDropdownWindow.kt'
+        descriptor = gate.MIGRATED[gate.DROPDOWN]
+        bridge = root / gate.SUPPLIER_ROOT / 'java' / (descriptor[1:-1] + '.java')
+        gate.check_supplier_source(bridge.read_text(), descriptor)
+        gate.check_settings_dropdown_sources(kotlin, root)
+        gate.check_settings_dropdown_sources(java, root, java=True)
+        pair = root / gate.SUPPLIER_ROOT / 'java' / gate.SUPPLIER[1:-1] / 'ReverbDropdownPair.java'
+        platform = root / 'native-components/platform/android'
+        for paths, leaf, javac in ((kotlin, slots, False), (kotlin, modal, False),
+                                  (kotlin, platform / 'ChoiceStyle.kt', False),
+                                  (kotlin, platform / 'ChoiceRow.kt', False), (java, bridge, True), (java, pair, True)):
+            for wrong in (paths - {leaf}, paths | {app / leaf.name}):
+                with self.subTest(leaf=leaf.name), self.assertRaisesRegex(ValueError, 'shadowed.*dropdown'):
+                    gate.check_settings_dropdown_sources(wrong, root, java=javac)
+        original = Path.read_text
+        for path, before, after in (
+                (kt / 'NativeSettingsPreviewFaces.kt', 'bindSettingsAnchor(item)', 'bindSettingsAnchor(item); setOnClickListener { }'),
+                (app / 'NativeReverbWindow.kt', 'dropdownSlots.bindRow(checkNotNull(savedFields), anchor', 'dropdownSlots.bindRow(checkNotNull(savedFields), item'),
+                (app / 'NativeSettingsScreen.kt', 'items.getOrNull(keys.indexOf(key))?.let(apply)', 'Unit'),
+                (app / 'NativeReverbWindow.kt', 'validationPass == pass && updatingPass == pass && updating &&', 'validationPass == pass && updating &&'),
+                (app / 'NativeReverbWindow.kt', 'started && !closed && !awaitingPage && !drawingPreview &&', 'started && !closed && !drawingPreview &&'),
+                (app / 'NativeReverbWindow.kt', 'handle == sceneHandle && items === publication && route == destination &&', 'handle == sceneHandle && route == destination &&'),
+                (app / 'NativeReverbWindow.kt', 'route == destination &&\n        showingAbout == covered && dark == sceneDark &&', 'route == destination &&\n        dark == sceneDark &&'),
+                (app / 'NativeReverbWindow.kt', 'layers != null && layer !== retiringValidationLayer &&', 'layers != null &&'),
+                (app / 'NativeReverbWindow.kt', 'layer.parent === layers && content.parent === layers && layers.parent === viewport && viewport.parent === host', 'layer.parent === layers && content.parent === layers'),
+                (app / 'NativeReverbWindow.kt', 'if (!ownsDropdownPass(pass, filledHandle, savedItems, savedFields, filledContent, filledLayers,\n                        viewport, dropdownRoute, coveredAtEntry, savedDark)) return\n                    val anchor', 'val anchor'),
+                (app / 'NativeReverbWindow.kt', 'val face = dropdownSlots.bindRow(checkNotNull(savedFields), anchor, geometry, offset, dividerAtStart, 0, 0)\n                    if (!ownsDropdownPass(pass, filledHandle, savedItems, savedFields, filledContent, filledLayers,\n                        viewport, dropdownRoute, coveredAtEntry, savedDark)) return', 'val face = dropdownSlots.bindRow(checkNotNull(savedFields), anchor, geometry, offset, dividerAtStart, 0, 0)'),
+                (app / 'NativeReverbWindow.kt', 'if (anchor.dropdown != null && face == null) {', 'if (false) {'),
+                (app / 'NativeReverbWindow.kt', 'fullRenderPending = true // Current supplier refusal is not a completed render.', '// pending suppressed'),
+                (app / 'NativeReverbWindow.kt', 'if (!ownsDropdownPass(pass, filledHandle, savedItems, savedFields, filledContent, filledLayers,\n                viewport, dropdownRoute, coveredAtEntry, savedDark)) return\n            dropdownSlots.retain(dropdownIds)', 'dropdownSlots.retain(dropdownIds)'),
+                (app / 'NativeReverbWindow.kt', 'dropdownSlots.retain(dropdownIds)\n            if (!ownsDropdownPass(pass, filledHandle, savedItems, savedFields, filledContent, filledLayers,\n                viewport, dropdownRoute, coveredAtEntry, savedDark)) return', 'dropdownSlots.retain(dropdownIds)'),
+                (app / 'NativeReverbWindow.kt', 'val dropdownRoute = route\n        val pass = ++validationPass', 'val dropdownRoute = "settings"\n        val pass = ++validationPass'),
+                (app / 'NativeReverbWindow.kt', 'if (layoutUpdating && updatingPass == pass) updating = false', 'if (layoutUpdating) updating = false'),
+                (app / 'NativeReverbWindow.kt', 'restoreEditors()\n            // A focus restore may synchronously replace this pass before any dropdown/field binding.\n            if (!ownsDropdownPass(pass, filledHandle, savedItems, savedFields, filledContent, filledLayers,\n                viewport, dropdownRoute, coveredAtEntry, savedDark)) return', 'restoreEditors()'),
+                (slots, 'dispatch(slot.item.id, key)', 'dispatch(key, slot.item.id)'),
+                (slots, 'val call = nextMutation() // Supersede an older retirement even when this bind has no face.', 'val call = mutationVersion'),
+                (slots, 'if (mutationVersion != call) return\n            val id = slot.item.id', 'val id = slot.item.id'),
+                (slots, 'if (slots[id] !== slot) continue', 'if (false) continue'),
+                (slots, 'slots.remove(id)\n            slot.face.setOnClickListener(null)\n            oldPopup?.close()', 'oldPopup?.close()\n            slot.face.setOnClickListener(null)\n            slots.remove(id)'),
+                (slots, 'slot.face.setOnClickListener(null)\n            oldPopup?.close()', 'oldPopup?.close()\n            slot.face.setOnClickListener(null)'),
+                (slots, 'if (slot.face.parent === oldParent) oldParent?.removeView(slot.face)', 'oldParent?.removeView(slot.face)'),
+                (slots, 'if (slots[slot.item.id] !== slot) return', 'if (false) return'),
+                (slots, 'closePreservingPrimaryFailure(failure) { window.close() }', 'window.close()'),
+                (slots, 'for (slot in retiring ?: return)', 'for (slot in slots.values)'),
+                (slots, 'if (id in ids) continue', 'if (false) continue'),
+                (slots, 'slots[item.id] = created // Register before addView can dispatch attachment/focus.', '// registration removed'),
+                (slots, 'if (!currentBinding(call, item.id, slot, layer)) return null\n        slot.item = item', 'slot.item = item'),
+                (slots, 'mutationVersion == call && slots[id] === slot && slot.face.parent === layer', 'slots[id] === slot && slot.face.parent === layer'),
+                (slots, 'slot.face.bindSettingsAnchor(item)\n        if (!currentBinding(call, item.id, slot, layer)) return null', 'slot.face.bindSettingsAnchor(item)'),
+                (slots, 'check(mutationVersion < Long.MAX_VALUE)', 'check(true)'),
+                (app / 'NativeReverbWindow.kt', 'settingsDropdownDividerAtStart(placedItems, geometry, offset, rtl)', 'false'),
+                (kt / 'NativeSettingsPreviewFaces.kt', 'settingsDropdownDividerAtStart(items, geometry, at, target.layoutDirection == View.LAYOUT_DIRECTION_RTL)', 'true'),
+                (slots, 'slot.face.dividerAtStart = dividerAtStart', 'slot.face.dividerAtStart = true'),
+                               (slots, 'slot.item === item && slot.face.parent === layer', 'true'),
+                               (slots.with_name('MountedSceneBounds.kt'), 'Math.subtractExact(words[offset + 1], originX)', 'words[offset + 1]'),
+                (slots, 'val before = at - 5', 'val before = at - 10'),
+                (slots, 'previous.dropdown == null) return false', 'previous.dropdown == null) return true'),
+                (slots, 'return ReverbDropdownPair.atStart(previous.id, current.id, geometry, at, rtl)', 'return true'),
+                (slots, 'current.dropdown == null || previous.dropdown == null', 'false'),
+                (platform / 'ChoiceRow.kt', 'super.draw(canvas)\n        if (dividerAtStart)', 'if (dividerAtStart)'),
+                (platform / 'ChoiceRow.kt', 'paint.color = style.edge', 'paint.color = style.ink'),
+                (platform / 'ChoiceRow.kt', 'width - .5f else .5f', '.5f else width - .5f'),
+                (platform / 'ChoiceRow.kt', 'strokeWidth = 1f', 'strokeWidth = style.dp(1).toFloat()'),
+                (slots, 'popup: Boolean = false', 'popup: Boolean = true'),
+                (slots, 'val face = settingsDropdownRow(layer.context, style)',
+                 'val face = settingsDropdownRow(layer.context, style, popup = true)'),
+                (modal, 'settingsDropdownRow(context, style, popup = true)',
+                 'settingsDropdownRow(context, style)'),
+                (slots, 'if (popup) row.surface(first, last, popup, grain) else row.fieldSurface(grain)',
+                 'row.surface(first, last, popup, grain)'),
+                (slots, 'if (popup) row.surface(first, last, popup, grain) else row.fieldSurface(grain)',
+                 'row.fieldSurface(grain)'),
+                (platform / 'ChoiceRow.kt', 'background = LocalGrainChoiceSurface.field(style, shader)',
+                 'background = LocalGrainChoiceSurface(style, false, false, false, shader)'),
+                (platform / 'ChoiceStyle.kt', 'if (popup || fieldOnly) return', 'if (popup) return'),
+                (platform / 'ChoiceStyle.kt', 'canvas.drawRect(0f, 0f, w, h, fill)', 'Unit'),
+                (platform / 'ChoiceStyle.kt', 'canvas.drawRect(0f, 0f, w, h, grain)', 'Unit'),
+                (platform / 'ChoiceStyle.kt', 'canvas.restoreToCount(checkpoint)', 'Unit'),
+                (modal, '(range ushr 32).toInt()..range.toInt()', '0..0')):
+            raw = original(path)
+            self.assertIn(before, raw)
+            with self.subTest(path=path.name), patch.object(Path, 'read_text', lambda p: raw.replace(before, after) if p == path else original(p)):
+                with self.assertRaisesRegex(ValueError, 'dropdown'):
+                    gate.check_settings_dropdown_sources(kotlin, root)
+        for before, after in (
+                ('"choice.route".equals(currentId)))) return false;', '"choice.route".equals(currentId)))) return true;'),
+                ('geometry[before + 1] <= geometry[before + 3]', 'geometry[before + 1] < geometry[before + 3]'),
+                ('geometry[before + 2] == geometry[at + 2]', 'true'),
+                ('rtl ? geometry[at + 3] == geometry[before + 1]', 'rtl ? true')):
+            raw = original(pair)
+            self.assertEqual(raw.count(before), 1)
+            with patch.object(Path, 'read_text', lambda p: raw.replace(before, after) if p == pair else original(p)):
+                with self.assertRaisesRegex(ValueError, 'dropdown'):
+                    gate.check_settings_dropdown_sources(java, root, java=True)
+
+
+    def test_settings_duration_source_selection(self):
+        self.receipts()
+        root = Path(gate.__file__).resolve().parents[1]
+        def roster(task):
+            packet = json.loads((self.root / f'executed-compileRelease{task}.json').read_text())
+            return {Path(p) for p in packet['inputFiles']}
+        kotlin, java = roster('Kotlin'), roster('JavaWithJavac')
+        def check(paths=kotlin, javac=False):
+            gate.check_settings_duration_sources(paths, root, java=javac)
+        check()
+        check(java, True)
+        app = root / 'app/src/nativeAndroid/java' / gate.APP[1:-1]
+        android = root / gate.SUPPLIER_ROOT
+        kt = android / 'kotlin' / gate.SUPPLIER[1:-1]
+        state = android / 'java' / gate.SUPPLIER[1:-1] / 'NotificationDurationInteractionState.java'
+        for path in (kt / 'NativeSettingsDurationWheel.kt', kt / 'NativeSettingsDurationSlots.kt',
+                     kt / 'AndroidNotificationSaveSettings.kt', state):
+            paths, javac = (java, True) if path == state else (kotlin, False)
+            for wrong in (paths - {path}, paths | {app / path.name}):
+                with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, 'shadowed Settings duration'):
+                    check(wrong, javac)
+        with self.assertRaisesRegex(ValueError, 'alternate Settings duration'):
+            check(kotlin | {root / 'app/src/main/java' / gate.APP[1:-1] / 'NotificationSaveSettings.kt'})
+        original = Path.read_text
+        for path, old, new in ((app / 'NativeSettingsScreen.kt', 'o.notificationSecondsChanged(seconds)', 'Unit'),
+                               (app / 'NativeSettingsScreen.kt', 'inline.changeSeconds(seconds, maximum)?.also', 'null?.also'),
+                               (app / 'NativeSettingsScreen.kt', 'if (!ready) null else o.notificationEditRevision()', 'o.notificationEditRevision()'),
+                               (app / 'NativeSettingsScreen.kt', 'if (!ready) null else inline.wheelOwner(maximum)', 'inline.wheelOwner(maximum)'),
+                               (app / 'NativeReverbWindow.kt', 'val previousSettingsInputs = if (route == "settings" && !editorsReady)',
+                                'val previousSettingsInputs = if (route == "settings" && !editorsReady && items.any { it.id == "loading" })'),
+                               (app / 'NativeReverbWindow.kt', 'settingsDurationSlots.bind(checkNotNull(fieldsHost)', 'settingsDurationSlots.bind(host'),
+                               (kt / 'NativeSettingsDurationSlots.kt', 'slot.model.interaction === model.interaction', 'true'),
+                               (kt / 'NativeSettingsDurationSlots.kt', 'slot.model === model && wheel.parent === layer', 'true'),
+                               (kt / 'NativeSettingsDurationSlots.kt', 'Math.subtractExact(geometry[at + 1], originX)', 'geometry[at + 1]'),
+                               (kt / 'NativeSettingsDurationWheel.kt', 'duration.finishInteraction(if (hasInput()) model.readOwner()', 'duration.finishInteraction(if (hasInput()) model.revision'),
+                               (kt / 'AndroidNotificationSaveSettings.kt', 'completedToken?.let(interactionState::end)', 'Unit'),
+                               (state, 'token == owner', 'token != owner')):
+            raw = original(path)
+            self.assertIn(old, raw)
+            with self.subTest(file=path.name, old=old), patch.object(Path, 'read_text', lambda p: raw.replace(old, new) if p == path else original(p)):
+                with self.assertRaisesRegex(ValueError, 'Settings duration'):
+                    check(java, True) if path == state else check()
+
     def test_duration_wheel_selection(self):
         self.receipts()
         inputs = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseKotlin.json').read_text())['inputFiles']}
         root = Path(gate.__file__).resolve().parents[1]
         gate.check_duration_sources(inputs, root)
-        bounds, = (p for p in inputs if p.name == 'NativeHomeDurationBounds.kt')
+        home, = (p for p in inputs if p.name == 'NativeHomeScreen.kt')
+        bounds = home.with_name('NativeHomeDurationBounds.kt')
         for leaf in ('NativeHomeDurationWheel.kt', 'NativeHomeDurationModel.kt'):
             owner, = (p for p in inputs if p.name == leaf)
             for wrong in (inputs - {owner}, inputs | {bounds.with_name(leaf)}):
                 with self.assertRaisesRegex(ValueError, 'missing or shadowed supplier duration'):
                     gate.check_duration_sources(wrong, root)
         with self.assertRaisesRegex(ValueError, 'missing selected duration bounds or adapter'):
-            gate.check_duration_sources(inputs - {bounds}, root)
+            gate.check_duration_sources(inputs - {home}, root)
+        with self.assertRaisesRegex(ValueError, 'obsolete selected app duration bounds'):
+            gate.check_duration_sources(inputs | {bounds}, root)
+        java = {Path(p) for p in json.loads((self.root / 'executed-compileReleaseJavaWithJavac.json').read_text())['inputFiles']}
+        owner, = (p for p in java if p.name == 'HomeRangeMath.java')
+        gate.check_duration_java(java, root)
+        for wrong in (java - {owner}, java | {home.with_name(owner.name)}):
+            with self.assertRaisesRegex(ValueError, 'missing or shadowed'):
+                gate.check_duration_java(wrong, root)
+        read = Path.read_text
+        for path, old, new, diagnostic in (*((owner, 'static native double durationMaximum', access + ' static native double durationMaximum', 'visibility')
+                        for access in ('public', 'private', 'protected')),
+                    (owner, 'durationMaximum(available, start, end, editingEnd, cap)', 'cap', 'constructor/resize'),
+                    (home.with_name('RememberedExportRange.kt'), 'restored ushr 32', 'restored ushr 16', 'remembered range restore'),
+                    (home, 'return DurationBounds(', 'return Decoy(', 'Home durationBounds')):
+            with self.subTest(change=new), patch.object(Path, 'read_text', lambda p: read(p).replace(old, new) if p == path else read(p)):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    (gate.check_duration_java(java, root) if path == owner else gate.check_duration_sources(inputs, root))
 
     def test_missing_clearance_dial_compiler_input(self):
         owner = self.receipts()
@@ -2611,7 +6072,7 @@ class DynamicMaterialLinkTest(unittest.TestCase):
 
     def test_wrong_file_move_and_dialog_providers(self):
         for suffix in ('CaptureBatchClock_startedAtMillis', 'DialogFeedbackJni_addAction',
-                       'HomeDurationBridge_project', 'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength'):
+                       'HomeDurationBridge_project', 'AboutBrandJni_rasterize', 'AboutBrandJni_paint', 'LibraryRefreshJni_draw', 'HomeRangeMath_snapshotLength', 'HomeRangeMath_durationMaximum'):
             symbol = 'Java_app_smallthingz_nativecomponents_reverb_' + suffix
             self.link(self.helper, self.api_source([symbol]))
             with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + symbol):

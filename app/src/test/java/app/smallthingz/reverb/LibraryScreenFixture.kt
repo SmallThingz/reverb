@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -80,12 +82,15 @@ internal class LibraryScreenFixture(
     }
     var renameRecording: suspend (Context, RecordingEntity, String) -> RecordingEntity? =
         { context, row, name -> RecordingRepository.rename(context, row, name) }
+    // Only physical-readout tests opt in; other tests keep the plain View and no raster owner.
+    var makeTestDetail: ((Context, String, Int, () -> Unit) -> Detail)? = null
     val screen = NativeLibraryScreen(host, knownRecordings = { catalog }, refreshRecordings = {
         scans++
         scanGate?.await() ?: catalog
-    }, openDetail = { context, row, id, _, _, _ ->
+    }, openDetail = { context, row, id, _, changed, _ ->
         check(details.all { it.closed }) { "Previous range owner still mounted" }
-        Detail(id, View(context), row.durationMillis.toInt()).also(details::add)
+        (makeTestDetail?.invoke(context, id, row.durationMillis.toInt(), changed)
+            ?: Detail(id, View(context), row.durationMillis.toInt(), changed)).also(details::add)
     }, playSaved = { context, row ->
         starts += row
         if (!serviceAccepts) RecordingPlayback.play(context, row)
@@ -157,7 +162,8 @@ internal class LibraryScreenFixture(
 
     // The screen owns admission and release. This port lets the test hold prepare and waveform
     // completion across lifecycle events without opening a device audio track or loading JNI.
-    class Detail(override val id: String, override val view: View, override val duration: Int) : NativeLibraryDetail {
+    open class Detail(override val id: String, override val view: View, override val duration: Int,
+                      private val onTargetChanged: () -> Unit = {}) : NativeLibraryDetail {
         override var start = 0
         override var end = duration
         override var cursor = 0
@@ -175,7 +181,22 @@ internal class LibraryScreenFixture(
             if (isStart) start = millis else end = millis
             cursor = millis
         }
-        override val fineSeekKey: Any = Any()
+        var selectedStartBoundary = true
+            private set
+        override val trimActiveStart: Boolean? get() = if (trimming && !closed) selectedStartBoundary else null
+        val focusSelections = mutableListOf<Boolean>()
+        override var fineSeekKey: Any = Any()
+            private set
+        override fun selectBoundary(isStart: Boolean): Boolean {
+            if (closed || !trimming || !prepared || duration <= 0 || gestureActive) return false
+            focusSelections += isStart
+            if (selectedStartBoundary != isStart) {
+                selectedStartBoundary = isStart
+                fineSeekKey = Any()
+                onTargetChanged()
+            }
+            return true
+        }
         override fun beginFineSeek(initialRate: Float, admitted: () -> Boolean): NativeFineSeekGesture? = null
         override fun cancelFineSeek() = Unit
         var interactiveTrims = 0

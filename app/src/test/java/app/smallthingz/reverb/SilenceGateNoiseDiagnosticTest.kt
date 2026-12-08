@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random

@@ -1,5 +1,13 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.CURVE_MAX_HZ
+import app.smallthingz.nativecomponents.reverb.CURVE_MIN_DB
+import app.smallthingz.nativecomponents.reverb.CURVE_MIN_HZ
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+import app.smallthingz.nativecomponents.reverb.defaultSilenceCurvePoints
+import app.smallthingz.nativecomponents.reverb.silenceFrequencyFraction
+
+import app.smallthingz.nativecomponents.reverb.VisualizationFft
 import java.io.IOException
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -15,9 +23,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-internal const val SILENCE_MIN_HZ = 20
-internal const val SILENCE_MAX_HZ = 20_000
-internal const val SILENCE_MIN_DB = -96
+internal const val SILENCE_MIN_HZ = CURVE_MIN_HZ
+internal const val SILENCE_MAX_HZ = CURVE_MAX_HZ
+internal const val SILENCE_MIN_DB = CURVE_MIN_DB
 internal const val SILENCE_MAX_POINTS = 16
 internal const val SILENCE_HOLD_MILLIS = 200
 internal const val SILENCE_GRAPH_BINS = 96
@@ -31,13 +39,9 @@ internal val uncalibratedSilenceCurve = SilenceGateConfig(
     points = silenceCurveFrequencies.map { SilencePoint(it, 0) },
 )
 
-internal data class SilencePoint(val hz: Int, val db: Int)
 internal data class SilenceGateConfig(
     val enabled: Boolean = false,
-    val points: List<SilencePoint> = listOf(
-        SilencePoint(20, -50), SilencePoint(200, -50),
-        SilencePoint(2_000, -50), SilencePoint(20_000, -50),
-    ),
+    val points: List<SilencePoint> = defaultSilenceCurvePoints(),
     val clearanceDb: Float = SILENCE_DEFAULT_CLEARANCE_DB,
 ) {
     fun validate(): SilenceGateConfig {
@@ -64,9 +68,6 @@ internal data class SilenceGateConfig(
         return points.last().db.toDouble()
     }
 }
-
-internal fun silenceFrequencyFraction(hz: Double): Double =
-    (log10(hz.coerceIn(20.0, 20_000.0) / 20.0) / 3.0).coerceIn(0.0, 1.0)
 
 internal fun silenceFrequencyAt(fraction: Double): Int =
     (20.0 * 10.0.pow(3.0 * fraction.coerceIn(0.0, 1.0))).roundToInt().coerceIn(20, 20_000)
@@ -97,9 +98,11 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     val frameBytes: Int = channels * format.bytesPerSample
     val binCount: Int = size / 2 + 1
     private val nyquistBin: Int get() = binCount - 1
-    private val real = DoubleArray(size)
+    // Input uses real[0..size-1]. After native FFT, real[0..binCount-1] keeps the complex real
+    // parts for residual fitting, and real[binCount..size+1] holds the one-sided powers.
+    private val real = DoubleArray(size + 2)
     private val imaginary = DoubleArray(size)
-    private val channelPowers = DoubleArray(binCount)
+    private fun rawPower(bin: Int): Double = real[binCount + bin]
     private val detectedPowers = DoubleArray(channels * binCount)
     private val detectedFrequencies = DoubleArray(channels * binCount)
     private val fittedPowers = DoubleArray(channels * 2)
@@ -169,8 +172,8 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
         }
         val scale = 4.0 / (gain * gain)
         repeat(channels) { channel ->
-            // The windowing loop replaces all real entries for a full window.
-            if (frames < size) real.fill(0.0)
+            // The windowing loop replaces the entire FFT input for a full window.
+            if (frames < size) real.fill(0.0, 0, size)
             imaginary.fill(0.0)
             var mean = 0.0
             var firstSum = 0.0; var firstSquared = 0.0; var lastSquared = 0.0
@@ -208,24 +211,19 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
                 val index = pad + i
                 real[reverse[index].toInt()] = (samples[i] - mean) * analysisWindow[index]
             }
-            fft()
+            VisualizationFft.silencePowersBitReversed(real, imaginary, cosine, sine, scale)
             for (i in 0 until binCount) {
-                // DC and Nyquist have no mirrored negative-frequency partner to fold in.
-                val binScale = if (i == 0 || i == nyquistBin) scale * 0.25 else scale
-                channelPowers[i] = (real[i] * real[i] + imaginary[i] * imaginary[i]) * binScale
-            }
-            for (i in 0 until binCount) {
-                var power = channelPowers[i]
+                var power = rawPower(i)
                 var hz = frequency(i)
                 // A Hann-windowed tone between FFT bins loses up to 1.42 dB at the
                 // strongest bin. Estimate its lobe centre and undo that window gain,
                 // separately per channel so stereo neighbours cannot invent a peak.
                 // Keep DC/Nyquist edge lobes on their existing one-sided calibration.
                 if (frames >= hop && i in 2 until nyquistBin - 1 && power > 0.0 &&
-                    power >= channelPowers[i - 1] && power >= channelPowers[i + 1]) {
-                    val left = sqrt(channelPowers[i - 1])
+                    power >= rawPower(i - 1) && power >= rawPower(i + 1)) {
+                    val left = sqrt(rawPower(i - 1))
                     val centre = sqrt(power)
-                    val right = sqrt(channelPowers[i + 1])
+                    val right = sqrt(rawPower(i + 1))
                     val delta = if (frames == size)
                         (2.0 * (right - left) / (left + 2.0 * centre + right)).coerceIn(-0.5, 0.5)
                     else {
@@ -297,12 +295,12 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     private fun calibrateEdgeTone(channel: Int, frames: Int, weight: Double) {
         var lowPower = 0.0; var highPower = 0.0
         for (bin in 1..edgeBins) {
-            lowPower = max(lowPower, channelPowers[bin])
-            highPower = max(highPower, channelPowers[nyquistBin - bin + 1])
+            lowPower = max(lowPower, rawPower(bin))
+            highPower = max(highPower, rawPower(nyquistBin - bin + 1))
         }
-        val low = lowPower > channelPowers[edgeBins + 1]
+        val low = lowPower > rawPower(edgeBins + 1)
         val high = sampleRate / 2 <= SILENCE_MAX_HZ &&
-            highPower > channelPowers[nyquistBin - edgeBins]
+            highPower > rawPower(nyquistBin - edgeBins)
         if (!low && !high) return
         // Fit under the same Hann observation as the FFT. A rectangular fit can
         // correlate a distant stationary tone with a low edge tone at a partial
@@ -572,34 +570,6 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
             var bits = 0
             repeat(4) { i -> bits = bits or ((bytes[offset + if (littleEndian) i else 3 - i].toInt() and 255) shl (i * 8)) }
             Float.fromBits(bits).toDouble()
-        }
-    }
-
-    private fun fft() {
-        // The first butterflies have unit twiddle and purely real input.
-        for (a in real.indices step 2) {
-            val left = real[a]
-            val right = real[a + 1] + 0.0 // Match the complex product for signed zero.
-            real[a] = left + right
-            real[a + 1] = left - right
-        }
-        var length = 4
-        while (length <= size) {
-            val half = length / 2
-            val step = size / length
-            var start = 0
-            while (start < size) {
-                for (j in 0 until half) {
-                    val a = start + j; val b = a + half
-                    val twiddle = j * step
-                    val tr = cosine[twiddle] * real[b] - sine[twiddle] * imaginary[b]
-                    val ti = cosine[twiddle] * imaginary[b] + sine[twiddle] * real[b]
-                    real[b] = real[a] - tr; imaginary[b] = imaginary[a] - ti
-                    real[a] += tr; imaginary[a] += ti
-                }
-                start += length
-            }
-            length *= 2
         }
     }
 }

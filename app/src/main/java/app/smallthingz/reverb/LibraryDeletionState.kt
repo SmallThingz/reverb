@@ -1,7 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackDeadlines.UndoState
 /** Main-thread ownership of one cumulative Undo window and its eventual physical batch. */
-internal class LibraryDeletionState {
+internal class LibraryDeletionState : UndoState {
     private enum class Phase { IDLE, UNDO, FOREGROUND_COMMIT, BACKGROUND_COMMIT }
 
     private var phase = Phase.IDLE
@@ -23,7 +24,7 @@ internal class LibraryDeletionState {
         return ++undoRevision
     }
 
-    fun beginForegroundCommit(revision: Long): Boolean {
+    override fun beginForegroundCommit(revision: Long): Boolean {
         if (phase != Phase.UNDO || revision != undoRevision) return false
         phase = Phase.FOREGROUND_COMMIT
         return true
@@ -58,7 +59,7 @@ internal class LibraryDeletionState {
         if (phase == Phase.UNDO) phase = Phase.IDLE
     }
 
-    fun completeForegroundCommit() {
+    override fun completeForegroundCommit() {
         if (phase == Phase.FOREGROUND_COMMIT) phase = Phase.IDLE
     }
 }

@@ -1,5 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeWindowAnchoredMenu
 import android.graphics.Rect
 import android.view.View
 import app.smallthingz.reverb.*

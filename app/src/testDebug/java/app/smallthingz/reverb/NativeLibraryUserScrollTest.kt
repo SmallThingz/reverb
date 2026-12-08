@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollView
 import android.app.Activity
 import android.os.SystemClock
 import android.view.InputDevice

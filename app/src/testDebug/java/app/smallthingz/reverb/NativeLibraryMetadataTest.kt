@@ -28,4 +28,17 @@ class NativeLibraryMetadataTest {
             .map { bidi.unicodeWrap(it) }, fields)
         assertTrue(fields.last() != formatShortFileSize(row.sizeBytes))
     }
+
+    @Test fun rtlMetadataResetsMixedFieldsIndependentlyAroundLiteralBullets() {
+        val config = Configuration(RuntimeEnvironment.getApplication().resources.configuration).apply {
+            setLocale(Locale.forLanguageTag("he"))
+        }
+        val rtl = config.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        assertTrue(rtl)
+        // LTR-first with RTL exit: directional embedding + resets. RTL-first with LTR
+        // exit: trailing reset only. The last, all-RTL field needs neither.
+        val actual = app.smallthingz.nativecomponents.reverb.composeLibraryRowMetadata(
+            rtl, "May אב", "דקה min", "בתים")
+        assertEquals("\u200f\u202aMay אב\u202c\u200f \u2022 דקה min\u200f \u2022 בתים", actual)
+    }
 }

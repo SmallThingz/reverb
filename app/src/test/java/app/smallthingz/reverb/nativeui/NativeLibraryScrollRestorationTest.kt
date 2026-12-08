@@ -1,5 +1,10 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySavedScrollPosition
+import app.smallthingz.nativecomponents.reverb.NativeLibraryScrollRestoration
+import app.smallthingz.nativecomponents.reverb.NativeRecordingRevealRequest
+import org.smallthingz.ui.NativeListSavedPosition
+import org.smallthingz.ui.NativePendingListPosition
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test

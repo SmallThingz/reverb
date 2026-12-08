@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionObservers
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -34,5 +35,23 @@ class PlaybackPositionObserversTest {
         observers.observe(second, false)
         assertFalse(observers.observed)
         assertEquals(4, changes)
+    }
+
+    @Test fun removingTheFirstVisibleScreenDoesNotDuplicateAnAlreadyVisiblePeer() {
+        lateinit var observers: PlaybackPositionObservers
+        val edges = mutableListOf<Boolean>()
+        val a = Any()
+        val b = Any()
+        val c = Any()
+        observers = PlaybackPositionObservers { edges += observers.observed }
+        observers.observe(a, true)
+        observers.observe(b, true)
+        observers.observe(a, false)
+        observers.observe(b, true)  // Already registered, after registration promoted to the table.
+        observers.observe(c, true)
+        observers.observe(b, false)
+        observers.observe(b, false)
+        observers.observe(c, false)
+        assertEquals(listOf(true, true, true, true, true, false), edges)
     }
 }

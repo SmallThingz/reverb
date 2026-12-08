@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Untranslated feature text uses the English fallback, as in strings.xml. -->
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="rename_recording_succeeded">Recording renamed.</string>
     <string name="rename_recording_rejected">The rename was not completed. No reason was provided. Refresh the Library and try again.</string>
     <string name="rename_recording_uncertain">The rename could not be confirmed. Refresh the Library before trying again.</string>
     <string name="recording_open_failed">The recording could not be opened.</string>

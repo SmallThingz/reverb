@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsDirectoryPickerState
+import app.smallthingz.nativecomponents.reverb.SettingsCommitBarrier
 /**
  * Main-thread Settings draft ownership. Persistence, field validation, options and rendering
  * remain with their existing owners. Nothing here starts recorder work or writes preferences.
@@ -15,7 +17,7 @@ internal class SettingsDraftController(
     private val onChildEditorReadiness: (active: Boolean, parentReady: Boolean) -> Unit,
 ) {
     private val restoration = SettingsDraftRestoration.restore(savedDraft)
-    val directoryPicker = savedDirectoryPicker?.let(SettingsDirectoryPickerState::restore)
+    val directoryPicker = savedDirectoryPicker?.let(SettingsDirectoryPickerState::restoreOrNull)
         ?: SettingsDirectoryPickerState(initiallyActive)
 
     private var active = initiallyActive

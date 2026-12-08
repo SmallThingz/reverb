@@ -1,11 +1,16 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangePreviewClock
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeOpening
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
 import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import app.smallthingz.nativecomponents.reverb.NativeFineSeekRust
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPosition
 
 import android.view.MotionEvent
 import android.view.View
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.DurationBounds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -43,70 +48,85 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
         checkRadius(true, true, 1f, 0.1843f)
         checkRadius(true, false, 1f, 0.1796f)
 
-        // Capture has no injected radius fraction. The opening accepts a frozen radius in pixels.
+        // Capture an actual renderer-derived source in the exact content root. A generic
+        // View is not a body backend and must decline without hiding or requesting samples.
         root.layout(10, 20, 610, 820)
         view.layout(150, 200, 450, 500)
         val measured = checkNotNull(blob.captureOpeningSource())
         assertEquals(300f * 0.1796f, measured.radius, 0.0001f)
+        val captured = checkNotNull(app.smallthingz.nativecomponents.reverb.HomeRangeRootGeometry.Capture.from(view, root))
+        val openingSource = NativeHomeRangeSource(measured.cx, measured.cy, measured.radius, measured.window, captured)
         view.visibility = android.view.View.INVISIBLE
-        val host = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
-        host.layout(0, 0, 1000, 1000)
-        val target = android.view.View(activity)
-        host.addView(target)
-        target.layout(0, 177, 500, 323)
-        val location = IntArray(2)
-        host.getLocationInWindow(location)
-        var requests = 0
-        val opening = NativeHomeRangeOpening(target) { requests++ }
-        fun start(radius: Float) {
-            opening.prepare(NativeHomeRangeSource(location[0] + 100f, location[1] + 100f, radius, measured.window))
-            assertFalse(opening.readyToSample())
-        }
-        try {
-            start(300f * 0.25f)
-            assertEquals(150, openingInk(host).width())
-        } finally {
-            opening.cancel()
-        }
+        val ordinary = View(activity)
+        root.addView(ordinary)
+        ordinary.layout(0, 177, 500, 323)
+        var refusedRequests = 0
+        val refused = NativeHomeRangeOpening(ordinary) { refusedRequests++ }
+        refused.prepare(openingSource)
+        assertTrue(refused.readyToSample())
+        ordinary.alpha = .25f // It now belongs to another presentation owner.
+        refused.cancel()
+        assertEquals(.25f, ordinary.alpha, 0f)
+        assertEquals(0, refusedRequests)
+        root.removeView(ordinary)
 
-        // A fresh owner plays each opening once. Seek its production animator to exact fractions.
-        val motion = NativeHomeRangeOpening(target) { requests++ }
+        val target = app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView(activity,
+            R.string.range_export_duration, R.id.native_home_timeline_controls, { _, _ -> }, {}, {})
+        root.addView(target)
+        target.layout(0, 177, 500, 323)
+        target.bind(1000, 0, 1000, null)
+        target.homeWaveformProgress(FloatArray(64), 0, FloatArray(512), 0, false, false)
+        var requests = 0
+        val motion = NativeHomeRangeOpening(target, { requests++ }, target::homeOpeningMorph)
         try {
-            motion.prepare(NativeHomeRangeSource(location[0] + 100f, location[1] + 100f, 100f, measured.window))
+            motion.prepare(openingSource)
             assertFalse(motion.readyToSample())
             val animator = NativeHomeRangeOpening::class.java.getDeclaredField("animation")
                 .apply { isAccessible = true }.get(motion) as android.animation.ValueAnimator
-            val start = openingInk(host)
-            assertEquals(0.4f, start.width() / 500f, 0.0001f)
-            assertEquals(200f / 146f, start.height() / 146f, 0.0001f)
-            fun checkOffset(expected: Float) {
-                val ink = openingInk(host)
-                assertEquals(expected, ink.exactCenterX() - 250f, 0.5f)
-                assertEquals(expected, ink.exactCenterY() - 250f, 0.5f)
+            assertEquals(760L, animator.duration)
+            assertTrue(animator.interpolator is android.view.animation.PathInterpolator)
+            fun seekVisual(visual: Float) {
+                var low = 0f
+                var high = 1f
+                repeat(24) {
+                    val middle = (low + high) * .5f
+                    if (animator.interpolator.getInterpolation(middle) < visual) low = middle else high = middle
+                }
+                animator.setCurrentFraction((low + high) * .5f)
             }
-            checkOffset(-150f)
-            animator.setCurrentFraction(0.5f)
-            checkOffset(-75f)
-            // The center follows smoothstep. The opening draws 128 intervals (129 positions
-            // per edge) throughout. The released 512-sample case used 128, 256 and 512 points at .5, .9 and 1.
-            motion.samplesAvailable(FloatArray(512) { 1f })
-            animator.setCurrentFraction(0.9f)
+            val ink = openingInk(root)
+            assertEquals(captured.x, ink.exactCenterX(), 1f)
+            assertEquals(captured.y, ink.exactCenterY(), 1f)
+            assertEquals(captured.diameter, ink.width().toFloat(), 2f)
+            assertEquals(captured.diameter, ink.height().toFloat(), 2f)
+            // Do not treat raw animator fractions as released eased progress.
+            seekVisual(.959f)
             assertEquals(0, requests)
-            animator.setCurrentFraction(0.959f)
-            assertEquals(0, requests)
-            animator.setCurrentFraction(0.96f)
+            seekVisual(.961f)
             assertEquals(1, requests)
-            animator.setCurrentFraction(1f)
-            checkOffset(0f)
-            // Sample request at .96 replaces the released .05–.10 handoff check.
-            // After the 760 ms movement, a separate 140 ms reveal exposes the sampled envelope.
+            assertTrue(motion.blocking)
+            seekVisual(.981f)
+            assertFalse(motion.blocking)
+            openingInk(root) // Commit this actual overlay paint, not the queued animator pose.
+            val lease = checkNotNull(motion.takeBodyForBack(openingSource))
+            try {
+                assertEquals(.981f, lease.visual, .00001f)
+                assertEquals((.981f - .07f) / .93f, lease.materialMorph, .00001f)
+                assertTrue(lease.rootPose)
+                target.alpha = 0f // Back now owns the target; late read failure cannot unhide it.
+                motion.cancel()
+                assertEquals(0f, target.alpha, 0f)
+                assertEquals(1, requests)
+            } finally { lease.layer.close() }
         } finally {
             motion.cancel()
+            target.close()
+            root.removeView(target)
         }
     }
 
     private fun openingInk(host: android.view.ViewGroup): android.graphics.Rect {
-        val bitmap = android.graphics.Bitmap.createBitmap(512, 400, android.graphics.Bitmap.Config.ARGB_8888)
+        val bitmap = android.graphics.Bitmap.createBitmap(host.width, host.height, android.graphics.Bitmap.Config.ARGB_8888)
         try {
             host.draw(android.graphics.Canvas(bitmap))
             val pixels = IntArray(bitmap.width * bitmap.height)
@@ -319,7 +339,7 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
     @Test
     fun selectionDurationWheelLimit_usesStricterReachabilityOrExportLimit() {
         for (cap in listOf(10_000.0, 500.5)) {
-            val bounds = NativeHomeDurationBounds(3600.0, 0f, 600f, false, cap)
+            val bounds = DurationBounds(3600.0, 0f, 600f, false, cap)
             assertEquals(minOf(600.0, cap), bounds.maximum, 0.0)
         }
     }
@@ -328,7 +348,7 @@ class RangeExportEditorMathTest : HomeEndpointFixture() {
     fun wheelReachabilityLimit_matchesDurationClampSoImpossibleElevenMinutesCannotBeShown() {
         openRange(600.0)
         select(false)
-        assertEquals(600.0, NativeHomeDurationBounds(600.0, 0f, 600f, false, 10_000.0).maximum, 0.0)
+        assertEquals(600.0, DurationBounds(600.0, 0f, 600f, false, 10_000.0).maximum, 0.0)
         assertEquals(600.0, requireNotNull(wheel()).maximum, 0.0)
         resize(660.0)
         assertEquals(600.0, endpoint(true) - endpoint(false), 0.0)

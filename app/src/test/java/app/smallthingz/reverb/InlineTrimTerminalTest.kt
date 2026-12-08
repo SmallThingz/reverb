@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
+import app.smallthingz.nativecomponents.reverb.InlineTrimResultReceiver
+import app.smallthingz.nativecomponents.reverb.InlineTrimUiCallbackGate
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
@@ -32,9 +38,9 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
         write.acquireReservation()
         val ownerField = library.javaClass.declaredFields.single { it.type == NativeInlineTrimSave::class.java }
         ownerField.isAccessible = true
-        val slot = ownerField.get(library) as NativeInlineTrimSave
+        val slot = ownerField.get(library) as NativeInlineTrimSave<*>
         val receiver = requireNotNull(slot.active)
-        val gate = ReflectionHelpers.getField<InlineTrimUiCallbackGate>(receiver, "uiCallbacks")
+        val gate = ReflectionHelpers.getField<InlineTrimUiCallbackGate<*>>(receiver, "uiCallbacks")
         library.close() // Cancels the real screen scope while the provider owns the source.
         assertTrue(slot.active == null)
         assertFalse("Accepted trim still retains an Activity callback", gate.javaClass.declaredFields.any {
@@ -152,7 +158,7 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
     @Test
     fun detachedTrimUiGate_rejectsTerminalUiDelivery() {
         var failed = false
-        val gate = InlineTrimUiCallbackGate(
+        val gate = InlineTrimUiCallbackGate<RecordingEntity>(
             onSaved = { error("unexpected save") },
             onFailed = { failed = true },
             visible = true,
@@ -182,8 +188,8 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
         val saved = recording()
         val primary = IllegalStateException("ui callback failed")
         val events = mutableListOf<String>()
-        lateinit var receiver: InlineTrimResultReceiver
-        receiver = InlineTrimResultReceiver(
+        lateinit var receiver: InlineTrimResultReceiver<RecordingEntity>
+        receiver = InlineTrimResultReceiver<RecordingEntity>(
             onSaved = {
                 events += "visible"
                 throw primary
@@ -211,7 +217,7 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
         val saved = recording()
         val primary = IllegalStateException("ui callback failed")
         val fallback = IllegalArgumentException("fallback failed")
-        val slot = NativeInlineTrimSave()
+        val slot = NativeInlineTrimSave<RecordingEntity>()
         val finished = mutableListOf<Boolean>()
         val receiver = requireNotNull(slot.begin(
             visible = true,
@@ -239,8 +245,8 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
     fun detachedTrimReceiver_usesFallbackAndFinishesOnlyOnce() {
         val saved = recording()
         val events = mutableListOf<String>()
-        lateinit var receiver: InlineTrimResultReceiver
-        receiver = InlineTrimResultReceiver(
+        lateinit var receiver: InlineTrimResultReceiver<RecordingEntity>
+        receiver = InlineTrimResultReceiver<RecordingEntity>(
             onSaved = { error("unexpected visible success") },
             onFailed = { error("unexpected visible failure") },
             uiVisible = true,
@@ -262,7 +268,7 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
         val release = CompletableDeferred<Unit>()
         val failure = IOException("accepted trim failed")
         val events = mutableListOf<String>()
-        val receiver = InlineTrimResultReceiver(
+        val receiver = InlineTrimResultReceiver<RecordingEntity>(
             onSaved = { error("retired UI received success") },
             onFailed = { error("retired UI received failure") },
             uiVisible = true,
@@ -292,13 +298,13 @@ class InlineTrimTerminalTest : InlineLibraryPlaybackFixture() {
             val events = mutableListOf<String>()
             val saved = recording()
             val failure = IOException("trim failed")
-            lateinit var receiver: InlineTrimResultReceiver
+            lateinit var receiver: InlineTrimResultReceiver<RecordingEntity>
             fun callback() {
                 events += "callback"
                 // A busy-state callback can synchronously rebind the retained row.
                 receiver.setUiVisible(visibleAfterCallback)
             }
-            receiver = InlineTrimResultReceiver(
+            receiver = InlineTrimResultReceiver<RecordingEntity>(
                 onSaved = { assertSame(saved, it); callback() },
                 onFailed = { assertSame(failure, it); callback() },
                 uiVisible = !visibleAfterCallback,

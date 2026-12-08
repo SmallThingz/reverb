@@ -1,5 +1,13 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurve
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
+
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationModel
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDurationWheel
+import app.smallthingz.nativecomponents.reverb.NotificationDurationInteractionState
 import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import app.smallthingz.nativecomponents.reverb.PlayerTime
 import android.content.res.Configuration
@@ -120,15 +128,21 @@ class SettingsVisualWindowTest {
             assertEquals(host.dp(30).toFloat(), fill.cornerRadius, 0f)
             assertEquals(host.dp(22).toFloat(), selected.cornerRadius, 0f)
             assertNotEquals(requireNotNull(fill.color).defaultColor, requireNotNull(selected.color).defaultColor)
-            val duration = host.bounds(host.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds"))
+            val wheel = requireNotNull(host.findViewWithTag<NativeSettingsDurationWheel>("tile.seconds"))
+            val duration = host.bounds(wheel)
             val cancel = host.bounds(host.label("Cancel"))
             val save = host.bounds(host.label("Save"))
             val content = descendants(host).filterIsInstance<ScrollView>().single().getChildAt(0)
             val page = host.bounds(content)
             val origin = page.top + host.dp(8) // Native scene's outer page inset.
-            val editorBackground = descendants(content).filterIsInstance<FrameLayout>()
-                .filter { it.childCount == 0 && it.background != null }
-                .map { host.bounds(it) }.single { it.contains(band) && it.bottom >= save.bottom }
+            val shell = descendants(content)
+                .filterIsInstance<app.smallthingz.nativecomponents.reverb.NativeSettingsTileSection>().single { it.isShown }
+            assertTrue(descendants(shell.fieldPane).any { it === capsule })
+            assertTrue(descendants(shell.fieldPane).any { it === wheel })
+            assertTrue(descendants(shell.nativePane).any { it === host.label("Save") })
+            assertTrue(descendants(shell.nativePane).any { it === host.label("Cancel") })
+            val editorBackground = host.bounds(shell)
+            assertTrue(editorBackground.contains(band) && editorBackground.bottom >= save.bottom)
             assertEquals(origin, editorBackground.top)
             assertEquals(host.dp(8), band.top - editorBackground.top)
             assertEquals(host.dp(8), band.left - editorBackground.left)
@@ -152,6 +166,7 @@ class SettingsVisualWindowTest {
             NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice"),
             NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice", checked = true),
             NativeItem("tile.capacity.status", "Loading", kind = "text"),
+            NativeItem("tile.save", "Save", enabled = false), NativeItem("tile.cancel", "Cancel"),
         )
         withWindow(items, 150, rtl = true, height = 480, fontScale = 1.8f) { host, _ ->
             val capsule = requireNotNull(host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
@@ -177,6 +192,8 @@ class SettingsVisualWindowTest {
         val items = listOf(
             NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice", checked = true),
             NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice"),
+            NativeItem("tile.capacity.status", "Loading", kind = "text"),
+            NativeItem("tile.save", "Save", enabled = false), NativeItem("tile.cancel", "Cancel"),
         )
         val page = NativePage("", items)
         for (rtl in listOf(false, true)) withWindow(items, 360, rtl, height = 160, fontScale = 1f) { host, renderer ->
@@ -205,7 +222,7 @@ class SettingsVisualWindowTest {
                 try { host.draw(canvas) } finally { endRecording() }
             })
             assertArrayEquals(live, pixels(requireNotNull(renderer.motionPreview("settings", page))))
-            val reversed = page.copy(items = items.map { it.copy(checked = !it.checked) })
+            val reversed = page.copy(items = items.map { if (it.kind == "choice") it.copy(checked = !it.checked) else it })
             val other = pixels(requireNotNull(renderer.motionPreview("settings", reversed)))
             assertSame(one, host.findViewWithTag<View>("tile.buffer.ONE_SHOT"))
             assertTrue(one.isChecked && !loop.isChecked)
@@ -230,7 +247,7 @@ class SettingsVisualWindowTest {
 
     @Test fun sectionGuttersAndStorageInnerPaddingMirrorIndependently() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val storage = NativeFormEntries("").apply {
+        val storage = NativeFormEntries("", NativePage).apply {
             storageDirectory(context, "Music/Reverb", custom = false, editable = true, canMove = false,
                 onDefault = { fail("Hidden Default dispatched") }, onChoose = {}, onMove = { fail("Disabled Move dispatched") })
         }.page()
@@ -246,9 +263,14 @@ class SettingsVisualWindowTest {
             for (label in listOf("Warning", "Tiles", "Create", "Storage")) {
                 val row = host.bounds(host.label(label))
                 val inset = host.dp(if (label == "Tiles" || label == "Create") recipe.tileGutterDp else 16)
-                assertEquals(inset, row.left)
-                assertEquals(host.width - inset, row.right)
-                assertEquals(host.width - 2 * inset, row.width())
+                if (label == "Tiles") {
+                    assertEquals(inset, if (rtl) host.width - row.right else row.left)
+                    assertTrue(row.width() in 1 until host.width - 2 * inset)
+                } else {
+                    assertEquals(inset, row.left)
+                    assertEquals(host.width - inset, row.right)
+                    assertEquals(host.width - 2 * inset, row.width())
+                }
             }
             val path = host.bounds(host.label("Music/Reverb"))
             val choose = host.label(context.getString(R.string.choose_folder)) as android.widget.Button
@@ -292,7 +314,7 @@ class SettingsVisualWindowTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         for (rtl in listOf(false, true)) {
             val clicks = mutableListOf<String>()
-            val form = NativeFormEntries("").apply {
+            val form = NativeFormEntries("", NativePage).apply {
                 text("storage.title", "Storage", heading = true)
                 storageDirectory(context, path, custom = true, editable = true, canMove = true,
                     onDefault = { clicks += "default" }, onChoose = { clicks += "choose" }, onMove = { clicks += "move" })
@@ -344,26 +366,77 @@ class SettingsVisualWindowTest {
     }
 
     @Test fun motionPreviewUsesTheSameWindowTileGutterAsItsMountedPage() {
-        val items = listOf(NativeItem("tile.loading", "", kind = "text"))
-        fun scan(recipe: NativeSettingsGeometry): IntArray {
-            var pixels = intArrayOf()
-            withWindow(items, 360, recipe = recipe) { host, renderer ->
-                val picture = requireNotNull(renderer.motionPreview("settings", NativePage("", items)))
+        // Same item IDs/kinds and resource strings as the options-null/no-failure branch.
+        // Present the snapshot directly: this test does not start or stall a catalog request.
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val text = context.getString(R.string.tiles_ui_loading)
+        val items = listOf(NativeItem("tiles.title", context.getString(R.string.tiles_ui_title), kind = "heading"),
+            NativeItem("tile.loading", text, kind = "text"))
+        fun scan(recipe: NativeSettingsGeometry, rtl: Boolean = false): Pair<Int, IntArray> {
+            var sample = -1 to intArrayOf()
+            withWindow(items, 360, rtl = rtl, recipe = recipe, height = 260) { host, renderer ->
+                val group = descendants(host).filterIsInstance<app.smallthingz.nativecomponents.reverb.NativeSettingsTileSection>()
+                    .single { it.isShown }
+                val row = descendants(group.nativePane).filterIsInstance<TextView>().single { it.text.toString() == text }
+                val outer = host.bounds(group)
+                val inner = host.bounds(row)
+                val inset = host.dp(16)
+                val gutter = host.dp(recipe.tileGutterDp)
+                assertEquals(gutter, outer.left)
+                assertEquals(host.width - gutter, outer.right)
+                assertEquals(outer.top + inset, inner.top)
+                if (rtl) assertEquals(outer.right - inset, inner.right) else assertEquals(outer.left + inset, inner.left)
+
+                val limit = (outer.width() - 2 * inset).coerceAtLeast(0)
+                val reference = TextView(row.context).apply {
+                    this.text = text
+                    layoutDirection = group.layoutDirection
+                    breakStrategy = android.text.Layout.BREAK_STRATEGY_SIMPLE
+                    hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+                    reverbTypography.bindRole(this,
+                        app.smallthingz.nativecomponents.reverb.TextViewTypography.BODY_SMALL)
+                    measure(View.MeasureSpec.makeMeasureSpec(limit, View.MeasureSpec.AT_MOST),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                }
+                assertTrue(reference.measuredWidth in 1 until limit)
+                assertEquals(reference.measuredWidth, inner.width())
+                assertEquals(reference.measuredHeight, inner.height())
+                assertEquals(inner.height() + 2 * inset, outer.height())
+                assertEquals(reference.textSize, row.textSize, 0f)
+                assertEquals(400, row.typeface.weight)
+                assertEquals(0f, row.letterSpacing, 0f)
+                assertFalse(row.includeFontPadding)
+                assertEquals(android.text.Layout.BREAK_STRATEGY_SIMPLE, row.breakStrategy)
+                assertEquals(android.text.Layout.HYPHENATION_FREQUENCY_NONE, row.hyphenationFrequency)
+                val night = host.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+                assertEquals(org.smallthingz.ui.NativeSurfaceMaterial.color(row.context, night,
+                    org.smallthingz.ui.NativeSurfaceMaterial.MUTED_INK), row.currentTextColor)
+                assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, row.accessibilityLiveRegion)
+                assertFalse(row.isClickable)
+
+                // A trailing ordinary item prevents the same-page mounted-picture shortcut.
+                // It has no placement before the end of the loading group.
+                val previewItems = items + NativeItem("after.loading", "After", kind = "text")
+                val picture = requireNotNull(renderer.motionPreview("settings", NativePage("", previewItems)))
                 val bitmap = android.graphics.Bitmap.createBitmap(picture.width, picture.height,
                     android.graphics.Bitmap.Config.ARGB_8888)
                 try {
                     picture.draw(android.graphics.Canvas(bitmap))
-                    pixels = IntArray(host.dp(39))
-                    bitmap.getPixels(pixels, 0, pixels.size, 0, host.dp(36), pixels.size, 1)
-                    val row = descendants(host).filterIsInstance<TextView>().single()
-                    assertEquals(host.dp(recipe.tileGutterDp), host.bounds(row).left)
+                    val pixels = IntArray(host.dp(39))
+                    // Inside the rounded side but above the text: the entire strip is free of ink.
+                    val y = outer.top + inset - host.dp(2)
+                    assertTrue(y in outer.top until inner.top && y in 0 until bitmap.height && pixels.size <= bitmap.width)
+                    bitmap.getPixels(pixels, 0, pixels.size, 0, y, pixels.size, 1)
+                    sample = y to pixels
                 } finally { bitmap.recycle() }
             }
-            return pixels
+            return sample
         }
-        val default = scan(NativeSettingsGeometry())
-        val alternate = scan(NativeSettingsGeometry(78, 24))
+        val (y, default) = scan(NativeSettingsGeometry())
+        val (otherY, alternate) = scan(NativeSettingsGeometry(78, 24))
+        assertEquals(y, otherY)
         assertEquals(default.size, alternate.size)
+        scan(NativeSettingsGeometry(), rtl = true)
         // Compare corresponding pixels: the page and group share the same window grain phase.
         val density = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         fun px(dp: Int) = (dp * density).roundToInt()
@@ -396,6 +469,203 @@ class SettingsVisualWindowTest {
             assertEquals(1, spans.size)
             assertEquals(0, styled.getSpanStart(spans.single()))
             assertEquals(styled.length, styled.getSpanEnd(spans.single()))
+        }
+    }
+
+    @Test fun compactTileSkipsDisabledPeerUntilTheSameRadioIsEnabled() {
+        val current = NativeItem("tile.buffer.ONE_SHOT", "One-shot", kind = "choice", checked = true)
+        val peer = NativeItem("tile.buffer.LOOPING", "Looping", kind = "choice", enabled = false)
+        fun inlineItems(second: NativeItem) = listOf(current, second,
+            NativeItem("tile.capacity.status", "Loading", kind = "text"),
+            NativeItem("tile.save", "Save", enabled = false), NativeItem("tile.cancel", "Cancel"))
+        val actions = mutableListOf<String>()
+        var originalTouchMode: Boolean? = null
+        try {
+            withWindow(inlineItems(peer), 150, height = 480, fontScale = 1.8f,
+                onAction = { actions.add(it) }) { host, window ->
+                val capsule = requireNotNull(host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
+                val one = host.label(current.label) as CheckedTextView
+                val loop = host.label(peer.label) as CheckedTextView
+                assertSame(capsule, one.parent)
+                assertSame(capsule, loop.parent)
+                assertEquals(2, capsule.childCount)
+                assertEquals(1, requireNotNull(capsule.createAccessibilityNodeInfo().collectionInfo).columnCount)
+                assertTrue(one.isShown && loop.isShown && host.hasWindowFocus())
+                originalTouchMode = host.isInTouchMode
+                assertTrue(one.requestFocusFromTouch())
+                fun key(target: View, code: Int, consumed: Boolean) {
+                    val down = SystemClock.uptimeMillis()
+                    for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                        val event = android.view.KeyEvent(down, SystemClock.uptimeMillis(), action, code, 0)
+                        assertEquals("code=$code action=$action", consumed, target.dispatchKeyEvent(event))
+                    }
+                }
+                val right = android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+                val down = android.view.KeyEvent.KEYCODE_DPAD_DOWN
+                key(host, right, true) // horizontal wrap among eligible options: only the current one
+                assertSame(one, host.findFocus())
+                // Observe the capsule's own unhandled vertical edge before a ScrollView can take it.
+                key(capsule, down, false)
+                assertFalse(loop.isEnabled)
+                assertFalse(loop.requestFocus())
+                assertFalse(loop.performClick())
+                assertFalse(loop.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertSame(one, host.findFocus())
+                assertTrue(one.isChecked && !loop.isChecked && actions.isEmpty())
+
+                window.present("settings", NativePage("", inlineItems(peer.copy(enabled = true))))
+                assertSame(capsule, host.findViewWithTag<FrameLayout>("tile.buffer.capsule"))
+                assertSame(one, host.label(current.label))
+                assertSame(loop, host.label(peer.label))
+                assertTrue(loop.isEnabled)
+                key(host, right, true)
+                assertSame(loop, host.findFocus())
+                key(host, android.view.KeyEvent.KEYCODE_DPAD_UP, true)
+                assertSame(one, host.findFocus())
+                key(host, down, true)
+                assertSame(loop, host.findFocus())
+                assertTrue(one.isChecked && !loop.isChecked && actions.isEmpty())
+                assertTrue(loop.performClick())
+                assertEquals(listOf(peer.id), actions)
+            }
+        } finally {
+            originalTouchMode?.let { InstrumentationRegistry.getInstrumentation().setInTouchMode(it) }
+        }
+    }
+
+    @Test fun loadingStatusReleasesItsLiveRegionBeforeTheReadyActionReplacesIt() {
+        val strings = InstrumentationRegistry.getInstrumentation().targetContext
+        val heading = NativeItem("tiles.title", strings.getString(R.string.tiles_ui_title), kind = "heading")
+        val pending = strings.getString(R.string.tiles_ui_loading)
+        val create = strings.getString(R.string.tiles_ui_create)
+        withWindow(listOf(heading, NativeItem("tile.loading", pending, kind = "text")), 320, height = 260) { host, renderer ->
+            val status = host.label(pending)
+            assertTrue(status.isAttachedToWindow)
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, status.accessibilityLiveRegion)
+            var regionAtDetach = -1
+            val observe = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) { regionAtDetach = v.accessibilityLiveRegion }
+            }
+            status.addOnAttachStateChangeListener(observe)
+            try {
+                renderer.present("settings", NativePage("", listOf(heading, NativeItem("tile.create", create, kind = "button"))))
+                assertFalse(status.isAttachedToWindow)
+                assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, regionAtDetach)
+                val ready = host.label(create)
+                assertTrue(ready is android.widget.Button && ready.isAttachedToWindow && ready.isEnabled)
+                assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, ready.accessibilityLiveRegion)
+            } finally {
+                status.removeOnAttachStateChangeListener(observe)
+            }
+        }
+    }
+
+    @Test fun tileNotesAndRetryStayOnTheMainPlaneAndFollowOnlyPresentGroup() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val title = context.getString(R.string.tiles_ui_title)
+        val apply = context.getString(R.string.tiles_ui_apply_first)
+        val retry = context.getString(R.string.tiles_ui_retry)
+        val create = context.getString(R.string.tiles_ui_create)
+        for (hasGroup in listOf(true, false)) {
+            // Loaded definitions + observation failure vs definitions unavailable + load failure.
+            // Publish these snapshots directly; no tile service, disk request or retry runs.
+            val failure = if (hasGroup) "Offline" else "Could not read the saved quick tile definitions. Please try again."
+            val items = buildList {
+                add(NativeItem("tiles.title", title, kind = "heading"))
+                if (hasGroup) {
+                    add(NativeItem("tile.create", create, enabled = false))
+                    add(NativeItem("tile.apply", apply, kind = "text"))
+                }
+                add(NativeItem("tile.failure", failure, kind = "text"))
+                add(NativeItem("tile.retry", retry, enabled = hasGroup))
+            }
+            val events = mutableListOf<String>()
+            withWindow(items, if (hasGroup) 360 else 158, rtl = !hasGroup, height = 640,
+                fontScale = if (hasGroup) 1f else 1.5f, onAction = { events.add(it) }) { host, _ ->
+                val heading = host.label(title)
+                val failed = host.label(failure)
+                val button = host.label(retry) as android.widget.Button
+                val shells = descendants(host).filterIsInstance<app.smallthingz.nativecomponents.reverb.NativeSettingsTileSection>()
+                    .filter { it.isShown }.toList()
+                assertEquals(if (hasGroup) 1 else 0, shells.size)
+                val gutter = host.dp(16)
+                val gap = host.dp(8)
+                val max = host.width - 2 * gutter
+                fun checkStart(view: View) {
+                    assertSame(heading.parent, view.parent)
+                    val box = host.bounds(view)
+                    assertEquals(gutter, if (hasGroup) box.left else host.width - box.right)
+                }
+                val dark = host.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+                fun checkNote(view: TextView) {
+                    checkStart(view)
+                    val ref = TextView(view.context).apply {
+                        text = view.text.toString()
+                        layoutDirection = host.layoutDirection
+                        breakStrategy = android.text.Layout.BREAK_STRATEGY_SIMPLE
+                        hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+                        reverbTypography.bindRole(this,
+                            app.smallthingz.nativecomponents.reverb.TextViewTypography.BODY_SMALL)
+                        measure(View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.AT_MOST),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                    }
+                    assertEquals(ref.measuredWidth, view.width)
+                    assertEquals(ref.measuredHeight, view.height)
+                    assertEquals(ref.textSize, view.textSize, 0f)
+                    assertEquals(ref.layout.lineCount, view.layout.lineCount)
+                    assertEquals(400, view.typeface.weight)
+                    assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, view.accessibilityLiveRegion)
+                    assertFalse(view.isClickable)
+                    assertEquals(org.smallthingz.ui.NativeSurfaceMaterial.color(view.context, dark,
+                        org.smallthingz.ui.NativeSurfaceMaterial.MUTED_INK), view.currentTextColor)
+                }
+                if (hasGroup) {
+                    val shell = shells.single()
+                    assertTrue(descendants(shell).any { it is TextView && it.text.toString() == create })
+                    val hint = host.label(apply)
+                    checkNote(hint)
+                    assertEquals(host.bounds(shell).bottom + gap, host.bounds(hint).top)
+                    assertEquals(host.bounds(hint).bottom + gap, host.bounds(failed).top)
+                    assertTrue(failed.width in 1 until max)
+                } else {
+                    assertEquals(host.bounds(heading).bottom + 2 * gap, host.bounds(failed).top)
+                    assertTrue(failed.layout.lineCount > 1)
+                }
+                checkNote(failed)
+                checkStart(button)
+                assertEquals(host.bounds(failed).bottom + gap, host.bounds(button).top)
+                assertTrue(button.compoundDrawablesRelative.all { it == null })
+                // Isolate wrapper geometry from font shaping with a separate unpadded paragraph.
+                val paragraph = TextView(button.context).apply {
+                    text = retry
+                    layoutDirection = host.layoutDirection
+                    breakStrategy = android.text.Layout.BREAK_STRATEGY_SIMPLE
+                    hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+                    // Existing supplier wire token 11: centered, untrimmed Material action label.
+                    reverbTypography.bindRole(this, 11)
+                    measure(View.MeasureSpec.makeMeasureSpec((max - 2 * host.dp(12)).coerceAtLeast(0),
+                        View.MeasureSpec.AT_MOST), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                }
+                val visualH = maxOf(host.dp(40), paragraph.measuredHeight + 2 * host.dp(8))
+                val outerH = maxOf(host.dp(48), visualH)
+                val outerW = minOf(max, maxOf(host.dp(58), paragraph.measuredWidth + 2 * host.dp(12)))
+                assertEquals(outerW, button.width)
+                assertEquals(outerH, button.height)
+                assertEquals(((outerW - paragraph.measuredWidth) * .5f).roundToInt(), button.compoundPaddingLeft)
+                val expectedY = ((outerH - visualH) * .5f).roundToInt() +
+                    ((visualH - paragraph.measuredHeight) * .5f).roundToInt()
+                assertEquals(expectedY, button.baseline - button.layout.getLineBaseline(0))
+                assertEquals(hasGroup, button.isEnabled)
+                assertTrue(events.isEmpty())
+                if (hasGroup) {
+                    assertTrue(button.performClick())
+                    assertEquals(listOf("tile.retry"), events)
+                } else {
+                    button.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+                    assertTrue(events.isEmpty())
+                }
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -7,6 +8,39 @@ import org.junit.Test
 
 class RememberedRangePositiveDurationTest {
     private val longDuration = 1_123_200f
+
+    @Test
+    fun nativeRestoreAndAppAdapterMatchBoundaryBits() {
+        fun golden(available: Float, length: Long, offset: Long, expected: Long) {
+            assertEquals(expected, HomeRangeMath.restoreRememberedRange(available, length, offset))
+            val app = restoreRememberedRangeExport(available, RememberedRangeExport(length, offset))
+            assertEquals((expected ushr 32).toInt(), app.startSeconds.toRawBits())
+            assertEquals(expected.toInt(), app.endSeconds.toRawBits())
+        }
+
+        // Exactly 5s..7s, then clamped to 0s..2s. High and low words are not interchangeable.
+        golden(8f, 2_000, 1_000, 0x40a00000_40e00000L)
+        golden(8f, 2_000, Long.MAX_VALUE, 0x00000000_40000000L)
+        golden(8f, Long.MAX_VALUE, 0, 0x00000000_41000000L)
+        golden(1f, 1, 500, 0x3eff7cee_3f000000L) // No interactive 50ms floor.
+
+        // One millisecond at 2^20 seconds collapses in Float; keep the end, lower the start one ULP.
+        golden(1_048_576f, 1, 0, 0x497fffff_49800000L)
+        val huge = Float.fromBits(0x58800000) // 2^50 seconds
+        golden(huge, 1, 0, 0x587fffff_58800000L)
+        // Here duration - .001 == duration in Double. The clamped offset cancels the end to zero:
+        // preserve start and increase END to .001f rather than returning an empty interval.
+        golden(huge, 1, Long.MAX_VALUE, 0x00000000_3a83126fL)
+
+        golden(8f, Long.MIN_VALUE, 0, 0x00000000_41000000L)
+        golden(8f, 1, Long.MIN_VALUE, 0x00000000_41000000L)
+        golden(Float.MIN_VALUE, 1, 0, 1L)
+        golden(-0.0f, 1, 0, 0x00000000_80000000L)
+        for (invalid in listOf(-1f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.fromBits(-1))) {
+            golden(invalid, 1, 0, 0L)
+        }
+        assertEquals(Int.MIN_VALUE, restoreRememberedRangeExport(-0.0f, null).endSeconds.toRawBits())
+    }
 
     private fun assertPositive(range: RestoredRangeExport, available: Float) {
         assertTrue(range.startSeconds.isFinite())

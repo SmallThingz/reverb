@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+
 import app.smallthingz.nativecomponents.reverb.ClearanceDial
 import android.content.Intent
 import android.content.res.Configuration
@@ -71,7 +73,7 @@ class NativeClearanceDialGeometryWindowTest {
                     NativeItem("clearance.fit", activity.getString(R.string.silence_fit_description), "18.0", "settings-clearance"),
                     NativeItem("after", "Following control"),
                 ))
-                page = if (route == "settings") body else body.copy(onboardingPager = NativeOnboardingPagerModel(
+                page = if (route == "settings") body else body.copy(onboardingPager = NativeOnboardingPagerModel<NativePage, NativeItem>(
                     listOf(NativePage("", emptyList()), NativePage("", emptyList()), body), emptyList(),
                     currentPage = 2, settledPage = 2, offsetFraction = 0f, targetPage = null, moving = false,
                     visible = true, vertical = listOf(0, 0, 0), enabled = true,

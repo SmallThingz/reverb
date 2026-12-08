@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove.NoReplaceMoveUnsupported
 import android.content.Context
 import android.os.Looper
 import android.system.ErrnoException
@@ -60,7 +63,7 @@ internal fun verifyNoReplaceMovePrimitive(context: Context, report: StringBuilde
     val sourceIdentity = owned.getValue(source)
     check(absent(destination))
     try {
-        moveFileWithoutOverwrite(source, destination)
+        NoReplaceFileMove.moveFileWithoutOverwrite(source, destination)
     } catch (unsupported: NoReplaceMoveUnsupported) {
         rootCurrent()
         sameObject(sourceIdentity, source)
@@ -85,7 +88,7 @@ internal fun verifyNoReplaceMovePrimitive(context: Context, report: StringBuilde
         event("NOREPLACE_PRIMITIVE_ATTEMPT", JSONObject().put("name", kind))
         rootCurrent()
         try {
-            moveFileWithoutOverwrite(collisionSource, target)
+            NoReplaceFileMove.moveFileWithoutOverwrite(collisionSource, target)
             error("No-replace unexpectedly replaced $kind")
         } catch (_: FileAlreadyExistsException) {
             // Only a real native EEXIST is accepted, never an injected or unsupported result.
@@ -161,7 +164,7 @@ internal fun verifyNoReplaceMovePrimitive(context: Context, report: StringBuilde
             val mover = workers.submit<Boolean> {
                 start.await(10, TimeUnit.SECONDS)
                 try {
-                    moveFileWithoutOverwrite(raceSource, raceDestination)
+                    NoReplaceFileMove.moveFileWithoutOverwrite(raceSource, raceDestination)
                     true
                 } catch (_: FileAlreadyExistsException) {
                     false

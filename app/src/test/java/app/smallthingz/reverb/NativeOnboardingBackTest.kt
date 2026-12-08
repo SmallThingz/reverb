@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBack
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackOwner
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackPhase
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackViewport
 import android.animation.ValueAnimator
 import android.app.Application
 import android.graphics.Bitmap
@@ -90,12 +97,13 @@ class NativeOnboardingBackTest {
     fun mountedFooterUsesReleasedWeightsRtlAndMinimumPageSpace() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
-        val host = NativeOnboardingPagerHost(activity, isCurrentMount = { true },
+        val host = NativeOnboardingPagerHost(activity, rows = ReverbCompressionRows, typography = { reverbTypography },
+                createSlot = ::createReverbOnboardingSlot, isCurrentMount = { true },
             open = { _, _, _ -> 1L }, paint = { _, _, _, h, _, _ -> intArrayOf(h) },
             closeScene = {}, action = { _, _ -> })
         try {
             activity.setContentView(host)
-            val model = NativeOnboardingPagerModel(List(3) { NativePage("Page $it", emptyList()) },
+            val model = NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { NativePage("Page $it", emptyList()) },
                 listOf(NativeItem("back", "Back", enabled = false), NativeItem("next", "Continue")),
                 0, 0f, 0, null, false, true, listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
             host.bind(model)
@@ -185,7 +193,8 @@ class NativeOnboardingBackTest {
         val context = activity.get()
         val screen = Screen(1)
         val labels = mutableListOf<TextView>()
-        val host = NativeOnboardingPagerHost(context, isCurrentMount = { true },
+        val host = NativeOnboardingPagerHost(context, rows = ReverbCompressionRows, typography = { reverbTypography },
+                createSlot = ::createReverbOnboardingSlot, isCurrentMount = { true },
             open = { content, _, _ ->
                 val label = TextView(context).apply {
                     id = View.generateViewId()
@@ -198,7 +207,7 @@ class NativeOnboardingBackTest {
         val back = NativeOnboardingBack(screen) { host }
         try {
             context.setContentView(host)
-            host.bind(NativeOnboardingPagerModel(List(3) { NativePage("Page $it", emptyList()) }, emptyList(),
+            host.bind(NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { NativePage("Page $it", emptyList()) }, emptyList(),
                 currentPage = 1, offsetFraction = 0f, settledPage = 1, targetPage = null,
                 moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
                 onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> }))
@@ -341,7 +350,7 @@ class NativeOnboardingBackTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
         fun page(title: String) = NativePage(title, emptyList())
-        val initial = NativeOnboardingPagerModel(List(3) { page("Initial $it") },
+        val initial = NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { page("Initial $it") },
             listOf(NativeItem("initial", "Initial")), 1, 0f, 1, null, false, true,
             listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
         val latest = initial.copy(pages = List(3) { page("Latest $it") }, footer = listOf(NativeItem("latest", "Latest")))
@@ -349,8 +358,9 @@ class NativeOnboardingBackTest {
         val painting = mutableSetOf<Long>()
         val closed = mutableSetOf<Long>()
         val painted = mutableListOf<String>()
-        lateinit var host: NativeOnboardingPagerHost
-        host = NativeOnboardingPagerHost(activity, isCurrentMount = { it === host },
+        lateinit var host: NativeOnboardingPagerHost<NativePage, NativeItem>
+        host = NativeOnboardingPagerHost(activity, rows = ReverbCompressionRows, typography = { reverbTypography },
+                createSlot = ::createReverbOnboardingSlot, isCurrentMount = { it === host },
             open = { _, _, _ -> ++nextHandle },
             paint = { handle, body, _, height, _, _ ->
                 assertTrue(painting.add(handle))
@@ -425,5 +435,61 @@ class NativeOnboardingBackTest {
         assertEquals(0, screen.step)
         assertFalse(back.pressed())
         assertEquals(listOf(phase to true), screen.results)
+    }
+
+    @Test fun retiringSliderCannotSendThroughAReusedPagerSlot() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val layer = android.widget.FrameLayout(controller.get())
+        controller.get().setContentView(layer)
+        val face = View(layer.context)
+        val sinks = mutableListOf<(String) -> Unit>()
+        val actions = mutableListOf<Pair<String, String>>()
+        var creations = 0
+        var releases = 0
+        val slots = app.smallthingz.nativecomponents.reverb.NativeOnboardingBodySlots<NativeItem>(
+            layer, { _, kind ->
+                check(kind == "compression-slider")
+                creations++
+                object : app.smallthingz.nativecomponents.reverb.NativeOnboardingBodySlot<NativeItem> {
+                    override val view = face
+                    override fun bind(item: NativeItem, dark: Boolean, dispatch: ((String) -> Unit)?) {
+                        dispatch?.let { sinks.add(it) }
+                    }
+                    override fun cancelGesture() {}
+                    override fun close() { releases++ }
+                }
+            }, false, { true }, { id, value -> actions.add(id to value) },
+        )
+        try {
+            val first = NativeItem("old", "FLAC", kind = "compression-slider", editorRestoreKey = "a")
+            val next = first.copy(id = "fresh", editorRestoreKey = "b")
+            val geometry = intArrayOf(80, 0, 0, 0, 160, 48)
+            slots.place(listOf(first), geometry, 1f)
+            slots.bindInput(null, true)
+            val old = sinks.single()
+            old("1")
+            val originalClip = layer.getChildAt(0)
+            slots.retain(listOf(next))
+            // The old, still-mounted callback must fail even before its replacement is bound.
+            old("stale-before-bind")
+            slots.place(listOf(next), geometry, 1f)
+            slots.bindInput(null, true)
+            assertSame(originalClip, layer.getChildAt(0))
+            assertSame(originalClip, face.parent)
+            assertEquals(1, creations)
+            assertEquals(2, sinks.size)
+            val fresh = sinks.last()
+            old("stale-after-bind")
+            fresh("7")
+            layer.removeView(originalClip)
+            fresh("detached")
+            slots.clear()
+            fresh("retired")
+            assertEquals(listOf("old" to "1", "fresh" to "7"), actions)
+            assertEquals(1, releases)
+        } finally {
+            slots.clear()
+            controller.pause().stop().destroy()
+        }
     }
 }

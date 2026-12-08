@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.onboardingViewportSnapshot
+
+import app.smallthingz.nativecomponents.reverb.SettingsDirectoryPickerState
+import app.smallthingz.nativecomponents.reverb.Released012UiValues
+import app.smallthingz.nativecomponents.reverb.restoreReleased012SavedUi
+import app.smallthingz.nativecomponents.reverb.NativeMainScreenSavedState
 import android.Manifest
 import android.net.Uri
 import android.os.Bundle
@@ -15,6 +21,14 @@ private const val VIEWPORT = "native_onboarding_viewport"
 private const val DIRECTORY = "native_settings_directory_result_key"
 internal const val NATIVE_SCREEN_STATES = "android_native_screen_states"
 internal const val NATIVE_ROUTES = "android_native_routes"
+
+internal object ReverbReleasedUiValues : Released012UiValues<ReverbService.BufferSlot> {
+    override fun unwrap(raw: Any): Any? = released012StateValue(raw)
+    override fun bufferSlot(value: Any?): ReverbService.BufferSlot? = value as? ReverbService.BufferSlot
+    override fun storageCode(slot: ReverbService.BufferSlot): Int = slot.storageCode.toInt()
+    override fun acceptsTile(values: List<Any>): Boolean = QuickSettingsTileEditorTarget.restoreDraft(values) != null
+    override fun acceptsDraft(values: List<Any>): Boolean = SettingsUiDraft.restore(values) != null
+}
 
 /** The released Activity registered microphone and storage before its other launchers.
  * Recover only a launch or an undelivered raw result. A registered key outlives its request.
@@ -65,6 +79,7 @@ private fun Bundle?.fields(vararg keys: String): Bundle = this?.let { source ->
 internal fun migratedNativeScreenStates(registry: SavedStateRegistry, saved: Bundle?): Bundle? {
     if (saved?.containsKey(NATIVE_SCREEN_STATES) == true) return saved.getBundle(NATIVE_SCREEN_STATES)?.let(::Bundle)
     val restored = restoreReleased012SavedUi(
+        ReverbReleasedUiValues,
         registry, NativeMainScreenSavedState.fromBundle(saved?.getBundle(MAIN)),
         saved?.containsKey(MAIN) == true, saved?.getString(DIRECTORY),
         saved?.containsKey(DIRECTORY) == true, saved?.containsKey(DRAFT) == true,
@@ -80,11 +95,8 @@ internal fun migratedNativeScreenStates(registry: SavedStateRegistry, saved: Bun
         onboarding.putBundle(DRAFT, Bundle().apply { values.forEach { (k, v) -> putBoolean(k, v) } })
     }
     restored.onboardingViewport?.let {
-        onboarding.putBundle(VIEWPORT, Bundle().apply {
-            putInt("page", it.page)
-            putFloat("offset", it.offsetFraction)
-            putIntArray("vertical", it.verticalPositions.toIntArray())
-        })
+        onboarding.putBundle(VIEWPORT,
+            onboardingViewportSnapshot(it.page, it.offsetFraction, it.verticalPositions.toIntArray()))
     }
     onboarding.getBundle(VIEWPORT)?.let { onboarding.putInt("step", it.getInt("page").coerceIn(0, 2)) }
     val settings = main.fields("settings_position", "buffer_target").apply {
@@ -129,16 +141,29 @@ internal fun migratedNativeScreenStates(registry: SavedStateRegistry, saved: Bun
     }.takeUnless { it.isEmpty }
 }
 
-/** Settings calls this after installing its restored owner, and unregisters on destruction.
- * Keep the original key in Settings.saveState while that picker is outstanding. */
-@Suppress("DEPRECATION")
-internal fun registerMigratedDirectoryResult(
-    registry: ActivityResultRegistry,
-    settings: Bundle?,
-    receive: (Uri?) -> Unit,
-): ActivityResultLauncher<Uri?>? {
-    val key = settings?.getString(DIRECTORY) ?: return null
-    val picker = settings.getSerializable("picker") as? List<*> ?: return null
-    if (picker.getOrNull(1) != true) return null
-    return registry.register(key, ActivityResultContracts.OpenDocumentTree(), receive)
+internal data class RestoredSettingsDirectoryPicker(
+    val savedPicker: List<Any>?,
+    val launcherKey: String,
+)
+
+/** Only a verified outstanding tuple owns a restored registry key, even when retired. */
+@Suppress("DEPRECATION", "UNCHECKED_CAST")
+internal fun restoredSettingsDirectoryPicker(settings: Bundle?, freshKey: String): RestoredSettingsDirectoryPicker {
+    val saved = settings?.getSerializable("picker") as? ArrayList<*>
+        ?: return RestoredSettingsDirectoryPicker(null, freshKey)
+    val state = SettingsDirectoryPickerState.restoreOrNull(saved)
+        ?: return RestoredSettingsDirectoryPicker(null, freshKey)
+    // A selection already delivered and retained for hydration is independent of the old launcher.
+    if (!state.hasOutstandingResult) return RestoredSettingsDirectoryPicker(saved as List<Any>, freshKey)
+    val oldKey = settings?.getString(DIRECTORY)?.takeIf { it.isNotBlank() }
+        ?: return RestoredSettingsDirectoryPicker(null, freshKey)
+    return RestoredSettingsDirectoryPicker(saved as List<Any>, oldKey)
 }
+
+/** Called after the owner is installed: registering an admitted key may replay a result synchronously. */
+internal fun registerSettingsDirectoryResult(
+    registry: ActivityResultRegistry,
+    launcherKey: String,
+    receive: (Uri?) -> Unit,
+): ActivityResultLauncher<Uri?> =
+    registry.register(launcherKey, ActivityResultContracts.OpenDocumentTree(), receive)

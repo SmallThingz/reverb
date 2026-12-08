@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+import app.smallthingz.nativecomponents.reverb.NativeWindowFineSeek
 import android.app.Application
 import android.os.SystemClock
 import android.view.InputDevice
@@ -19,7 +21,7 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeFineSeekCompactReentryTest {
     @Test fun compactToggleStartingAnotherDownPreservesItsMovesAndNormalEnd() {
-        val slot = NativeWindowFineSeek()
+        val slot = NativeWindowFineSeek(R.string.player_play, R.string.player_pause)
         NativeFineSeekRateFixture(100f, windowSlot = slot).use { f ->
             val puck = checkNotNull(slot.view)
             val tapDown = SystemClock.uptimeMillis()

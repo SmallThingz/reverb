@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeScreenResultHost
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.app.Activity
 import android.app.PendingIntent
@@ -188,7 +191,7 @@ class NativeScreenResultHostTest {
         peer.launch(arrayOf("unrelated-permission"))
         val baseline = registry.state()
         val received = mutableListOf<Int>()
-        val screen = object : NativeScreen {
+        val screen = object : NativeScreen<NativePage> {
             override fun page(): NativePage = error("Unexpected render")
             override fun action(id: String, value: String) = error("Unexpected action")
             override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
@@ -232,7 +235,7 @@ class NativeScreenResultHostTest {
         val registry = Registry()
         val delivered = mutableListOf<Int>()
         lateinit var host: NativeScreenResultHost
-        val screen = object : NativeScreen {
+        val screen = object : NativeScreen<NativePage> {
             override fun page(): NativePage = error("Unexpected render")
             override fun action(id: String, value: String) = error("Unexpected action")
             override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -265,7 +268,7 @@ class NativeScreenResultHostTest {
         val routes = NativeRouteStack(false, listOf("home", "library"))
         val registry = Registry()
         val received = mutableListOf<String?>()
-        val screen = object : NativeScreen {
+        val screen = object : NativeScreen<NativePage> {
             override fun page(): NativePage = error("Result delivery rendered Library")
             override fun action(id: String, value: String) = error("Unexpected action")
             override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -335,7 +338,7 @@ class NativeScreenResultHostTest {
         assertTrue(restored.dispatchResult(picker, Activity.RESULT_OK, Intent().setData(directory)))
         val received = mutableListOf<String>()
         val after = NativeScreenResultHost(restored, NativeRouteStack(false, routes.snapshot()), requests) { route ->
-            object : NativeScreen {
+            object : NativeScreen<NativePage> {
                 override fun page(): NativePage = error("Hidden screen rendered")
                 override fun action(id: String, value: String) = error("Unexpected action")
                 override fun activityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -366,5 +369,67 @@ class NativeScreenResultHostTest {
         assertTrue(restored.state().mappings().isEmpty())
         assertTrue(requireNotNull(restored.state().getBundle("KEY_COMPONENT_ACTIVITY_PENDING_RESULT")).isEmpty)
         after.close()
+    }
+
+    @Test fun nestedRestoreOfParkedSameCodePermissionsKeepsTheHiddenCallersSuccessor() {
+        val routes = NativeRouteStack(false, listOf("home", "settings"))
+        val first = Registry()
+        val code = -7
+        val keys: List<String>
+        val settingsCode: Int
+        val libraryCode: Int
+        val saved: Bundle
+        NativeScreenResultHost(first, routes, null) { error("Retired caller") }.use { host ->
+            host.requestPermissions(host.caller("settings"), code, arrayOf("first"))
+            settingsCode = first.lastCode
+            assertTrue(routes.navigate("library"))
+            host.requestPermissions(host.caller("library"), code, arrayOf("second"))
+            libraryCode = first.lastCode
+            assertTrue(routes.navigate("about"))
+            keys = host.snapshot()
+            saved = first.state()
+        }
+
+        val registry = Registry().apply { onRestoreInstanceState(saved) }
+        fun raw(name: String, grant: Int) = Intent()
+            .putExtra(RequestMultiplePermissions.EXTRA_PERMISSIONS, arrayOf(name))
+            .putExtra(RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS, intArrayOf(grant))
+        val yes = PackageManager.PERMISSION_GRANTED
+        val no = PackageManager.PERMISSION_DENIED
+        // Reverse parking order; registration order, not arrival order, drives replay.
+        assertTrue(registry.dispatchResult(libraryCode, Activity.RESULT_OK, raw("second", yes)))
+        assertTrue(registry.dispatchResult(settingsCode, Activity.RESULT_OK, raw("first", no)))
+        val calls = mutableListOf<String>()
+        lateinit var after: NativeScreenResultHost
+        after = NativeScreenResultHost(registry, NativeRouteStack(false, routes.snapshot()), keys) { route ->
+            object : NativeScreen<NativePage> {
+                override fun page(): NativePage = error("Unexpected render")
+                override fun action(id: String, value: String) = error("Unexpected action")
+                override fun permissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray): Boolean {
+                    assertEquals(code, requestCode)
+                    val name = permissions.single()
+                    calls += "$route:$name:${results.single()}"
+                    if (name == "first") {
+                        after.requestPermissions(after.caller("settings"), code, arrayOf("fresh"))
+                        after.restoreRegistrations()
+                        assertEquals(listOf("settings:first:$no", "library:second:$yes"), calls)
+                    }
+                    return true
+                }
+            }
+        }
+        after.use { host ->
+            host.restoreRegistrations()
+            val survivor = host.snapshot().single()
+            val freshCode = registry.lastCode
+            assertFalse(survivor in keys)
+            assertEquals(mapOf(survivor to freshCode), registry.state().mappings())
+            assertFalse(registry.dispatchResult(settingsCode, Activity.RESULT_OK, raw("late-first", yes)))
+            assertFalse(registry.dispatchResult(libraryCode, Activity.RESULT_OK, raw("late-second", no)))
+            assertTrue(registry.dispatchResult(freshCode, Activity.RESULT_OK, raw("fresh", yes)))
+            assertEquals(listOf("settings:first:$no", "library:second:$yes", "settings:fresh:$yes"), calls)
+            assertTrue(host.snapshot().isEmpty())
+            assertConsentState(registry.state(), emptyMap())
+        }
     }
 }

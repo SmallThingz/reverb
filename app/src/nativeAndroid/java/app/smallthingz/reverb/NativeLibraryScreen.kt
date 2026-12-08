@@ -1,12 +1,43 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.RecordingOpenResultDelivery
+import app.smallthingz.nativecomponents.reverb.InlineTrimResultReceiver
+import app.smallthingz.nativecomponents.reverb.NativeInlineTrimSave
+import app.smallthingz.nativecomponents.reverb.deliverTerminalResult
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySegments
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindow
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindowState
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeLibraryEditors
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRenameMount
+import app.smallthingz.nativecomponents.reverb.NativeLibraryInfoPresentation
+import app.smallthingz.nativecomponents.reverb.composeLibraryRowMetadata
+import app.smallthingz.nativecomponents.reverb.RecordingSummaryMetadata
+import app.smallthingz.nativecomponents.reverb.observeNativeLibraryClock
+import app.smallthingz.nativecomponents.reverb.NativeLibraryViewport
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingThrowable
+import app.smallthingz.nativecomponents.reverb.LibraryDetailVisualTarget
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
+import app.smallthingz.nativecomponents.reverb.LibrarySelectionToolbarTarget
+import app.smallthingz.nativecomponents.reverb.LibraryRowGesture
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
+import app.smallthingz.nativecomponents.reverb.LibraryDetailTarget
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekModel
 import app.smallthingz.nativecomponents.reverb.LibraryAttachPlayback
 
+import app.smallthingz.nativecomponents.reverb.FeedbackDeadlines.runLibraryUndoDeadline
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.TrimAccessibility
 import app.smallthingz.nativecomponents.reverb.PlayerTime.formatRangeTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
+import app.smallthingz.nativecomponents.reverb.LibraryTimeReadout
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.parseNativeLibraryTimeInput
 import app.smallthingz.nativecomponents.reverb.PlayerTime.parseTrimBoundaryEdit
@@ -35,13 +66,65 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /** The range instance distinguishes separate expansions of the same catalog row. */
-internal class NativeLibraryDetailBackTarget(val rowKey: String, internal val detail: NativeLibraryDetail) {
-    val view: View get() = detail.view
+internal class NativeLibraryDetailBackTarget(override val rowKey: String, internal val detail: NativeLibraryDetail) :
+    LibraryDetailVisualTarget {
+    override val view: View get() = detail.view
+    override val trimming: Boolean get() = detail.trimming
 }
 
-internal class NativeLibrarySelectionBackTarget(val normalToolbar: List<NativeItem>)
+internal class NativeLibrarySelectionBackTarget(override val normalToolbar: List<NativeItem>) :
+    LibrarySelectionToolbarTarget<NativeItem>
 
 internal class NativeLibraryRenameFocus(val fieldId: String, val tryAcquire: (acquire: () -> Boolean) -> Boolean)
+
+private inline fun <T> withLibraryRowFields(
+    context: Context, recording: RecordingEntity, use: (Boolean, String, String, String) -> T,
+): T {
+    val rtl = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+    return use(
+        rtl,
+        formatRecordingStartTimestamp(context, recording.startedAtMillis),
+        formatSavedRecordingDuration(context, recording.durationMillis),
+        formatShortFileSize(recording.sizeBytes),
+    )
+}
+
+internal fun nativeLibraryRowMetadata(context: Context, recording: RecordingEntity): String =
+    withLibraryRowFields(context, recording, ::composeLibraryRowMetadata)
+
+/** Keep the provider continuation independent of both the Activity and the expanded view. */
+private fun launchAcceptedNativeTrim(
+    scope: CoroutineScope,
+    context: Context,
+    row: RecordingEntity,
+    from: Int,
+    until: Int,
+    receiver: InlineTrimResultReceiver<RecordingEntity>,
+) {
+    val app = context.applicationContext
+    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        runCommittedInlineTrim(
+            save = { saveTrimmedRecordingCopy(app, row, from, until) },
+            onTerminal = receiver::terminal,
+        )
+    }
+}
+
+private fun sameLibraryInfoRevision(previous: RecordingEntity, next: RecordingEntity): Boolean =
+    previous.id == next.id && previous.displayName == next.displayName &&
+        previous.directoryId == next.directoryId && previous.storageType == next.storageType &&
+        previous.mimeType == next.mimeType && previous.codecSummary == next.codecSummary
+
+internal object ReverbLibraryViewportDomain : NativeLibraryViewport.Domain<LibraryListItem> {
+    override fun key(entry: LibraryListItem): String = libraryListItemKey(entry)
+
+    override fun recordingId(entry: LibraryListItem): String? =
+        (entry as? LibraryListItem.Recording)?.recording?.id
+
+    override fun revision(entry: LibraryListItem): String? = (entry as? LibraryListItem.Recording)?.recording?.let {
+        NativeLibraryEditors.verifiedRevision(it.id, it.storageType.storageCode, it.fileIdentity, it.sizeBytes, it.durationMillis)
+    }
+}
 
 internal class NativeLibraryScreen(
     private val host: NativeScreenHost,
@@ -58,7 +141,7 @@ internal class NativeLibraryScreen(
     private val describeLocation: (Context, RecordingEntity) -> String = ::describeRecordingLocation,
     private val renameRecording: suspend (Context, RecordingEntity, String) -> RecordingEntity? =
         { context, recording, name -> RecordingRepository.rename(context, recording, name) },
-) : NativeScreen {
+) : NativeScreen<NativePage> {
     private val activity = host.activity
     private val app = activity.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -89,16 +172,22 @@ internal class NativeLibraryScreen(
         }
     }
     private var catalogVerified = false
-    private val viewport = NativeLibraryViewport(host)
+    private val viewport = NativeLibraryViewport(host, ReverbLibraryViewportDomain)
     private var menuKey: String? = null
     private val marked = linkedSetOf<String>()
     private var selectionBack: NativeLibrarySelectionBackTarget? = null
     private var selected: Row? = null
     private var editorOwner: String? = null
     private var renameFocus: NativeLibraryRenameFocus? = null
+    private var renameLiveMount: NativeLibraryRenameMount? = null
+    private var unverifiedRenameRow: Row? = null
+    private class RenameAttempt(val rowKey: String, val editorOwner: String, val draft: String) {
+        var stoppedDraft: Bundle? = null
+    }
+    private var pendingRename: RenameAttempt? = null
     private var range: NativeLibraryDetail? = null
     private val attachPlayback = LibraryAttachPlayback()
-    private val trimSave = NativeInlineTrimSave()
+    private val trimSave = NativeInlineTrimSave<RecordingEntity>()
     private var rangeAttached = false
     private val rangeAttachment = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(view: View) {
@@ -125,7 +214,8 @@ internal class NativeLibraryScreen(
     private var draft = ""
     private val timeDrafts = mutableMapOf<String, String>()
     private val boundaryActions = mutableMapOf<String, TrimAccessibility.Apply>()
-    private var infoPresentation: NativeLibraryInfoPresentation? = null
+    private var trimReadoutBoundaries: LibraryTimeReadout.Boundaries? = null
+    private var infoPresentation: NativeLibraryInfoPresentation<RecordingEntity>? = null
     private var notice = ""
     private var failureSheet: Pair<Long, String>? = null
     private var activation = 0L
@@ -320,6 +410,7 @@ internal class NativeLibraryScreen(
             val current = byId[old.recording.id]?.takeIf { it.key == old.key }
             if (current == null) collapse() else {
                 selected = current
+                updateRenameLiveMount(current)
                 // A retained row already matches size and duration. Its player also depends
                 // on the exact identity spelling and last successful observation.
                 if (mode.isEmpty() && range != null &&
@@ -566,6 +657,7 @@ internal class NativeLibraryScreen(
         selected = row
         editorOwner = restoredEditorOwner ?: UUID.randomUUID().toString()
         mode = initialMode
+        updateRenameLiveMount(row)
         automaticWaveform = automatic
         val detail = if (initialMode.isEmpty()) openRange(row, loadWaveform) else null
         changed()
@@ -618,6 +710,7 @@ internal class NativeLibraryScreen(
 
     private fun closeRange(keepTrimReceiver: Boolean = false) {
         boundaryActions.clear()
+        trimReadoutBoundaries = null
         detailRevision++
         fineSeekModel = null
         detailBackTarget = null
@@ -634,6 +727,7 @@ internal class NativeLibraryScreen(
 
     private fun beginTrim(editor: NativeLibraryDetail) {
         boundaryActions.clear()
+        trimReadoutBoundaries = null
         attachPlayback.retire()
         // A playback handler stays retired even if this same detail leaves trim before a frame.
         detailRevision++
@@ -643,6 +737,7 @@ internal class NativeLibraryScreen(
     }
 
     private fun collapse() {
+        revokeRenameLiveMount()
         renameFocus = null
         renameValidation = null
         infoPresentation?.close()
@@ -744,6 +839,7 @@ internal class NativeLibraryScreen(
     override fun stop() {
         if (!active) return
         active = false
+        revokeRenameLiveMount()
         activation++
         stopping = true
         var failure: Throwable? = null
@@ -770,7 +866,20 @@ internal class NativeLibraryScreen(
             progressOnly = false
             retire(attachPlayback::retire)
             if (selected != null) {
-                retire { restore = saveState() }
+                retire {
+                    val rename = pendingRename?.takeIf(::matchesRenameEditor)
+                    val prior = restore
+                    if (rename == null || prior == null || prior === rename.stoppedDraft) {
+                        val saved = saveStopSnapshot()
+                        if (rename == null || restore === prior) {
+                            // Saving the viewport can reenter. Do not resurrect a rename that
+                            // completed inside the snapshot, or replace a newer restore.
+                            if (rename != null && !matchesRenameEditor(rename)) discardSavedRenameEditor(saved)
+                            restore = saved
+                            if (rename != null && pendingRename === rename) rename.stoppedDraft = saved
+                        }
+                    }
+                }
                 retire(::collapse)
                 catalogVerified = false
             }
@@ -793,7 +902,11 @@ internal class NativeLibraryScreen(
     private fun info(row: Row) {
         mode = "info"
         infoPresentation?.close()
-        infoPresentation = NativeLibraryInfoPresentation(activity, scope, rowIo, describeLocation, ::changed).also {
+        infoPresentation = NativeLibraryInfoPresentation(
+            activity, scope, rowIo, R.string.recording_details_loading,
+            sameRevision = ::sameLibraryInfoRevision, fallbackId = { it.id },
+            describeLocation = describeLocation, changed = ::changed,
+        ).also {
             it.bind(row.recording)
         }
         changed()
@@ -855,10 +968,12 @@ internal class NativeLibraryScreen(
 
     private fun beginRename(row: Row) {
         if (busy || held(row.recording) || byId[row.recording.id]?.key != row.key) return
+        revokeRenameLiveMount()
         retireShare(reportFailure = false)
         if (selected?.key == row.key) {
             closeRange()
             mode = "rename"
+            selected?.let(::updateRenameLiveMount)
         } else expand(row, initialMode = "rename")
         draft = row.recording.displayName.substringBeforeLast('.', row.recording.displayName)
         val session = checkNotNull(editorOwner)
@@ -883,38 +998,175 @@ internal class NativeLibraryScreen(
         changed()
     }
 
+    private fun revokeRenameLiveMount() {
+        renameLiveMount = null
+        unverifiedRenameRow = null
+    }
+
+    private fun updateRenameLiveMount(row: Row) {
+        if (mode != "rename") return
+        val session = editorOwner ?: return
+        // The row's last verified revision is independent of in-flight catalog proof.
+        // Without a revision, only the same live Row can establish continuity.
+        val revision = row.editorRevision
+        val fieldId = row.key + ".name-edit"
+        val old = renameLiveMount
+        if (old != null && old.fieldId == fieldId && old.session == session && old.revision == revision &&
+            (revision != null || unverifiedRenameRow === row)) return
+        unverifiedRenameRow = if (revision == null) row else null
+        renameLiveMount = NativeLibraryRenameMount(fieldId, session, revision)
+    }
+
+    private fun renameMountForPage(row: Row?, fieldId: String?, session: String?, uncovered: Boolean): NativeLibraryRenameMount? {
+        val mount = renameLiveMount ?: return null
+        if (!uncovered || !active || closed || !host.isCurrentRoute || restore != null || mode != "rename" ||
+            row == null || selected !== row || editorOwner != session || mount.session != session ||
+            mount.fieldId != fieldId || mount.revision != row.editorRevision ||
+            (mount.revision == null && unverifiedRenameRow !== row)) return null
+        return mount
+    }
+
+    private fun matchesRenameEditor(rename: RenameAttempt): Boolean =
+        selected?.key == rename.rowKey && editorOwner == rename.editorOwner &&
+            mode == "rename" && draft == rename.draft
+
+    private fun renameEditorVisible(rename: RenameAttempt): Boolean =
+        restore == null && foreground() && host.isCurrentRoute && matchesRenameEditor(rename)
+
+    private fun discardSavedRenameEditor(saved: Bundle) {
+        for (key in listOf("editor_owner", "id", "identity", "type", "size", "duration",
+            "mode", "draft", "times", "start", "end")) saved.remove(key)
+    }
+
+    private fun retireRenameEditor(rename: RenameAttempt) {
+        if (closed) return
+        val saved = restore
+        if (saved != null && saved === rename.stoppedDraft) {
+            // Keep viewport state and any non-editor entries, not a stale rename draft.
+            restore = Bundle(saved).also(::discardSavedRenameEditor)
+        }
+        if ((saved == null || saved === rename.stoppedDraft) && matchesRenameEditor(rename)) collapse()
+    }
+
+    // AppFeedbackCenter can replay across routes. Unlike the historical named notice, a
+    // detached rename queues only localized status, never a name or formatted exception.
+    private fun postRenameStatus(resId: Int, tone: FeedbackTone = FeedbackTone.ERROR) {
+        AppFeedbackCenter.post(app.getString(resId), tone)
+    }
+
+    private fun renameSubmissionRow(mount: NativeLibraryRenameMount, rawDraft: String): Row? {
+        val row = selected ?: return null
+        if (!foreground() || busy || draft != rawDraft || renameLiveMount !== mount ||
+            byId[row.recording.id] !== row ||
+            renameMountForPage(row, row.key + ".name-edit", editorOwner, menuKey == null && failureSheet == null) !== mount ||
+            held(row.recording)) return null
+        return row
+    }
+
+    internal fun submitRenameFromEditor(mount: NativeLibraryRenameMount, draft: String): Boolean {
+        val row = renameSubmissionRow(mount, draft) ?: return false
+        cancelOpening()
+        rename(row)
+        return true
+    }
+
     private fun rename(row: Row) {
-        val name = draft.trim()
+        val submittedDraft = draft
+        val name = submittedDraft.trim()
         renameValidation = when {
             name.isBlank() -> string(R.string.rename_recording_invalid)
             hasIllegalRecordingNameCharacters(name) -> string(R.string.rename_recording_illegal_chars)
             else -> null
         }
         if (renameValidation != null) { changed(); return }
-        val acceptedEditor = editorOwner
-        commit(row, R.string.rename_recording_failed) {
-            val renamed = renameRecording(app, row.recording, name)
-            if (renamed == null) {
-                if (selected?.key == row.key && editorOwner == acceptedEditor && mode == "rename") {
-                    renameValidation = string(R.string.rename_recording_rejected)
-                    changed()
-                } else message(string(R.string.rename_recording_rejected))
-            } else {
-                playbackRoute.invalidateProof()
-                RecordingPlayback.renamed(row.recording, renamed)
-                if (selected?.key == row.key && editorOwner == acceptedEditor) collapse()
-                val original = byId[row.recording.id]
-                if (original?.key == row.key && (renamed.id == row.recording.id || renamed.id !in byId)) {
-                    val key = if (same(original.recording, renamed)) original.key else "$instance.${++serial}"
-                    val replacement = Row(key, renamed, original.verified)
-                    rows = rows.map { if (it === original) replacement else it }
-                    byId = rows.associateBy { it.recording.id }
-                    if (selected?.key == replacement.key) selected = replacement
-                    rebuildSections()
-                }
-                message(renamed.displayName)
+        if (busy || !foreground() || !host.isCurrentRoute || held(row.recording)) return
+        val rename = RenameAttempt(row.key, editorOwner ?: return, submittedDraft)
+        if (restore != null || !matchesRenameEditor(rename)) return
+        detailBackTarget = null
+        selectionBack = null
+        renameFocus = null
+        pendingRename = rename
+        operationBusy = true
+        changed()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable) {
+                deliverTerminalResult(
+                    deliver = {
+                        // Classify only the accepted repository call, not terminal UI or cleanup.
+                        val result = try {
+                            Result.success(renameRecording(app, row.recording, name))
+                        } catch (failure: Exception) {
+                            Result.failure(failure)
+                        }
+                        finishRename(rename, row, result)
+                    },
+                    finish = {
+                        if (pendingRename === rename) {
+                            pendingRename = null
+                            operationBusy = false
+                            if (!closed) { refresh(); changed() }
+                        }
+                    },
+                )
             }
         }
+    }
+
+    private fun finishRename(rename: RenameAttempt, row: Row, result: Result<RecordingEntity?>) {
+        val failure = result.exceptionOrNull()
+        val renamed = result.getOrNull()
+        if (renamed == null) {
+            when {
+                failure == null || failure is RecordingRenameDefiniteFailure -> {
+                    val text = if (failure == null) R.string.rename_recording_rejected else R.string.rename_recording_failed
+                    if (renameEditorVisible(rename)) {
+                        val reason = if (failure == null) string(text)
+                            else actionableErrorMessage(app, string(text), failure)
+                        if (renameEditorVisible(rename)) {
+                            renameValidation = reason
+                            changed()
+                            return
+                        }
+                    }
+                    postRenameStatus(text)
+                }
+                else -> {
+                    if (!closed) playbackRoute.invalidateProof()
+                    retireRenameEditor(rename)
+                    postRenameStatus(R.string.rename_recording_uncertain)
+                }
+            }
+            return
+        }
+
+        if (!closed) playbackRoute.invalidateProof()
+        runCleanupReportingThrowable(
+            cleanup = { RecordingPlayback.renamed(row.recording, renamed) },
+            onFailure = { failure ->
+                // Keep the playback diagnostic separate from the successful rename.
+                android.util.Log.w("RecordingPlayback", "Saved recording playback failed", failure)
+                AppFeedbackCenter.post(app.getString(R.string.recording_playback_failed), FeedbackTone.ERROR)
+            },
+        )
+        val visible = renameEditorVisible(rename)
+        retireRenameEditor(rename)
+        if (!closed) {
+            val original = byId[row.recording.id]
+            if (original?.key == row.key && (renamed.id == row.recording.id || renamed.id !in byId)) {
+                val key = if (same(original.recording, renamed)) original.key else "$instance.${++serial}"
+                val replacement = Row(key, renamed, original.verified)
+                rows = rows.map { if (it === original) replacement else it }
+                byId = rows.associateBy { it.recording.id }
+                if (selected === original && key == original.key) {
+                    selected = replacement
+                    updateRenameLiveMount(replacement)
+                }
+                rebuildSections()
+            }
+        }
+        if (visible && foreground() && host.isCurrentRoute && selected == null && restore == null)
+            message(renamed.displayName)
+        else postRenameStatus(R.string.rename_recording_succeeded, FeedbackTone.SUCCESS)
     }
 
     private fun processTrimDraft(editor: NativeLibraryDetail, commit: Boolean = false): Boolean {
@@ -979,13 +1231,15 @@ internal class NativeLibraryScreen(
         var saved = false
         val receiver = trimSave.begin(visible = visible(),
             onSaved = {
+                val handled = trimSave.active
                 saved = true
                 if (selected?.key == acceptedKey) range?.takeIf { it.trimming }?.leaveTrim()
-                if (!visible()) trimSave.setVisible(false)
+                if (!visible()) handled?.setUiVisible(false)
             },
             onFailed = { failure ->
+                val handled = trimSave.active
                 if (visible()) showError(recordingTrimFailureMessage(context, failure))
-                if (!visible()) trimSave.setVisible(false)
+                if (!visible()) handled?.setUiVisible(false)
             },
             onDetachedSuccess = notifications::fileReady,
             onDetachedFailure = { failure -> notifications.fileFailed(recordingTrimFailureMessage(context, failure), failure) },
@@ -1179,17 +1433,22 @@ internal class NativeLibraryScreen(
             return revised?.let { prior.copy(items = it).also { page -> publishedPage = page } } ?: prior
         }
         val items = mutableListOf<NativeItem>()
+        val recordingSelectionActive = marked.isNotEmpty()
         if (marked.isEmpty()) items += normalToolbar(enabled = admitsToolbarDismiss())
         var sheet: NativeConfirmationSheet? = null
-        var anchoredMenu: NativeAnchoredMenuModel? = null
+        var anchoredMenu: NativeAnchoredMenuModel<NativeItem>? = null
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val bindings = NativeLibraryEditors.forPage(selected?.editorRevision, editorOwner, catalogVerified && restore == null,
             range?.let { it.loadingWaveform || (it.trimming && !it.prepared) } == true)
         fun add(id: String, label: String, value: String = "", kind: String = "button", enabled: Boolean = true,
-                editorField: String? = null, trimProgress: TrimAccessibility? = null, run: ((String) -> Unit)? = null) {
+                editorField: String? = null, trimProgress: TrimAccessibility? = null,
+                recordingSummary: RecordingSummaryMetadata? = null, recordingSelectionActive: Boolean = false,
+                trimReadoutBoundaries: LibraryTimeReadout.Boundaries? = null, run: ((String) -> Unit)? = null) {
             val restoreKey = editorField?.let(bindings::key)
             items += NativeItem(id, label, value, kind, enabled, editorRestoreKey = restoreKey,
-                validationError = renameValidation.takeIf { editorField == "rename" }, trimBoundaryProgress = trimProgress)
+                validationError = renameValidation.takeIf { editorField == "rename" }, trimBoundaryProgress = trimProgress,
+                recordingSummary = recordingSummary, recordingSelectionActive = recordingSelectionActive,
+                trimReadoutBoundaries = trimReadoutBoundaries)
             if (run != null && enabled) handlers[id] = run
         }
         fun text(id: String, label: String, value: String = "") = add(id, label, value, kind = "text")
@@ -1248,21 +1507,29 @@ internal class NativeLibraryScreen(
                         if (marked.isEmpty()) selectionBack = null
                         changed()
                     }
-                    val metadata = nativeLibraryRowMetadata(activity, record)
-                    val caption = if (playbackState.value.let { it.playing && it.matches(record) })
-                        string(R.string.recording_playback_playing) + " · " + metadata else metadata
-                    add(id, record.displayName, caption,
-                        kind = if (item.key in marked) "library-recording-selected" else "library-recording",
-                        enabled = mode.isEmpty() && !held(record) && ((!busy && range?.trimming != true) || trimSave.active != null)) { gesture ->
-                        val intent = nativeLibraryRowGesture(gesture, marked.isNotEmpty())
-                        val live = current(menuDuringSave = intent == LibraryRowGesture.Menu) ?: return@add
-                        when (intent) {
-                            LibraryRowGesture.Toggle -> toggle()
-                            LibraryRowGesture.Menu -> { detailBackTarget = null; menuKey = live.key; changed() }
-                            LibraryRowGesture.Open -> {
-                                openManually(live)
+                    withLibraryRowFields(activity, record) { rtl, timestamp, duration, size ->
+                        val metadata = composeLibraryRowMetadata(rtl, timestamp, duration, size)
+                        val playing = playbackState.value.let { it.playing && it.matches(record) }
+                        val caption = if (playing) string(R.string.recording_playback_playing) + " · " + metadata else metadata
+                        val subtitle = "$duration • $size"
+                        val summary = RecordingSummaryMetadata(
+                            if (playing) activity.getString(R.string.native_library_row_playing_details, subtitle) else subtitle,
+                            timestamp, if (playing) string(R.string.native_library_row_playing) else null,
+                        )
+                        add(id, record.displayName, caption,
+                            kind = if (item.key in marked) "library-recording-selected" else "library-recording",
+                            enabled = mode.isEmpty() && !held(record) && ((!busy && range?.trimming != true) || trimSave.active != null),
+                            recordingSummary = summary, recordingSelectionActive = recordingSelectionActive) { gesture ->
+                            val intent = LibraryRowGesture.resolve(gesture, marked.isNotEmpty())
+                            val live = current(menuDuringSave = intent == LibraryRowGesture.Menu) ?: return@add
+                            when (intent) {
+                                LibraryRowGesture.Toggle -> toggle()
+                                LibraryRowGesture.Menu -> { detailBackTarget = null; menuKey = live.key; changed() }
+                                LibraryRowGesture.Open -> {
+                                    openManually(live)
+                                }
+                                null -> Unit
                             }
-                            null -> Unit
                         }
                     }
                     if (menuKey == item.key) {
@@ -1302,6 +1569,8 @@ internal class NativeLibraryScreen(
         }
         val row = selected
         val editor = range
+        val renameSession = editorOwner
+        var renameFieldId: String? = null
         val expandedKey = row?.key?.plus(".open")
         val menuId = menuKey?.plus(".open")
         val queryKeys = buildList {
@@ -1360,11 +1629,13 @@ internal class NativeLibraryScreen(
                     if (current() && enabled()) block()
                 }
             }
-            add(row.key + ".name", recording.displayName, kind = "heading")
+            if (mode != "rename") add(row.key + ".name", recording.displayName, kind = "heading")
             if (mode.isNotEmpty()) editor?.view?.visibility = View.GONE
             when (mode) {
                 "rename" -> {
-                    add(row.key + ".name-edit", string(R.string.native_library_name), draft, "edit", available(), editorField = "rename") {
+                    val fieldId = row.key + ".name-edit"
+                    renameFieldId = fieldId
+                    add(fieldId, string(R.string.native_library_name), draft, "edit", available(), editorField = "rename") {
                         if (!current() || !available()) return@add
                         if (draft != it) {
                             draft = it
@@ -1373,8 +1644,11 @@ internal class NativeLibraryScreen(
                         }
                     }
                     renameValidation?.let { text(row.key + ".name-error", it) }
-                    button("save", R.string.done) { rename(row) }
                     button("cancel", R.string.common_cancel) { collapse(); retryPlayback() }
+                    val mount = renameLiveMount
+                    button("save", R.string.done, enabled = { available() && draft.isNotBlank() }) {
+                        if (mount != null) renameSubmissionRow(mount, draft)?.let(::rename)
+                    }
                 }
 
                 "info" -> {
@@ -1397,12 +1671,34 @@ internal class NativeLibraryScreen(
                         val intervalMillis = (editor.end - editor.start).coerceAtLeast(0)
                         text("$heading.interval", formatRangeTimeInput(intervalMillis / 1000.0))
                     }
+                    fun admitsBoundary() = current() && ready() && trimBoundaryInputAvailable(editor)
+                    fun adjustBoundary(start: Boolean, at: Int): Boolean {
+                        if (!admitsBoundary()) return false
+                        timeDrafts.remove(if (start) "start" else "end")
+                        editor.boundary(start, at)
+                        return true
+                    }
+                    val boundaries = if (trimming) {
+                        trimReadoutBoundaries ?: object : LibraryTimeReadout.Boundaries {
+                            override val durationMillis get() = if (current()) editor.duration else 0
+                            override val inputEnabled get() = admitsBoundary()
+                            override fun currentMillis(start: Boolean) = if (start) editor.start else editor.end
+                            override fun selectBoundary(isStart: Boolean): Boolean =
+                                admitsBoundary() && editor.selectBoundary(isStart)
+                            override fun adjust(start: Boolean, millis: Int) = adjustBoundary(start, millis)
+                        }.also { trimReadoutBoundaries = it }
+                    } else null
                     val rangeEnabled = available()
-                    add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = rangeEnabled)
-                    text(editor.id + ".position", nativeLibraryReadoutText(activity,
-                        nativeLibraryPlayerTimeUnit(editor.firstReadoutMillis, trimming), trimming, editor.readoutPreparing))
-                    text(editor.id + ".duration",
-                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.lastReadoutMillis, trimming), trimming))
+                    add(editor.id, string(R.string.range_export_duration), kind = "library-range", enabled = rangeEnabled,
+                        trimReadoutBoundaries = boundaries)
+                    // Only these passive trim labels publish the current endpoint as an ink bit.
+                    val activeStart = if (trimming) editor.trimActiveStart else null
+                    items += NativeItem(editor.id + ".position", nativeLibraryReadoutText(activity,
+                        nativeLibraryPlayerTimeUnit(editor.firstReadoutMillis, trimming), trimming, editor.readoutPreparing),
+                        kind = "text", checked = activeStart == true)
+                    items += NativeItem(editor.id + ".duration",
+                        nativeLibraryPlayerTimeText(nativeLibraryPlayerTimeUnit(editor.lastReadoutMillis, trimming), trimming),
+                        kind = "text", checked = activeStart == false)
                     editor.view.isEnabled = rangeEnabled
                     editor.view.visibility = View.VISIBLE
                     val state = playbackState.value
@@ -1439,13 +1735,7 @@ internal class NativeLibraryScreen(
                         val progress = if (trimming) {
                             val start = key == "start"
                             val apply = boundaryActions.getOrPut(key) {
-                                TrimAccessibility.Apply { at ->
-                                    if (current() && ready() && trimBoundaryInputAvailable(editor)) {
-                                        timeDrafts.remove(key)
-                                        editor.boundary(start, at)
-                                        true
-                                    } else false
-                                }
+                                TrimAccessibility.Apply { at -> adjustBoundary(start, at) }
                             }
                             TrimAccessibility(editor.duration, start, millis, apply)
                         } else null
@@ -1518,6 +1808,7 @@ internal class NativeLibraryScreen(
         }
         return NativePage(string(R.string.files_tab), items, editorsReady = bindings.ready, sheet = modal, anchoredMenu = menu,
             libraryRenameFocus = renameFocus, libraryInfo = infoPresentation,
+            renameLiveMount = renameMountForPage(row, renameFieldId, renameSession, modal == null && menu == null),
             detailTarget = row?.takeUnless { waveformAwaitingVerification == it.key }?.let { LibraryDetailTarget(it.key, when (mode) {
                 "rename" -> LibraryDetailMode.RENAME
                 "info" -> LibraryDetailMode.INFO
@@ -1629,9 +1920,40 @@ internal class NativeLibraryScreen(
         return false
     }
 
-    override fun saveState() = Bundle().apply {
+    override fun saveState(): Bundle {
+        val pendingAtEntry = pendingRename
+        return Bundle().apply {
+            // A viewport capture can reenter the screen. Choose the editor payload after
+            // that callback, but don't export an exact rename that was pending on entry.
+            viewport.save(this)
+            appendEditorSnapshot(this, pendingAtEntry, pendingRename)
+        }
+    }
+
+    private fun saveStopSnapshot() = Bundle().apply {
+        // This bundle stays with this owner so a known rejection can still retry the draft.
+        appendEditorSnapshot(this)
+        viewport.save(this)
+    }
+
+    private fun appendEditorSnapshot(
+        into: Bundle,
+        pendingAtEntry: RenameAttempt? = null,
+        pendingAtCapture: RenameAttempt? = null,
+    ) {
         val row = selected?.recording
-        if (row == null) restore?.let(::putAll) else {
+        val omitEditor = (pendingAtEntry != null && matchesRenameEditor(pendingAtEntry)) ||
+            (pendingAtCapture != null && matchesRenameEditor(pendingAtCapture))
+        if (row == null || omitEditor) {
+            val saved = restore ?: return
+            val measuredViewport = into.getBundle("library_position")
+            into.putAll(saved)
+            if (saved === pendingAtEntry?.stoppedDraft || saved === pendingAtCapture?.stoppedDraft)
+                discardSavedRenameEditor(into)
+            if (measuredViewport != null) into.putBundle("library_position", measuredViewport)
+            return
+        }
+        into.apply {
             putString("editor_owner", editorOwner)
             putString("id", row.id)
             putString("identity", row.fileIdentity)
@@ -1644,10 +1966,10 @@ internal class NativeLibraryScreen(
             putInt("start", range?.selectedStart ?: 0)
             putInt("end", range?.selectedEnd ?: 0)
         }
-        viewport.save(this)
     }
 
     override fun restoreState(state: Bundle) {
+        revokeRenameLiveMount()
         renameFocus = null
         catalogVerified = false
         viewport.restore(state)

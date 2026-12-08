@@ -51,7 +51,7 @@ class ReverbToolbarIconsTest {
             }
             val first = reverbButtonPresentation
             val next = ButtonPresentation(
-                app.smallthingz.reverb.nativeui.ReverbAndroidTypography.port(),
+                reverbTypography,
                 R.id.reverb_toolbar_icon_binding,
                 R.id.native_settings_storage,
                 R.drawable.reverb_icon_warning,

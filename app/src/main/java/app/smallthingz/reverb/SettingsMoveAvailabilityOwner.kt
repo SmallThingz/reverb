@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.LibraryRefreshQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -33,6 +34,7 @@ internal class SettingsMoveAvailabilityOwner(
         lastRevision = revision
         val submitted = ++generation
         publish(false)
+        if (!isCurrent(submitted)) return
         queue.request {
             val result = try {
                 // Disposal may retire UI/pending ownership, but cannot interrupt an admitted

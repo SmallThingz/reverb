@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeBack
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
 import app.smallthingz.nativecomponents.reverb.NativeWindowInsetsFrame
 
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
@@ -83,12 +88,12 @@ class NativeActivityRangeBackDispatchTest {
 
     private fun panelState(activity: MainActivity, motion: NativeScreenMotion): String {
         val routes = ReflectionHelpers.getField<NativeRouteStack>(activity, "routes")
-        val owners = ReflectionHelpers.getField<Map<String, NativeScreen>>(activity, "owners")
+        val owners = ReflectionHelpers.getField<Map<String, NativeScreen<NativePage>>>(activity, "owners")
         val renderer = ReflectionHelpers.getField<NativeReverbWindow>(activity, "renderer")
         val destination = ReflectionHelpers.getField<Picture?>(motion, "destination")
         val back = motion.content.findViewWithTag<Button>("back")
         val owner = owners[routes.current]
-        val tracked = ReflectionHelpers.getField<NativeScreen?>(activity, "trackedPanel")
+        val tracked = ReflectionHelpers.getField<NativeScreen<NativePage>?>(activity, "trackedPanel")
         return "routes=${routes.snapshot()} started=${ReflectionHelpers.getField<Boolean>(activity, "started")} " +
             "presented=${ReflectionHelpers.getField<NativePage?>(activity, "presented") != null} " +
             "ownerAllowsBack=${owner?.previewsRouteBack} trackedOwner=${owner != null && tracked === owner} " +

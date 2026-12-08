@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -42,7 +43,7 @@ class MetadataLessSafDurableCompletionTest {
     @Test fun finalProofRejectsDifferentBytesOnTheSameObject() = verifyCompletion(CompletionCase.ALTERED_BYTES)
 
     private fun verifyCompletion(case: CompletionCase) = DurableSaveCoordinatorAdmissionTest().withFixture { context, root, store, pcm ->
-        val prefix = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong())
+        val prefix = PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong())
         val wav = prefix + pcm
         val payload = File(root, "published.wav").apply { writeBytes(wav) }.toPath()
         val authority = "reverb.saf." + UUID.randomUUID().toString()

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.R
 import android.app.Application
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -7,10 +8,10 @@ import android.view.View
 import android.widget.FrameLayout
 import app.smallthingz.reverb.HomeClearServiceShadow
 import app.smallthingz.reverb.HomeDurationFixture
-import app.smallthingz.reverb.NativeFineSeekGesture
-import app.smallthingz.reverb.NativeFineSeekModel
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekGesture
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekModel
 import app.smallthingz.reverb.NativeFineSeekPhaseProbe
-import app.smallthingz.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -138,7 +139,7 @@ class NativeRangeFineSeekStateTest : HomeDurationFixture() {
         val underlyingEvents = mutableListOf<Int>()
         var allowed = true
         private val host = FrameLayout(activity)
-        private val puck = NativeFineSeekPuck(activity)
+        private val puck = NativeFineSeekPuck(activity, R.string.player_play, R.string.player_pause)
         private val parent = activity.findViewById<FrameLayout>(android.R.id.content)
         private val handle: Long get() = ReflectionHelpers.getField(puck, "handle")
         val dragging get() = NativeFineSeekPhaseProbe.snapshot(handle)[2] != 0f

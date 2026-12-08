@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilenceCurveGesture
+import app.smallthingz.nativecomponents.reverb.SilenceCurvePlot
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -324,5 +328,34 @@ class SilenceCurveGestureTest {
         assertEquals(original, edit.points)
         assertNull(state.finish())
         assertNull(state.adjustFrequency(1))
+    }
+
+    @Test fun mountedCommitAcceptsThePreviewOnceAndUsesItAsTheNextBinding() {
+        val state = state(selected = 2)
+        assertFalse(state.finishSelection())
+        assertTrue(state.grab(index = 1))
+        state.move(plot.x(900), plot.y(-20))
+        val displayed = state.points
+        assertNotEquals(original[1], displayed[1])
+        state.move(plot.x(900), plot.y(-20))
+        assertSame(displayed, state.points)
+        assertTrue(state.finishSelection())
+        assertNull(state.finish())
+        assertSame(displayed, state.points)
+        assertEquals(1, state.selected)
+
+        // A live sample refresh of the accepted model must not revoke the next finger.
+        assertTrue(state.grab(index = 2))
+        assertFalse(state.bind(displayed.toList(), 1, true))
+        assertTrue(state.active)
+        state.cancel()
+        assertFalse(state.finishSelection())
+        assertEquals(1, state.selected)
+        assertSame(displayed, state.points)
+        // A tap that changes selection but not any coordinate still belongs to this owner.
+        assertTrue(state.grab(index = 0))
+        assertTrue(state.finishSelection())
+        assertSame(displayed, state.points)
+        assertEquals(0, state.selected)
     }
 }

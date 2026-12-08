@@ -1,5 +1,12 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
+import app.smallthingz.nativecomponents.reverb.NativeIncidentViewportState
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,7 +23,7 @@ import kotlinx.coroutines.launch
 internal class NativeIncidentsScreen(
     private val host: NativeScreenHost,
     private val incidents: NativeIncidentHistory = NativeIncidentHistory(host.activity),
-) : NativeScreen {
+) : NativeScreen<NativePage> {
     private val context = host.activity.applicationContext
     private val viewport = NativeIncidentViewportState()
     private val controller = incidents.controller
@@ -24,15 +31,22 @@ internal class NativeIncidentsScreen(
     private var observing = false
     private var timer: Job? = null
     private var active = false
-    private var form: NativeFormEntries? = null
+    private var form: NativeFormEntries<NativeItem, NativePage>? = null
     private var selecting = false
+        set(value) {
+            field = value
+            if (value) closeMenu()
+        }
     private val selection = NativeIncidentSelection()
     private var dayFilter: Long? = null
     private var choosingDay = false
     private var openedRow: String? = null
     private var deleting: List<RecordingIncident>? = null
     private var menuTarget: IncidentPresentation? = null
-    private var publishedMenu: NativeAnchoredMenuModel? = null
+    private var publishedMenu: NativeAnchoredMenuModel<NativeItem>? = null
+
+    internal val admitsOccurrenceMenu: Boolean
+        get() = active && host.isCurrentRoute && !selecting
 
     override fun start() {
         active = true
@@ -88,7 +102,8 @@ internal class NativeIncidentsScreen(
     override fun page(): NativePage {
         val state = controller.state
         val history = state.history
-        val result = NativeFormEntries(context.getString(R.string.incidents_title))
+        val pageSelecting = selecting
+        val result = NativeFormEntries(context.getString(R.string.incidents_title), NativePage)
         form = result
         with(result) {
             button("back", context.getString(R.string.back)) { host.activity.onBackPressedDispatcher.onBackPressed() }
@@ -109,7 +124,7 @@ internal class NativeIncidentsScreen(
                     incidentDayFormatter(context.resources.configuration.locales[0]).format(java.time.LocalDate.ofEpochDay(it))
                 } ?: allDates
                 button("filter.day", context.getString(R.string.incidents_filter_date), filterLabel) {
-                    if (!choosingDay) viewport.stop(host)
+                    if (!choosingDay) viewport.stop(host, host.isCurrentRoute)
                     choosingDay = !choosingDay
                 }
                 if (choosingDay) {
@@ -117,11 +132,12 @@ internal class NativeIncidentsScreen(
                     for (day in days) button("filter.day.${day.epochDay}", day.label) {
                         filterByDay(day.epochDay)
                     }
-                    return result.page()
+                    val page = result.page()
+                    return if (pageSelecting) page.copy(incidentSelecting = true) else page
                 }
             }
             if (history.rows.isNotEmpty()) {
-                if (selecting) {
+                if (pageSelecting) {
                     val visible = if (filteredDay == null) history.rows else history.rows.filter { it.epochDay == filteredDay }
                     val count = visible.count { it.key in selection }
                     text("selected.count", context.resources.getQuantityString(R.plurals.incidents_selected, count, count))
@@ -169,17 +185,18 @@ internal class NativeIncidentsScreen(
                         val key = row.key
                         val label = row.liveEnd?.takeIf { it.ongoing }?.labelAt(elapsed) ?: row.timeLabel
                         interactive(NativeItem("row.$key", label, row.processLabel, "toggle",
-                            checked = if (selecting) key in selection else row.incident.acknowledged)) { command ->
+                            enabled = ready || !pageSelecting,
+                            checked = if (pageSelecting) key in selection else row.incident.acknowledged)) { command ->
                             val current = visibleOccurrence(row) ?: return@interactive
                             when (command) {
-                                "context.open" -> menuTarget = current
+                                "context.open" -> if (!selecting) menuTarget = current
                                 "", "true", "false" -> if (controller.state.canMutate) {
                                     if (selecting) {
                                         selection.toggle(current)
                                         selection.reconcile(controller.state.history.rows, dayFilter)
                                     }
                                     else controller.toggleAcknowledged(current.incident)
-                                } else openedRow = key
+                                } else if (!selecting) openedRow = key
                                 else -> Unit
                             }
                         }
@@ -226,7 +243,7 @@ internal class NativeIncidentsScreen(
                 NativeItem("context.delete", context.getString(R.string.delete_recording), enabled = state.canMutate),
             ), dismissId = "context.dismiss")
         }
-        return page.copy(anchoredMenu = publishedMenu)
+        return page.copy(anchoredMenu = publishedMenu, incidentSelecting = pageSelecting)
     }
 
     private fun visibleOccurrence(target: IncidentPresentation): IncidentPresentation? {
@@ -298,7 +315,7 @@ internal class NativeIncidentsScreen(
 
     override fun stop() {
         if (!active) return
-        viewport.stop(host)
+        viewport.stop(host, host.isCurrentRoute)
         closeMenu()
         active = false
         form = null
@@ -307,7 +324,7 @@ internal class NativeIncidentsScreen(
     override fun close() { stop(); scope.cancel() }
 }
 
-internal fun NativeFormEntries.incidentDeleteConfirmation(
+internal fun NativeFormEntries<NativeItem, NativePage>.incidentDeleteConfirmation(
     context: Context,
     count: Int,
     clearAll: Boolean,

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.reverbTypography
+
 import android.app.Application
 import android.graphics.Paint
 import android.text.Selection
@@ -105,10 +107,72 @@ class ReverbTextStyleTest {
     }
 
     @Test
+    fun retainedHomeReadoutRestoresLineOrPixelMaximumWithoutOverwritingNewOwner() {
+        ReverbAndroidRuntime.ensureLoaded()
+        val app = RuntimeEnvironment.getApplication()
+        val initial = android.content.res.Configuration(app.resources.configuration).apply { fontScale = 1f }
+        val context = app.createConfigurationContext(initial)
+        val view = TextView(context).apply { text = "00:42" }
+        val port = reverbTypography
+
+        fun measuredHeight(): Int {
+            view.measure(android.view.View.MeasureSpec.makeMeasureSpec(600, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED))
+            return view.measuredHeight
+        }
+
+        view.maxLines = 4
+        port.bindKind(view, "text")
+        val ordinaryOneLine = measuredHeight()
+        view.text = "00:42\n00:43"
+        port.bindKind(view, "text")
+        val ordinaryTwoLines = measuredHeight()
+        assertTrue(ordinaryTwoLines > ordinaryOneLine)
+        port.bindRole(view, 15)
+        port.bindRole(view, 15)
+        assertEquals(1, view.maxLines)
+        val capped = measuredHeight()
+        assertTrue(capped > 0)
+        assertTrue(capped < ordinaryTwoLines)
+        port.bindKind(view, "text")
+        assertEquals(4, view.maxLines)
+        assertEquals(-1, view.maxHeight)
+        assertEquals(ordinaryTwoLines, measuredHeight())
+
+        view.text = "00:42"
+        view.maxHeight = 73
+        port.bindRole(view, 16)
+        assertEquals(1, view.maxLines)
+        val originalSize = view.textSize
+        val resources = context.resources
+        try {
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(android.content.res.Configuration(initial).apply { fontScale = 1.5f },
+                resources.displayMetrics)
+            port.bindRole(view, 16)
+            assertTrue(view.textSize > originalSize)
+            assertEquals(1, view.maxLines)
+            port.bindRole(view, 15)
+            port.bindKind(view, "text")
+            assertEquals(-1, view.maxLines)
+            assertEquals(73, view.maxHeight)
+
+            port.bindRole(view, 15)
+            view.maxLines = 3
+            port.bindKind(view, "text")
+            assertEquals(3, view.maxLines)
+            assertEquals(-1, view.maxHeight)
+        } finally {
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(initial, resources.displayMetrics)
+        }
+    }
+
+    @Test
     fun oversizedUnknownKindRetainsCanonicalSpanButNotTheString() {
         ReverbAndroidRuntime.ensureLoaded()
         val app = RuntimeEnvironment.getApplication()
-        val port = ReverbAndroidTypography.port()
+        val port = reverbTypography
         val view = TextView(app)
         view.text = "body"
         port.bindKind(view, "unknown")
@@ -156,19 +220,19 @@ class ReverbTextStyleTest {
         assertNull(b.getTag(binding))
         val switches = SwitchBinding(R.string.switch_role, R.string.state_on, R.string.state_off)
         val missingTypography = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(null, switches, clearanceDialResources, reverbButtonPresentation)
+            ReverbWindowBindings(null, switches, clearanceDialResources, reverbButtonPresentation, R.id.native_settings_selectors)
         }
         assertTrue(missingTypography.message.orEmpty().contains("configured typography port is required"))
         val missingSwitch = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(first, null, clearanceDialResources, reverbButtonPresentation)
+            ReverbWindowBindings(first, null, clearanceDialResources, reverbButtonPresentation, R.id.native_settings_selectors)
         }
         assertTrue(missingSwitch.message.orEmpty().contains("configured switch binding is required"))
         val missingClearance = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(first, switches, null, reverbButtonPresentation)
+            ReverbWindowBindings(first, switches, null, reverbButtonPresentation, R.id.native_settings_selectors)
         }
         assertTrue(missingClearance.message.orEmpty().contains("Configured clearance resources are required"))
         val missingButtons = assertThrows(NullPointerException::class.java) {
-            ReverbWindowBindings(first, switches, clearanceDialResources, null)
+            ReverbWindowBindings(first, switches, clearanceDialResources, null, R.id.native_settings_selectors)
         }
         assertTrue(missingButtons.message.orEmpty().contains("A configured button presentation is required"))
         val frame = FrameLayout(context)
@@ -182,7 +246,7 @@ class ReverbTextStyleTest {
     @Test
     fun warmAliasAndRealTimestampRefreshRepairOnlyOwnedSpan() {
         ReverbAndroidRuntime.ensureLoaded()
-        val port = ReverbAndroidTypography.port()
+        val port = reverbTypography
         val context = RuntimeEnvironment.getApplication()
         val editor = EditText(context)
         editor.setText("abcd", TextView.BufferType.EDITABLE)
@@ -209,12 +273,12 @@ class ReverbTextStyleTest {
         port.bindKind(readout, "library-player-time")
         val same = span(readout)
         readout.text = "2:34:56"
-        ReverbAndroidTypography.port().refreshPlayerTimestamp(readout)
+        reverbTypography.refreshPlayerTimestamp(readout)
         assertSame(same, span(readout))
         assertEquals(readout.text.length, (readout.text as Spannable).getSpanEnd(same))
         port.bindKind(readout, "text")
         readout.text = "Other"
-        ReverbAndroidTypography.port().refreshPlayerTimestamp(readout)
+        reverbTypography.refreshPlayerTimestamp(readout)
         assertEquals("Other", readout.text.toString())
         val plain = readout.text as? Spanned
         assertEquals(0, plain?.let { it.getSpans(0, it.length, LineHeightSpan::class.java).size } ?: 0)

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionAnchor
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionDisplayClock
 import org.junit.Assert.*
 import org.junit.Test
 import java.math.BigInteger
@@ -248,5 +250,30 @@ class RecordingPlaybackClockTest {
         clock.setDisplayActive(true, 1_650L)
         assertEquals(850, clock.positionAt(1_650L))
         assertTrue(clock.isAdvancingAt(1_650L))
+    }
+
+    @Test fun equalButDistinctOwnerCannotRestartAnOlderEpochAcrossMissingAnchor() {
+        val clock = PlaybackPositionDisplayClock()
+        val revision = "recording:7"
+        val equalRevision = String(revision.toCharArray())
+        val transport = "player:3"
+        val equalTransport = String(transport.toCharArray())
+        assertNotSame(revision, equalRevision)
+        assertNotSame(transport, equalTransport)
+        clock.bind(revision, false, sample(epoch = 8L, identity = transport))
+        clock.bind(revision, false, null)
+
+        val stale = sample(position = 91, at = 3_000L, epoch = 2L, identity = equalTransport)
+        clock.bind(equalRevision, false, stale)
+        assertNull(clock.anchor)
+
+        // Changing just the transport admits the same old epoch/time; changing just
+        // the revision then admits an even earlier epoch for that same transport.
+        val replacement = stale.copy(transportIdentity = "player:4")
+        clock.bind(equalRevision, false, replacement)
+        assertSame(replacement, clock.anchor)
+        val nextRevision = replacement.copy(epoch = 1L)
+        clock.bind("recording:8", false, nextRevision)
+        assertSame(nextRevision, clock.anchor)
     }
 }

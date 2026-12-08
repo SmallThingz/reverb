@@ -178,4 +178,44 @@ class NativeLibraryInfoLeaseTest {
             }
         }
     }
+
+    @Test fun queuedLocationSurvivesEquivalentCopyButNotRetirementAndReturnToTheSameRevision() = Fixture().use { f ->
+        f.screen.open()
+        val owner = requireNotNull(f.screen.library.page().libraryInfo)
+        val anchor = f.screen.location
+        f.startLookup()
+        val original = f.requests.single()
+        val copy = original.copy(durationMillis = original.durationMillis + 1)
+        f.finish("equivalent revision")
+        // Resolver has returned, UI delivery is still queued. Duration is not a location input.
+        owner.bind(copy)
+        owner.mount(anchor)
+        f.screen.library.idle()
+        assertEquals("equivalent revision", owner.location)
+        assertTrue(f.io.pending.isEmpty())
+
+        val changed = copy.copy(codecSummary = copy.codecSummary + " (new)")
+        owner.bind(changed)
+        assertEquals(f.loading, owner.location)
+        owner.mount(anchor)
+        f.startLookup()
+        assertSame(changed, f.requests.last())
+        f.finish("retired result")
+        // Same attached View and even the same row object at delivery, but not the same admission.
+        f.screen.detachLocation()
+        owner.bind(copy)
+        owner.bind(changed)
+        f.screen.attachLocation()
+        owner.mount(anchor)
+        f.screen.library.idle()
+        assertEquals(f.loading, owner.location)
+        assertEquals(1, f.io.pending.size)
+        f.startLookup()
+        assertSame(changed, f.requests.last())
+        f.finish("new admission")
+        f.screen.library.idle()
+        assertEquals("new admission", owner.location)
+        assertEquals(3, f.requests.size)
+        assertTrue(f.io.pending.isEmpty())
+    }
 }

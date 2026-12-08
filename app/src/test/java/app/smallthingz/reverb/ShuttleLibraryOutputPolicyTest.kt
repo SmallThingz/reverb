@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import android.app.Application
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -147,7 +148,7 @@ class ShuttleLibraryOutputPolicyTest {
             repeat(rate) { frame -> putShort(((frame % 200 - 100) * 120).toShort()) }
         }.array()
         val wav = File(root, "library-output.wav").apply {
-            writeBytes(buildWavHeaderBytes(rate, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+            writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(rate, 1, pcm.size.toLong()) + pcm)
         }
         val identity = resolveFileIdentity(wav)
         check(identity.isNotBlank())

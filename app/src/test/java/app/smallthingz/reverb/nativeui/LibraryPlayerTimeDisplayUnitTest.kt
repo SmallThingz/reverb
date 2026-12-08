@@ -6,7 +6,7 @@ import androidx.core.view.ViewCompat
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
 import app.smallthingz.reverb.NativeLibraryRange
-import app.smallthingz.reverb.bindTimeReadout
+import app.smallthingz.nativecomponents.reverb.bindTimeReadout
 import app.smallthingz.reverb.R
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeText
 import app.smallthingz.nativecomponents.reverb.PlayerTime.nativeLibraryPlayerTimeUnit
@@ -174,4 +174,85 @@ class LibraryPlayerTimeDisplayUnitTest : InlineLibraryPlaybackFixture() {
             }
         }
     }
+
+    @Test fun foreignAttachedPlaneWithMatchingTagsCannotStealTrimReadouts() {
+        val range = openLongRecording()
+        val (position, duration) = mountReadouts(range)
+        action("trim")
+        InlineRecordingPreviewShadow.preparations.single().ready(Int.MAX_VALUE)
+        range.interval(10_000, 45_000)
+        fun current(start: String, end: String) {
+            assertLabel(position, start, R.string.trim_start_accessibility, start)
+            assertLabel(duration, end, R.string.trim_end_accessibility, end)
+        }
+        current("0:10.0", "0:45.0")
+        val correctHost = position.parent as FrameLayout
+        val foreignRoot = FrameLayout(activity)
+        (correctHost.parent as FrameLayout).addView(foreignRoot)
+        try {
+            val foreignHost = FrameLayout(activity).also { foreignRoot.addView(it) }
+            fun decoy(original: TextView) = TextView(activity).also {
+                it.tag = original.tag
+                it.text = "foreign"
+                it.contentDescription = "foreign name"
+                ViewCompat.setStateDescription(it, "foreign state")
+                foreignHost.addView(it)
+            }
+            val decoys = listOf(decoy(position), decoy(duration))
+            fun unchanged() = decoys.forEach {
+                assertTrue(it.isAttachedToWindow)
+                assertEquals("foreign", it.text.toString())
+                assertEquals("foreign name", it.contentDescription.toString())
+                assertEquals("foreign state", ViewCompat.getStateDescription(it).toString())
+            }
+            assertTrue(range.view.isAttachedToWindow && correctHost.isAttachedToWindow)
+            assertSame((range.view.parent as FrameLayout).parent, correctHost.parent)
+            assertNotSame(correctHost.parent, foreignHost.parent)
+            unchanged()
+            assertNull(bindTimeReadout(range.id, foreignHost))
+            current("0:10.0", "0:45.0")
+            unchanged()
+            range.interval(12_300, 41_700)
+            current("0:12.3", "0:41.7")
+            unchanged()
+        } finally {
+            (correctHost.parent as FrameLayout).removeView(foreignRoot)
+        }
+    }
+
+    @Test fun retagInsideTrimTextCallbackKeepsNewOwnersAccessibility() {
+        val range = openLongRecording()
+        val (position, duration) = mountReadouts(range)
+        action("trim")
+        InlineRecordingPreviewShadow.preparations.single().ready(Int.MAX_VALUE)
+        range.interval(10_000, 45_000)
+        assertLabel(position, "0:10.0", R.string.trim_start_accessibility, "0:10.0")
+        assertLabel(duration, "0:45.0", R.string.trim_end_accessibility, "0:45.0")
+        assertTrue(position.isAttachedToWindow && duration.isAttachedToWindow)
+        var callbacks = 0
+        val watcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                position.removeTextChangedListener(this)
+                callbacks++
+                assertEquals("0:12.3", s.toString())
+                position.tag = "unrelated.role"
+                position.contentDescription = "external name"
+                ViewCompat.setStateDescription(position, "external state")
+            }
+        }
+        position.addTextChangedListener(watcher)
+        try {
+            range.interval(12_300, 41_700)
+            assertEquals(1, callbacks)
+            assertEquals("unrelated.role", position.tag)
+            assertEquals("external name", position.contentDescription.toString())
+            assertEquals("external state", ViewCompat.getStateDescription(position).toString())
+            assertLabel(duration, "0:41.7", R.string.trim_end_accessibility, "0:41.7")
+        } finally {
+            position.removeTextChangedListener(watcher)
+        }
+    }
+
 }

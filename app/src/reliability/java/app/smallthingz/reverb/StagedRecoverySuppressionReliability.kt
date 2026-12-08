@@ -142,7 +142,7 @@ private fun writeRecoverySuppressionFixture(
         stagingDisplayName = stagingName,
     )
     val pcm = ByteArray(3_200) { (it * 13 + index * 31 + 9).toByte() }
-    val bytes = buildWavHeaderBytes(16_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+    val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(16_000, 1, pcm.size.toLong()) + pcm
     val descriptor = requireNotNull(context.contentResolver.openFileDescriptor(uri, "w"))
     val stream = try {
         ParcelFileDescriptor.AutoCloseOutputStream(descriptor)

@@ -22,6 +22,7 @@ allprojects {
                 def referenceReliability = maybeCreate('reliability')
                 referenceReliability.java.srcDir 'src/reference/java'
                 referenceReliability.kotlin.srcDir 'src/reference/java'
+                referenceReliability.kotlin.srcDir 'src/reference/host-support/kotlin'
                 // Keep historical renderer bytes for source provenance; compile the generated compatibility view.
                 referenceReliability.java.exclude '**/SettingsScreenRenderer.kt'
                 referenceReliability.kotlin.exclude '**/SettingsScreenRenderer.kt'
@@ -114,6 +115,7 @@ allprojects {
                 // Historical paths are kept in the manifests. Read the same compiled reference
                 // bytes after their source-set moves, with the original hashes and inverse checks.
                 def historicalSourcePaths = [
+                    'src/main/java/app/smallthingz/reverb/ProgressiveWaveform.kt': 'src/reference/java/app/smallthingz/reverb/release/ProgressiveWaveform.kt',
                     'src/main/java/app/smallthingz/reverb/AudioBlobView.kt': 'src/reliability/java/app/smallthingz/reverb/AudioBlobView.kt',
                     'src/main/java/app/smallthingz/reverb/RangeDurationWheelView.kt': 'src/reliability/java/app/smallthingz/reverb/RangeDurationWheelView.kt',
                     'src/main/java/app/smallthingz/reverb/RecordingCard.kt': 'src/reliability/java/app/smallthingz/reverb/RecordingCard.kt',

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerViewport
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -73,7 +76,7 @@ class NativeActivityOnboardingBackDispatchTest {
                     dispatcher.dispatchOnBackStarted(event(0f, right))
                     dispatcher.dispatchOnBackProgressed(event(.6f, right))
                     assertEquals(-viewport.width * .6f, source.translationX, .001f)
-                    val host = viewport.parent as NativeOnboardingPagerHost
+                    val host = viewport.parent as NativeOnboardingPagerHost<*, *>
                     val parent = host.parent as ViewGroup
                     val index = parent.indexOfChild(host)
                     val params = host.layoutParams

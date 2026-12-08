@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
 import android.app.Dialog
 import android.content.*
 import android.content.res.Configuration

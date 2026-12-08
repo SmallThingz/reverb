@@ -42,7 +42,7 @@ internal fun alignedShuttleStartFrame(
     val sourceSpan = (grainFrames - 1).toDouble()
     val outputSpan = (outputFrames - 1).toDouble()
     val coarseStride = (sampleRate / 12_000.0).roundToInt()
-    val candidate = ShuttlePcmNative.coarsePhase(window, previousTail, channelCount, signedRate < 0f,
+    val candidate = ShuttlePcmBinding.worker.coarsePhase(window, previousTail, channelCount, signedRate < 0f,
         nominalStart, first, last, grainFrames, outputFrames, overlap, coarseStride)
     val best = if (candidate >= 0) candidate else coarseManaged(window, previousTail, channelCount, signedRate,
         nominalStart, first, last, grainFrames, sourceSpan, outputSpan, overlap, coarseStride)
@@ -50,7 +50,7 @@ internal fun alignedShuttleStartFrame(
     // A single full candidate check shares the same per-frame kernel across stereo channels.
     // Near-unity correlation makes this a conservative phase repair; transient-heavy overlaps
     // retain their original source position instead of risking shifted or repeated attacks.
-    val nativeSamples = ShuttlePcmNative.filter(window, best, grainFrames, channelCount, signedRate < 0f,
+    val nativeSamples = ShuttlePcmBinding.worker.filter(window, best, grainFrames, channelCount, signedRate < 0f,
         outputFrames, overlap, sourceSpan / outputSpan)
     val converter = if (nativeSamples != null) null else
         PcmRateConverter(grainFrames, sourceSpan / outputSpan, PcmFrameSamples { frame, channel ->

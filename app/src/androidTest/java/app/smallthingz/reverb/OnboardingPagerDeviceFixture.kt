@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerViewport
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock

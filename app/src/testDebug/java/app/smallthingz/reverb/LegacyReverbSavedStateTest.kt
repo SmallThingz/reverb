@@ -1,13 +1,19 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SettingsDirectoryPickerState
+import app.smallthingz.nativecomponents.reverb.Released012SavedUiKeys
+import app.smallthingz.nativecomponents.reverb.decodeReleased012SavedUi
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySavedScrollPosition
+import app.smallthingz.nativecomponents.reverb.NativeLibraryScrollRestoration
+import app.smallthingz.nativecomponents.reverb.NativeMainSavedNavigation
+import app.smallthingz.nativecomponents.reverb.NativeMainScreenSavedState
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingViewportSavedState
+import app.smallthingz.nativecomponents.reverb.SettingsListSavedPosition
+import org.smallthingz.ui.NativeListSavedPosition
 import android.app.Application
 import android.os.Parcel
 import androidx.compose.runtime.ParcelableSnapshotMutableIntState
 import androidx.compose.runtime.ParcelableSnapshotMutableState
-import app.smallthingz.reverb.nativeui.NativeLibrarySavedScrollPosition
-import app.smallthingz.reverb.nativeui.NativeLibraryScrollRestoration
-import app.smallthingz.reverb.nativeui.NativeListSavedPosition
-import app.smallthingz.reverb.nativeui.SettingsListSavedPosition
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
@@ -29,7 +35,7 @@ class LegacyReverbSavedStateTest {
     private val directoryKey = "f3cb8ed6-7dd1-47d8-ab62-3f0bd8ee4a82"
 
     private fun decode(vararg groups: Pair<String, Any?>) =
-        decodeReleased012SavedUi(mapOf(*groups)::get, null, false, null, false)
+        decodeReleased012SavedUi(ReverbReleasedUiValues, mapOf(*groups)::get, null, false, null, false)
 
     @Test fun releasedStateWrappersRestoreAllFiveFieldsWithoutNormalizingPanels() {
         val result = decode(Released012SavedUiKeys.MAIN to mainValues)
@@ -45,7 +51,7 @@ class LegacyReverbSavedStateTest {
             Released012SavedUiKeys.MAIN to listOf(true, 1, true, false, true),
         )
         val reads = ArrayList<String>()
-        val result = decodeReleased012SavedUi({ reads += it; input[it] }, null, false, null, false)
+        val result = decodeReleased012SavedUi(ReverbReleasedUiValues, { reads += it; input[it] }, null, false, null, false)
         assertFalse(reads.contains("unknown"))
         assertNull(result.main)
         assertEquals(5, result.rejections.size)
@@ -69,6 +75,7 @@ class LegacyReverbSavedStateTest {
         val main = NativeMainScreenSavedState(NativeMainSavedNavigation(showLibrary = true))
         val viewport = NativeOnboardingViewportSavedState(2, .25f, listOf(10, 20, 30))
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             read = { error("Native formats must not read legacy fields") },
             nativeMain = main, nativeMainPresent = true,
             nativeDirectoryResultKey = "native-key", nativeDirectoryKeyPresent = true,
@@ -85,6 +92,7 @@ class LegacyReverbSavedStateTest {
     @Test fun differentNativeDirectoryIdentityCannotAdoptOldOutstandingRequest() {
         val original = listOf(listOf(2, 5), directoryValues, null, null, directoryKey)
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.SETTINGS to original)::get,
             null, false, "native-key", true,
         )
@@ -180,6 +188,7 @@ class LegacyReverbSavedStateTest {
     @Test fun nativeOnboardingDraftDoesNotPreventIndependentLegacyViewportRestore() {
         val values = listOf(listOf(1, 0f, 3)) + List(6) { mutableStateOf(false) }
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.ONBOARDING to values)::get,
             null, false, null, false, nativeOnboardingDraftPresent = true,
         )
@@ -219,6 +228,7 @@ class LegacyReverbSavedStateTest {
         val uuid = UUID.fromString(directoryKey)
         val reads = ArrayList<UUID>()
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.ABOUT_ID to listOf(uuid))::get,
             null, false, null, false,
             readAboutScroll = { reads += it; listOf(157) },
@@ -234,6 +244,7 @@ class LegacyReverbSavedStateTest {
 
     @Test fun aboutNeverInfersUuidStringOrMissingScrollAsCurrentDialogState() {
         val stringResult = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.ABOUT_ID to listOf(directoryKey))::get,
             null, false, null, false, readAboutScroll = { error("String is not the released UUID saver") },
         )
@@ -242,6 +253,7 @@ class LegacyReverbSavedStateTest {
         assertTrue(stringResult.remainingGroups.isEmpty())
 
         val absentScroll = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.ABOUT_ID to listOf(UUID.fromString(directoryKey)))::get,
             null, false, null, false, readAboutScroll = { null },
         )
@@ -253,6 +265,7 @@ class LegacyReverbSavedStateTest {
 
     @Test fun wrongAboutScrollPayloadRetainsItsIdentityAndLinkedGroup() {
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             mapOf(Released012SavedUiKeys.ABOUT_ID to listOf(UUID.fromString(directoryKey)))::get,
             null, false, null, false, readAboutScroll = { listOf(mutableIntStateOf(157)) },
         )
@@ -265,6 +278,7 @@ class LegacyReverbSavedStateTest {
     @Test fun nativeMainPrecedenceAlsoPreventsLinkedDialogRegistryConsumption() {
         val native = NativeMainScreenSavedState(aboutScrollPosition = 37, selectedBufferCode = 0)
         val result = decodeReleased012SavedUi(
+            ReverbReleasedUiValues,
             { null }, native, true, null, false,
             readAboutScroll = { error("Existing native Main owns About restoration") },
         )
@@ -301,7 +315,7 @@ class LegacyReverbSavedStateTest {
             "-jqtks9iin00k" to listOf(29),
         )
         val reads = ArrayList<String>()
-        val absent = decodeReleased012SavedUi({ reads += it; input[it] }, null, false, null, false)
+        val absent = decodeReleased012SavedUi(ReverbReleasedUiValues, { reads += it; input[it] }, null, false, null, false)
         assertNull(absent.main)
         assertFalse(reads.any { it in input })
         val zero = decode(Released012SavedUiKeys.LIBRARY_EMPTY to listOf(0))

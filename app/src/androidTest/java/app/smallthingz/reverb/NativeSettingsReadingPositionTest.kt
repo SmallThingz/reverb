@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
@@ -52,7 +54,7 @@ class NativeSettingsReadingPositionTest {
                 val original = Configuration(activity.resources.configuration)
                 val offset = 23 // The release saver records physical pixels.
                 fun root() = activity.window.decorView
-                fun owners() = field<Map<String, NativeScreen>>(activity, "owners")
+                fun owners() = field<Map<String, NativeScreen<NativePage>>>(activity, "owners")
                 fun screen() = owners().getValue("settings") as NativeSettingsScreen
                 fun owner() = field<NativeSettingsOwner>(screen(), "owner")
                 fun gear() {
@@ -100,7 +102,8 @@ class NativeSettingsReadingPositionTest {
                         assertNull(owners()["settings"])
                         assertTrue(requireNotNull(originalOwner.scope.coroutineContext[Job]).isCancelled)
                         val saved = requireNotNull(field<Bundle>(activity, "pendingState").getBundle("settings"))
-                        assertEquals(setOf("settings_position"), saved.keySet())
+                        assertEquals(setOf("settings_position", "settings_position_subject"), saved.keySet())
+                        assertEquals("retention", saved.getString("settings_position_subject"))
                         assertArrayEquals(position, saved.getIntArray("settings_position"))
                     }
                     if (reconfigure) {

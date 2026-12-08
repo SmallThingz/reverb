@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
 import android.content.Context
 import android.content.res.Configuration
 import java.util.Locale
@@ -21,7 +23,7 @@ class NativeIncidentTranslationTest {
     @Test fun selectedConfirmationUsesIncidentCountAndFrenchActions() {
         val context = frenchContext()
         for (count in listOf(1, 2)) {
-            val form = NativeFormEntries("")
+            val form = NativeFormEntries("", NativePage)
             form.incidentDeleteConfirmation(context, count, false, true, {}, {})
             val sheet = requireNotNull(form.page().sheet)
             val actions = sheet.actions.associateBy { it.id }
@@ -34,7 +36,7 @@ class NativeIncidentTranslationTest {
 
     @Test fun clearAllKeepsItsOwnPrompt() {
         val context = frenchContext()
-        val form = NativeFormEntries("")
+        val form = NativeFormEntries("", NativePage)
         form.incidentDeleteConfirmation(context, 2, true, false, {}, {})
         val sheet = requireNotNull(form.page().sheet)
         assertEquals(context.getString(R.string.incidents_clear_all_detail), sheet.message)

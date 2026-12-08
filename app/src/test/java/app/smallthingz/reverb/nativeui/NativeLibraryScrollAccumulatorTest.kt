@@ -5,7 +5,7 @@ import android.app.Application
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
-import app.smallthingz.reverb.NativeCatalogScrollView
+import app.smallthingz.nativecomponents.reverb.NativeCatalogScrollView
 import app.smallthingz.reverb.NativeMotionEvents
 import org.junit.Assert.*
 import org.junit.Test

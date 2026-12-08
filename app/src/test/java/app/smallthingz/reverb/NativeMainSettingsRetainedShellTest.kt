@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.app.Application
@@ -69,7 +72,7 @@ class NativeMainSettingsRetainedShellTest {
         try {
             controller.visible().windowFocusChanged(true)
             val routes = field<NativeRouteStack>(activity, "routes")
-            val owners = field<Map<String, NativeScreen>>(activity, "owners")
+            val owners = field<Map<String, NativeScreen<NativePage>>>(activity, "owners")
             val screen = owners.getValue("settings") as NativeSettingsScreen
             val owner = field<NativeSettingsOwner>(screen, "owner")
             val activation = owner.state.activation
@@ -128,7 +131,7 @@ class NativeMainSettingsRetainedShellTest {
         val activity = controller.get()
         var destroyed = false
         try {
-            val owners = field<Map<String, NativeScreen>>(activity, "owners")
+            val owners = field<Map<String, NativeScreen<NativePage>>>(activity, "owners")
             val routes = field<NativeRouteStack>(activity, "routes")
             val renderer = field<NativeReverbWindow>(activity, "renderer")
             val motion = field<NativeScreenMotion>(activity, "motion")

@@ -1,5 +1,14 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.deliverTerminalResult
+import app.smallthingz.nativecomponents.reverb.deliverVisibleTerminalOrFallback
+import app.smallthingz.nativecomponents.reverb.SaveUiCallbackGate
+import app.smallthingz.reverb.CaptureSaveStatus.Saved
+import app.smallthingz.nativecomponents.reverb.NativeHomeReadouts
+
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingThrowable
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
 
@@ -89,21 +98,43 @@ internal fun captureResolvedBufferState(
     )
 }
 
+internal class CaptureBufferReadoutItems(val primary: NativeItem, val secondary: NativeItem?)
+
+internal object ReverbBufferReadoutRows : NativeHomeReadouts.Rows<RetentionMode, CaptureBufferReadoutItems> {
+    override fun render(mode: RetentionMode?, disabled: Boolean, seconds: Float, bytes: Long,
+                        disabledLabel: String): CaptureBufferReadoutItems =
+        withCaptureBufferReadout(mode, disabled, seconds, bytes, disabledLabel) { primary, secondary ->
+            CaptureBufferReadoutItems(
+                NativeItem("home.primary", primary, kind = "text"),
+                secondary?.let { NativeItem("home.secondary", it, kind = "text") },
+            )
+        }
+}
+
 internal fun captureBufferReadout(
     retentionMode: RetentionMode?,
     disabled: Boolean,
     seconds: Float,
     bytes: Long,
     disabledLabel: String,
-): CaptureBufferReadout {
-    if (disabled) return CaptureBufferReadout(disabledLabel, null)
-    if (retentionMode == null) return CaptureBufferReadout("—", null)
+): CaptureBufferReadout = withCaptureBufferReadout(retentionMode, disabled, seconds, bytes, disabledLabel, ::CaptureBufferReadout)
+
+private inline fun <T> withCaptureBufferReadout(
+    retentionMode: RetentionMode?,
+    disabled: Boolean,
+    seconds: Float,
+    bytes: Long,
+    disabledLabel: String,
+    output: (String, String?) -> T,
+): T {
+    if (disabled) return output(disabledLabel, null)
+    if (retentionMode == null) return output("—", null)
     val time = formatShortTimer(seconds.coerceAtLeast(0f))
     val size = formatShortFileSize(bytes.coerceAtLeast(0L))
     return if (retentionMode == RetentionMode.TIME) {
-        CaptureBufferReadout(time, size)
+        output(time, size)
     } else {
-        CaptureBufferReadout(size, time)
+        output(size, time)
     }
 }
 
@@ -196,121 +227,8 @@ internal fun buildCustomExportRange(
     }
 }
 
-internal inline fun <T> deliverTerminalResult(
-    deliver: () -> T,
-    finish: () -> Unit,
-): T {
-    var deliveryFailure: Throwable? = null
-    try {
-        return deliver()
-    } catch (error: Throwable) {
-        deliveryFailure = error
-        throw error
-    } finally {
-        try {
-            finish()
-        } catch (cleanupError: Throwable) {
-            val primary = deliveryFailure
-            if (primary == null) {
-                throw cleanupError
-            }
-            if (cleanupError !== primary) primary.addSuppressed(cleanupError)
-        }
-    }
-}
-
-internal inline fun deliverVisibleTerminalOrFallback(
-    deliverVisible: () -> Boolean,
-    fallback: () -> Unit,
-) {
-    var deliveryFailure: Throwable? = null
-    val delivered = try {
-        deliverVisible()
-    } catch (error: Throwable) {
-        deliveryFailure = error
-        false
-    }
-    if (!delivered) {
-        try {
-            fallback()
-        } catch (fallbackError: Throwable) {
-            val primary = deliveryFailure
-            if (primary == null) throw fallbackError
-            if (fallbackError !== primary) primary.addSuppressed(fallbackError)
-        }
-    }
-    deliveryFailure?.let { throw it }
-}
-
-internal class SaveUiCallbackGate(
-    setSaving: (Boolean) -> Unit,
-    onStatus: (CaptureSaveStatus?) -> Unit,
-    onError: (String) -> Unit,
-    onSaved: () -> Unit,
-    canDisplay: () -> Boolean = { true },
-    onHiddenSaved: ((RecordingEntity) -> Unit)? = null,
-) {
-    private var canDisplayCallback: (() -> Boolean)? = canDisplay
-    private var hiddenSavedCallback: ((RecordingEntity) -> Unit)? = onHiddenSaved
-    private var setSavingCallback: ((Boolean) -> Unit)? = setSaving
-    private var statusCallback: ((CaptureSaveStatus?) -> Unit)? = onStatus
-    private var errorCallback: ((String) -> Unit)? = onError
-    private var savedCallback: (() -> Unit)? = onSaved
-    var attached: Boolean = true
-        private set
-
-    fun detach() {
-        attached = false
-        canDisplayCallback = null
-        hiddenSavedCallback = null
-        setSavingCallback = null
-        statusCallback = null
-        errorCallback = null
-        savedCallback = null
-    }
-
-    fun queued() {
-        if (!attached) return
-        try {
-            setSavingCallback?.invoke(false)
-            statusCallback?.invoke(null)
-            savedCallback?.invoke()
-        } finally {
-            detach()
-        }
-    }
-
-    fun saved(recording: RecordingEntity): Boolean {
-        if (!attached) return false
-        val visible = canDisplayCallback?.invoke() == true
-        statusCallback?.invoke(if (visible) CaptureSaveStatus.Saved(recording) else null)
-        setSavingCallback?.invoke(false)
-        savedCallback?.invoke()
-        if (visible) return true
-        val deliverHidden = hiddenSavedCallback ?: return false
-        deliverHidden(recording)
-        return true
-    }
-
-    fun failed(message: String): Boolean {
-        if (!attached) return false
-        val visible = canDisplayCallback?.invoke() == true
-        setSavingCallback?.invoke(false)
-        statusCallback?.invoke(null)
-        if (visible) errorCallback?.invoke(message)
-        return visible
-    }
-
-    fun cancelled(): Boolean {
-        if (!attached) return false
-        setSavingCallback?.invoke(false)
-        statusCallback?.invoke(null)
-        return true
-    }
-}
-
 internal class SaveResultReceiver(
-    private val uiCallbacks: SaveUiCallbackGate,
+    private val uiCallbacks: SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>,
     private val fallback: ReverbService.AudioFileReceiver,
     private val defaultFailureMessage: () -> String,
     private val onCommitted: (RecordingEntity) -> Unit = {},
@@ -328,7 +246,7 @@ internal class SaveResultReceiver(
         onCommitted: (RecordingEntity) -> Unit = {},
         onTerminal: (SaveResultReceiver) -> Unit = {},
     ) : this(
-        uiCallbacks = SaveUiCallbackGate(
+        uiCallbacks = SaveUiCallbackGate<RecordingEntity, CaptureSaveStatus>(
             setSaving, onStatus, onError, onSaved, canDisplay,
             onHiddenSaved = context.applicationContext.let { appContext ->
                 { _ ->
@@ -338,6 +256,7 @@ internal class SaveResultReceiver(
                     )
                 }
             },
+            savedStatus = ::Saved,
         ),
         fallback = NotifyFileReceiver(context.applicationContext),
         defaultFailureMessage = context.applicationContext.let { appContext ->

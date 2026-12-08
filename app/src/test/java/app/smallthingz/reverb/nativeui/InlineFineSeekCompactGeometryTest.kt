@@ -6,7 +6,7 @@ import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import app.smallthingz.reverb.InlineLibraryPlaybackFixture
 import app.smallthingz.reverb.InlineRecordingPreviewShadow
-import app.smallthingz.reverb.NativeFineSeekPuck
+import app.smallthingz.nativecomponents.reverb.NativeFineSeekPuck
 import app.smallthingz.reverb.NativeFineSeekProbe
 import app.smallthingz.reverb.NativeReverbWindow
 import app.smallthingz.reverb.ReverbAndroidRuntime

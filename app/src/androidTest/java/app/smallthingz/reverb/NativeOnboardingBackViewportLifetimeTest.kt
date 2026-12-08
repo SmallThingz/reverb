@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBack
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackPhase
 import android.graphics.Rect
 import android.view.View
 import android.widget.ScrollView

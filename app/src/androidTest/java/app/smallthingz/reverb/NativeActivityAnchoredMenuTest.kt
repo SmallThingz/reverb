@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
+import app.smallthingz.nativecomponents.reverb.NativeWindowAnchoredMenu
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.content.Intent
 import android.os.SystemClock
@@ -25,8 +30,8 @@ class NativeActivityAnchoredMenuTest {
         val option = NativeItem("recording.choose", "Choose", "opaque result")
         var rowId = "first-recording.open"
         var enabled = true
-        var model: NativeAnchoredMenuModel? = null
-        val screen = object : NativeScreen {
+        var model: NativeAnchoredMenuModel<NativeItem>? = null
+        val screen = object : NativeScreen<NativePage> {
             override fun page() = NativePage("Library", listOf(
                 NativeItem(rowId, "Test recording", kind = "library-recording", enabled = enabled)),
                 anchoredMenu = model)
@@ -82,7 +87,7 @@ class NativeActivityAnchoredMenuTest {
             runOnDeviceMain {
                 renderer = field("renderer").get(activity) as NativeReverbWindow
                 @Suppress("UNCHECKED_CAST")
-                val owners = field("owners").get(activity) as MutableMap<String, NativeScreen>
+                val owners = field("owners").get(activity) as MutableMap<String, NativeScreen<NativePage>>
                 val previous = field("routes").get(activity) as NativeRouteStack
                 owners[previous.current]?.stop()
                 owners.put("library", screen)?.close()

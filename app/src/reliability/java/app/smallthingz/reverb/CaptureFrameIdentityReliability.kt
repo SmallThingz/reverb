@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent

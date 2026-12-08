@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.RecordingPlaybackOwnership
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
@@ -140,5 +141,32 @@ class RecordingPlaybackOwnershipTest {
         assertFalse(owner.current(old))
         assertFalse(owner.wantsPlayback)
         assertFalse(owner.active)
+    }
+
+    @Test fun failedGenerationSupplierLeavesTheCurrentSeekAndGestureIntact() {
+        val rejected = IllegalStateException("no replacement")
+        var fail = false
+        val owner = RecordingPlaybackOwnership {
+            if (fail) throw rejected
+            Long.MIN_VALUE
+        }
+        val generation = owner.replace()
+        val revision = owner.beginExternalCommand()
+        val queue = owner.seeks
+        assertEquals(Int.MAX_VALUE, queue.request(Int.MAX_VALUE, false))
+        assertNull(queue.request(Int.MIN_VALUE, true))
+        fail = true
+        try {
+            owner.replace()
+            org.junit.Assert.fail("Expected generation supplier to throw")
+        } catch (actual: IllegalStateException) {
+            org.junit.Assert.assertSame(rejected, actual)
+        }
+        assertTrue(owner.currentGesture(generation, revision))
+        assertTrue(owner.wantsPlayback && queue.pending && queue.resume)
+        assertEquals(Int.MIN_VALUE, queue.completed())
+        assertTrue(queue.pending)
+        assertNull(queue.completed())
+        assertFalse(queue.pending)
     }
 }

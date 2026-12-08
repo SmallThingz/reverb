@@ -58,4 +58,61 @@ class NativeSettingsTopBarWindowTest {
             assertEquals(before, listOf(button(R.string.undo), title(), button(R.string.done)).map(::visible))
         }
     }
+
+    @Test fun backPressCannotFinishAsUndoAfterThePinnedButtonRebinds() = withNativeDropdownDevice {
+        val rate = "choice.rate"
+        reveal(rate)
+        lateinit var back: Button
+        lateinit var original: String
+        lateinit var changed: String
+        var x = 0f
+        var y = 0f
+        var start = 0L
+        fun touch(action: Int) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (action == android.view.MotionEvent.ACTION_DOWN) start = now
+            val event = android.view.MotionEvent.obtain(start, now, action, x, y, 0)
+            try { assertTrue(surface.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        await("Back pinned after revealing the sample-rate row") {
+            val viewport = descendants(surface).filterIsInstance<ScrollView>().first()
+            val nav = surface.findViewWithTag<Button>("nav:back")
+            nav != null && nav.hasWindowFocus() && nav.isEnabled && nav.height > 0 &&
+                !surface.isLayoutRequested && nav.translationY == viewport.scrollY.toFloat()
+        }
+        runOnDeviceMain {
+            back = requireNotNull(surface.findViewWithTag("nav:back"))
+            val pos = IntArray(2).also(back::getLocationOnScreen)
+            val origin = IntArray(2).also(surface::getLocationOnScreen)
+            x = pos[0] - origin[0] + back.width / 2f
+            y = pos[1] - origin[1] + back.height / 2f
+            touch(android.view.MotionEvent.ACTION_DOWN)
+        }
+        await("Physical Back button received and retained DOWN") { back.isPressed }
+        runOnDeviceMain {
+            val model = requireNotNull(item(rate).dropdown)
+            original = model.keys[model.selected]
+            changed = model.keys.first { it != original }
+            screen.action(rate, changed)
+            invalidate()
+            assertSame("Discriminate logical owner change, not a detached button",
+                back, surface.findViewWithTag<Button>("undo"))
+            assertFalse(back.isPressed)
+            touch(android.view.MotionEvent.ACTION_UP)
+        }
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        runOnDeviceMain {
+            fun selected() = requireNotNull(item(rate).dropdown).let { it.keys[it.selected] }
+            assertEquals(changed, selected())
+            assertTrue(actions.isEmpty())
+            assertSame(back, surface.findViewWithTag<Button>("undo"))
+            touch(android.view.MotionEvent.ACTION_DOWN)
+            touch(android.view.MotionEvent.ACTION_UP)
+        }
+        await("Fresh touch dispatched exactly Undo and restored the clean rate") {
+            actions.map { it.first } == listOf("undo") &&
+                item(rate).dropdown?.let { it.keys[it.selected] } == original &&
+                surface.findViewWithTag<Button>("nav:back") != null
+        }
+    }
 }

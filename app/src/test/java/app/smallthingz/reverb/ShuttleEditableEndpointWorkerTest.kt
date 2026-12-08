@@ -64,7 +64,7 @@ class ShuttleEditableEndpointWorkerTest {
                     }
                 }.array()
                 val wav = File(root.toFile(), "$rate.wav").apply {
-                    writeBytes(buildWavHeaderBytes(rate, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                    writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(rate, 2, pcm.size.toLong()) + pcm)
                 }
                 val row = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
                     50L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))
@@ -212,7 +212,7 @@ class ShuttleEditableEndpointWorkerTest {
                 shuttleNowNanos = clock::get).also { controller = it }
             if (saved) {
                 val wav = File(root.toFile(), "saved.wav").apply {
-                    writeBytes(buildWavHeaderBytes(sampleRate, 2, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm)
+                    writeBytes(PcmSampleFormat.PCM_16.wavEncoding.header(sampleRate, 2, pcm.size.toLong()) + pcm)
                 }
                 val recording = RecordingEntity(wav.absolutePath, wav.name, "audio/wav", 1L,
                     400L, wav.length(), "PCM", RecordingStorageType.FILE, root.toString(), resolveFileIdentity(wav))

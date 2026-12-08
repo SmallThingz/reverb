@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurve
+
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBack
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
@@ -71,16 +76,28 @@ class NativeOnboardingCalibrationWindowTest {
                 assertFalse(graph.performAccessibilityAction(change, null))
                 back.cancel()
             }
+            lateinit var retired: NativeSettingsCurve
             await("same graph regains input") { host.findViewWithTag<View>("curve.graph")?.isEnabled == true }
             runOnDeviceMain {
                 val graph = requireNotNull(host.findViewWithTag<NativeSettingsCurve>("curve.graph"))
                 assertTrue(graph.onKeyDown(KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)))
                 assertEquals(2, screen.saveState().getInt("point"))
+                retired = graph
                 screen.action("silence", "")
             }
             await("disabled Skip Silence removes the graph and sampler") {
                 host.findViewWithTag<View>("curve.graph") == null && host.findViewWithTag<View>("calibration.press") == null
+            }
+            runOnDeviceMain {
+                // Key RIGHT succeeded on this exact leaf just before the slot was removed.
+                val point = screen.saveState().getInt("point")
+                assertFalse(retired.isAttachedToWindow)
+                assertFalse(retired.isFocusable || retired.isClickable || retired.isEnabled)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, retired.importantForAccessibility)
+                assertFalse(retired.onKeyDown(KeyEvent.KEYCODE_DPAD_LEFT,
+                    KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT)))
+                assertEquals(point, screen.saveState().getInt("point"))
             }
         }
 
@@ -184,8 +201,12 @@ class NativeOnboardingCalibrationWindowTest {
                     touch(secondDown, MotionEvent.ACTION_DOWN)
                     val second = requireNotNull(publish().calibrationSampleId)
                     assertNotEquals(first, second)
-                    // Cancel the old physical press through a separate accessible activation.
-                    assertTrue(button.performClick())
+                    // Framework click cannot consume a physical press. Only its own cancellation retires it.
+                    assertFalse(button.performClick())
+                    val stillHeld = publish()
+                    assertEquals("holding", stillHeld.value)
+                    assertEquals(second, stillHeld.calibrationSampleId)
+                    touch(secondDown, MotionEvent.ACTION_CANCEL, 16)
                     assertNull(publish().calibrationSampleId)
                     assertTrue(button.performClick())
                     val replacement = requireNotNull(publish().calibrationSampleId)

@@ -7,7 +7,7 @@ import android.widget.TextView
 import androidx.activity.BackEventCompat
 import androidx.core.view.descendants
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import app.smallthingz.reverb.NativeOnboardingBackPhase
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBackPhase
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.runOnDeviceMain
 import app.smallthingz.reverb.withOnboardingPager
@@ -93,6 +93,61 @@ class NativeOnboardingPreviewTextWindowTest {
                         previous.importantForAccessibility)
                     assertFalse(text.createAccessibilityNodeInfo().isVisibleToUser)
                 }
+            }
+        }
+
+    @Test fun shownForegroundInAnotherParentInvalidatesOnlyThePreviewExposure() =
+        withOnboardingPager(1, 320, 300, false) {
+            fun frame() = android.widget.FrameLayout(activity)
+            lateinit var viewport: android.widget.FrameLayout
+            lateinit var other: android.widget.FrameLayout
+            lateinit var label: TextView
+            lateinit var front: View
+            lateinit var overlay: android.widget.FrameLayout
+            runOnDeviceMain {
+                overlay = frame().apply { layoutDirection = View.LAYOUT_DIRECTION_LTR }
+                viewport = frame()
+                other = frame()
+                val previous = frame()
+                label = TextView(activity).apply { text = "Previous"; setPadding(0, 0, 0, 0) }
+                front = View(activity).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+                previous.addView(label, 120, 64)
+                viewport.addView(previous, 120, 64)
+                viewport.addView(front, 40, 64)
+                overlay.addView(viewport, 120, 64)
+                overlay.addView(other, 120, 64)
+                val layers = app.smallthingz.nativecomponents.reverb.NativeOnboardingPreviewLayers(previous, viewport, front)
+                app.smallthingz.nativecomponents.reverb.NativeOnboardingPreviewText { layers }.bind(previous)
+                activity.findViewById<android.widget.FrameLayout>(android.R.id.content).addView(overlay, 120, 64)
+            }
+            try {
+                fun checkExposure(sameParent: Boolean) {
+                    await("both real branches laid out after foreground transfer") {
+                        label.layout != null && !overlay.isLayoutRequested && !front.isLayoutRequested &&
+                            front.width == 40 && front.height == 64 && front.isShown && label.isShown
+                    }
+                    runOnDeviceMain {
+                        assertSame(if (sameParent) viewport else other, front.parent)
+                        val frontBox = Rect()
+                        assertTrue(front.getGlobalVisibleRect(frontBox))
+                        val layout = requireNotNull(label.layout)
+                        val top = label.baseline - layout.getLineBaseline(0)
+                        val origin = IntArray(2).also(label::getLocationOnScreen)
+                        val partial = Rect(40, maxOf(0, top), layout.width, minOf(label.height, top + layout.height))
+                        assertTrue(partial.width() > 0 && partial.height() > 0)
+                        partial.offset(origin[0], origin[1])
+                        val node = label.createAccessibilityNodeInfo()
+                        assertEquals(sameParent, node.isVisibleToUser)
+                        assertEquals(if (sameParent) partial else Rect(), Rect().also(node::getBoundsInScreen))
+                    }
+                }
+                checkExposure(true)
+                runOnDeviceMain { viewport.removeView(front); other.addView(front, 40, 64) }
+                checkExposure(false)
+                runOnDeviceMain { other.removeView(front); viewport.addView(front, 40, 64) }
+                checkExposure(true)
+            } finally {
+                runOnDeviceMain { (overlay.parent as android.view.ViewGroup).removeView(overlay) }
             }
         }
 }

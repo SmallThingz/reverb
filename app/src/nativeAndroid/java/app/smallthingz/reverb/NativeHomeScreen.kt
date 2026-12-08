@@ -1,7 +1,23 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeClearProgress
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.NativeHomeReadouts
+import app.smallthingz.nativecomponents.reverb.HomeCaptureSummary
+import app.smallthingz.nativecomponents.reverb.HomeSavedSummary
+import app.smallthingz.nativecomponents.reverb.HomeSavingSummary
+import app.smallthingz.nativecomponents.reverb.RecordingSummaryMetadata
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
+import app.smallthingz.nativecomponents.reverb.NativeHomeFineSeek
+import app.smallthingz.nativecomponents.reverb.HomeRangeBackLease
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationEdit
 import app.smallthingz.nativecomponents.reverb.NativeHomeDurationModel
+import app.smallthingz.nativecomponents.reverb.FeedbackDeadlines.dismissSavedFeedbackAfterTimeout
 import app.smallthingz.nativecomponents.reverb.FeedbackTimeout
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotStartSeconds
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.rangeSnapshotEndSeconds
@@ -24,6 +40,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import app.smallthingz.nativecomponents.reverb.HomeRangeMath.homeRangeEndpointsValid
+import app.smallthingz.nativecomponents.reverb.HomeRangeMath.DurationBounds
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import java.io.Closeable
 import java.lang.ref.WeakReference
@@ -37,7 +54,7 @@ internal class NativeHomeScreen(
     private val host: NativeScreenHost,
     private val blob: NativeBlobBinding,
     private val incidents: NativeIncidentHistory = NativeIncidentHistory(host.activity),
-) : NativeScreen {
+) : NativeScreen<NativePage> {
     private val activity get() = host.activity
     private val main = Handler(Looper.getMainLooper())
     private val serviceOwner = CaptureServiceUiOwner()
@@ -67,6 +84,7 @@ internal class NativeHomeScreen(
     private val state get() = if (stateHydrated) lastSnapshot else null
     private var clearDraft: BufferSlot? = null
     private var clearStatus: BufferClearStatus? = null
+    private var clearProgressOwner: ClearProgressOwner? = null
     private var detachedClear: DetachedClear? = null
     private var saveReceiver: SaveResultReceiver? = null
     private var savingHere = false
@@ -74,6 +92,7 @@ internal class NativeHomeScreen(
     private var incidentAlert = false
     private var alertObserver: Job? = null
     private var saved: CaptureSaveStatus.Saved? = null
+    private var savedSummary: HomeSavedSummary? = null
     private var savedDeadline: Job? = null
     private var savedObserver: ViewTreeObserver? = null
     private val timeouts by lazy { FeedbackTimeout.bind(activity) }
@@ -95,9 +114,13 @@ internal class NativeHomeScreen(
     private var capturePageTap: BlobAction? = null
     private var capturePageCancel: Boolean? = null
     private var publishedGeneration = Long.MIN_VALUE
-    private val readouts = NativeHomeReadouts()
+    private val readouts = NativeHomeReadouts(ReverbBufferReadoutRows)
 
     private data class DetachedClear(val owner: WeakReference<ReverbService>, val operation: BufferClearStatus)
+    private class ClearProgressOwner(val connection: Long, val operation: Long, val slot: BufferSlot) {
+        fun matches(generation: Long, status: BufferClearStatus) =
+            connection == generation && operation == status.operationId && slot == status.bufferSlot
+    }
     private data class Buffer(val seconds: Float, val bytes: Long, val enabled: Boolean, val full: Boolean = false)
     private data class State(val listening: Boolean, val active: BufferSlot?, val one: Buffer, val loop: Buffer,
         val retention: RetentionMode?, val exporting: Boolean) {
@@ -132,12 +155,12 @@ internal class NativeHomeScreen(
             out[1] = rangeSnapshotEndSeconds(available, first, last)
         }
 
-        fun durationBounds(): NativeHomeDurationBounds? {
+        fun durationBounds(): DurationBounds? {
             val available = snapshot.durationSeconds
             val first = start.toDoubleOrNull() ?: return null
             val last = end.toDoubleOrNull() ?: return null
             if (!(first >= 0 && first < last && last <= available) || first.toFloat() >= last.toFloat()) return null
-            return NativeHomeDurationBounds(available, first.toFloat(), last.toFloat(), editingEnd, durationCap)
+            return DurationBounds(available, first.toFloat(), last.toFloat(), editingEnd, durationCap)
         }
     }
     private val rangeFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -384,8 +407,7 @@ internal class NativeHomeScreen(
         // Read it independently of recorder hydration, which can wait indefinitely for storage.
         val error = recorder.consumePendingError() ?: if (terminal?.phase == BufferClearPhase.FAILED && notice == null)
             text(R.string.clear_buffer_failed) else null
-        val changed = active != clearStatus || error != null && error != notice
-        clearStatus = active
+        val changed = updateClearProgress(active) || error != null && error != notice
         if (error != null) {
             notice = error
             suspendRangeInput()
@@ -395,7 +417,22 @@ internal class NativeHomeScreen(
         if (changed) publish()
     }
 
+    private fun updateClearProgress(status: BufferClearStatus?): Boolean {
+        val previous = clearProgressOwner
+        val generation = serviceOwner.connectionGeneration
+        val next = when {
+            status == null -> null
+            previous?.matches(generation, status) == true -> previous
+            else -> ClearProgressOwner(generation, status.operationId, status.bufferSlot)
+        }
+        val changed = previous !== next || clearStatus != status
+        clearProgressOwner = next
+        clearStatus = status
+        return changed
+    }
+
     private fun disconnect() {
+        clearProgressOwner = null
         val lostCoveredRange = liveCoveredRangeId() != null
         if (coveredByLibrary) lastPage = null
         service?.let { recorder ->
@@ -497,9 +534,16 @@ internal class NativeHomeScreen(
         blob.source(service, active, lastGeneration, displayed?.full == true, displayed?.enabled == true,
             face.takeIf { hasAudio(state, displayed) })
         publishedGeneration = lastGeneration
-        if (next != lastPage) { lastPage = next; host.invalidate() }
+        if (next != lastPage || next.homeCaptureSummary !== lastPage?.homeCaptureSummary) {
+            lastPage = next
+            host.invalidate()
+        }
     }
-    override fun page() = lastPage ?: buildPage().also { lastPage = it }
+
+    override fun page() = lastPage?.takeUnless {
+        it.homeCaptureSummary != null && (!canPublishCaptureSummary() || permissionMissing() != null ||
+            (it.homeCaptureSummary is HomeSavingSummary && service == null))
+    } ?: buildPage().also { lastPage = it }
 
     override fun themeChanged() {
         readouts.invalidate()
@@ -530,6 +574,10 @@ internal class NativeHomeScreen(
         lastPage != null && capturePageSlot == blob.renderedBuffer && permissionMissing() == null &&
             capturePageTap == blobAction(s, blob.renderedBuffer) &&
             capturePageCancel?.let { it != recorder.currentExportCancellable() } != true
+
+    private fun canPublishCaptureSummary(): Boolean =
+        started && !closed && !coveredByLibrary && host.isCurrentRoute &&
+            preparingRange == null && draft == null && clearDraft == null && clearStatus == null && notice == null
 
     private fun buildPage(): NativePage {
         capturePageSlot = null
@@ -594,6 +642,36 @@ internal class NativeHomeScreen(
         capturePageSlot = displayed
         capturePageTap = action
         val hasAudio = hasAudio(s, b)
+        val restingBlob = when {
+            recording -> null
+            b == null -> HomeRestingBlob.UNKNOWN
+            b.full -> HomeRestingBlob.FILLED
+            b.enabled -> HomeRestingBlob.ENABLED
+            else -> HomeRestingBlob.DISABLED
+        }
+        // This icon slice is limited to the release's undimmed, non-saving filled face.
+        val filledReadoutIcon = restingBlob == HomeRestingBlob.FILLED && displayed == BufferSlot.ONE_SHOT &&
+            s != null && b?.enabled == true && !saving &&
+            (!s.listening || s.active == null || s.active == displayed)
+        val completed = saved
+        val showSaving = clearStatus == null && completed == null && (saving || saveReceiver != null)
+        val cancelSample = if (showSaving) service?.currentExportCancellable() else null
+        if (showSaving) capturePageCancel = cancelSample == true
+        val summary: HomeCaptureSummary? = if (sheet != null || (completed == null && cancelSample == null) ||
+            !canPublishCaptureSummary()) null
+        else if (completed != null) {
+            // Freeze already formatted display data for this accepted result, not for a hidden page.
+            savedSummary ?: completed.recording.let { recording ->
+                val duration = formatSavedRecordingDuration(activity, recording.durationMillis)
+                val size = formatShortFileSize(recording.sizeBytes)
+                HomeSavedSummary(recording.displayName, RecordingSummaryMetadata(
+                    "$duration • $size", formatRecordingStartTimestamp(activity, recording.startedAtMillis), null,
+                )).also { savedSummary = it }
+            }
+        } else {
+            lastPage?.homeCaptureSummary?.takeIf { it is HomeSavingSummary } ?:
+                HomeSavingSummary(text(R.string.saving), text(R.string.app_name), text(R.string.in_progress))
+        }
         return NativePage(text(R.string.app_name), buildList {
             addAll(toolbar)
             for (buffer in listOf(BufferSlot.ONE_SHOT, BufferSlot.LOOPING)) {
@@ -608,27 +686,25 @@ internal class NativeHomeScreen(
             }
             add(NativeItem("home.capture.$suffix", text(status), hint,
                 kind = "blob", enabled = action != null, checked = recording))
-            addAll(readouts.items(s?.retention, b?.enabled == false, b?.seconds ?: 0f,
-                b?.bytes ?: 0L, text(R.string.buffer_disabled)))
+            if (s != null && b != null) {
+                val readout = readouts.items(s.retention, !b.enabled, b.seconds, b.bytes, text(R.string.buffer_disabled))
+                add(readout.primary)
+                if (recording || b.full) readout.secondary?.let { add(it) }
+            }
             add(NativeItem("home.full.$suffix", text(R.string.record_all_memory), enabled = hasAudio))
             add(NativeItem("home.range.$suffix", text(R.string.export_range_title), enabled = hasAudio))
             add(NativeItem("home.clear.$suffix", text(R.string.clear_buffer), enabled = hasAudio && !recording))
             add(nav)
-            val operation = clearStatus
-            if (operation != null) {
-                add(NativeItem("home.status", text(if (operation.bufferSlot == BufferSlot.ONE_SHOT)
-                    R.string.clear_one_shot_progress_title else R.string.clear_loop_progress_title), kind = "text"))
-                add(NativeItem("clear.cancel.${operation.operationId}", text(R.string.common_cancel),
-                    enabled = operation.phase != BufferClearPhase.CANCELLING))
-            } else if (saved != null) {
-                add(NativeItem("home.status", text(R.string.recording_saved), kind = "text"))
-            } else if (saving || saveReceiver != null) {
-                add(NativeItem("home.status", text(R.string.saving), kind = "text"))
-                val cancellable = service?.currentExportCancellable() == true
-                capturePageCancel = cancellable
-                add(NativeItem("export.cancel", text(R.string.common_cancel), enabled = cancellable))
+            if (clearStatus == null) {
+                if (completed != null) {
+                    if (summary == null) add(NativeItem("home.status", text(R.string.recording_saved), kind = "text"))
+                } else if (showSaving) {
+                    if (summary == null || cancelSample == true) add(NativeItem("home.status", text(R.string.saving), kind = "text"))
+                    if (cancelSample == true) add(NativeItem("export.cancel", text(R.string.common_cancel)))
+                }
             }
-        }, sheet = sheet)
+        }, sheet = sheet, homeRestingBlob = restingBlob, homeFilledReadoutIcon = filledReadoutIcon,
+            homeCaptureSummary = summary)
     }
 
     private fun permissionMessage(missing: String) = text(if (missing == Manifest.permission.RECORD_AUDIO)
@@ -645,18 +721,42 @@ internal class NativeHomeScreen(
             return NativeConfirmationSheet(text(R.string.permission_required), permissionMessage(missing),
                 listOf(close, NativeItem("permission.settings", text(R.string.allow))), close.id)
         }
+        val warning = draft?.warning?.warningDurationSeconds
+        val owner = clearProgressOwner
+        val activeClear = if (owner == null) null else clearStatus?.takeIf {
+            it.phase.isActive && owner.matches(serviceOwner.connectionGeneration, it)
+        }
+        if (warning == null && activeClear != null && owner != null)
+            return activeClear.toHomeClearProgress(activity, owner)
         val cancel = NativeItem("draft.cancel", text(R.string.cancel))
-        clearDraft?.let { target ->
+        clearDraft?.takeIf { activeClear == null }?.let { target ->
             val confirm = NativeItem("clear.confirm.${key(target)}", text(R.string.clear_buffer),
                 enabled = service != null && !busy() && !(state?.listening == true && state?.active == target))
             return NativeConfirmationSheet(text(if (target == BufferSlot.ONE_SHOT) R.string.clear_one_shot_title
                 else R.string.clear_loop_title), text(R.string.clear_buffer_confirmation), listOf(cancel, confirm),
                 cancel.id, destructiveId = confirm.id, animateDismiss = true)
         }
-        val warning = draft?.warning?.warningDurationSeconds ?: return null
+        if (warning == null) return null
         return NativeConfirmationSheet(text(R.string.export_limit_dialog_title),
             activity.getString(R.string.export_limit_dialog_message, formatShortTimer(warning)),
             listOf(cancel, NativeItem("export.confirm", text(R.string.export))), cancel.id)
+    }
+
+    /** A permit comes from the displayed modal, never from an ID in the latest body. */
+    internal fun cancelClearProgress(presented: NativeClearProgress): Boolean {
+        val owner = clearProgressOwner ?: return false
+        val recorder = service ?: return false
+        val current = lastPage?.sheet?.clearProgress ?: return false
+        if (presented.owner !== owner || current.owner !== owner ||
+            presented.operationId != owner.operation || current.operationId != owner.operation ||
+            !canReadFeedback(recorder)) return false
+        val status = recorder.currentBufferClearStatus() ?: return false
+        if (!owner.matches(serviceOwner.connectionGeneration, status) ||
+            !status.phase.isActive || status.phase == BufferClearPhase.CANCELLING ||
+            !recorder.cancelBufferClear(status.operationId)) return false
+        updateClearProgress(status.copy(phase = BufferClearPhase.CANCELLING))
+        publish()
+        return true
     }
 
     override fun action(id: String, value: String) {
@@ -694,11 +794,16 @@ internal class NativeHomeScreen(
                 clearDraft = null
                 val op = recorder?.startClearBuffer(target)
                 if (recorder == null || op == null) notice = text(R.string.clear_buffer_failed)
-                else clearStatus = recorder.currentBufferClearStatus()?.takeIf { it.operationId == op && it.phase.isActive }
-                    ?: BufferClearStatus(op, target, BufferClearPhase.STARTING)
+                else {
+                    val active = recorder.currentBufferClearStatus()?.takeIf {
+                        it.operationId == op && it.bufferSlot == target && it.phase.isActive
+                    }
+                    updateClearProgress(active)
+                    // The accepted id still witnesses a terminal that won before this read.
+                    // It does not authorize a progress sheet without a live status sample.
+                    if (active == null) clearStatus = BufferClearStatus(op, target, BufferClearPhase.STARTING)
+                }
             }
-            "clear.cancel.${clearStatus?.operationId}" -> clearStatus?.let { if (recorder?.cancelBufferClear(it.operationId) == true)
-                clearStatus = it.copy(phase = BufferClearPhase.CANCELLING) }
             "export.cancel" -> recorder?.cancelCurrentExport()
             "error.close" -> notice = null
             "draft.cancel" -> { clearDraft = null; abandonDraft() }
@@ -821,7 +926,17 @@ internal class NativeHomeScreen(
         d.fine?.revoke()
         d.durationEdit?.finish(null)
         d.preview?.pause()
-        return content.takeOverOpening()
+        return content.prepareRangeBack()
+    }
+
+    internal fun acquireRangeBackBody(id: String, view: NativeLibraryRangeView,
+                                      source: NativeHomeRangeSource, raw: Float): HomeRangeBackLease? {
+        val d = draft ?: return null
+        val content = d.content ?: return null
+        if (content.id != id || !d.closingInteractively || d.openingSource !== source) return null
+        return content.acquireRangeBackBody(view, source, raw) {
+            draft === d && d.content === content && d.closingInteractively
+        }
     }
 
     internal fun cancelRangeBack(id: String) {
@@ -898,7 +1013,9 @@ internal class NativeHomeScreen(
                 content.bind(start, end)
                 publish()
             },
-            cancelMarker = content::cancelInput)
+            cancelMarker = content::cancelInput,
+            pauseCurrent = { RecordingPlayback.pauseCurrent() },
+        )
         content.onGestureStart = {
             d.fine?.revoke()
             preview.pause()
@@ -1053,6 +1170,7 @@ internal class NativeHomeScreen(
     private fun clearSaved() {
         stopSavedObservation()
         saved = null
+        savedSummary = null
     }
 
     private fun stopSavedObservation() {

@@ -90,6 +90,10 @@ android {
         // AGP's built-in Kotlin compiler has its own source roots for this .kt adapter.
         debug.kotlin.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/kotlin')
         release.kotlin.srcDir rootProject.file('native-components/app/reverb/android/legacy-parcel/kotlin')
+        // Shared reference helpers serve common host tests, not ordinary app code.
+        maybeCreate('testDebug').kotlin.srcDir 'src/reference/host-support/kotlin'
+        maybeCreate('testRelease').kotlin.srcDir 'src/reference/host-support/kotlin'
+
         // Ordinary host tests use the variant's real Reverb classes and both Parcelable readers.
         // The released renderer fixtures in src/reference belong to the isolated reliability lane.
     }

@@ -15,9 +15,9 @@ import android.widget.FrameLayout
 import android.view.accessibility.AccessibilityNodeInfo
 import app.smallthingz.nativecomponents.reverb.LibraryRefreshSurface
 import app.smallthingz.reverb.R
-import app.smallthingz.reverb.NativeLibraryRefreshPull
-import app.smallthingz.reverb.NativeLibraryRefreshViewport
-import app.smallthingz.reverb.NativePullRefreshDrag
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRefreshPull
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRefreshViewport
+import app.smallthingz.nativecomponents.reverb.NativePullRefreshDrag
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,7 +124,7 @@ class NativeLibraryPullRefreshTest {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         try {
             val context = controller.get()
-            val viewport = NativeLibraryRefreshViewport(context, { true }, { fail("Unexpected edge dismissal") })
+            val viewport = NativeLibraryRefreshViewport(context, R.string.template_percent, R.string.in_progress, { true }, { fail("Unexpected edge dismissal") })
             viewport.addView(View(context).apply { minimumHeight = 1600 }, FrameLayout.LayoutParams(400, 1600))
             context.setContentView(viewport)
             val spec = View.MeasureSpec.EXACTLY
@@ -164,7 +164,7 @@ class NativeLibraryPullRefreshTest {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         try {
             val a = controller.get()
-            val view = NativeLibraryRefreshViewport(a, { false }, { error("Unexpected panel dismiss") })
+            val view = NativeLibraryRefreshViewport(a, R.string.template_percent, R.string.in_progress, { false }, { error("Unexpected panel dismiss") })
             val spec = View.MeasureSpec.EXACTLY
             view.setDefaultFocusHighlightEnabled(false)
             view.overScrollMode = View.OVER_SCROLL_NEVER
@@ -262,6 +262,29 @@ class NativeLibraryPullRefreshTest {
             view.bindRefresh(true) { requests++ }
             checkPlate(80f)
             val busy = ((host.getChildAt(1) as android.view.ViewGroup).getChildAt(0) as LibraryRefreshSurface).spinner!!
+            // Observe the actual busy leaf's JNI Canvas calls, not the plate bitmap or a reconstructed Paint.
+            lateinit var stroke: Paint
+            lateinit var grain: Paint
+            var strokeAlpha = -1
+            var grainCalls = 0
+            val paletteAlpha = org.smallthingz.ui.NativeSurfaceMaterial.foregroundGrainAlpha(view.darkThumb)
+            busy.draw(object : Canvas() {
+                override fun drawArc(left: Float, top: Float, right: Float, bottom: Float,
+                                     startAngle: Float, sweepAngle: Float, useCenter: Boolean, paint: Paint) {
+                    stroke = paint
+                    strokeAlpha = paint.alpha
+                }
+                override fun drawPath(path: android.graphics.Path, paint: Paint) {
+                    grain = paint
+                    grainCalls++
+                    assertTrue(paint.shader is android.graphics.BitmapShader)
+                    assertTrue(paint.isAntiAlias && paint.isDither && paint.isFilterBitmap)
+                    assertTrue(strokeAlpha > 0 && paint.alpha > 0)
+                    assertEquals((paletteAlpha * strokeAlpha + 127) / 255, paint.alpha)
+                }
+            })
+            assertEquals(1, grainCalls)
+            assertSpinnerFailureCleanup(stroke, grain)
             val node = busy.createAccessibilityNodeInfo()
             assertEquals("android.widget.ProgressBar", node.className)
             assertEquals(a.getString(R.string.in_progress), node.stateDescription)
@@ -274,4 +297,162 @@ class NativeLibraryPullRefreshTest {
             assertFalse(busy.isAttachedToWindow)
         } finally { controller.pause().stop().destroy() }
     }
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun scaleNotificationWakesTheSameSpinnerAndHiddenZeroDoesNotResetIt() {
+        val prior = android.animation.ValueAnimator.getDurationScale()
+        val setter = android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale", java.lang.Float.TYPE)
+        setter.isAccessible = true
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val view = NativeLibraryRefreshViewport(activity, R.string.template_percent, R.string.in_progress, { false }, { fail("Unexpected dismiss") })
+            view.addView(View(activity), FrameLayout.LayoutParams(-1, 400))
+            val host = FrameLayout(activity)
+            host.addView(view, FrameLayout.LayoutParams(-1, -1))
+            activity.setContentView(host)
+            fun frame() {
+                host.measure(View.MeasureSpec.makeMeasureSpec(212, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(260, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, 212, 260)
+                host.viewTreeObserver.dispatchOnPreDraw()
+                if (host.isLayoutRequested) {
+                    host.measure(View.MeasureSpec.makeMeasureSpec(212, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(260, View.MeasureSpec.EXACTLY))
+                    host.layout(0, 0, 212, 260)
+                }
+            }
+            fun scale(value: Float) {
+                setter.invoke(null, value)
+                assertEquals(value, android.animation.ValueAnimator.getDurationScale(), 0f)
+                activity.contentResolver.notifyChange(android.provider.Settings.Global.getUriFor(
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE), null)
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            }
+            fun advance(ms: Long) = org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
+            fun sweep(leaf: View): Float {
+                var calls = 0
+                var result = Float.NaN
+                leaf.draw(object : Canvas() {
+                    override fun drawArc(left: Float, top: Float, right: Float, bottom: Float,
+                                         startAngle: Float, sweepAngle: Float, useCenter: Boolean, paint: Paint) {
+                        calls++
+                        result = sweepAngle
+                    }
+                })
+                assertEquals(1, calls)
+                return result
+            }
+            frame()
+            scale(0f)
+            view.bindRefresh(true) { fail("Busy refresh must not activate") }
+            frame()
+            val mount = host.getChildAt(1) as android.view.ViewGroup
+            val surface = mount.getChildAt(0) as LibraryRefreshSurface
+            val spinner = requireNotNull(surface.spinner)
+            assertEquals(.87f * 360f, sweep(spinner), .001f)
+            advance(10_000)
+            scale(1f) // No rebind, pull change or geometry change.
+            frame()
+            assertSame(spinner, surface.spinner)
+            assertEquals(36f, sweep(spinner), .001f)
+            advance(500)
+            frame()
+            val running = sweep(spinner)
+            assertTrue(running > 36f)
+            view.visibility = View.INVISIBLE
+            assertEquals(View.INVISIBLE, mount.visibility)
+            advance(100)
+            scale(0f)
+            frame()
+            assertEquals(running, sweep(spinner), 0f)
+            advance(100)
+            scale(1f)
+            view.visibility = View.VISIBLE
+            frame()
+            assertSame(spinner, surface.spinner)
+            assertEquals(View.VISIBLE, mount.visibility)
+            assertTrue(sweep(spinner) > running)
+            view.bindRefresh(false, null)
+            scale(0f)
+            frame()
+            assertEquals(1, host.childCount)
+            assertFalse(spinner.isAttachedToWindow)
+        } finally {
+            try { setter.invoke(null, prior) }
+            finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    private fun assertSpinnerFailureCleanup(stroke: Paint, grain: Paint) {
+        val pose = floatArrayOf(3f, 12f, 12f, 3f, 3f, 21f, 21f, 20f, 0f, 150f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+        val tint = 0x80010203.toInt()
+        val alpha = grain.alpha
+        val coverage = (alpha * 128 + 127) / 255
+        assertTrue(coverage in 1 until alpha)
+        val oldColor = stroke.color
+        val oldWidth = stroke.strokeWidth
+        try {
+            for (failSave in listOf(false, true)) {
+                val primary = IllegalStateException(if (failSave) "save" else "grain")
+                val secondary = IllegalStateException("restore after super")
+                var armed = false
+                var arcs = 0
+                var paths = 0
+                var restores = 0
+                var restoredTo = -1
+                var alphaAtPath = -1
+                var alphaAtRestore = -1
+                val canvas = object : Canvas(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888)) {
+                    override fun save(): Int {
+                        if (armed && failSave) throw primary
+                        return super.save()
+                    }
+
+                    override fun drawArc(left: Float, top: Float, right: Float, bottom: Float,
+                                         startAngle: Float, sweepAngle: Float, useCenter: Boolean, paint: Paint) {
+                        arcs++
+                        assertSame(stroke, paint)
+                        super.drawArc(left, top, right, bottom, startAngle, sweepAngle, useCenter, paint)
+                    }
+
+                    override fun drawPath(path: android.graphics.Path, paint: Paint) {
+                        paths++
+                        assertSame(grain, paint)
+                        alphaAtPath = paint.alpha
+                        throw primary
+                    }
+
+                    override fun restoreToCount(saveCount: Int) {
+                        restores++
+                        restoredTo = saveCount
+                        alphaAtRestore = grain.alpha
+                        super.restoreToCount(saveCount)
+                        throw secondary
+                    }
+                }
+                canvas.save() // A caller-owned frame must survive.
+                val depth = canvas.saveCount
+                armed = true
+                val thrown = try {
+                    app.smallthingz.nativecomponents.reverb.LibraryRefreshJni.draw(canvas, stroke,
+                        android.graphics.Path(), android.graphics.Path(), grain, pose, tint, true)
+                    null
+                } catch (failure: Throwable) { failure }
+                assertSame(primary, thrown)
+                val expected = if (failSave) 0 else 1
+                assertEquals(expected, arcs)
+                assertEquals(expected, paths)
+                assertEquals(expected, restores)
+                assertEquals(if (failSave) -1 else coverage, alphaAtPath)
+                assertEquals(if (failSave) -1 else alpha, alphaAtRestore)
+                assertEquals(if (failSave) -1 else depth, restoredTo)
+                assertEquals(depth, canvas.saveCount)
+                assertEquals(alpha, grain.alpha)
+            }
+        } finally {
+            stroke.color = oldColor
+            stroke.strokeWidth = oldWidth
+        }
+    }
+
 }

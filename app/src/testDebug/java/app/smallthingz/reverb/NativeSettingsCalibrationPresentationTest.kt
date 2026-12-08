@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurve
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCalibrationSlots
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
+import app.smallthingz.nativecomponents.reverb.SilenceCurvePlot
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import android.app.Application
 import android.content.Context
 import android.graphics.Paint
@@ -47,7 +53,7 @@ class NativeSettingsCalibrationPresentationTest {
 
     @Test fun retainedButtonConvertsTheSameSampleOnTapAndFinishesOnHold() {
         val events = mutableListOf<String>()
-        val slots = NativeSettingsCalibrationSlots { _, value -> events.add(value) }
+        val slots = NativeSettingsCalibrationSlots(ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press, clearanceDialResources) { _, value -> events.add(value) }
         val layer = FrameLayout(context)
         val bounds = intArrayOf(0, 0, 0, 200, 64)
         val idle = NativeItem("calibration.press", "Calibrate", "idle", "settings-calibration")
@@ -75,7 +81,7 @@ class NativeSettingsCalibrationPresentationTest {
 
     @Test fun draggingTheRenderedHandlePublishesOnUpAndNewRevisionRevokesAnOldDrag() {
         val commits = mutableListOf<String>()
-        val view = NativeSettingsCurve(context) { commits.add(it) }
+        val view = NativeSettingsCurve(context, ReverbCalibrationFaceIds.curve) { commits.add(it) }
         val model = NativeSettingsCurveModel(SilenceGateConfig().points, 1, null, 20000, 9L)
         val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
         view.bind(item, false)
@@ -118,7 +124,7 @@ class NativeSettingsCalibrationPresentationTest {
 
     @Test fun accessibilityEditTakesOverDragAndLateUpCannotOverwriteIt() {
         val commits = mutableListOf<String>()
-        val view = NativeSettingsCurve(context) { commits.add(it) }
+        val view = NativeSettingsCurve(context, ReverbCalibrationFaceIds.curve) { commits.add(it) }
         val model = NativeSettingsCurveModel(SilenceGateConfig().points, 2, null, 20000, 7L)
         val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
         view.bind(item, false)
@@ -136,7 +142,7 @@ class NativeSettingsCalibrationPresentationTest {
 
     @Test fun cancelAndDisabledRebindDiscardPreviewThenEndpointDragClamps() {
         val commits = mutableListOf<String>()
-        val view = NativeSettingsCurve(context) { commits.add(it) }
+        val view = NativeSettingsCurve(context, ReverbCalibrationFaceIds.curve) { commits.add(it) }
         val model = NativeSettingsCurveModel(SilenceGateConfig().points, 1, null, 20000, 7L)
         val item = NativeItem("curve.graph", "Cutoff", kind = "settings-curve", curve = model)
         view.bind(item, false)

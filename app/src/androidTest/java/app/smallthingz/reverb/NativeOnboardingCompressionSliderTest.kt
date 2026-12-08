@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeCompressionSlider
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingBack
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
@@ -84,10 +86,14 @@ class NativeOnboardingCompressionSliderTest {
                 assertTrue("logical start is on the right", faster.left >= smaller.right)
                 val density = input.resources.displayMetrics.density
                 val verticalPad = (12 * density).roundToInt()
-                assertEquals((48 * density).roundToInt(), input.height)
-                assertEquals(2 * verticalPad + input.height + maxOf(faster.measuredHeight, smaller.measuredHeight),
+                val bodyHeight = (44 * density).roundToInt()
+                val rowHeight = maxOf((48 * density).roundToInt(), bodyHeight)
+                assertEquals(bodyHeight, input.height)
+                assertEquals(verticalPad + ((rowHeight - bodyHeight) / 2f).roundToInt(), input.top)
+                assertEquals(2 * verticalPad + rowHeight + maxOf(faster.measuredHeight, smaller.measuredHeight),
                     root.height)
-                assertTrue("endpoint text fits below the track", minOf(faster.top, smaller.top) >= input.bottom)
+                assertEquals(verticalPad + rowHeight, faster.top)
+                assertEquals(verticalPad + rowHeight, smaller.top)
                 val node = input.createAccessibilityNodeInfo()
                 try {
                     assertEquals(SeekBar::class.java.name, node.className.toString())
@@ -98,8 +104,7 @@ class NativeOnboardingCompressionSliderTest {
                     assertEquals(2f, node.rangeInfo.current, 0f)
                     val origin = IntArray(2).also(input::getLocationOnScreen)
                     val bounds = Rect().also(node::getBoundsInScreen)
-                    val bodyHeight = (44 * density).roundToInt()
-                    val top = origin[1] + ((input.height - bodyHeight) / 2f).roundToInt()
+                    val top = origin[1]
                     val extra = (10 * density).roundToInt()
                     assertEquals(Rect(origin[0] - extra, top, origin[0] + input.width + extra, top + bodyHeight), bounds)
                     assertTrue(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS in node.actionList)

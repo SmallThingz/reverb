@@ -1,5 +1,13 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+import app.smallthingz.nativecomponents.reverb.NativeLibraryWindow
+
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.NativeAnchoredMenuModel
+import app.smallthingz.nativecomponents.reverb.NativeWindowAnchoredMenu
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
+import app.smallthingz.nativecomponents.reverb.LibraryDetailTarget
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -151,7 +159,7 @@ class NativeRendererLifecycleWindowTest {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             lateinit var host: ComponentActivity
             lateinit var row: Button
-            lateinit var menu: NativeWindowAnchoredMenu
+            lateinit var menu: NativeWindowAnchoredMenu<NativeItem>
             val model = NativeAnchoredMenuModel("origin", listOf(NativeItem("choose", "Choose")), "dismiss")
             val calls = mutableListOf<String>()
             var owned = true
@@ -159,7 +167,7 @@ class NativeRendererLifecycleWindowTest {
                 host = activity
                 row = Button(activity).apply { text = "Origin" }
                 activity.setContentView(row)
-                menu = NativeWindowAnchoredMenu(activity, { it == "library" },
+                menu = NativeWindowAnchoredMenu<NativeItem>(activity, { it == "library" },
                     { view, id -> owned && view === row && id == model.anchorId },
                     { id, _ -> menu.consume(id).also { if (it) calls.add(id) } })
             }
@@ -202,6 +210,66 @@ class NativeRendererLifecycleWindowTest {
                     assertFalse(menu.consume("dismiss"))
                 }
             } finally { scenario.onActivity { menu.close() } }
+        }
+    }
+
+    @Test fun recreatedEditorRestoresUnicodeRevisionSelectionOnlyForItsOriginalSessionAndCatalog() {
+        val id = "catalog/🎙/é.wav"
+        val identity = "clé:猫"
+        val session = "session-7"
+        // Pre-migration persisted key: UTF-8 byte lengths, storage 1, 4097 bytes, 8001 ms.
+        val oldKey = "library.7CCyrqBk7yyXfHCqIwsWFUscjAJQD9pfPLMJvWDBL74.$session.rename"
+        fun page(action: String, key: String) = NativePage("Library", listOf(
+            NativeItem(action, "Name", "same draft", "edit", editorRestoreKey = key)))
+        for ((currentSession, currentIdentity) in listOf(session to identity, "reopened" to identity, session to "clé:犬")) {
+            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                lateinit var host: FrameLayout
+                lateinit var window: NativeReverbWindow
+                fun install(activity: ComponentActivity) {
+                    host = FrameLayout(activity)
+                    activity.setContentView(host)
+                    val mounted = NativeReverbWindow(activity, host, NativeBlobBinding(activity)) { _, _ -> true }
+                    window = mounted
+                    activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+                        override fun onStart(owner: LifecycleOwner) = mounted.setStarted(true)
+                        override fun onStop(owner: LifecycleOwner) = mounted.setStarted(false)
+                        override fun onDestroy(owner: LifecycleOwner) = mounted.close()
+                    })
+                }
+                scenario.onActivity { install(it); window.present("library", page("old-action", oldKey)) }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity {
+                    val editor = requireNotNull(host.findViewWithTag<EditText>("old-action"))
+                    assertTrue(editor.requestFocusFromTouch())
+                    editor.setSelection(2, 6)
+                    assertEquals(2, editor.selectionStart)
+                    assertEquals(6, editor.selectionEnd)
+                }
+                scenario.recreate()
+                scenario.onActivity {
+                    install(it)
+                    window.present("library", NativePage("Verifying", emptyList(), editorsReady = false))
+                    assertNull(host.findViewWithTag<View>("old-action"))
+                    val revision = app.smallthingz.nativecomponents.reverb.NativeLibraryEditors.verifiedRevision(
+                        id, 1, currentIdentity, 4097L, 8001L)
+                    val key = requireNotNull(app.smallthingz.nativecomponents.reverb.NativeLibraryEditors
+                        .forPage(revision, currentSession, true, false).key("rename"))
+                    window.present("library", page("current-action", key))
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity {
+                    val editor = requireNotNull(host.findViewWithTag<EditText>("current-action"))
+                    assertTrue(editor.isAttachedToWindow && editor.width > 0)
+                    assertEquals("same draft", editor.text.toString())
+                    if (currentSession == session && currentIdentity == identity) {
+                        assertTrue(editor.isFocused)
+                        assertEquals(2, editor.selectionStart)
+                        assertEquals(6, editor.selectionEnd)
+                    } else {
+                        assertFalse("Unverified historical selection leaked", editor.selectionStart == 2 && editor.selectionEnd == 6)
+                    }
+                }
+            }
         }
     }
 }

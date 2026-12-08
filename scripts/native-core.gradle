@@ -22,7 +22,6 @@ CapturePcmRing
 CaptureReadIdentity
 CaptureServiceUiOwner
 CaptureSettingsInputAdmission
-CloseableOwnership
 CommittedThemeState
 DeletionClaimCopyRecovery
 DocumentNativeIdentity
@@ -42,20 +41,10 @@ FlacAudio
 FlacEncoderFinalizer
 Formatters
 FrozenPcmRange
-IdentityFrameMailbox
 IncidentHistoryController
-LegacyReverbSavedState
-LegacyReverbSavedStateRegistry
 LibraryDeletionState
-LocalFeedbackTimeout
-nativeui/NativeLibrarySavedScrollPosition
 LibraryListItems
-LibraryListSnapshot
-LibraryRefreshQueue
 MainActivity
-MainPanelPolicy
-NativeDirectoryPickerRegistration
-NativeMainScreenSavedState
 NativeOnboardingDraft
 NativeOnboardingScreenOwner
 NativeQuickSettingsTilesOwner
@@ -65,10 +54,8 @@ NativeSettingsOwner
 NativeSettingsPersistence
 NativeSettingsSaveValidation
 NativeSettingsServiceBinding
-NoReplaceFileMove
 OnboardingAudioPreferences
 OnboardingFinishCoordinator
-OnboardingNavigationState
 OnboardingPermissionRequestSequence
 OptionalRecordingProbeCleanup
 OrderedStartupReads
@@ -78,11 +65,9 @@ PcmNormalizer
 PcmRateConverter
 PcmStreamNormalizer
 PersistentAudioChunkStore
-PlaybackPositionObservers
 PrefKey
 PreviewQuietCoordinator
 PreviewTrackQuietOwner
-ProgressiveWaveform
 QuickSaveFileReceiver
 QuickSaveTileAddedState
 QuickSaveTileOptions
@@ -107,19 +92,14 @@ RecordingFiles
 RecordingFrameCopy
 RecordingIncidentStore
 RecordingOpenActivity
-RecordingOpenDelivery
 RecordingOperationFailure
 RecordingOperationRegistry
 RecordingPlayback
-RecordingPlaybackOwnership
-RecordingPlaybackPresentation
 RecordingPlaybackRequest
 RecordingPlaybackService
-RecordingReadCleanup
 RecordingReadIdentity
 RecordingRecompression
 RecordingRenameConsent
-RecordingRenameDelivery
 RecordingRepository
 RecordingScrubAuthority
 RecordingTileService
@@ -132,10 +112,7 @@ RetentionRecovery
 ReverbConfig
 ReverbNotificationChannels
 ReverbService
-SettingsBackConfirmation
 SettingsChildEditorPolicy
-SettingsCommitBarrier
-SettingsDirectoryPickerState
 SettingsDraftController
 SettingsDraftRestoration
 SettingsInteractionRecovery
@@ -144,13 +121,10 @@ SettingsOutputFormatPolicy
 SettingsRuntimeApply
 SettingsRuntimeLifetime
 SettingsSaveAdmission
-SettingsSaveContinuation
 SettingsScreen
-ShuttlePcmNative
 ShuttlePhaseAlignment
 SilenceCalibration
 SilenceCalibrationHistogram
-SilenceCurveGesture
 SilenceGate
 SilenceGatePreferences
 SilenceSampleOwner
@@ -183,7 +157,7 @@ androidComponents.finalizeDsl { dsl ->
     }
     // ChoiceRow and ChoiceWheel are internal to the Kotlin module that compiles them.
     def componentAndroid = rootProject.file('native-components/platform/android')
-    def choiceSources = ['ChoiceRow.kt', 'ChoiceStyle.kt', 'ChoiceWheel.kt', 'NativeSurfaceMaterial.kt']
+    def choiceSources = ['ChoiceRow.kt', 'ChoiceStyle.kt', 'ChoiceWheel.kt', 'NativeSurfaceMaterial.kt', 'NativeListViewportPosition.kt']
     def otherComponentSources = fileTree(componentAndroid) {
         include '**/*.kt', '**/*.java'
         exclude choiceSources
@@ -193,7 +167,9 @@ androidComponents.finalizeDsl { dsl ->
     main.java.setSrcDirs(['src/nativeAndroid/java', rootProject.file('native-components/app/reverb/android/java'),
         rootProject.file('native-components/app/reverb/android/panel/java')])
     main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid,
-        rootProject.file('native-components/app/reverb/android/kotlin')])
+        rootProject.file('native-components/app/reverb/android/kotlin'),
+        rootProject.file('native-components/platform/android-coroutines'),
+        rootProject.file('native-components/app/reverb/android-coroutines/kotlin')])
     main.kotlin.exclude((excluded + otherComponentSources) as String[])
 }
 
@@ -209,7 +185,7 @@ if (System.getProperty('os.name') == 'Linux') {
     def hostCore = tasks.register('buildReverbLinuxTestCore', Exec) {
         inputs.file hostScript
         inputs.file hostAndroidJar
-        inputs.files(fileTree(platform) { include '*.c', '*.cpp', 'cpp/*.c', 'cpp/*.cpp', 'cpp/*.inc', 'cpp/*.hpp', 'java/**/*.java' })
+        inputs.files(fileTree(platform) { include '*.c', '*.cpp', 'cpp/*.c', 'cpp/*.cpp', 'cpp/*.inc', 'cpp/*.h', 'cpp/*.hpp', 'java/**/*.java' })
         inputs.property 'hostArch', System.getProperty('os.arch')
         inputs.property 'javaHome', System.getProperty('java.home')
         outputs.file hostDir.map { it.file('libreverb_file_move.so') }

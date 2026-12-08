@@ -144,7 +144,7 @@ class NativeLibraryRangeGestureTest {
         try {
             val bytes = ByteArray(duration * 16) // 8 kHz mono PCM16
             file.outputStream().use {
-                it.write(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, bytes.size.toLong()))
+                it.write(PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, bytes.size.toLong()))
                 it.write(bytes)
             }
             val row = recording(file.path, duration, file.length(), resolveFileIdentity(file))

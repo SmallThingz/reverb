@@ -1,5 +1,10 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.runSettingsSaveContinuation
+import app.smallthingz.nativecomponents.reverb.NotificationDurationInteractionState
+import app.smallthingz.nativecomponents.reverb.SettingsBackConfirmation
 import app.smallthingz.nativecomponents.reverb.hasAllFilesAccess
 import app.smallthingz.nativecomponents.reverb.hasRecordingAudioReadPermission
 import app.smallthingz.nativecomponents.reverb.isIgnoringBatteryOptimizations
@@ -28,6 +33,17 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 
+/** Only the still-visible submitted owner may leave after releasing focus. */
+internal inline fun finishSettingsSaveHandoff(
+    submittedOwner: Any,
+    currentVisibleOwner: () -> Any?,
+    releaseInputFocus: () -> Unit,
+    onBack: () -> Unit,
+) {
+    releaseInputFocus()
+    if (currentVisibleOwner() === submittedOwner) onBack()
+}
+
 /**
  * Released Settings effects/actions owned by one retained native panel. The existing draft,
  * transaction, calibration, directory request and tile editor remain their respective authorities.
@@ -53,6 +69,7 @@ internal class NativeSettingsOwner(
     private var closed = false
     private var started = false
     private var changed: () -> Unit = {}
+    var resetRawBackOnPause: (() -> Unit)? = null
     private var draftReconciliationDepth = 0
     private var previousPresentation: SettingsDraftPresentation? = null
     private val backConfirmation = SettingsBackConfirmation()
@@ -147,7 +164,11 @@ internal class NativeSettingsOwner(
 
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
-            Lifecycle.Event.ON_PAUSE -> { resetBackConfirmation(); notifyChanged() }
+            Lifecycle.Event.ON_PAUSE -> {
+                resetBackConfirmation()
+                resetRawBackOnPause?.invoke()
+                notifyChanged()
+            }
             Lifecycle.Event.ON_START -> refreshMoveAvailability()
             Lifecycle.Event.ON_STOP -> moveAvailability.hide()
             Lifecycle.Event.ON_RESUME -> if (batteryObserverInstalled) {
@@ -304,14 +325,17 @@ internal class NativeSettingsOwner(
         val current = state
         if (!acceptsInput(renderedActivation) || !current.hasUnsavedChanges || settingsCommitBlocked) return
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val currentVisibleOwner: () -> Any? = {
+                val visible = state
+                visible.activation.takeIf { visible.active && isPanelActive() && scope.isActive }
+            }
             runSettingsSaveContinuation(
                 submittedOwner = renderedActivation,
                 persistSettings = ::persistSettings,
-                currentVisibleOwner = {
-                    val visible = state
-                    visible.activation.takeIf { visible.active && isPanelActive() && scope.isActive }
+                currentVisibleOwner = currentVisibleOwner,
+                onSaved = {
+                    finishSettingsSaveHandoff(renderedActivation, currentVisibleOwner, releaseInputFocus, onBack)
                 },
-                onSaved = { releaseInputFocus(); onBack() },
             )
         }
     }
@@ -842,6 +866,7 @@ internal class NativeSettingsOwner(
     override fun close() {
         if (closed) return
         closed = true
+        resetRawBackOnPause = null
         cancelAutoStartPermissionRequest()
         draft.directoryPicker.setPanelActive(false)
         draft.dispose()

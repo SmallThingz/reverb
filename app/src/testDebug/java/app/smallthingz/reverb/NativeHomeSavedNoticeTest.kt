@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeSavedSummary
 import android.app.Application
 import android.view.View
 import android.view.ViewGroup
@@ -33,8 +34,9 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
     @get:Rule val temp = TemporaryFolder()
     private val boundRecorder = recorder()
     private val recorderCallbacks = Shadow.extract<HomeClearServiceShadow>(boundRecorder)
-    private val saved get() = screen.page().items.singleOrNull { it.id == "home.status" }?.label ==
-        activity.getString(R.string.recording_saved)
+    private val saved get() = screen.page().let { page ->
+        page.homeCaptureSummary is HomeSavedSummary && page.items.none { it.id == "home.status" }
+    }
 
     @Before fun start() {
         activity.setContentView(FrameLayout(activity), ViewGroup.LayoutParams(
@@ -75,8 +77,7 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
         val receiver = submit()
         val decor = activity.window.decorView
         val page = screen.page()
-        val status = page.items.singleOrNull { it.id == "home.status" }
-        assertEquals("Pinned submission must still own the Saving row", activity.getString(R.string.saving), status?.label)
+        assertNoncancellableSaving(page)
         assertTrue(page.items.any { it.kind == "blob" })
         assertNull(page.sheet)
         assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
@@ -93,6 +94,13 @@ class NativeHomeSavedNoticeTest : HomeRecorderFixture() {
         visibleReceiver().fileReady(RecordingEntity(id, id, "audio/wav", 0, 1000, 24, "PCM",
             RecordingStorageType.FILE, ""))
         assertTrue("First visible terminal card missing for $id, process feedback=$newEvents", saved)
+        val summary = requireNotNull(screen.page().homeCaptureSummary as? HomeSavedSummary)
+        assertEquals(id, summary.title)
+        val duration = activity.getString(R.string.duration_seconds, 1L)
+        assertEquals("$duration • ${formatShortFileSize(24L)}", summary.metadata.subtitle)
+        val epochTime = android.text.format.DateFormat.getTimeFormat(activity).format(java.util.Date(0L))
+        assertEquals(epochTime, summary.metadata.timestamp)
+        assertNull(summary.metadata.playingDescription)
     }
 
     @Test

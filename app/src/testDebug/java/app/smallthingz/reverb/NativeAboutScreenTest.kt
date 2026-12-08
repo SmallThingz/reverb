@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeAboutBackdrop
+
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.content.Intent
 import android.content.res.Configuration
@@ -53,7 +55,7 @@ class NativeAboutScreenTest {
     private lateinit var sheet: ComponentDialog
     private var selectedTheme = 0
     private var dialogFontScale = 1f
-    private val screen = NativeAboutScreen(host) { theme ->
+    private val screen = createNativeAboutScreen(host) { theme ->
         selectedTheme = theme
         val context = if (dialogFontScale == 1f) host.activity else ContextThemeWrapper(host.activity, theme).apply {
             applyOverrideConfiguration(Configuration().apply { fontScale = dialogFontScale })
@@ -281,11 +283,11 @@ class NativeAboutScreenTest {
             out.writeBoolean(false)
         }
         val saved = NativeAboutBackdrop.save(bytes.toByteArray(), 17)
-        val caller = requireNotNull(NativeAboutBackdrop.restore(saved))
+        val caller = requireNotNull(restoreNativeAboutBackdrop(saved))
         assertEquals("home", caller.route)
         assertEquals("À propos", caller.page.items.single().label)
         assertEquals(17, caller.scroll)
-        assertNull(NativeAboutBackdrop.restore(NativeAboutBackdrop.save(byteArrayOf(0), 0)))
+        assertNull(restoreNativeAboutBackdrop(NativeAboutBackdrop.save(byteArrayOf(0), 0)))
     }
 
     @Test fun stoppingAndRestartingDoesNotPopCallerAndSystemBackPopsOnce() {

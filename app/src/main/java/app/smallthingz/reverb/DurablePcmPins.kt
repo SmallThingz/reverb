@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants

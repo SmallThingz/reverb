@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.silenceFrequencyFraction
+
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI

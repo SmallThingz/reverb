@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.HomeSavingSummary
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.os.Bundle
@@ -27,6 +29,19 @@ import org.robolectric.util.ReflectionHelpers
     instrumentedPackages = ["app.smallthingz.reverb.ReverbService"])
 class NativeHomeCapturePollingTest : HomeRecorderFixture() {
     @get:Rule val temp = TemporaryFolder()
+
+    private fun assertCancellableSaving(page: NativePage) {
+        val saving = requireNotNull(page.homeCaptureSummary as? HomeSavingSummary)
+        assertEquals(activity.getString(R.string.saving), saving.title)
+        assertEquals(activity.getString(R.string.app_name), saving.appName)
+        assertEquals(activity.getString(R.string.in_progress), saving.inProgress)
+        val status = page.items.single { it.id == "home.status" }
+        assertEquals("text", status.kind)
+        assertEquals(saving.title, status.label)
+        val cancel = page.items.single { it.id == "export.cancel" }
+        assertEquals(activity.getString(R.string.common_cancel), cancel.label)
+        assertTrue(cancel.enabled)
+    }
 
     private fun item(id: String) = screen.page().items.single { it.id == id }
     private fun ReverbService.StateCallback.reply(generation: Long = 1, active: BufferSlot? = ONE_SHOT,
@@ -70,11 +85,11 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         poll()
         deliver(2, exporting = true)
         assertTrue(item("home.select.loop").checked)
-        assertFalse(item("export.cancel").enabled)
+        assertNoncancellableSaving(screen.page())
         service.cancellable = true
         poll()
         deliver(2, exporting = true)
-        assertTrue(item("export.cancel").enabled)
+        assertCancellableSaving(screen.page())
         shadowOf(activity.application).denyPermissions(RECORD_AUDIO)
         poll()
         deliver(2, exporting = true)
@@ -83,7 +98,7 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         poll()
         deliver(2, exporting = true)
         assertTrue(item("home.select.loop").checked)
-        assertTrue(item("export.cancel").enabled)
+        assertCancellableSaving(screen.page())
     }
 
     @Test fun fullStoppedOneShotAdmitsAuditionAndBufferSwipeWithoutCapture() {
@@ -98,7 +113,9 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         poll()
         val afterExport = recorder.reads.last()
 
-        val motion = NativeScreenMotion(activity).apply {
+        val motion = NativeScreenMotion(
+            activity, R.drawable.reverb_icon_arrow_back, R.drawable.reverb_icon_warning, R.string.back,
+        ) { reverbButtonPresentation }.apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             admitsHomeOrigin = { hasWindowFocus() && admitsNativeHomePull("home", screen.page()) }
             admitsHome = { _, _ -> admitsHomeOrigin() }
@@ -210,7 +227,7 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         assertFalse(loading.checked)
         assertFalse(loading.enabled)
         assertEquals("", loading.value)
-        assertEquals("—", item("home.primary").label)
+        assertFalse(screen.page().items.any { it.id == "home.primary" || it.id == "home.secondary" })
 
         val service = recorder()
         connect(service)
@@ -218,7 +235,7 @@ class NativeHomeCapturePollingTest : HomeRecorderFixture() {
         assertTrue(item("home.select.one").checked)
         assertFalse(item("home.capture.one").checked)
         assertEquals(formatShortTimer(13f), item("home.primary").label)
-        assertEquals(formatShortFileSize(12345L), item("home.secondary").label)
+        assertFalse(screen.page().items.any { it.id == "home.secondary" })
         poll()
         service.reads().last().reply(active = LOOPING, listening = true)
         assertTrue(item("home.select.one").checked)

@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+
 import android.app.Application
 import org.junit.Assert.*
 import org.junit.Test
@@ -25,7 +27,13 @@ class NativeHomeClearFeedbackTest : HomeRecorderFixture() {
         recorder.clear(7, BufferClearPhase.RUNNING)
         connect(recorder)
         val stale = Shadow.extract<HomeClearServiceShadow>(recorder).reads.single()
-        assertTrue(screen.page().items.any { it.id == "clear.cancel.7" })
+        val activePage = screen.page()
+        val progressSheet = requireNotNull(activePage.sheet)
+        assertEquals(7L, requireNotNull(progressSheet.clearProgress).operationId)
+        val cancel = progressSheet.actions.single()
+        assertEquals("clear.cancel.7", cancel.id)
+        assertTrue(cancel.enabled)
+        assertFalse(activePage.items.any { it.id == "clear.cancel.7" || it.id == "home.status" })
         screen.stop()
         assertTrue(activity.connections.isEmpty())
         assertEquals(BufferClearPhase.RUNNING, recorder.currentBufferClearStatus()?.phase)
@@ -44,7 +52,8 @@ class NativeHomeClearFeedbackTest : HomeRecorderFixture() {
         poll()
         val sheet = requireNotNull(screen.page().sheet)
         assertEquals("Clear failed while Home was unbound", sheet.message)
-        assertFalse(screen.page().items.any { it.id == "clear.cancel.7" })
+        assertNull(sheet.clearProgress)
+        assertFalse(sheet.actions.any { it.id == "clear.cancel.7" })
         screen.action(sheet.dismissId, "")
         poll()
         assertNull(screen.page().sheet)

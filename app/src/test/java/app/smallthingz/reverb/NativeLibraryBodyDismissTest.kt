@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeLibraryPanelViewport
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.graphics.Rect
 import android.os.Looper

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreenMotion
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.animation.ValueAnimator
 import android.content.Context
@@ -126,7 +129,7 @@ class NativeActivityPanelBackRevocationTest : InlineLibraryPlaybackFixture() {
             assertTrue(library !== previous && library.previewsRouteBack)
             assertNull(detail)
             gesture(.4f)
-            val ownerAtStart = ReflectionHelpers.getField<NativeScreen?>(activity, "trackedPanel")
+            val ownerAtStart = ReflectionHelpers.getField<NativeScreen<NativePage>?>(activity, "trackedPanel")
 
             proof.complete(listOf(a, b))
             idle()

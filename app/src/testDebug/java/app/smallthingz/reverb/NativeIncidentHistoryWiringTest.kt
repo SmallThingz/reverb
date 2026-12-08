@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import android.app.Application
 import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,10 +32,10 @@ class NativeIncidentHistoryWiringTest {
                 val owners = MainActivity::class.java.getDeclaredField("owners")
                     .apply { isAccessible = true }.get(activity) as Map<*, *>
                 val home = owners["home"] as NativeHomeScreen
-                fun history(screen: NativeScreen) = screen.javaClass.getDeclaredField("incidents")
+                fun history(screen: NativeScreen<NativePage>) = screen.javaClass.getDeclaredField("incidents")
                     .apply { isAccessible = true }.get(screen) as NativeIncidentHistory
                 val shared = history(home)
-                var retired: NativeScreen? = null
+                var retired: NativeScreen<NativePage>? = null
                 repeat(3) {
                     home.action("nav:incidents", "")
                     val incidents = owners["incidents"] as NativeIncidentsScreen

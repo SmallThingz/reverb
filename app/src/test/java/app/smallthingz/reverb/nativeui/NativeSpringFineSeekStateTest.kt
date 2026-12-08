@@ -2,11 +2,12 @@ package app.smallthingz.reverb.nativeui
 
 import android.app.Application
 import android.graphics.PointF
+import app.smallthingz.nativecomponents.reverb.NativeWindowFineSeek
 import app.smallthingz.reverb.NativeFineSeekRateFixture
 import app.smallthingz.reverb.NativeFineSeekRateFixture.Contact
 import app.smallthingz.reverb.NativeFineSeekRateFixture.Geometry
-import app.smallthingz.reverb.NativeWindowFineSeek
 import app.smallthingz.reverb.PreviewFixtureCleanup
+import app.smallthingz.reverb.R
 import app.smallthingz.reverb.ReverbAndroidRuntime
 import app.smallthingz.reverb.releasedFineSeekDisplayDelta
 import org.junit.After
@@ -131,7 +132,7 @@ class NativeSpringFineSeekStateTest {
     }
 
     @Test fun releaseClearsTheGestureAndBindingWhenItsCancelCallbackThrows() {
-        val slot = NativeWindowFineSeek()
+        val slot = NativeWindowFineSeek(R.string.player_play, R.string.player_pause)
         val h = harness(windowSlot = slot)
         val retired = checkNotNull(slot.view)
         val retiredHandle = h.handle

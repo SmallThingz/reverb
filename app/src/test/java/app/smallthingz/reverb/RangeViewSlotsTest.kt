@@ -1,10 +1,12 @@
 package app.smallthingz.reverb
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import android.graphics.Rect
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
+import app.smallthingz.nativecomponents.reverb.applyMountedSceneBounds
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
 import org.junit.After
 import org.junit.Assert.*
@@ -51,6 +53,47 @@ class RangeViewSlotsTest {
         assertSame(p, view.layoutParams)
         assertFalse(host.isLayoutRequested)
         assertFalse(view.isLayoutRequested)
+    }
+
+    @Test fun sceneBoundsCompareOnlyTheFourPhysicalFieldsAndReplaceOnChange() {
+        val info = context.applicationInfo
+        val flags = info.flags
+        info.flags = flags or ApplicationInfo.FLAG_SUPPORTS_RTL
+        try {
+            val host = FrameLayout(context).apply { layoutDirection = View.LAYOUT_DIRECTION_RTL }
+            val child = View(context)
+            val old = FrameLayout.LayoutParams(32, 18, Gravity.START or Gravity.TOP).apply {
+                leftMargin = 7
+                topMargin = 9
+            }
+            host.addView(child, old)
+            layout(host)
+            assertSame(host, child.parent)
+            assertEquals(View.LAYOUT_DIRECTION_RTL, host.layoutDirection)
+            val words = intArrayOf(91, 92, 93, 7, 9, 39, 27)
+            child.applyMountedSceneBounds(words, 2)
+            assertSame(old, child.layoutParams)
+            assertEquals(Gravity.START or Gravity.TOP, old.gravity)
+            assertFalse(host.isLayoutRequested)
+
+            words[5] = 41 // change only right; same physical left and top
+            child.applyMountedSceneBounds(words, 2)
+            val next = child.layoutParams as FrameLayout.LayoutParams
+            assertNotSame(old, next)
+            assertEquals(Gravity.LEFT or Gravity.TOP, next.gravity)
+            assertFalse(next.isMarginRelative)
+            assertEquals(7, next.leftMargin)
+            assertEquals(9, next.topMargin)
+            assertEquals(34, next.width)
+            assertEquals(18, next.height)
+            layout(host)
+            assertEquals(Rect(7, 9, 41, 27), Rect(child.left, child.top, child.right, child.bottom))
+            child.applyMountedSceneBounds(words, 2)
+            assertSame(next, child.layoutParams)
+            assertFalse(host.isLayoutRequested)
+        } finally {
+            info.flags = flags
+        }
     }
 
     @Test fun matchingAbsoluteBoundsDoNotHideStaleRelativeMargins() {

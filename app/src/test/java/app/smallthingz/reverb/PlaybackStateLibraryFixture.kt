@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+
+import app.smallthingz.nativecomponents.reverb.LibraryDetailMode
 import android.Manifest
 import android.app.AppOpsManager
 import android.app.Application
@@ -411,7 +414,7 @@ internal class PlaybackConsentMedia(private val app: Application, template: Reco
     init {
         val bytes = ByteArray(32_000)
         file.outputStream().use {
-            it.write(buildWavHeaderBytes(8000, 1, PcmSampleFormat.PCM_16, bytes.size.toLong()))
+            it.write(PcmSampleFormat.PCM_16.wavEncoding.header(8000, 1, bytes.size.toLong()))
             it.write(bytes)
         }
         row = template.copy(id = uri.toString(), sizeBytes = file.length(), storageType = RecordingStorageType.MEDIASTORE,

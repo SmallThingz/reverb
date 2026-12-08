@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilenceCurveGesture
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import app.smallthingz.nativecomponents.reverb.SettingsCurve
 import org.junit.Assert.*
 import org.junit.Test

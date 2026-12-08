@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.throwAfterClosePreservingPrimary
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context

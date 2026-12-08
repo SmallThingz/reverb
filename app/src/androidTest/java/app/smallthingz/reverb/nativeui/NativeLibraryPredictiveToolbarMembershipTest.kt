@@ -1,5 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.nativecomponents.reverb.NativeLibrarySlot
+
+import app.smallthingz.nativecomponents.reverb.NativeScreen
+
 import app.smallthingz.nativecomponents.reverb.NativeRouteStack
 import android.content.Context
 import android.graphics.Bitmap
@@ -33,7 +37,7 @@ class NativeLibraryPredictiveToolbarMembershipTest {
 
         init {
             @Suppress("UNCHECKED_CAST")
-            val owners = field("owners").get(activity) as MutableMap<String, NativeScreen>
+            val owners = field("owners").get(activity) as MutableMap<String, NativeScreen<NativePage>>
             val routes = field("routes").get(activity) as NativeRouteStack
             owners[routes.current]?.stop()
             field("routes").set(activity, NativeRouteStack(false, listOf("home", "library")))
@@ -240,6 +244,104 @@ class NativeLibraryPredictiveToolbarMembershipTest {
             assertNotSame(slots, checkNotNull(failed.libraryWindow).slots)
             assertTrue(checkNotNull(tag("save-jobs-retry")).isEnabled)
             assertTrue(failed.items.single { it.id == "save-job:" + save.id }.value.isNotBlank())
+        }
+    }
+
+    @Test fun lateSelectionTerminalCannotRemoveTheReplacementToolbarUnderlay() = mounted {
+        runOnDeviceMain {
+            selected()
+            val edge = BackEventCompat.EDGE_LEFT
+            val clear = requireNotNull(tag("library.selection.clear"))
+            val restX = clear.translationX
+            val old = requireNotNull(screen.currentSelectionBack())
+            window.librarySelectionBackFrame(old, true, .25f, edge)
+            val retired = requireNotNull(tag("nav:settings"))
+            assertTrue(retired.isAttachedToWindow)
+            window.librarySelectionBackFrame(old, false, 0f, edge)
+            screen.cancelSelectionBack(old)
+            assertFalse(retired.isAttachedToWindow)
+
+            // Same selected recording and toolbar actions, distinct predictive gesture owner.
+            val current = requireNotNull(screen.currentSelectionBack())
+            assertNotSame(old, current)
+            window.librarySelectionBackFrame(current, true, .625f, edge)
+            val replacement = requireNotNull(tag("nav:settings"))
+            assertNotSame(retired, replacement)
+            val shiftedX = clear.translationX
+            assertNotEquals(restX, shiftedX, 0f)
+
+            window.librarySelectionBackFrame(old, false, 0f, edge)
+            assertSame(replacement, tag("nav:settings"))
+            assertTrue(replacement.isAttachedToWindow)
+            assertSame(clear, tag("library.selection.clear"))
+            assertEquals(shiftedX, clear.translationX, 0f)
+
+            // The identical terminal frame from the current owner must still remove it.
+            window.librarySelectionBackFrame(current, false, 0f, edge)
+            assertFalse(replacement.isAttachedToWindow)
+            assertNull(tag("nav:settings"))
+            assertEquals(restX, clear.translationX, 0f)
+            screen.cancelSelectionBack(current)
+        }
+    }
+
+    @Test fun retiredSelectCannotSpendTheReopenedLibraryMenusIdenticalAction() = mounted {
+        fun recording(): Button? {
+            val matches = arrayListOf<View>()
+            root.findViewsWithText(matches, row.displayName, View.FIND_VIEWS_WITH_TEXT)
+            return matches.filterIsInstance<Button>().singleOrNull { it.text.toString().substringBefore('\n') == row.displayName }
+        }
+        // As in NativeActivityAnchoredMenuTest, inspect only the physical PopupWindow
+        // surface. All opening, dismissal and action dispatch below use its real controls.
+        fun panel(): android.widget.ScrollView? {
+            val owner = window.javaClass.getDeclaredField("anchoredMenu").run { isAccessible = true; get(window) }
+            val popup = owner.javaClass.getDeclaredField("menu").run { isAccessible = true; get(owner) }
+            return (popup as? app.smallthingz.nativecomponents.reverb.NativeAnchoredMenu)?.panel
+        }
+        await("Library recording visible") { recording()?.getGlobalVisibleRect(Rect()) == true }
+        lateinit var anchor: Button
+        lateinit var first: android.widget.ScrollView
+        lateinit var stale: Button
+        lateinit var id: String
+        runOnDeviceMain {
+            anchor = requireNotNull(recording())
+            assertTrue(anchor.performLongClick())
+            val menu = requireNotNull(publish().anchoredMenu)
+            id = menu.anchorId + ".select"
+            assertTrue(menu.actions.single { it.id == id }.enabled)
+        }
+        await("First popup has focus") { panel()?.hasWindowFocus() == true }
+        runOnDeviceMain {
+            first = requireNotNull(panel())
+            stale = requireNotNull(first.findViewWithTag<Button>(id))
+            assertTrue(stale.isEnabled && stale.isAttachedToWindow)
+            assertTrue(first.performAccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS, null))
+            assertNull(publish().anchoredMenu)
+        }
+        await("Original anchor regained window focus") { !first.isAttachedToWindow && anchor.hasWindowFocus() }
+        runOnDeviceMain {
+            assertSame(anchor, recording())
+            assertTrue(anchor.performLongClick())
+            assertTrue(requireNotNull(publish().anchoredMenu).actions.single { it.id == id }.enabled)
+        }
+        await("New popup owns focus on the same recording") { panel()?.hasWindowFocus() == true }
+        runOnDeviceMain {
+            val current = requireNotNull(panel())
+            val select = requireNotNull(current.findViewWithTag<Button>(id))
+            assertNotSame(first, current)
+            assertNotSame(stale, select)
+            assertFalse(stale.isAttachedToWindow)
+            stale.performClick()
+            first.performAccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS, null)
+            assertFalse(activity.dispatchNativeAction(id, ""))
+            assertSame(current, panel())
+            assertTrue(current.isAttachedToWindow && select.isEnabled)
+            assertNotNull(screen.page().anchoredMenu)
+            assertNull(tag("library.selection.clear"))
+            assertTrue(select.performClick())
+            assertNull(publish().anchoredMenu)
+            assertTrue(requireNotNull(recording()).isSelected)
+            assertNotNull(tag("library.selection.clear"))
         }
     }
 }

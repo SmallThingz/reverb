@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.RecordingReadCleanup
+import app.smallthingz.nativecomponents.reverb.runCleanupReportingThrowable
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -748,7 +752,7 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
     )
     val sourceStep = if (outputFrames == 1) speed.toDouble() else
         (inputFrames - 1).toDouble() / (outputFrames - 1)
-    ShuttlePcmNative.filter(input, 0, inputFrames, channelCount, reverse,
+    ShuttlePcmBinding.worker.filter(input, 0, inputFrames, channelCount, reverse,
         outputFrames, outputFrames, sourceStep)?.let { samples ->
         for (frame in 0 until outputFrames) {
             if ((frame and 127) == 0) checkPcmConversionNotInterrupted()
@@ -923,39 +927,6 @@ internal fun crossfadeShuttlePcm16(
         ByteArray(0)
     }
     return ShuttleCrossfadeResult(output, tail)
-}
-
-internal data class ProgressiveWaveformSnapshot(
-    val values: FloatArray,
-    val builtCount: Int,
-)
-
-internal class ProgressiveWaveformAccumulator(
-    bucketCount: Int,
-    targetPublishCount: Int = 32,
-) {
-    private val values = FloatArray(bucketCount.coerceAtLeast(0))
-    private val publishStride = if (values.isEmpty()) 1 else
-        ((values.size + targetPublishCount.coerceAtLeast(1) - 1) / targetPublishCount.coerceAtLeast(1))
-            .coerceAtLeast(1)
-    private var builtCount = 0
-    private var lastPublishedCount = 0
-
-    fun record(index: Int, magnitude: Float): ProgressiveWaveformSnapshot? {
-        if (index !in values.indices) return null
-        values[index] = magnitude.coerceIn(0f, 1f)
-        builtCount = maxOf(builtCount, index + 1)
-        if (builtCount < values.size && builtCount - lastPublishedCount < publishStride) return null
-        return snapshot()
-    }
-
-    fun finish(): ProgressiveWaveformSnapshot? =
-        if (builtCount > lastPublishedCount) snapshot() else null
-
-    private fun snapshot(): ProgressiveWaveformSnapshot {
-        lastPublishedCount = builtCount
-        return ProgressiveWaveformSnapshot(values.copyOf(), builtCount)
-    }
 }
 
 internal enum class RangeWaveformPass(
@@ -1738,7 +1709,7 @@ internal class TimelineAudioPreviewController(
                 // Bounds may have changed while source/track creation was in flight.
                 shuttleCommand.get()?.let { requestShuttleTransportReset(shuttleTrack, it.transportEpoch) }
             }
-            nativeScratchRun = ShuttlePcmNative.openRun()
+            nativeScratchRun = ShuttlePcmBinding.worker.openRun()
             val shuttleOwner = quietOwner(shuttleTrack)
             val budget = ShuttleRenderBudget(shuttleSampleRate)
             // A transport reset must not restart a physical owner's no-progress deadline.

@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.IdentityFrameMailbox
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
@@ -86,6 +87,48 @@ class VisualizationAnalyzerEpochTest {
             service.clearVisualizationCallback(replacement)
             service.clearVisualizationCallback(old)
             shadowOf(looper).idle()
+        }
+    }
+
+    @Test fun queuedMainDispatchDrainsOnlyTheReopenedCallbackEpoch() {
+        val service = Robolectric.buildService(ReverbService::class.java).get()
+        val main = shadowOf(Looper.getMainLooper())
+        @Suppress("UNCHECKED_CAST")
+        val mailbox = ReverbService::class.java.getDeclaredField("visualizationCallbacks").run {
+            isAccessible = true
+            get(service) as IdentityFrameMailbox<ReverbService.VisualizationCallback, ReverbService.VisualizationFrame>
+        }
+        val publish = ReverbService::class.java.getDeclaredMethod(
+            "publishVisualization", ByteArray::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, ReverbService.BufferSlot::class.java, CaptureReadIdentity::class.java,
+        ).apply { isAccessible = true }
+        val frames = mutableListOf<ReverbService.VisualizationFrame>()
+        val callback = ReverbService.VisualizationCallback { frames += it }
+        val pcm = ByteArray(960)
+        fun read() = CaptureReadIdentity(0, 0, 0, 0, 48_000, 1, 2, 2, 0,
+            visualizationEpoch = checkNotNull(mailbox.currentEpoch()))
+        fun offer(read: CaptureReadIdentity, slot: ReverbService.BufferSlot) {
+            publish.invoke(service, pcm, 0, pcm.size, slot, read)
+        }
+        try {
+            service.setVisualizationCallback(callback)
+            val retired = read()
+            offer(retired, ReverbService.BufferSlot.LOOPING)
+            assertTrue(mailbox.hasPending())
+            service.clearVisualizationCallback(callback)
+            service.setVisualizationCallback(callback)
+            val reopened = read()
+            assertNotEquals(retired.visualizationEpoch, reopened.visualizationEpoch)
+            assertFalse(mailbox.hasPending())
+            offer(reopened, ReverbService.BufferSlot.ONE_SHOT)
+            offer(retired, ReverbService.BufferSlot.LOOPING)
+            assertTrue(frames.isEmpty())
+            main.idle()
+            assertEquals(listOf(ReverbService.BufferSlot.ONE_SHOT), frames.map { it.bufferSlot })
+            assertFalse(mailbox.hasPending())
+        } finally {
+            service.clearVisualizationCallback(callback)
+            main.idle()
         }
     }
 }

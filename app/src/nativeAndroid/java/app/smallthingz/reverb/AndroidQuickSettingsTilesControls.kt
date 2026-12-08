@@ -1,6 +1,13 @@
 package app.smallthingz.reverb
 
+import android.graphics.Bitmap
 import app.smallthingz.nativecomponents.reverb.PlayerTime.quickTileRepresentableSeconds
+import app.smallthingz.nativecomponents.reverb.reverbQuickTileBitmap
+
+/** Native-Android counterpart of the legacy icon recipe for shared tile service/prompt callers. */
+internal fun quickSaveTileBitmap(buffer: ReverbService.BufferSlot, amount: Int, unit: QuickSaveUnit,
+                                 pixels: Int = 96): Bitmap =
+    reverbQuickTileBitmap(buffer == ReverbService.BufferSlot.LOOPING, amount, unit.symbol, pixels)
 
 internal data class TileCapacity(val maximumSeconds: Int, val retainedSeconds: Double?)
 

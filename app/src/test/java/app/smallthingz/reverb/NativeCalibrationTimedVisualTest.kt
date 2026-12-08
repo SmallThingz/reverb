@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+import app.smallthingz.nativecomponents.reverb.NativeSettingsCalibrationSlots
+
 import app.smallthingz.nativecomponents.reverb.NativeWaveformClock
 import app.smallthingz.nativecomponents.reverb.ReverbMaterialBinding
 import android.animation.ValueAnimator
@@ -47,7 +50,7 @@ class NativeCalibrationTimedVisualTest {
     private class Mount(val activity: Activity, val layer: FrameLayout) {
         val frames = Frames()
         val actions = mutableListOf<String>()
-        val slots = NativeSettingsCalibrationSlots(frames) { id, value ->
+        val slots = NativeSettingsCalibrationSlots(ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press, clearanceDialResources, frames) { id, value ->
             assertEquals("calibration.press", id)
             actions += value
         }
@@ -102,6 +105,70 @@ class NativeCalibrationTimedVisualTest {
 
     private fun raster(view: View) = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         .also { view.draw(Canvas(it)) }
+
+    @Test fun calibrationRippleUsesMeasuredRadiusAfterResizeAndThemeRebind() = mounted {
+        for (darkTheme in listOf(false, true)) {
+            dark = darkTheme
+            val button = bind("idle", null, sample = null)
+            fun assertRadius(expected: Int) {
+                val ripple = button.foreground as android.graphics.drawable.RippleDrawable
+                assertEquals(expected, ripple.radius)
+                val ink = NativeSurfaceMaterial.color(button.context, darkTheme, NativeSurfaceMaterial.NEUTRAL_INK)
+                assertEquals((ink and 0xffffff) or (26 shl 24), ripple.color.defaultColor)
+            }
+            // This fixture is mdpi. Values come from the released row's diagonal/2 + 10dp rule.
+            assertRadius(173) // 320 x 64
+            for ((w, h, expected) in listOf(Triple(40, 40, 38), Triple(120, 20, 71), Triple(1, 1, 11))) {
+                button.layout(0, 0, w, h)
+                assertRadius(expected)
+            }
+            val same = bind("timed", .5f)
+            assertSame(button, same)
+            assertRadius(173)
+        }
+    }
+
+    @Test fun calibrationDoesNotInheritFrameworkButtonElevationInEitherTheme() = mounted {
+        for ((theme, darkTheme) in listOf(R.style.Theme_Reverb_Light to false, R.style.Theme_Reverb_Dark to true)) {
+            val themed = android.view.ContextThemeWrapper(activity, theme)
+            // The real app theme must exercise the platform default that this owner replaces.
+            val stock = android.widget.Button(themed)
+            assertNotNull(stock.stateListAnimator)
+            stock.stateListAnimator = null
+            val button = NativeCalibrationPressButton(themed, ReverbCalibrationFaceIds.press, Frames()) { }
+            fun assertFlat() {
+                assertNull(button.stateListAnimator)
+                assertEquals(0f, button.elevation, 0f)
+                assertEquals(0f, button.translationZ, 0f)
+            }
+            try {
+                assertFlat()
+                layer.addView(button, 320, 64)
+                button.layout(0, 0, 320, 64)
+                for (mode in listOf("idle", "holding", "timed")) {
+                    val label = when (mode) {
+                        "holding" -> R.string.silence_release_to_finish
+                        "timed" -> R.string.common_cancel
+                        else -> R.string.silence_calibrate
+                    }
+                    button.bind(NativeItem("calibration.press", themed.getString(label), mode,
+                        "settings-calibration", calibrationSampleId = 77L, calibrationProgress = .5f), darkTheme)
+                    for (enabled in listOf(true, false)) for (pressed in listOf(true, false)) {
+                        button.isEnabled = enabled
+                        button.isPressed = pressed
+                        button.jumpDrawablesToCurrentState()
+                        assertFlat()
+                    }
+                }
+                layer.removeView(button)
+                layer.addView(button, 320, 64)
+                assertFlat()
+            } finally {
+                button.retire()
+                layer.removeView(button)
+            }
+        }
+    }
 
     @Test fun onlyTimedCancelPaintsTheLeadingCloseAtReleasedSizeGapAndInk() = mounted {
         for (night in listOf(false, true)) for (rtl in listOf(false, true)) {
@@ -209,5 +276,144 @@ class NativeCalibrationTimedVisualTest {
             assertNull(frames.next)
             assertFalse(button.isAttachedToWindow)
         }
+    }
+
+    @Test fun heldPulseUsesOneReversingPlatformAnimatorWhileTheCurrentFaceIsAttached() = mounted {
+        val button = bind("holding", null)
+        val field = button.javaClass.getDeclaredField("heldPulse").apply { isAccessible = true }
+        fun current() = field.get(button) as? ValueAnimator
+        val pulse = requireNotNull(current())
+        assertEquals(900L, pulse.duration)
+        assertEquals(ValueAnimator.REVERSE, pulse.repeatMode)
+        assertEquals(ValueAnimator.INFINITE, pulse.repeatCount)
+        assertTrue(pulse.interpolator is android.view.animation.AccelerateDecelerateInterpolator)
+        fun sample(time: Long, opacity: Float): Int {
+            pulse.currentPlayTime = time
+            assertEquals(opacity, pulse.animatedValue as Float, .0001f)
+            return raster(button).getPixel(20, 8)
+        }
+        val low = sample(0L, .45f)
+        val mid = sample(450L, .725f)
+        val high = sample(900L, 1f)
+        assertNotEquals(low, high)
+        assertNotEquals(low, mid)
+        assertEquals(mid, sample(1350L, .725f))
+        assertSame(button, bind("holding", null))
+        assertSame(pulse, current())
+        assertEquals(activity.getString(R.string.silence_sampling), ViewCompat.getStateDescription(button))
+
+        bind("timed", .4f)
+        assertNull(current())
+        assertFalse(pulse.isStarted)
+        bind("holding", null, sample = 2L, live = false)
+        assertNull(current())
+        assertSame(button, bind("holding", null, sample = 2L))
+        val again = requireNotNull(current())
+        assertNotSame(pulse, again)
+        layer.removeView(button)
+        assertNull(current())
+        assertFalse(again.isStarted)
+        layer.addView(button)
+        val visible = requireNotNull(current())
+        button.retire()
+        assertNull(current())
+        assertFalse(visible.isStarted)
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test fun closingDetachedPreviewLeavesSameSampleLiveFrameAndClickOwned() = mounted {
+        val live = bind("timed", 0f, sample = 31L)
+        assertSame(live, bind("timed", .75f, sample = 31L))
+        val scheduled = requireNotNull(frames.next)
+        val detached = FrameLayout(activity)
+        val preview = app.smallthingz.nativecomponents.reverb.NativeSettingsPreviewFaces(detached,
+            ReverbCalibrationFaceIds.curve, ReverbCalibrationFaceIds.press, clearanceDialResources,
+            R.string.compression_faster, R.string.compression_smaller, reverbTypography)
+        lateinit var copy: NativeCalibrationPressButton
+        try {
+            val item = NativeItem("calibration.press", activity.getString(R.string.common_cancel),
+                "timed", "settings-calibration", calibrationProgress = .25f, calibrationSampleId = 31L)
+            preview.place(listOf(item), intArrayOf(64, 0, 0, 0, 320, 64), dark, 1f)
+            assertEquals(1, detached.childCount)
+            copy = detached.getChildAt(0) as NativeCalibrationPressButton
+            assertNotSame(live, copy)
+            assertFalse(copy.isAttachedToWindow)
+            assertEquals(.25f, copy.createAccessibilityNodeInfo().rangeInfo.current, 0f)
+            assertFalse(copy.performClick())
+        } finally {
+            preview.close()
+        }
+        assertNull(copy.parent)
+        assertFalse(copy.performClick())
+        assertSame(layer, live.parent)
+        assertSame(scheduled, frames.next)
+        frames.at(1000)
+        assertNotNull(frames.next) // Live animation is still admitted and schedules its successor.
+        assertEquals(.75f, live.createAccessibilityNodeInfo().rangeInfo.current, 0f)
+        assertTrue(actions.isEmpty())
+        assertTrue(live.performClick())
+        assertEquals(listOf("click"), actions)
+    }
+
+    @Test fun heldPointerAndFrameworkClickCannotConsumeEachOthersTerminal() = mounted {
+        val press = bind("idle", null, sample = null)
+        var frameworkClicks = 0
+        press.setOnClickListener { frameworkClicks++ }
+        fun touch(action: Int, time: Long) {
+            val event = MotionEvent.obtain(1000L, time, action, press.width / 2f, press.height / 2f, 0)
+            try { assertTrue(press.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        touch(MotionEvent.ACTION_DOWN, 1000L)
+        assertEquals(listOf("down"), actions)
+        // Even before the owner publishes holding, the physical pointer already owns DOWN.
+        assertFalse(press.performClick())
+        assertSame(press, bind("holding", null, sample = 37L))
+        assertFalse(press.performClick())
+        assertEquals(0, frameworkClicks)
+        assertEquals(listOf("down"), actions)
+        touch(MotionEvent.ACTION_UP, 1032L)
+        assertEquals(listOf("down", "tap"), actions)
+
+        // Pointer is gone, but a still-published holding sample is not a timed Cancel.
+        assertFalse(press.performClick())
+        assertSame(press, bind("timed", .25f, sample = 37L))
+        assertTrue(press.performClick())
+        assertSame(press, bind("idle", null, sample = null))
+        assertTrue(press.performClick())
+        assertEquals(2, frameworkClicks)
+        assertEquals(listOf("down", "tap", "click", "click"), actions)
+    }
+
+    @Test fun frameworkClickThatRebindsToPreviewCannotDispatchTheLiveAction() = mounted {
+        val press = bind("timed", .5f, sample = 19L)
+        var frameworkClicks = 0
+        press.setOnClickListener {
+            frameworkClicks++
+            assertSame(press, bind("timed", .5f, sample = 19L, live = false))
+        }
+        assertTrue(press.performClick()) // Framework accepted the original live click.
+        assertEquals(1, frameworkClicks)
+        assertTrue(press.isEnabled) // Preview keeps the enabled appearance, not the action.
+        assertTrue(actions.isEmpty())
+        assertFalse(press.performClick())
+        assertEquals(1, frameworkClicks)
+        press.setOnClickListener(null)
+        assertSame(press, bind("timed", .5f, sample = 19L))
+        assertTrue(press.performClick())
+        assertEquals(listOf("click"), actions)
+    }
+
+    @Test fun naturalHeightMeasureKeepsTimedCloseGlyphButExactShortHeightClampsIt() = mounted {
+        val press = bind("timed", .5f)
+        val width = View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY)
+        fun glyphHeight(height: Int, mode: Int): Int {
+            press.measure(width, View.MeasureSpec.makeMeasureSpec(height, mode))
+            return requireNotNull(press.compoundDrawablesRelative[0]).bounds.height()
+        }
+        // At this fixture's mdpi, Close is 20px with 8px top and bottom padding.
+        assertEquals(20, glyphHeight(0, View.MeasureSpec.UNSPECIFIED))
+        assertEquals(4, glyphHeight(20, View.MeasureSpec.EXACTLY))
+        assertEquals(0, glyphHeight(0, View.MeasureSpec.EXACTLY))
+        assertEquals(20, glyphHeight(65, View.MeasureSpec.EXACTLY))
     }
 }

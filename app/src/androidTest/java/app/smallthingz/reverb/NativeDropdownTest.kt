@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownSlots
 import android.content.res.Configuration
 import android.view.KeyEvent
 import android.view.View
@@ -164,8 +165,8 @@ class NativeDropdownTest {
         val layer = FrameLayout(context)
         val freshLayer = FrameLayout(context)
         val changes = mutableListOf<String>()
-        val retained = NativeSettingsDropdownSlots { _, key -> changes += key }
-        val fresh = NativeSettingsDropdownSlots { _, key -> changes += key }
+        val retained = NativeSettingsDropdownSlots(R.string.open_options, R.string.native_dropdown_previous_option, R.string.native_dropdown_next_option) { _, key -> changes += key }
+        val fresh = NativeSettingsDropdownSlots(R.string.open_options, R.string.native_dropdown_previous_option, R.string.native_dropdown_next_option) { _, key -> changes += key }
         val width = fixture.anchor(item.id).width
         val bounds = intArrayOf(0, 0, 0, width, fixture.anchor(item.id).height)
         fun texts(group: FrameLayout): List<TextView> {

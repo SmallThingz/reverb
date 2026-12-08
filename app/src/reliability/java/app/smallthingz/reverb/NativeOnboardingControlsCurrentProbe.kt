@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilenceCurveGesture
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+
 import smallthingz.ui.components.NativeModalWindowRuntime
 
 import smallthingz.ui.scroll.NativeVerticalViewport

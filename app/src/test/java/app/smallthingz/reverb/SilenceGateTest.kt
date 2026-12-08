@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.SilencePoint
+import app.smallthingz.nativecomponents.reverb.silenceFrequencyFraction
+
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -747,5 +750,61 @@ class SilenceGateTest {
                 }
             }
         } finally { root.deleteRecursively() }
+    }
+
+    @Test fun paddedStereoToneCanContinueWithoutReopeningAcrossChannelSwaps() {
+        val rate = 16_000
+        val spectrum = SilenceSpectrum(rate, 2, PcmSampleFormat.PCM_FLOAT)
+        val curve = SilenceGateConfig(true, listOf(SilencePoint(20, -8), SilencePoint(700, -8),
+            SilencePoint(800, -30), SilencePoint(1200, -30), SilencePoint(1300, -8), SilencePoint(20_000, -8)))
+        val thresholds = spectrum.thresholdPowers(curve)
+        val pcm = ByteBuffer.allocate(spectrum.size * spectrum.frameBytes).order(ByteOrder.nativeOrder())
+        // The louder 3 kHz channel never crosses its own cutoff, even at -6 dB continuation.
+        // Only the quieter 1 kHz channel should distinguish these three decisions.
+        for (frames in listOf(spectrum.size, spectrum.hop + 7, spectrum.size - 3)) for (probe in 0..1) {
+            for ((amplitude, expected) in listOf(.06 to SilenceGateDecision.BASELINE,
+                .022 to SilenceGateDecision.CONTINUATION, .002 to SilenceGateDecision.QUIET)) {
+                pcm.clear()
+                repeat(spectrum.size) { i ->
+                    for (ch in 0..1) pcm.putFloat(when {
+                        i >= frames -> Float.NaN // backing storage beyond the valid frame count
+                        ch == probe -> (amplitude * sin(2 * PI * 1000 * i / rate + .31)).toFloat()
+                        else -> (.10 * cos(2 * PI * 3000 * i / rate)).toFloat()
+                    })
+                }
+                spectrum.analyze(pcm.array(), frames)
+                val case = "frames=$frames probe=$probe amplitude=$amplitude"
+                assertFalse(case, spectrum.invalidSamples)
+                assertEquals(case, expected, spectrum.classify(thresholds, curve, .251188643150958))
+                assertEquals(case, expected == SilenceGateDecision.BASELINE, spectrum.exceeds(curve))
+            }
+        }
+    }
+
+    @Test fun fittedNyquistMixtureDoesNotOpenTheCutoffOneBinBelowIt() {
+        val rate = 16_000
+        val spectrum = SilenceSpectrum(rate, 2, PcmSampleFormat.PCM_FLOAT)
+        val lower = spectrum.frequency(spectrum.binCount - 2)
+        val center = Math.round(lower).toInt()
+        val curve = SilenceGateConfig(true, listOf(SilencePoint(20, -6),
+            SilencePoint(center - 4, -6), SilencePoint(center - 2, -38),
+            SilencePoint(center + 2, -38), SilencePoint(center + 4, -6), SilencePoint(20_000, -6)))
+        for (frames in listOf(spectrum.size, spectrum.size - 157)) for (channel in 0..1) {
+            // The 1 kHz component belongs in the SAME channel: a pure edge would take the
+            // isolated-fit shortcut and never subtract the fitted complex spectrum.
+            for (atLowerBin in listOf(true, false)) {
+                val bytes = ByteBuffer.allocate(frames * spectrum.frameBytes).order(ByteOrder.nativeOrder())
+                repeat(frames) { i ->
+                    val edge = if (atLowerBin) .12 * sin(2 * PI * lower * i / rate + .7)
+                        else if (i % 2 == 0) .12 else -.12
+                    val mixed = (edge + .025 * sin(2 * PI * 1000 * i / rate)).toFloat()
+                    bytes.putFloat(if (channel == 0) mixed else 0f)
+                    bytes.putFloat(if (channel == 1) mixed else 0f)
+                }
+                spectrum.analyze(bytes.array(), frames)
+                assertEquals("frames=$frames channel=$channel lower=$atLowerBin",
+                    atLowerBin, spectrum.exceeds(curve))
+            }
+        }
     }
 }

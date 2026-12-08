@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.throwAfterClosePreservingPrimary
+import app.smallthingz.nativecomponents.reverb.withOwnedResource
 import android.system.Os
 import java.io.Closeable
 import java.io.File

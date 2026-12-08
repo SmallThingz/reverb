@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeCalibrationPressButton
+
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
@@ -57,7 +59,7 @@ class NativeSettingsCalibrationAdmissionTest {
                 val id = "calibration.press"
                 fun published() = screen.page().items.single { it.id == id }
                 val events = mutableListOf<String>()
-                val button = NativeCalibrationPressButton(activity) { event ->
+                val button = NativeCalibrationPressButton(activity, ReverbCalibrationFaceIds.press) { event ->
                     events += event
                     screen.action(id, event)
                 }

@@ -31,7 +31,7 @@ class RecordingStreamScanCopyTest {
 
     @Test fun ordinaryWavKeepsStreamingValidationWithoutASeekableCopy() {
         val pcm = ByteArray(16_000)
-        val bytes = buildWavHeaderBytes(8_000, 1, PcmSampleFormat.PCM_16, pcm.size.toLong()) + pcm
+        val bytes = PcmSampleFormat.PCM_16.wavEncoding.header(8_000, 1, pcm.size.toLong()) + pcm
         val source = PushbackInputStream(ByteArrayInputStream(bytes), 4)
         assertFalse(recordingStreamNeedsSeekableScan("clip.WAV", source))
         assertEquals(1_000L, structurallyCompleteRecordingDurationMillis("clip.WAV", source))
@@ -287,7 +287,7 @@ class RecordingStreamScanCopyTest {
         }
     }
 
-    private fun wavFormat(): ByteArray = buildWavHeaderBytes(1_000, 1, PcmSampleFormat.PCM_16, 8L).copyOfRange(12, 36)
+    private fun wavFormat(): ByteArray = PcmSampleFormat.PCM_16.wavEncoding.header(1_000, 1, 8L).copyOfRange(12, 36)
 
     private fun wavChunk(name: String, payload: ByteArray): ByteArray =
         ByteBuffer.allocate(8 + payload.size + (payload.size and 1)).order(ByteOrder.LITTLE_ENDIAN).apply {

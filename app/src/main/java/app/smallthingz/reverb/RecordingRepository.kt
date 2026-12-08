@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.NoReplaceFileMove
 import android.content.Context
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.net.Uri
@@ -1787,7 +1790,7 @@ private fun preserveTornPendingDeletionClaims(
 
 internal fun preserveOrphanedDeletionClaims(
     sourceId: String,
-    restoreMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    restoreMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
     claimOwnedByValidJournal: (File) -> Boolean,
 ): Boolean {
     val source = File(sourceId)
@@ -1896,7 +1899,7 @@ internal fun deletionClaimFile(intent: PendingDeletionIntent): File? {
 
 internal fun deleteClaimedFile(
     intent: PendingDeletionIntent,
-    restoreMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    restoreMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
     failureObserved: ((Throwable) -> Unit)? = null,
     moveTargetStillCurrent: (() -> Boolean)? = null,
 ): FileDeletionClaimResult {
@@ -1958,7 +1961,7 @@ internal fun replayClaimedFileDeletion(
     claim: File? = deletionClaimFile(intent),
     readClaimFingerprint: (File, String) -> StableOutputFingerprint? = ::readStableDeletionClaimFingerprint,
     identityBeforeDelete: (File) -> String = ::resolveFileIdentity,
-    restoreMove: (File, File) -> Unit = ::moveFileWithoutOverwrite,
+    restoreMove: (File, File) -> Unit = NoReplaceFileMove::moveFileWithoutOverwrite,
     restoreMismatchedClaim: Boolean = true,
     failureObserved: ((Throwable) -> Unit)? = null,
     moveTargetStillCurrent: (() -> Boolean)? = null,
@@ -2063,17 +2066,6 @@ internal fun pendingDeletionReplayAction(
     assetState == RecordingAssetState.PRESENT -> PendingDeletionReplayAction.ABANDON_INTENT
     intent.assetDeleted -> PendingDeletionReplayAction.CLEAN_CATALOG
     else -> PendingDeletionReplayAction.CLEAN_CATALOG
-}
-
-internal fun ByteArray.toHexString(): String {
-    val digits = "0123456789abcdef"
-    val encoded = CharArray(size * 2)
-    for (index in indices) {
-        val value = this[index].toInt() and 0xff
-        encoded[index * 2] = digits[value ushr 4]
-        encoded[index * 2 + 1] = digits[value and 0x0f]
-    }
-    return String(encoded)
 }
 
 internal fun isRecordingEligibleForMove(

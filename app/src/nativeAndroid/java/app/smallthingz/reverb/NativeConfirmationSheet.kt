@@ -11,4 +11,5 @@ internal val confirmationWindowResources = NativeConfirmationWindow.Resources(
     messageId = R.id.confirm_message, surfaceId = R.id.confirm_surface,
     actionsId = R.id.confirm_actions, handleId = R.id.confirm_handle,
     deleteIcon = R.drawable.reverb_icon_delete, closeIcon = R.drawable.reverb_icon_close,
+    progressTypography = { reverbTypography },
 )

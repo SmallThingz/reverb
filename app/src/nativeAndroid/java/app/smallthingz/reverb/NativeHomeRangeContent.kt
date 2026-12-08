@@ -1,10 +1,25 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.AppFeedbackCenter
+import app.smallthingz.nativecomponents.reverb.FeedbackTone
+import app.smallthingz.nativecomponents.reverb.NativeLibraryRangeView
+import app.smallthingz.nativecomponents.reverb.PlaybackPositionAnchor
+import app.smallthingz.nativecomponents.reverb.closePreservingPrimaryFailure
+import app.smallthingz.nativecomponents.reverb.NativeHomeTimelineControls
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeOpening
+import app.smallthingz.nativecomponents.reverb.NativeHomeRangeSource
 import app.smallthingz.nativecomponents.reverb.NativeHomeRangeInput
+import app.smallthingz.nativecomponents.reverb.readHomeRangeWaveform
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.RectF
+import app.smallthingz.nativecomponents.reverb.HomeRangeBackLayer
+import app.smallthingz.nativecomponents.reverb.HomeRangeBackLease
+import app.smallthingz.nativecomponents.reverb.homeRangeBackMorph
 import android.view.View
 import android.view.ViewTreeObserver
 import app.smallthingz.nativecomponents.reverb.RangeViewSlots
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,14 +55,20 @@ internal class NativeHomeRangeContent(
     private var source: ReverbService.TimelineSnapshot? = null
     private var shuttle: TimelineAudioPreviewController? = null
     private var reading: Job? = null
-    private var coarse: FloatArray? = null
+    private var coarse: FloatArray? = null // Only a normally completed pass is resumable.
+    private var progressCoarse = FloatArray(RangeWaveformPass.COARSE.bucketCount)
+    private var progressDetail = FloatArray(RangeWaveformPass.DETAIL.bucketCount)
+    private var progressCoarseCount = 0
+    private var progressDetailCount = 0
+    private var detailAvailable = false
+    private var loading = false
     private var finished = false
     private var covered = false
     private var closed = false
     private var anchor: PlaybackPositionAnchor? = null
     private val durationMs = (durationSeconds * 1000).roundToInt().coerceAtLeast(1)
-    private val view: NativeLibraryRangeView = NativeLibraryRangeView(context, { _, _ -> }, ::cancelInput, {})
-    private val opening = NativeHomeRangeOpening(view, ::readIfMeasured)
+    private val view: NativeLibraryRangeView = NativeLibraryRangeView(context, R.string.range_export_duration, R.id.native_home_timeline_controls, { _, _ -> }, ::cancelInput, {})
+    private val opening = NativeHomeRangeOpening(view, ::readIfMeasured, view::homeOpeningMorph)
     val fineInputReady: Boolean
         get() = !closed && !covered && !opening.blocking && view.tag == id && view.isEnabled &&
             view.isAttachedToWindow && view.isShown && view.hasWindowFocus() && admitsInput()
@@ -79,6 +100,10 @@ internal class NativeHomeRangeContent(
         })
 
     private val controls = NativeHomeTimelineControls(view, durationSeconds,
+        startLabelId = R.string.range_start_accessibility,
+        endLabelId = R.string.range_end_accessibility,
+        earlierLabelId = R.string.range_endpoint_earlier,
+        laterLabelId = R.string.range_endpoint_later,
         position = { end -> if (end) input.end else input.start },
         selectedEnd = { input.editingEnd },
         ready = { menu -> if (menu) menuInputReady else fineInputReady },
@@ -119,6 +144,8 @@ internal class NativeHomeRangeContent(
         }
         paintRange(0.0, durationSeconds)
         view.tag = id
+        loading = true
+        publishWaveform() // The existing reveal clock starts with the draft, not disk-read readiness.
         RangeViewSlots.publish(id, view)
     }
 
@@ -133,14 +160,44 @@ internal class NativeHomeRangeContent(
         opening.prepare(source)
     }
 
-    /** UI thread, before the first predictive frame. A cancelled close keeps the live raster. */
-    fun takeOverOpening(): NativeHomeRangeSource? {
-        if (closed) return null
+    fun prepareRangeBack(): NativeHomeRangeSource? {
+        if (closed || covered) return null
         openingAssigned = true
-        opening.cancel()
         cancelInput()
-        readIfMeasured()
         return openingSource
+    }
+
+    fun acquireRangeBackBody(expected: NativeLibraryRangeView, source: NativeHomeRangeSource,
+                             raw: Float, current: () -> Boolean): HomeRangeBackLease? {
+        fun owns() = !closed && !covered && expected === view && openingSource === source &&
+            source.window == view.windowToken && current()
+        if (!owns()) return null
+        val interrupted = opening.takeBodyForBack(source)
+        if (interrupted == null && view.alpha != 1f) return null
+        val lease = interrupted ?: run {
+            val body = view.acquireHomeRangeBackBody(homeRangeBackMorph(1f - raw)) ?: return null
+            HomeRangeBackLease(1f, object : HomeRangeBackLayer {
+                override fun draw(canvas: Canvas, bounds: RectF, morph: Float,
+                                  cx: Float, cy: Float, halfWidth: Float, waveformHeight: Float, liveAlpha: Float) =
+                    body.draw(canvas, bounds, morph)
+                override fun close() = body.close()
+            })
+        }
+        var delivered = false
+        var primary: Throwable? = null
+        try {
+            if (!owns()) return null
+            if (interrupted == null) opening.cancel()
+            readIfMeasured()
+            if (!owns()) return null
+            delivered = true
+            return lease
+        } catch (failure: Throwable) {
+            primary = failure
+            throw failure
+        } finally {
+            if (!delivered) closePreservingPrimaryFailure(primary) { lease.layer.close() }?.let { throw it }
+        }
     }
 
     fun setEditingEnd(editingEnd: Boolean) {
@@ -168,6 +225,7 @@ internal class NativeHomeRangeContent(
     fun setCovered(covered: Boolean) {
         if (closed || this.covered == covered) return
         this.covered = covered
+        view.setHomePresentationActive(!covered)
         if (covered) {
             opening.cancel()
             cancelInput()
@@ -182,22 +240,83 @@ internal class NativeHomeRangeContent(
         nativeHomeTimelineControls(view)?.update()
     }
 
+    private fun publishWaveform() {
+        view.homeWaveformProgress(progressCoarse, progressCoarseCount, progressDetail, progressDetailCount,
+            detailAvailable, loading)
+    }
+
     private fun readIfMeasured() {
         if (closed || covered || finished || reading != null || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
         if (!opening.readyToSample()) return
-        reading = scope.launch {
-            readHomeRangeWaveform(coarse, readPass, onSamples = { first, data ->
-                coarse = first
-                view.samples(first, data)
-                opening.samplesAvailable(data)
-            }, onFailure = { failure ->
-                opening.cancel()
-                val app = view.context.applicationContext
-                RecordingIncidentStore.recordUnexpectedErrorInBackground(app, "Home range waveform", failure)
-                AppFeedbackCenter.post(actionableErrorMessage(app, app.getString(R.string.waveform_load_failed), failure), FeedbackTone.ERROR)
-            })
-            finished = true
+        lateinit var attempt: Job
+        fun current() = !closed && !covered && reading === attempt && attempt.isActive && view.isAttachedToWindow
+        // Assign before any synchronous publication/reentry from Main.immediate.
+        attempt = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                readHomeRangeWaveform(RangeWaveformPass.COARSE, RangeWaveformPass.DETAIL,
+                    { it.bucketCount }, coarse, readPass,
+                    onPassStarted = { pass ->
+                        if (current()) {
+                            loading = true
+                            if (pass == RangeWaveformPass.COARSE) {
+                                progressCoarse = FloatArray(pass.bucketCount)
+                                progressCoarseCount = 0
+                                detailAvailable = false
+                            } else {
+                                coarse?.let { progressCoarse = it; progressCoarseCount = it.size }
+                                detailAvailable = true // Pass start, not first nonzero detail bucket.
+                            }
+                            progressDetail = FloatArray(RangeWaveformPass.DETAIL.bucketCount)
+                            progressDetailCount = 0
+                            publishWaveform()
+                        }
+                    },
+                    onSnapshot = { pass, snapshot ->
+                        if (current()) {
+                            if (pass == RangeWaveformPass.COARSE) {
+                                progressCoarse = snapshot.values
+                                progressCoarseCount = snapshot.builtCount
+                            } else {
+                                progressDetail = snapshot.values
+                                progressDetailCount = snapshot.builtCount
+                            }
+                            publishWaveform()
+                        }
+                    },
+                    onSamples = { pass, first, data ->
+                        if (current()) {
+                            coarse = first
+                            // Successful returned arrays reconcile snapshots even for a reader
+                            // which completes without bucket callbacks. They are not a guessed front.
+                            progressCoarse = first
+                            progressCoarseCount = first.size
+                            if (pass == RangeWaveformPass.DETAIL) {
+                                progressDetail = data
+                                progressDetailCount = data.size
+                            }
+                            publishWaveform()
+                        }
+                    }, onFailure = { failure ->
+                        if (current()) {
+                            opening.cancel()
+                            if (current()) {
+                                val app = view.context.applicationContext
+                                RecordingIncidentStore.recordUnexpectedErrorInBackground(app, "Home range waveform", failure)
+                                AppFeedbackCenter.post(actionableErrorMessage(app, app.getString(R.string.waveform_load_failed), failure), FeedbackTone.ERROR)
+                            }
+                        }
+                    })
+                if (current()) {
+                    loading = false
+                    finished = true
+                    publishWaveform()
+                }
+            } finally {
+                if (reading === attempt) reading = null
+            }
         }
+        reading = attempt
+        attempt.start()
     }
 
     override fun close() {

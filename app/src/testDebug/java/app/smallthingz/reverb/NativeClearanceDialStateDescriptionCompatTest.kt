@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.nativecomponents.reverb.ClearanceDial
+import app.smallthingz.nativecomponents.reverb.bind
 import android.app.Application
 import android.os.Build
 import android.os.Bundle

@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeFormEntries
+
+import app.smallthingz.nativecomponents.reverb.NativeSettingsDropdownModel
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -47,7 +50,7 @@ class NativeSettingsDropdownWindowTest {
         var enabled = true
         var mounted: NativeReverbWindow? = null
         val accepted = mutableListOf<String>()
-        fun page() = NativeFormEntries("Settings").apply {
+        fun page() = NativeFormEntries("Settings", NativePage).apply {
             interactive(NativeItem("choice.rate", label, labels[index], kind = "settings-dropdown",
                 enabled = enabled, dropdown = NativeSettingsDropdownModel(keys, labels, index))) { key ->
                 index = keys.indexOf(key)

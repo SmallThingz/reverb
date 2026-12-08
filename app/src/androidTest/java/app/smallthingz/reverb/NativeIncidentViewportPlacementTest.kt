@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.nativecomponents.reverb.NativeIncidentViewportState
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
@@ -90,7 +91,7 @@ class NativeIncidentViewportPlacementTest {
                 state.capture(host)
                 assertArrayEquals(actual, savedPosition())
                 current = false
-                state.stop(host)
+                state.stop(host, host.isCurrentRoute)
                 window.present("home", NativePage("Home", emptyList()))
                 assertNull(savedPosition())
                 current = true
