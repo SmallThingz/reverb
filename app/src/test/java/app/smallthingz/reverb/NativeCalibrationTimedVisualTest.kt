@@ -222,6 +222,8 @@ class NativeCalibrationTimedVisualTest {
             val metrics = BoringLayout.isBoring(button.text, button.paint, direction, true, null)
             val advance = metrics?.width?.toFloat()
                 ?: ceil(Layout.getDesiredWidth(button.text, button.paint))
+            assertFalse(button.useBoundsForWidth)
+            assertFalse(button.shiftDrawingOffsetForStartOverhang)
             assertTrue(button.letterSpacing != 0f)
             val labelWidth = ceil(advance + 0.5f).toInt()
             assertEquals(labelWidth, button.width - button.compoundPaddingLeft - button.compoundPaddingRight)

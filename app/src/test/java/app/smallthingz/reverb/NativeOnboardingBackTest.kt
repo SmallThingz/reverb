@@ -171,6 +171,10 @@ class NativeOnboardingBackTest {
             assertEquals(0, next.left)
             assertEquals(10, next.top - back.bottom)
             assertEquals(back.height, next.height)
+            for (button in listOf(back, next)) {
+                assertFalse(button.useBoundsForWidth)
+                assertFalse(button.shiftDrawingOffsetForStartOverhang)
+            }
             val wrapped = requireNotNull(next.layout)
             assertTrue(wrapped.lineCount > 1)
             assertEquals(Layout.Alignment.ALIGN_NORMAL, wrapped.alignment)
