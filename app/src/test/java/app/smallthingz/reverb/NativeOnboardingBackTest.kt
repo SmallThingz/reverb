@@ -206,6 +206,75 @@ class NativeOnboardingBackTest {
     @Test
     @Config(qualifiers = "en-rUS-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageIndicatorResizesImmediatelyAndFadesItsLogicalColorsInBothThemes() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        val previousScale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            setScale.invoke(null, 1f)
+            for (dark in listOf(false, true)) {
+                val theme = if (dark) R.style.Theme_Reverb_Dark else R.style.Theme_Reverb_Light
+                val context = android.view.ContextThemeWrapper(activity, theme)
+                val palette = NativeReaderPalette.resolve(context, dark)
+                val footer = NativeOnboardingFooter(context, dark, reverbTypography) {}
+                val mount = android.widget.FrameLayout(context)
+                mount.addView(footer, android.widget.FrameLayout.LayoutParams(160, 120))
+                activity.setContentView(mount)
+                val bitmap = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888)
+                try {
+                    val actions = listOf(NativeItem("next", "Continue"))
+                    fun bind(page: Int) = footer.bind(actions, page, 3)
+                    fun draw() {
+                        assertEquals(160, footer.width)
+                        bitmap.eraseColor(0)
+                        footer.draw(Canvas(bitmap))
+                    }
+                    bind(0)
+                    footer.measure(View.MeasureSpec.makeMeasureSpec(160, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(120, View.MeasureSpec.EXACTLY))
+                    footer.layout(0, 0, 160, 120)
+                    draw()
+                    assertEquals(palette.primary, bitmap.getPixel(60, 20))
+                    assertEquals(0, bitmap.getPixel(78, 20))
+                    bind(1)
+                    draw()
+                    // The newly widened second dot already covers x=78 but still has its old ink.
+                    assertEquals(palette.primary, bitmap.getPixel(60, 20))
+                    assertEquals(palette.outlineVariant, bitmap.getPixel(78, 20))
+                    val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    main.idleFor(java.time.Duration.ofMillis(80))
+                    draw()
+                    val intermediate = bitmap.getPixel(78, 20)
+                    assertNotEquals(palette.outlineVariant, intermediate)
+                    assertNotEquals(palette.primary, intermediate)
+                    bind(2)
+                    footer.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    mount.removeView(footer)
+                    assertFalse(footer.isAttachedToWindow)
+                    mount.addView(footer, android.widget.FrameLayout.LayoutParams(160, 120))
+                    footer.layout(0, 0, 160, 120)
+                    draw()
+                    assertEquals(palette.primary, bitmap.getPixel(60, 20))
+                    assertEquals(palette.outlineVariant, bitmap.getPixel(100, 20))
+                    main.idleFor(java.time.Duration.ofMillis(200))
+                    draw()
+                    assertEquals(palette.primary, bitmap.getPixel(60, 20))
+                } finally {
+                    footer.retire()
+                    bitmap.recycle()
+                }
+            }
+        } finally {
+            setScale.invoke(null, previousScale)
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun footerCancelsDepartedPointersAndReplacedActions() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
