@@ -77,7 +77,7 @@ class NativeClearanceDialGeometryWindowTest {
                     listOf(NativePage("", emptyList()), NativePage("", emptyList()), body), emptyList(),
                     currentPage = 2, settledPage = 2, offsetFraction = 0f, targetPage = null, moving = false,
                     visible = true, vertical = listOf(0, 0, 0), enabled = true,
-                    onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> }, clearanceSession = Any()))
+                    onPosition = { _, _, _, _, _ -> }, onVertical = { _, _ -> }, clearanceSession = Any()))
                 renderer = NativeReverbWindow(activity, host, NativeBlobBinding(activity),
                     NativeSettingsGeometry(clearanceWidthDp = fitWidth)) { _, _ -> error("Measuring changed the draft") }
                 renderer!!.setStarted(true)

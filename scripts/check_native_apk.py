@@ -1837,8 +1837,8 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
              'overridefunconsume(deltaPx:Float):Float=consumeLogicalDelta(deltaPx)',
              'if(fling!==this)returnvalresidual=motion.frame(frameTimeNanos,ReverbDurationScale.read(this@NativeOnboardingPagerViewport.context),this)if(fling!==this)return',
              'position=(before+applied).toFloat()/widthupdate()', 'if(residual==null)schedule()else{fling=nullpublishPosition()}',
-             'current.onPosition(nextPage,offset,nextMoving,nextVisible)', 'model=nullreveal.cancel()stopAnimation()',
-             'current.onPosition(page,position-page,false,false)')
+             'current.onPosition(nextPage,offset,nextMoving,nextVisible,target)', 'model=nullreveal.cancel()stopAnimation()',
+             'current.onPosition(page,position-page,false,false,page)')
     selected(kt / 'NativeOnboardingLoading.kt', 'internalclassNativeOnboardingLoading{',
              'privatevarindicator:ProgressBar?=null', 'valmounted:Booleanget()=indicator!=null',
              'valspinner=indicator?:ProgressBar(layer.context).apply{',
@@ -1857,15 +1857,16 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
              'classNativeOnboardingPagerReveal(', 'valdistance=onboardingRevealDistance(')
     selected(kt / 'NativeOnboardingPagerModel.kt', 'classNativeOnboardingPagerModel<P:Any,I:PhysicalActionItem>', 'valpages:List<P>', 'valfooter:List<I>', 'NativeOnboardingPagerViewportModel{', 'get()=pages.lastIndex')
     selected(kt / 'NativeOnboardingPagerHost.kt', 'valpager=NativeOnboardingPagerViewport(context)',
-             'pager.bind(next.copy(onPosition={page,offset,moving,visible->bodies.forEach{it.bindSlotInput()}'
-             'next.onPosition(page,offset,moving,visible)}))', 'pager.retire()')
+             'pager.bind(next.copy(onPosition={page,offset,moving,visible,target->bodies.forEach{it.bindSlotInput()}'
+             'next.onPosition(page,offset,moving,visible,target)}))', 'pager.retire()')
     selected(kt / 'NativeFormEntries.kt', 'classNativeFormEntries<I:ConfirmationAction,P:Any>',
              'valhandlers=if(collectActions)mutableMapOf<String,(String)->Unit>()elsenull')
     selected(app / 'NativeOnboardingScreen.kt', 'reportPage()valpublicationStep=step',
              'body(index,activity.getString(title),current,state,collectActions=index==publicationStep)',
              'returnNativeFormEntries(title,NativePage,collectActions).apply{',
              'valpager=NativeOnboardingPagerModel(bodies,footer.items,currentPage,offsetFraction,publicationStep,',
-             'onPosition=position@{page,offset,inMotion,shown->',
+             'onPosition=position@{page,offset,inMotion,shown,target->', 'motionTarget=targetmoving=inMotion',
+             'valtarget=if(visible&&moving)motionTargetelsetargetPage?:settledreturnminOf(settled,target)',
              'publishedStep=publicationStepbodyForm=forms[publicationStep]',
              'returnfooter.copy(items=bodies[publicationStep].items+footer.items,onboardingPager=pager)')
     selected(app / 'NativeReverbWindow.kt', 'NativeOnboardingPagerHost(context,dark=dark,rows=ReverbCompressionRows,'

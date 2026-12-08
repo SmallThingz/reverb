@@ -376,8 +376,9 @@ class NativeOnboardingPagerTest {
             repeat(pages.size) { pager.addView(FrameLayout(activity), FrameLayout.LayoutParams(-1, -1)) }
             root.addView(pager, FrameLayout.LayoutParams(0, 100))
             model = NativeOnboardingPagerModel<NativePage, NativeItem>(pages, emptyList(), page, fraction, page, null, false,
-                false, List(3) { 0 }, true, onPosition = { current, offset, moving, _ ->
-                    reports.add(Report(current, offset, pager.targetPage, moving))
+                false, List(3) { 0 }, true, onPosition = { current, offset, moving, visible, target ->
+                    if (visible) assertEquals(pager.targetPage, target)
+                    reports.add(Report(current, offset, target, moving))
                 }, onVertical = { _, _ -> })
             pager.bind(model)
         }

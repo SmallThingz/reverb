@@ -63,7 +63,7 @@ class NativeOnboardingPermissionButtonWrapTest {
                 val empty = NativePage("", emptyList())
                 val pager = NativeOnboardingPagerModel<NativePage, NativeItem>(listOf(page, empty, empty), emptyList(), currentPage = 0,
                     offsetFraction = 0f, settledPage = 0, targetPage = null, moving = false, visible = true,
-                    vertical = listOf(0, 0, 0), enabled = true, onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> })
+                    vertical = listOf(0, 0, 0), enabled = true, onPosition = { _, _, _, _, _ -> }, onVertical = { _, _ -> })
                 val density = activity.resources.displayMetrics.density
                 host = FrameLayout(activity)
                 activity.setContentView(FrameLayout(activity).apply {
@@ -183,7 +183,7 @@ class NativeOnboardingPermissionButtonWrapTest {
             val pager = NativeOnboardingPagerModel<NativePage, NativeItem>(listOf(page, empty, empty),
                 emptyList(), currentPage = 0, offsetFraction = 0f, settledPage = 0, targetPage = null,
                 moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
-                onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> },
+                onPosition = { _, _, _, _, _ -> }, onVertical = { _, _ -> },
                 grantedPermissionRows = grantedOnboardingPermissionRows(status.microphoneAllowed,
                     status.notificationsAllowed, status.batteryOptimizationAllowed))
             val publication = page.copy(onboardingPager = pager)

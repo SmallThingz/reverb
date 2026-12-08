@@ -51,6 +51,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var currentPage = 0
     private var offsetFraction = 0f
     private var targetPage: Int? = null
+    private var motionTarget = 0
     private var moving = false
     private var visible = false
     private var generation = 0L
@@ -239,6 +240,12 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         host.invalidate()
     }
 
+    private fun footerPage(settled: Int): Int {
+        backPhase?.let { return it.source }
+        val target = if (visible && moving) motionTarget else targetPage ?: settled
+        return minOf(settled, target)
+    }
+
     private fun admitsBody() = pagerEnabled() && visible && !moving && targetPage == null &&
         currentPage == step
 
@@ -301,18 +308,21 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         with(result) {
             error?.let { text("feedback", it) }
             button("back", activity.getString(R.string.onboarding_back), enabled = publicationStep > 0 && ready) { move(step - 1) }
+            // Keep action ownership on the settled page while the label follows the pager target.
+            val footerPage = footerPage(publicationStep)
+            val forwardLabel = activity.getString(if (footerPage < 2) R.string.onboarding_continue else R.string.onboarding_get_started)
             val hasBuffer = state.oneShotEnabled || state.loopingEnabled
-            if (publicationStep < 2) interactive(NativeItem("next", activity.getString(R.string.onboarding_continue),
+            if (publicationStep < 2) interactive(NativeItem("next", forwardLabel,
                 enabled = ready && (publicationStep != 1 || hasBuffer),
-                checked = publicationStep != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
-            else button("finish", activity.getString(R.string.onboarding_get_started), enabled = ready && hasBuffer) { current.finish() }
+                checked = footerPage != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
+            else button("finish", forwardLabel, enabled = ready && hasBuffer) { current.finish() }
         }
         bindFailure(result)
         val footer = result.page()
         val revision = generation
         val pager = NativeOnboardingPagerModel(bodies, footer.items, currentPage, offsetFraction, publicationStep,
-            targetPage, moving, visible, vertical.toList(), pagerEnabled(), onPosition = position@{ page, offset, inMotion, shown ->
-                if (revision != generation || !active || editing != null || page !in 0..2 || !offset.isFinite()) return@position
+            targetPage, moving, visible, vertical.toList(), pagerEnabled(), onPosition = position@{ page, offset, inMotion, shown, target ->
+                if (revision != generation || !active || editing != null || page !in 0..2 || target !in 0..2 || !offset.isFinite()) return@position
                 if (!shown) {
                     if (visible) {
                         visible = false
@@ -326,8 +336,10 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
                 val wasVisible = visible
                 val wasMoving = moving
                 val wasSettled = admitsBody()
+                val previousFooter = footerPage(step)
                 currentPage = page
                 offsetFraction = clampOffset(page, offset)
+                motionTarget = target
                 moving = inMotion
                 visible = shown
                 // The released pager may be idle at a restored fractional position.
@@ -338,7 +350,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
                     targetPage = null
                 }
                 reportPage()
-                if (wasVisible != shown || wasMoving != inMotion || wasSettled != admitsBody() || pageChanged) host.invalidate()
+                if (wasVisible != shown || wasMoving != inMotion || wasSettled != admitsBody() || pageChanged ||
+                    previousFooter != footerPage(step)) host.invalidate()
             }, onVertical = { page, offset ->
                 if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
                     vertical[page] = offset.coerceAtLeast(0)

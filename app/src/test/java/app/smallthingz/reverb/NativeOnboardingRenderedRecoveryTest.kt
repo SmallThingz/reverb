@@ -229,6 +229,19 @@ class NativeOnboardingRenderedRecoveryTest {
                 }
                 if (step < 2) fixture.click(forward)
             }
+            fixture.click(R.string.onboarding_back)
+            // The label follows the target on this same main-loop turn. Finish stays disabled.
+            val returning = requireNotNull(fixture.screen.page().onboardingPager)
+            assertEquals(2, returning.settledPage)
+            assertEquals(1, requireNotNull(returning.targetPage))
+            val forward = returning.footer.single { it.id == "finish" }
+            assertFalse(forward.enabled)
+            assertEquals(fixture.activity.getString(R.string.onboarding_continue), forward.label)
+            fixture.screen.action("finish", "")
+            assertEquals(0, fixture.storage.finishAttempts.get())
+            fixture.awaitPage(1)
+            assertTrue(fixture.control(R.string.onboarding_continue).isEnabled)
+            assertEquals(0, fixture.storage.finishAttempts.get())
         } finally {
             withContext(NonCancellable) { fixture.close() }
         }

@@ -3614,9 +3614,10 @@ class PackageBoundaryTest(unittest.TestCase):
             mutations = ((owners[0], 'consumeLogicalDelta.consume(delta)'),
                          (owners[1], 'Build.VERSION.SDK_INT >= 33'), (owners[1], 'Settings.Global.ANIMATOR_DURATION_SCALE, 1f')) if java else (
                 ('NativeOnboardingScreen.kt', 'collectActions = index == publicationStep'),
+                ('NativeOnboardingScreen.kt', 'motionTarget = target'),
                 ('NativeOnboardingScreen.kt', 'NativeFormEntries(title, NativePage, collectActions)'),
                 (owners[0], '= consumeLogicalDelta(deltaPx)'), (owners[0], 'current.onPosition(nextPage'),
-                ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible)'), (owners[0], 'model = null'))
+                ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible, target)'), (owners[0], 'model = null'))
             for name, edge in mutations:
                 path = selected[name]
                 self.assertIn(edge, read(path))

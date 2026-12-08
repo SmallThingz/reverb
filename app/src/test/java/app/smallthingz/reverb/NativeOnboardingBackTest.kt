@@ -111,7 +111,7 @@ class NativeOnboardingBackTest {
             activity.setContentView(host)
             val model = NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { NativePage("Page $it", emptyList()) },
                 listOf(NativeItem("back", "Back", enabled = false), NativeItem("next", "Continue")),
-                0, 0f, 0, null, false, true, listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
+                0, 0f, 0, null, false, true, listOf(0, 0, 0), true, { _, _, _, _, _ -> }, { _, _ -> })
             host.bind(model)
             val footer = requireNotNull(host.findViewWithTag<ViewGroup>("onboarding.footer"))
             assertEquals(2, footer.childCount)
@@ -501,7 +501,7 @@ class NativeOnboardingBackTest {
             host.bind(NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { NativePage("Page $it", emptyList()) }, emptyList(),
                 currentPage = 1, offsetFraction = 0f, settledPage = 1, targetPage = null,
                 moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
-                onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> }))
+                onPosition = { _, _, _, _, _ -> }, onVertical = { _, _ -> }))
             activity.windowFocusChanged(true)
             val exact = View.MeasureSpec.EXACTLY
             host.measure(View.MeasureSpec.makeMeasureSpec(954, exact), View.MeasureSpec.makeMeasureSpec(600, exact))
@@ -643,7 +643,7 @@ class NativeOnboardingBackTest {
         fun page(title: String) = NativePage(title, emptyList())
         val initial = NativeOnboardingPagerModel<NativePage, NativeItem>(List(3) { page("Initial $it") },
             listOf(NativeItem("initial", "Initial")), 1, 0f, 1, null, false, true,
-            listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
+            listOf(0, 0, 0), true, { _, _, _, _, _ -> }, { _, _ -> })
         val latest = initial.copy(pages = List(3) { page("Latest $it") }, footer = listOf(NativeItem("latest", "Latest")))
         var nextHandle = 0L
         val painting = mutableSetOf<Long>()
