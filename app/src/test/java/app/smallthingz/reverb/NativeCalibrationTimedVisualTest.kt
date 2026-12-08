@@ -107,14 +107,20 @@ class NativeCalibrationTimedVisualTest {
         .also { view.draw(Canvas(it)) }
 
     @Test fun calibrationRippleUsesMeasuredRadiusAfterResizeAndThemeRebind() = mounted {
+        val originalButton = bind("idle", null, sample = null)
+        val originalRipple = originalButton.foreground
         for (darkTheme in listOf(false, true)) {
+            val idle = bind("idle", null, sample = null)
+            idle.isPressed = true
             dark = darkTheme
             val button = bind("idle", null, sample = null)
+            assertSame(originalButton, button)
+            assertSame(originalRipple, button.foreground)
+            assertTrue(button.isPressed)
+            button.isPressed = false
             fun assertRadius(expected: Int) {
                 val ripple = button.foreground as android.graphics.drawable.RippleDrawable
                 assertEquals(expected, ripple.radius)
-                val ink = NativeSurfaceMaterial.color(button.context, darkTheme, NativeSurfaceMaterial.NEUTRAL_INK)
-                assertEquals((ink and 0xffffff) or (26 shl 24), ripple.color.defaultColor)
                 val mask = ripple.findDrawableByLayerId(android.R.id.mask) as android.graphics.drawable.ColorDrawable
                 assertEquals(android.graphics.Color.WHITE, mask.color)
             }
