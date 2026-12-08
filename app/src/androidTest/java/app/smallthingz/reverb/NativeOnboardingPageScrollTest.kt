@@ -1,7 +1,9 @@
 package app.smallthingz.reverb
 
+import android.content.res.Configuration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.View
+import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
 import android.widget.Button
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -40,6 +42,39 @@ class NativeOnboardingPageScrollTest {
             }
             await("updated buffer draft on the same idle page") {
                 step == 1 && model.pages[1].items.single { it.id == "buffer.one" }.checked == expectedChecked
+            }
+        }
+
+    @Test fun themeRemountReadsTheScrollAcceptedSinceTheLastPublication() =
+        withOnboardingPager(step = 0, widthDp = 240, heightDp = 180, rtl = false) {
+            lateinit var original: android.widget.ScrollView
+            lateinit var published: NativeOnboardingPagerModel<NativePage, NativeItem>
+            var accepted = 0
+            runOnDeviceMain {
+                original = pageScroll()
+                published = model
+                val saved = published.vertical[step]
+                original.scrollTo(0, if (saved == 0) 32 else 0)
+                accepted = original.scrollY
+                assertNotEquals(saved, accepted)
+                assertSame(published, model)
+                assertEquals(saved, published.vertical[step])
+                assertEquals(accepted, published.verticalOffset(step))
+                val night = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                window.setDark(night != Configuration.UI_MODE_NIGHT_YES)
+            }
+            await("replacement pager restores the accepted offset") {
+                val current = pageScroll()
+                current !== original && current.isLaidOut && current.scrollY == accepted &&
+                    model.verticalOffset(step) == accepted
+            }
+            runOnDeviceMain {
+                val next = requireNotNull(host.findViewWithTag<Button>("next"))
+                assertTrue(next.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            }
+            await("new page owns the scroll report") { step == 1 }
+            runOnDeviceMain {
+                assertEquals(published.vertical[0], published.verticalOffset(0))
             }
         }
 

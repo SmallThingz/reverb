@@ -8,6 +8,7 @@ import app.smallthingz.nativecomponents.reverb.FeedbackTone
 import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
 
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+import app.smallthingz.nativecomponents.reverb.OnboardingScrollReader
 import app.smallthingz.nativecomponents.reverb.grantedOnboardingPermissionRows
 
 import app.smallthingz.nativecomponents.reverb.NativeScreen
@@ -67,6 +68,10 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var feedbackObserver: Job? = null
     private var error: String? = null
     private var editing: String? = null
+    // A theme change can remount this publication between a scroll and the next page().
+    private val scrollReader = OnboardingScrollReader { revision, page, saved ->
+        if (revision == generation && active && editing == null && page in vertical.indices) vertical[page] else saved
+    }
     private var raw = ""
     private class FitSession(val generation: Long, var edit: Long)
     private var fitSession: FitSession? = null
@@ -337,7 +342,8 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             }, onVertical = { page, offset ->
                 if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
                     vertical[page] = offset.coerceAtLeast(0)
-            }, clearanceSession = fitSession, grantedPermissionRows = with(state.permissions) {
+            }, scrollReader = scrollReader, scrollGeneration = revision,
+            clearanceSession = fitSession, grantedPermissionRows = with(state.permissions) {
                 grantedOnboardingPermissionRows(microphoneAllowed, notificationsAllowed, batteryOptimizationAllowed)
             })
         publishedStep = publicationStep
