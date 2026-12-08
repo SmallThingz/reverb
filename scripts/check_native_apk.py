@@ -1851,6 +1851,7 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
              'if(frameworkPointerDispatch)returnsuper.onTouchEvent(event)', 'touch.sample(event,index,true)', 'elseif(pointer.moved()){touch.sample(event,index,false)}',
              'if(next>=0)pointer.handOff(event.getPointerId(next),touch.x,touch.y)',
              'valphysicalVelocity=if(cancel||!pointer.canFlingAt(event.eventTime))0felse{',
+             'if(rejected||abs(dx)<slop||abs(dx)<=abs(dy))returnfalse',
              'vardelta=pointer.move(touch.x,touch.y,event.eventTime)', 'elsepointer.upDistanceX(touch.x)',
              'FlingFrame(NativeOnboardingPagerMotion(delta,admitted,sign<0),edgeStart)',
              'returndirection*edges.scroll(direction*deltaPx,true)', 'if(dragging&&delta!=0f&&childCount>1)edges.scroll(delta,false)',

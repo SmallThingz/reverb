@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.MotionEvent
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -187,6 +188,43 @@ class NativeOnboardingPagerInputTest {
         } }
         return MotionEvent.obtain(down, time, action, contacts.size,
             properties, coords, 0, buttons, 1f, 1f, 0, 0, source, 0)
+    }
+
+    @Test fun horizontalTouchAtSlopCancelsTheChildBeforeThePageMoves() {
+        for (direction in listOf(-1, 1)) withOnboardingPager(1, 320, 420, false) {
+            val label = R.string.onboarding_one_shot_title
+            await("visible buffer control") { control(label)?.getLocalVisibleRect(Rect()) == true }
+            runOnDeviceMain {
+                val child = requireNotNull(control(label))
+                val box = bounds(child)
+                val decor = IntArray(2).also(activity.window.decorView::getLocationOnScreen)
+                val x = box.exactCenterX() - decor[0]
+                val y = box.exactCenterY() - decor[1]
+                val slop = ViewConfiguration.get(activity).scaledTouchSlop
+                val down = SystemClock.uptimeMillis() - 64
+                val received = mutableListOf<Int>()
+                child.setOnTouchListener { _, event -> received.add(event.actionMasked); true }
+                fun send(action: Int, distance: Int, ms: Long) {
+                    val event = contactEvent(down, down + ms, action, y, arrayOf(0 to (x + direction * distance)))
+                    try { activity.dispatchTouchEvent(event) } finally { event.recycle() }
+                }
+                try {
+                    send(MotionEvent.ACTION_DOWN, 0, 0)
+                    send(MotionEvent.ACTION_MOVE, slop - 1, 16)
+                    assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE), received)
+                    assertEquals(false, lastPosition?.moving)
+                    send(MotionEvent.ACTION_MOVE, slop, 32)
+                    assertEquals(MotionEvent.ACTION_CANCEL, received.last())
+                    assertEquals(true, lastPosition?.moving)
+                    assertEquals(0f, pager.currentPageOffsetFraction, 0f)
+                    send(MotionEvent.ACTION_MOVE, slop + 4, 48)
+                    assertTrue(pager.currentPageOffsetFraction * direction < 0f)
+                } finally {
+                    try { send(MotionEvent.ACTION_CANCEL, slop + 4, 64) }
+                    finally { child.setOnTouchListener(null) }
+                }
+            }
+        }
     }
 
     @Test fun mouseDragStaysWithTheBufferControl() = withOnboardingPager(1, 320, 420, false) {

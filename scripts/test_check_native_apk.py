@@ -3622,7 +3622,7 @@ class PackageBoundaryTest(unittest.TestCase):
                 (owners[0], 'ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()'),
                 (owners[0], 'super.dispatchTouchEvent(event) else dispatchPagerTouch(event)'),
                 (owners[0], 'return super.onInterceptTouchEvent(event)'), (owners[0], 'return super.onTouchEvent(event)'),
-                (owners[0], 'else if (pointer.moved())'),
+                (owners[0], 'abs(dx) < slop'), (owners[0], 'else if (pointer.moved())'),
                 (owners[0], '!pointer.canFlingAt(event.eventTime)'), (owners[0], 'touch.sample(event, index, true)'), (owners[0], 'if (next >= 0) pointer.handOff('),
                 (owners[0], 'edges.scroll(direction * deltaPx, true)'), (owners[0], 'current.onPosition(nextPage'),
                 ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible, target)'), (owners[0], 'model = null'))
