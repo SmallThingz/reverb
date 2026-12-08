@@ -494,8 +494,17 @@ class NativeOnboardingBackTest {
                     next.isPressed = false
                     settleShadow()
                     assertEquals(1f, next.z, 0f)
+                    val lastFace = next.background as GradientDrawable
+                    bind(NativeItem("finish", "Finish", enabled = false))
+                    val lastFill = requireNotNull(lastFace.color).defaultColor
+                    val lastInk = next.currentTextColor
+                    assertEquals(colors.primary, lastFill)
                     footer.retire()
+                    assertEquals(lastFill, requireNotNull(lastFace.color).defaultColor)
+                    assertEquals(lastInk, next.currentTextColor)
                     settleShadow()
+                    assertEquals(lastFill, requireNotNull(lastFace.color).defaultColor)
+                    assertEquals(lastInk, next.currentTextColor)
                     assertEquals(0f, next.z, 0f)
                 } finally {
                     footer.retire()
