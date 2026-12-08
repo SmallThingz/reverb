@@ -172,6 +172,68 @@ class NativeOnboardingPagerInputTest {
         }
     }
 
+    @Test fun activeDragContinuesAcrossPointerHandoff() {
+        for (rtl in listOf(false, true)) withOnboardingPager(1, 320, 420, rtl) {
+            val rect = onMain { bounds(pageScroll()) }
+            val touchY = rect.exactCenterY()
+            val direction = if (rtl) 1f else -1f
+            val width = rect.width().toFloat()
+            val first = rect.exactCenterX()
+            val second = first - direction * .32f * width
+            val down = SystemClock.uptimeMillis()
+            val before = onMain { actions.toList() }
+            var held = emptyList<Pair<Int, Float>>()
+            fun send(action: Int, vararg contacts: Pair<Int, Float>) {
+                val properties = Array(contacts.size) { i -> MotionEvent.PointerProperties().apply {
+                    id = contacts[i].first
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                } }
+                val coords = Array(contacts.size) { i -> MotionEvent.PointerCoords().apply {
+                    x = contacts[i].second
+                    y = touchY
+                    pressure = 1f
+                    size = 1f
+                } }
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, contacts.size,
+                    properties, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                try {
+                    instrumentation.sendPointerSync(event)
+                    held = when (event.actionMasked) {
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> emptyList()
+                        MotionEvent.ACTION_POINTER_UP -> contacts.filterIndexed { i, _ -> i != event.actionIndex }
+                        else -> contacts.toList()
+                    }
+                } finally { event.recycle() }
+            }
+            fun position() = onMain { pager.currentPage + pager.currentPageOffsetFraction }
+            try {
+                send(MotionEvent.ACTION_DOWN, 4 to first)
+                val x = first + direction * .18f * width
+                send(MotionEvent.ACTION_MOVE, 4 to x)
+                val start = position()
+                assertTrue(start > 1.05f)
+                send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    4 to x, 9 to second)
+                send(MotionEvent.ACTION_MOVE, 4 to x, 9 to second - direction * .05f * width)
+                assertEquals("The other finger does not drive the page", start, position(), 2f / width)
+                val moved = x + direction * .08f * width
+                send(MotionEvent.ACTION_MOVE, 4 to moved, 9 to second)
+                val beforeLift = position()
+                assertEquals(start + .08f, beforeLift, 2f / width)
+                send(MotionEvent.ACTION_POINTER_UP, 4 to moved, 9 to second)
+                assertEquals("Changing owners has zero travel", beforeLift, position(), 2f / width)
+                val end = second + direction * .10f * width
+                send(MotionEvent.ACTION_MOVE, 9 to end)
+                assertEquals(beforeLift + .10f, position(), 2f / width)
+                send(MotionEvent.ACTION_UP, 9 to end)
+            } finally {
+                if (held.isNotEmpty()) send(MotionEvent.ACTION_CANCEL, *held.toTypedArray())
+            }
+            await("handoff settled after the last up") { lastPosition?.moving == false }
+            runOnDeviceMain { assertEquals(before, actions) }
+        }
+    }
+
     @Test fun firstPageRejectsOutwardSwipeLtr() = swipePastEdge(0, false)
     @Test fun firstPageRejectsOutwardSwipeRtl() = swipePastEdge(0, true)
     @Test fun lastPageRejectsOutwardSwipeLtr() = swipePastEdge(2, false)
