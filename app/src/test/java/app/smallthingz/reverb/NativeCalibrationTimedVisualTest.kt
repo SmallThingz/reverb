@@ -11,7 +11,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.text.BoringLayout
 import android.text.Layout
+import android.text.TextDirectionHeuristics
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
@@ -216,7 +218,13 @@ class NativeCalibrationTimedVisualTest {
             glyph.alpha = 0
             val expected = try { raster(button) } finally { glyph.alpha = 255 }
             assertFalse("Timed face must actually paint Close", expected.sameAs(actual))
-            val labelWidth = ceil(Layout.getDesiredWidth(button.text, button.paint).toDouble()).toInt()
+            val direction = if (rtl) TextDirectionHeuristics.RTL else TextDirectionHeuristics.LTR
+            val metrics = BoringLayout.isBoring(button.text, button.paint, direction, true, null)
+            val advance = metrics?.width?.toFloat()
+                ?: ceil(Layout.getDesiredWidth(button.text, button.paint))
+            assertTrue(button.letterSpacing != 0f)
+            val labelWidth = ceil(advance + 0.5f).toInt()
+            assertEquals(labelWidth, button.width - button.compoundPaddingLeft - button.compoundPaddingRight)
             val left = ((320 - labelWidth - 20 - 8) / 2f + if (rtl) labelWidth + 8 else 0).roundToInt()
             requireNotNull(activity.getDrawable(R.drawable.reverb_icon_close)).mutate().apply {
                 setTint(ink)

@@ -12,7 +12,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.text.BoringLayout
 import android.text.Layout
+import android.text.TextDirectionHeuristics
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -144,8 +146,13 @@ class NativeOnboardingBackTest {
             indicator(colors.outlineVariant, colors.primary)
 
             host.bind(model.copy(footer = listOf(model.footer.first(), NativeItem("next", "Continue to settings"))))
-            fun compactMinimum(button: Button) = maxOf(48,
-                ceil(Layout.getDesiredWidth(button.text, button.paint).toDouble()).toInt() + 24)
+            // The next layout below is LTR, regardless of the preceding RTL placement.
+            fun compactMinimum(button: Button): Int {
+                val metrics = BoringLayout.isBoring(button.text, button.paint, TextDirectionHeuristics.LTR, true, null)
+                val advance = metrics?.width?.toFloat() ?: ceil(Layout.getDesiredWidth(button.text, button.paint))
+                val width = if (advance != 0f && button.letterSpacing != 0f) advance + 0.5f else advance
+                return maxOf(48, ceil(width).toInt() + 24)
+            }
             val short = compactMinimum(back)
             val long = compactMinimum(next)
             assertTrue(long > short + 2)
@@ -164,9 +171,16 @@ class NativeOnboardingBackTest {
             assertEquals(0, next.left)
             assertEquals(10, next.top - back.bottom)
             assertEquals(back.height, next.height)
-            assertTrue(requireNotNull(next.layout).lineCount > 1)
+            val wrapped = requireNotNull(next.layout)
+            assertTrue(wrapped.lineCount > 1)
+            assertEquals(Layout.Alignment.ALIGN_NORMAL, wrapped.alignment)
+            assertEquals(-1, wrapped.getParagraphDirection(0))
+            assertEquals(wrapped.width.toFloat(), wrapped.getLineRight(wrapped.lineCount - 1), 1f)
             val requiredHeight = 20 + 38 + 2 * next.height + 10 + 48 + 20
             size(224, requiredHeight)
+            val ltr = requireNotNull(next.layout)
+            assertEquals(1, ltr.getParagraphDirection(0))
+            assertEquals(0f, ltr.getLineLeft(ltr.lineCount - 1), 1f)
             assertEquals(10, next.top - back.bottom)
             size(224, requiredHeight - 1)
             assertEquals(back.top, next.top)
