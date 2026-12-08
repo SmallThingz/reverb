@@ -243,6 +243,8 @@ class NativeCalibrationTimedVisualTest {
     @Test fun finiteSamplesRetargetFromPaintedVelocityWhileSemanticsReportTheNewTarget() = mounted {
         for (rtl in listOf(false, true)) {
             dark = rtl
+            // This geometry oracle needs a settled palette in both directions.
+            bind("idle", null, null, live = false)
             layer.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             bind("idle", null, null)
             val button = bind("timed", 0f)
@@ -304,6 +306,35 @@ class NativeCalibrationTimedVisualTest {
             assertNull(frames.next)
             assertFalse(button.isAttachedToWindow)
         }
+    }
+
+    @Test fun liveThemeSwitchStartsAtDisplayedOverlayAndHidingSettlesTheNewTint() = mounted {
+        dark = false
+        bind("timed", 1f, live = false)
+        val press = bind("timed", 1f)
+        fun tint(night: Boolean) =
+            (NativeSurfaceMaterial.color(activity, night, NativeSurfaceMaterial.FILLED_FILL) and 0xffffff) or (56 shl 24)
+        val light = tint(false)
+        val night = tint(true)
+        assertNotEquals(light, night)
+        fun expected(color: Int): Int {
+            val bitmap = Bitmap.createBitmap(press.width, press.height, Bitmap.Config.ARGB_8888)
+            return try {
+                val canvas = Canvas(bitmap)
+                press.background.draw(canvas)
+                canvas.drawColor(color)
+                bitmap.getPixel(160, 6)
+            } finally { bitmap.recycle() }
+        }
+        fun pixel(): Int = raster(press).let { try { it.getPixel(160, 6) } finally { it.recycle() } }
+        dark = true
+        assertSame(press, bind("timed", 1f))
+        assertNotEquals(expected(light), expected(night))
+        assertEquals(expected(light), pixel()) // No Android frame has elapsed since this retarget.
+        layer.visibility = View.INVISIBLE
+        layer.visibility = View.VISIBLE
+        assertEquals(expected(night), pixel())
+        assertTrue(actions.isEmpty())
     }
 
     @Test fun heldPulseUsesOneReversingPlatformAnimatorWhileTheCurrentFaceIsAttached() = mounted {

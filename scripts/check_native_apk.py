@@ -3023,7 +3023,7 @@ def check_calibration_pulse_sources(inputs, root):
           'if(heldPulse===pulse){heldOpacity=it.animatedValueasFloatinvalidate()}',
           'progressPaint.alpha=(Color.alpha(progressColor)*heldOpacity).roundToInt()',
           'heldPulse=nullheldOpacity=.7fif(pulse!=null){pulse.removeAllUpdateListeners()pulse.cancel()}',
-          'funretire(){retired=truestopPulse()', 'funonDetachedFromWindow(){stopPulse()',
+          'funretire(){retired=truesettleProgressTint()stopPulse()', 'funonDetachedFromWindow(){settleProgressTint()stopPulse()',
           'ViewCompat.setStateDescription(this,if(holding||timed)progress?.let',
           'cancelButtonPress=timedsampledPointer=event.getPointerId(0)')
     draw = owner.partition('overridefunonDraw(canvas:Canvas)')[2].partition('overridefun')[0]
