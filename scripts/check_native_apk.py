@@ -1826,6 +1826,10 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
         selected(motion.with_name('ReverbDurationScale.java'), 'packageapp.smallthingz.nativecomponents.reverb;',
                  'staticfloatread(Contextcontext){if(Build.VERSION.SDK_INT>=33)returnValueAnimator.getDurationScale();'
                  'returnSettings.Global.getFloat(context.getContentResolver(),Settings.Global.ANIMATOR_DURATION_SCALE,1f);}')
+        selected(motion.with_name('OnboardingPagerEdges.java'),
+                 'classOnboardingPagerEdges{', 'floatused=scrollPage.consume(available);',
+                 'if(owner!=generation)returnpre+used;', 'if(!fromFling&&Math.abs(remainder)>.5f)',
+                 'elseif(!canvas.isHardwareAccelerated())', 'canvas.drawRenderNode(node);')
         selected(motion, 'packageapp.smallthingz.nativecomponents.reverb;', 'interfaceDeltaConsumer{floatconsume(float',
                  'publicFloatframe(longframeTimeNanos,floatdurationScale,DeltaConsumerconsumeLogicalDelta)',
                  'used=consumeLogicalDelta.consume(delta);')
@@ -1833,10 +1837,11 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
     kt = supplier / 'kotlin' / pkg
     selected(kt / 'NativeOnboardingPagerViewport.kt', 'packageapp.smallthingz.nativecomponents.reverb',
              'NativeOnboardingPagerReveal(this,', 'reveal.focusChanged(focused)', 'OnboardingViewport.geometry(px,w)',
-             'FlingFrame(NativeOnboardingPagerMotion(delta,physicalVelocity,sign<0))',
-             'overridefunconsume(deltaPx:Float):Float=consumeLogicalDelta(deltaPx)',
+             'FlingFrame(NativeOnboardingPagerMotion(delta,admitted,sign<0),edgeStart)',
+             'returndirection*edges.scroll(direction*deltaPx,true)', 'if(dragging&&delta!=0f&&childCount>1)edges.scroll(delta,false)',
+             'returndirection*consumeLogicalDelta(direction*delta)', 'overridefundraw(canvas:Canvas)=edges.draw(canvas)',
              'if(fling!==this)returnvalresidual=motion.frame(frameTimeNanos,ReverbDurationScale.read(this@NativeOnboardingPagerViewport.context),this)if(fling!==this)return',
-             'position=(before+applied).toFloat()/widthupdate()', 'if(residual==null)schedule()else{fling=nullpublishPosition()}',
+             'position=(before+applied).toFloat()/widthupdate()', 'if(residual==null)schedule()else{fling=nulledges.finishFling(edgeStart,residual)publishPosition()}',
              'current.onPosition(nextPage,offset,nextMoving,nextVisible,target)', 'model=nullreveal.cancel()stopAnimation()',
              'current.onPosition(page,position-page,false,false,page)')
     selected(kt / 'NativeOnboardingLoading.kt', 'internalclassNativeOnboardingLoading{',

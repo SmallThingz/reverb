@@ -95,13 +95,47 @@ class NativeOnboardingPagerInputTest {
     @Test fun forwardSwipeRtl() = commitSwipe(true, true)
     @Test fun backwardSwipeRtl() = commitSwipe(true, false)
 
+    private fun OnboardingPagerDeviceFixture.legacyEdgePainted(left: Boolean): Boolean {
+        val width = pager.width
+        val height = pager.height
+        val target = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+        var before: android.graphics.Bitmap? = null
+        try {
+            target.eraseColor(android.graphics.Color.BLACK)
+            val canvas = object : android.graphics.Canvas(target) {
+                private var rotated = false
+                override fun rotate(degrees: Float) {
+                    super.rotate(degrees)
+                    rotated = saveCount == 2 && degrees == (if (left) 270f else 90f)
+                }
+                override fun translate(dx: Float, dy: Float) {
+                    super.translate(dx, dy)
+                    if (rotated && saveCount == 2 && dx == (if (left) -height.toFloat() else 0f) &&
+                        dy == (if (left) 0f else -width.toFloat())) {
+                        before?.recycle()
+                        before = target.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                    }
+                    rotated = false
+                }
+            }
+            pager.draw(canvas)
+            return before?.let { !it.sameAs(target) } == true
+        } finally {
+            before?.recycle()
+            target.recycle()
+        }
+    }
+
     private fun swipePastEdge(initial: Int, rtl: Boolean) = withOnboardingPager(initial, 320, 420, rtl) {
         val rect = onMain { bounds(pageScroll()) }
         val towardLeft = (initial == 2) != rtl
         val x = rect.left + rect.width() * if (towardLeft) .8f else .2f
         val dx = rect.width() * if (towardLeft) -.6f else .6f
+        val legacy = android.os.Build.VERSION.SDK_INT < 31
+        if (legacy) runOnDeviceMain { assertFalse(legacyEdgePainted(left = !towardLeft)) }
         drag(x, rect.exactCenterY(), dx, 0f) {
             runOnDeviceMain {
+                if (legacy) assertTrue("Framework glow adds paint at the pulled edge", legacyEdgePainted(left = !towardLeft))
                 assertEquals(initial, pager.currentPage)
                 assertEquals(0f, pager.currentPageOffsetFraction, .0001f)
             }
@@ -111,6 +145,30 @@ class NativeOnboardingPagerInputTest {
             assertEquals(initial, pager.settledPage)
             assertEquals(initial, step)
             assertTrue(actions.isEmpty())
+        }
+    }
+
+    @Test fun reversingALegacyGlowMovesThePageBeforeTheFingerReturnsToItsOrigin() {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT < 31)
+        for (rtl in listOf(false, true)) withOnboardingPager(0, 320, 420, rtl) {
+            val rect = onMain { bounds(pageScroll()) }
+            val outward = if (rtl) -1f else 1f
+            val x = rect.exactCenterX()
+            val y = rect.exactCenterY()
+            val down = SystemClock.uptimeMillis()
+            pointer(down, MotionEvent.ACTION_DOWN, x, y)
+            try {
+                for (i in 1..4) pointer(down, MotionEvent.ACTION_MOVE, x + outward * rect.width() * i / 12f, y)
+                runOnDeviceMain { assertEquals(0f, pager.currentPageOffsetFraction, 0f) }
+                // A glow has no stretch distance. This inward movement belongs to the page.
+                pointer(down, MotionEvent.ACTION_MOVE, x + outward * rect.width() / 6f, y)
+                runOnDeviceMain {
+                    assertEquals(0, pager.currentPage)
+                    assertTrue(pager.currentPageOffsetFraction > .1f)
+                }
+            } finally {
+                pointer(down, MotionEvent.ACTION_CANCEL, x + outward * rect.width() / 6f, y)
+            }
         }
     }
 
