@@ -157,6 +157,8 @@ def other_classes():
                             .replace('invoke-direct', 'invoke-virtual/range')))
     blocks.append(dex_class(gate.SUPPLIER + 'SelectionSampleFixture;', call(gate.SELECTION_COLORS, 'sample', '([I)V')
                             .replace('invoke-direct', 'invoke-static')))
+    blocks.append(dex_class('Lfixture/CalibrationPaint;', call(gate.MIGRATED[gate.SWITCH], 'sampleColorPair', '(JJD)J')
+                            .replace('invoke-direct', 'invoke-static/range')))
     blocks.append(dex_class('Lfixture/TileMeasureCaller;', call(gate.QUICK_LAYOUT, 'measure', gate.CURRENT_EXPORTS[gate.QUICK_LAYOUT]['measure'])
                             .replace('invoke-direct', 'invoke-static/range')))
     blocks.append(dex_class('Lfixture/GlyphCaller;', call(gate.LIBRARY_TOOLBAR, 'alignContour128', '([F[FZ)V')
@@ -314,6 +316,17 @@ def fixture_blocks(*secondary, primary=None):
 class DexBoundaryTest(unittest.TestCase):
     def check(self, *secondary, primary=None):
         gate.check_dex(fixture_blocks(*secondary, primary=primary))
+
+    def test_current_calibration_pair_requires_direct_call_not_just_native_declaration(self):
+        blocks = dict(fixture_blocks(listener()))
+        caller = blocks.pop('Lfixture/CalibrationPaint;')
+        # The package gate does not assume R8 retained the source caller's private name.
+        gate.check_dex((blocks | {'Lrenamed/Palette;': caller}).items())
+        with self.assertRaisesRegex(ValueError, 'missing Calibration color-pair invocation'):
+            gate.check_dex(blocks.items())
+        for old, new in (('invoke-static/range', 'invoke-virtual/range'), ('(JJD)J', '(JJJ)J')):
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, 'incompatible control invocation'):
+                gate.check_dex((blocks | {'Lrenamed/Palette;': caller.replace(old, new)}).items())
 
     def test_host_catalog_extent_injector_must_not_ship(self):
         good = dict(fixture_blocks(listener()))
@@ -973,6 +986,7 @@ def check_unshrunk_switch_edges(classes):
     leaf_bind = '(' + port + bind[1:]
     update = '(Landroid/widget/CheckedTextView;FZIIII)V'
     for owner, method, sig, opcode, target, name, desc in (
+            (gate.SUPPLIER + 'CalibrationColors;', 'sampleAt', '(D)J', 'static', native, 'sampleColorPair', '(JJD)J'),
             (port, 'bind', bind, 'static', mark, 'bind', leaf_bind),
             (mark, 'bind', leaf_bind, 'direct', mark, 'update', update),
             (mark, 'update', update, 'static', native, 'bindActive', '([JDIIIZ)V'),
@@ -1226,8 +1240,8 @@ def d8_fixture(directory, app_source, *, legacy_blob=False, typography=False, su
             if owner not in gate.SUPPLIER_STATIC:
                 target += '.INSTANCE'
             for name, sig in gate.CURRENT_EXPORTS[owner].items():
-                if owner == gate.MIGRATED[gate.SWITCH] and name in ('advance', 'bindActive'):
-                    continue  # Actual supplier mark invokes both; no synthetic substitute.
+                if owner == gate.MIGRATED[gate.SWITCH] and name in ('advance', 'bindActive', 'sampleColorPair'):
+                    continue  # Only the actual Java producers may supply these calls.
                 if owner == gate.WHEEL_BRIDGE and name == 'project':
                     continue  # Only the production replay calls the private projection.
                 calls.append(f"{target}.{name}({fixture_arguments(sig)});")

@@ -6264,6 +6264,7 @@ def check_dex(blocks, contract='current'):
     body_calls = set()
     blob_calls = set()
     switch_calls = set()
+    calibration_pair_caller = False
     body_geometry_caller = False
     home_frame_calls = set()
     color_caller = external_colors = False
@@ -6409,6 +6410,8 @@ def check_dex(blocks, contract='current'):
                     about_caller = True  # Unkept app caller may be renamed/inlined.
                 if owner == MIGRATED[ABOUT] and name in ('addAction', 'layoutActions'):
                     footer_calls.add(name)
+                if (owner, name) == (MIGRATED[SWITCH], 'sampleColorPair'):
+                    calibration_pair_caller = True  # R8 may move the direct call; signature/opcode checked below.
                 if owner == MIGRATED[SWITCH] and name in ('advance', 'bindActive'):
                     switch_calls.add(name)  # Caller may be renamed/inlined by R8.
                 if owner == LIBRARY_WINDOW and descriptor != owner:
@@ -6439,6 +6442,7 @@ def check_dex(blocks, contract='current'):
         require(tile_caller, 'missing Quick Tile measurement invocation')
         require(about_caller, 'missing repository dialog invocation')
         require(footer_calls == {'addAction', 'layoutActions'}, 'missing confirmation footer invocation')
+        require(calibration_pair_caller, 'missing Calibration color-pair invocation')
         require(switch_calls == {'advance', 'bindActive'}, 'missing switch motion invocation')
         require(catalog_calls == CURRENT_EXPORTS[LIBRARY_WINDOW].keys(), 'unused Library window JNI method')
     window_bridge = RENDERER if contract == 'current' else WINDOW
