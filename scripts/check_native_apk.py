@@ -1870,7 +1870,7 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
              'publishedStep=publicationStepbodyForm=forms[publicationStep]',
              'returnfooter.copy(items=bodies[publicationStep].items+footer.items,onboardingPager=pager)')
     selected(app / 'NativeReverbWindow.kt', 'NativeOnboardingPagerHost(context,dark=dark,rows=ReverbCompressionRows,'
-             'typography={reverbTypography},createSlot=::createReverbOnboardingSlot,', 'mounted.bind(model)')
+             'typography={reverbTypography},createSlot=::createReverbOnboardingSlot,', 'mounted.bind(model,dark)')
     selected(kt / 'NativeOnboardingBodySlots.kt', 'classNativeOnboardingBodySlots<I:CompressionActionItem>',
              'valnext=items.firstOrNull{it.kind==entry.item.kind&&key(it)==key(entry.item)}',
              'if(entry.token===token&&entry.item==item&&item.enabled&&entry.mountedIn(layer)&&ownsInput())action(item.id,value)')
@@ -2565,7 +2565,7 @@ def check_physical_action_sources(inputs, root, *, java=False):
              'button("tile.delete.$id",activity.getString(R.string.tiles_ui_delete),enabled=rowEnabled){t.requestDelete(option)}')
     selected(kt / 'NativeOnboardingPagerHost.kt',
              'NativeOnboardingFooter(context,dark,typography()){id->',
-             'footer.bind(next.footer,next.settledPage,next.pages.size,next.forwardPaint)', 'footer.retire()')
+             'footer.bind(next.footer,next.settledPage,next.pages.size,next.forwardPaint,this.dark)', 'footer.retire()')
     selected(kt / 'NativeOnboardingFooter.kt', 'funbind(next:List<PhysicalActionItem>', 'typography.bindKind(this,"onboarding-footer")',
              'if(button.canActivate())activate(id)')
     selected(kt / 'NativeSettingsTileRows.kt', 'when(TileActionId.keyStart(item.id)){', '5->"settings-tile-label"',
@@ -5159,7 +5159,8 @@ def check_physical_compression(inputs, root):
             'NativeCompressionSlider(target.context,fasterId,smallerId,' in preview and 'slider.bind(item,dark,null)addView(slider,' in preview and
             'target.context,fasterId,smallerId,typography,' in preview and
             'clearanceDialResources,' + ids + ',reverbTypography,' in window and
-            'NativeOnboardingBodySlots(fields,createSlot,dark,::ownsSlotInput,action)' in pager and 'slots.place(rows.items(page),geometry,' in pager and
+            'NativeOnboardingBodySlots(fields,createSlot,::ownsSlotInput,action)' in pager and
+            'slots.bindInput(dark,model?.clearanceSession,' in pager and 'slots.place(rows.items(page),geometry,' in pager and
             'if(kind=="settings-clearance")nativeOnboardingClearanceSlot(context,clearanceDialResources)'
             'elsenativeOnboardingCalibrationSlot<NativeItem>(context,kind,ReverbCalibrationFaceIds.curve,ReverbCalibrationFaceIds.press,)'
             '?:nativeOnboardingCompressionSlot(context,kind,' + ids + ',reverbTypography)' in factory and

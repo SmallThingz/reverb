@@ -797,7 +797,11 @@ internal class NativeReverbWindow(
         val viewport = scroll
         val keepSettingsControls = route == "settings" && (settingsDurationSlots.hasMountedWheels ||
             compressionSlot.mounted || settingsSelectorSlots.hasMountedSelectors)
-        if (viewport != null && (route == "library" || keepSettingsControls)) {
+        val pager = onboardingHost
+        if (pager != null && onboardingModel != null) {
+            (pager.context as ContextThemeWrapper).setTheme(
+                if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
+        } else if (viewport != null && (route == "library" || keepSettingsControls)) {
             // These controls own the current physical gesture. Retheme the attached widget
             // context and rebind faces in place; the dropdown constructs a themed ChoiceStyle.
             if (keepSettingsControls) dropdownSlots.clear()
@@ -1667,7 +1671,7 @@ internal class NativeReverbWindow(
                     host.addView(it, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 }
             }
-            mounted.bind(model)
+            mounted.bind(model, dark)
             bindConfirmation()
             fullRenderPending = false
             return

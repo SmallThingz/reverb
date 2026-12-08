@@ -45,11 +45,42 @@ class NativeOnboardingPageScrollTest {
             }
         }
 
-    @Test fun themeRemountReadsTheScrollAcceptedSinceTheLastPublication() =
+    @Test fun themePreviewRecolorsTheSameFooterAndKeepsThePagePosition() =
+        withOnboardingPager(step = 1, widthDp = 240, heightDp = 180, rtl = false) {
+            lateinit var next: Button
+            lateinit var original: android.widget.ScrollView
+            var saved = 0
+            runOnDeviceMain {
+                next = requireNotNull(host.findViewWithTag("next"))
+                original = pageScroll()
+                original.scrollTo(0, 32)
+                saved = original.scrollY
+                assertTrue(saved > 0)
+            }
+            val initialDark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                Configuration.UI_MODE_NIGHT_YES
+            for (dark in listOf(!initialDark, initialDark)) {
+                runOnDeviceMain { window.setDark(dark) }
+                await("same footer settles to the selected palette") {
+                    val fill = (next.background as? android.graphics.drawable.GradientDrawable)?.color?.defaultColor
+                    val primary = org.smallthingz.ui.NativeSurfaceMaterial.color(next.context, dark,
+                        org.smallthingz.ui.NativeSurfaceMaterial.FILLED_FILL)
+                    next === host.findViewWithTag<Button>("next") && next.isAttachedToWindow && fill == primary
+                }
+                runOnDeviceMain {
+                    assertSame(original, pageScroll())
+                    assertEquals(saved, original.scrollY)
+                    assertEquals(saved, model.verticalOffset(step))
+                }
+            }
+        }
+
+    @Test fun sizeLossRemountReadsTheScrollAcceptedSinceTheLastPublication() =
         withOnboardingPager(step = 0, widthDp = 240, heightDp = 180, rtl = false) {
             lateinit var original: android.widget.ScrollView
             lateinit var published: NativeOnboardingPagerModel<NativePage, NativeItem>
             var accepted = 0
+            var originalHeight = 0
             runOnDeviceMain {
                 original = pageScroll()
                 published = model
@@ -60,8 +91,12 @@ class NativeOnboardingPageScrollTest {
                 assertSame(published, model)
                 assertEquals(saved, published.vertical[step])
                 assertEquals(accepted, published.verticalOffset(step))
-                val night = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-                window.setDark(night != Configuration.UI_MODE_NIGHT_YES)
+                originalHeight = host.layoutParams.height
+                host.layoutParams = host.layoutParams.apply { this.height = 0 }
+            }
+            await("zero-height pager retires") { !original.isAttachedToWindow }
+            runOnDeviceMain {
+                host.layoutParams = host.layoutParams.apply { this.height = originalHeight }
             }
             await("replacement pager restores the accepted offset") {
                 val current = pageScroll()

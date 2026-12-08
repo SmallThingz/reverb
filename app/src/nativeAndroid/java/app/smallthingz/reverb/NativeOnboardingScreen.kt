@@ -70,7 +70,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
     private var feedbackObserver: Job? = null
     private var error: String? = null
     private var editing: String? = null
-    // A theme change can remount this publication between a scroll and the next page().
+    // A size-loss remount can reuse this publication between a scroll and the next page().
     private val scrollReader = OnboardingScrollReader { revision, page, saved ->
         if (revision == generation && active && editing == null && page in vertical.indices) vertical[page] else saved
     }
