@@ -1837,6 +1837,8 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
     kt = supplier / 'kotlin' / pkg
     selected(kt / 'NativeOnboardingPagerViewport.kt', 'packageapp.smallthingz.nativecomponents.reverb',
              'NativeOnboardingPagerReveal(this,', 'reveal.focusChanged(focused)', 'OnboardingViewport.geometry(px,w)',
+             'velocity?.computeCurrentVelocity(1000,ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat())',
+             'valspeed=velocity?.xVelocity?:0fif(speed.isNaN())0felsespeed',
              'FlingFrame(NativeOnboardingPagerMotion(delta,admitted,sign<0),edgeStart)',
              'returndirection*edges.scroll(direction*deltaPx,true)', 'if(dragging&&delta!=0f&&childCount>1)edges.scroll(delta,false)',
              'returndirection*consumeLogicalDelta(direction*delta)', 'overridefundraw(canvas:Canvas)=edges.draw(canvas)',
