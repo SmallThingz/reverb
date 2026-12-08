@@ -3620,7 +3620,7 @@ class PackageBoundaryTest(unittest.TestCase):
                 ('NativeOnboardingScreen.kt', 'NativeFormEntries(title, NativePage, collectActions)'),
                 (owners[0], 'ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()'),
                 (owners[0], 'if (speed.isNaN()) 0f else speed'),
-                (owners[0], 'getXVelocity(pointer.id())'), (owners[0], 'if (next >= 0) pointer.handOff('),
+                (owners[0], '!pointer.canFlingAt(event.eventTime)'), (owners[0], 'getXVelocity(pointer.id())'), (owners[0], 'if (next >= 0) pointer.handOff('),
                 (owners[0], 'edges.scroll(direction * deltaPx, true)'), (owners[0], 'current.onPosition(nextPage'),
                 ('NativeOnboardingPagerHost.kt', 'next.onPosition(page, offset, moving, visible, target)'), (owners[0], 'model = null'))
             for name, edge in mutations:
