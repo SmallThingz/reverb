@@ -115,6 +115,8 @@ class NativeCalibrationTimedVisualTest {
                 assertEquals(expected, ripple.radius)
                 val ink = NativeSurfaceMaterial.color(button.context, darkTheme, NativeSurfaceMaterial.NEUTRAL_INK)
                 assertEquals((ink and 0xffffff) or (26 shl 24), ripple.color.defaultColor)
+                val mask = ripple.findDrawableByLayerId(android.R.id.mask) as android.graphics.drawable.ColorDrawable
+                assertEquals(android.graphics.Color.WHITE, mask.color)
             }
             // This fixture is mdpi. Values come from the released row's diagonal/2 + 10dp rule.
             assertRadius(173) // 320 x 64
