@@ -2565,7 +2565,7 @@ def check_physical_action_sources(inputs, root, *, java=False):
              'button("tile.delete.$id",activity.getString(R.string.tiles_ui_delete),enabled=rowEnabled){t.requestDelete(option)}')
     selected(kt / 'NativeOnboardingPagerHost.kt',
              'NativeOnboardingFooter(context,dark,typography()){id->',
-             'footer.bind(next.footer,next.settledPage,next.pages.size)', 'footer.retire()')
+             'footer.bind(next.footer,next.settledPage,next.pages.size,next.forwardPaint)', 'footer.retire()')
     selected(kt / 'NativeOnboardingFooter.kt', 'funbind(next:List<PhysicalActionItem>', 'typography.bindKind(this,"onboarding-footer")',
              'if(button.canActivate())activate(id)')
     selected(kt / 'NativeSettingsTileRows.kt', 'when(TileActionId.keyStart(item.id)){', '5->"settings-tile-label"',

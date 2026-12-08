@@ -234,6 +234,7 @@ class NativeOnboardingRenderedRecoveryTest {
             val returning = requireNotNull(fixture.screen.page().onboardingPager)
             assertEquals(2, returning.settledPage)
             assertEquals(1, requireNotNull(returning.targetPage))
+            assertEquals(app.smallthingz.nativecomponents.reverb.OnboardingForwardPaint.EMPHASIZED, returning.forwardPaint)
             val forward = returning.footer.single { it.id == "finish" }
             assertFalse(forward.enabled)
             assertEquals(fixture.activity.getString(R.string.onboarding_continue), forward.label)

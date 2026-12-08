@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingFooter
+import app.smallthingz.nativecomponents.reverb.OnboardingForwardPaint
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerHost
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
 
@@ -457,8 +458,19 @@ class NativeOnboardingBackTest {
                     size(352)
                     assertEquals(171, next.width)
                     assertEquals(99, press.radius)
-                    bind(nextItem.copy(enabled = false))
+                    // During navigation the published action refuses input but keeps its page colors.
+                    val blocked = listOf(backItem, nextItem.copy(enabled = false))
+                    footer.bind(blocked, 1, 3, OnboardingForwardPaint.EMPHASIZED)
+                    assertFalse(next.isEnabled)
+                    assertFalse(next.performClick())
                     assertFalse(next.isPressed)
+                    main.idleFor(java.time.Duration.ofMillis(200))
+                    assertEquals(colors.primary, requireNotNull(face.color).defaultColor)
+                    assertEquals(ink, next.currentTextColor)
+                    assertEquals(colors.primary, back.currentTextColor)
+                    assertFalse(back.isEnabled)
+                    // Finishing changes the paint while the exact same actions remain disabled.
+                    footer.bind(blocked, 1, 3, OnboardingForwardPaint.DISABLED)
                     assertSame(press, next.foreground)
                     assertEquals(colors.primary, requireNotNull(face.color).defaultColor)
                     main.idleFor(java.time.Duration.ofMillis(200))

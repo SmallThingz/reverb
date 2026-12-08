@@ -8,6 +8,7 @@ import app.smallthingz.nativecomponents.reverb.FeedbackTone
 import app.smallthingz.nativecomponents.reverb.NativeSettingsCurveModel
 
 import app.smallthingz.nativecomponents.reverb.NativeOnboardingPagerModel
+import app.smallthingz.nativecomponents.reverb.OnboardingForwardPaint
 import app.smallthingz.nativecomponents.reverb.OnboardingScrollReader
 import app.smallthingz.nativecomponents.reverb.grantedOnboardingPermissionRows
 
@@ -305,16 +306,18 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
         }
         val bodies = forms.map { it.page() }
         val ready = admitsBody()
+        val footerPage = footerPage(publicationStep)
+        val emphasized = footerPage != 0 || state.permissions.isReadyForHighlightedContinue()
+        val forwardPaint = OnboardingForwardPaint.from(state.controlsEnabled, emphasized)
         with(result) {
             error?.let { text("feedback", it) }
             button("back", activity.getString(R.string.onboarding_back), enabled = publicationStep > 0 && ready) { move(step - 1) }
             // Keep action ownership on the settled page while the label follows the pager target.
-            val footerPage = footerPage(publicationStep)
             val forwardLabel = activity.getString(if (footerPage < 2) R.string.onboarding_continue else R.string.onboarding_get_started)
             val hasBuffer = state.oneShotEnabled || state.loopingEnabled
             if (publicationStep < 2) interactive(NativeItem("next", forwardLabel,
                 enabled = ready && (publicationStep != 1 || hasBuffer),
-                checked = footerPage != 0 || state.permissions.isReadyForHighlightedContinue())) { move(step + 1) }
+                checked = emphasized)) { move(step + 1) }
             else button("finish", forwardLabel, enabled = ready && hasBuffer) { current.finish() }
         }
         bindFailure(result)
@@ -355,7 +358,7 @@ internal class NativeOnboardingScreen(private val host: NativeScreenHost) : Nati
             }, onVertical = { page, offset ->
                 if (revision == generation && active && backPhase == null && editing == null && page in vertical.indices)
                     vertical[page] = offset.coerceAtLeast(0)
-            }, scrollReader = scrollReader, scrollGeneration = revision,
+            }, scrollReader = scrollReader, scrollGeneration = revision, forwardPaint = forwardPaint,
             clearanceSession = fitSession, grantedPermissionRows = with(state.permissions) {
                 grantedOnboardingPermissionRows(microphoneAllowed, notificationsAllowed, batteryOptimizationAllowed)
             })
