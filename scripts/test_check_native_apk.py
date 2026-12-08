@@ -3615,11 +3615,13 @@ class PackageBoundaryTest(unittest.TestCase):
             mutations = ((owners[0], 'consumeLogicalDelta.consume(delta)'),
                          (owners[1], 'Build.VERSION.SDK_INT >= 33'), (owners[1], 'Settings.Global.ANIMATOR_DURATION_SCALE, 1f'),
                          (owners[2], 'canvas.drawRenderNode(node)'), (owners[3], 'liftedId != id'),
-                         (owners[4], 'event.getHistoricalX(index, h)'), (owners[5], 'fit.slope(used)')) if java else (
+                         (owners[4], 'event.getToolType(i) == MotionEvent.TOOL_TYPE_MOUSE'), (owners[4], 'event.getHistoricalX(index, h)'), (owners[5], 'fit.slope(used)')) if java else (
                 ('NativeOnboardingScreen.kt', 'collectActions = index == publicationStep'),
                 ('NativeOnboardingScreen.kt', 'motionTarget = target'),
                 ('NativeOnboardingScreen.kt', 'NativeFormEntries(title, NativePage, collectActions)'),
                 (owners[0], 'ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()'),
+                (owners[0], 'super.dispatchTouchEvent(event) else dispatchPagerTouch(event)'),
+                (owners[0], 'return super.onInterceptTouchEvent(event)'), (owners[0], 'return super.onTouchEvent(event)'),
                 (owners[0], 'else if (pointer.moved())'),
                 (owners[0], '!pointer.canFlingAt(event.eventTime)'), (owners[0], 'touch.sample(event, index, true)'), (owners[0], 'if (next >= 0) pointer.handOff('),
                 (owners[0], 'edges.scroll(direction * deltaPx, true)'), (owners[0], 'current.onPosition(nextPage'),

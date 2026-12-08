@@ -1829,7 +1829,8 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
         selected(motion.with_name('OnboardingPagerPointer.java'), 'classOnboardingPagerPointer{',
                  'if(liftedId!=id||count<2)return-1;', 'floatdelta=x-lastX;', 'returnupX-downX;')
         selected(motion.with_name('OnboardingPagerTouchInput.java'),
-                 'velocity.atOrigin(originX,starting);', 'event.getHistoricalX(index,h)', 'velocity.add(event.getEventTime(),point[0]);')
+                 'returnusesFramework(event.getActionMasked(),event.getSource(),mouseTool);',
+                 'event.getToolType(i)==MotionEvent.TOOL_TYPE_MOUSE', 'velocity.atOrigin(originX,starting);', 'event.getHistoricalX(index,h)', 'velocity.add(event.getEventTime(),point[0]);')
         selected(motion.with_name('OnboardingPagerVelocity.java'),
                  'positions[next]=rootX+offset;', 'if(age>100f||Math.abs(time-previous)>40L)break;',
                  'floatvelocity=1000f*fit.slope(used);')
@@ -1845,7 +1846,9 @@ def check_onboarding_pager_sources(inputs, root, *, java=False):
     selected(kt / 'NativeOnboardingPagerViewport.kt', 'packageapp.smallthingz.nativecomponents.reverb',
              'NativeOnboardingPagerReveal(this,', 'reveal.focusChanged(focused)', 'OnboardingViewport.geometry(px,w)',
              'touch.estimate(ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat())',
-             'touch.sample(event,index,true)', 'elseif(pointer.moved()){touch.sample(event,index,false)}',
+             'if(frameworkPointerDispatch)super.dispatchTouchEvent(event)elsedispatchPagerTouch(event)',
+             'if(frameworkPointerDispatch)returnsuper.onInterceptTouchEvent(event)',
+             'if(frameworkPointerDispatch)returnsuper.onTouchEvent(event)', 'touch.sample(event,index,true)', 'elseif(pointer.moved()){touch.sample(event,index,false)}',
              'if(next>=0)pointer.handOff(event.getPointerId(next),touch.x,touch.y)',
              'valphysicalVelocity=if(cancel||!pointer.canFlingAt(event.eventTime))0felse{',
              'vardelta=pointer.move(touch.x,touch.y,event.eventTime)', 'elsepointer.upDistanceX(touch.x)',

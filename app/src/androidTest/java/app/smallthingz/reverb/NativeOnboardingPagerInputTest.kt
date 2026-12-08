@@ -173,10 +173,11 @@ class NativeOnboardingPagerInputTest {
     }
 
     private fun contactEvent(down: Long, time: Long, action: Int, touchY: Float,
-                             contacts: Array<out Pair<Int, Float>>): MotionEvent {
+                             contacts: Array<out Pair<Int, Float>>, source: Int = InputDevice.SOURCE_TOUCHSCREEN,
+                             tool: Int = MotionEvent.TOOL_TYPE_FINGER, buttons: Int = 0): MotionEvent {
         val properties = Array(contacts.size) { i -> MotionEvent.PointerProperties().apply {
             id = contacts[i].first
-            toolType = MotionEvent.TOOL_TYPE_FINGER
+            toolType = tool
         } }
         val coords = Array(contacts.size) { i -> MotionEvent.PointerCoords().apply {
             x = contacts[i].second
@@ -185,7 +186,41 @@ class NativeOnboardingPagerInputTest {
             size = 1f
         } }
         return MotionEvent.obtain(down, time, action, contacts.size,
-            properties, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            properties, coords, 0, buttons, 1f, 1f, 0, 0, source, 0)
+    }
+
+    @Test fun mouseDragStaysWithTheBufferControl() = withOnboardingPager(1, 320, 420, false) {
+        val label = R.string.onboarding_one_shot_title
+        await("visible buffer control") { control(label)?.getLocalVisibleRect(Rect()) == true }
+        runOnDeviceMain {
+            val child = requireNotNull(control(label))
+            val box = bounds(child)
+            val decor = IntArray(2).also(activity.window.decorView::getLocationOnScreen)
+            val x = box.exactCenterX() - decor[0]
+            val y = box.exactCenterY() - decor[1]
+            val actionsSeen = mutableListOf<Int>()
+            child.setOnTouchListener { _, event ->
+                actionsSeen.add(event.actionMasked)
+                true
+            }
+            try {
+                val down = SystemClock.uptimeMillis() - 32
+                fun send(action: Int, offset: Float, ms: Long) {
+                    val event = contactEvent(down, down + ms, action, y, arrayOf(0 to (x + offset)),
+                        InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE,
+                        if (action == MotionEvent.ACTION_UP) 0 else MotionEvent.BUTTON_PRIMARY)
+                    try { activity.dispatchTouchEvent(event) } finally { event.recycle() }
+                }
+                send(MotionEvent.ACTION_DOWN, 0f, 0)
+                send(MotionEvent.ACTION_MOVE, -pageScroll().width * .4f, 16)
+                send(MotionEvent.ACTION_UP, -pageScroll().width * .4f, 32)
+                assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP), actionsSeen)
+                assertEquals(1, pager.currentPage)
+                assertEquals(0f, pager.currentPageOffsetFraction, 0f)
+            } finally {
+                child.setOnTouchListener(null)
+            }
+        }
     }
 
     @Test fun selectedHistoryAcrossHandoffDecidesTheSnap() {
