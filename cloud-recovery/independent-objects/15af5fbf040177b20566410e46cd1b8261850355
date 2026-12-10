@@ -1,0 +1,128 @@
+package app.smallthingz.reverb
+
+import android.os.Bundle
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class NativeIncidentSelectionTest {
+    private val legacy = RecordingIncident(occurredAtMillis = 10_000L, pid = 42, captureArmedAtMillis = 9_000L)
+    private val enriched = legacy.copy(processStartedAtMillis = 5_000L)
+    private val reusedPid = enriched.copy(processStartedAtMillis = 6_000L)
+
+    private fun rows(vararg incidents: RecordingIncident) = prepareIncidentHistory(incidents.toList()).rows
+
+    @Test fun restoredLegacySelectionFollowsUniqueEnrichmentAndRejectsPidReuse() {
+        val original = rows(legacy).single()
+        val saved = Bundle()
+        NativeIncidentSelection().apply { toggle(original); save(saved) }
+        val selection = NativeIncidentSelection().apply { restore(saved) }
+        val mounted = rows(enriched).single()
+        assertNotEquals(original.key, mounted.key)
+        selection.reconcile(listOf(mounted))
+        assertFalse(original.key in selection)
+        assertTrue(mounted.key in selection)
+        assertEquals(listOf(enriched), selection.targets())
+
+        val afterEnrichment = Bundle()
+        selection.save(afterEnrichment)
+        val recreated = NativeIncidentSelection().apply { restore(afterEnrichment) }
+        recreated.reconcile(rows(reusedPid))
+        assertEquals(0, recreated.size)
+        assertTrue(recreated.targets().isEmpty())
+    }
+
+    @Test fun ambiguousEnrichmentClearsOnlyThatSelectionInEitherOrder() {
+        val unrelated = legacy.copy(pid = 56, occurredAtMillis = 20_000L)
+        val candidates = rows(enriched, reusedPid, unrelated)
+        for (order in listOf(candidates, candidates.reversed())) {
+            val selection = NativeIncidentSelection()
+            selection.add(rows(legacy, unrelated))
+            selection.reconcile(order)
+            assertEquals(listOf(unrelated), selection.targets())
+            selection.reconcile(rows(enriched, unrelated))
+            assertEquals(listOf(unrelated), selection.targets())
+        }
+    }
+
+    @Test fun twoSelectedLifetimesCannotCollapseOntoOneUnknownProcess() {
+        val selection = NativeIncidentSelection()
+        selection.add(rows(enriched, reusedPid))
+        selection.reconcile(rows(legacy))
+        assertTrue(selection.targets().isEmpty())
+    }
+
+    @Test fun timestampFallbackCannotRetargetAKnownLifetimeAfterAReadLosesProcessEvidence() {
+        val known = enriched.copy(captureArmedAtMillis = -1L)
+        val selection = NativeIncidentSelection()
+        selection.add(rows(known))
+        selection.reconcile(rows(known.copy(processStartedAtMillis = -1L)))
+        assertEquals(listOf(known), selection.targets())
+        val state = Bundle()
+        selection.save(state)
+        val restored = NativeIncidentSelection().apply { restore(state) }
+        restored.reconcile(rows(known.copy(processStartedAtMillis = reusedPid.processStartedAtMillis)))
+        assertTrue(restored.targets().isEmpty())
+    }
+
+    @Test fun oldKeyOnlyStateCapturesItsExactRowOnTheFirstReadyHistory() {
+        val original = rows(legacy).single()
+        val selection = NativeIncidentSelection()
+        selection.restore(Bundle().apply { putStringArrayList("selection", arrayListOf(original.key)) })
+        selection.reconcile(listOf(original))
+        assertEquals(listOf(legacy), selection.targets())
+        selection.reconcile(rows(enriched))
+        assertEquals(listOf(enriched), selection.targets())
+    }
+
+    @Test fun uniquenessIsCheckedAcrossDaysBeforeFiltering() {
+        val selection = NativeIncidentSelection()
+        selection.add(rows(legacy))
+        val a = rows(enriched).single().copy(epochDay = Long.MIN_VALUE)
+        val b = rows(reusedPid).single().copy(epochDay = Long.MAX_VALUE)
+        selection.reconcile(listOf(b, a), Long.MIN_VALUE)
+        assertTrue(selection.targets().isEmpty())
+        selection.add(listOf(a))
+        selection.reconcile(listOf(b, a), Long.MIN_VALUE)
+        assertEquals(listOf(enriched), selection.targets())
+        selection.reconcile(listOf(a), Long.MAX_VALUE)
+        assertTrue(selection.targets().isEmpty())
+    }
+
+    @Test fun orderedUpdatesOverwriteInPlaceButToggleReaddsAtEnd() {
+        val first = rows(legacy).single()
+        val second = rows(reusedPid.copy(pid = 56)).single()
+        val changed = first.copy(incident = legacy.copy(occurredAtMillis = 30_000))
+        val selection = NativeIncidentSelection()
+        selection.add(listOf(first, second, changed))
+        assertEquals(listOf(changed.incident, second.incident), selection.targets())
+        selection.toggle(first)
+        selection.toggle(changed)
+        selection.reconcile(listOf(changed, second))
+        assertEquals(listOf(second.incident, changed.incident), selection.targets())
+    }
+
+    @Test fun observationRequiresExactProcessEvenWhenUnknownAndPositiveId() {
+        val original = enriched.copy(kind = RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION,
+            processStartedAtMillis = -1L, observationId = 7L)
+        val selection = NativeIncidentSelection()
+        val row = rows(original).single()
+        selection.add(listOf(row))
+        val moved = original.copy(occurredAtMillis = 17_000L, captureArmedAtMillis = 17L)
+        selection.reconcile(listOf(row.copy(incident = moved)))
+        assertEquals(listOf(moved), selection.targets())
+        selection.reconcile(listOf(row.copy(incident = moved.copy(processStartedAtMillis = 0L))))
+        assertEquals(0, selection.size)
+        val noId = row.copy(incident = original.copy(observationId = 0L))
+        selection.add(listOf(noId))
+        selection.reconcile(listOf(noId))
+        assertEquals(0, selection.size)
+    }
+}

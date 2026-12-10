@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Reuse the private fixture setup; select the current test file once, not the pinned suite.
+set -euo pipefail
+cd "$(dirname "$0")/../../verify"
+export PATH="/home/agent/.gradle/jdks/jetbrains_s_r_o_-21-amd64-linux.2/bin:$PATH"
+awk '
+/^cache=/ {print "cache=/dev/shm/reverb-native-gradle-baseline/gradle/caches/modules-2/files-2.1";next}
+/^cc=/ {print "g=(/home/agent/.gradle/wrapper/dists/gradle-9.7.1-bin/*/gradle-9.7.1/lib); cc=\"${g[0]}/*\"; s=(\"${g[0]}\"/kotlin-stdlib-*.jar); std=${s[0]}";next}
+/^cd "\$\(dirname/ || /^show .*PinnedSelection/ || /^sed .*PinnedTest/ {next}
+/^show app\/src\/testDebug/ {sub(/^show /,"cat \"$v/../app/");sub(/\.kt \|/,".kt\" |")}
+/^java .*K2JVMCompiler/ {sub(/"\$v"\/\*.kt/,"\"$v/Projection.kt\" \"$v/Bundle.kt\"")}
+/^run org.junit/ {sub(/app.smallthingz.reverb.PinnedTest /,"")}
+/^run app.smallthingz.reverb.DifferentialKt/ {next}
+{print}
+' run.sh | bash -ex

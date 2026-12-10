@@ -1,0 +1,9 @@
+set -eu
+cd "$(dirname "$0")"; j=/home/agent/.gradle/jdks/jetbrains_s_r_o_-21-amd64-linux.2/bin
+P=/workspace/reverb/.worktree/native-only; SDK=/home/agent/Android/Sdk; b=$SDK/build-tools/37.0.0; mkdir -p tmp opt
+w=${1:-../batch-consumer/work}
+ann=$(echo /dev/shm/reverb-native-gradle-baseline/gradle/caches/modules-2/files-2.1/androidx.annotation/annotation-jvm/1.9.1/*/*.jar)
+# Existing AndroidX @Keep behavior, not a new rule for Replay, its draw, or the synthetic accessor.
+{ unzip -p "$ann" META-INF/proguard/androidx-annotations.pro || :; } >ann.pro
+"$j/java" -Djava.io.tmpdir="$PWD/tmp" -XX:-UsePerfData -XX:ActiveProcessorCount=1 -Xmx256m -cp "$b/lib/d8.jar" com.android.tools.r8.R8 --thread-count 1 --min-api 28 --lib "$SDK/platforms/android-37.0/android.jar" --lib "$ann" --pg-conf r8.pro --pg-conf ann.pro --pg-conf "$P/native-components/platform/android/consumer-rules.pro" --output opt $(find "$w/java" "$w/kt" -name '*.class')
+"$b/dexdump" -d -n opt/classes.dex >opt.dump

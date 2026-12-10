@@ -1,0 +1,97 @@
+from pathlib import Path
+p=Path('scripts/check_native_apk.py');s=p.read_text();s=s.replace('def class_blocks(lines):','''WHEEL_PARENT = 'Landroid/view/ViewGroup;'
+
+
+def class_blocks(lines):''');s=s.replace('    descriptor = None\n    body = []','    descriptor = None\n    wheel_parent = False\n    body = []',1)
+s=s.replace('            descriptor = header[1]\n            body = []','''            descriptor = header[1]
+            wheel_parent = False
+            body = []
+        elif line.startswith('  Superclass'):
+            wheel_parent = line.rstrip().endswith("'" + WHEEL_PARENT + "'")
+            if wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER)):
+                body.append(line)''',1).replace('        elif descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER))','        elif wheel_parent or descriptor in DEX_OWNERS or (descriptor and descriptor.startswith(SUPPLIER))',1)
+s=s.replace('def check_refresh_draw(classes):',r'''def wheel_paints(owner, body):
+    bridge = MIGRATED[DURATION_WHEEL]
+    if owner == bridge or bridge + '.draw:' not in body:
+        return False
+    sig = '(' + CANVAS + ')V'
+    flags = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(sig)
+                      + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+    access = set(flags[1].split()) if flags else set()
+    return (bool(access & {'PROTECTED', 'PUBLIC'}) and not access & {'STATIC', 'ABSTRACT', 'NATIVE'}
+            and re.search(r"^  Superclass\s*: '" + re.escape(WHEEL_PARENT) + "'", body, re.M)
+            and re.search(r'\|[0-9a-f]+: invoke-static(?:/range)? [^\n]+, '
+                          + re.escape(bridge + '.draw:' + CURRENT_EXPORTS[bridge]['draw']) + r'(?=\s|$)',
+                          method_code(body, owner, 'onDraw', sig)))
+
+
+def check_refresh_draw(classes):''')
+s=s.replace('    control_calls = set()','    wheel_painters = set()\n    control_calls = set()',1).replace("        classes[descriptor] = body if descriptor in DEX_OWNERS else ''","""        if contract == 'current' and wheel_paints(descriptor, body):
+            wheel_painters.add(descriptor)
+        classes[descriptor] = body if descriptor in DEX_OWNERS else ''""",1)
+s=s.replace('        check_refresh_draw(classes)','''        # Prefer the original owner; after R8 renaming identify its Android virtual callback.
+        require(DURATION_WHEEL in wheel_painters if DURATION_WHEEL in classes else bool(wheel_painters),
+                'missing HomeDurationBridge.draw in wheel onDraw(Canvas)')
+        check_refresh_draw(classes)''')
+p.write_text(s)
+p=Path('scripts/test_check_native_apk.py');s=p.read_text();i=s.index('def other_classes():');s=s[:i]+'''def wheel_fixture():
+    owner = gate.DURATION_WHEEL
+    sig = '(' + gate.CANVAS + ')V'
+    bridge = gate.MIGRATED[owner]
+    return dex_class(owner, method('onDraw', sig, 'PROTECTED') +
+                     callback(owner, 'onDraw').replace(':()V', ':' + sig) +
+                     call(bridge, 'draw', gate.CURRENT_EXPORTS[bridge]['draw']).replace('invoke-direct', 'invoke-static/range'),
+                     gate.WHEEL_PARENT)
+
+
+'''+s[i:]
+s=s.replace('blocks = [dex_class(gate.REFRESH_VIEWPORT)]','blocks = [dex_class(gate.REFRESH_VIEWPORT), wheel_fixture()]')
+i=s.index('    def test_range_view_mount_declaration');s=s[:i]+'''    def test_wheel_draw_is_an_external_view_callback(self):
+        good = dict(fixture_blocks(listener()))
+        owner = gate.DURATION_WHEEL
+        bridge = gate.MIGRATED[owner]
+        wheel = good[owner]
+        wrong = wheel.replace(bridge + '.draw:', 'Ldecoy;.draw:')
+        for bad in (wrong, wheel.replace('.onDraw:', '.helper:'), wheel.replace('PROTECTED', 'STATIC'),
+                    wheel.replace(gate.WHEEL_PARENT, 'Ljava/lang/Object;'), wheel.replace('invoke-static', 'invoke-virtual'),
+                    wheel.replace('(Landroid/graphics/Canvas;)V', '()V')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.check_dex((good | {owner: bad}).items())
+        # A bridge self-call or unrelated callback cannot repair an inert named wheel.
+        for decoy in (bridge, 'Lfixture/Other;'):
+            with self.subTest(decoy=decoy), self.assertRaisesRegex(ValueError, 'wheel onDraw'):
+                gate.check_dex((good | {owner: wrong, decoy: good.get(decoy, '') + wheel.replace(
+                    owner[1:-1].replace('/', '.'), decoy[1:-1].replace('/', '.'))}).items())
+        # Feed renamed, visibility-widened bytecode through the real streaming parser.
+        renamed = wheel_fixture().replace(owner, 'La/b;').replace(owner[1:-1].replace('/', '.'), 'a.b')
+        del good[owner]
+        gate.check_dex((good | dict(gate.class_blocks(io.StringIO(renamed.replace('PROTECTED', 'PUBLIC'))))).items())
+
+'''+s[i:]
+i=s.index("        sources['App.java'] = src",s.index('def d8_fixture'))
+s=s[:i]+'''        # The current wheel paints in an Android callback, not the generic supplier caller.
+        src = src.replace('class NativeHomeDurationWheel {', """class NativeHomeDurationWheel extends android.view.ViewGroup {
+            NativeHomeDurationWheel(android.content.Context c) { super(c); }
+            protected void onLayout(boolean changed,int l,int t,int r,int b) {}
+            protected void onDraw(android.graphics.Canvas c) {
+                app.smallthingz.nativecomponents.reverb.HomeDurationBridge.draw(c,null,null,null,null,null,":",
+                    0,0,1f,0,0f,0,0,0,0,0,0f,0f,0f);
+            }""")
+'''+s[i:]
+pos=s.index('                args = re.findall',s.index('def d8_fixture'));s=s[:pos]+'''                if owner == gate.MIGRATED[gate.DURATION_WHEEL] and name == 'draw':
+                    continue  # Must come from the wheel callback itself.
+'''+s[pos:]
+i=s.index('    @unittest.skipUnless',s.index('class OfficialRunnerTest'));s=s[:i]+'''    @unittest.skipUnless(os.getenv('REVERB_HOME_WHEEL_DEX'), 'supply D8 output from the selected Kotlin wheel and bridge')
+    def test_selected_wheel_draw(self):
+        dump = subprocess.check_output([os.getenv('DEXDUMP', 'dexdump'), '-d', '-n', os.environ['REVERB_HOME_WHEEL_DEX']], text=True)
+        real = dict(gate.class_blocks(io.StringIO(dump)))
+        owner = gate.DURATION_WHEEL
+        bridge = gate.MIGRATED[owner]
+        self.assertIn(owner, real)
+        self.assertIn(bridge, real)
+        good = dict(fixture_blocks(listener())) | real
+        gate.check_dex(good.items())
+        with self.assertRaisesRegex(ValueError, 'wheel onDraw'):
+            gate.check_dex((good | {owner: real[owner].replace(bridge + '.draw:', 'Ldecoy;.draw:')}).items())
+
+'''+s[i:];p.write_text(s)

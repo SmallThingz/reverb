@@ -1,0 +1,6 @@
+import pathlib as p, subprocess as s
+w=p.Path.cwd();repo=w/'native-components';P=p.Path('/workspace/reverb/.worktree/native-only/native-components')
+def g(r,*a):return s.check_output(['git','-C',r,*a])
+repo.mkdir(exist_ok=True);g(repo,'init','-q');(repo/'.git/objects/info/alternates').write_text(g(P,'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()+'/objects\n');g(repo,'read-tree','b51d432b');g(repo,'apply','--cached',str(w/'final/supplier.patch'))
+for r,paths in [(repo,['app/reverb/android/java','app/reverb/android/cpp/about_plate.inc','app/reverb/android/cpp/home_projection.cpp','app/reverb/android/route_policy.c','app/reverb/android/cpp/loop_export.c','platform/android/consumer-rules.pro']), (w,['app/proguard.cfg','app/src/nativeAndroid/java','scripts/native-core.gradle','scripts/build_native_core_host.sh'])]:
+ for f in g(r,'ls-files',*paths).decode().splitlines():g(r,'checkout-index','-f','--',f)

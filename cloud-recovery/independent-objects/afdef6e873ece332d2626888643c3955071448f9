@@ -1,0 +1,71 @@
+from pathlib import Path
+p=Path('scripts/test_check_native_apk.py');s=p.read_text()
+i=s.index('    bridge = gate.MIGRATED[owner]',s.index('def wheel_fixture'));j=s.index('def other_classes()',i)
+s=s[:i]+'''    return dex_class(owner, refresh_method(owner, 'onDraw', sig, 'PROTECTED',
+                     [('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)]), gate.WHEEL_PARENT)
+
+
+def wheel_replay_fixture():
+    replay = gate.WHEEL_REPLAY
+    return dex_class(replay, refresh_method(replay, 'draw', gate.WHEEL_DRAW, 'PUBLIC', [
+        ('static/range', gate.WHEEL_BRIDGE, 'access$000', gate.WHEEL_PROJECT),
+        ('virtual/range', gate.CANVAS, 'drawLine', '(FFFF' + gate.PAINT + ')V'),
+        ('virtual/range', gate.CANVAS, 'drawText', '(' + gate.STRING + 'FF' + gate.PAINT + ')V')]))
+
+
+'''+s[j:]
+s=s.replace('wheel_fixture()]','wheel_fixture(), wheel_replay_fixture()]',1).replace("        if owner == gate.BRAND_PLATE:\n            fields", """        if owner == gate.WHEEL_BRIDGE:
+            natives += refresh_method(owner, 'access$000', gate.WHEEL_PROJECT, 'STATIC SYNTHETIC', [
+                ('static/range', owner, 'project', gate.WHEEL_PROJECT)])
+            natives += refresh_method(owner, 'draw', gate.WHEEL_DRAW, 'PUBLIC STATIC', [
+                ('virtual/range', gate.WHEEL_REPLAY, 'draw', gate.WHEEL_DRAW)])
+        if owner == gate.BRAND_PLATE:
+            fields""",1)
+s=s.replace("interface + natives + managed(owner) + loader","interface + natives + ('' if owner == gate.WHEEL_BRIDGE else managed(owner)) + loader",1)
+s=s.replace("        wrong = wheel.replace(bridge + '.draw:', 'Ldecoy;.draw:')","""        replay = gate.WHEEL_REPLAY
+        wrong = wheel.replace(replay + '.draw:', 'Ldecoy;.draw:')""",1).replace("wheel.replace('invoke-static', 'invoke-virtual')","wheel.replace('invoke-virtual', 'invoke-static')",1)
+i=s.index('    def test_range_view_mount_declaration');s=s[:i]+'''    def test_wheel_packet_has_one_private_projection_and_real_replay(self):
+        good = dict(fixture_blocks(listener()))
+        b, r = gate.WHEEL_BRIDGE, gate.WHEEL_REPLAY
+        replay, outer = good[r], good[b]
+        for before, after in [('access$000:', 'fake:'), ('invoke-static/range', 'invoke-virtual/range'),
+                              (gate.CANVAS + '.drawLine', 'Lother;.drawLine'), ('.drawText:', '.noText:'),
+                              (gate.WHEEL_PROJECT, '()I')]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                gate.check_dex((good | {r: replay.replace(before, after)}).items())
+        for before, after in [(b + '.project:', b + '.other:'), ('STATIC SYNTHETIC', 'STATIC'),
+                              (r + '.draw:', b + '.draw:'), ('PRIVATE STATIC NATIVE', 'PUBLIC STATIC NATIVE')]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                gate.check_dex((good | {b: outer.replace(before, after)}).items())
+        for name, sig in [('draw', gate.WHEEL_DRAW), ('project', '(I)I')]:
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                gate.check_dex((good | {b: outer + method(name, sig, 'PUBLIC STATIC NATIVE')}).items())
+        # A correct invocation in an unrelated method cannot repair an inert replay.
+        dead = replay.replace('access$000:', 'unused:') + refresh_method(r, 'dead', gate.WHEEL_DRAW, 'PUBLIC',
+                    [('static', b, 'access$000', gate.WHEEL_PROJECT)])
+        with self.assertRaises(ValueError):
+            gate.check_dex((good | {r: dead}).items())
+
+'''+s[i:]
+s=s.replace('app.smallthingz.nativecomponents.reverb.HomeDurationBridge.draw(c,null','new app.smallthingz.nativecomponents.reverb.HomeDurationBridge.Replay().draw(c,null')
+s=s.replace("if owner == gate.MIGRATED[gate.DURATION_WHEEL] and name == 'draw':\n                    continue  # Must come from the wheel callback itself.","if owner == gate.WHEEL_BRIDGE and name == 'project':\n                    continue  # Only the production replay calls the private projection.")
+s=s.replace("'AboutBrandJni_rasterize', 'AboutBrandJni_paint',","'HomeDurationBridge_project', 'AboutBrandJni_rasterize', 'AboutBrandJni_paint',")
+i=s.index('    def test_wrong_file_move_and_dialog_providers');s=s[:i]+'''    def test_wheel_renderer_no_longer_exports_draw(self):
+        obsolete = 'Java_app_smallthingz_nativecomponents_reverb_HomeDurationBridge_draw'
+        self.link(self.renderer, self.api_source(self.api + (obsolete,)))
+        with self.assertRaisesRegex(ValueError, 'unexpected JNI definition ' + obsolete):
+            gate.check_surface_linkage('fixture', self.reports())
+
+'''+s[i:]
+i=s.index('        self.assertIn(owner, real)',s.index('    def test_selected_wheel_draw'));j=s.index('    @unittest.skipUnless',i)
+s=s[:i]+'''        self.assertIn(bridge, real)
+        # Do not let a synthetic wheel, replay or bridge supply a missing edge in real DEX.
+        gate.check_wheel_draw(real)
+        good = dict(fixture_blocks(listener()))
+        for key in (owner, gate.WHEEL_REPLAY, bridge):
+            good.pop(key)
+        gate.check_dex((good | real).items())
+        with self.assertRaisesRegex(ValueError, 'wheel onDraw'):
+            gate.check_wheel_draw({k: v.replace('.onDraw:', '.wrong:') for k, v in real.items()})
+
+'''+s[j:];p.write_text(s)

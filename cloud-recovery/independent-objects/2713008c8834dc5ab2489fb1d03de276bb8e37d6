@@ -1,0 +1,63 @@
+from pathlib import Path
+p=Path('scripts/check_native_apk.py');s=p.read_text().replace("CURRENT_EXPORTS[MIGRATED[DURATION_WHEEL]]['draw'] = ", """WHEEL_BRIDGE = MIGRATED[DURATION_WHEEL]
+WHEEL_REPLAY = WHEEL_BRIDGE[:-1] + '$Replay;'
+WHEEL_PROJECT = '([IIIFIFIIII)I'
+CURRENT_EXPORTS[WHEEL_BRIDGE]['project'] = WHEEL_PROJECT
+WHEEL_DRAW = """).replace('CURRENT_MANAGED[RANGE_VIEW_SLOTS] =','CURRENT_MANAGED[WHEEL_BRIDGE] = {\'draw\': WHEEL_DRAW}\nCURRENT_MANAGED[RANGE_VIEW_SLOTS] =').replace("PRIVATE_NATIVES = {","PRIVATE_NATIVES = {(WHEEL_BRIDGE, 'project'), ",1)
+s=s.replace('    wheel_parent = False\n    body = []','    wheel_parent = replay_code = False\n    body = []',1).replace('            wheel_parent = False\n','            wheel_parent = replay_code = False\n',1).replace('        elif wheel_parent or descriptor in DEX_OWNERS',"""        # In an obfuscated Replay, keep only the method with the stable draw argument list.
+        elif '|[' in line and line.rstrip().endswith(':' + WHEEL_DRAW):
+            replay_code = True
+            body.append(line)
+        elif replay_code and re.match(r'^[0-9a-f]+:', line):
+            body.append(line)
+        elif wheel_parent or descriptor in DEX_OWNERS""").replace('            body.append(line)\n    require(descriptor', '            body.append(line)\n        if not line[:1].isalnum():\n            replay_code = False\n    require(descriptor',1)
+i=s.index('def wheel_paints(');j=s.index('def check_refresh_draw',i)
+s=s[:i]+r'''def check_wheel_draw(classes):
+    # The public compatibility overload anchors the replay target even if R8 renames it.
+    # Match exactly this pair of calls, never an arbitrary helper chain elsewhere in the DEX.
+    calls = re.compile(r'\|[0-9a-f]+: invoke-(\w+)(?:/range)? [^\n]+, (L[^;]+;)\.([^:]+):(\S+)')
+    def replay_calls(code):
+        return {(target, name) for op, target, name, sig in calls.findall(code)
+                if op == 'virtual' and sig == WHEEL_DRAW and target != WHEEL_BRIDGE}
+    bridge = classes[WHEEL_BRIDGE]
+    shared = replay_calls(method_code(bridge, WHEEL_BRIDGE, 'draw', WHEEL_DRAW))
+    if WHEEL_REPLAY in classes:
+        shared &= {(WHEEL_REPLAY, 'draw')}
+    sig = '(' + CANVAS + ')V'
+    leaves = [DURATION_WHEEL] if DURATION_WHEEL in classes else classes
+    live = set()
+    for leaf in leaves:
+        body = classes[leaf]
+        if not re.search(r"^  Superclass\s*: '" + re.escape(WHEEL_PARENT) + "'", body, re.M):
+            continue
+        access = re.search(r"name\s*: 'onDraw'\s+type\s*: '" + re.escape(sig)
+                           + r"'\s+access\s*: 0x[\da-fA-F]+ \(([^)]*)\)", body)
+        flags = set(access[1].split()) if access else set()
+        if flags & {'PUBLIC', 'PROTECTED'} and not flags & {'STATIC', 'ABSTRACT', 'NATIVE'}:
+            live.update(shared & replay_calls(method_code(body, leaf, 'onDraw', sig)))
+    require(len(live) == 1, 'missing common Replay.draw in wheel onDraw and compatibility wrapper')
+    owner, name = live.pop()
+    code = method_code(classes.get(owner, ''), owner, name, WHEEL_DRAW)
+    project = ('static', WHEEL_BRIDGE, 'project', WHEEL_PROJECT)
+    instructions = calls.findall(code)
+    positions = []
+    for i, edge in enumerate(instructions):
+        if edge[:2] == project[:2] and edge[3] == WHEEL_PROJECT:
+            # javac --release 8 lowers nested-class access to a synthetic outer static forwarder.
+            accessor = edge[2]
+            if (edge == project or
+                (re.search(r"name\s*: '" + re.escape(accessor) + r"'\s+type\s*: '" + re.escape(WHEEL_PROJECT)
+                           + r"'\s+access\s*: 0x[\da-fA-F]+ \([^)]*\bSYNTHETIC\b", bridge)
+                 and calls.findall(method_code(bridge, WHEEL_BRIDGE, accessor, WHEEL_PROJECT)) == [project])):
+                positions.append(i)
+    require(len(positions) == 1, 'missing unique wheel projection in managed replay')
+    emitted = instructions[positions[0] + 1:]
+    for n, desc in [('drawLine', '(FFFF' + PAINT + ')V'), ('drawText', '(' + STRING + 'FF' + PAINT + ')V')]:
+        require(('virtual', CANVAS, n, desc) in emitted, 'missing Canvas.' + n + ' after wheel projection')
+
+
+'''+s[j:]
+s=s.replace('    wheel_painters = set()\n','').replace("        if contract == 'current' and wheel_paints(descriptor, body):\n            wheel_painters.add(descriptor)\n        classes[descriptor] = body if descriptor in DEX_OWNERS else ''","""        wheel_method = contract == 'current' and WHEEL_DRAW in body
+        classes[descriptor] = body if descriptor in DEX_OWNERS or wheel_method else ''""")
+i=s.index('        # Prefer the original owner;');j=s.index('        check_refresh_draw',i);s=s[:i]+'        check_wheel_draw(classes)\n'+s[j:]
+p.write_text(s)

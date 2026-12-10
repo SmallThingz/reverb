@@ -1,0 +1,14 @@
+{
+  "project": "reverb",
+  "remote_main": "142bae7419055ffc219f0336822dc866c1435549",
+  "prior_checkpoint": "b775fcdaf3e2163795964a5286e7d5de058d1ba3",
+  "counts": {
+    "matched": 5,
+    "source_snapshots": 5,
+    "other_or_unclassified": 6
+  },
+  "manifest_count": 5,
+  "unresolved": [],
+  "skipped_count": 0,
+  "scope": "Project-owned independent checkouts identified by original remote or strong source-path markers. Source only; absent files in partial checkouts are not applied to production."
+}

@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+. ../../native-only-04e0-wheel-research/env.sh
+JAVA_HOME=$J; export JAVA_HOME
+S=$(find "$M" -name annotation-jvm-1.9.1.jar -print -quit)
+k=app/src/nativeAndroid/java/app/smallthingz/reverb/NativeHomeDurationWheel.kt
+javafile=$(find ../app/check -name HomeDurationBridge.java)
+mkdir -p "$W"/{kt,dex,src}
+javac -g:none --release 8 -cp "$A:$S:$CC" -d "$W/java" "$javafile" $(find "$P/native-components" \( -name HomeRangeMath.java -o -name ReverbNativeLibraries.java \))
+c=("$M"/org.jetbrains.kotlin/{kotlin-compiler-embeddable,kotlin-script-runtime,kotlin-daemon-embeddable,kotlin-stdlib}/2.3.0/*/*.jar "$M"/org.jetbrains.kotlin/kotlin-reflect/*/*/*.jar "$M"/org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/*/*/*.jar "$M"/org.jetbrains/annotations/*/*/*.jar)
+compiler=$(IFS=:; echo "${c[*]}")
+java -Xmx256m -cp "$compiler" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect "-Xfriend-paths=$F" -classpath "$CC" -d "$W/kt" ../app/"$k" "$P/${k%/*}/NativeHomeDurationModel.kt"
+javap -p -c -s -classpath "$W/kt" app.smallthingz.reverb.NativeHomeDurationWheel | sed -n '/protected void onDraw(/,/private final boolean begin(/p' > onDraw.javap
+javap -s -classpath "$W/java" app.smallthingz.nativecomponents.reverb.HomeDurationBridge
+B=/home/agent/Android/Sdk/build-tools/37.0.0
+"$B/d8" --min-api 28 --lib "$A" --output "$W/dex" $(find "$W/java" "$W/kt" -name '*.class')
+"$B/dexdump" -d "$W/dex/classes.dex" | grep -E 'invoke-static/range .*HomeDurationBridge;.draw:' > draw.dex.txt
+test "$(wc -l < draw.dex.txt)" = 1

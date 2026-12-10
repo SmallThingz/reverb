@@ -1,0 +1,103 @@
+package app.smallthingz.reverb
+
+import android.os.Bundle
+import app.smallthingz.nativecomponents.reverb.IncidentSelection
+
+internal class NativeIncidentSelection {
+    // A null reference is only possible when reading an older, key-only Activity state.
+    private var selected = linkedMapOf<String, RecordingIncident?>()
+    val size: Int get() = selected.size
+    operator fun contains(key: String): Boolean = key in selected
+
+    fun clear() = selected.clear()
+
+    fun add(rows: List<IncidentPresentation>) = edit(rows, false)
+    fun toggle(row: IncidentPresentation) = edit(listOf(row), true)
+
+    private fun edit(rows: List<IncidentPresentation>, toggle: Boolean) {
+        if (rows.isEmpty()) return
+        val old = selected.entries.toList()
+        val ids = HashMap<String, Int>()
+        old.forEachIndexed { index, entry -> ids[entry.key] = index }
+        val slots = IntArray(rows.size) { ids.getOrPut(rows[it].key) { ids.size } }
+        val order = IntArray(Math.addExact(old.size, rows.size))
+        val count = IncidentSelection.edit(slots, old.size, toggle, order)
+        val next = linkedMapOf<String, RecordingIncident?>()
+        for (i in 0 until count) {
+            val source = order[i]
+            if (source < 0) old[source.inv()].let { next[it.key] = it.value }
+            else rows[source].let { next[it.key] = it.incident }
+        }
+        selected = next
+    }
+
+    /** The screen invokes this only for a successful history snapshot, including day changes. */
+    fun reconcile(rows: List<IncidentPresentation>, day: Long? = null) {
+        if (selected.isEmpty()) return
+        if (rows.isEmpty()) { clear(); return }
+        val width = 8
+        val data = LongArray(Math.multiplyExact(width, Math.addExact(selected.size, rows.size)))
+        fun pack(index: Int, key: Int, ref: RecordingIncident?, epochDay: Long) {
+            val pos = index * width
+            data[pos] = key.toLong()
+            if (ref == null) return // kind zero: legacy key only
+            data[pos + 1] = ref.kind.storageCode.toLong()
+            data[pos + 2] = ref.occurredAtMillis
+            data[pos + 3] = ref.pid.toLong()
+            data[pos + 4] = ref.processStartedAtMillis
+            data[pos + 5] = ref.captureArmedAtMillis
+            data[pos + 6] = ref.observationId
+            data[pos + 7] = epochDay
+        }
+        val ids = HashMap<String, Int>()
+        rows.forEachIndexed { i, row ->
+            pack(selected.size + i, ids.getOrPut(row.key) { i }, row.incident, row.epochDay)
+        }
+        selected.entries.forEachIndexed { i, entry -> pack(i, ids[entry.key] ?: -1, entry.value, 0) }
+        val plan = LongArray(selected.size)
+        IncidentSelection.resolve(data, selected.size, day != null, day ?: 0L, plan)
+        val next = linkedMapOf<String, RecordingIncident?>()
+        selected.values.forEachIndexed { i, ref ->
+            val choice = plan[i]
+            if (choice >= 0) {
+                val row = rows[(choice ushr 3).toInt()]
+                val incident = row.incident
+                next[row.key] = if (ref == null) incident else incident.copy(
+                    pid = if (choice and 1L != 0L) ref.pid else incident.pid,
+                    processStartedAtMillis = if (choice and 2L != 0L) ref.processStartedAtMillis else incident.processStartedAtMillis,
+                    captureArmedAtMillis = if (choice and 4L != 0L) ref.captureArmedAtMillis else incident.captureArmedAtMillis,
+                )
+            }
+        }
+        selected = next
+    }
+
+    fun targets(): List<RecordingIncident> = selected.values.filterNotNull()
+
+    fun save(state: Bundle) {
+        state.putStringArrayList("selection", ArrayList(selected.keys))
+        val refs = Bundle()
+        for ((key, ref) in selected) if (ref != null) {
+            refs.putLongArray(key, longArrayOf(ref.kind.storageCode.toLong(), ref.occurredAtMillis,
+                ref.pid.toLong(), ref.processStartedAtMillis, ref.captureArmedAtMillis, ref.observationId))
+        }
+        state.putBundle("incident_selection_refs", refs)
+    }
+
+    fun restore(state: Bundle) {
+        clear()
+        val refs = state.getBundle("incident_selection_refs")
+        for (key in state.getStringArrayList("selection").orEmpty()) {
+            val fields = refs?.getLongArray(key)
+            if (fields == null) {
+                selected[key] = null
+                continue
+            }
+            if (fields.size != 6) continue
+            val kind = RecordingIncidentKind.fromStorageCode(fields[0].toByte()) ?: continue
+            val ref = RecordingIncident(kind = kind, occurredAtMillis = fields[1], pid = fields[2].toInt(),
+                processStartedAtMillis = fields[3], captureArmedAtMillis = fields[4], observationId = fields[5])
+            selected[key] = ref
+        }
+    }
+}
