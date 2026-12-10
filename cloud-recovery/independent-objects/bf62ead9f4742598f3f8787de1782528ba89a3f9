@@ -1,0 +1,11 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">İptal</string>
+  <string name="native_theme_dark">Koyu</string>
+  <string name="native_theme_light">Açık</string>
+  <string name="native_theme_system">Sistem</string>
+  <string name="native_theme_title">Tema</string>
+  <string name="state_off">"Kapalı"</string>
+  <string name="state_on">"Açık"</string>
+  <string name="switch_role">"Anahtar"</string>
+</resources>

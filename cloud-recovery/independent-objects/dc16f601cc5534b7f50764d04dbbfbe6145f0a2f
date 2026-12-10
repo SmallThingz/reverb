@@ -1,0 +1,127 @@
+package app.smallthingz.reverb;
+
+import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.ShapeDrawable;
+import android.view.View;
+import android.widget.CheckedTextView;
+import android.widget.FrameLayout;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import static org.junit.Assert.*;
+
+@RunWith(RobolectricTestRunner.class)
+@org.robolectric.annotation.Config(sdk = 28, manifest = org.robolectric.annotation.Config.NONE)
+public class ReverbSwitchBindingTest {
+    @Test public void rowOwnsRippleAndRoleWhileThumbSizeSurvivesStateAndThemeChanges() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        CheckedTextView row = new CheckedTextView(activity);
+        Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        for (boolean dark : new boolean[]{false, true}) {
+            for (boolean checked : new boolean[]{false, true}) {
+                row.setChecked(checked);
+                ReverbSwitchMark.bind(row, 1.375f, checked, true, dark ? 1 : 2, checked ? 3 : 4, 5, 6, tile, dark ? 128 : 51);
+                ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
+                assertEquals(33, mark.thumbDiameter());
+                assertEquals(72, mark.getIntrinsicWidth());
+                assertEquals(44, mark.getIntrinsicHeight());
+                assertTrue(row.getBackground() instanceof RippleDrawable);
+                assertEquals("android.widget.Switch", row.createAccessibilityNodeInfo().getClassName());
+                assertEquals(checked, row.createAccessibilityNodeInfo().isChecked());
+                assertFalse(mark.hasPendingFrame());
+            }
+        }
+        FrameLayout root = new FrameLayout(activity);
+        activity.setContentView(root);
+        root.addView(row);
+        ReverbSwitchMark mark = (ReverbSwitchMark) row.getCheckMarkDrawable();
+        Object ripple = row.getBackground();
+        ReverbSwitchMark.bind(row, 1.375f, false, true, 1, 3, 5, 6, tile, 128);
+        assertSame(mark, row.getCheckMarkDrawable());
+        assertSame(ripple, row.getBackground());
+        root.removeView(row);
+        assertFalse(mark.hasPendingFrame());
+    }
+
+    private static <T> void assertCollected(WeakReference<T> weak, ReferenceQueue<T> retired)
+            throws InterruptedException {
+        for (int attempt = 0; attempt < 30; attempt++) {
+            System.gc();
+            if (retired.remove(100) == weak) return;
+        }
+        fail("An idle renderer still owns the released object");
+    }
+
+    private static WeakReference<CheckedTextView> removeSwitch(FrameLayout parent,
+            ReferenceQueue<CheckedTextView> retired, ReverbSwitchMark[] keepMark) {
+        CheckedTextView row = new CheckedTextView(parent.getContext());
+        parent.addView(row);
+        Bitmap tile = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        ReverbSwitchMark.bind(row, 1, false, true, 1, 2, 3, 4, tile, 51);
+        keepMark[0] = (ReverbSwitchMark) row.getCheckMarkDrawable();
+        ReverbSwitchMark.bind(row, 1, true, true, 1, 2, 3, 4, tile, 51);
+        parent.removeView(row);
+        return new WeakReference<>(row, retired);
+    }
+
+    @Test public void detachedSwitchDropsItsFrameAndCanReleaseItsRow() throws InterruptedException {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        FrameLayout root = new FrameLayout(activity);
+        activity.setContentView(root);
+        ReferenceQueue<CheckedTextView> retired = new ReferenceQueue<>();
+        ReverbSwitchMark[] mark = new ReverbSwitchMark[1];
+        WeakReference<CheckedTextView> row = removeSwitch(root, retired, mark);
+        assertCollected(row, retired);
+        assertFalse(mark[0].hasPendingFrame());
+    }
+
+    private static WeakReference<Bitmap> mountGrain(View first, View second, ReferenceQueue<Bitmap> retired) {
+        Bitmap tile = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888);
+        ReverbMaterialBinding.publishGrain(tile);
+        ShapeDrawable page = (ShapeDrawable) ReverbMaterialBinding.grainLayer(tile, 56, 0, 0);
+        first.setBackground(new ReverbMaterialBinding(new Drawable[]{page}, 1, 2, 3, 1));
+        ShapeDrawable field = new ShapeDrawable();
+        field.getPaint().setShader(ReverbMaterialBinding.foregroundGrain(second));
+        second.setBackground(new ReverbMaterialBinding(new Drawable[]{field}, 1, 2, 3, 1));
+        assertSame(page.getPaint().getShader(), field.getPaint().getShader());
+        ShapeDrawable status = (ShapeDrawable) ReverbMaterialBinding.grainLayer(tile, 255, 339, 891);
+        assertNotSame(status.getPaint().getShader(), field.getPaint().getShader());
+        return new WeakReference<>(tile, retired);
+    }
+
+    @Test public void lastMaterialReleasesFourMiBTileWhileTheHostsStayAlive() throws InterruptedException {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        View first = new View(activity), second = new View(activity);
+        ReferenceQueue<Bitmap> retired = new ReferenceQueue<>();
+        WeakReference<Bitmap> tile = mountGrain(first, second, retired);
+        ReverbMaterialBinding.release(first);
+        System.gc();
+        assertNotNull(tile.get());
+        assertSame(tile.get(), ReverbMaterialBinding.cachedGrain());
+        ReverbMaterialBinding.release(second);
+        assertCollected(tile, retired);
+        assertNull(ReverbMaterialBinding.cachedGrain());
+        assertNull(first.getBackground());
+        assertNull(second.getBackground());
+    }
+
+    @Test public void materialCacheBelongsToTheInstalledViewAndDrawable() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        View first = new View(activity), second = new View(activity);
+        first.setBackground(new ReverbMaterialBinding(new ColorDrawable[]{new ColorDrawable(1)}, 1, 2, 3, 1));
+        assertTrue(ReverbMaterialBinding.matches(first, 1, 2, 3, 1));
+        assertFalse(ReverbMaterialBinding.matches(second, 1, 2, 3, 1));
+        assertFalse(ReverbMaterialBinding.matches(first, 1, 2, 3, 2));
+        first.setBackground(new ColorDrawable(1));
+        assertFalse(ReverbMaterialBinding.matches(first, 1, 2, 3, 1));
+        ReverbMaterialBinding.release(first);
+        assertTrue(first.getBackground() instanceof ColorDrawable);
+    }
+}

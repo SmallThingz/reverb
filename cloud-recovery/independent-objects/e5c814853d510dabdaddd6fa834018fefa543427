@@ -1,0 +1,17 @@
+<resources>
+    <dimen name="native_about_brand_size">104dp</dimen>
+    <string name="native_about_title">About</string>
+    <string name="native_about_repository" translatable="false">%1$s\nSmallThingz/reverb</string>
+    <style name="NativeAboutMotion">
+        <item name="android:windowEnterAnimation">@anim/native_about_enter</item>
+        <item name="android:windowExitAnimation">@anim/native_about_exit</item>
+    </style>
+    <style name="NativeAboutLight" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@style/NativeAboutMotion</item>
+    </style>
+    <style name="NativeAboutDark" parent="@android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@style/NativeAboutMotion</item>
+    </style>
+</resources>

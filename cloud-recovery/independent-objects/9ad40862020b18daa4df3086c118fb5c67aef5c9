@@ -1,0 +1,202 @@
+// Production Kotlin only. Apply from the application module.
+def retained = '''
+AllFilesAccess
+AudioInputCleanup
+AudioStoreDirectoryOwnership
+AudioVisualizationAnalyzer
+AutoStartAfterRestart
+BatteryOptimization
+BootCaptureConfirmation
+BootCompletedReceiver
+BootResumeNotification
+BootResumeRetry
+BoundedPcmPreview
+BufferClearCancellationAdmission
+BufferClearProgress
+BufferedExportWork
+CalibrationMicrophoneAvailability
+CaptureAudioInput
+CaptureBatchTimestamp
+CaptureCommandAdmission
+CaptureControlMailbox
+CaptureInputObservation
+CaptureIoCoordinator
+CapturePcmRing
+CaptureReadIdentity
+CaptureServiceUiOwner
+CaptureSettingsInputAdmission
+CloseableOwnership
+CommittedThemeState
+DeletionClaimCopyRecovery
+DocumentNativeIdentity
+DurableAtomicFile
+DurablePcmBatchReferences
+DurablePcmPins
+DurableSaveCoordinator
+DurableSaveFaultHooks
+DurableSaveJobs
+DurableSaveJournal
+DurableSaveNotifications
+DurableUiRetry
+ErrorPresentation
+FileCopyPublication
+FileCopyPublicationRecovery
+FlacAudio
+FlacEncoderFinalizer
+Formatters
+FrozenPcmRange
+IdentityFrameMailbox
+IncidentHistoryController
+LegacyReverbSavedState
+LegacyReverbSavedStateRegistry
+LibraryDeletionState
+LocalFeedbackTimeout
+nativeui/NativeLibrarySavedScrollPosition
+LibraryListItems
+LibraryListSnapshot
+LibraryRefreshQueue
+LibraryTopBarCloseMotion
+MainActivity
+MainPanelPolicy
+NativeDirectoryPickerRegistration
+NativeMainScreenSavedState
+NativeOnboardingDraft
+NativeOnboardingScreenOwner
+NativeQuickSettingsTilesOwner
+NativeSettingsCalibrationBinding
+NativeSettingsFields
+NativeSettingsOwner
+NativeSettingsPersistence
+NativeSettingsSaveValidation
+NativeSettingsServiceBinding
+NoReplaceFileMove
+OnboardingAudioPreferences
+OnboardingFinishCoordinator
+OnboardingNavigationState
+OnboardingPermissionRequestSequence
+OptionalRecordingProbeCleanup
+OrderedStartupReads
+OutputCleanupJournal
+PcmConversionAdmission
+PcmNormalizer
+PcmRateConverter
+PcmStreamNormalizer
+PersistentAudioChunkStore
+PlaybackPositionObservers
+PrefKey
+PreviewQuietCoordinator
+PreviewTrackQuietOwner
+ProgressiveWaveform
+QuickSaveFileReceiver
+QuickSaveTileAddedState
+QuickSaveTileOptions
+QuickSaveTilePersistence
+QuickSaveTileService
+QuickSettingsTileActions
+QuickSettingsTileDuration
+RangeExportAudio
+RangePreviewFailureDelivery
+RangeSnapshotSelection
+RecorderPreferences
+RecorderStateReadErrorGate
+RecordingAudioWriter
+RecordingBackgroundDeletion
+RecordingConversionAdmission
+RecordingDatabase
+RecordingDeletionBatch
+RecordingDeletionConsent
+RecordingDeletionConsentChunk
+RecordingDeletionConsentState
+RecordingDeletionFailure
+RecordingDeletionFeedback
+RecordingFiles
+RecordingFrameCopy
+RecordingIncidentStore
+RecordingOpenActivity
+RecordingOpenDelivery
+RecordingOperationFailure
+RecordingOperationRegistry
+RecordingPlayback
+RecordingPlaybackOwnership
+RecordingPlaybackPresentation
+RecordingPlaybackRequest
+RecordingPlaybackService
+RecordingReadCleanup
+RecordingReadIdentity
+RecordingRecompression
+RecordingRenameConsent
+RecordingRenameDelivery
+RecordingRepository
+RecordingScrubAuthority
+RecordingTileService
+RecordingTrim
+RecordingWaveform
+RestartAccessInvitation
+RetentionForegroundPublication
+RetentionMaintenanceScheduler
+RetentionRecovery
+ReverbConfig
+ReverbNotificationChannels
+ReverbService
+SettingsBackConfirmation
+SettingsChildEditorPolicy
+SettingsCommitBarrier
+SettingsDirectoryPickerState
+SettingsDraftController
+SettingsDraftRestoration
+SettingsInteractionRecovery
+SettingsMoveAvailabilityOwner
+SettingsOutputFormatPolicy
+SettingsRuntimeApply
+SettingsRuntimeLifetime
+SettingsSaveAdmission
+SettingsSaveContinuation
+SettingsScreen
+ShuttlePcmNative
+ShuttlePhaseAlignment
+SilenceCalibration
+SilenceCalibrationHistogram
+SilenceCurveGesture
+SilenceGate
+SilenceGatePreferences
+SilenceSampleOwner
+SilenceSampling
+StoragePathState
+TerminalStoreCleanup
+TimelineSnapshotWork
+VerifiedFileDigestCache
+VerifiedFlacMetadataCache
+VerifiedProviderDigestCache
+VerifiedRecordingFileProvider
+VerifiedRecordingProvider
+VisualizationFrameOwnership
+WavAudioFileWriter
+'''.trim().readLines().collect { "app/smallthingz/reverb/${it}.kt".toString() }
+
+// Exact paths keep new adapters under the same package, including nativeui/, visible.
+// A same-path replacement must first move or remove the former source.
+androidComponents.finalizeDsl { dsl ->
+    def original = file('src/main/java')
+    def replacements = file('src/nativeAndroid/java')
+    def excluded = fileTree(original) {
+        include '**/*.kt', '**/*.java'
+        exclude retained
+    }.files.collect { original.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }.sort()
+
+    def shadowed = excluded.findAll { new File(replacements, it).isFile() }
+    if (!shadowed.empty) {
+        throw new GradleException("Original source exclusions would hide native replacements: ${shadowed}")
+    }
+    // ChoiceRow and ChoiceWheel are internal to the Kotlin module that compiles them.
+    def componentAndroid = rootProject.file('native-components/platform/android')
+    def choiceSources = ['ChoiceRow.kt', 'ChoiceStyle.kt', 'ChoiceWheel.kt', 'NativeSurfaceMaterial.kt']
+    def otherComponentSources = fileTree(componentAndroid) {
+        include '**/*.kt', '**/*.java'
+        exclude choiceSources
+    }.files.collect { componentAndroid.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }
+
+    def main = dsl.sourceSets.main
+    main.java.setSrcDirs(['src/nativeAndroid/java'])
+    main.kotlin.setSrcDirs(['src/nativeAndroid/java', 'src/main/java', componentAndroid])
+    main.kotlin.exclude((excluded + otherComponentSources) as String[])
+}

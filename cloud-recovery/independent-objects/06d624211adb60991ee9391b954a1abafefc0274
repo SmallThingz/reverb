@@ -1,0 +1,11 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">취소</string>
+  <string name="native_theme_dark">다크</string>
+  <string name="native_theme_light">라이트</string>
+  <string name="native_theme_system">시스템</string>
+  <string name="native_theme_title">테마</string>
+  <string name="state_off">"사용 안함"</string>
+  <string name="state_on">"사용"</string>
+  <string name="switch_role">"스위치"</string>
+</resources>

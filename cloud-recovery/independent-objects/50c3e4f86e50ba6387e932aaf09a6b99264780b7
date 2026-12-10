@@ -1,0 +1,331 @@
+package app.smallthingz.reverb
+
+import android.animation.ValueAnimator
+import android.app.Application
+import android.view.View
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.BackEventCompat
+import androidx.activity.ComponentActivity
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeOnboardingBackTest {
+    private fun event(progress: Float, edge: Int = BackEventCompat.EDGE_LEFT) =
+        BackEventCompat(0f, 0f, progress, edge)
+
+    private class Screen(var step: Int = 2) : NativeOnboardingBackOwner {
+        var available = true
+        var phase: NativeOnboardingBackPhase? = null
+        var onBegin: () -> Unit = {}
+        var onEnd: () -> Unit = {}
+        val results = mutableListOf<Pair<NativeOnboardingBackPhase, Boolean>>()
+
+        override fun backSource() = step.takeIf { available && it > 0 }
+        override fun beginBackPhase(phase: NativeOnboardingBackPhase): Boolean {
+            assertNull(this.phase)
+            assertEquals(step, phase.source)
+            this.phase = phase
+            onBegin()
+            return true
+        }
+
+        override fun ownsBackPhase(phase: NativeOnboardingBackPhase) = available && this.phase === phase
+
+        override fun endBackPhase(phase: NativeOnboardingBackPhase, commit: Boolean) {
+            assertSame(this.phase, phase)
+            this.phase = null
+            results += phase to commit
+            step = if (commit) phase.previous else phase.source
+            onEnd()
+        }
+    }
+
+    private class Viewport : NativeOnboardingBackViewport {
+        var ready = true
+        override fun prepareBack(source: Int) = ready
+        var accepts = true
+        val frames = mutableListOf<Pair<NativeOnboardingBackPhase, Float>>()
+        val ends = mutableListOf<Pair<NativeOnboardingBackPhase, Int>>()
+        override fun showBackPhase(phase: NativeOnboardingBackPhase, progress: Float): Boolean {
+            if (accepts) frames += phase to progress
+            return accepts
+        }
+        override fun endBackPhase(phase: NativeOnboardingBackPhase, page: Int) {
+            ends += phase to page
+        }
+    }
+
+    private class Scene {
+        val screen = Screen()
+        val viewport = Viewport()
+        var mounted: Viewport? = viewport
+        val back = NativeOnboardingBack(screen) { mounted }
+        val clock: ValueAnimator get() = NativeOnboardingBack::class.java.getDeclaredField("animator").let {
+            it.isAccessible = true
+            it.get(back) as ValueAnimator
+        }
+    }
+
+    @Test fun livePriorBodyTracksPinnedEdgeAndReusesItsContentsAfterCommit() {
+        // Legacy graphics samples the app-visible flag when the decor window is registered.
+        val option = "robolectric.areWindowsMarkedVisible"
+        val previous = System.setProperty(option, "true")
+        val activity = try {
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        } finally {
+            if (previous == null) System.clearProperty(option) else System.setProperty(option, previous)
+        }
+        val context = activity.get()
+        val screen = Screen(1)
+        val labels = mutableListOf<TextView>()
+        val host = NativeOnboardingPagerHost(context, isCurrentMount = { true },
+            open = { content, _, _ ->
+                val label = TextView(context).apply {
+                    id = View.generateViewId()
+                    text = "Body ${labels.size}"
+                }
+                content.addView(label)
+                labels += label
+                labels.size.toLong()
+            }, paint = { _, _, _, height, _, _ -> intArrayOf(height) }, closeScene = {}, action = { _, _ -> })
+        val back = NativeOnboardingBack(screen) { host }
+        try {
+            context.setContentView(host)
+            host.bind(NativeOnboardingPagerModel(List(3) { NativePage("Page $it", emptyList()) }, emptyList(),
+                currentPage = 1, offsetFraction = 0f, settledPage = 1, targetPage = null,
+                moving = false, visible = true, vertical = listOf(0, 0, 0), enabled = true,
+                onPosition = { _, _, _, _ -> }, onVertical = { _, _ -> }))
+            activity.windowFocusChanged(true)
+            val exact = View.MeasureSpec.EXACTLY
+            host.measure(View.MeasureSpec.makeMeasureSpec(954, exact), View.MeasureSpec.makeMeasureSpec(600, exact))
+            host.layout(0, 0, 954, 600)
+            val prior = host.pager.getChildAt(0) as ScrollView
+            val source = host.pager.getChildAt(1) as ScrollView
+            val label = labels.first()
+            assertEquals(View.VISIBLE, host.windowVisibility)
+            assertTrue(host.isAttachedToWindow && host.isShown && host.hasWindowFocus())
+            assertEquals(1, host.pager.settledPage)
+            assertTrue(back.start(event(0f)))
+            assertNotNull("First frame must retain the admitted gesture", screen.phase)
+            back.progress(event(.4f, BackEventCompat.EDGE_RIGHT))
+            assertSame(host.pager, prior.parent)
+            assertTrue(prior.isShown)
+            assertEquals(-45.792f, prior.translationX, .00001f)
+            assertEquals(.982f, prior.scaleX, .00001f)
+            assertEquals(954f * .4f, source.translationX, 0f)
+            label.text = "Changed during preview"
+            back.progress(event(1.5f))
+            assertTrue(back.pressed(tracked = true))
+            assertSame(prior, host.pager.getChildAt(0))
+            assertSame(label, prior.findViewById<TextView>(label.id))
+            assertEquals("Changed during preview", label.text.toString())
+            assertEquals(0, host.pager.settledPage)
+            assertEquals(0, screen.step)
+            assertEquals(0f, prior.translationX, 0f)
+        } finally {
+            back.clear()
+            host.retire()
+            activity.pause().stop().destroy()
+        }
+    }
+
+    @Test fun activeNavigationCannotChangePinnedPagesAndCancelReleasesOnlyThatGesture() = with(Scene()) {
+        screen.onBegin = { screen.step = 1 } // A synchronous completion from the cancelled Continue.
+        assertTrue(back.start(event(-.2f, BackEventCompat.EDGE_RIGHT)))
+        val first = requireNotNull(screen.phase)
+        assertEquals(2, first.source)
+        assertEquals(1, first.previous)
+        assertEquals(BackEventCompat.EDGE_RIGHT, first.edge)
+        assertEquals(first to 0f, viewport.frames.last())
+        back.progress(event(.67f))
+        assertEquals(first to .67f, viewport.frames.last())
+        back.cancel()
+        assertEquals(listOf(first to false), screen.results)
+        assertEquals(listOf(first to 2), viewport.ends)
+        assertEquals(2, screen.step)
+        back.progress(event(1f))
+        assertTrue(back.pressed(tracked = true))
+        assertEquals(1, viewport.ends.size)
+        assertTrue(back.start(event(.25f)))
+        val second = requireNotNull(screen.phase)
+        assertNotSame(first, second)
+        assertEquals(second to .25f, viewport.frames.last())
+        back.clear()
+    }
+
+    @Test fun invocationContinuesFromLastFrameAndDeliversOnceAfterViewportSnap() = with(Scene()) {
+        assertTrue(back.start(event(.15f)))
+        val phase = requireNotNull(screen.phase)
+        back.progress(event(.4f))
+        screen.onEnd = {
+            assertEquals(phase to 1f, viewport.frames.last())
+            assertEquals(listOf(phase to 1), viewport.ends)
+            assertTrue(back.pressed()) // A synchronous callback cannot step another page.
+        }
+        assertTrue(back.pressed(tracked = true))
+        val animation = clock
+        assertEquals(132L, animation.duration)
+        animation.setCurrentFraction(.5f)
+        val halfway = viewport.frames.last().second
+        assertTrue(halfway > .4f && halfway < 1f)
+        assertTrue(screen.results.isEmpty())
+        back.progress(event(0f))
+        assertTrue(back.pressed(tracked = true))
+        assertSame(animation, clock)
+        animation.end()
+        assertTrue(back.pressed(tracked = true))
+        assertEquals(listOf(phase to true), screen.results)
+        assertEquals(1, screen.step)
+    }
+
+    @Test fun retakeDuringCommitRejectsTheOldClockEvenForTheSamePagePair() = with(Scene()) {
+        back.start(event(.5f))
+        val first = requireNotNull(screen.phase)
+        back.pressed(tracked = true)
+        val old = clock
+        assertTrue(back.start(event(.2f, BackEventCompat.EDGE_RIGHT)))
+        val second = requireNotNull(screen.phase)
+        assertNotSame(first, second)
+        assertEquals(first.source, second.source)
+        old.end()
+        assertEquals(listOf(first to false), screen.results)
+        assertEquals(second to .2f, viewport.frames.last())
+        back.progress(event(2f))
+        back.pressed(tracked = true)
+        assertEquals(listOf(first to false, second to true), screen.results)
+    }
+
+    @Test fun mountReplacementLifecycleLossAndBodyRevocationConsumeTrackedTerminal() {
+        for (loss in listOf("mount", "screen", "body", "clear")) with(Scene()) {
+            back.start(event(.4f))
+            val phase = requireNotNull(screen.phase)
+            back.pressed(tracked = true)
+            val old = clock
+            when (loss) {
+                "mount" -> mounted = Viewport()
+                "screen" -> screen.available = false
+                "body" -> viewport.accepts = false
+                "clear" -> back.clear()
+            }
+            back.refresh()
+            assertEquals(listOf(phase to false), screen.results)
+            screen.available = true
+            viewport.accepts = true
+            assertTrue(back.pressed(tracked = true))
+            old.end()
+            assertEquals(listOf(phase to 2), viewport.ends)
+            assertEquals(2, screen.step)
+            if (loss == "mount") assertTrue(requireNotNull(mounted).frames.isEmpty())
+        }
+    }
+
+    @Test fun admissionPinsMountBeforeCancellingNavigationAndConsumesARevokedFirstFrame() = with(Scene()) {
+        screen.onBegin = { mounted = Viewport() }
+        assertTrue(back.start(event(.4f)))
+        assertTrue(viewport.frames.isEmpty())
+        assertTrue(requireNotNull(mounted).frames.isEmpty())
+        assertTrue(back.pressed(tracked = true))
+        assertEquals(false, screen.results.single().second)
+        assertEquals(2, screen.step)
+        assertEquals(2, viewport.ends.single().second)
+    }
+
+    @Test fun synchronousBodyReplacementAndRetirementKeepTheLatestFooterAndCloseAfterPaint() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        fun page(title: String) = NativePage(title, emptyList())
+        val initial = NativeOnboardingPagerModel(List(3) { page("Initial $it") },
+            listOf(NativeItem("initial", "Initial")), 1, 0f, 1, null, false, true,
+            listOf(0, 0, 0), true, { _, _, _, _ -> }, { _, _ -> })
+        val latest = initial.copy(pages = List(3) { page("Latest $it") }, footer = listOf(NativeItem("latest", "Latest")))
+        var nextHandle = 0L
+        val painting = mutableSetOf<Long>()
+        val closed = mutableSetOf<Long>()
+        val painted = mutableListOf<String>()
+        lateinit var host: NativeOnboardingPagerHost
+        host = NativeOnboardingPagerHost(activity, isCurrentMount = { it === host },
+            open = { _, _, _ -> ++nextHandle },
+            paint = { handle, body, _, height, _, _ ->
+                assertTrue(painting.add(handle))
+                try {
+                    painted += body.title
+                    when (body.title) {
+                        "replace last" -> host.bind(latest)
+                        "retire first" -> host.retire()
+                    }
+                    intArrayOf(height)
+                } finally {
+                    painting.remove(handle)
+                }
+            }, closeScene = { handle ->
+                assertFalse("A borrowed scene cannot close from its own paint", handle in painting)
+                assertTrue("Each scene closes exactly once", closed.add(handle))
+            }, action = { _, _ -> })
+        fun place() {
+            fun exact(px: Int) = View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY)
+            host.measure(exact(400), exact(500))
+            host.layout(0, 0, 400, 500)
+        }
+        try {
+            activity.setContentView(host)
+            host.bind(initial)
+            place()
+            host.bind(initial.copy(pages = initial.pages.take(2) + page("replace last"),
+                footer = listOf(NativeItem("stale", "Stale"))))
+            assertNotNull(host.findViewWithTag<View>("latest"))
+            assertNull(host.findViewWithTag<View>("stale"))
+            host.requestLayout()
+            host.pager.getChildAt(2).requestLayout()
+            place()
+            assertTrue("Latest body must finish placement", "Latest 2" in painted)
+            painted.clear()
+            host.bind(initial.copy(pages = listOf(page("retire first"), page("unused"), page("unused")),
+                footer = listOf(NativeItem("retired", "Retired"))))
+            assertEquals(listOf("retire first"), painted)
+            assertNull(host.findViewWithTag<View>("retired"))
+            assertEquals(setOf(1L, 2L, 3L), closed)
+        } finally {
+            host.retire()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun unplacedBodiesLeaveLogicalBackAvailableBeforeAnyPhaseIsClaimed() = with(Scene()) {
+        viewport.ready = false
+        assertFalse(back.start(event(.4f)))
+        assertFalse(back.pressed())
+        assertNull(screen.phase)
+        assertTrue(screen.results.isEmpty())
+        assertTrue(viewport.frames.isEmpty())
+        viewport.ready = true
+        assertTrue(back.start(event(.4f)))
+        assertEquals(requireNotNull(screen.phase) to .4f, viewport.frames.single())
+        back.cancel()
+    }
+
+    @Test fun firstPageYieldsSystemBackAndHardwareInvocationTakesOnlyOnePage() = with(Scene()) {
+        screen.step = 0
+        assertFalse(back.start(event(0f)))
+        assertFalse(back.pressed())
+        assertTrue(screen.results.isEmpty())
+        screen.step = 1
+        assertTrue(back.pressed())
+        val phase = requireNotNull(screen.phase)
+        assertEquals(BackEventCompat.EDGE_NONE, phase.edge)
+        assertEquals(phase to 0f, viewport.frames.first())
+        assertEquals(220L, clock.duration)
+        clock.end()
+        assertEquals(0, screen.step)
+        assertFalse(back.pressed())
+        assertEquals(listOf(phase to true), screen.results)
+    }
+}

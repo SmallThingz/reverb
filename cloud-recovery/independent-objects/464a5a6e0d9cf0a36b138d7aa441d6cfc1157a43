@@ -1,0 +1,11 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Annulla</string>
+  <string name="native_theme_dark">Scuro</string>
+  <string name="native_theme_light">Chiaro</string>
+  <string name="native_theme_system">Sistema</string>
+  <string name="native_theme_title">Tema</string>
+  <string name="state_off">"Off"</string>
+  <string name="state_on">"On"</string>
+  <string name="switch_role">"Opzione"</string>
+</resources>

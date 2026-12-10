@@ -1,0 +1,4 @@
+<resources>
+    <dimen name="native_editor_cursor_width">2dp</dimen>
+    <integer name="native_editor_selection_alpha">102</integer>
+</resources>

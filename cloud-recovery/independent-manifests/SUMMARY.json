@@ -1,0 +1,59 @@
+{
+  "project": "reverb",
+  "remote_main": "142bae7419055ffc219f0336822dc866c1435549",
+  "prior_checkpoint": "f19f593c437b076e4324cba16231f706ee854d4d",
+  "counts": {
+    "other_or_unclassified": 29,
+    "matched": 11,
+    "source_snapshots": 11
+  },
+  "manifest_count": 11,
+  "unresolved": [
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-2099-next/about-combined/pcm-base/app",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-2099-next/about-combined/pcm-base/supplier",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-3a0a-next/curve-brand-integration/app",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-3a0a-next/curve-brand-integration/component",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-3a0a-next/curve-brand-integration/maintained/component",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-a859-wheel-draw/packaging",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-a859-wheel-draw/packaging/native-components",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-d691-incidents/selection/app",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-d691-incidents/selection/components",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-ec101-wheel/batch-gate",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    },
+    {
+      "path": "/workspace/qualification/native-android-gradle/disk-backed/diagnostics/native-only-ec101-wheel/batch-gate/native-components",
+      "reason": "('ls-tree', '-r'): fatal: Not a valid object name HEAD\n"
+    }
+  ],
+  "skipped_count": 0,
+  "scope": "Project-owned independent checkouts identified by original remote or strong source-path markers. Source only; absent files in partial checkouts are not applied to production."
+}

@@ -1,0 +1,98 @@
+package app.smallthingz.reverb
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.view.View
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import kotlin.math.roundToInt
+
+/** One colored strip across the actual compositor distinguishes retained pixels from logical route state. */
+internal class NativePanelFrames(val route: String, width: Int = 500) : AutoCloseable {
+    val host = NativeMotionHostFixture()
+    private val vertical = route == "library"
+    private val motion = host.motion
+    private val length = if (vertical) 1000 else width
+    private val strip = Bitmap.createBitmap(if (vertical) 1 else length, if (vertical) length else 1,
+        Bitmap.Config.ARGB_8888)
+    private var start = 0f
+    private var end = 1f
+
+    init {
+        motion.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY))
+        motion.layout(0, 0, width, 1000)
+        color()
+    }
+
+    private fun color() = motion.content.setBackgroundColor(if (host.routes.current == "home") Color.BLUE else Color.RED)
+
+    fun open() {
+        start = if (motion.moving) host.pose else 0f
+        end = 1f
+        host.open(route)
+        color()
+    }
+
+    fun back() {
+        start = if (motion.moving) host.pose else 1f
+        end = 0f
+        host.back()
+        color()
+    }
+
+    fun commitBack() {
+        start = if (motion.moving) host.pose else 1f
+        end = 0f
+        assertTrue(host.commitBack(::color))
+    }
+
+    fun cancel() {
+        start = host.pose
+        end = 1f
+        motion.cancelBack()
+    }
+
+    fun begin() = host.startBack()
+    fun progress(raw: Float) = motion.progressBack(raw)
+    fun settle() = host.settle()
+
+    /** Seek the platform clock through its real easing curve to a requested visual checkpoint. */
+    fun seek(pose: Float) {
+        val anim = checkNotNull(host.animator)
+        val fraction = (pose - start) / (end - start)
+        var low = 0f
+        var high = 1f
+        repeat(24) {
+            val middle = (low + high) * .5f
+            if (anim.interpolator.getInterpolation(middle) < fraction) low = middle else high = middle
+        }
+        host.frame((low + high) * .5f)
+        checkPose(pose)
+    }
+
+    fun checkPose(expected: Float) {
+        val observed = if (motion.moving) host.pose else if (host.routes.current == route) 1f else 0f
+        assertEquals(expected, observed, .00001f)
+        strip.eraseColor(Color.TRANSPARENT)
+        motion.draw(Canvas(strip))
+        val edge = (length * (1f - expected)).roundToInt()
+        // Incidents fades its entire red surface over the opaque blue Home.
+        val red = if (route == "incidents") ((.82 + .18 * expected) * 255).roundToInt() else 255
+        val panelColor = Color.rgb(red, 0, 255 - red)
+        for (i in 0 until length) {
+            if (i < edge - 1 || i >= edge + 1 || expected == 0f || expected == 1f) {
+                val pixel = if (vertical) strip.getPixel(0, i) else strip.getPixel(i, 0)
+                assertEquals("pixel $i at $expected", if (i < edge) Color.BLUE else panelColor, pixel)
+            }
+        }
+    }
+
+    fun visible(expected: Boolean) = assertEquals(expected, host.routes.current == route || motion.closingToHome)
+    fun stopped() = assertTrue(host.animator == null)
+    override fun close() {
+        strip.recycle()
+        host.close()
+    }
+}

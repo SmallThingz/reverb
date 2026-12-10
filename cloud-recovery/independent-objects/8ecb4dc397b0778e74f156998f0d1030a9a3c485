@@ -1,0 +1,11 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">Batalkan</string>
+  <string name="native_theme_dark">Gelap</string>
+  <string name="native_theme_light">Terang</string>
+  <string name="native_theme_system">Sistem</string>
+  <string name="native_theme_title">Tema</string>
+  <string name="state_off">"Nonaktif"</string>
+  <string name="state_on">"Aktif"</string>
+  <string name="switch_role">"Alihkan"</string>
+</resources>

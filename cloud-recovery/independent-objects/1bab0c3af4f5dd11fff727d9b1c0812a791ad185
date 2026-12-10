@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Reverb" parent="@style/ReverbLightBase" />
+    <style name="Theme.Reverb.Light" parent="@style/ReverbLightBase" />
+    <style name="Theme.Reverb.Dark" parent="@style/ReverbDarkBase" />
+
+    <style name="ReverbLightBase" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorBackground">@color/reverb_window_light</item>
+        <item name="android:windowBackground">@color/reverb_window_light</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:statusBarColor">@color/reverb_window_dark</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">@color/reverb_window_light</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="ReverbDarkBase" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorBackground">@color/reverb_window_dark</item>
+        <item name="android:windowBackground">@color/reverb_window_dark</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:statusBarColor">@color/reverb_window_dark</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">@color/reverb_window_dark</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+    <style name="Theme.Reverb.QuickTileAction" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+
+    <style name="ReverbSplashBase" parent="Theme.SplashScreen">
+        <item name="android:statusBarColor">@color/reverb_window_dark</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">@color/reverb_splash_background</item>
+        <item name="android:windowLightNavigationBar">@bool/reverb_splash_dark_navigation_icons</item>
+        <item name="windowSplashScreenBackground">@color/reverb_splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/reverb_splash_foreground</item>
+        <item name="windowSplashScreenAnimationDuration">960</item>
+        <item name="postSplashScreenTheme">@style/Theme.Reverb</item>
+    </style>
+    <style name="Theme.Reverb.Splash" parent="@style/ReverbSplashBase" />
+</resources>

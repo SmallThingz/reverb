@@ -1,0 +1,72 @@
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
+// Applied to :app. Generate the DEX input with the emitter in the same
+// checkout as the Rust dependency. Use the Android project's normal identity.
+def androidBridgeSource = rootProject.file('native-ui/crates/native-ui/android')
+def androidUiManifest = rootProject.file('native-ui/crates/native-ui/Cargo.toml')
+def componentsManifest = rootProject.file('native-components/Cargo.toml')
+if (!androidUiManifest.isFile() || !componentsManifest.isFile() ||
+        !new File(androidBridgeSource, 'build-jar.sh').isFile()) {
+    throw new GradleException('Initialize the genuine native-ui and native-components submodules before building Reverb.')
+}
+def bridgeOut = layout.buildDirectory.dir('generated/native-android/bridge')
+def bridgeJar = bridgeOut.map { it.file('native-ui-android-bridge.jar') }
+def emitBridge = tasks.register('generateNativeAndroidBridge', Exec) {
+    inputs.dir androidBridgeSource
+    inputs.property 'rustToolchain', '1.94.0'
+    inputs.property 'jdk', System.getProperty('java.home')
+    outputs.file bridgeJar
+    def destination = bridgeJar.get().asFile
+    environment 'PATH', new File(System.getProperty('java.home'), 'bin').absolutePath +
+        File.pathSeparator + System.getenv('PATH')
+    commandLine 'rustup', 'run', '1.94.0', 'bash', '-eu', '-c', '''
+        mkdir -p -- "$2"
+        work=$(mktemp -d "$2/.bridge.XXXXXXXX")
+        trap 'rm -r -- "$work"' EXIT
+        bash "$1/build-jar.sh" "$work/generated"
+        mv -- "$work/generated/native-ui-android-bridge.jar" "$2/native-ui-android-bridge.jar"
+    ''', 'native-ui-bridge', androidBridgeSource, destination.parentFile
+}
+dependencies.add('implementation', files(bridgeJar).builtBy(emitBridge))
+android.buildTypes.configureEach {
+    proguardFile new File(androidBridgeSource, 'consumer-rules.pro')
+    proguardFile rootProject.file('native-components/platform/android/consumer-rules.pro')
+}
+
+// The Android merge owns these derived files. The tracked app values take precedence in the exporter.
+@CacheableTask
+abstract class GenerateReverbComponentStrings extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.RELATIVE)
+    abstract RegularFileProperty getExporter()
+
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getCatalogs()
+
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getAppValues()
+
+    @OutputDirectory
+    abstract DirectoryProperty getGeneratedRes()
+
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void generate() {
+        def script = exporter.get().asFile
+        def output = generatedRes.get().asFile
+        output.mkdirs()
+        execOperations.exec { commandLine 'python3', script, output }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def generate = tasks.register("generate${variant.name.capitalize()}NativeComponentStrings", GenerateReverbComponentStrings) {
+        exporter.set(rootProject.layout.projectDirectory.file('scripts/export_native_android_strings.py'))
+        catalogs.from(rootProject.fileTree('native-components/translations') { include '*/strings.xml' },
+            rootProject.fileTree('native-components/app/reverb/translations') { include '*/strings.xml' })
+        appValues.from(fileTree('src/main/res') { include 'values*/*.xml' })
+    }
+    variant.sources.res.addGeneratedSourceDirectory(generate, { task -> task.generatedRes })
+}

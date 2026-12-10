@@ -1,0 +1,3 @@
+<resources>
+    <item name="native_settings_storage" type="id" />
+</resources>

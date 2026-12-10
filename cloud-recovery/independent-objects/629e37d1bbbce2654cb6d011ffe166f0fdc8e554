@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/reverb_brand_background" />
+    <item>
+        <bitmap android:src="@drawable/reverb_brand_grain_tile" android:tileMode="repeat" android:filter="false" android:alpha="0.5" />
+    </item>
+</layer-list>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="reverb_brand_main">@android:color/system_on_surface_dark</color>
+    <color name="reverb_brand_accent">@android:color/system_primary_dark</color>
+</resources>

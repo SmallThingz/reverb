@@ -1,0 +1,199 @@
+apply plugin: 'com.android.application'
+if (gradle.ext.has('reverbReliabilityEnabled') && gradle.ext.reverbReliabilityEnabled) {
+    apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_17
+        freeCompilerArgs.add('-jvm-default=no-compatibility')
+    }
+}
+
+def releaseStoreFilePath = findProperty('RELEASE_STORE_FILE') ?: 'release.keystore'
+def releaseStorePassword = findProperty('RELEASE_STORE_PASSWORD')
+def releaseKeyAlias = findProperty('RELEASE_KEY_ALIAS')
+def releaseKeyPassword = findProperty('RELEASE_KEY_PASSWORD')
+def releaseSigningReady =
+    file(releaseStoreFilePath).exists() &&
+        releaseStorePassword &&
+        releaseKeyAlias &&
+        releaseKeyPassword
+
+android {
+    namespace = 'app.smallthingz.reverb'
+    compileSdk = 37
+    buildToolsVersion = '37.0.0'
+    ndkVersion = '29.0.14206865'
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    defaultConfig{
+        applicationId "app.smallthingz.reverb"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        minSdk = 28
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64', 'riscv64' }
+        targetSdk = 37
+        versionCode 11
+        versionName "0.1.4"
+    }
+
+    signingConfigs {
+        release {
+            if (releaseSigningReady) {
+                storeFile file(releaseStoreFilePath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources = true
+            proguardFile file('proguard.cfg')
+            proguardFile getDefaultProguardFile('proguard-android-optimize.txt')
+            if (releaseSigningReady) {
+                signingConfig signingConfigs.release
+            }
+        }
+
+        debug {
+        }
+    }
+    buildFeatures {
+        buildConfig = true
+        compose = gradle.ext.has('reverbReliabilityEnabled') && gradle.ext.reverbReliabilityEnabled
+    }
+    sourceSets {
+        // Never combine these two legacy wire-name readers with the QA Compose runtime.
+        debug.java.srcDir 'src/nativeCompatibility/java'
+        release.java.srcDir 'src/nativeCompatibility/java'
+        // AGP's built-in Kotlin compiler has its own source roots for this .kt adapter.
+        debug.kotlin.srcDir 'src/nativeCompatibility/java'
+        release.kotlin.srcDir 'src/nativeCompatibility/java'
+        // Ordinary host tests use the variant's real Reverb classes and both Parcelable readers.
+        // The released renderer fixtures in src/reference belong to the isolated reliability lane.
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            // Host I/O fixtures inspect owned file/channel descriptors on modular JDKs.
+            jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED',
+                '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED'
+        }
+    }
+    packaging {
+        jniLibs { useLegacyPackaging = false }
+        dex {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                'DebugProbesKt.bin',
+                '**/*.kotlin_builtins',
+                'META-INF/LICENSE*',
+                'META-INF/AL2.0',
+                'META-INF/LGPL2.1',
+                'META-INF/*.version',
+                'META-INF/androidx/**',
+                'META-INF/version-control-info.textproto',
+                'kotlin-tooling-metadata.json',
+            ]
+        }
+    }
+
+}
+
+if (releaseSigningReady) {
+    def releaseVersionName = android.defaultConfig.versionName
+    def releaseTag = "v${releaseVersionName}"
+    def headCommit = providers.exec {
+        commandLine 'git', 'rev-parse', 'HEAD'
+    }.standardOutput.asText.get().trim()
+    def tagCommit = providers.exec {
+        commandLine 'git', 'rev-parse', "${releaseTag}^{commit}"
+    }.standardOutput.asText.get().trim()
+    def dirtyTree = providers.exec {
+        commandLine 'git', 'status', '--porcelain', '--untracked-files=all'
+    }.standardOutput.asText.get().trim()
+
+    if (headCommit != tagCommit || !dirtyTree.isEmpty()) {
+        throw new GradleException(
+            "Refusing to sign ${releaseVersionName}: release builds require a clean HEAD exactly at ${releaseTag}"
+        )
+    }
+}
+
+// The native icon library is generated from these pinned source packs. They are
+// explicit reference inputs, never part of a production compile/runtime classpath.
+configurations {
+    nativeIconSources {
+        canBeResolved = true
+        canBeConsumed = false
+        transitive = false
+    }
+}
+
+// NavigationEvent's four immutable DTOs carry binary-only Compose annotations.
+// Native variants do not run the Compose compiler or need that annotation jar;
+// retain the real annotation/runtime dependency in the isolated QA classpaths.
+configurations.configureEach { configuration ->
+    if (configuration.name ==~ /(?:debug|release)(?:UnitTest)?(?:Compile|Runtime)Classpath/) {
+        configuration.exclude group: 'androidx.compose.runtime', module: 'runtime-annotation'
+        configuration.exclude group: 'androidx.compose.runtime', module: 'runtime-annotation-android'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.18.0'
+    implementation 'androidx.core:core-splashscreen:1.2.0'
+    implementation 'androidx.activity:activity-ktx:1.13.0'
+    implementation 'androidx.documentfile:documentfile:1.1.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.10.0'
+
+    nativeIconSources 'androidx.compose.material:material-icons-core-android:1.7.8:sources@jar'
+    nativeIconSources 'androidx.compose.material:material-icons-extended-android:1.7.8:sources@jar'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.15.1'
+}
+
+// Check committed UI-owned artwork before any app variant is built. This does not regenerate
+// sources and uses only standard Python; the optional store PNG renderer is not a build input.
+tasks.register('verifyBrandAssets', Exec) {
+    group = 'verification'
+    description = 'Verify launcher and in-app brand assets against the UI library canonical source'
+    workingDir rootProject.projectDir
+    commandLine 'python3', rootProject.file('scripts/generate_brand_assets.py').absolutePath,
+        '--check', '--android-only'
+}
+tasks.named('preBuild').configure {
+    dependsOn tasks.named('verifyBrandAssets')
+}
+
+apply from: rootProject.file("scripts/native-core.gradle")
+apply from: rootProject.file("scripts/native-android.gradle")

@@ -1,0 +1,322 @@
+package app.smallthingz.reverb.nativeui
+
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.TextView
+import app.smallthingz.reverb.*
+import java.io.IOException
+import java.time.Duration
+import org.junit.Assert.*
+import org.junit.Test
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.util.ReflectionHelpers
+
+@Config(qualifiers = "en-w360dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class PlayerTrimButtonsTest : InlineLibraryPlaybackFixture() {
+    private val root: FrameLayout get() = ReflectionHelpers.getField(activity, "root")
+    private val window: NativeReverbWindow get() = ReflectionHelpers.getField(activity, "renderer")
+    private val fields: FrameLayout get() = ReflectionHelpers.getField(window, "fieldsHost")
+    private val content: FrameLayout get() = ReflectionHelpers.getField(window, "contentHost")
+
+    private fun render() {
+        frame()
+        window.present("library", library.page())
+        // The first traversal can size the viewport and mount its children during layout.
+        val decor = activity.window.decorView
+        var traversed = false
+        val listener = ViewTreeObserver.OnGlobalLayoutListener { traversed = true }
+        decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        try {
+            decor.requestLayout()
+            val main = shadowOf(Looper.getMainLooper())
+            repeat(4) {
+                main.idleFor(Duration.ofMillis(17))
+                if (traversed && !decor.isLayoutRequested) return
+            }
+            fail("Library decor traversal did not settle (globalLayout=$traversed, requested=${decor.isLayoutRequested})")
+        } finally {
+            decor.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+        }
+    }
+
+    private fun startRenderer() {
+        // The shared playback fixture shadows the range raster loader.
+        System.loadLibrary("reverb_ui")
+        window.setStarted(true)
+        render()
+    }
+
+    private fun openMounted(row: RecordingEntity): NativeLibraryRange {
+        val id = rowId(row)
+        val host = fields
+        val rows = ReflectionHelpers.getField<NativeLibraryRecordingRows>(window, "recordingRows")
+        val buttons = (0 until host.childCount).map(host::getChildAt).filterIsInstance<Button>()
+        val matches = buttons.filter { rows.owns(it, id) }
+        assertEquals("Mounted recording $id in ${host.width}x${host.height} fields with buttons ${buttons.map { it.text }}",
+            1, matches.size)
+        val recording = matches.single()
+        assertTrue("Recording $id must accept a click on screen",
+            recording.isAttachedToWindow && recording.isShown && recording.isEnabled && recording.isClickable)
+        assertTrue(id, recording.performClick())
+        render()
+        return requireNotNull(detail).also { assertEquals(row, it.row) }
+    }
+
+    private fun enterTrim() {
+        render()
+        val trim = requireNotNull(content.findViewWithTag<Button>(actionId("trim")))
+        assertTrue("Mounted Trim action", trim.isEnabled && trim.performClick())
+        InlineRecordingPreviewShadow.preparations.last().ready(2000)
+        render()
+    }
+
+    private fun button(id: String): Button =
+        requireNotNull(fields.findViewWithTag<Button>(actionId(id))) { "No mounted $id button on the active fields plane" }
+
+    private fun bounds(view: View): Rect = Rect(0, 0, view.width, view.height).also {
+        root.offsetDescendantRectToMyCoords(view, it)
+    }
+
+    private fun requestedBounds(view: View): Rect {
+        val p = view.layoutParams as FrameLayout.LayoutParams
+        return Rect(p.leftMargin, p.topMargin, p.leftMargin + p.width, p.topMargin + p.height)
+    }
+
+    @Test fun appearanceSuppliesExpandedPlayerWaveformAndHeadingGeometry() {
+        startRenderer()
+        val range = openMounted(a)
+        enterTrim()
+        val alternate = NativeLibraryTrimAppearance(21f, 96f, 6f, 22f, 10f)
+        for (appearance in listOf(NativeLibraryTrimAppearance(), alternate)) {
+            window.trimAppearance = appearance
+            render()
+            val page = requireNotNull(activity.nativeScreenPage())
+            val id = page.items.single { it.kind == "library-range" }.id
+            val view = requireNotNull(fields.findViewWithTag<NativeLibraryRangeView>(id)) { "No mounted waveform $id" }
+            assertSame("current trim detail", range, detail)
+            assertTrue(range.trimming)
+            assertEquals(range.id, id)
+            assertSame("published waveform $id", range.view, NativeLibraryRangeSlots.published(id))
+            assertSame("mounted waveform $id", range.view, view)
+            assertSame(fields, view.parent)
+            assertSame(fields.parent, content.parent)
+            val name = requireNotNull(content.findViewWithTag<TextView>(actionId("name")))
+            assertEquals(a.displayName, name.text.toString())
+            val outer = bounds(name)
+            val wave = bounds(view)
+            val cardRequest = requestedBounds(name)
+            val waveRequest = requestedBounds(view)
+            val placement = "$id packetInset=${view.trimCardInsetPx}, requested name=$cardRequest wave=$waveRequest, " +
+                "root name=$outer wave=$wave, laidOut=${name.isLaidOut}/${view.isLaidOut}"
+            val inset = if (appearance === alternate) 21 else 14
+            assertEquals(placement, inset, view.trimCardInsetPx)
+            assertEquals(placement, inset, waveRequest.left - cardRequest.left)
+            assertEquals(placement, inset, cardRequest.right - waveRequest.right)
+            assertTrue(placement, name.isLaidOut && view.isLaidOut && outer.width() > 0 && wave.width() > 0)
+            assertEquals(placement, waveRequest, Rect(view.left, view.top, view.right, view.bottom))
+            assertEquals(placement, cardRequest, Rect(name.left, name.top, name.right, name.bottom))
+            assertEquals(placement, inset, wave.left - outer.left)
+            assertEquals(placement, inset, outer.right - wave.right)
+            assertEquals(placement, if (appearance === alternate) 96 else 128, wave.height())
+            val time = requireNotNull(content.findViewWithTag<TextView>("$id.position"))
+            assertEquals(if (appearance === alternate) 6 else 2, bounds(time).top - wave.bottom)
+            val heading = requireNotNull(content.findViewWithTag<TextView>(actionId("trim-heading")))
+            assertEquals(activity.getString(R.string.trim_recording), heading.text.toString())
+            val glyph = requireNotNull(heading.compoundDrawablesRelative.first())
+            assertEquals(if (appearance === alternate) 22 else 17, glyph.bounds.width())
+            assertEquals(if (appearance === alternate) 10 else 7, heading.compoundDrawablePadding)
+        }
+        assertTrue(button("cancel").performClick())
+        render()
+        assertSame(range, detail)
+        assertFalse(range.trimming)
+        assertSame(range.view, fields.findViewWithTag<NativeLibraryRangeView>(range.id))
+        assertNull(range.view.trimCardInsetPx)
+    }
+
+    @Suppress("DEPRECATION")
+    @Config(qualifiers = "en-w200dp-h800dp-mdpi")
+    @Test fun narrowLargeTextKeepsBothActionsReadableAndMirrorsTheirPlacement() {
+        val resources = activity.resources
+        val original = Configuration(resources.configuration)
+        try {
+            resources.updateConfiguration(Configuration(original).apply { fontScale = 2f }, resources.displayMetrics)
+            assertEquals(2f, resources.configuration.fontScale, 0f)
+            val width = 200
+            startRenderer()
+            openMounted(a)
+            enterTrim()
+            fun place(direction: Int): List<Rect> {
+                root.layoutDirection = direction
+                render()
+                assertEquals(width, root.width)
+                return listOf(button("cancel"), button("save")).map { view ->
+                    assertTrue(view.width >= 48 && view.height >= 48)
+                    val label = requireNotNull(view.layout)
+                    assertTrue(label.width > 0 && label.lineCount > 0)
+                    val last = label.lineCount - 1
+                    assertEquals(view.text.length, label.getLineEnd(last))
+                    for (line in 0..last) assertEquals(0, label.getEllipsisCount(line))
+                    assertTrue(label.height <= view.height - view.compoundPaddingTop - view.compoundPaddingBottom + 1)
+                    bounds(view).also { assertTrue(it.left >= 0 && it.right <= width) }
+                }
+            }
+            val ltr = place(View.LAYOUT_DIRECTION_LTR)
+            assertFalse(Rect.intersects(ltr[0], ltr[1]))
+            val rtl = place(View.LAYOUT_DIRECTION_RTL)
+            assertFalse(Rect.intersects(rtl[0], rtl[1]))
+            ltr.zip(rtl).forEach { (before, after) ->
+                assertEquals(Rect(width - before.right, before.top, width - before.left, before.bottom), after)
+            }
+        } finally { resources.updateConfiguration(original, resources.displayMetrics) }
+    }
+
+    @Test fun livePositionBindingsKeepInputButRecordingRevisionAndBusyStateRevokeIt() {
+        startRenderer()
+        openMounted(a)
+        expectStart(a)
+        enterTrim()
+        fun down(view: Button): KeyEvent {
+            val now = SystemClock.uptimeMillis()
+            return KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0).also {
+                assertTrue(view.dispatchKeyEvent(it))
+            }
+        }
+        fun up(view: Button, event: KeyEvent) {
+            view.dispatchKeyEvent(KeyEvent.changeAction(event, KeyEvent.ACTION_UP))
+            idle()
+            render()
+        }
+        val save = button("save")
+        val cancel = button("cancel")
+        assertEquals(activity.getString(R.string.trim_save_copy), save.createAccessibilityNodeInfo().text.toString())
+        assertEquals(activity.getString(R.string.common_cancel), cancel.createAccessibilityNodeInfo().text.toString())
+        val saveModel = requireNotNull(activity.nativeScreenPage()).items.single { it.id == save.tag }
+        val ancestors = generateSequence(save.parent as? ViewGroup) { it.parent as? ViewGroup }
+            .joinToString(" > ") { "${it.javaClass.simpleName}(${it.descendantFocusability})" }
+        fun focusState() = "${save.tag} modelEnabled=${saveModel.enabled} enabled=${save.isEnabled} " +
+            "clickable=${save.isClickable} focusable=${save.isFocusable} touchMode=${save.isInTouchMode} " +
+            "focusableInTouchMode=${save.isFocusableInTouchMode} attached=${save.isAttachedToWindow} " +
+            "shown=${save.isShown} windowVisibility=${save.windowVisibility} laidOut=${save.isLaidOut} " +
+            "size=${save.width}x${save.height} requested=${requestedBounds(save)} parents=$ancestors"
+        assertEquals("library-trim-button", saveModel.kind)
+        assertSame(focusState(), fields, save.parent)
+        assertTrue(focusState(), saveModel.enabled && save.isEnabled && save.isClickable && save.isFocusable)
+        assertTrue(focusState(), save.isAttachedToWindow && save.isShown && save.windowVisibility == View.VISIBLE)
+        assertTrue(focusState(), save.isLaidOut && save.width > 0 && save.height > 0)
+        val beforeKeyboard = focusState()
+        activity.window.decorView.requestFocusFromTouch()
+        assertFalse("Before keyboard [$beforeKeyboard], after [${focusState()}]", save.isInTouchMode)
+        assertTrue(focusState(), save.requestFocus())
+        val held = down(save)
+        repeat(20) {
+            publish(retained(a, it))
+            render()
+        }
+        assertSame(save, button("save"))
+        assertSame(cancel, button("cancel"))
+        assertTrue(save.isFocused)
+        up(save, held)
+        val first = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals(a, first.row)
+        for (disabled in listOf(button("save"), button("cancel"))) {
+            assertFalse(disabled.isEnabled)
+            assertFalse(disabled.performClick())
+            assertFalse(disabled.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        }
+        assertEquals(activity.getString(R.string.trim_saving), button("save").text.toString())
+        assertSame(first, InlineTrimWriterShadow.held)
+
+        // A real provider failure keeps the trim editable and presents the live Close footer.
+        first.fail(IOException("provider could not publish the copy"))
+        idle()
+        render()
+        val sheet = requireNotNull(library.page().sheet)
+        val dialog = requireNotNull(ShadowDialog.getLatestDialog()) as NativeConfirmationDialog
+        val decor = requireNotNull(dialog.window).decorView
+        val viewRoot = ReflectionHelpers.callInstanceMethod<Any>(decor, "getViewRootImpl")
+        Shadow.extract<ShadowViewRootImpl>(viewRoot).callWindowFocusChanged(true)
+        idle()
+        val close = requireNotNull(dialog.findViewById<ViewGroup>(R.id.confirm_actions)).getChildAt(0) as Button
+        assertEquals(sheet.actions.single().label, close.text.toString())
+        assertTrue(close.performClick())
+        assertNull(library.page().sheet)
+        controller.windowFocusChanged(true)
+        render()
+
+        val oldSave = button("save")
+        val stale = down(oldSave)
+        val replacement = a.copy(fileIdentity = "replacement", sizeBytes = a.sizeBytes + 2)
+        refreshCatalog(replacement)
+        val current = detail ?: openMounted(replacement)
+        if (!current.trimming) enterTrim() else if (!current.prepared) {
+            InlineRecordingPreviewShadow.preparations.last().ready(2000)
+            render()
+        }
+        up(oldSave, stale)
+        assertNull(InlineTrimWriterShadow.held)
+        val fresh = button("save")
+        up(fresh, down(fresh))
+        val second = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals(replacement, second.row)
+        second.succeed()
+        idle()
+        enterTrim()
+        val end = requireNotNull(fields.findViewWithTag<EditText>(actionId("end")))
+        end.setText("")
+        render()
+        assertFalse(button("save").isEnabled)
+        assertFalse(button("save").performClick())
+        assertTrue(button("cancel").performClick())
+        render()
+        assertFalse(current.trimming)
+
+        enterTrim()
+        assertTrue(button("save").performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        val accessible = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals(replacement, accessible.row)
+        accessible.succeed()
+        idle()
+        enterTrim()
+        val target = button("save")
+        // Root-dispatched MotionEvents bypass ViewRootImpl's transition on touchscreen DOWN.
+        val activityRoot = ReflectionHelpers.callInstanceMethod<Any>(activity.window.decorView, "getViewRootImpl")
+        ReflectionHelpers.callInstanceMethod<Boolean>(activityRoot, "ensureTouchMode",
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType!!, true))
+        assertTrue("First tap in touch mode", target.isInTouchMode)
+        target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)
+        val area = bounds(target)
+        val now = SystemClock.uptimeMillis()
+        for (eventType in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(now, now + eventType, eventType, area.exactCenterX(), area.exactCenterY(), 0)
+            try { assertTrue(root.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        idle()
+        val touched = requireNotNull(InlineTrimWriterShadow.held)
+        assertEquals(replacement, touched.row)
+        val retiredCancel = button("cancel")
+        library.close()
+        window.setStarted(false)
+        assertFalse(target.performClick())
+        assertFalse(retiredCancel.performClick())
+        assertFalse(target.isAttachedToWindow)
+        assertSame(touched, InlineTrimWriterShadow.held)
+    }
+}

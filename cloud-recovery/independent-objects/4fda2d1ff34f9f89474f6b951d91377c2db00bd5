@@ -1,0 +1,11 @@
+<!-- From native-components/{translations,app/reverb/translations}. -->
+<resources>
+  <string name="common_cancel">لغو</string>
+  <string name="native_theme_dark">تیره</string>
+  <string name="native_theme_light">روشن</string>
+  <string name="native_theme_system">سیستم</string>
+  <string name="native_theme_title">پوسته</string>
+  <string name="state_off">"خاموش"</string>
+  <string name="state_on">"روشن"</string>
+  <string name="switch_role">"کلید"</string>
+</resources>

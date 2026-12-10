@@ -1,0 +1,8 @@
+rootProject.name = 'Reverb'
+include ':app'
+
+['native-ui', 'native-components'].each { path ->
+    if (!file("${path}/Cargo.toml").isFile()) {
+        throw new GradleException("Missing ${path}. Run git submodule update --init --recursive.")
+    }
+}
