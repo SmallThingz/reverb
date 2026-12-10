@@ -1,0 +1,549 @@
+{
+  "root": "/workspace/reverb",
+  "previous_checkpoint": "fb0bd5334e58ec45930942c11c403b02960c8cb3",
+  "local_branches": {
+    "refs/heads/local/superseded-kotlin-experiment": "e1afa78ad0140f6510cdaff0bb746821b0a14642",
+    "refs/heads/main": "142bae7419055ffc219f0336822dc866c1435549",
+    "refs/heads/native": "82b8bb419af3b9b2a5f3855782ee417786f18599",
+    "refs/heads/native-only": "5638ecc688a5f31ebba7b198431f98602b424fe6",
+    "refs/heads/review/android-renderer-parity-20261208": "7417883279bdb2b967e46c36b693a1272c4cddc9"
+  },
+  "worktrees": [
+    {
+      "worktree": "/workspace/reverb",
+      "HEAD": "142bae7419055ffc219f0336822dc866c1435549",
+      "branch": "refs/heads/main",
+      "exists": true,
+      "selected_paths": [
+        ".fdroid.yml",
+        ".gitignore",
+        "Cargo.toml",
+        "README.md",
+        "app/src/main/AndroidManifest.xml",
+        "crates/reverb-android/Cargo.toml",
+        "crates/reverb-android/src/accessibility.rs",
+        "crates/reverb-android/src/activity_intent.rs",
+        "crates/reverb-android/src/appearance.rs",
+        "crates/reverb-android/src/application.rs",
+        "crates/reverb-android/src/audio_device.rs",
+        "crates/reverb-android/src/back.rs",
+        "crates/reverb-android/src/boot.rs",
+        "crates/reverb-android/src/bridge.rs",
+        "crates/reverb-android/src/canvas.rs",
+        "crates/reverb-android/src/capture.rs",
+        "crates/reverb-android/src/capture_binding.rs",
+        "crates/reverb-android/src/content_provider.rs",
+        "crates/reverb-android/src/database.rs",
+        "crates/reverb-android/src/dispatch.rs",
+        "crates/reverb-android/src/documents.rs",
+        "crates/reverb-android/src/incident_platform.rs",
+        "crates/reverb-android/src/incident_ui.rs",
+        "crates/reverb-android/src/input.rs",
+        "crates/reverb-android/src/lib.rs",
+        "crates/reverb-android/src/library.rs",
+        "crates/reverb-android/src/library/delete.rs",
+        "crates/reverb-android/src/library/external.rs",
+        "crates/reverb-android/src/library/presentation.rs",
+        "crates/reverb-android/src/library/refresh.rs",
+        "crates/reverb-android/src/library/saves.rs",
+        "crates/reverb-android/src/library/waveform.rs",
+        "crates/reverb-android/src/localized_resources.rs",
+        "crates/reverb-android/src/mapping.rs",
+        "crates/reverb-android/src/notification_request.rs",
+        "crates/reverb-android/src/notifications.rs",
+        "crates/reverb-android/src/permissions.rs",
+        "crates/reverb-android/src/platform.rs",
+        "crates/reverb-android/src/playback.rs",
+        "crates/reverb-android/src/playback/actor.rs",
+        "crates/reverb-android/src/playback/controls.rs",
+        "crates/reverb-android/src/playback/grains.rs",
+        "crates/reverb-android/src/playback/notice.rs",
+        "crates/reverb-android/src/playback/output.rs",
+        "crates/reverb-android/src/playback/source.rs",
+        "crates/reverb-android/src/preferences.rs",
+        "crates/reverb-android/src/presentation_observer.rs",
+        "crates/reverb-android/src/process_errors.rs",
+        "crates/reverb-android/src/provider_backend.rs",
+        "crates/reverb-android/src/recording_open.rs",
+        "crates/reverb-android/src/saved_state.rs",
+        "crates/reverb-android/src/service.rs",
+        "crates/reverb-android/src/service_notice.rs",
+        "crates/reverb-android/src/settings.rs",
+        "crates/reverb-android/src/settings_host.rs",
+        "crates/reverb-android/src/tiles.rs",
+        "crates/reverb-android/src/window.rs",
+        "crates/reverb-android/src/window_callbacks.rs",
+        "crates/reverb-core/Cargo.toml",
+        "crates/reverb-core/src/atomic_file.rs",
+        "crates/reverb-core/src/audio/digest.rs",
+        "crates/reverb-core/src/audio/fft.rs",
+        "crates/reverb-core/src/audio/flac.rs",
+        "crates/reverb-core/src/audio/mod.rs",
+        "crates/reverb-core/src/audio/pcm.rs",
+        "crates/reverb-core/src/audio/ring.rs",
+        "crates/reverb-core/src/audio/silence.rs",
+        "crates/reverb-core/src/audio/visualization.rs",
+        "crates/reverb-core/src/audio/wav.rs",
+        "crates/reverb-core/src/incidents/codec.rs",
+        "crates/reverb-core/src/incidents/mod.rs",
+        "crates/reverb-core/src/incidents/presentation.rs",
+        "crates/reverb-core/src/incidents/publication_tests.rs",
+        "crates/reverb-core/src/incidents/store.rs",
+        "crates/reverb-core/src/lib.rs",
+        "crates/reverb-core/src/ownership.rs",
+        "crates/reverb-core/src/preferences/mod.rs",
+        "crates/reverb-core/src/preferences/onboarding.rs",
+        "crates/reverb-core/src/preferences/recorder.rs",
+        "crates/reverb-core/src/preferences/retention.rs",
+        "crates/reverb-core/src/preferences/settings.rs",
+        "crates/reverb-core/src/preferences/silence.rs",
+        "crates/reverb-core/src/preferences/tiles.rs",
+        "crates/reverb-core/src/storage/catalog.rs",
+        "crates/reverb-core/src/storage/catalog_recovery.rs",
+        "crates/reverb-core/src/storage/chunks.rs",
+        "crates/reverb-core/src/storage/filesystem.rs",
+        "crates/reverb-core/src/storage/journal.rs",
+        "crates/reverb-core/src/storage/library.rs",
+        "crates/reverb-core/src/storage/library_move.rs",
+        "crates/reverb-core/src/storage/library_recovery.rs",
+        "crates/reverb-core/src/storage/library_refresh.rs",
+        "crates/reverb-core/src/storage/library_rename.rs",
+        "crates/reverb-core/src/storage/library_transform.rs",
+        "crates/reverb-core/src/storage/media.rs",
+        "crates/reverb-core/src/storage/mod.rs",
+        "crates/reverb-core/src/storage/pins.rs",
+        "crates/reverb-core/src/storage/regression_catalog.rs",
+        "crates/reverb-core/src/storage/regression_gap.rs",
+        "crates/reverb-core/src/storage/regression_journal.rs",
+        "crates/reverb-core/src/storage/regression_move.rs",
+        "crates/reverb-core/src/storage/regression_selection.rs",
+        "crates/reverb-core/src/storage/regression_support.rs",
+        "crates/reverb-core/src/storage/retention.rs",
+        "crates/reverb-core/src/storage/save.rs",
+        "crates/reverb-core/src/storage/save_codec.rs",
+        "crates/reverb-core/src/storage/save_journal.rs",
+        "crates/reverb-core/src/storage/save_pcm.rs",
+        "crates/reverb-core/src/storage/sha256.rs",
+        "crates/reverb-core/src/storage/wire.rs",
+        "crates/reverb-core/tests/incidents_history.rs",
+        "crates/reverb-core/tests/incidents_recovery.rs",
+        "crates/reverb-core/tests/incidents_wire.rs",
+        "crates/reverb-core/tests/preferences_capture.rs",
+        "crates/reverb-core/tests/preferences_onboarding.rs",
+        "crates/reverb-core/tests/preferences_retention.rs",
+        "crates/reverb-core/tests/preferences_schema.rs",
+        "crates/reverb-core/tests/preferences_settings.rs",
+        "crates/reverb-core/tests/preferences_silence.rs",
+        "crates/reverb-core/tests/preferences_tiles.rs",
+        "crates/reverb-core/tests/support/body.rs",
+        "crates/reverb-core/tests/support/mod.rs",
+        "crates/reverb-ui/Cargo.toml",
+        "crates/reverb-ui/src/blob.rs",
+        "crates/reverb-ui/src/canvas.rs",
+        "crates/reverb-ui/src/color_motion.rs",
+        "crates/reverb-ui/src/draw.rs",
+        "crates/reverb-ui/src/glyph.rs",
+        "crates/reverb-ui/src/lib.rs",
+        "crates/reverb-ui/src/model.rs",
+        "crates/reverb-ui/src/range.rs",
+        "crates/reverb-ui/src/screens.rs",
+        "crates/reverb-ui/src/snapshot.rs",
+        "crates/reverb-ui/src/state.rs",
+        "crates/reverb-ui/src/velocity.rs",
+        "crates/reverb-ui/src/wheel.rs",
+        "scripts/README-release.md",
+        "xtask/Cargo.toml",
+        "xtask/src/apk.rs",
+        "xtask/src/archive.rs",
+        "xtask/src/bootstrap.rs",
+        "xtask/src/brand.rs",
+        "xtask/src/components.rs",
+        "xtask/src/dex.rs",
+        "xtask/src/dex_compat.rs",
+        "xtask/src/elf_contract.rs",
+        "xtask/src/icon_ownership.rs",
+        "xtask/src/main.rs",
+        "xtask/src/native_boundary.rs",
+        "xtask/src/paint.rs",
+        "xtask/src/parity_oracle.rs",
+        "xtask/src/release.rs"
+      ],
+      "excluded_paths_count": 0,
+      "excluded_sample": [],
+      "snapshot": "fb0bd5334e58ec45930942c11c403b02960c8cb3"
+    },
+    {
+      "worktree": "/dev/shm/index-checkpoint.GoOk/tree",
+      "HEAD": "0ce660182475ff94b5effd60fc9519d9ae09cade",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/library-playing-app-57c-worktree",
+      "HEAD": "57c635c7d519e3bd9ba788111590c83a5ccd16b4",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/library-playing-waveform-57c-worktree",
+      "HEAD": "57c635c7d519e3bd9ba788111590c83a5ccd16b4",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-a6-settings-57c635c7",
+      "HEAD": "10621e1653cae7a625e39d7b55a00c0471c387ea",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-a7-stop-timeout-57c635c7",
+      "HEAD": "57c635c7d519e3bd9ba788111590c83a5ccd16b4",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-b5-gap-index-57c-worktree",
+      "HEAD": "4b80147cde93741083f4b1d47dd0cf0fe48bde66",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-b5-kept-hop-sparse",
+      "HEAD": "551aeb6407d3e400a0f44faa1dc2bb6d2dfec67a",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-b8-waveform-app-57c635c7",
+      "HEAD": "57c635c7d519e3bd9ba788111590c83a5ccd16b4",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-brand-app-worktree",
+      "HEAD": "fe846c177d6217b9a50993b9a5184da3cb412c6e",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-brand-fixed-dark-app-worktree",
+      "HEAD": "71d6b12489f597382bb56de2e5f7fbbb28aa14a0",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-capture-retry-errno-fixture-worktree",
+      "HEAD": "ce240cf16a1f73221bd1fb429700620328dba8c1",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-delayed-exit-enrichment-worktree",
+      "HEAD": "908e63867edbadf59d17a63815e82629bd56102f",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-h2-retained-shell-worktree",
+      "HEAD": "8006542b314fb3cdb151f8a79727f3b62d3e200c",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-library-policy-tests-f96f1595",
+      "HEAD": "706c816de801a34a8b4f44a843d2e8ef83be6f48",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-library-scrollbar-app-57c-worktree",
+      "HEAD": "c4357ca005552c99b47574bc54e9a4b60f6a149f",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-274d1292",
+      "HEAD": "274d1292adb6c7a77c5446bd392f388d755ddc7d",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-44023299",
+      "HEAD": "44023299225bc80a985b0c65e5202ea80c73f9ea",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-65db9dcc",
+      "HEAD": "65db9dcc3925b7f6dd47ce4410f4c72d14e8c60b",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-71e6a13d",
+      "HEAD": "71e6a13dea830669fcf503113d2cc0f22d6457bd",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-792bb9bb",
+      "HEAD": "792bb9bb6e475150a8fda7753b3afa211a216f74",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-80684625",
+      "HEAD": "8068462577a35919339cecffe9192934a160dbba",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-80cdfca0",
+      "HEAD": "80cdfca038cacb9db978609ca1c72d7c96bd18a7",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-8f4e5343",
+      "HEAD": "8f4e53430518af198679f7b6e061afd18c6e499e",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-ba7f384f",
+      "HEAD": "ba7f384f5b7e819d19e10ad7689144b4b196e52f",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-bba7823d",
+      "HEAD": "bba7823d01cd895efad13a90195fd114ac307297",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-bde0eb48",
+      "HEAD": "bde0eb48d8fdd340a6f640eb9993c48e554ea2b0",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-candidate",
+      "HEAD": "adc574a8e14a57ebc473b1dd84915354816ccbc4",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-dfb2898c",
+      "HEAD": "dfb2898cea1d269e366b457bdcfd0de519baad5d",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-f38e5bee",
+      "HEAD": "f38e5beee8a5aa65907b04aa353b3a295656b6d1",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-fb2a895a",
+      "HEAD": "fb2a895a533fe3d2103afe7b4eae3d9419fc8739",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-native-integrated",
+      "HEAD": "55e14998c2a63c77add8e2495c0de49ecc4b88bd",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-private-audio-job-EDSaK4Kj/tree",
+      "HEAD": "48bd056817ab27092cbfe52d2769dd8fbb99b884",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-proof.AOWd/tree",
+      "HEAD": "75da0b3d22f97ba6843c9471548baf100d5369eb",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-qualification-88e892a6",
+      "HEAD": "88e892a6368ca8bddbc12bc4d2f3374822e58002",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-short-controls-qa-f4445087",
+      "HEAD": "f7b71d32cb987be08bbcfbfb56cc52d9bf25c908",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-shuttle-admission-tests-16b00798",
+      "HEAD": "49b8602277e3845af152d2c3eb5e3f2812188c4d",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-shuttle-level-tests-f4445087",
+      "HEAD": "faf46c957ed6eb633a2bc0e18ed1d145f5afa399",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-shuttle-mono-tests-49b86022",
+      "HEAD": "31471367964d4485bfd584d1ec4c33b41bb26a11",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-shuttle-phase-handoff-d342fe48",
+      "HEAD": "73c421ffeec5b6a3eae167278cf08b86181378f1",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-shuttle-quality-tests-573",
+      "HEAD": "47fe0046e9987f59fb8b4d0def750c2c49d51b11",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-startup-capture-retry-cost-v2-worktree",
+      "HEAD": "ce240cf16a1f73221bd1fb429700620328dba8c1",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-surface-audio-integration-20261126",
+      "HEAD": "f4445087c1bba8385585cfdbedd9b97230e89325",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-ui-cleanup-integration-20261127",
+      "HEAD": "3683dec993dd5f2d962258051461dc80145ccb0f",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/dev/shm/reverb-unity-queue-qa-f7b71d32",
+      "HEAD": "68d13596ef6cc3f1e20d86fc65f3f06d7f82a368",
+      "detached": "",
+      "prunable": "gitdir file points to non-existent location",
+      "exists": false
+    },
+    {
+      "worktree": "/workspace/reverb/.worktree/native",
+      "HEAD": "e1afa78ad0140f6510cdaff0bb746821b0a14642",
+      "branch": "refs/heads/local/superseded-kotlin-experiment",
+      "exists": true,
+      "selected_paths": [
+        "README.md",
+        "app/src/debug/AndroidManifest.xml",
+        "app/src/debug/java/app/smallthingz/reverb/DebugGrainInstrumentation.kt",
+        "app/src/main/cpp/reverb_grain.c",
+        "app/src/main/java/app/smallthingz/reverb/MainActivity.kt",
+        "app/src/main/java/app/smallthingz/reverb/nativeui/QuickTileDeleteContent.kt",
+        "app/src/main/java/app/smallthingz/reverb/nativeui/ReverbGrain.kt",
+        "app/src/main/java/app/smallthingz/reverb/nativeui/TileDeleteInspectionFooter.kt",
+        "app/src/test/java/app/smallthingz/reverb/nativeui/NativeSettingsTileDeleteScrollTest.kt",
+        "docs/native-parity/native-components.md",
+        "third_party/native-ui.json"
+      ],
+      "excluded_paths_count": 3,
+      "excluded_sample": [
+        "native-components",
+        "native-ui",
+        "third_party/native-ui.bundle"
+      ],
+      "snapshot": "b7fbb11cb54305f9add3ddf41fa557037d964eeb"
+    },
+    {
+      "worktree": "/workspace/reverb/.worktree/native-android",
+      "HEAD": "82b8bb419af3b9b2a5f3855782ee417786f18599",
+      "branch": "refs/heads/native",
+      "exists": true,
+      "selected_paths": [],
+      "excluded_paths_count": 0,
+      "excluded_sample": []
+    },
+    {
+      "worktree": "/workspace/reverb/.worktree/native-only",
+      "HEAD": "5638ecc688a5f31ebba7b198431f98602b424fe6",
+      "branch": "refs/heads/native-only",
+      "exists": true,
+      "selected_paths": [],
+      "excluded_paths_count": 0,
+      "excluded_sample": []
+    },
+    {
+      "worktree": "/workspace/reverb/.worktree/ui24-perf-baseline",
+      "HEAD": "1289c388a7d1d7b449a62dad20098a9bf7593fa7",
+      "detached": "",
+      "exists": true,
+      "selected_paths": [
+        "app/src/reliability/java/app/smallthingz/reverb/NativeMainSettingsParityProbe.kt",
+        "app/src/reliability/java/app/smallthingz/reverb/NativeOwnerPerformanceProbe.kt",
+        "app/src/reliability/java/app/smallthingz/reverb/NativeSettingsOwnerPerformanceProbe.kt"
+      ],
+      "excluded_paths_count": 1,
+      "excluded_sample": [
+        "native-ui"
+      ],
+      "snapshot": "6b99dfc87803428e5d1bd9a487868575579e3cc1"
+    }
+  ],
+  "remote_heads_observed": {
+    "refs/heads/checkpoint/cloud-source-20261210": "fb0bd5334e58ec45930942c11c403b02960c8cb3",
+    "refs/heads/main": "142bae7419055ffc219f0336822dc866c1435549"
+  },
+  "source_filter": "Tracked source and text changes; source-like untracked files; excludes caches, generated artifacts, secrets and binary logs."
+}
