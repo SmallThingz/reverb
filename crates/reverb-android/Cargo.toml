@@ -1,0 +1,16 @@
+[package]
+name = "reverb-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "reverb"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+reverb-core.workspace = true
+reverb-ui = { path = "../reverb-ui" }
+jni = { version = "0.21", default-features = false }
+libc = "0.2"

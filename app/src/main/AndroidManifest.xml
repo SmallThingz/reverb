@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+    xmlns:tools="http://schemas.android.com/tools"
+    package="app.smallthingz.reverb"
+    android:versionCode="11"
+    android:versionName="0.1.4">
 
     <!-- Basic functionality -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

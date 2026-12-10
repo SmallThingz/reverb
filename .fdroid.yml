@@ -79,10 +79,20 @@ Builds:
   - versionName: 0.1.4
     versionCode: 11
     commit: v0.1.4
-    subdir: app
-    gradle:
-      - yes
     submodules: true
+    sudo:
+      - apt-get update
+      - apt-get install -y build-essential rustup
+    output: build/fdroid/reverb-unsigned.apk
+    prebuild:
+      - sdkmanager --sdk_root="$$SDK$$" "platforms;android-37.0" "build-tools;37.0.0"
+    build:
+      - export PATH="$HOME/.cargo/bin:$PATH"
+      - rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src
+      - rustup target add --toolchain nightly-2026-06-01 armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android
+      - rustup run nightly-2026-06-01 cargo run --locked -p xtask -- bootstrap-ui --check
+      - rustup run nightly-2026-06-01 cargo run --locked -p xtask -- apk --sdk "$$SDK$$" --out build/fdroid/reverb-unsigned.apk
+    ndk: 29.0.14206865
 
 AllowedAPKSigningKeys: 3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe
 

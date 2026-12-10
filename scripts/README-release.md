@@ -1,132 +1,199 @@
-# Release gate
+# Rust release gate
 
-Never build first and tag a later documentation commit. F-Droid MR !50231 records
-that exact failure for 0.1.1, followed by a separate dependency-metadata rejection.
+**Source-only hold:** the rewrite is not yet build/runtime-validated. Do not run
+these commands until the project owner declares the full Rust implementation and
+legacy executable-source retirement complete and authorizes verification. No
+release, tag change, upload or F-Droid acceptance is implied by this document.
 
-## Local candidate preparation
+## Inputs and local candidates
 
-Reverb `0.1.4` (version code 11) is in preparation for a stable release.
-Before committing the candidate, finalize the exact native UI commit pin and
-the matching bootstrap bundle and manifest.
-Keep the candidate untagged during local preparation. From two clean checkouts of
-the same candidate commit, build unsigned release APKs with the pinned toolchain
-and build caches disabled. Compare their bytes. For a private signature check,
-verify the assembled input with `zipalign -c -P 16 4 unsigned.apk`. With Android
-SDK Build Tools 35 or later, sign a copy using `apksigner sign --alignment-preserved true`
-to keep the existing ZIP padding. See the [apksigcopier FAQ](https://github.com/obfusk/apksigcopier#faq).
-Repeat the alignment check on the signed APK and verify its signature and certificate.
-Use `apksigcopier copy` to transfer the signature to the second unsigned build,
-verify the copied signature, and require both signed APKs to match byte for byte.
-Keep the APKs and evidence private.
+Maintained application and tooling source is Rust. The Android manifest/resources
+and Fastlane metadata remain platform inputs; generated DEX carries JNI component
+entrypoints and the exact legacy saved-state wire ABI, not a JVM application.
+The pinned build inputs are:
 
-## Final release after candidate QA
+- Rust `nightly-2026-06-01`, including `rust-src` and the four prebuilt Android std
+  targets (`armv7-linux-androideabi`, `aarch64-linux-android`, `i686-linux-android`,
+  `x86_64-linux-android`). RISC-V builds std with unwind from the same source.
+- Android platform `android-37.0`, Build Tools `37.0.0`, NDK `29.0.14206865`.
+- A reviewed, committed root `Cargo.lock`. Its generation is still deferred during
+  the hold; do not weaken `--locked` to work around its absence.
+- The exact `native-ui` gitlink, offline bundle and JSON pin, with no local child
+  changes. The APK consumes only its resource inputs, never its Kotlin/Gradle code.
 
-The final developer-signed APK must pass the exact-tag signing and artifact gates
-below before upload.
-
-1. Finish version, changelog, documentation and source changes. Run
-   `python3 scripts/bootstrap-native-ui.py --check` after staging any UI gitlink
-   update, then commit all source changes. Verify bootstrap also succeeds in a
-   plain clone of the candidate before signing.
-2. Create the matching `v<versionName>` tag on that clean commit; never move a
-   published tag or replace an already published APK. Keep the application ID and
-   existing developer signing certificate unchanged.
-3. Build with the committed Gradle wrapper, JDK 21 and pinned Android toolchain.
-   Pass signing credentials through process-local Gradle-property environment
-   variables, not command-line arguments or tracked files. The Gradle signing
-   guard requires a clean HEAD exactly matching the version tag.
-4. Run unit tests and release lint, then verify the actual signed output:
-
-   ```sh
-   python3 scripts/test_verify_release.py
-   python3 scripts/verify_release.py v0.1.4 \
-     /path/to/reverb-0.1.4.apk \
-     --build-tools ../../.android/sdk/build-tools/37.0.0
-   ```
-
-   This checks the embedded Git revision, package/version, original certificate,
-   v2 signature, ZIP integrity, 16 KiB alignment, absence of dependency metadata,
-   absence of debug/network permissions, and concrete runtime error allocations in
-   the optimized DEX. It does not rewrite the APK.
-5. Make a separate clean checkout at the same tag, build an unsigned release with
-   build caches disabled, then use `apksigcopier copy` to transfer the verified
-   developer signature onto that independent build. Require byte-for-byte equality
-   with the release APK and verify its signature. Keep this evidence outside Git
-   so recording build results cannot change the tagged revision.
-6. Upload the APK and its SHA-256 alongside release notes using `--verify-tag`.
-   Prereleases also require `--prerelease --latest=false`. Re-download the
-   published assets and compare their bytes and checksums before reporting success.
-
-## Prerelease ordering and F-Droid
-
-`0.1.2-rc1` uses Android version code 3. Stable `0.1.2` uses code 4; every later
-public APK must use a higher code. Never reuse a published version code.
-The source-only `0.1.3-rc1` was withdrawn before APK publication; `0.1.3-rc2`
-advances the app version code to 6. `0.1.3-rc3` uses code 7; `0.1.3-rc4` uses code 8.
-
-Stable releases and release candidates are intended for F-Droid pickup as well as GitHub. Keep
-`versionCode` and `versionName` as literals in `android.defaultConfig`: the current
-F-Droid Gradle parser cannot resolve arbitrary variables. The signing guard reads
-that same Android configuration instead of maintaining a second version constant.
-
-Stable `0.1.3` uses code 10. The unpublished `0.1.3-rc5` used code 9.
-F-Droid uses app release tags only to discover released Reverb versions. The
-`0.1.4` recipe uses `submodules: true`, so Git checks out `native-ui` at the
-exact commit SHA recorded in the app's gitlink. A recursive fetch can also
-request earlier pins in the update range. Before the server fetch, audit that
-each referenced child commit remains reachable from the child remote's
-preserved `main` history.
-
-Run `python3 scripts/check_fdroid_submodule.py <last-fdroid-version> HEAD` from
-the candidate checkout. For 0.1.4, the current published F-Droid baseline is
-0.1.3-rc4 (version code 8). Use its Git tag for the first argument.
+After authorization, from the actual checkout root:
 
 ```sh
-python3 scripts/check_fdroid_submodule.py v0.1.3-rc4 HEAD
+cargo +nightly-2026-06-01 run --locked -p xtask -- bootstrap-ui
+cargo +nightly-2026-06-01 run --locked -p xtask -- bootstrap-ui --check
+cargo +nightly-2026-06-01 run --locked -p xtask -- apk \
+  --sdk "$ANDROID_SDK_ROOT" --out build/release/candidate-unsigned.apk
 ```
 
-After publishing the tag and APK, verify the current upstream
-`check_tags` and Gradle parser against the published tag and current central
-fdroiddata metadata, then require the `Binaries` URL to resolve to that exact APK.
-Check central `UpdateCheckMode` and `AutoUpdateMode` rather than assuming GitHub's
-prerelease label creates a separate F-Droid beta channel. Future prereleases must
-leave GitHub's latest stable release intact.
+Outputs must not already exist. APK assembly always builds all five baseline
+ABIs from locked Rust source; there are no partial-ABI or prebuilt-library release
+inputs. It uses an invocation-owned target directory and pinned compiler, remaps
+source paths and disables compiler wrappers. It keeps DEX compressed and native
+libraries stored and 16 KiB aligned. Source archives cannot borrow an enclosing
+repository's revision as APK provenance.
 
-Changes to this repository's `.fdroid.yml` alone do not update central fdroiddata.
-Local checker and independent rebuild success are preflight evidence, not proof
-that the F-Droid server has completed its later build and publication cycle.
+Keep an untagged candidate private. Independently rebuild the same candidate in
+two clean, differently located checkouts and compare the unsigned bytes. Complete
+all authorized unit, actual-artifact and device/visual/accessibility/recovery
+acceptance before release. Source inspection, generated DEX equality and ELF
+exports do not prove runtime error handling or UI behavior. Keep artifacts and
+verification evidence outside tracked source.
 
-## Optional private APK size experiment
-
-For a private candidate, run the pinned SDK `zipalign -z -P 16 4` after assembling
-an **unsigned** APK and before invoking the existing private signer. The pre-sign
-helper verifies the source revision embedded by AGP, input APK digest, and tool
-digest. It compares every decoded ZIP payload and the entry metadata, allowing
-DEFLATE compression hints and layout to change. Stored resources and native
-libraries remain stored, and the same tool checks 16 KiB native alignment and
-4-byte stored-entry alignment before the helper publishes a new file. The
-assembled input is preserved. The native tool may recompress every DEFLATE
-entry. There is no additional Python encoder dependency.
+After the hold is lifted and the lockfile is reviewed, run the tooling unit tests:
 
 ```sh
-python3 scripts/test_prepare_release_apk.py
-python3 scripts/prepare_release_apk.py ASSEMBLED_UNSIGNED.apk NEW_PRIVATE_UNSIGNED.apk \
-  --zipalign /path/to/pinned/build-tools/37.0.0/zipalign \
-  --source-revision FULL_BUILD_COMMIT \
-  --input-sha256 ASSEMBLED_APK_SHA256 \
-  --zipalign-sha256 ZIPALIGN_BINARY_SHA256 \
+cargo +nightly-2026-06-01 test --locked -p xtask
+```
+
+The ELF gate's constructed-byte regressions cover JNI names, all five ABI header
+layouts, page mappings, runtime program headers, callable alignment, hash lookup
+and symbol versions. They use no SDK, generated fixture files or subprocesses.
+This test source has not been compiled or run during the hold. Current component
+metadata has no same-class native overloads, so that branch is not exercised.
+These regressions do not replace real-APK, device or remaining legacy-test parity.
+
+## Final release after acceptance
+
+1. The version/tag owner finalizes the version, unique increasing Android code,
+   changelog, docs, resource pin and lockfile **before** the release commit. Keep
+   root Cargo version, manifest literal `android:versionName`/`android:versionCode`
+   and `xtask` version-code metadata consistent. Never build an APK and then tag a
+   later documentation commit. Never move an existing published tag or replace a
+   published APK.
+2. From a clean checkout at the exact matching `v<versionName>` tag, supply
+   `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and
+   `RELEASE_KEY_PASSWORD` only through the private process environment. Keep the
+   application ID and existing developer certificate unchanged. The commands are:
+
+   ```sh
+   cargo +nightly-2026-06-01 run --locked -p xtask -- apk \
+     --sdk "$ANDROID_SDK_ROOT" --sign --out build/release/reverb-signed.apk
+   cargo +nightly-2026-06-01 run --locked -p xtask -- verify-release \
+     --sdk "$ANDROID_SDK_ROOT" --apk build/release/reverb-signed.apk
+   ```
+
+   The source gate binds the clean tag and literal version metadata. Actual APK
+   verification checks VCS revision, package/version/SDK, known certificate and
+   v2/v3 signatures, ZIP structure/payloads, compressed DEX039 equality, all five
+   stored native libraries, ZIP/ELF alignment, SONAME/dependencies/JNI dynamic
+   exports, and absence of debug/network permissions or forbidden dependency
+   signing metadata. The gate must be source-complete before legacy deletion;
+   its real artifact execution is still deferred by the hold. It does not rewrite
+   the supplied APK. Keep JSON evidence in ignored or external files.
+3. Build an unsigned APK in a separate clean checkout of that exact tag. On the
+   tagged checkout, verify developer-signature replay onto those independent bytes:
+
+   ```sh
+   cargo +nightly-2026-06-01 run --locked -p xtask -- verify-reproducible \
+     --sdk "$ANDROID_SDK_ROOT" --apk build/release/reverb-signed.apk \
+     --unsigned /path/to/independent-unsigned.apk
+   ```
+
+   This copies v2/v3 signature-block data in private scratch, requires whole-file
+   byte equality and re-verifies the reconstructed artifact and certificate. It
+   does not modify either input. This follows the signature-copying contract
+   described by [F-Droid](https://f-droid.org/docs/Reproducible_Builds/).
+4. Publication remains with the existing owner. Upload only after tag verification;
+   mark release candidates as prereleases without replacing the latest stable
+   release. Publish the verified bytes under `v<versionName>` with asset name
+   `reverb-<versionName>.apk`, matching the unchanged `Binaries` URL. Verify that
+   resolved URL returns the exact bytes/checksum before reporting delivery.
+   No publication is authorized by this migration.
+
+## F-Droid: pending 0.1.4 Rust recipe and historical builds
+
+Published recipes through 0.1.3/code 10 retain their historical Gradle/Python
+commands unchanged. The pending local 0.1.4/code 11 row in [`.fdroid.yml`](../.fdroid.yml)
+now uses the Rust route. Read-only checks on 2026-12-10 found no public 0.1.4
+release or tag in [GitHub](https://github.com/SmallThingz/reverb/releases);
+[central F-Droid metadata](https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/app.smallthingz.reverb.yml)
+still named 0.1.3/code 10. The owner authorized retaining 0.1.4/code 11 on that
+unpublished evidence, not reusing a published version. If another publication is
+discovered, preserve it and return the next version/code decision to the owner.
+`CurrentVersion`, `CurrentVersionCode`, `Binaries`, signing keys and discovery
+settings are unchanged. No tag or release was created; the existing `commit:
+v0.1.4` locator is still pending the owner's final accepted release commit.
+
+The pending row selects a manual repository-root build, with no `gradle` or
+`subdir: app`. It installs `build-essential`/`rustup`, prepares platform
+`android-37.0` and Build Tools `37.0.0`, and uses NDK `29.0.14206865`. Its build
+phase installs the dated Rust pin, `rust-src` and four prebuilt Android targets,
+then runs locked `xtask bootstrap-ui --check` and unsigned `xtask apk`. All five
+ABIs are built from source; RISC-V std uses unwind. The declared output is
+`build/fdroid/reverb-unsigned.apk`; it never signs or imports prebuilt libraries.
+Cargo bootstrap compiles `xtask`, so it remains in `build`, not `prebuild`.
+`submodules: true` materializes the resource source before scanning. These field
+semantics follow the [metadata reference](https://f-droid.org/docs/Build_Metadata_Reference/).
+
+**Unresolved inputs; do not run or claim acceptance:**
+
+- Root `Cargo.lock` is absent during the hold. It must be generated, reviewed and
+  committed in the later authorized phase, before F-Droid scanning or locked
+  compilation; do not generate it in the recipe or weaken `--locked`.
+- The current child pin `c337da027e385bfa3d42523c822d0a35b3f414a0` is a full
+  Kotlin/Gradle reference tree, not a resource-only pin. F-Droid's
+  [scanner](https://gitlab.com/fdroid/fdroidserver/-/raw/master/fdroidserver/scanner.py)
+  removes Gradle wrappers and APKs regardless of the selected build method and
+  requires dependency lockfiles before `build`. Removing Gradle configuration
+  alone cannot protect the tracked wrappers: their removal dirties this child,
+  so the subsequent bootstrap check correctly refuses it.
+- No resource-only candidate was found in available local history or the 13
+  advertised public child branch/tag tips inspected on 2026-12-10. The resource
+  publisher must provide a real reachable child commit preserving the current
+  `src/main/res`, `applications/reverb/src/main/res` and
+  `applications/reverb/src/main/brand` contents and applicable license/notices,
+  without executable legacy sources or prebuilt code. Then the authorized owner
+  must coordinate its gitlink, a self-contained offline bundle advertising that
+  commit, and the JSON commit/actual bundle digest. No replacement pin or digest
+  has been invented or installed. Historical published pins must stay reachable.
+
+Do not bypass scanner or bootstrap checks, restore removed files after scanning,
+or add blanket exclusions. A new pin still needs actual scanner acceptance once
+execution is authorized; resource-only intent is not proof of acceptance.
+
+A future discovery migration can use literal manifest values explicitly:
+
+```yaml
+UpdateCheckMode: Tags
+UpdateCheckData: 'app/src/main/AndroidManifest.xml|android:versionCode="([0-9]+)"|.|android:versionName="([^"]+)"'
+```
+
+Do not add a stable-only tag filter: release candidates must remain discoverable.
+Before accepting the pending recipe, audit historical child-pin reachability:
+
+```sh
+cargo +nightly-2026-06-01 run --locked -p xtask -- check-fdroid-submodule PREVIOUS_FDROID_TAG HEAD
+```
+
+This audit contacts the child upstream in a disposable repository when invoked;
+it is not the offline bootstrap. Only read-only public HTTP metadata was consulted
+for this migration; no Git fetch, remote mutation or publication was performed.
+Actual central tag discovery, scanning, build and independent signature replay
+remain required later. Local metadata edits or source review do not demonstrate
+central F-Droid build/publication success.
+
+## Optional private unsigned APK repacking
+
+The Rust helper retains the existing opt-in preparation workflow; no tag is needed
+for a private candidate. It pins the reviewed input digest and embedded source
+revision, invokes the pinned SDK zipalign, preserves decoded payloads/metadata
+except allowed DEFLATE hints/layout and publishes a new private output without
+clobbering an existing path. Native libraries/resources stay stored and aligned.
+
+```sh
+cargo +nightly-2026-06-01 run --locked -p xtask -- prepare-release \
+  --sdk "$ANDROID_SDK_ROOT" --apk ASSEMBLED_UNSIGNED.apk \
+  --out NEW_PRIVATE_UNSIGNED.apk --source-revision FULL_BUILD_COMMIT \
+  --input-sha256 ASSEMBLED_APK_SHA256 --zipalign-sha256 ZIPALIGN_BINARY_SHA256 \
   --expected-output-sha256 REVIEWED_PRIVATE_UNSIGNED_SHA256
 ```
 
-The expected-output argument is optional for the first measurement. Record the
-first candidate digest and require it on an independent replay with the same
-assembled input, tool binary and options. After preparation, retain the existing
-private signing and artifact checks. Compare final signed size and performance
-separately.
-
-This step is opt-in and sits outside Gradle assemble. Keep the default release
-and F-Droid paths as documented above. Public adoption requires a reviewed,
-source-controlled recipe that independently applies the identical transformation
-with the pinned tool before signature copying, and reproduces the final signed
-APK byte for byte. The existing version/tag, clean-source and signer checks
-still apply. Published signatures and APKs are outside this experiment.
+The expected output digest is optional for the first measurement. Retain it for
+independent replay. Public adoption requires the identical reviewed transform in
+the unsigned build recipe plus complete signature-replay equality. This optional
+step does not silently alter the default APK or pending F-Droid route.
