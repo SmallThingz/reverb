@@ -39,16 +39,33 @@ Forked from `Echo`, now reworked and shipped as `Reverb`.
 
 ## 🛠️ Build
 
+On Linux, set `JAVA_HOME` to JetBrains JDK 21 and point `ANDROID_HOME` (or
+`sdk.dir` in `local.properties`) at the Android SDK. From the root of a clean
+`native` checkout, run the commands below with Python 3, `sdkmanager`, and
+`rustup` on `PATH`. The bootstrap restores the pinned Kotlin UI from the
+committed `native-ui` bundle. Fetching `native-components` requires Git read
+access to the private `SmallThingz/native-ui-components` repository.
+
 ```bash
 python3 scripts/bootstrap-native-ui.py
+git submodule update --init --recursive -- native-components
+sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1'
+rustup toolchain install nightly-2025-11-01 --profile minimal --component rust-src
+rustup target add --toolchain nightly-2025-11-01 \
+  armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android
+
 ./gradlew :app:assembleDebug
 ./gradlew :app:assembleRelease
 ```
 
-The native UI library is a separate Git repository pinned as `native-ui`, with
-`https://github.com/SmallThingz/kotlin-ui.git` as its upstream locator.
-The bootstrap command verifies and restores it from the committed offline bundle;
-it does not fetch from a network or overwrite local library changes. Use the same
-step after a plain clone, in a fresh CI checkout or in a source archive. Standard
-Git submodule commands use the upstream network locator; the bootstrap remains
-the offline alternative. See [Native UI](docs/native-ui.md).
+The Gradle 9.7.1 wrapper and Android Gradle Plugin 9.4.0 build `armeabi-v7a`,
+`arm64-v8a`, `x86`, and `x86_64` for API 28, plus `riscv64` for API 35.
+For `riscv64-linux-android`, CMake builds the Rust standard library from
+`rust-src`. A first build needs network access or populated caches for the
+toolchain, Gradle dependencies, and Cargo crates. Release APKs are unsigned
+unless signing is configured.
+
+Through JNI, Rust measures the Cancel and Delete buttons in the Quick Settings
+tile deletion sheet and computes the range-export playhead line and whether
+it needs another frame. Android Views draw the controls, and Kotlin handles
+tile deletion. See [Native UI](docs/native-ui.md).

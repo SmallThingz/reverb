@@ -27,6 +27,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.smallthingz.reverb.nativeui.*
 import smallthingz.ui.graphics.NoiseDrawable
+import smallthingz.ui.graphics.installNoiseBitmapWriter
 import smallthingz.ui.reverb.ReverbDesign
 import java.util.UUID
 import kotlinx.coroutines.Job
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installNoiseBitmapWriter(::writeReverbGrain)
         ReverbNoiseTexture.prepare() // UI-only warmup; never waits or extends the platform splash.
         requestedOrientation = if (resources.configuration.smallestScreenWidthDp >= 600)
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

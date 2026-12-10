@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import org.junit.Assert.*
+import org.smallthingz.ui.NativeInspection
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -29,9 +30,11 @@ import org.robolectric.shadows.ShadowViewRootImpl
 import org.robolectric.util.ReflectionHelpers
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeColorScheme
+import smallthingz.ui.components.NativeMergedActionLayout
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.input.phase.NativePointerLayerShape
 import smallthingz.ui.reverb.ReverbEnvironment
+import smallthingz.ui.reverb.ReverbTileDeleteSheetContent
 import smallthingz.ui.scroll.NativeVerticalPhaseBinding
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.font.createFontFamilyResolver
@@ -101,6 +104,12 @@ class NativeSettingsTileDeleteScrollTest {
                 assertTrue(shape.containsPointerLayer(surface.left + surface.width / 2f, surface.top + surface.height / 2f))
                 assertFalse(shape.containsPointerLayer(350f, actions.height + 1f))
             }
+            assertFooterEquivalence(actions, environment)
+            val normalFont = ReverbEnvironment(Density(1.5f, 1f), environment.sharedFontResolver, environment.palette)
+            content.bind(normalFont)
+            assertFooterEquivalence(actions, normalFont)
+            content.bind(environment)
+            assertFrameOwnership(actions, caller)
             assertSame(target, editor.deleting) // Geometry never accepts the destructive operation.
         } finally {
             caller.close()
@@ -266,6 +275,80 @@ class NativeSettingsTileDeleteScrollTest {
             owner.close()
             parked.cancel()
             controller.pause().stop().destroy()
+        }
+    }
+
+    /** Compare the production JNI path to the original controls using the same Android font shaping. */
+    private fun assertFooterEquivalence(actual: TileDeleteInspectionFooter, environment: ReverbEnvironment) {
+        val context = actual.context
+        val unbounded = View.MeasureSpec.UNSPECIFIED
+        fun atMost(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.AT_MOST)
+        val constraints = listOf(exact(700) to unbounded, exact(120) to unbounded,
+            exact(190) to atMost(64), atMost(200) to exact(160), unbounded to unbounded)
+        fun measure(layout: NativeMergedActionLayout, width: Int, height: Int): Pair<Int, List<Rect>> {
+            layout.measure(width, height)
+            layout.layout(0, 0, layout.measuredWidth, layout.measuredHeight)
+            val buttons = descendants(layout).filterIsInstance<NativeMaterialButtonView>()
+            val children = listOf(layout.actionSurface) + buttons
+            val bounds = children.map { child ->
+                Rect(0, 0, child.width, child.height).also { layout.offsetDescendantRectToMyCoords(child, it) }
+            }
+            return layout.paddingBottom to (listOf(Rect(0, 0, layout.width, layout.height)) + bounds)
+        }
+        val unexpected = { error("Geometry invoked a footer action") }
+        ReverbTileDeleteSheetContent(context, environment, { actual.rootView },
+            context.getString(R.string.tiles_ui_delete_confirmation), context.getString(R.string.cancel),
+            context.getString(R.string.delete_recording), unexpected, unexpected).use { reference ->
+            reference.bind(environment, true, true)
+            for (direction in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) {
+                actual.layoutDirection = direction
+                reference.actions.layoutDirection = direction
+                for ((width, height) in constraints) {
+                    assertEquals("direction=$direction width=$width height=$height",
+                        measure(reference.actions, width, height), measure(actual, width, height))
+                }
+            }
+        }
+    }
+
+    private fun assertFrameOwnership(footer: TileDeleteInspectionFooter, sheet: NativeSettingsTileDeleteSheet) {
+        val scene = field(footer, "scene") as NativeInspection
+        val published = field(footer, "result") as IntArray
+        val buttons = descendants(footer).filterIsInstance<NativeMaterialButtonView>()
+        fun layoutAt(width: Int) {
+            footer.forceLayout()
+            footer.measure(exact(width), View.MeasureSpec.UNSPECIFIED)
+            footer.layout(0, 0, footer.measuredWidth, footer.measuredHeight)
+        }
+        fun bounds() = buttons.map { Rect(it.left, it.top, it.right, it.bottom) }
+
+        layoutAt(700)
+        val wide = bounds()
+        assertEquals(0, published[2])
+        assertEquals(wide.first().top, wide.last().top)
+        scene.acquire().use { first ->
+            scene.acquire().use {
+                layoutAt(90)
+                assertEquals("Both leases outstanding: keep the committed row", wide, bounds())
+            }
+            // One lease is now free. The footer can acquire, stage and publish a stacked frame.
+            layoutAt(90)
+            assertEquals("The JNI adapter published a stacked frame", 1, published[2])
+            assertEquals(published[0], footer.measuredHeight)
+            buttons.forEachIndexed { index, button ->
+                val offset = 3 + 4 * index
+                val rect = Rect(0, 0, button.width, button.height)
+                footer.offsetDescendantRectToMyCoords(button, rect)
+                assertEquals(listOf(rect.left, rect.top, rect.width(), rect.height()),
+                    published.slice(offset until offset + 4))
+            }
+            assertTrue("Native layout placed Delete below Cancel", buttons.last().top >= buttons.first().bottom)
+            scene.acquire().use {
+                layoutAt(700)
+                sheet.close()
+                assertTrue(scene.isClosed)
+                assertFalse("Retiring the real window invalidates its frames", first.current())
+            }
         }
     }
 
