@@ -36,10 +36,17 @@ internal object CapturePolicy {
     const val DRAIN = 1
     external fun ingress(destroying: Boolean, listening: Boolean, authority: Boolean, enabled: Boolean, blocked: Boolean): Int
     external fun adoptReader(requested: Long, current: Long, listening: Boolean, running: Boolean): Int
-    external fun nextRestart(attempts: Int, sameContinuity: Boolean): Int
+    const val RESTART_WORDS = 5
+    const val RESTART_ATTEMPTS = 0
+    const val RESTART_AT = 1
+    const val RETIRE = 0
     const val DETACH = 1
-    const val RETIRE = 2
-    external fun restartPublication(bound: Boolean, sameInput: Boolean, previous: Long, current: Long, ingress: Int): Int
+    const val BOUND = 2
+    external fun reserveRestart(state: LongArray, continuity: Long, observedAt: Long): Int
+    external fun publishRestart(state: LongArray, sameInput: Boolean, installed: Boolean,
+        inputContinuity: Long, release: Long, continuity: Long, ingress: Int): Int
+    external fun consumeRestart(state: LongArray, sameInput: Boolean, bytes: Int,
+        epoch: Long, packet: Long, interrupted: Long): Boolean
     external fun needsStopEvidence(live: Boolean, packets: Int, blocked: Boolean, gate: Boolean,
         epoch: Long, interrupted: Long): Boolean
     enum class InputEffect {
@@ -49,8 +56,6 @@ internal object CapturePolicy {
     const val STARTED = 1
     const val INVALID_INPUT = 2
     external fun launchInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
-    external fun replacementConsumed(bytes: Int, sameInput: Boolean, epoch: Long, release: Long,
-        continuity: Long, packet: Long, interrupted: Long): Boolean
     external fun drainCurrent(continuity: Long, currentContinuity: Long, command: Long, currentCommand: Long,
         release: Long, currentRelease: Long, owned: Boolean, listening: Boolean, enabled: Boolean): Boolean
     external fun drainOverflow(authority: Boolean, owned: Boolean, epoch: Long, interrupted: Long,
@@ -80,6 +85,25 @@ internal object CapturePolicy {
     const val START = 1
     const val STOP = 2
     const val HANDOFF = 3
+    const val START_SESSION = 5
+    const val STOP_SESSION = 6
+    const val QUEUE_DRAIN = 1
+    const val OWN_DRAIN = 2
+    const val DURABLE = 3
+    const val ACTIVATE = 4
+    const val CLEAR_FAILURE = 5
+    const val DISCONTINUE = 6
+    const val VERSION_COMMAND = 7
+    const val READ_COMMAND = 8
+    const val ACCEPT_CONTROL = 9
+    const val INGRESS = 10
+    inline fun publishSession(receipt: Int, apply: (Int) -> Unit) {
+        var plan = receipt
+        while (plan > 0) {
+            apply(plan and 15)
+            plan = plan ushr 4
+        }
+    }
     const val WRITE_SLOT = 1
     const val WRITE_ENABLED = 2
     const val WRITE_BOTH = 3

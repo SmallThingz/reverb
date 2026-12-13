@@ -45,6 +45,43 @@ class RecorderTransactionTest {
                 assertEquals(case, !fails && (!destination || valid), result > 0)
                 assertEquals(case, fails && !restored, result < 0)
                 assertEquals(case, stop && !failedCommit && !reserved && !restored, result == CapturePolicy.RESERVATION_LOST)
+                if (!destination) {
+                    val actions = mutableListOf<Int>()
+                    val plan = CapturePolicy.commitIntent(
+                        if (start) CapturePolicy.START_SESSION else CapturePolicy.STOP_SESSION,
+                        valid, previous, stored, active,
+                    ) { action ->
+                        actions.add(action)
+                        when (action) {
+                            CapturePolicy.ROLLBACK -> restored
+                            CapturePolicy.RESERVE_STOP -> reserved
+                            else -> committed
+                        }
+                    }
+                    assertEquals(case, expected, actions)
+                    if (fails) assertEquals(case, result, plan)
+                    val publication = mutableListOf<Int>()
+                    CapturePolicy.publishSession(plan) { publication.add(it) }
+                    val ordered = buildList {
+                        if (fails) return@buildList
+                        if (start) {
+                            if (changesIntent) add(CapturePolicy.DURABLE)
+                            add(CapturePolicy.ACTIVATE)
+                            add(CapturePolicy.CLEAR_FAILURE)
+                            add(if (changesIntent || !active) CapturePolicy.VERSION_COMMAND else CapturePolicy.READ_COMMAND)
+                        } else {
+                            add(CapturePolicy.OWN_DRAIN)
+                            add(CapturePolicy.DURABLE)
+                            if (!valid) add(CapturePolicy.CLEAR_FAILURE)
+                            add(CapturePolicy.DISCONTINUE)
+                            if (previous) add(CapturePolicy.VERSION_COMMAND)
+                        }
+                        add(CapturePolicy.ACCEPT_CONTROL)
+                        add(CapturePolicy.INGRESS)
+                        if (stop) add(CapturePolicy.QUEUE_DRAIN)
+                    }
+                    assertEquals(case, ordered, publication)
+                }
                 if (result > 0) {
                     val change = if (destination) !active || (!stored && kind == CapturePolicy.SELECT) else stop || changesIntent
                     assertEquals(case, change, result and CapturePolicy.PUBLISH != 0)
@@ -62,7 +99,7 @@ class RecorderTransactionTest {
         val failure = IllegalStateException("platform")
         var effects = 0
         assertSame(failure, assertThrows(IllegalStateException::class.java) {
-            CapturePolicy.commitIntent(CapturePolicy.STOP, true, true, true, true) {
+            CapturePolicy.commitIntent(CapturePolicy.STOP_SESSION, true, true, true, true) {
                 effects++
                 throw failure
             }

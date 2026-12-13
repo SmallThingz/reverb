@@ -41,36 +41,126 @@ pub extern "system" fn adopt_reader(
     }
 }
 
-// Three consecutive DEAD_OBJECT replacements. Installation, zero-length reads and
-// old drained PCM do not count as progress. Return zero to take the fatal path.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_nextRestart"]
-pub extern "system" fn next_restart(_: Env, _: Object, attempts: i32, same_continuity: u8) -> i32 {
-    if same_continuity == 0 {
-        1
-    } else if (0..3).contains(&attempts) {
-        attempts + 1
-    } else {
-        0
-    }
+// A reservation follows a continuous outage across input and destination changes.
+// No timestamp, release, or continuity value is reserved as a sentinel.
+#[repr(C)]
+#[derive(Default)]
+struct Restart {
+    attempts: i64,
+    observed_at: i64,
+    continuity: i64,
+    release: i64,
+    bound: i64,
 }
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_replacementConsumed"]
-pub extern "system" fn replacement_consumed(
-    _: Env,
+const _: () = assert!(core::mem::size_of::<Restart>() == 5 * core::mem::size_of::<i64>());
+
+// The service intent lock serializes the five VM-owned words with the exact
+// queued Input reference. No pins, native allocations or retained JNI handles.
+unsafe fn restart(env: Env, state: Object, apply: impl FnOnce(&mut Restart) -> i32) -> i32 {
+    let jni = &**env;
+    if state.is_null() || (jni.get_array_length)(env, state) != 5 {
+        return 0;
+    }
+    let mut r = Restart::default();
+    (jni.get_long_region)(env, state, 0, 5, core::ptr::addr_of_mut!(r).cast());
+    if (jni.exception_check)(env) != 0
+        || !(0..=3).contains(&r.attempts)
+        || !(0..=1).contains(&r.bound)
+    {
+        return 0;
+    }
+    let result = apply(&mut r);
+    (jni.set_long_region)(env, state, 0, 5, core::ptr::addr_of!(r).cast());
+    result
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_reserveRestart"]
+pub unsafe extern "system" fn reserve_restart(
+    env: Env,
     _: Object,
-    bytes: i32,
+    state: Object,
+    continuity: i64,
+    observed_at: i64,
+) -> i32 {
+    restart(env, state, |r| {
+        if r.attempts == 0 || r.continuity != continuity {
+            *r = Restart {
+                continuity,
+                observed_at,
+                ..Restart::default()
+            };
+        }
+        if r.attempts == 3 {
+            return 0; // DEAD_OBJECT without progress after the third replacement.
+        }
+        r.attempts += 1;
+        r.attempts as i32
+    })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_publishRestart"]
+pub unsafe extern "system" fn publish_restart(
+    env: Env,
+    _: Object,
+    state: Object,
     same_input: u8,
-    input_epoch: i64,
+    installed: u8,
+    input_continuity: i64,
     release: i64,
     continuity: i64,
+    ingress: i32,
+) -> i32 {
+    restart(env, state, |r| {
+        if r.attempts == 0 {
+            return 0;
+        }
+        // Stop/forced release revoke future reads, not accepted PCM. Bind only
+        // on a successful queue install, and preserve proof until actual detach.
+        let attached = same_input != 0 && r.bound != 0 && r.release == release;
+        if r.continuity == input_continuity && (installed != 0 || attached) {
+            r.bound = 1;
+            r.release = release;
+            2 // BOUND
+        } else if r.continuity == continuity && ingress == 2 {
+            r.bound = 0;
+            1 // DETACH; a continuous reconfiguration retains its outage.
+        } else {
+            *r = Restart::default();
+            0 // RETIRE
+        }
+    })
+}
+
+// Called after successful consumption, not at read return, and only during
+// recovery. Neither startup, old drained PCM nor a poisoned epoch is progress.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_consumeRestart"]
+pub unsafe extern "system" fn consume_restart(
+    env: Env,
+    _: Object,
+    state: Object,
+    same_input: u8,
+    bytes: i32,
+    epoch: i64,
     packet: i64,
     interrupted: i64,
 ) -> u8 {
-    (bytes > 0
-        && same_input != 0
-        && input_epoch == release
-        && continuity == packet
-        && packet > interrupted) as u8
+    restart(env, state, |r| {
+        if r.attempts != 0
+            && r.bound != 0
+            && same_input != 0
+            && bytes > 0
+            && r.release == epoch
+            && r.continuity == packet
+            && packet > interrupted
+        {
+            r.attempts = 0;
+            r.bound = 0;
+            1 // Return the original observation time in word 1 exactly once.
+        } else {
+            0
+        }
+    }) as u8
 }
 
 // Handoff changes durable intent and therefore needs exact ownership. Overflow
@@ -450,6 +540,59 @@ fn transact(
     Some(result)
 }
 
+// Post-commit effects in execution order, least-significant nibble first.
+// No additional JNI calls or live native state during Android publication.
+// Only the repaired, previously-enabled Stop can use all eight slots; its
+// last effect is QUEUE_DRAIN (1), keeping every accepted plan positive.
+fn listening_publication(start: bool, receipt: i32) -> i32 {
+    if receipt <= 0 {
+        return receipt;
+    }
+    const QUEUE_DRAIN: i32 = 1;
+    const OWN_DRAIN: i32 = 2;
+    const DURABLE: i32 = 3;
+    const ACTIVATE: i32 = 4;
+    const CLEAR_FAILURE: i32 = 5;
+    const DISCONTINUE: i32 = 6;
+    const VERSION_COMMAND: i32 = 7;
+    const READ_COMMAND: i32 = 8;
+    const ACCEPT_CONTROL: i32 = 9;
+    const INGRESS: i32 = 10;
+
+    let mut plan = 0;
+    let mut offset = 0;
+    let mut push = |effect: i32| {
+        plan |= effect << offset;
+        offset += 4;
+    };
+    if !start {
+        push(OWN_DRAIN);
+    }
+    if receipt & PUBLISH != 0 {
+        push(DURABLE);
+    }
+    if start {
+        push(ACTIVATE);
+    }
+    if start || receipt & REPAIR != 0 {
+        push(CLEAR_FAILURE);
+    }
+    if !start {
+        push(DISCONTINUE);
+    }
+    if receipt & VERSION != 0 {
+        push(VERSION_COMMAND);
+    } else if start {
+        push(READ_COMMAND);
+    } // An idempotent Stop keeps the generation sampled before reservation.
+    push(ACCEPT_CONTROL);
+    push(INGRESS);
+    if !start {
+        push(QUEUE_DRAIN);
+    }
+    plan
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_commitIntent"]
 pub unsafe extern "system" fn commit_intent(
     env: Env,
@@ -464,40 +607,22 @@ pub unsafe extern "system" fn commit_intent(
     let Some(effect) = predicate(env, callback) else {
         return 0;
     };
-    transact(
-        kind,
+    // A legacy library rejects the new modes before writing preferences.
+    let command = match kind {
+        5 => START,
+        6 => STOP,
+        _ => kind,
+    };
+    let result = transact(
+        command,
         valid != 0,
         previous != 0,
         stored != 0,
         active != 0,
         effect,
     )
-    .unwrap_or(0)
-}
-
-// An exact, attached input may still prove progress through its completed PCM
-// even when an intervening Stop has revoked authority for future reads.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_restartPublication"]
-pub extern "system" fn restart_publication(
-    _: Env,
-    _: Object,
-    bound: u8,
-    same_input: u8,
-    previous: i64,
-    current: i64,
-    ingress: i32,
-) -> i32 {
-    if bound != 0 && same_input != 0 {
-        0
-    }
-    // Keep the exact proof.
-    else if previous == current && ingress == 2 {
-        1
-    }
-    // Detach, retain original outage.
-    else {
-        2
-    } // Retire an unrelated or terminal chain.
+    .unwrap_or(0);
+    if kind == command { result } else { listening_publication(command == START, result) }
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_needsStopEvidence"]

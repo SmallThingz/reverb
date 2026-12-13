@@ -64,13 +64,40 @@ class RecorderLaunchTest {
         val old = Long.MIN_VALUE
         val newer = old + (1L shl 32)
         for (mode in 0..2) for (continuity in listOf(old, newer)) {
-            assertEquals(0, CapturePolicy.restartPublication(true, true, old, continuity, mode))
+            val state = LongArray(CapturePolicy.RESTART_WORDS)
+            assertEquals(1, CapturePolicy.reserveRestart(state, old, 70))
             val expected = if (mode == CapturePolicy.LIVE && continuity == old) CapturePolicy.DETACH else CapturePolicy.RETIRE
-            assertEquals(expected, CapturePolicy.restartPublication(true, false, old, continuity, mode))
-            assertEquals(expected, CapturePolicy.restartPublication(false, false, old, continuity, mode))
+            val unbound = state.clone()
+            assertEquals(expected, CapturePolicy.publishRestart(unbound, false, false, old, 0, continuity, mode))
+            assertEquals(CapturePolicy.BOUND, CapturePolicy.publishRestart(state, false, true, old, 0, old, CapturePolicy.LIVE))
+            // An exact queue remains proof after Stop/forced release, but a new queue
+            // or a mismatched release cannot inherit that authority.
+            assertEquals(CapturePolicy.BOUND, CapturePolicy.publishRestart(state, true, false, old, 0, continuity, mode))
+            assertEquals(expected, CapturePolicy.publishRestart(state.clone(), true, false, old, newer, continuity, mode))
+            assertEquals(expected, CapturePolicy.publishRestart(state, false, false, old, 0, continuity, mode))
+            assertEquals(if (expected == CapturePolicy.DETACH) 2 else 1, CapturePolicy.reserveRestart(state, old, 80))
         }
-        assertEquals(1, CapturePolicy.nextRestart(3, false))
-        assertEquals(0, CapturePolicy.nextRestart(3, true))
+    }
+
+    @Test fun restartReservationSurvivesContinuousReplacementUntilTheFourthFailure() {
+        val state = LongArray(CapturePolicy.RESTART_WORDS)
+        val start = Long.MIN_VALUE
+        val epoch = 1L shl 32
+        for (attempt in 1..3) {
+            assertEquals(attempt, CapturePolicy.reserveRestart(state, epoch, if (attempt == 1) start else 0))
+            assertEquals(CapturePolicy.DETACH, CapturePolicy.publishRestart(state, false, false, 0, 0, epoch, CapturePolicy.LIVE))
+            assertFalse(CapturePolicy.consumeRestart(state, true, 2, attempt.toLong(), epoch, 0))
+            assertEquals(CapturePolicy.BOUND, CapturePolicy.publishRestart(state, false, true,
+                epoch, attempt.toLong(), epoch, CapturePolicy.LIVE))
+            assertFalse(CapturePolicy.consumeRestart(state, true, 0, attempt.toLong(), epoch, 0))
+            assertEquals(start, state[CapturePolicy.RESTART_AT])
+        }
+        assertEquals(0, CapturePolicy.reserveRestart(state, epoch, Long.MAX_VALUE))
+        assertEquals(3L, state[CapturePolicy.RESTART_ATTEMPTS])
+        assertEquals(start, state[CapturePolicy.RESTART_AT])
+        assertEquals(1, CapturePolicy.reserveRestart(state, 0, Long.MAX_VALUE))
+        assertEquals(Long.MAX_VALUE, state[CapturePolicy.RESTART_AT])
+        assertFalse(CapturePolicy.consumeRestart(state, true, 2, 3, 0, -1))
     }
 
     @Test fun stopEvidenceCoversNativeReadUnpoisonedBacklogAndGateTail() {

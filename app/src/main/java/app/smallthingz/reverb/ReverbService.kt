@@ -336,13 +336,10 @@ open class ReverbService : Service() {
         var releaseGeneration: Long,
     )
 
-    private class CaptureRestartChain(val continuityGeneration: Long, val observedAtMillis: Long) {
-        var attempts = 1
-        var input: CaptureIoCoordinator.Input? = null
-    }
-    // Guarded by listeningIntentLock. Installation is not progress; only consumed replacement
-    // PCM ends this chain. Continuous configuration restarts retain its original outage time.
-    @Volatile private var captureRestartChain: CaptureRestartChain? = null
+    // Only the no-outage fast return reads outside listeningIntentLock. Rust owns the
+    // lazy reservation; the paired JVM identity authenticates the exact queued input.
+    @Volatile private var captureRestart: LongArray? = null
+    private var restartInput: CaptureIoCoordinator.Input? = null
 
     // Only a positive, already-admitted read can carry drain authority into generic teardown.
     private class AcceptedCaptureReadOwner(
@@ -1273,16 +1270,16 @@ open class ReverbService : Service() {
             val previousStoredSlot = durableCaptureBufferSlot
             val previousPreferences = snapshotCaptureIntentPreferences(prefs)
             val requestedSlot = requestedBufferSlot ?: persistedCaptureBufferSlot() ?: activeBufferSlot
-            var stopGeneration = 0L
+            var acceptedGeneration = 0L
             val result = CapturePolicy.commitIntent(
-                if (enabled) CapturePolicy.START else CapturePolicy.STOP, authorityWasValid, previousEnabled,
+                if (enabled) CapturePolicy.START_SESSION else CapturePolicy.STOP_SESSION, authorityWasValid, previousEnabled,
                 previousStoredSlot == requestedSlot, activeBufferSlot == requestedSlot,
             ) { effect ->
                 when (effect) {
                     CapturePolicy.ROLLBACK ->
                         restoreCaptureIntentAfterFailedMutation(prefs, previousPreferences, authorityWasValid)
                     CapturePolicy.RESERVE_STOP -> {
-                        stopGeneration = listeningCommandGeneration.get()
+                        acceptedGeneration = listeningCommandGeneration.get()
                         try {
                             reserveKnownCaptureStopForDrain()
                             true
@@ -1305,54 +1302,52 @@ open class ReverbService : Service() {
                     else -> error("Invalid recorder intent effect")
                 }
             }
-            val acceptedGeneration = when {
-                result < 0 -> {
+            if (result <= 0) {
+                if (result < 0) {
                     intentRollbackFailure = if (result == CapturePolicy.RESERVATION_LOST) {
                         IOException("Unable to restore recorder intent after rejected Stop reservation")
                     } else {
                         Log.e(TAG, "Unable to durably restore recorder intent after failed command")
                         IOException("Unable to restore recorder intent after failed command persistence")
                     }
-                    null
                 }
-                result == 0 -> null
-                enabled -> {
-                    if (result and CapturePolicy.PUBLISH != 0) {
+                publishCaptureIngress()
+                return@synchronized null
+            }
+            // Dispatch under the original intent transaction. Drain ownership
+            // precedes disabled visibility; a newer Start cannot overtake enqueue.
+            CapturePolicy.publishSession(result) { effect ->
+                when (effect) {
+                    CapturePolicy.OWN_DRAIN -> {
+                        if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
+                        finishCapturePolicyAtKnownStop()
+                    }
+                    CapturePolicy.DURABLE -> {
                         durableCaptureIntentAuthorityValid = true
-                        durableListeningIntentEnabled = true
+                        durableListeningIntentEnabled = enabled
                         durableCaptureBufferSlot = requestedSlot
                     }
-                    activeBufferSlot = requestedSlot
-                    foregroundStartBlocked = false
-                    foregroundServiceTimedOut = false
-                    persistenceFailureBlocked = false
-                    if (result and CapturePolicy.VERSION != 0) listeningCommandGeneration.incrementAndGet()
-                    else listeningCommandGeneration.get()
-                }
-                else -> {
-                    // The accepted drain must own lifetime before Main sees disabled intent.
-                    if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
-                    finishCapturePolicyAtKnownStop()
-                    durableCaptureIntentAuthorityValid = true
-                    durableListeningIntentEnabled = false
-                    durableCaptureBufferSlot = requestedSlot
-                    if (result and CapturePolicy.REPAIR != 0) persistenceFailureBlocked = false
-                    captureContinuityGeneration.incrementAndGet()
-                    if (result and CapturePolicy.VERSION != 0) listeningCommandGeneration.incrementAndGet()
-                    else stopGeneration
+                    CapturePolicy.ACTIVATE -> {
+                        activeBufferSlot = requestedSlot
+                        foregroundStartBlocked = false
+                        foregroundServiceTimedOut = false
+                    }
+                    CapturePolicy.CLEAR_FAILURE -> persistenceFailureBlocked = false
+                    CapturePolicy.DISCONTINUE -> captureContinuityGeneration.incrementAndGet()
+                    CapturePolicy.VERSION_COMMAND -> acceptedGeneration = listeningCommandGeneration.incrementAndGet()
+                    CapturePolicy.READ_COMMAND -> acceptedGeneration = listeningCommandGeneration.get()
+                    CapturePolicy.ACCEPT_CONTROL -> {
+                        if (enabled) BootResumeNotification.dismissAutomaticStatus(this)
+                        else BootResumeNotification.dismiss(this)
+                        foregroundAdmissionGeneration.incrementAndGet()
+                        foregroundCaptureRetryGate.resetForExplicitIntent()
+                        captureControlFence.recordAcceptedControl(expectedControl)
+                    }
+                    CapturePolicy.INGRESS -> publishCaptureIngress()
+                    CapturePolicy.QUEUE_DRAIN -> innerStopListening()
+                    else -> error("Invalid recorder publication effect")
                 }
             }
-            if (acceptedGeneration != null) {
-                if (enabled) BootResumeNotification.dismissAutomaticStatus(this)
-                else BootResumeNotification.dismiss(this)
-                foregroundAdmissionGeneration.incrementAndGet()
-                foregroundCaptureRetryGate.resetForExplicitIntent()
-                captureControlFence.recordAcceptedControl(expectedControl)
-            }
-            publishCaptureIngress()
-            // Queue under the intent transaction: a newer Start cannot arm input before
-            // this accepted Stop has an explicit drain or terminal cleanup owner.
-            if (acceptedGeneration != null && !enabled) innerStopListening()
             acceptedGeneration
         }
         if (generation == null) {
@@ -3870,15 +3865,15 @@ open class ReverbService : Service() {
     // identity without acquiring a monitor; only admitted PCM can confer drain authority.
     @Volatile private var captureIngress: CaptureIngressSnapshot? = null
 
-    private fun publishCaptureIngress() = synchronized(listeningIntentLock) {
-        captureRestartChain?.let { chain ->
-            // Stop/forced native release revoke future reads, not already-completed PCM.
-            // Keep its exact queued-input proof until consumption or terminal detach.
-            when (CapturePolicy.restartPublication(chain.input != null,
-                chain.input != null && captureIo.currentInput() === chain.input,
-                chain.continuityGeneration, captureContinuityGeneration.get(), recorderIngress())) {
-                CapturePolicy.DETACH -> chain.input = null
-                CapturePolicy.RETIRE -> captureRestartChain = null
+    private fun publishCaptureIngress(installed: CaptureIoCoordinator.Input? = null) = synchronized(listeningIntentLock) {
+        captureRestart?.let { reservation ->
+            val queued = captureIo.currentInput()
+            when (CapturePolicy.publishRestart(reservation, queued != null && queued === restartInput,
+                installed != null && queued === installed, queued?.continuityGeneration ?: 0L, queued?.releaseGeneration ?: 0L,
+                captureContinuityGeneration.get(), recorderIngress())) {
+                CapturePolicy.BOUND -> restartInput = queued
+                CapturePolicy.DETACH -> restartInput = null
+                CapturePolicy.RETIRE -> { restartInput = null; captureRestart = null }
             }
         }
         val policy = capturePolicyOwner
@@ -3989,7 +3984,7 @@ open class ReverbService : Service() {
         val release = audioRecordReleaseGeneration.get()
         val continuity = captureContinuityGeneration.get()
         val cadence = CaptureCadence(storage.budget.frameBytes, storage.budget.maxReadBytes)
-        try { captureIo.install(record, release, continuity, storage,
+        val installed = try { captureIo.install(record, release, continuity, storage,
             admit = { ring -> synchronized(captureIngressLock) {
                 val accepted = captureIngress
                 if (accepted == null || !accepted.mayStart || accepted.owner.input !== record ||
@@ -4014,10 +4009,7 @@ open class ReverbService : Service() {
                 listeningCommandGeneration.get())
             return false
         }
-        synchronized(listeningIntentLock) {
-            captureRestartChain?.takeIf { it.continuityGeneration == continuity }?.input = captureIo.currentInput()
-            publishCaptureIngress()
-        }
+        publishCaptureIngress(installed)
         captureCommandAdmissionFailed.set(false)
         captureIo.resumeInput()
         return true
@@ -4059,18 +4051,15 @@ open class ReverbService : Service() {
     }
 
     private fun completeCaptureRestartFromPacket(input: CaptureIoCoordinator.Input, packet: CapturePcmRing.Packet) {
-        if (captureRestartChain == null) return
+        if (captureRestart == null) return
         synchronized(listeningIntentLock) {
-            val chain = captureRestartChain ?: return
+            val reservation = captureRestart ?: return
             val id = packet.lease.identity
-            if (!CapturePolicy.replacementConsumed(packet.byteCount, chain.input === input,
-                    id.inputEpoch, input.releaseGeneration, chain.continuityGeneration,
-                    id.continuityGeneration, persistenceInterruptedCaptureEpoch)) return
-            // The complete packet survived normal consumption. Old drained PCM, zero reads,
-            // and worker/native startup alone must never reset the no-progress budget. A
-            // concurrent or automatic Stop may already have revoked live capture authority.
-            captureRestartChain = null
-            RecordingIncidentStore.recordCaptureInputObservation(this, chain.observedAtMillis,
+            if (!CapturePolicy.consumeRestart(reservation, restartInput === input, packet.byteCount,
+                    id.inputEpoch, id.continuityGeneration, persistenceInterruptedCaptureEpoch)) return
+            restartInput = null
+            captureRestart = null
+            RecordingIncidentStore.recordCaptureInputObservation(this, reservation[CapturePolicy.RESTART_AT],
                 CaptureInputObservationReason.INPUT_RESTARTED)
         }
     }
@@ -4081,15 +4070,11 @@ open class ReverbService : Service() {
         if (error is NativeReadFailure && error.status == AudioRecord.ERROR_DEAD_OBJECT) {
             val exhaustedAt = synchronized(listeningIntentLock) {
                 if (continuingCaptureGeneration(owner) == null) return
-                val chain = captureRestartChain
-                when (val next = CapturePolicy.nextRestart(chain?.attempts ?: 0,
-                    chain?.continuityGeneration == owner.continuityGeneration)) {
-                    0 -> checkNotNull(chain).attempts
-                    1 -> {
-                        captureRestartChain = CaptureRestartChain(owner.continuityGeneration, error.observedAtMillis)
-                        null
-                    }
-                    else -> { checkNotNull(chain).attempts = next; null }
+                val reservation = captureRestart ?: LongArray(CapturePolicy.RESTART_WORDS).also { captureRestart = it }
+                when (CapturePolicy.reserveRestart(reservation, owner.continuityGeneration, error.observedAtMillis)) {
+                    0 -> reservation[CapturePolicy.RESTART_ATTEMPTS]
+                    1 -> { restartInput = null; null }
+                    else -> null
                 }
             }
             if (exhaustedAt == null) {
