@@ -16,7 +16,6 @@ import java.util.function.IntPredicate
 import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
-import kotlin.math.roundToLong
 
 internal const val DEFAULT_FLAC_COMPRESSION = 5
 internal const val DEFAULT_QUICK_SAVE_SECONDS = 120
@@ -65,6 +64,9 @@ internal object FlacWire {
     external fun scan(source: IntPredicate?, bytes: ByteArray, fields: LongArray?): Int
     external fun header(config: ByteArray, level: Int): ByteArray?
     external fun finish(header: ByteArray, rate: Int, channels: Int, frames: Long, md5: ByteArray): Boolean
+
+    external fun slice(rate: Int, frames: Long, width: Int, stampUs: Long, bytes: Int,
+                       target: Long, remaining: Long, raw: Boolean): Long
 
     fun compression(result: Int): Int? = when {
         result < 0 -> throw InvalidFlacException(errors[-result - 1])
@@ -365,6 +367,15 @@ internal class FlacPcmDecoder(
         }
     }
 
+    private fun decodedSlice(stamp: Long, bytes: Int, target: Long, remaining: Long, raw: Boolean): Long =
+        when (val plan = FlacWire.slice(info.sampleRate, info.frameCount, info.channelCount * 2,
+                stamp, bytes, target, remaining, raw)) {
+            -1L -> throw IOException(if (raw) "Invalid decoded FLAC block" else "Unaligned FLAC decoder output")
+            -2L -> throw IOException("FLAC exceeds its declared sample count")
+            -3L -> throw IOException(if (raw) "FLAC extractor skipped audio" else "FLAC decoder skipped audio")
+            else -> plan
+        }
+
     override fun readFrames(start: Long, count: Long, consume: (ByteArray, Int, Int) -> Unit) {
         check(!closed)
         require(start >= 0 && count >= 0 && start <= info.frameCount - count)
@@ -413,13 +424,10 @@ internal class FlacPcmDecoder(
                 withOwnedResource(index, release = { codec.releaseOutputBuffer(it, false) }) { ownedIndex ->
                     val output = codec.getOutputBuffer(ownedIndex) ?: throw IOException("Missing FLAC decoder output")
                     val frameBytes = info.channelCount * 2
-                    if (bufferInfo.size % frameBytes != 0) throw IOException("Unaligned FLAC decoder output")
-                    val first = (bufferInfo.presentationTimeUs.toDouble() * info.sampleRate / 1_000_000.0).roundToLong()
-                    val available = bufferInfo.size / frameBytes
-                    if (first < 0 || first > info.frameCount - available) throw IOException("FLAC exceeds its declared sample count")
-                    val skip = (start + copied - first).coerceIn(0, available.toLong()).toInt()
-                    if (first > start + copied && available > 0) throw IOException("FLAC decoder skipped audio")
-                    val take = minOf((available - skip).toLong(), count - copied).toInt()
+                    val plan = decodedSlice(bufferInfo.presentationTimeUs, bufferInfo.size, start + copied,
+                        count - copied, raw = false)
+                    val skip = (plan ushr 32).toInt()
+                    val take = plan.toInt()
                     if (take > 0) {
                         checkPcmConversionNotInterrupted()
                         output.position(bufferInfo.offset + skip * frameBytes)
@@ -477,16 +485,13 @@ internal class FlacPcmDecoder(
             checkPcmConversionNotInterrupted()
             if (bytes < 0 || stamp < 0) break
             rawBlockDecodeCount++
-            if (bytes == 0 || bytes > block.size || bytes % frameBytes != 0) throw IOException("Invalid decoded FLAC block")
-            val first = (stamp.toDouble() * info.sampleRate / 1_000_000.0).roundToLong()
-            val available = bytes / frameBytes
-            if (first < 0 || first > info.frameCount - available) throw IOException("FLAC exceeds its declared sample count")
-            if (first > start + copied) throw IOException("FLAC extractor skipped audio")
-            rawBlockStart = first
-            rawBlockFrames = available
-            val skip = (start + copied - first).coerceIn(0, available.toLong()).toInt()
-            val take = minOf((available - skip).toLong(), count - copied).toInt()
+            val target = start + copied
+            val plan = decodedSlice(stamp, bytes, target, count - copied, raw = true)
+            rawBlockStart = plan ushr 17
+            rawBlockFrames = bytes / frameBytes
+            val take = plan.toInt() and 0x1ffff
             if (take > 0) {
+                val skip = (target - rawBlockStart).toInt()
                 consume(block, skip * frameBytes, take * frameBytes)
                 copied += take
             }

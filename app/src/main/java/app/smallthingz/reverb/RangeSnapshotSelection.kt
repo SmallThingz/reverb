@@ -1,25 +1,21 @@
 package app.smallthingz.reverb
 
-/** Float is presentation geometry; its terminal coordinate identifies the exact snapshot end. */
-private fun resolveSnapshotCoordinate(availableSeconds: Double, value: Float): Double =
-    if (value == availableSeconds.toFloat()) availableSeconds
-    else value.toDouble().coerceIn(0.0, availableSeconds)
+internal enum class ExportSelection { SNAPSHOT, LIVE, TAIL, QUICK }
 
-private fun validSnapshotSelection(availableSeconds: Double, startSeconds: Float, endSeconds: Float): Boolean =
-    availableSeconds.isFinite() && availableSeconds > 0.0 && startSeconds.isFinite() && endSeconds.isFinite()
+// Keep the two primitive coordinates on the stack. In particular, no boxed
+// Pair or selector survives inside the live store's lease transaction.
+internal inline fun <T> withExportRange(
+    mode: ExportSelection, available: Double, first: Float, second: Float, limit: Double,
+    acquire: (Double, Double) -> T,
+): T = acquire(
+    CapturePolicy.exportEdge(mode.ordinal, available, first, second, limit, false),
+    CapturePolicy.exportEdge(mode.ordinal, available, first, second, limit, true),
+)
 
-internal fun rangeSnapshotStartSeconds(
-    availableSeconds: Double,
-    startSeconds: Float,
-    endSeconds: Float,
-): Double = if (validSnapshotSelection(availableSeconds, startSeconds, endSeconds)) {
-    resolveSnapshotCoordinate(availableSeconds, startSeconds)
-} else 0.0
+internal fun rangeSnapshotStartSeconds(availableSeconds: Double, startSeconds: Float, endSeconds: Float): Double =
+    CapturePolicy.exportEdge(ExportSelection.SNAPSHOT.ordinal, availableSeconds, startSeconds, endSeconds,
+        Double.POSITIVE_INFINITY, false)
 
-internal fun rangeSnapshotEndSeconds(
-    availableSeconds: Double,
-    startSeconds: Float,
-    endSeconds: Float,
-): Double = if (validSnapshotSelection(availableSeconds, startSeconds, endSeconds)) {
-    maxOf(resolveSnapshotCoordinate(availableSeconds, startSeconds), resolveSnapshotCoordinate(availableSeconds, endSeconds))
-} else 0.0
+internal fun rangeSnapshotEndSeconds(availableSeconds: Double, startSeconds: Float, endSeconds: Float): Double =
+    CapturePolicy.exportEdge(ExportSelection.SNAPSHOT.ordinal, availableSeconds, startSeconds, endSeconds,
+        Double.POSITIVE_INFINITY, true)

@@ -11,6 +11,7 @@ internal object CapturePolicy {
         probe: java.util.function.IntPredicate): Int
     external fun exportSize(flac: Boolean, sampleFormat: Int): Long
     external fun exportFrames(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int, sampleFormat: Int): Long
+    external fun exportEdge(mode: Int, available: Double, first: Float, second: Float, limit: Double, end: Boolean): Double
     external fun durationSeconds(count: Int, first: Int, second: Int, third: Int): Int
     external fun convertRetention(toBytes: Boolean, amount: Long, rate: Int, channels: Int, width: Int): Long
     external fun enabledValue(size: Boolean, frame: Int, enabled: Boolean, current: Long, fallback: Long): Long

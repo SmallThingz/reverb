@@ -189,3 +189,54 @@ fn shuttle_edges_keep_stereo_order_and_mix_the_start_of_the_tail() {
     }
     assert_eq!(out, [4, 0, 0, 0, 1, 0, 2, 0, 99]);
 }
+
+#[test]
+fn pcm16_peak_is_bit_exact_for_every_length_offset_and_interleaved_lane() {
+    let mut data = [0u8; 512 + 16];
+    for samples in 1..=256 {
+        for offset in 0..16 {
+            let s = &mut data[offset..offset + samples * 2];
+            for (i, x) in s.chunks_exact_mut(2).enumerate() {
+                let value = ((i * 1297 + samples * 83 + offset) % 65535) as i32 - 32767;
+                x.copy_from_slice(&(value as i16).to_le_bytes());
+            }
+            let expected = s.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]]).unsigned_abs())
+                .max().unwrap() as f32 / 32768.0;
+            let peak = |bytes: &[u8]| unsafe { pcm::reverb_pcm_peak(bytes.as_ptr(), bytes.len() as i32, 2) };
+            assert_eq!(peak(s), expected);
+            for index in [offset % samples, samples.saturating_sub(1 + offset), samples - 1] {
+                let i = index * 2;
+                let saved = [s[i], s[i + 1]];
+                s[i..i + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+                assert_eq!(peak(s), 1.0);
+                s[i..i + 2].copy_from_slice(&saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn pcm16_peak_rejects_partial_samples_and_excludes_undeclared_suffix() {
+    let mut data = [0u8; 514];
+    data[511] = 0x80;
+    let peak = |size| unsafe { pcm::reverb_pcm_peak(data.as_ptr(), size, 2) };
+    for size in (1..512).step_by(2) {
+        assert_eq!(peak(size), -1.0);
+    }
+    assert_eq!(peak(510), 0.0);
+    assert_eq!(peak(512), 1.0);
+    assert_eq!(peak(514), -1.0);
+}
+
+#[test]
+fn waveform_shape_matches_float_curve_and_saturates_non_finite_endpoints() {
+    for sample in 0..=32768 {
+        let raw = sample as f32 / 32768.0;
+        let signal = ((raw - 0.00008f32).max(0.0) * 3.6f32).clamp(0.0, 1.0);
+        let expected = f64::from(signal).powf(f64::from(0.28f32)) as f32;
+        assert_eq!(pcm::shape(raw), expected);
+    }
+    assert_eq!(pcm::shape(f32::NEG_INFINITY), 0.0);
+    assert_eq!(pcm::shape(f32::INFINITY), 1.0);
+    assert!(pcm::shape(f32::NAN).is_nan());
+}

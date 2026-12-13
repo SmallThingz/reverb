@@ -54,10 +54,11 @@ internal fun adjustRangeFineSeekPosition(
     deltaSeconds: Float,
     durationSeconds: Float,
 ): RangeEditUpdate {
-    val limits = rangeEndpointLimits(durationSeconds, target) ?: return RangeEditUpdate(values)
+    val limits = rangeBounds(durationSeconds, target)
+    if (!limits.valid) return RangeEditUpdate(values)
     val requested = position.advance(
         target, editTargetValue(values, target).toDouble(), deltaSeconds.toDouble(),
-        limits.start.toDouble(), limits.endInclusive.toDouble(),
+        limits.start.toDouble(), limits.end.toDouble(),
         quantize = { it.toFloat().toDouble() },
     )
     return adjustRangeEditTarget(values, target, requested.toFloat(), durationSeconds)
@@ -70,10 +71,11 @@ internal fun projectRangeFineSeekPosition(
     pendingDeltaSeconds: Float,
     durationSeconds: Float,
 ): Double {
-    val limits = rangeEndpointLimits(durationSeconds, target) ?: return editTargetValue(values, target).toDouble()
+    val limits = rangeBounds(durationSeconds, target)
+    if (!limits.valid) return editTargetValue(values, target).toDouble()
     return position.project(
         target, editTargetValue(values, target).toDouble(), pendingDeltaSeconds.toDouble(),
-        limits.start.toDouble(), limits.endInclusive.toDouble(),
+        limits.start.toDouble(), limits.end.toDouble(),
     )
 }
 

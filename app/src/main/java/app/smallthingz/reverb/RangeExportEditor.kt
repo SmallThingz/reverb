@@ -133,13 +133,9 @@ internal fun restoreRememberedRangeExport(
     val end = available.toDouble() - endOffsetSeconds
     val start = (end - selectionSeconds).coerceAtLeast(0.0)
     // Keep the remembered end when Float conversion collapses a valid short selection.
-    val values = ensurePositiveRangeSelection(
-        values = RangeEditValues(start.toFloat(), end.toFloat()),
-        durationSeconds = available,
-        minimumRange = selectionSeconds.toFloat(),
-        preferMovingStart = true,
-    )
-    return RestoredRangeExport(values.startSeconds, values.endSeconds)
+    val handles = rangeHandles(RESTORE, RangeEditTarget.START, available, start.toFloat(),
+        end.toFloat(), minimum = selectionSeconds.toFloat())
+    return RestoredRangeExport(handles.start, handles.end)
 }
 
 internal fun rememberedRangeExportFromSavedRange(
@@ -163,9 +159,8 @@ internal fun rememberedRangeExportFromSavedRange(
     return RememberedRangeExport(selectionMillis, endOffsetMillis)
 }
 
-internal data class RangeEditUpdate(
-    val values: RangeEditValues,
-)
+@JvmInline
+internal value class RangeEditUpdate(val values: RangeEditValues)
 internal const val RANGE_BLOB_MORPH_HANDOFF_PROGRESS = smallthingz.ui.reverb.RANGE_BLOB_MORPH_HANDOFF_PROGRESS
 internal typealias RangeMorphSourceGeometry = smallthingz.ui.reverb.RangeMorphSourceGeometry
 
@@ -188,25 +183,27 @@ internal fun rangeBlobMorphStartScaleY(blobDiameterPx: Float, timelineHeightPx: 
 internal fun rangeBlobMorphTranslation(progress: Float, sourceCenterPx: Float, targetCenterPx: Float): Float =
     smallthingz.ui.reverb.rangeBlobMorphTranslation(progress, sourceCenterPx, targetCenterPx)
 
-// At long offsets the 50 ms gap can round to zero. Repair only collapsed results,
-// preserving the intended fixed endpoint where a neighbouring Float is available.
-private fun ensurePositiveRangeSelection(
-    values: RangeEditValues,
-    durationSeconds: Float,
-    minimumRange: Float,
-    preferMovingStart: Boolean,
-): RangeEditValues {
-    val start = values.startSeconds
-    val end = values.endSeconds
-    if (durationSeconds <= 0f || !start.isFinite() || !end.isFinite() || start < end) return values
-    return if ((preferMovingStart && end > 0f) || start >= durationSeconds) {
-        val earlier = (end - minimumRange).coerceAtLeast(0f)
-        RangeEditValues(if (earlier < end) earlier else java.lang.Math.nextDown(end), end)
-    } else {
-        val later = (start + minimumRange).coerceAtMost(durationSeconds)
-        RangeEditValues(start, if (later > start) later else java.lang.Math.nextUp(start))
-    }
+// Stable seek operations. These are f32 seconds, not the inline player's milliseconds.
+private const val MOVE_HANDLE = 36
+private const val RESIZE = 40
+private const val RESTORE = 44
+private const val LIMITS = 48
+
+@JvmInline
+internal value class RangeHandles(private val bits: Long) {
+    val valid get() = bits != -1L
+    val start get() = Float.fromBits((bits ushr 32).toInt())
+    val end get() = Float.fromBits(bits.toInt())
+    fun update() = RangeEditUpdate(RangeEditValues(start, end))
 }
+
+private fun rangeHandles(op: Int, target: RangeEditTarget, duration: Float, start: Float = 0f,
+    end: Float = 0f, request: Float = 0f, minimum: Float = 0f) = RangeHandles(
+    LibraryRouter.seek(op or target.ordinal, duration.toRawBits(), start.toRawBits(), end.toRawBits(),
+        request.toRawBits(), minimum.toRawBits())
+)
+
+internal fun rangeBounds(duration: Float, target: RangeEditTarget) = rangeHandles(LIMITS, target, duration)
 
 internal fun adjustRangeEditTarget(
     values: RangeEditValues,
@@ -214,43 +211,8 @@ internal fun adjustRangeEditTarget(
     requestedSeconds: Float,
     durationSeconds: Float,
     minRangeSeconds: Float = 0.05f,
-): RangeEditUpdate {
-    val minimumRange = minRangeSeconds.coerceAtLeast(0f)
-    val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
-    val boundedMinimum = minimumRange.coerceAtMost(duration)
-    var start = values.startSeconds.coerceIn(0f, duration)
-    var end = values.endSeconds.coerceIn(start, duration)
-    if (end - start < boundedMinimum) {
-        end = (start + boundedMinimum).coerceAtMost(duration)
-        start = (end - boundedMinimum).coerceAtLeast(0f)
-    }
-    when (target) {
-        RangeEditTarget.START -> {
-            val requested = requestedSeconds.coerceIn(0f, (duration - boundedMinimum).coerceAtLeast(0f))
-            if (requested > end - boundedMinimum) {
-                start = requested
-                end = (start + boundedMinimum).coerceAtMost(duration)
-            } else {
-                start = requested
-            }
-        }
-        RangeEditTarget.END -> {
-            val requested = requestedSeconds.coerceIn(boundedMinimum.coerceAtMost(duration), duration)
-            if (requested < start + boundedMinimum) {
-                end = requested
-                start = (end - boundedMinimum).coerceAtLeast(0f)
-            } else {
-                end = requested
-            }
-        }
-    }
-    return RangeEditUpdate(ensurePositiveRangeSelection(
-        values = RangeEditValues(start, end),
-        durationSeconds = duration,
-        minimumRange = boundedMinimum,
-        preferMovingStart = target == RangeEditTarget.END,
-    ))
-}
+): RangeEditUpdate = rangeHandles(MOVE_HANDLE, target, durationSeconds, values.startSeconds,
+    values.endSeconds, requestedSeconds, minRangeSeconds).update()
 
 internal fun rangeSelectionDurationExactSeconds(
     startSeconds: Float,
@@ -326,32 +288,8 @@ internal fun resizeRangeSelectionDuration(
     requestedDurationSeconds: Float,
     durationSeconds: Float,
     minRangeSeconds: Float = 0.05f,
-): RangeEditUpdate {
-    val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
-    val minimumRange = minRangeSeconds.coerceAtLeast(0f).coerceAtMost(duration)
-    var start = values.startSeconds.coerceIn(0f, duration)
-    var end = values.endSeconds.coerceIn(start, duration)
-    val currentDuration = (end - start).coerceAtLeast(minimumRange)
-    val requested = requestedDurationSeconds.takeIf { it.isFinite() }
-        ?.coerceAtLeast(minimumRange) ?: currentDuration
-    when (target) {
-        RangeEditTarget.START -> {
-            start = (end - requested).coerceIn(0f, (end - minimumRange).coerceAtLeast(0f))
-        }
-        RangeEditTarget.END -> {
-            end = (start + requested).coerceIn(
-                (start + minimumRange).coerceAtMost(duration),
-                duration,
-            )
-        }
-    }
-    return RangeEditUpdate(ensurePositiveRangeSelection(
-        values = RangeEditValues(start, end),
-        durationSeconds = duration,
-        minimumRange = minimumRange,
-        preferMovingStart = target == RangeEditTarget.START,
-    ))
-}
+): RangeEditUpdate = rangeHandles(RESIZE, target, durationSeconds, values.startSeconds,
+    values.endSeconds, requestedDurationSeconds, minRangeSeconds).update()
 
 internal const val RANGE_FINE_TUNE_PUCK_RADIUS_DP = smallthingz.ui.common.RANGE_FINE_TUNE_PUCK_RADIUS_DP
 internal const val RANGE_FINE_TUNE_PUCK_HIT_RADIUS_DP = smallthingz.ui.common.RANGE_FINE_TUNE_PUCK_HIT_RADIUS_DP

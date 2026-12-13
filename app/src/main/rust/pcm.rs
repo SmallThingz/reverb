@@ -229,6 +229,57 @@ pub(super) unsafe fn reverb_pcm_playback(buffer: *mut u8, samples: i32, width: i
     }
 }
 
+/// The cache and the rolling timeline use the same duration-independent curve.
+/// Kotlin Float.pow widens both operands *after* the single-precision gain.
+pub(super) fn shape(raw: f32) -> f32 {
+    extern "C" {
+        fn pow(x: f64, y: f64) -> f64;
+    }
+    let signal = (raw - 0.00008) * 3.6;
+    if signal <= 0.0 {
+        0.0
+    } else if signal >= 1.0 {
+        1.0
+    } else {
+        unsafe { pow(signal.into(), 0.28f32.into()) as f32 }
+    }
+}
+
+/// One whole, little-endian PCM16 probe. Reduce complete vectors then
+/// visit any unaligned tail exactly once; -32768 is a full-scale sample.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn peak16(bytes: &[u8]) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    let (peak, bytes) = unsafe {
+        use core::arch::aarch64::*;
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        let mut peaks = vdupq_n_u16(0);
+        for chunk in chunks {
+            let samples = vreinterpretq_s16_u8(vld1q_u8(chunk.as_ptr()));
+            peaks = vmaxq_u16(peaks, vreinterpretq_u16_s16(vabsq_s16(samples)));
+        }
+        (vmaxvq_u16(peaks), tail)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (peak, bytes) = unsafe {
+        use core::arch::x86_64::*;
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        // SSE2 has a signed minimum. Compare negative magnitudes so
+        // negating the most negative value does not lose its top bit.
+        let zero = _mm_setzero_si128();
+        let mut m = zero;
+        for chunk in chunks {
+            let x = _mm_loadu_si128(chunk.as_ptr().cast());
+            m = _mm_min_epi16(m, _mm_min_epi16(x, _mm_sub_epi16(zero, x)));
+        }
+        m = _mm_min_epi16(m, _mm_srli_si128::<8>(m));
+        m = _mm_min_epi16(m, _mm_srli_si128::<4>(m));
+        m = _mm_min_epi16(m, _mm_srli_si128::<2>(m));
+        ((_mm_cvtsi128_si32(m) as i16).unsigned_abs(), tail)
+    };
+    bytes.chunks_exact(2).fold(peak, |m, b| m.max(i16::from_le_bytes([b[0], b[1]]).unsigned_abs()))
+}
+
 /// Safety: the caller lends a verified, whole-sample probe of at most 512 bytes.
 pub(super) unsafe fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) -> f32 {
     if data.is_null()
@@ -244,6 +295,12 @@ pub(super) unsafe fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) -> f
     match width {
         1 => bytes.iter().fold(0, |m, &b| m.max((b as i32 - 128).abs())) as f32 / 128.0,
         2 => {
+            // Short mono probes keep the scalar loop; amortize the vector
+            // reduction only on the full stereo detail block and larger.
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            if len >= 192 {
+                return peak16(bytes) as f32 / 32768.0;
+            }
             let peak = bytes.chunks_exact(2).fold(0, |m, b| {
                 m.max((i16::from_le_bytes([b[0], b[1]]) as i32).abs())
             });

@@ -2185,9 +2185,8 @@ open class ReverbService : Service() {
             return
         }
         // Snapshot the tile/notification duration before queuing any audio work.
-        queueBufferedExport(bufferSlot, QuickSaveFileReceiver(applicationContext, seconds), "", "prepare quick save") { end ->
-            quickSaveRange(end, seconds)
-        }
+        queueBufferedExport(bufferSlot, QuickSaveFileReceiver(applicationContext, seconds), "",
+            "prepare quick save", ExportSelection.QUICK, seconds.toFloat())
     }
 
     private fun rejectQuickSaveRequest(message: String) {
@@ -2283,15 +2282,8 @@ open class ReverbService : Service() {
         receiver: AudioFileReceiver,
         newFileName: String,
         bufferSlot: BufferSlot = BufferSlot.LOOPING,
-    ) = queueBufferedExport(
-        bufferSlot = bufferSlot,
-        receiver = receiver,
-        newFileName = newFileName,
-        failureOperation = "prepare export",
-    ) { totalDuration ->
-        val end = totalDuration
-        maxOf(0.0, end - memorySeconds.toDouble().coerceAtLeast(0.0)) to end
-    }
+    ) = queueBufferedExport(bufferSlot, receiver, newFileName, "prepare export",
+        ExportSelection.TAIL, memorySeconds)
 
     fun dumpRecordingRange(
         startOffsetSeconds: Float,
@@ -2299,22 +2291,17 @@ open class ReverbService : Service() {
         receiver: AudioFileReceiver,
         newFileName: String,
         bufferSlot: BufferSlot = BufferSlot.LOOPING,
-    ) = queueBufferedExport(
-        bufferSlot = bufferSlot,
-        receiver = receiver,
-        newFileName = newFileName,
-        failureOperation = "prepare range export",
-    ) { totalDuration ->
-        val start = startOffsetSeconds.toDouble().coerceIn(0.0, totalDuration)
-        start to endOffsetSeconds.toDouble().coerceIn(start, totalDuration)
-    }
+    ) = queueBufferedExport(bufferSlot, receiver, newFileName, "prepare range export",
+        ExportSelection.LIVE, startOffsetSeconds, endOffsetSeconds)
 
     private fun queueBufferedExport(
         bufferSlot: BufferSlot,
         receiver: AudioFileReceiver,
         newFileName: String,
         failureOperation: String,
-        selectRange: (totalDuration: Double) -> Pair<Double, Double>,
+        selection: ExportSelection,
+        first: Float,
+        second: Float = 0f,
     ) {
         val owner = beginDurableSave(receiver) ?: run {
             notifyReceiverFailure(
@@ -2340,8 +2327,9 @@ open class ReverbService : Service() {
                     ensureDurableSaveActive(owner)
                     val store = chunkStore(bufferSlot)
                     store.acquireRangeFromCurrentDuration { duration ->
-                        val (start, end) = selectRange(duration)
-                        acquireExportRange(store, start, end)
+                        val limit = exportDurationLimitExactSeconds(outputFormat, outputCodec, sampleRate,
+                            channelMode.channelCount, pcmSampleFormat)
+                        withExportRange(selection, duration, first, second, limit, store::acquireRange)
                     }?.let { lease ->
                         PreparedBufferedExport(lease, getConfigurationSnapshot())
                     }
@@ -2752,18 +2740,12 @@ open class ReverbService : Service() {
             },
             beforeAcquire = { ensureDurableSaveActive(owner) },
             acquire = { owned ->
-                val totalDuration = owned.durationSeconds
-                val boundedStart = rangeSnapshotStartSeconds(totalDuration, startOffsetSeconds, endOffsetSeconds)
-                val boundedEnd = rangeSnapshotEndSeconds(totalDuration, startOffsetSeconds, endOffsetSeconds)
-                val maxDuration = exportDurationLimitExactSeconds(
-                    format = exportConfig.format,
-                    codec = exportConfig.codec,
-                    sampleRate = exportConfig.sampleRate,
-                    channelCount = exportConfig.channelMode.channelCount,
-                    sampleFormat = exportConfig.sampleFormat,
-                )
-                val clampedStart = maxOf(boundedStart, boundedEnd - maxDuration)
-                owned.acquireRange(clampedStart, boundedEnd)
+                val duration = owned.durationSeconds
+                val limit = with(exportConfig) {
+                    exportDurationLimitExactSeconds(format, codec, sampleRate, channelMode.channelCount, sampleFormat)
+                }
+                withExportRange(ExportSelection.SNAPSHOT, duration, startOffsetSeconds, endOffsetSeconds,
+                    limit, owned::acquireRange)
             },
             onEmpty = {
                 finishDurableSaveFailure(owner, getString(R.string.nothing_to_export), null)
@@ -2776,23 +2758,6 @@ open class ReverbService : Service() {
             },
         )
         queueDurableSaveAdmission(owner, exportTask)
-    }
-
-    private fun acquireExportRange(
-        store: PersistentAudioChunkStore,
-        requestedStartSeconds: Double,
-        requestedEndSeconds: Double,
-    ): PersistentAudioChunkStore.RangeLease? {
-        val maxDuration = exportDurationLimitExactSeconds(
-            format = outputFormat,
-            codec = outputCodec,
-            sampleRate = sampleRate,
-            channelCount = channelMode.channelCount,
-            sampleFormat = pcmSampleFormat,
-        )
-        val end = requestedEndSeconds.coerceAtLeast(requestedStartSeconds)
-        val start = maxOf(requestedStartSeconds, end - maxDuration)
-        return store.acquireRange(start, end)
     }
 
     private fun ensureExportForegroundLifetime(token: ExportCancellationToken): Boolean {
@@ -6130,11 +6095,13 @@ open class ReverbService : Service() {
             bucketCount: Int,
             probesPerBucket: Int,
             framesPerProbe: Int,
-            onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+            shaped: Boolean = false,
+            onBucket: WaveformBucketSink,
         ): FloatArray = lease.sampleWaveformEnvelopeProgressive(
             bucketCount = bucketCount,
             probesPerBucket = probesPerBucket,
             framesPerProbe = framesPerProbe,
+            shaped = shaped,
             onBucket = onBucket,
         )
 
@@ -6689,8 +6656,8 @@ internal fun captureInputConfigurationChanged(
 
 internal fun quickSaveRange(availableSeconds: Double, requestedSeconds: Int): Pair<Double, Double> {
     require(validQuickSaveSeconds(requestedSeconds))
-    val end = availableSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
-    return maxOf(0.0, end - requestedSeconds) to end
+    return withExportRange(ExportSelection.QUICK, availableSeconds, requestedSeconds.toFloat(), 0f,
+        Double.POSITIVE_INFINITY) { start, end -> start to end }
 }
 
 internal fun retainedCaptureServiceStartMode(

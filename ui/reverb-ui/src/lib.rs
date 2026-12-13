@@ -10,6 +10,7 @@ pub mod library_rows;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;
+mod range;
 pub mod retention;
 pub mod seek;
 

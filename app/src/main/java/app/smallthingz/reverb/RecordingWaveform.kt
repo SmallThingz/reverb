@@ -506,7 +506,7 @@ internal fun samplePcmWaveformEnvelopeProgressive(
                 .coerceIn(0L, totalFrames - readFrames.toLong())
             readPcm.read(startFrame, readFrames, scratch, probe * probeBytes)
         }
-        val shaped = shapeWaveformMagnitude(PcmTile.probePeak(scratch, scratch.size, layout.sampleFormat))
+        val shaped = PcmTile.probePeak(scratch, scratch.size, layout.sampleFormat, shaped = true)
         envelope[bucket] = shaped
         if (!onBucket(bucket, shaped)) break
     }

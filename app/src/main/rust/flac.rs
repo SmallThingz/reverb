@@ -219,3 +219,33 @@ unsafe extern "system" fn finish(env: Env, _: Object, out: Object, rate: i32, ch
     (j.set_byte_region)(env, out, 18, 24, data.as_ptr().cast());
     1
 }
+
+/// One plan per decoded block, not per PCM frame. Raw extractors retain
+/// their entire block for later reads, whereas codec buffers expire on return.
+#[export_name = "Java_app_smallthingz_reverb_FlacWire_slice"]
+extern "system" fn slice(
+    _: Env, _: Object, rate: i32, frames: i64, width: i32, stamp_us: i64, bytes: i32,
+    target: i64, remaining: i64, raw: u8,
+) -> i64 {
+    if !matches!(width, 2 | 4) || bytes < 0 || bytes % width != 0
+        || raw != 0 && (bytes == 0 || bytes > 65536 * width) {
+        return -1;
+    }
+    let available = i64::from(bytes / width);
+    if !(1..=655350).contains(&rate) || !(1..=0xf_ffff_ffff).contains(&frames)
+        || !(0..=frames).contains(&target) || !(0..=frames - target).contains(&remaining) {
+        return -2;
+    }
+    // JVM Math.round: nearest, ties toward +infinity. Don't add .5 before
+    // truncating: rounding the sum can incorrectly promote a preceding float.
+    let scaled = stamp_us as f64 * f64::from(rate) / 1_000_000.0;
+    let base = scaled as i64;
+    let first = base + i64::from(scaled - base as f64 >= 0.5);
+    if scaled < -0.5 || first > frames - available { return -2; }
+    if first > target && available > 0 { return -3; }
+    let skip = (target - first).clamp(0, available);
+    let take = remaining.min(available - skip);
+    // Raw: 36-bit absolute block start + up to 65536 frames. Codec:
+    // relative skip and count (both bounded by Int.MAX_VALUE / width).
+    if raw != 0 { (first << 17) | take } else { (skip << 32) | take }
+}

@@ -67,7 +67,7 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs"
         "${ui}/src/quick_tiles.rs" "${ui}/src/layout.rs"
-        "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs"
+        "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs" "${ui}/src/range.rs"
         "${ui}/src/curve.rs" "${ui}/src/retention.rs" "${ui}/src/home.rs"
         "${ui}/src/library_rows.rs" "${src}/waveform.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")

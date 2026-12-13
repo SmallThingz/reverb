@@ -125,6 +125,11 @@ and end, or NaN after a reset/target/duration change. The last two words
 are current milliseconds and f32 delta seconds. Only commit the returned
 f64 bits on input, not when previewing pending movement.
 
+Range editor seek operations 36 (move), 40 (resize), 44 (repair a collapsed
+selection) and 48 (limits) accept target 0 for start or 1 for end. All five
+inputs are raw f32 seconds: duration, start, end, request, minimum gap. Result
+words are f32 start and end. Invalid limits return -1. They never export files.
+
 `player_chrome(facts)` uses sample UI state, never actual audio. Bits 0–12:
 prepared, trim mode, saving, released, visible, resumed, scrubbing, shuttle,
 Back preview, trim starting, playing, ordinary preparing, ordinary scrub

@@ -29,7 +29,6 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.log2
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -97,14 +96,6 @@ private const val RANGE_WAVEFORM_COARSE_PROBES = 2
 private const val RANGE_WAVEFORM_COARSE_FRAMES_PER_PROBE = 20
 private const val RANGE_WAVEFORM_DETAIL_PROBES = 3
 private const val RANGE_WAVEFORM_DETAIL_FRAMES_PER_PROBE = 16
-
-internal fun shapeWaveformMagnitude(raw: Float): Float {
-    // Fixed companding keeps quiet structure visible without needing a whole-file peak scan.
-    // The transfer is duration-independent and stable while the waveform is built progressively.
-    val signal = ((raw.coerceIn(0f, 1f) - 0.00008f).coerceAtLeast(0f) * 3.6f)
-        .coerceIn(0f, 1f)
-    return signal.pow(0.28f)
-}
 
 internal fun shuttleSourceRequiresReanchor(
     previousAnchorSeconds: Double?,
@@ -887,17 +878,13 @@ internal fun ReverbService.TimelineSnapshot.readWaveformEnvelopeProgressive(
 ): FloatArray {
     val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
     if (duration <= 0.0) return FloatArray(pass.bucketCount)
-    val shaped = FloatArray(pass.bucketCount)
-    sampleWaveformEnvelopeProgressive(
+    return sampleWaveformEnvelopeProgressive(
         bucketCount = pass.bucketCount,
         probesPerBucket = pass.probesPerBucket,
         framesPerProbe = pass.framesPerProbe,
-    ) { index, raw ->
-        val magnitude = shapeWaveformMagnitude(raw)
-        shaped[index] = magnitude
-        onBucket(index, magnitude)
-    }
-    return shaped
+        shaped = true,
+        onBucket = onBucket,
+    )
 }
 
 

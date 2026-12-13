@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import kotlin.math.pow
+
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -2411,6 +2413,12 @@ class PersistentAudioChunkStoreDurabilityTest {
                 assertTrue(envelope.all { it in 0f..1f })
                 assertTrue(envelope.any { it > 0.05f })
                 assertTrue(envelope.distinct().size > 1)
+                val shaped = lease.sampleWaveformEnvelopeProgressive(64, shaped = true) { index, value ->
+                    val expected = ((envelope[index] - 0.00008f) * 3.6f).coerceIn(0f, 1f).pow(0.28f)
+                    assertEquals(expected, value, 1e-7f)
+                    index < 17
+                }
+                assertTrue(shaped.drop(18).all { it == 0f })
             } finally {
                 lease.close()
             }

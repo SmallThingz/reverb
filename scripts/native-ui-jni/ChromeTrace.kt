@@ -32,6 +32,11 @@ fun main() {
     for (event in 0..8) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))
         for (value in intArrayOf(Int.MIN_VALUE, -1, 0, 17, 80, .5f.toRawBits(), Int.MAX_VALUE))
             println(LibraryRouter.seek(event * 4 + target, duration, 10, 75, value, 1f.toRawBits()))
+    for (op in intArrayOf(36, 37, 40, 41, 44, 45, 48, 49))
+        for (duration in floatArrayOf(0f, .02f, 10f, 16777216f))
+            for (request in floatArrayOf(-1f, .05f, 4f, duration))
+                println(LibraryRouter.seek(op, duration.toRawBits(), 1f.toRawBits(), 5f.toRawBits(),
+                    request.toRawBits(), .05f.toRawBits()))
     for (facts in 0..511) println(LibraryRouter.route(0x504c0001,
         (facts and 63) or ((facts and 64) shl 1) or ((facts and 384) shl 6)))
     for (facts in 0..8191) println(LibraryRouter.route(0x504c0000, facts))

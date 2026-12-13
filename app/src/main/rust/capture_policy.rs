@@ -95,6 +95,46 @@ pub extern "system" fn export_frames(
     export_size(env, this, flac, format) / (i64::from(channels) * i64::from(width))
 }
 
+// JVM max propagates NaNs and prefers positive zero. A NaN in a live
+// request must reach the store's rejection guard, not select all audio.
+fn latest(a: f64, b: f64) -> f64 {
+    if a.is_nan() || a > b || (a == b && a.is_sign_positive()) { a } else { b }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exportEdge"]
+pub extern "system" fn export_edge(
+    _: Env, _: Object, mode: i32, duration: f64, first: f32, second: f32, limit: f64, end: u8,
+) -> f64 {
+    let clamp = |value: f32, low: f64| {
+        let v = f64::from(value);
+        if v < low { low } else if v > duration { duration } else { v }
+    };
+    let (left, right) = match mode {
+        0 => {
+            if !duration.is_finite() || duration <= 0.0 || !first.is_finite() || !second.is_finite() {
+                return 0.0;
+            }
+            // Only the actual rendered terminal coordinate denotes the exact
+            // snapshot endpoint. Adjacent interior floats are never promoted.
+            let resolve = |v| if v == duration as f32 { duration } else { clamp(v, 0.0) };
+            let start = resolve(first);
+            (start, latest(start, resolve(second)))
+        }
+        1 => {
+            let start = clamp(first, 0.0);
+            (start, clamp(second, start))
+        }
+        2 | 3 => {
+            let stop = if mode == 3 && (!duration.is_finite() || duration < 0.0) { 0.0 } else { duration };
+            let seconds = if first < 0.0 { 0.0 } else { f64::from(first) };
+            let start = latest(0.0, stop - seconds);
+            (start, if stop < start { start } else { stop })
+        }
+        _ => return f64::NAN,
+    };
+    if end != 0 { right } else { latest(left, right - limit) }
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationSeconds"]
 pub extern "system" fn duration(_: Env, _: Object, count: i32, a: i32, b: i32, c: i32) -> i32 {
     if a < 0 { return -1; }

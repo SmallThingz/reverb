@@ -62,6 +62,11 @@ for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target+
     for (const duration of [0, 41, 50, 1000, 2147483647])
         for (const value of [-2147483648, -1, 0, 17, 80, 0x3f000000, 2147483647])
             console.log(exports.seek(event * 4 + target, duration, 10, 75, value, 0x3f800000).toString());
+const sec = value => { rawBits.setFloat32(0, value); return rawBits.getInt32(0); };
+for (const op of [36, 37, 40, 41, 44, 45, 48, 49])
+    for (const duration of [0, .02, 10, 16777216])
+        for (const request of [-1, .05, 4, duration])
+            console.log(exports.seek(op, sec(duration), sec(1), sec(5), sec(request), sec(.05)).toString());
 for (let f = 0; f < 512; f++) console.log(exports.player_controls((f & 63) | ((f & 64) << 1) | ((f & 384) << 6)));
 for (let facts = 0; facts < 8192; facts++) console.log(exports.player_chrome(facts));
 for (const hz of [20, 21, 999, 19999, 20000]) for (let db = -96; db <= 0; db++)

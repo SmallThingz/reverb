@@ -1398,7 +1398,8 @@ internal class PersistentAudioChunkStore internal constructor(
             framesPerProbe: Int = 24,
             accessFactory: (File) -> RandomAccessFile = { file -> RandomAccessFile(file, "r") },
             accessCloser: (RandomAccessFile) -> Unit = RandomAccessFile::close,
-            onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+            shaped: Boolean = false,
+            onBucket: WaveformBucketSink,
         ): FloatArray {
             check(!closedLease) { "RangeLease is closed" }
             val buckets = bucketCount.coerceIn(16, 512)
@@ -1407,7 +1408,9 @@ internal class PersistentAudioChunkStore internal constructor(
             val envelope = FloatArray(buckets)
             if (durationSeconds <= 0.0 || segments.isEmpty()) return envelope
 
-            val scratch = ByteArray(frames * MAX_CHANNEL_COUNT * PcmSampleFormat.PCM_FLOAT.bytesPerSample)
+            // Bound the borrowed JNI slice to 512 bytes. Concatenate adjacent
+            // probes of one width, never readings from separate buckets.
+            val scratch = ByteArray(minOf(512, probes * frames * MAX_CHANNEL_COUNT * PcmSampleFormat.PCM_FLOAT.bytesPerSample))
             var currentFile: File? = null
             var currentAccess: RandomAccessFile? = null
             fun closeCurrentAccess(primaryFailure: Throwable? = null): Throwable? {
@@ -1424,6 +1427,8 @@ internal class PersistentAudioChunkStore internal constructor(
                     val bucketStart = durationSeconds * bucket.toDouble() / buckets.toDouble()
                     val bucketEnd = durationSeconds * (bucket + 1).toDouble() / buckets.toDouble()
                     var peak = 0f
+                    var buffered = 0
+                    var format = PcmSampleFormat.PCM_16
                     repeat(probes) { probe ->
                         val timelineSeconds = bucketStart +
                             (bucketEnd - bucketStart) * (probe.toDouble() + 0.5) / probes.toDouble()
@@ -1456,10 +1461,16 @@ internal class PersistentAudioChunkStore internal constructor(
                         }
                         val access = currentAccess ?: return@repeat
                         access.seek(segment.payloadOffsetBytes + byteOffset)
-                        access.readFully(scratch, 0, readBytes)
-                        peak = maxOf(peak, PcmTile.probePeak(scratch, readBytes, record.sampleFormat))
+                        if (buffered > 0 && (format != record.sampleFormat || buffered + readBytes > scratch.size)) {
+                            peak = PcmTile.probePeak(scratch, buffered, format, previous = peak)
+                            buffered = 0
+                        }
+                        format = record.sampleFormat
+                        access.readFully(scratch, buffered, readBytes)
+                        buffered += readBytes
                     }
-                    val value = peak.coerceIn(0f, 1f)
+                    val value = if (buffered == 0) 0f else
+                        PcmTile.probePeak(scratch, buffered, format, previous = peak, shaped = shaped)
                     envelope[bucket] = value
                     if (!onBucket(bucket, value)) break
                 }

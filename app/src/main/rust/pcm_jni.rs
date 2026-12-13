@@ -51,10 +51,14 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_PcmTile_playback(
 
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_PcmTile_peak(
-    env: Env, _this: Object, data: Object, length: i32, width: i32,
+    env: Env, _this: Object, data: Object, length: i32, width: i32, previous: f32, shaped: u8,
 ) -> f32 {
-    if data.is_null() || length > ((**env).get_array_length)(env, data) { return -1.0; }
-    critical(env, data, false, |p| pcm::reverb_pcm_peak(p, length, width)).unwrap_or(-1.0)
+    if data.is_null() || length > ((**env).get_array_length)(env, data)
+        || !(0.0..=1.0).contains(&previous) { return -1.0; }
+    let peak = critical(env, data, false, |p| pcm::reverb_pcm_peak(p, length, width)).unwrap_or(-1.0);
+    if peak < 0.0 { return peak; }
+    let peak = previous.max(peak);
+    if shaped != 0 { pcm::shape(peak) } else { peak }
 }
 
 #[no_mangle]
