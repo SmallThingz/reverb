@@ -172,6 +172,106 @@ class BufferedExportAdmissionTest {
         }
     }
 
+    @Test fun everyBufferedStateAndEventPreservesFirstErrorAndSingleOwner() {
+        for (phase in 0..4) for (event in 0..4) {
+            val word = SavePolicy.buffered(phase, event)
+            val retired = phase == 4
+            val prepared = phase == 1 || phase == 3
+            val failed = phase == 2 || phase == 3
+            val next = when {
+                retired || event == 4 || event == 3 && !failed -> 4
+                event == 1 && !prepared -> phase + 1
+                event == 2 && !failed -> phase + 2
+                else -> phase
+            }
+            val effect = when (event) {
+                0, 1 -> if (retired) 0 else 1
+                2 -> if (retired || failed) 0 else 1
+                3 -> if (retired) 4 else if (failed) 3 else 2
+                else -> if (prepared) 2 else 0
+            }
+            assertEquals(next, word and 7)
+            assertEquals(effect, word ushr 3)
+        }
+    }
+
+    @Test fun cancelledPreparedLeaseOnlyTransfersToOffMainCleanup() {
+        val caller = Thread.currentThread()
+        val releases = mutableListOf<Closeable>()
+        val closes = AtomicInteger()
+        val lease = Closeable { check(Thread.currentThread() !== caller); closes.incrementAndGet() }
+        val work = createBufferedExportWork(
+            AtomicBoolean(), {}, { lease }, { releases.add(it) }, { throw it },
+            { error("Unexpected empty") }, { throw it }, { _, _ -> error("Unexpected export") },
+        )
+        withWorkers(work) { workers ->
+            work.queuePreparation { it.run(); true }
+            assertTrue(work.task.cancel(false))
+            assertFalse(work.task.cancel(false))
+            assertSame(lease, releases.single())
+            assertEquals(0, closes.get())
+            workers.await(workers.submit(Runnable { releases.single().close() }))
+            assertEquals(1, closes.get())
+        }
+    }
+
+    @Test fun cancelledWaiterWakesAndLateLeaseClosesOnPreparingThread() {
+        val waiting = CountDownLatch(1)
+        val acquiring = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val errors = mutableListOf<Exception>()
+        val closes = AtomicInteger()
+        val work = createBufferedExportWork(
+            AtomicBoolean(), { waiting.countDown() }, {
+                val preparing = Thread.currentThread()
+                acquiring.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+                Closeable { check(preparing === Thread.currentThread()); closes.incrementAndGet() }
+            }, { error("Late lease was offered") }, { throw it },
+            { error("Unexpected empty") }, { errors.add(it) }, { _, _ -> error("Unexpected export") },
+        )
+        withWorkers(work, threads = 2, unblock = { resume.countDown() }) { workers ->
+            val waiter = workers.submit(work.task)
+            assertTrue(waiting.await(5, TimeUnit.SECONDS))
+            lateinit var preparation: Runnable
+            work.queuePreparation { preparation = it; true }
+            val producer = workers.submit(preparation)
+            assertTrue(acquiring.await(5, TimeUnit.SECONDS))
+            assertTrue(work.task.cancel(false))
+            workers.await(waiter)
+            assertTrue(errors.single() is java.io.InterruptedIOException)
+            resume.countDown()
+            workers.await(producer)
+            assertEquals(1, closes.get())
+        }
+    }
+
+    @Test fun cancellationAfterWorkerClaimCannotStealOrDoubleCloseTheLease() {
+        val exporting = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val closes = AtomicInteger()
+        val unclaimed = AtomicInteger()
+        val work = createBufferedExportWork(
+            AtomicBoolean(), {}, { Closeable { closes.incrementAndGet() } },
+            { unclaimed.incrementAndGet() }, { throw it }, { error("Unexpected empty") }, { throw it },
+        ) { _, close ->
+            exporting.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+            close()
+        }
+        withWorkers(work, unblock = { resume.countDown() }) { workers ->
+            work.queuePreparation { it.run(); true }
+            val waiter = workers.submit(work.task)
+            assertTrue(exporting.await(5, TimeUnit.SECONDS))
+            assertTrue(work.task.cancel(false))
+            assertEquals(0, closes.get())
+            resume.countDown()
+            workers.await(waiter)
+            assertEquals(1, closes.get())
+            assertEquals(0, unclaimed.get())
+        }
+    }
+
     private fun runWorker(work: BufferedExportWork) = withWorkers(work) { workers ->
         workers.await(workers.submit(work.task))
         workers.await(work.task)

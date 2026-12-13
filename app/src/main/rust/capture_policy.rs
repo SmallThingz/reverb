@@ -693,12 +693,40 @@ pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
     copy_policy(env, &tiles::REVERB_RECORDING_TILES)
 }
 
+// Buffered preparation has one producer and one worker. A callback may reject
+// before or after acquisition; failure owns delivery, not the prepared lease.
+// Leave an unclaimed lease attached until retire (even on a throwing receiver).
+// Low three bits: prepared (including empty), first failure, terminal. Upper
+// bits: effect on the host references, never a native lease or Throwable.
+const SAVE_BYTES: usize = 324 + 5 * 5;
+const fn buffered_step(state: usize, event: usize) -> u8 {
+    const PREPARED: usize = 1;
+    const FAILED: usize = 2;
+    const TERMINAL: usize = 4;
+    const ACCEPT: usize = 1 << 3;
+    const TAKE: usize = 2 << 3;
+    const THROW_FIRST: usize = 3 << 3;
+    const INTERRUPTED: usize = 4 << 3;
+    let step = match event {
+        0 if state != TERMINAL => state | ACCEPT, // begin acquisition
+        1 if state != TERMINAL => state | PREPARED | ACCEPT, // offer
+        2 if state < FAILED => state | FAILED | ACCEPT, // first failure
+        3 if state == TERMINAL => TERMINAL | INTERRUPTED,
+        3 if state & FAILED != 0 => state | THROW_FIRST,
+        3 => TERMINAL | TAKE, // worker now owns close
+        4 if state & PREPARED != 0 => TERMINAL | TAKE, // release off caller
+        4 => TERMINAL,
+        _ => state,
+    };
+    step as u8
+}
+
 // Decisions for the shared Save/Export lock. Java owns live receivers,
 // generation counters and FutureTasks; lookup never calls JNI in a copy loop.
 // The low two bits retain the exact refusal reason. Timeout recovery is a
 // separate effect: after clearing it, Android re-samples before admission.
-const fn save_states() -> [u8; 324] {
-    let mut table = [0; 324];
+const fn save_states() -> [u8; SAVE_BYTES] {
+    let mut table = [0; SAVE_BYTES];
     let mut i = 0;
     while i < 256 {
         let closed = i & 1 != 0;
@@ -769,11 +797,16 @@ const fn save_states() -> [u8; 324] {
         table[316 + i] = if i & 3 != 1 { 1 } else if i & 4 != 0 { 2 } else { 0 };
         i += 1;
     }
+    i = 0;
+    while i < 25 {
+        table[324 + i] = buffered_step(i / 5, i % 5);
+        i += 1;
+    }
     table
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStates"]
 pub unsafe extern "system" fn save_policy(env: Env, _: Object) -> Object {
-    static STATES: [u8; 324] = save_states();
+    static STATES: [u8; SAVE_BYTES] = save_states();
     copy_policy(env, &STATES)
 }

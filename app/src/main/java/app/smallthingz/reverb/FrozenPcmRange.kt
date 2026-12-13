@@ -34,41 +34,38 @@ internal data class FrozenPcmRange(
         val outputFrameBytes = targetChannelCount * targetSampleFormat.bytesPerSample
         require(maximumOutputBatchBytes in outputFrameBytes..PcmNormalizer.DEFAULT_OUTPUT_BATCH_BYTES)
         if (maximumOutputFrames == 0L) return ReadResult(0L, 0.0)
-        var framesToDrop = 0L
+        // A private cursor per read, never cached on the range. Rust owns phase,
+        // the newest-frame cut and the source duration. No descriptor crosses JNI.
+        val cursor = LongArray(8)
+        fun nextRun(first: Int, frames: Long, sealBudget: Long = 0L): Long {
+            val rate = segments[first].record.sampleRate
+            require(frames >= 0L && rate > 0)
+            val count = PcmTile.nextRun(cursor, frames, rate, targetSampleRate, sealBudget)
+            if (count < 0L) throw ArithmeticException("long overflow")
+            return count
+        }
         if (maximumOutputFrames != Long.MAX_VALUE) {
-            val planning = TargetFrameAccumulator(targetSampleRate)
-            var plannedFrames = 0L
-            forEachContinuousRun { first, _, frames ->
-                plannedFrames = planning.feed(frames, segments[first].record.sampleRate)
+            forEachContinuousRun { first, end, frames ->
+                nextRun(first, frames, if (end == segments.size) maximumOutputFrames else 0L)
             }
-            framesToDrop = (plannedFrames - maximumOutputFrames).coerceAtLeast(0L)
         }
         var totalOutputBytes = 0L
-        var cumulativeDuration = 0.0
-        var cumulativeTargetFrames = 0L
-        val emission = TargetFrameAccumulator(targetSampleRate)
         val segmentScratch = (consumer as? PcmOutputWindow)?.scratch ?: PcmNormalizer.SegmentScratch()
         forEachContinuousRun { first, end, frames ->
-            val rate = segments[first].record.sampleRate
-            cumulativeDuration += frames.toDouble() / rate
-            val boundary = emission.feed(frames, rate)
-            val targetFrames = boundary - cumulativeTargetFrames
-            cumulativeTargetFrames = boundary
-            if (targetFrames > 0 && framesToDrop < targetFrames) {
+            val targetFrames = nextRun(first, frames)
+            if (targetFrames > 0L) {
                 totalOutputBytes += PcmStreamNormalizer.normalize(
-                    segments.subList(first, end), targetFrames, framesToDrop,
+                    segments.subList(first, end), targetFrames, cursor[0],
                     targetChannelCount, targetSampleFormat, maximumOutputBatchBytes, consumer,
                     if (first == 0) leadingContext else emptyList(),
                     if (end == segments.size) trailingContext else emptyList(),
                     allowOutsideRangeContext = allowOutsideRangeContext,
                     segmentScratch = segmentScratch,
+                    frozenSourceFrames = frames,
                 )
-                framesToDrop = 0L
-            } else {
-                framesToDrop = (framesToDrop - targetFrames).coerceAtLeast(0L)
             }
         }
-        val outputDuration = if (maximumOutputFrames == Long.MAX_VALUE) cumulativeDuration
+        val outputDuration = if (maximumOutputFrames == Long.MAX_VALUE) Double.fromBits(cursor[1])
             else totalOutputBytes.toDouble() / outputFrameBytes / targetSampleRate
         return ReadResult(totalOutputBytes, outputDuration)
     }

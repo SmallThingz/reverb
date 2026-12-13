@@ -507,3 +507,57 @@ pub(super) unsafe fn publish_grain(
     }
     body
 }
+
+/// One run on the cumulative output grid. Exact integer phase until the rate
+/// changes; preserve the JVM's fractional carry and operation order across
+/// changes. Only the final planning run seals a budget, rewinding the clock
+/// with an absolute cut. Emission skips whole runs or trims their prefix,
+/// never rescaling the surviving frames to a shorter filter grid.
+pub(super) fn next_run(
+    cursor: &mut [i64; 8], frames: i64, rate: i32, target: i32, seal_budget: i64,
+) -> Option<i64> {
+    let [_, seconds, prior, mut whole, active, mut rem, fraction, cut] = *cursor;
+    let mut carry = f64::from_bits(fraction as u64);
+    let target = i64::from(target);
+    let mut rate = i64::from(rate);
+    if frames < 0 || rate <= 0 || target <= 0 || seal_budget < 0 || prior < 0 || whole < 0
+        || !(0..=i32::MAX as i64).contains(&active) || !(0..active.max(1)).contains(&rem)
+        || !(0.0..1.0).contains(&carry) || cut < 0
+    {
+        return None;
+    }
+    let duration = f64::from_bits(seconds as u64) + frames as f64 / rate as f64;
+    if frames == 0 {
+        rate = active;
+    } else {
+        if active != rate && rem != 0 {
+            carry += rem as f64 / active as f64;
+            let advance = carry as i64;
+            whole = whole.checked_add(advance)?;
+            carry -= advance as f64;
+            rem = 0;
+        }
+        // Both factors of the remainder product fit positive signed Int.
+        let scaled = (frames % rate) * target;
+        let delta = (frames / rate).checked_mul(target)?.checked_add(scaled / rate)?;
+        rem += scaled % rate;
+        whole = whole.checked_add(delta.checked_add(rem / rate)?)?;
+        rem %= rate;
+    }
+    let round = if carry == 0.0 {
+        (rate != 0 && 2 * rem >= rate) as i64
+    } else {
+        // Half ties go upward. Adding 0.5 first double-rounds the lower neighbour.
+        let f = carry + rem as f64 / rate as f64;
+        (f >= 0.5) as i64 + (f >= 1.5) as i64
+    };
+    let boundary = whole.checked_add(round)?;
+    if seal_budget > 0 {
+        *cursor = [0; 8];
+        cursor[7] = (boundary - seal_budget).max(0);
+        return Some(0);
+    }
+    let first = (cut - prior).max(0);
+    *cursor = [first, duration.to_bits() as i64, boundary, whole, rate, rem, carry.to_bits() as i64, cut];
+    Some(if boundary > cut { boundary - prior } else { 0 })
+}

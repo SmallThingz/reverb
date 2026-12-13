@@ -31,7 +31,6 @@ import java.util.ArrayDeque
 import java.util.Base64
 import java.util.UUID
 import java.util.zip.CRC32
-import kotlin.math.roundToLong
 
 /** Sequential chunk IDs share one occupancy word. Sparse recovered IDs allocate only occupied words. */
 internal class LiveChunkIds {
@@ -174,60 +173,6 @@ internal fun retentionPassSummary(
     looping.needsMore, looping.blocked, looping.progressed, looping.blockedOnLease,
     oneShot.needsMore, oneShot.blocked, oneShot.progressed, oneShot.blockedOnLease,
 )
-
-/** Exact half-frame accounting when all nonempty runs share one source rate.
- * Mixed source rates retain a bounded Double fractional carry, not exact rational arithmetic. */
-internal class TargetFrameAccumulator(private val targetSampleRate: Int) {
-    init { require(targetSampleRate > 0) }
-
-    private var wholeFrames = 0L
-    private var activeSampleRate = 0
-    private var activeRemainder = 0L
-    private var earlierRateFraction = 0.0
-
-    fun feed(sourceFrames: Long, sourceSampleRate: Int): Long {
-        require(sourceFrames >= 0L)
-        require(sourceSampleRate > 0)
-        if (sourceFrames == 0L) return roundedBoundary()
-
-        if (activeSampleRate != sourceSampleRate) {
-            if (activeSampleRate != 0 && activeRemainder != 0L) {
-                val fraction = earlierRateFraction +
-                    activeRemainder.toDouble() / activeSampleRate.toDouble()
-                val carry = fraction.toLong() // Nonnegative floor, at most two.
-                wholeFrames = Math.addExact(wholeFrames, carry)
-                earlierRateFraction = fraction - carry.toDouble()
-            }
-            activeSampleRate = sourceSampleRate
-            activeRemainder = 0L
-        }
-
-        // Quotient/remainder prevents sourceFrames * targetSampleRate overflow.
-        // The remainder product fits Long: both factors are positive Int bounds.
-        val scaledRemainder = (sourceFrames % sourceSampleRate) * targetSampleRate
-        val wholeDelta = Math.addExact(
-            Math.multiplyExact(sourceFrames / sourceSampleRate, targetSampleRate.toLong()),
-            scaledRemainder / sourceSampleRate
-        )
-        val remainderSum = activeRemainder + scaledRemainder % sourceSampleRate
-        wholeFrames = Math.addExact(
-            wholeFrames,
-            Math.addExact(wholeDelta, remainderSum / sourceSampleRate)
-        )
-        activeRemainder = remainderSum % sourceSampleRate
-        return roundedBoundary()
-    }
-
-    private fun roundedBoundary(): Long {
-        val rounding = if (earlierRateFraction == 0.0) {
-            // Includes empty input; activeSampleRate==0 must not round to one.
-            if (activeSampleRate != 0 && activeRemainder * 2L >= activeSampleRate) 1L else 0L
-        } else {
-            (earlierRateFraction + activeRemainder.toDouble() / activeSampleRate).roundToLong()
-        }
-        return Math.addExact(wholeFrames, rounding)
-    }
-}
 
 /**
  * Disk-backed append-only PCM timeline.

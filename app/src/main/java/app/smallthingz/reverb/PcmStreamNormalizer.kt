@@ -16,6 +16,9 @@ internal object PcmTile {
     ): Float = peak(pcm, length, format.bytesPerSample, previous, shaped)
         .also { if (it < 0f) throw IOException("Invalid waveform probe") }
 
+    // One invocation per continuous run per pass, not per segment or PCM tile.
+    external fun nextRun(cursor: LongArray, frames: Long, rate: Int, target: Int, sealBudget: Long): Long
+
     external fun playback(scratch: ByteBuffer, samples: Int, width: Int): Boolean
 
     // before >= 0: export halo frames. before < 0: saved-preview denominator (-1 for
@@ -51,6 +54,7 @@ internal object PcmStreamNormalizer {
         allowOutsideRangeContext: Boolean = true,
         segmentScratch: PcmNormalizer.SegmentScratch = PcmNormalizer.SegmentScratch(),
         outputGrid: OutputGrid? = null,
+        frozenSourceFrames: Long = -1L,
     ): Long {
         checkPcmConversionNotInterrupted()
         require(segments.isNotEmpty() && firstTargetFrame in 0..targetFrameCount)
@@ -63,7 +67,12 @@ internal object PcmStreamNormalizer {
         val channels = first.record.channelCount
         val format = first.record.sampleFormat
         val frameBytes = first.record.frameBytes
-        val sourceFrames = segments.foldIndexed(0L) { index, count, segment ->
+        val sourceFrames = if (frozenSourceFrames >= 0L) {
+            // The enclosing frozen run just summed these immutable descriptors.
+            // Keep the fold's admission schedule without walking every segment again.
+            for (index in segments.indices step 256) checkPcmConversionNotInterrupted()
+            frozenSourceFrames
+        } else segments.foldIndexed(0L) { index, count, segment ->
             if ((index and 255) == 0) checkPcmConversionNotInterrupted()
             Math.addExact(count, segment.frameCount)
         }

@@ -222,7 +222,8 @@ internal fun captureReadByteCount(
 
 // Stable ABI for the Rust-generated Save admission and export transition table.
 internal object SavePolicy {
-    private val table = CapturePolicy.saveStates()
+    private val table = CapturePolicy.saveStates().also { check(it.size == 349) }
+    fun buffered(state: Int, event: Int): Int = table[324 + state * 5 + event].toInt()
     const val RETRY = 4
     const val SAVE = 8
     const val RECOVER = 16

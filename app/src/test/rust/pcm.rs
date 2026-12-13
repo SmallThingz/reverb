@@ -313,3 +313,38 @@ fn grain_publishes_only_the_body_and_reuses_an_exact_sized_tail() {
         assert_eq!(samples, saved);
     }
 }
+
+#[test]
+fn frozen_runs_keep_exact_large_half_ties_and_fail_before_overflow() {
+    let mut cursor = [0; 8];
+    let frames = (1_i64 << 55) + 1;
+    assert_eq!(pcm::next_run(&mut cursor, frames, 2, 1, 0), Some((1_i64 << 54) + 1));
+    assert_eq!(pcm::next_run(&mut cursor, 1, 2, 1, 0), Some(0));
+    let mut full = [0; 8];
+    assert_eq!(pcm::next_run(&mut full, i64::MAX, i32::MAX, i32::MAX, 0), Some(i64::MAX));
+    let saved = full;
+    assert_eq!(pcm::next_run(&mut full, 1, i32::MAX, i32::MAX, 0), None);
+    assert_eq!(full, saved);
+    assert_eq!(pcm::next_run(&mut [0; 8], i64::MAX, 1, 2, 0), None);
+}
+
+#[test]
+fn frozen_budget_skips_old_runs_without_rephasing_the_first_kept_run() {
+    // At 8 kHz the cumulative boundaries are 1, 1, 5, 7. A zero run
+    // with a different rate must not reset the half frame carried over.
+    let runs = [(1, 16_000), (0, 8_000), (12, 24_000), (2, 8_000)];
+    let mut cursor = [0; 8];
+    for (index, (frames, rate)) in runs.into_iter().enumerate() {
+        let seal = if index + 1 == runs.len() { 4 } else { 0 };
+        pcm::next_run(&mut cursor, frames, rate, 8_000, seal).unwrap();
+    }
+    let mut duration = 0.0_f64;
+    for ((frames, rate), (target, skip)) in runs.into_iter().zip([(0, 0), (0, 0), (4, 2), (2, 0)]) {
+        assert_eq!(pcm::next_run(&mut cursor, frames, rate, 8_000, 0), Some(target));
+        if target != 0 {
+            assert_eq!(cursor[0], skip);
+        }
+        duration += frames as f64 / rate as f64;
+        assert_eq!(cursor[1], duration.to_bits() as i64);
+    }
+}

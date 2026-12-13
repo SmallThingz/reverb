@@ -46,6 +46,49 @@ internal class BufferedExportWork internal constructor(
     }
 }
 
+// Effects in the buffered region of the Rust Save table.
+private const val ACCEPT = 1
+private const val TAKE = 2
+private const val THROW_FIRST = 3
+private const val INTERRUPTED = 4
+
+/** One monitor for the Rust phase and its two JVM references. Never signal,
+ * acquire, close, or invoke a receiver while this monitor is held. */
+private class BufferedHandoff<C : Closeable> {
+    private val policy = SavePolicy // Load the immutable table before accepting work.
+    private var phase = 0
+    private var prepared: C? = null
+    private var failure: Exception? = null
+
+    private fun step(event: Int): Int {
+        val word = policy.buffered(phase, event)
+        phase = word and 7
+        return word ushr 3
+    }
+
+    @Synchronized fun begin(): Boolean = step(0) == ACCEPT
+    @Synchronized fun offer(child: C?): Boolean {
+        if (step(1) != ACCEPT) return false
+        prepared = child
+        return true
+    }
+    @Synchronized fun fail(error: Exception) {
+        if (step(2) == ACCEPT) failure = error
+    }
+    @Synchronized fun claim(): C? = when (step(3)) {
+        TAKE -> detach()
+        THROW_FIRST -> throw checkNotNull(failure)
+        INTERRUPTED -> throw InterruptedIOException("Buffered export preparation retired")
+        else -> error("Invalid buffered claim")
+    }
+    @Synchronized fun retire(): C? {
+        failure = null
+        return if (step(4) == TAKE) detach() else null
+    }
+
+    private fun detach(): C? = prepared.also { prepared = null }
+}
+
 internal fun <C : Closeable> createBufferedExportWork(
     started: AtomicBoolean,
     beforeAcquire: () -> Unit,
@@ -56,26 +99,18 @@ internal fun <C : Closeable> createBufferedExportWork(
     onFailure: (Exception) -> Unit,
     export: (child: C, closeChildOnce: () -> Unit) -> Unit,
 ): BufferedExportWork {
-    val lock = Any()
+    val handoff = BufferedHandoff<C>()
     val ready = CountDownLatch(1)
-    var retired = false
-    var prepared: C? = null
-    var preparationFailure: Exception? = null
 
     fun retire() {
-        val unclaimed = synchronized(lock) {
-            retired = true
-            prepared.also { prepared = null }
-        }
+        val unclaimed = handoff.retire()
         ready.countDown()
         // FutureTask.done can run on the UI/cancellation caller. Never close a lease monitor there.
         if (unclaimed != null) runCleanupReportingException({ releaseUnclaimed(unclaimed) }, onReleaseFailure)
     }
 
     fun failed(error: Exception) {
-        synchronized(lock) {
-            if (!retired && preparationFailure == null) preparationFailure = error
-        }
+        handoff.fail(error)
         ready.countDown()
     }
 
@@ -92,12 +127,7 @@ internal fun <C : Closeable> createBufferedExportWork(
         try {
             beforeAcquire()
             ready.await()
-            child = synchronized(lock) {
-                if (retired) throw InterruptedIOException("Buffered export preparation retired")
-                preparationFailure?.let { throw it }
-                retired = true
-                prepared.also { prepared = null }
-            }
+            child = handoff.claim()
             beforeAcquire()
             val owned = child
             if (owned == null) onEmpty() else export(owned, ::closeChildOnce)
@@ -113,16 +143,11 @@ internal fun <C : Closeable> createBufferedExportWork(
         override fun done() = retire()
     }
     val preparation = Runnable {
-        if (synchronized(lock) { retired }) return@Runnable
+        if (!handoff.begin()) return@Runnable
         try {
             beforeAcquire()
             val owned = acquire()
-            val handedOff = synchronized(lock) {
-                if (retired) false else {
-                    prepared = owned
-                    true
-                }
-            }
+            val handedOff = handoff.offer(owned)
             // A cancelled waiter never abandons a lease acquired after its terminal callback.
             if (!handedOff && owned != null) runCleanupReportingException(owned::close, onReleaseFailure)
             ready.countDown()

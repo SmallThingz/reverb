@@ -114,3 +114,16 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_publishGr
         if held == 0 { blend(null_mut()) } else { critical(env, previous, true, blend).unwrap_or(0) }
     }).unwrap_or(0)
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_PcmTile_nextRun(
+    env: Env, _: Object, state: Object, frames: i64, rate: i32, target: i32, seal_budget: i64,
+) -> i64 {
+    if state.is_null() || ((**env).get_array_length)(env, state) != 8 { return -1; }
+    let mut cursor = [0i64; 8];
+    ((**env).get_long_region)(env, state, 0, 8, cursor.as_mut_ptr());
+    if ((**env).exception_check)(env) != 0 { return -1; }
+    let Some(count) = pcm::next_run(&mut cursor, frames, rate, target, seal_budget) else { return -1; };
+    ((**env).set_long_region)(env, state, 0, 8, cursor.as_ptr());
+    count
+}
