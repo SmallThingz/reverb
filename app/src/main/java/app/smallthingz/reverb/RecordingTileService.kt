@@ -1106,15 +1106,3 @@ abstract class RecordingTileService : TileService() {
     }
 
 }
-
-class OneShotRecordingTileService : RecordingTileService() {
-    override val bufferSlot = ReverbService.BufferSlot.ONE_SHOT
-    override val labelRes = R.string.quick_tile_one_shot
-    override val iconRes = R.drawable.ic_qs_one_shot
-}
-
-class LoopingRecordingTileService : RecordingTileService() {
-    override val bufferSlot = ReverbService.BufferSlot.LOOPING
-    override val labelRes = R.string.quick_tile_looping
-    override val iconRes = R.drawable.ic_qs_looping
-}

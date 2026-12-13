@@ -48,28 +48,16 @@ internal fun NativeSettingsAudioOptions.baseline(stored: NativeSettingsStoredCon
         silenceGate = encodeSilenceGate(stored.silence.config),
         silenceHistogram = stored.silenceHistogram,
     )
-    val resolved = resolve(SettingsUiDraft.normalized(values))
-    return SettingsDraftBaseline(SettingsUiDraft.normalized(resolved.snapshot), stored.silence.raw)
+    // Resolution changes audio choices, not the four normalized retention strings.
+    return SettingsDraftBaseline(resolve(SettingsUiDraft.normalized(values)), stored.silence.raw)
 }
 
-internal data class NativeSettingsRetentionEstimates(
-    val oneShotSizeMb: Double,
-    val loopingSizeMb: Double,
-    val oneShotSeconds: Long,
-    val loopingSeconds: Long,
-)
-
-internal fun nativeSettingsRetentionEstimates(values: SettingsSnapshot): NativeSettingsRetentionEstimates {
-    val rate = values.sampleRate
-    val channels = values.channelMode?.channelCount ?: ChannelMode.MONO.channelCount
-    if (rate <= 0) return NativeSettingsRetentionEstimates(0.0, 0.0, 0, 0)
-    fun size(seconds: Int): Double =
-        bytesForRetentionSeconds(seconds.toLong(), rate, channels, values.sampleFormat)
-            .coerceAtLeast(0L) / (1024L * 1024L).toDouble()
-    return NativeSettingsRetentionEstimates(
-        size(values.oneShotRetentionTime),
-        size(values.loopingRetentionTime),
-        retentionSecondsForBytes(values.oneShotRetentionSizeBytes, rate, channels, values.sampleFormat),
-        retentionSecondsForBytes(values.loopingRetentionSizeBytes, rate, channels, values.sampleFormat),
-    )
+/** Use the mode mounted before the editor callbacks and the values observed after them. */
+internal fun SettingsSnapshot.retentionReadout(mode: RetentionMode, oneShot: Boolean): String {
+    if (sampleRate <= 0) return "0"
+    val value = CapturePolicy.retentionReadout(mode == RetentionMode.TIME,
+        if (oneShot) oneShotRetentionTime else loopingRetentionTime,
+        if (oneShot) oneShotRetentionSizeBytes else loopingRetentionSizeBytes,
+        sampleRate, channelMode?.channelCount ?: ChannelMode.MONO.channelCount, sampleFormat.bytesPerSample)
+    return if (mode == RetentionMode.TIME) value.toString() else formatRetentionMinutesEstimate(value)
 }

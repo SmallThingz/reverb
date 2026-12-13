@@ -5,6 +5,7 @@ const MAX_PAYLOAD: i64 = 1024 * 1024;
 const MIN_CHUNKS: i64 = 16;
 const TIME: i32 = 1;
 const LOOPING: i32 = 2;
+const PROBE_BOUND: i32 = 4; // grant wire only; older callers expect exactly -1
 
 fn align(bytes: i64, frame: i64) -> i64 {
     bytes - bytes % frame
@@ -75,7 +76,29 @@ fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
 /// recheck its live byte/time budget on every append, even inside the cap.
 pub(crate) fn reverb_writer_grant(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
     let cap = reverb_writer_limit(mode, limit, rate, frame);
-    if cap > 0 && mode & LOOPING == 0 { -1 } else { cap }
+    if cap == 0 || mode & LOOPING != 0 {
+        return cap;
+    }
+    if mode & PROBE_BOUND == 0 {
+        return -1;
+    }
+    // A negative grant authorizes only a non-full probe, never an append.
+    // Its complement is an exclusive bound on current bytes or whole seconds.
+    let bound = if mode & TIME == 0 {
+        (limit - i64::from(frame) + 1).max(0)
+    } else {
+        // Keep the last second on the exact ULP-aware path. At extreme
+        // limits the two rounded products can coincide; grant nothing then.
+        let before = limit - 1;
+        if limit as f64 * rate as f64 - before as f64 * rate as f64 >= 1.0 {
+            before
+        } else {
+            0
+        }
+    };
+    // The aligned inner-write check subtracts a positive i32 request.
+    // Even at the largest byte limit its signed result must stay negative.
+    !bound.min(i64::MAX - i64::from(i32::MAX))
 }
 
 pub(crate) fn reverb_writer_trim(

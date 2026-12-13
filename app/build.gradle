@@ -179,8 +179,8 @@ configurations.configureEach { configuration ->
     }
 }
 
-// Compile manifest identities once on the host, never per ABI. The eight
-// tiles only supply their slot. The receiver binds directly to native Rust.
+// Compile manifest identities once on the host, never per ABI. Tile leaves
+// supply only their static bindings; lifecycle logic stays in the shared owners.
 def tileOutput = layout.buildDirectory.dir('generated/quickSaveTiles')
 def tileTool = tileOutput.map { it.file('emit' + (File.separator == '\\' ? '.exe' : '')) }
 def compileTileEmitter = tasks.register('compileQuickSaveTileEmitter', Exec) {
@@ -200,9 +200,10 @@ def generateTiles = tasks.register('generateQuickSaveTiles', Exec) {
     def manifest = file('src/main/AndroidManifest.xml')
     def service = new File(dir, 'QuickSaveTileService.kt')
     def options = new File(dir, 'QuickSaveTileOptions.kt')
-    inputs.files(tileTool, manifest, service, options)
+    def recording = new File(dir, 'RecordingTileService.kt')
+    inputs.files(tileTool, manifest, service, options, recording)
     outputs.dir(classes)
-    commandLine tileTool.get().asFile.absolutePath, classes.get().asFile, manifest, service, options
+    commandLine tileTool.get().asFile.absolutePath, classes.get().asFile, manifest, service, options, recording
 }
 def tileJar = tasks.register('quickSaveTileJar', Zip) {
     from(generateTiles) { include 'app/smallthingz/reverb/*.class' }

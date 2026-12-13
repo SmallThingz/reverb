@@ -112,8 +112,8 @@ class SettingsRetentionValueAccessibilityTest {
             root.addView(loopingRow)
             oneShot.bind(oneShotRaw, RetentionMode.SIZE, oneShotLabel, environment, false, { oneShotRaw }, { oneShotRaw = it })
             looping.bind(loopingRaw, RetentionMode.SIZE, loopingLabel, environment, false, { loopingRaw }, { loopingRaw = it })
-            oneShotRow.bind(RetentionMode.SIZE, 512.0, 600, environment)
-            loopingRow.bind(RetentionMode.SIZE, 512.0, 600, environment)
+            oneShotRow.bind(RetentionMode.SIZE, "10", environment)
+            loopingRow.bind(RetentionMode.SIZE, "10", environment)
             root.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
             root.layout(0, 0, 400, 800)
@@ -157,7 +157,7 @@ class SettingsRetentionValueAccessibilityTest {
             fun bind(environment: ReverbViewEnvironment) {
                 editor.bind("512", RetentionMode.SIZE, "iii", environment, false, { "512" },
                     { error("A typography bind must not edit the value") })
-                row.bind(RetentionMode.SIZE, 512.0, 600, environment)
+                row.bind(RetentionMode.SIZE, "10", environment)
                 row.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
                 row.layout(0, 0, row.measuredWidth, row.measuredHeight)

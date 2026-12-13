@@ -20,6 +20,37 @@ class NativeSettingsFieldsTest {
         route = InputRouteMode.AUTO, sampleRate = 48_000,
     )
 
+    @Test fun projectedReadoutsKeepTheMountedModeAndFullWidthInactiveValuesNeverBleedThrough() {
+        val sample = base.copy(sampleRate = 524288, sampleFormat = PcmSampleFormat.PCM_8,
+            channelMode = null, oneShotRetentionTime = 1, loopingRetentionTime = 3,
+            oneShotRetentionSizeBytes = 524288L * 90 + 524287, loopingRetentionSizeBytes = Long.MAX_VALUE)
+        assertEquals("1", sample.retentionReadout(RetentionMode.TIME, true))
+        assertEquals("2", sample.retentionReadout(RetentionMode.TIME, false))
+        assertEquals("1.5", sample.retentionReadout(RetentionMode.SIZE, true))
+        assertEquals(formatRetentionMinutesEstimate(Long.MAX_VALUE / 524288), sample.retentionReadout(RetentionMode.SIZE, false))
+        val extreme = sample.copy(retentionMode = RetentionMode.SIZE, channelMode = ChannelMode.STEREO,
+            sampleRate = Int.MAX_VALUE, sampleFormat = PcmSampleFormat.PCM_FLOAT,
+            oneShotRetentionTime = Int.MAX_VALUE, loopingRetentionTime = -1, oneShotRetentionSizeBytes = -1)
+        assertEquals((1L shl 43).toString(), extreme.retentionReadout(RetentionMode.TIME, true))
+        assertEquals("0", extreme.retentionReadout(RetentionMode.TIME, false))
+        assertEquals("0", extreme.retentionReadout(RetentionMode.SIZE, true))
+        assertEquals("0", sample.copy(sampleRate = 0).retentionReadout(RetentionMode.SIZE, false))
+    }
+
+    @Test fun audioResolutionKeepsTheFourExactNormalizedRetentionFields() {
+        val raw = NativeSettingsStoredConfiguration(ExportFormat.WAV, AppThemeMode.SYSTEM,
+            RetentionConfiguration(RetentionMode.SIZE, Long.MAX_VALUE, 4097, -1, Long.MAX_VALUE),
+            PcmSampleFormat.PCM_16, InputRouteMode.AUTO, AudioSourceMode.VOICE_CALL, ChannelMode.MONO,
+            0, null, 5, false, 30, SilenceGatePreferenceSnapshot(null, SilenceGateConfig()), null, null)
+        val options = NativeSettingsAudioOptions(0, routes, 32000, sources)
+        val draft = options.baseline(raw).normalized
+        assertEquals(32000, draft.snapshot.sampleRate)
+        assertEquals(AudioSourceMode.MIC, draft.snapshot.source)
+        assertEquals(Int.MAX_VALUE, draft.snapshot.oneShotRetentionTime)
+        assertEquals(0, draft.snapshot.loopingRetentionTime)
+        assertEquals(SettingsUiDraft.normalized(draft.snapshot), draft)
+    }
+
     @Test fun restoredRateAndDisplayedOrderingMatchTheReleasedListIncludingCustomAndInvalidInput() {
         val standard = standardSampleRates()
         val inputs = standard + listOf(Int.MIN_VALUE, -1, 0, 1, 7351, 44099, 44101, 123456, 655351, Int.MAX_VALUE)

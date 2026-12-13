@@ -171,6 +171,24 @@ pub extern "system" fn duration(_: Env, _: Object, count: i32, a: i32, b: i32, c
 pub extern "system" fn convert_retention(
     _: Env, _: Object, to_bytes: u8, amount: i64, rate: i32, channels: i32, width: i32,
 ) -> i64 {
+    retention_units(to_bytes, amount, rate, channels, width)
+}
+
+// A time editor displays whole MiB; a size editor displays minutes from
+// integer seconds. Preserve the original conversion to f64 before rounding.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionReadout"]
+pub extern "system" fn retention_readout(
+    _: Env, _: Object, time: u8, seconds: i32, bytes: i64, rate: i32, channels: i32, width: i32,
+) -> i64 {
+    let amount = if time != 0 { i64::from(seconds) } else { bytes };
+    let converted = retention_units(time, amount, rate, channels, width);
+    if time == 0 { return converted; }
+    let mib = converted as f64 / 1_048_576.;
+    let whole = mib as i64;
+    whole + i64::from(mib - whole as f64 >= 0.5)
+}
+
+fn retention_units(to_bytes: u8, amount: i64, rate: i32, channels: i32, width: i32) -> i64 {
     if amount <= 0 || rate <= 0 || channels <= 0 || !matches!(width, 1 | 2 | 4) { return 0; }
     let per_second = (i64::from(rate) * i64::from(channels)).wrapping_mul(i64::from(width));
     if per_second <= 0 { return 0; }

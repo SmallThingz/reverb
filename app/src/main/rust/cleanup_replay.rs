@@ -122,3 +122,29 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_OutputCleanupReplay_route(
     };
     u8::from(result.unwrap_or(false))
 }
+
+// One symbol for both phases, so a mismatched library fails before publication.
+#[export_name = "Java_app_smallthingz_reverb_OutputCleanupReplay_stageRecovery"]
+pub extern "system" fn stage_recovery(
+    _: Env, _: Object, op: i32, code: i32, flag: u8, tracked: u8, format: i32,
+) -> i32 {
+    match op {
+        // Plan: (kind, current, tracked, format). Never promote COPY, a live
+        // session or an inconsistent marker. Format 0 queries eligibility only.
+        0 if flag == 0 => match (code, tracked, format) {
+            (1, _, 0) | (2, 1, 0) => 1,
+            (1, 0, 1) => 1, // fresh WAV proof
+            (2, 1, 1) => 2, // WAV observation against marker
+            (2, 1, 2) => 3, // marker-backed FLAC
+            _ => 0,
+        },
+        // Receipt: (previous, published). Earlier success still requires
+        // relisting, but never grants retirement for a later failed publish.
+        1 if tracked == 0 && format == 0 => match (code, flag) {
+            (0..=2, 1) => 3, // retire this exact proof and relist
+            (2, _) => 2,     // relist without retirement
+            _ => 1,          // refresh suppression only
+        },
+        _ => 0,
+    }
+}

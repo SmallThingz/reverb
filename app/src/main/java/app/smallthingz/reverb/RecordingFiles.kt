@@ -3014,15 +3014,79 @@ internal fun readRecoverableStagingFile(file: File): RecoverableStagingWav? {
 }
 
 // Failed publication can change suppression; only success requires relisting.
-private enum class StagedRecoveryOutcome { NONE, ATTEMPTED, PUBLISHED }
+private const val STAGE_NONE = 0
+private const val STAGE_PUBLISHED = 2 // 1 means refresh suppression without relisting.
+private const val RETIRE_AND_RELIST = 3
+
+// Staging plans never substitute a COPY receipt or a marker for a fresh WAV inspection.
+private const val LEGACY_WAV = 1
+private const val TRACKED_WAV = 2
+private const val TRACKED_FLAC = 3
+
+private fun recoverListedStage(
+    context: Context,
+    recovery: StagingOutputRecovery,
+    previous: Int,
+    file: File?,
+    directory: File?,
+    document: DocumentTreeEntry?,
+    tree: Uri?,
+): Int {
+    val metadata = recovery.metadata
+    val name = metadata.finalDisplayName
+    val format = when {
+        name.endsWith(".flac", ignoreCase = true) -> ExportFormat.FLAC
+        name.endsWith(".wav", ignoreCase = true) -> ExportFormat.WAV
+        else -> return previous
+    }
+    val plan = OutputCleanupReplay.stagingPlan(metadata.kind.storageCode.toInt(),
+        metadata.sessionId == OUTPUT_STAGING_SESSION_ID, recovery.fingerprint != null, format.storageCode.toInt())
+    val observation = when (plan) {
+        LEGACY_WAV, TRACKED_WAV -> runCatching {
+            if (file != null) readRecoverableStagingFile(file)
+            else context.contentResolver.openInputStream(document!!.uri)?.use(::readRecoverableStagingWav)
+        }.onFailure {
+            val source = if (file != null) "recording $file" else "document ${document!!.uri}"
+            Log.w(TAG, "Unable to inspect staging $source", it)
+        }.getOrNull() ?: return previous
+        TRACKED_FLAC -> null
+        else -> return previous
+    }
+    val mime = if (plan == TRACKED_FLAC) "audio/flac" else document?.mimeType ?: guessMimeType(name)
+    val target = if (file != null) RecordingOutputTarget(file.absolutePath, name, mime,
+        RecordingStorageType.FILE, directory!!.absolutePath,
+        resolveRecordingStartTimeMillis(name, file.lastModified()), file = file, staging = true)
+    else RecordingOutputTarget(document!!.uri.toString(), name, mime,
+        RecordingStorageType.DOCUMENT, tree!!.toString(),
+        resolveRecordingStartTimeMillis(name, document.modifiedMillis), uri = document.uri, staging = true)
+    val expected = when {
+        plan != LEGACY_WAV -> recovery.fingerprint
+        file != null -> readStableFileOutputFingerprint(file)
+        else -> readStableOutputFingerprint(context, target.storageType, document!!.uri.toString())
+    } ?: return previous
+    if (observation != null && !copyDigestMatches(observation.digest, expected.digest)) return previous
+    val published = runCatching { finalizeOutputTarget(context, target, expected) }.onFailure {
+        val message = when {
+            plan == TRACKED_FLAC -> "Unable to recover verified FLAC staging ${target.id}"
+            file != null -> "Unable to publish recovered staging recording $file"
+            else -> "Unable to publish recovered staging document ${document!!.uri}"
+        }
+        Log.w(TAG, message, it)
+    }.isSuccess
+    val receipt = OutputCleanupReplay.stagingReceipt(previous, published)
+    check(receipt in 1..RETIRE_AND_RELIST && (receipt == RETIRE_AND_RELIST) == published)
+    if (receipt != RETIRE_AND_RELIST) return receipt
+    removeVerifiedExportStaging(context, target.storageType, target.id, expected)
+    return STAGE_PUBLISHED
+}
 
 private fun recoverStagedFileOutputs(
     context: Context,
     directory: File,
     files: Array<File>,
     suppressedIds: Set<String>,
-): StagedRecoveryOutcome {
-    var outcome = StagedRecoveryOutcome.NONE
+): Int {
+    var outcome = STAGE_NONE
     files.forEach { file ->
         if (file.absolutePath in suppressedIds) return@forEach
         if (FileCopyPublications.sourceIsActive(file.absolutePath)) return@forEach
@@ -3033,43 +3097,7 @@ private fun recoverStagedFileOutputs(
         val recovery = resolveStagingOutputRecovery(name) {
             verifiedExportStagingRecovery(context, RecordingStorageType.FILE, file.absolutePath)
         } ?: return@forEach
-        val metadata = recovery.metadata
-        val trackedFingerprint = recovery.fingerprint
-        if (!shouldRecoverStagingOutput(metadata, verifiedTrackedExport = trackedFingerprint != null)) return@forEach
-        if (metadata.finalDisplayName.endsWith(".flac", ignoreCase = true)) {
-            if (trackedFingerprint == null) return@forEach
-            val target = RecordingOutputTarget(file.absolutePath, metadata.finalDisplayName, "audio/flac",
-                RecordingStorageType.FILE, directory.absolutePath,
-                resolveRecordingStartTimeMillis(metadata.finalDisplayName, file.lastModified()), file = file, staging = true)
-            if (outcome == StagedRecoveryOutcome.NONE) outcome = StagedRecoveryOutcome.ATTEMPTED
-            val recovered = runCatching { finalizeOutputTarget(context, target, trackedFingerprint) }
-                .onFailure { Log.w(TAG, "Unable to recover verified FLAC staging ${target.id}", it) }.isSuccess
-            if (recovered) removeVerifiedExportStaging(context, target.storageType, target.id, trackedFingerprint)
-            if (recovered) outcome = StagedRecoveryOutcome.PUBLISHED
-            return@forEach
-        }
-        if (!metadata.finalDisplayName.endsWith(".${ExportFormat.WAV.extension}", ignoreCase = true)) return@forEach
-        val observation = runCatching { readRecoverableStagingFile(file) }
-            .onFailure { Log.w(TAG, "Unable to inspect staging recording $file", it) }
-            .getOrNull() ?: return@forEach
-        val target = RecordingOutputTarget(
-            id = file.absolutePath,
-            displayName = metadata.finalDisplayName,
-            mimeType = guessMimeType(metadata.finalDisplayName),
-            storageType = RecordingStorageType.FILE,
-            directoryId = directory.absolutePath,
-            startedAtMillis = resolveRecordingStartTimeMillis(metadata.finalDisplayName, file.lastModified()),
-            file = file,
-            staging = true,
-        )
-        val publishFingerprint = trackedFingerprint ?: readStableFileOutputFingerprint(file) ?: return@forEach
-        if (!copyDigestMatches(observation.digest, publishFingerprint.digest)) return@forEach
-        if (outcome == StagedRecoveryOutcome.NONE) outcome = StagedRecoveryOutcome.ATTEMPTED
-        val recovered = runCatching { finalizeOutputTarget(context, target, publishFingerprint) }
-            .onFailure { Log.w(TAG, "Unable to publish recovered staging recording $file", it) }
-            .isSuccess
-        if (recovered) removeVerifiedExportStaging(context, target.storageType, target.id, publishFingerprint)
-        if (recovered) outcome = StagedRecoveryOutcome.PUBLISHED
+        outcome = recoverListedStage(context, recovery, outcome, file, directory, null, null)
     }
     return outcome
 }
@@ -3152,8 +3180,8 @@ private fun recoverStagedDocumentOutputs(
     treeUri: Uri,
     files: List<DocumentTreeEntry>,
     suppressedIds: Set<String>,
-): StagedRecoveryOutcome {
-    var outcome = StagedRecoveryOutcome.NONE
+): Int {
+    var outcome = STAGE_NONE
     files.forEach { file ->
         if (file.uri.toString() in suppressedIds) return@forEach
         val name = file.name ?: return@forEach
@@ -3161,48 +3189,7 @@ private fun recoverStagedDocumentOutputs(
         val recovery = resolveStagingOutputRecovery(name) {
             verifiedExportStagingRecovery(context, RecordingStorageType.DOCUMENT, file.uri.toString())
         } ?: return@forEach
-        val metadata = recovery.metadata
-        val trackedFingerprint = recovery.fingerprint
-        if (!shouldRecoverStagingOutput(metadata, verifiedTrackedExport = trackedFingerprint != null)) return@forEach
-        if (metadata.finalDisplayName.endsWith(".flac", ignoreCase = true)) {
-            if (trackedFingerprint == null) return@forEach
-            val target = RecordingOutputTarget(file.uri.toString(), metadata.finalDisplayName, "audio/flac",
-                RecordingStorageType.DOCUMENT, treeUri.toString(),
-                resolveRecordingStartTimeMillis(metadata.finalDisplayName, file.modifiedMillis), uri = file.uri, staging = true)
-            if (outcome == StagedRecoveryOutcome.NONE) outcome = StagedRecoveryOutcome.ATTEMPTED
-            val recovered = runCatching { finalizeOutputTarget(context, target, trackedFingerprint) }
-                .onFailure { Log.w(TAG, "Unable to recover verified FLAC staging ${target.id}", it) }.isSuccess
-            if (recovered) removeVerifiedExportStaging(context, target.storageType, target.id, trackedFingerprint)
-            if (recovered) outcome = StagedRecoveryOutcome.PUBLISHED
-            return@forEach
-        }
-        if (!metadata.finalDisplayName.endsWith(".${ExportFormat.WAV.extension}", ignoreCase = true)) return@forEach
-        val observation = runCatching {
-            context.contentResolver.openInputStream(file.uri)?.use(::readRecoverableStagingWav)
-        }.onFailure { Log.w(TAG, "Unable to inspect staging document ${file.uri}", it) }
-            .getOrNull() ?: return@forEach
-        val target = RecordingOutputTarget(
-            id = file.uri.toString(),
-            displayName = metadata.finalDisplayName,
-            mimeType = file.mimeType ?: guessMimeType(metadata.finalDisplayName),
-            storageType = RecordingStorageType.DOCUMENT,
-            directoryId = treeUri.toString(),
-            startedAtMillis = resolveRecordingStartTimeMillis(metadata.finalDisplayName, file.modifiedMillis),
-            uri = file.uri,
-            staging = true,
-        )
-        val publishFingerprint = trackedFingerprint ?: readStableOutputFingerprint(
-            context,
-            RecordingStorageType.DOCUMENT,
-            file.uri.toString(),
-        ) ?: return@forEach
-        if (!copyDigestMatches(observation.digest, publishFingerprint.digest)) return@forEach
-        if (outcome == StagedRecoveryOutcome.NONE) outcome = StagedRecoveryOutcome.ATTEMPTED
-        val recovered = runCatching { finalizeOutputTarget(context, target, publishFingerprint) }
-            .onFailure { Log.w(TAG, "Unable to publish recovered staging document ${file.uri}", it) }
-            .isSuccess
-        if (recovered) removeVerifiedExportStaging(context, target.storageType, target.id, publishFingerprint)
-        if (recovered) outcome = StagedRecoveryOutcome.PUBLISHED
+        outcome = recoverListedStage(context, recovery, outcome, null, null, file, treeUri)
     }
     return outcome
 }
@@ -3259,14 +3246,14 @@ private fun listFileDirectoryRecordings(
         throw IOException("Unable to list recordings directory: ${directory.absolutePath}")
     }
     val recovery = recoverStagedFileOutputs(context, directory, files, suppressedIds)
-    if (recovery == StagedRecoveryOutcome.PUBLISHED) {
+    if (recovery == STAGE_PUBLISHED) {
         files = directory.listFiles() ?: throw IOException("Unable to relist recordings directory: ${directory.absolutePath}")
     }
     // Failed recovery can durably suppress a visible result even when no recovery succeeds.
     // Keep both snapshots so this scan cannot relax an earlier suppression during replay.
-    val recoveredSuppressedIds = if (recovery == StagedRecoveryOutcome.NONE) emptySet()
+    val recoveredSuppressedIds = if (recovery == STAGE_NONE) emptySet()
     else pendingOutputCleanupIds(context)
-    val recoveredCopyCandidates = if (recovery == StagedRecoveryOutcome.NONE) emptySet()
+    val recoveredCopyCandidates = if (recovery == STAGE_NONE) emptySet()
     else pendingFileCopyCandidateIds(FileCopyPublications.snapshot(context))
     return files.asSequence()
         .filter { file ->
@@ -3452,12 +3439,12 @@ private fun listDocumentTreeRecordings(
 ): List<RecordingEntity> {
     var files = queryDocumentTreeEntries(context, treeUri)
     val recovery = recoverStagedDocumentOutputs(context, treeUri, files, suppressedIds)
-    if (recovery == StagedRecoveryOutcome.PUBLISHED) {
+    if (recovery == STAGE_PUBLISHED) {
         files = queryDocumentTreeEntries(context, treeUri)
     }
     // Recovery can reject and suppress a published copy before another entry succeeds.
     // Read the journal after recovery/relisting, retaining the original exclusions too.
-    val recoveredSuppressedIds = if (recovery == StagedRecoveryOutcome.NONE) emptySet()
+    val recoveredSuppressedIds = if (recovery == STAGE_NONE) emptySet()
     else pendingOutputCleanupIds(context)
     return files.asSequence()
         .filter { it.isFile }
@@ -3948,12 +3935,8 @@ internal fun shouldRecoverStagingOutput(
     verifiedTrackedExport: Boolean = false,
 ): Boolean {
     val resolved = metadata ?: return false
-    if (resolved.sessionId == currentSessionId) return false
-    return when (resolved.kind) {
-        StagingOutputKind.EXPORT -> true // Legacy staging predates durable verification markers.
-        StagingOutputKind.EXPORT_TRACKED -> verifiedTrackedExport
-        StagingOutputKind.COPY -> false
-    }
+    return OutputCleanupReplay.stagingPlan(resolved.kind.storageCode.toInt(), resolved.sessionId == currentSessionId,
+        verifiedTrackedExport, 0) == 1
 }
 
 internal fun canRecoverPendingMedia(sizeBytes: Long, durationMillis: Long): Boolean =

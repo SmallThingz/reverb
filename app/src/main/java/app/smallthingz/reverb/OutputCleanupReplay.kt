@@ -6,6 +6,11 @@ import java.util.function.IntUnaryOperator
 internal object OutputCleanupReplay {
     init { System.loadLibrary("reverb_file_move") }
     external fun scan(raw: String, staging: Boolean, hint: Boolean): IntArray?
+    // Resolve both operations before publication; no first-time JNI link after finalize.
+    fun stagingPlan(kind: Int, current: Boolean, tracked: Boolean, format: Int) =
+        stageRecovery(0, kind, current, tracked, format)
+    fun stagingReceipt(previous: Int, published: Boolean) = stageRecovery(1, previous, published, false, 0)
+    private external fun stageRecovery(op: Int, code: Int, flag: Boolean, tracked: Boolean, format: Int): Int
     enum class Step {
         CLAIM, OBSERVE, VERIFY, CONFIRM_MISSING, CONFIRM_PARENT, DELETE,
         MATCH_EXPECTED, INSTALL, REVOKE_STAGING, RETIRE_SNAPSHOT, RETIRE_EXACT,

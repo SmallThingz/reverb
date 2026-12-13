@@ -181,6 +181,12 @@ internal class NativeSettingsSections(
             { owner.retentionModeChanged(activation, it) }, first, second)
         return object : NativeSettingsSection {
             override val view = body
+            private var source: SettingsSnapshot? = null
+            private var sourceMode: RetentionMode? = null
+            // Cache only the ASCII number (fixed Locale.US), never Android's localized label.
+            private var firstReadout = ""
+            private var secondReadout = ""
+
             override fun bind() {
                 val state = owner.state
                 activation = state.activation
@@ -206,9 +212,17 @@ internal class NativeSettingsSections(
                     },
                     onRawChanged = { owner.retentionChanged(activation, mode, false, it) },
                 )
-                val estimates = owner.estimates
-                first.bind(mode, estimates.oneShotSizeMb, estimates.oneShotSeconds, env)
-                second.bind(mode, estimates.loopingSizeMb, estimates.loopingSeconds, env)
+                val current = owner.snapshot
+                if (current !== source || mode != sourceMode) {
+                    firstReadout = current.retentionReadout(mode, true)
+                    secondReadout = current.retentionReadout(mode, false)
+                    source = current
+                    sourceMode = mode
+                }
+                // A reentrant bind of the first row must not change its partner in this pass.
+                val looping = secondReadout
+                first.bind(mode, firstReadout, env)
+                second.bind(mode, looping, env)
                 val errors = owner.errors
                 val error = if (mode == RetentionMode.TIME) errors.oneShotTime ?: errors.loopingTime
                     else errors.oneShotSize ?: errors.loopingSize

@@ -17,6 +17,7 @@ internal object CapturePolicy {
     external fun exportEdge(mode: Int, available: Double, first: Float, second: Float, limit: Double, end: Boolean): Double
     external fun durationSeconds(count: Int, first: Int, second: Int, third: Int): Int
     external fun convertRetention(toBytes: Boolean, amount: Long, rate: Int, channels: Int, width: Int): Long
+    external fun retentionReadout(timeMode: Boolean, seconds: Int, bytes: Long, rate: Int, channels: Int, width: Int): Long
     external fun enabledValue(size: Boolean, frame: Int, enabled: Boolean, current: Long, fallback: Long): Long
     external fun availableBuffers(size: Boolean, loopTime: Long, loopSize: Long, oneTime: Long, oneSize: Long, frame: Int): Int
     const val MANUAL = 0

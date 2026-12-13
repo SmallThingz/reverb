@@ -12,6 +12,21 @@ const TILES: [&str; 8] = [
 ];
 struct Class(Vec<u8>);
 impl Class {
+    // Boot, recording tiles and open share the first nine constant pool entries.
+    fn component(name: &str, parent: &str, count: u16) -> Self {
+        let mut c = Self(Vec::new());
+        c.words(&[0xcafe, 0xbabe, 0, 61, count]);
+        c.utf(&format!("app/smallthingz/reverb/{name}"));
+        c.cp(7, &[1]);
+        c.utf(parent);
+        c.cp(7, &[3]);
+        c.utf("<init>");
+        c.utf("()V");
+        c.utf("Code");
+        c.cp(12, &[5, 6]);
+        c.cp(10, &[4, 8]); // 9 super()
+        c
+    }
     fn u16(&mut self, n: u16) {
         self.0.extend(n.to_be_bytes())
     }
@@ -56,19 +71,59 @@ fn class(name: &str, slot: u8) -> Vec<u8> {
     c.0
 }
 
+// Resolve enum and resource fields by name. Never bake in an ordinal or a
+// variant's numeric resource ID, or store three copies on each tile instance.
+fn recording_tile(name: &str, slot: &str, suffix: &str) -> Vec<u8> {
+    let mut c = Class::component(name, "app/smallthingz/reverb/RecordingTileService", 34);
+    let buffer = "Lapp/smallthingz/reverb/ReverbService$BufferSlot;";
+    for (id, owner, field, ty, getter) in [
+        (
+            10,
+            "ReverbService$BufferSlot",
+            slot,
+            buffer,
+            "getBufferSlot",
+        ),
+        (
+            18,
+            "R$string",
+            &format!("quick_tile_{suffix}"),
+            "I",
+            "getLabelRes",
+        ),
+        (
+            26,
+            "R$drawable",
+            &format!("ic_qs_{suffix}"),
+            "I",
+            "getIconRes",
+        ),
+    ] {
+        c.utf(&format!("app/smallthingz/reverb/{owner}"));
+        c.cp(7, &[id]);
+        c.utf(field);
+        c.utf(ty);
+        c.cp(12, &[id + 2, id + 3]);
+        c.cp(9, &[id + 1, id + 4]);
+        c.utf(getter);
+        c.utf(&format!("(){ty}"));
+    }
+    c.words(&[0x31, 2, 4, 0, 0, 4]);
+    c.method(1, 5, 6, 1, &[0x2a, 0xb7, 0, 9, 0xb1]);
+    for (id, ret) in [(10u8, 0xb0), (18, 0xac), (26, 0xac)] {
+        // protected getter: getstatic named field; areturn/ireturn
+        c.method(4, id as u16 + 6, id as u16 + 7, 1, &[0xb2, 0, id + 5, ret]);
+    }
+    c.u16(0);
+    c.0
+}
+
 fn boot_receiver() -> Vec<u8> {
-    let name = "app/smallthingz/reverb/BootCompletedReceiver";
-    let mut c = Class(Vec::new());
-    c.words(&[0xcafe, 0xbabe, 0, 61, 23]);
-    c.utf(name);
-    c.cp(7, &[1]);
-    c.utf("android/content/BroadcastReceiver");
-    c.cp(7, &[3]);
-    c.utf("<init>");
-    c.utf("()V");
-    c.utf("Code");
-    c.cp(12, &[5, 6]);
-    c.cp(10, &[4, 8]);
+    let mut c = Class::component(
+        "BootCompletedReceiver",
+        "android/content/BroadcastReceiver",
+        23,
+    );
     c.utf("deliver");
     c.utf("java/lang/System");
     c.cp(7, &[11]);
@@ -100,17 +155,11 @@ fn boot_receiver() -> Vec<u8> {
 // The framework owns the instance and its two nullable strong references.
 // Rust receives identity-checked lifecycle events, not fragile enum ordinals.
 fn recording_open() -> Vec<u8> {
-    let mut c = Class(Vec::new());
-    c.words(&[0xcafe, 0xbabe, 0, 61, 64]);
-    c.utf("app/smallthingz/reverb/RecordingOpenActivity");
-    c.cp(7, &[1]);
-    c.utf("androidx/activity/ComponentActivity");
-    c.cp(7, &[3]);
-    c.utf("<init>");
-    c.utf("()V");
-    c.utf("Code");
-    c.cp(12, &[5, 6]);
-    c.cp(10, &[4, 8]); // 9 super()
+    let mut c = Class::component(
+        "RecordingOpenActivity",
+        "androidx/activity/ComponentActivity",
+        64,
+    );
     c.utf("androidx/lifecycle/LifecycleEventObserver");
     c.cp(7, &[10]); // 11
     c.utf("java/lang/System");
@@ -206,6 +255,7 @@ fn main() {
     let manifest = source().replace("\r\n", "\n");
     let service = source();
     let options = source();
+    let recording = source().replace("\r\n", "\n");
     assert_eq!(
         service
             .lines()
@@ -295,7 +345,58 @@ fn main() {
             android:taskAffinity=""
             android:theme="@style/Theme.Reverb.QuickTileAction" />"#
     ));
+    let recording_tiles = [
+        ("OneShotRecordingTileService", "ONE_SHOT", "one_shot"),
+        ("LoopingRecordingTileService", "LOOPING", "looping"),
+    ];
+    assert!(recording.contains(
+        "abstract class RecordingTileService : TileService() {
+    protected abstract val bufferSlot: ReverbService.BufferSlot
+    protected abstract val labelRes: Int
+    protected abstract val iconRes: Int
+"
+    ));
+    for (name, slot, suffix) in recording_tiles {
+        assert!(!recording.contains(&format!("class {name} ")));
+        assert_eq!(
+            recording
+                .matches(&format!(
+                    "ReverbService.BufferSlot.{slot} to {name}::class.java,"
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(manifest.matches(&format!(".{name}\"")).count(), 1);
+        assert!(
+            manifest.contains(&format!(
+                r#"<service
+            android:name=".{name}"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_{suffix}"
+            android:label="@string/quick_tile_{suffix}"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>"#
+            )),
+            "unexpected {name} binding contract"
+        );
+    }
     fs::create_dir_all(&dir).unwrap();
+    for (name, slot, suffix) in recording_tiles {
+        fs::write(
+            dir.join(format!("{name}.class")),
+            recording_tile(name, slot, suffix),
+        )
+        .unwrap();
+    }
     fs::write(dir.join("RecordingOpenActivity.class"), recording_open()).unwrap();
     fs::write(dir.join("BootCompletedReceiver.class"), boot_receiver()).unwrap();
     for (slot, name) in TILES.iter().enumerate() {
@@ -303,7 +404,7 @@ fn main() {
     }
     assert_eq!(
         fs::read_dir(dir).unwrap().count(),
-        TILES.len() + 2,
+        TILES.len() + recording_tiles.len() + 2,
         "unexpected generated item; clean and rebuild"
     );
 }

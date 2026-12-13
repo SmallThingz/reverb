@@ -397,7 +397,8 @@ internal class PersistentAudioChunkStore internal constructor(
         configuredSampleRate = normalizedSampleRate
         configuredChannelCount = normalizedChannelCount
         configuredSampleFormat = sampleFormat
-        writerGrant = CaptureWriter.grant(writerMode, retentionValue, configuredSampleRate, normalizedFrameBytes)
+        writerGrant = CaptureWriter.grant(writerMode or CaptureWriter.PROBE_BOUND,
+            retentionValue, configuredSampleRate, normalizedFrameBytes)
 
         if (overwriteOldest && activeRecord != null && retentionExceededLocked()) {
             finalizeActiveLocked()
@@ -655,6 +656,14 @@ internal class PersistentAudioChunkStore internal constructor(
         if (overwriteOldest) return retentionValue <= 0L
         val frameBytes = configuredFrameBytesLocked()
         if (frameBytes <= 0 || retentionValue <= 0L) return true
+        if (writerGrant < 0L) {
+            // Query the current totals, not a cached result. Resize replaces the grant.
+            val bound = writerGrant.inv()
+            when (retentionMode) {
+                RetentionMode.SIZE -> if (retainedPayloadBytes < bound) return false
+                RetentionMode.TIME -> if (retainedDurationSeconds < bound.toDouble()) return false
+            }
+        }
         return writableBytesLocked(frameBytes) < frameBytes.toLong()
     }
 

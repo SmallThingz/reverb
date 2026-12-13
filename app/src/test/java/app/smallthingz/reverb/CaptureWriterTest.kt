@@ -5,6 +5,56 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureWriterTest {
+    @Test fun probeWireKeepsLegacyCallersAndSignedWriteArithmeticSafe() {
+        for (rate in listOf(1, 44100, 48000, 96000, Int.MAX_VALUE)) {
+            for (frame in listOf(1, 2, 4, 6, 8)) {
+                for (limit in listOf(1L, 2L, 65535L, 86400L, 1L shl 53, (1L shl 53) + 1, Long.MAX_VALUE)) {
+                    fun probe(mode: Int): Long {
+                        fun grant(flags: Int) = CaptureWriter.grant(mode or flags, limit, rate, frame)
+                        assertEquals(-1L, grant(0))
+                        assertEquals(grant(CaptureWriter.LOOPING),
+                            grant(CaptureWriter.LOOPING or CaptureWriter.PROBE_BOUND))
+                        val encoded = grant(CaptureWriter.PROBE_BOUND)
+                        assertTrue(encoded < 0L && encoded - Int.MAX_VALUE < 0L)
+                        return encoded.inv()
+                    }
+                    val bytes = probe(CaptureWriter.SIZE)
+                    assertEquals((limit - frame + 1).coerceIn(0L, Long.MAX_VALUE - Int.MAX_VALUE), bytes)
+                    if (bytes > 0L) assertTrue(CaptureWriter.available(
+                        CaptureWriter.SIZE, limit, bytes - 1, 0.0, rate, frame) >= frame)
+                    val seconds = probe(CaptureWriter.TIME)
+                    assertTrue(seconds in 0L until limit)
+                    if (limit == 86400L) assertEquals(limit - 1, seconds)
+                    if (seconds > 0L) assertTrue(CaptureWriter.available(
+                        CaptureWriter.TIME, limit, 0, Math.nextDown(seconds.toDouble()), rate, frame) >= frame)
+                }
+            }
+        }
+    }
+
+    @Test fun negativeProbeCannotWrapIntoWriteAuthorityOrSurviveAResize() {
+        withTestDirectory("build/tmp/capture-probe", "store-") { root ->
+            PersistentAudioChunkStore(root, overwriteOldest = false).use { store ->
+                val pcm = ByteArray(1024 * 1024 + 32)
+                store.configure(RetentionMode.SIZE, Long.MAX_VALUE, 48000, 1, PcmSampleFormat.PCM_8)
+                assertFalse(store.isFull())
+                assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
+                assertEquals(2, checkNotNull(store.peekSnapshot()).chunkCount)
+                store.configure(RetentionMode.SIZE, pcm.size.toLong(), 48000, 1, PcmSampleFormat.PCM_8)
+                assertTrue(store.isFull())
+                assertEquals(0, store.append(pcm, 0, 4))
+                store.configure(RetentionMode.TIME, 24, 44100, 1, PcmSampleFormat.PCM_16)
+                assertFalse(store.isFull())
+                val left = CaptureWriter.available(CaptureWriter.TIME, 24, pcm.size.toLong(),
+                    store.durationSeconds(), 44100, 2).toInt()
+                assertEquals(left - 2, store.append(pcm, 0, left - 2))
+                assertFalse(store.isFull())
+                assertEquals(2, store.append(pcm, 0, 4))
+                assertTrue(store.isFull())
+            }
+        }
+    }
+
     @Test fun onlyLoopingCanAdmitInnerWritesWithoutConsultingTheLiveBudget() {
         for (mode in listOf(CaptureWriter.SIZE, CaptureWriter.TIME)) {
             assertEquals(0L, CaptureWriter.grant(mode, 0L, 48000, 4))

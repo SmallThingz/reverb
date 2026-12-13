@@ -200,6 +200,29 @@ class NativeSettingsForegroundCoverageTest {
         assertSame(wheel, descendants(notification).filterIsInstance<NativeDurationWheelView>().single())
     }
 
+    @Test fun retainedReadoutsFollowModeAndRateAcrossThemeRebinds() = Fixture().use { f ->
+        val section = f.section(SettingsSectionKey.RETENTION)
+        val draft = f.owner.state.displayed
+        val sample = draft.snapshot.copy(sampleRate = 524288, sampleFormat = PcmSampleFormat.PCM_8,
+            channelMode = ChannelMode.MONO, oneShotRetentionTime = 1, loopingRetentionTime = 3,
+            oneShotRetentionSizeBytes = 524288L * 90, loopingRetentionSizeBytes = 524288L * 120)
+        fun show(value: SettingsSnapshot, resource: Int, first: String, second: String) {
+            f.owner.draft.edited(SettingsUiDraft.normalized(value))
+            for (env in listOf(f.dark, f.light, f.dark)) {
+                f.rebind(section, env)
+                val rows = descendants(section.view).filterIsInstance<SettingsRetentionValueView>().toList()
+                assertEquals(2, rows.size)
+                for ((row, number) in rows.zip(listOf(first, second))) {
+                    val expected = f.context.getString(resource, number)
+                    assertTrue(descendants(row).filterIsInstance<ParagraphView>().any { it.getText() == expected })
+                }
+            }
+        }
+        show(sample, R.string.retention_size_estimate, "1", "2")
+        show(sample.copy(retentionMode = RetentionMode.SIZE), R.string.retention_time_estimate, "1.5", "2")
+        show(sample.copy(sampleRate = 1048576), R.string.retention_size_estimate, "1", "3")
+    }
+
     @Test fun bothAppRetentionEditorsShareVisibleForegroundGrainAndSurviveThemeAndModeChanges() = Fixture().use { f ->
         val section = f.section(SettingsSectionKey.RETENTION)
         val editors = descendants(section.view).filterIsInstance<SettingsRetentionInputView>().toList()

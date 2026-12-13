@@ -139,3 +139,38 @@ fn reading_an_interrupted_plan_and_retiring_it_are_different_grants() {
         }
     }
 }
+
+#[path = "../../main/rust/cleanup_replay.rs"]
+mod cleanup_replay;
+
+#[test]
+fn stage_plans_distinguish_eligibility_from_proof_and_marker_authority() {
+    let invoke = |op, code, flag, tracked, format| {
+        cleanup_replay::stage_recovery(null_mut(), null_mut(), op, code, flag, tracked, format)
+    };
+    for kind in 0..=4 {
+        for current in [0, 1] {
+            for marker in [0, 1] {
+                let plan = |format| invoke(0, kind, current, marker, format);
+                let eligible = current == 0 && (kind == 1 || kind == 2 && marker == 1);
+                assert_eq!(plan(0), i32::from(eligible));
+                let legacy = eligible && kind == 1 && marker == 0;
+                let tracked = eligible && kind == 2;
+                assert_eq!(plan(1), if legacy { 1 } else if tracked { 2 } else { 0 });
+                assert_eq!(plan(2), if tracked { 3 } else { 0 });
+                assert_eq!(plan(3), 0);
+            }
+        }
+    }
+    for prior in 0..=2 {
+        let receipt = |published| invoke(1, prior, published, 0, 0);
+        assert_eq!(receipt(1), 3); // exact proof may retire, relist
+        assert_eq!(receipt(0), 1.max(prior)); // no retirement, keep earlier relist
+    }
+    for prior in [-1, 3] {
+        assert_ne!(invoke(1, prior, 1, 0, 0), 3);
+    }
+    assert_eq!(invoke(1, 2, 1, 1, 0), 0);
+    assert_eq!(invoke(1, 2, 1, 0, 1), 0);
+    assert_eq!(invoke(2, 2, 1, 0, 0), 0);
+}
