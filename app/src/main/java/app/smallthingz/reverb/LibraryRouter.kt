@@ -26,4 +26,11 @@ internal object LibraryRouter {
     const val KEEP = -3
     external fun placement(count: Int, keyed: Boolean, index: Int): Int
     external fun save(keyed: Boolean, index: Int, offset: Int, actualIndex: Int, actualOffset: Int): Long
+
+    const val REVEAL_UNCHANGED = 0
+    const val REVEAL_START = 1
+    const val REVEAL_SUPPRESSED = 2
+    const val REVEAL_RETIRE = 3
+    const val REVEAL_ACCEPT = 4
+    external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
 }

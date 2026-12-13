@@ -5,10 +5,48 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.zip.CRC32
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CaptureIndexTest {
+    @Test fun encodeInPlacePreservesEveryWireFieldAndLeavesTheTrailerForCrc() {
+        val actual = ByteBuffer.allocate(28 + 48 * 6).order(ByteOrder.LITTLE_ENDIAN)
+        val wire = ByteBuffer.allocate(actual.capacity()).order(ByteOrder.LITTLE_ENDIAN)
+        wire.putInt(0x52564958).putInt(2).putLong(Long.MAX_VALUE).putInt(3).putInt(6)
+        repeat(6) { i ->
+            val id = i - 3
+            val state = 1 + i % 2
+            val channels = 2 - i % 2
+            val format = 1 + i % 3
+            val timestamp = Long.MIN_VALUE + i
+            val crc = Int.MIN_VALUE + i
+            actual.putInt(id).putInt(state or (channels shl 8) or (format shl 16))
+                .putLong(timestamp).putLong(1024).putLong(128).putInt(48000).putInt(crc)
+            wire.putInt(id).putInt(state).putLong(timestamp).putLong(1024).putLong(128)
+                .putInt(48000).putInt(channels).putInt(format).putInt(crc)
+        }
+        val end = wire.position()
+        actual.putInt(end, 1234)
+        wire.putInt(end, 1234)
+        assertEquals(end, CaptureWriter.encodeIndex(actual.array(), 0, 6, Long.MAX_VALUE, 3))
+        assertArrayEquals(wire.array(), actual.array())
+    }
+
+    @Test fun malformedEncoderRequestsCannotPublishPartialHeaders() {
+        for (size in listOf(0, 1, 27, 28, 75, 65537)) {
+            val bytes = ByteArray(size) { 17 }
+            val original = bytes.copyOf()
+            assertEquals(-1, CaptureWriter.encodeIndex(bytes, 0, 1, 1L, 1))
+            assertArrayEquals(original, bytes)
+        }
+        val empty = ByteArray(28)
+        assertEquals(-1, CaptureWriter.encodeIndex(empty, -1, 0, 1L, 0))
+        assertEquals(-1, CaptureWriter.encodeIndex(empty, 1, 0, 1L, 0))
+        assertEquals(-1, CaptureWriter.encodeIndex(empty, 0, 0, 0L, 0))
+        assertEquals(24, CaptureWriter.encodeIndex(empty, 0, 0, 1L, 0))
+    }
+
     @Test fun originalWireRowsValidateAcrossBlockAndIdBoundaries() {
         val root = Files.createTempDirectory("rvix-").toFile()
         try {

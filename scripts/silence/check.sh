@@ -8,10 +8,13 @@ export RUSTUP_AUTO_INSTALL=0
 j=app/src/main/java/app/smallthingz/reverb
 git show "142bae7419055ffc219f0336822dc866c1435549:$j/SilenceGate.kt" >"$d/base.kt"
 sed -n '1,/^internal const val SILENCE_MIN_HZ/{ /^internal const val SILENCE_MIN_HZ/!p; }
+    /^internal const val SILENCE_HOLD_MILLIS/p
+    /^private val silenceCurveFrequencies/p
+    /^internal fun sampledSilenceCurve(/,/^}/p
     /^internal class SilenceSpectrum(/,/^}/p
     /^private const val SILENCE_CONTINUATION_/p
     /^internal class SilenceGateStream(/,/^}/p' "$d/base.kt" |
-    sed 's/SilenceSpectrum/OracleSpectrum/g;s/SilenceGateStream/OracleStream/g' >"$d/Oracle.kt"
+    sed 's/SilenceSpectrum/OracleSpectrum/g;s/SilenceGateStream/OracleStream/g;s/sampledSilenceCurve/oracleSampledSilenceCurve/g' >"$d/Oracle.kt"
 {
     echo 'package app.smallthingz.reverb'
     sed -n '/internal data class CapturePcmBudget(/,/^}/p' "$j/CapturePcmRing.kt"

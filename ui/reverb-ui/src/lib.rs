@@ -114,3 +114,33 @@ impl<K> Request<K> {
         }
     }
 }
+
+/// Visual jump only. Suppression survives recreation, while generations are
+/// local to the active owner. A stale completion must not retire its successor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RevealAction {
+    Reuse,
+    Start,
+    StartSuppressed,
+    Stale,
+    Retire,
+    Accept,
+}
+
+impl RevealAction {
+    pub fn begin(same_token: bool, suppressed: bool) -> Self {
+        match (same_token, suppressed) {
+            (true, _) => Self::Reuse,
+            (false, true) => Self::StartSuppressed,
+            (false, false) => Self::Start,
+        }
+    }
+
+    pub fn complete(owns_request: bool, still_current: bool, suppressed: bool) -> Self {
+        match (owns_request, still_current, suppressed) {
+            (false, _, _) => Self::Stale,
+            (true, true, false) => Self::Accept,
+            _ => Self::Retire,
+        }
+    }
+}

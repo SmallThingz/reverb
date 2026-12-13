@@ -71,3 +71,19 @@ fn saved_scroll_clamps_only_against_the_actual_layout() {
     request.placed(Some(pos(10, 7)));
     assert_eq!(request.save(None), pos(0, 0));
 }
+
+#[test]
+fn playback_reveal_visual_authority() {
+    use reverb_ui::RevealAction::{self, *};
+    for suppressed in [false, true] {
+        assert_eq!(RevealAction::begin(true, suppressed), Reuse);
+        for current in [false, true] {
+            assert_eq!(RevealAction::complete(false, current, suppressed), Stale);
+        }
+        assert_eq!(RevealAction::complete(true, false, suppressed), Retire);
+    }
+    assert_eq!(RevealAction::begin(false, false), Start);
+    assert_eq!(RevealAction::begin(false, true), StartSuppressed);
+    assert_eq!(RevealAction::complete(true, true, true), Retire);
+    assert_eq!(RevealAction::complete(true, true, false), Accept);
+}

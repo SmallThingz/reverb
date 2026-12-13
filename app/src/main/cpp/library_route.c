@@ -28,3 +28,12 @@ JNIEXPORT jlong JNICALL Java_app_smallthingz_reverb_LibraryRouter_save(
     (void)receiver;
     return reverb_library_save(keyed, index, offset, actual_index, actual_offset);
 }
+
+extern int32_t reverb_library_reveal(uint8_t begin, uint8_t matches, uint8_t current, uint8_t suppressed);
+
+JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_LibraryRouter_reveal(
+        JNIEnv *env, jobject receiver, jboolean begin, jboolean matches, jboolean current, jboolean suppressed) {
+    (void)env;
+    (void)receiver;
+    return reverb_library_reveal(begin, matches, current, suppressed);
+}

@@ -28,3 +28,16 @@ JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_PcmTile_convert(
     (*env)->SetByteArrayRegion(env, output, offset, n, (const jbyte *)encoded);
     return n;
 }
+
+extern void reverb_pcm_playback(uint8_t *, int32_t, int32_t);
+
+JNIEXPORT jboolean JNICALL Java_app_smallthingz_reverb_PcmTile_playback(
+        JNIEnv *env, jobject self, jobject scratch, jint samples, jint width) {
+    (void)self;
+    if (!scratch || (width != 1 && width != 4) || samples <= 0 || samples > 8192 ||
+        (*env)->GetDirectBufferCapacity(env, scratch) < samples * (width == 1 ? 2 : 4)) return JNI_FALSE;
+    uint8_t *bytes = (*env)->GetDirectBufferAddress(env, scratch);
+    if (!bytes) return JNI_FALSE;
+    reverb_pcm_playback(bytes, samples, width);
+    return JNI_TRUE;
+}

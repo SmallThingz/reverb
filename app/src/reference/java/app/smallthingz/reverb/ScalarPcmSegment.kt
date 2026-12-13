@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import kotlin.math.roundToInt
+
 /** Original whole-segment oracle for host and reliability comparisons only.
  * Keep decoding independent of the streaming implementation under test. */
 internal fun PcmNormalizer.normalizeSegment(
@@ -156,6 +158,51 @@ private fun decode(
                 output[index] = if (decoded.isFinite()) decoded.coerceIn(-1f, 1f) else 0f
                 offset += 4
             }
+        }
+    }
+}
+
+internal fun PcmNormalizer.decodeSample(source: ByteArray, offset: Int, format: PcmSampleFormat): Float = when (format) {
+    PcmSampleFormat.PCM_8 -> ((source[offset].toInt() and 255) - 128) / 128f
+    PcmSampleFormat.PCM_16 -> ((source[offset].toInt() and 255) or
+        (source[offset + 1].toInt() shl 8)).toShort() / 32768f
+    PcmSampleFormat.PCM_FLOAT -> {
+        val bits = (source[offset].toInt() and 255) or
+            ((source[offset + 1].toInt() and 255) shl 8) or
+            ((source[offset + 2].toInt() and 255) shl 16) or
+            (source[offset + 3].toInt() shl 24)
+        val value = Float.fromBits(bits)
+        if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
+    }
+}
+
+internal fun PcmNormalizer.encodeSample(
+    output: ByteArray,
+    offset: Int,
+    value: Float,
+    format: PcmSampleFormat,
+): Int {
+    val sample = value.coerceIn(-1f, 1f)
+    return when (format) {
+        PcmSampleFormat.PCM_8 -> {
+            output[offset] = (sample * 128f + 128f).roundToInt().coerceIn(0, 255).toByte()
+            offset + 1
+        }
+
+        PcmSampleFormat.PCM_16 -> {
+            val encoded = (sample * 32768f).roundToInt().coerceIn(-32768, 32767)
+            output[offset] = encoded.toByte()
+            output[offset + 1] = (encoded shr 8).toByte()
+            offset + 2
+        }
+
+        PcmSampleFormat.PCM_FLOAT -> {
+            val bits = sample.toBits()
+            output[offset] = bits.toByte()
+            output[offset + 1] = (bits ushr 8).toByte()
+            output[offset + 2] = (bits ushr 16).toByte()
+            output[offset + 3] = (bits ushr 24).toByte()
+            offset + 4
         }
     }
 }

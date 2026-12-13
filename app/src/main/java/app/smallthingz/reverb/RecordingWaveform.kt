@@ -150,6 +150,7 @@ internal class RecordingPcm16Reader internal constructor(
     private val flac: FlacPcmDecoder? = null,
 ) : Closeable {
     private var closed = false
+    private val playbackScratch = PcmNormalizer.SegmentScratch()
 
     val durationSeconds: Double get() = layout.durationSeconds
     val channelCount: Int get() = layout.channelCount
@@ -164,22 +165,25 @@ internal class RecordingPcm16Reader internal constructor(
         val output = if (flac != null) {
             flac.range(firstFrame, frameCount)
         } else {
-            val input = ByteArray(frameCount * layout.frameBytes)
-            requireReadAt(channel, layout.dataOffsetBytes + firstFrame * layout.frameBytes, input, input.size)
-            if (layout.sampleFormat == PcmSampleFormat.PCM_16) input else {
-                val converted = ByteArray(frameCount * channelCount * 2)
-                when (layout.sampleFormat) {
-                    PcmSampleFormat.PCM_8 -> input.forEachIndexed { index, sample ->
-                        converted[index * 2 + 1] = ((sample.toInt() and 255) - 128).toByte()
-                    }
-                    PcmSampleFormat.PCM_FLOAT -> repeat(frameCount * channelCount) { index ->
-                        val value = PcmNormalizer.decodeSample(input, index * 4, PcmSampleFormat.PCM_FLOAT)
-                        PcmNormalizer.encodeSample(converted, index * 2, value, PcmSampleFormat.PCM_16)
-                    }
-                    PcmSampleFormat.PCM_16 -> error("PCM16 is copied directly")
+            val position = layout.dataOffsetBytes + firstFrame * layout.frameBytes
+            val samples = Math.multiplyExact(frameCount, channelCount)
+            val pcm = ByteArray(Math.multiplyExact(samples, 2))
+            if (layout.sampleFormat == PcmSampleFormat.PCM_16) {
+                requireReadAt(channel, position, pcm, pcm.size)
+            } else if (samples > 0) synchronized(playbackScratch) {
+                val width = layout.sampleFormat.bytesPerSample
+                val buffer = playbackScratch.tileFor(minOf(samples, 8192) * maxOf(width, 2))
+                var at = 0
+                while (at < samples) {
+                    val n = minOf(samples - at, 8192)
+                    requireReadAt(channel, position + at.toLong() * width, buffer, n * width)
+                    if (!PcmTile.playback(buffer, n, width)) throw IOException("Invalid WAV playback tile")
+                    buffer.clear()
+                    buffer.get(pcm, at * 2, n * 2)
+                    at += n
                 }
-                converted
             }
+            pcm
         }
         if (!validateRead()) throw IOException("Recording identity changed while reading")
         return output
@@ -355,32 +359,47 @@ internal fun readWavPcm16Range(
         return output
     }
     val sourceFrames = sourceFrameCount.toInt()
-    val sourceBytes = ByteArray(sourceByteCount.toInt())
-    requireReadAt(
-        channel = channel,
-        position = bytePosition,
-        bytes = sourceBytes,
-        count = sourceBytes.size,
-    )
-
+    // Keep a bounded read-ahead window, not a second range-sized allocation.
+    // The overlap covers the entire filter halo, even at the maximum supported ratio.
+    val byteCount = sourceByteCount.toInt()
+    val sourceBytes = ByteArray(minOf(byteCount, maxOf(32 * 1024, (radius * 2 + 515) * layout.frameBytes)))
+    requireReadAt(channel, bytePosition, sourceBytes, sourceBytes.size)
+    var startByte = 0
+    var loaded = sourceBytes.size
     val output = ByteArray(outputFrames * outputFrameBytes)
 
-    fun sample(frame: Int, channelIndex: Int): Float {
-        val boundedFrame = frame.coerceIn(0, sourceFrames - 1)
-        val offset = boundedFrame * layout.frameBytes +
-            channelIndex.coerceIn(0, layout.channelCount - 1) * layout.sampleFormat.bytesPerSample
-        return PcmNormalizer.decodeSample(sourceBytes, offset, layout.sampleFormat)
-    }
-
-    val converter = PcmRateConverter(sourceFrames, sourceStep, ::sample)
-    for (outputFrame in 0 until outputFrames) {
-        val sourcePosition = sourceStartPosition + outputFrame.toDouble() * sourceStep
-        val outputBase = outputFrame * outputFrameBytes
-        repeat(layout.channelCount) { channelIndex ->
-            PcmNormalizer.encodeSample(output, outputBase + channelIndex * 2,
-                converter.sample(sourcePosition, channelIndex), PcmSampleFormat.PCM_16)
+    val scratch = ByteBuffer.allocateDirect((radius * 4 + 516) * 8)
+    val kernel = if (radius == 0) null else PcmRateConverter.kernelTableForShuttle()
+    val tile = minOf(256 / layout.channelCount, (512 / sourceStep).toInt().coerceAtLeast(1))
+    fun center(index: Int) = floor(sourceStartPosition + index * sourceStep).toInt().coerceIn(0, sourceFrames - 1)
+    var first = 0
+    while (first < outputFrames) {
+        checkPcmConversionNotInterrupted()
+        val count = minOf(tile, outputFrames - first)
+        val low = maxOf(0, center(first) - radius)
+        val high = minOf(sourceFrameCount, center(first + count - 1).toLong() + maxOf(radius, 1) + 1).toInt()
+        val from = low * layout.frameBytes
+        val until = high * layout.frameBytes
+        if (until > loaded) {
+            val retained = loaded - from
+            sourceBytes.copyInto(sourceBytes, 0, from - startByte, loaded - startByte)
+            val n = minOf(byteCount - loaded, sourceBytes.size - retained)
+            requireReadAt(channel, bytePosition + loaded, ByteBuffer.wrap(sourceBytes, retained, n).slice(), n)
+            loaded += n
+            startByte = from
         }
+        scratch.clear()
+        scratch.put(sourceBytes, from - startByte, until - from)
+        val written = PcmTile.convert(scratch, 0, high - low, kernel, output, first * outputFrameBytes,
+            layout.sampleFormat.bytesPerSample, layout.channelCount, 2, layout.channelCount,
+            low.toLong(), first.toLong(), sourceFrameCount, outputFrames.toLong(), PcmTile.PREVIEW_PHASE,
+            sourceStep, sourceStartPosition, radius, count)
+        if (written != count * outputFrameBytes) throw IOException("Invalid WAV preview tile")
+        first += count
     }
+    // Truncation in the original lookahead must still fail even if no tap needed those bytes.
+    if (loaded < byteCount) requireReadAt(channel, bytePosition + loaded, sourceBytes, byteCount - loaded)
+    checkPcmConversionNotInterrupted()
     return output
 }
 

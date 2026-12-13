@@ -71,3 +71,21 @@ pub extern "C" fn reverb_library_save(
     let saved = request.save(Some(position(actual_index, actual_offset)));
     ((saved.index as i64) << 32) | i64::from(saved.offset as u32)
 }
+
+// Only identity comparisons cross the boundary, not recording ids or playback tokens.
+#[no_mangle]
+pub extern "C" fn reverb_library_reveal(begin: u8, matches: u8, current: u8, suppressed: u8) -> i32 {
+    use reverb_ui::RevealAction::{self, *};
+    let action = if begin != 0 {
+        RevealAction::begin(matches != 0, suppressed != 0)
+    } else {
+        RevealAction::complete(matches != 0, current != 0, suppressed != 0)
+    };
+    match action {
+        Reuse | Stale => 0,
+        Start => 1,
+        StartSuppressed => 2,
+        Retire => 3,
+        Accept => 4,
+    }
+}

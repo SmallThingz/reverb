@@ -13,6 +13,7 @@ internal object CaptureWriter {
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
     external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
+    external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
     external fun checkpoint(header: ByteArray): Int
     external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long

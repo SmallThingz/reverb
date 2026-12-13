@@ -242,6 +242,12 @@ pub extern "C" fn reverb_writer_recover(
     }
 }
 
+const INDEX_MAGIC: u32 = 0x52564958;
+const INDEX_VERSION: u32 = 2;
+const INDEX_HEADER: usize = 24;
+const INDEX_ROW: usize = 48;
+const INDEX_CRC: usize = 4;
+
 // RVIX v2 orders IDs on the u32 ring. Gaps are legal but a step of
 // half the ring or more is ambiguous, including the final next-ID step.
 fn forward(from: u32, to: u32) -> Option<i64> {
@@ -253,24 +259,25 @@ fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64
     let mut rows = block;
     let mut prior = u32::try_from(previous).ok();
     if prior.is_none() {
-        let header = block.get(..24)?;
-        if word(header, 0) != 0x52564958
-            || word(header, 4) != 2
+        let header = block.get(..INDEX_HEADER)?;
+        if word(header, 0) != INDEX_MAGIC
+            || word(header, 4) != INDEX_VERSION
             || signed_long(header, 8) <= 0
-            || 28 + 48 * i64::from(word(header, 20)) != i64::from(length)
+            || (INDEX_HEADER + INDEX_CRC) as i64 + INDEX_ROW as i64 * i64::from(word(header, 20))
+                != i64::from(length)
         {
             return None;
         }
-        rows = &block[24..];
+        rows = &block[INDEX_HEADER..];
     }
     if next >= 0 {
-        rows = rows.get(..rows.len().checked_sub(4)?)?;
+        rows = rows.get(..rows.len().checked_sub(INDEX_CRC)?)?;
     }
-    if rows.len() % 48 != 0 {
+    if rows.len() % INDEX_ROW != 0 {
         return None;
     }
     let mut span = 0;
-    for row in rows.chunks_exact(48) {
+    for row in rows.chunks_exact(INDEX_ROW) {
         // Deliberately do not demand frames * stride == payload: a checkpoint
         // may lag the active file. RVCH is authoritative for payload recovery.
         if !matches!(word(row, 4), 1 | 2)
@@ -295,7 +302,7 @@ fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64
 }
 
 /// Safety: JNI lends one record-aligned block (at most 64 KiB), immutable
-/// until return. Missing previous/next IDs denote the first/interior block.
+/// until return. Missing previous/next IDs denote the first/non-final block.
 #[no_mangle]
 pub unsafe extern "C" fn reverb_writer_index(
     bytes: *const u8,
@@ -309,4 +316,61 @@ pub unsafe extern "C" fn reverb_writer_index(
     }
     let block = unsafe { core::slice::from_raw_parts(bytes, size as usize) };
     index_span(block, length, previous, next).unwrap_or(-1)
+}
+
+// A JNI packet holds the three small codes in one word, leaving 40 bytes
+// per row. Expand backwards so output never overwrites the next input.
+// The platform CRC covers emitted bytes, not the packed transport.
+fn encode_index(
+    bytes: &mut [u8],
+    first: i32,
+    count: i32,
+    generation: i64,
+    next: u32,
+) -> Option<i32> {
+    if first < 0 || first > count || generation < 1 {
+        return None;
+    }
+    let header = if first == 0 { INDEX_HEADER } else { 0 };
+    let capacity = bytes.len().checked_sub(header + INDEX_CRC)? / INDEX_ROW;
+    let rows = capacity.min((count - first) as usize);
+    if rows == 0 && first != count {
+        return None;
+    }
+    for i in (0..rows).rev() {
+        let src = i * 40;
+        let dst = header + i * INDEX_ROW;
+        let codes = word(bytes, src + 4);
+        let checksum = word(bytes, src + 36);
+        bytes.copy_within(src..src + 36, dst);
+        bytes[dst + 4..dst + 8].copy_from_slice(&(codes & 255).to_le_bytes());
+        bytes[dst + 36..dst + 40].copy_from_slice(&((codes >> 8) & 255).to_le_bytes());
+        bytes[dst + 40..dst + 44].copy_from_slice(&(codes >> 16).to_le_bytes());
+        bytes[dst + 44..dst + 48].copy_from_slice(&checksum.to_le_bytes());
+    }
+    if first == 0 {
+        bytes[0..4].copy_from_slice(&INDEX_MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        bytes[8..16].copy_from_slice(&generation.to_le_bytes());
+        bytes[16..20].copy_from_slice(&next.to_le_bytes());
+        bytes[20..24].copy_from_slice(&count.to_le_bytes());
+    }
+    Some((header + rows * INDEX_ROW) as i32)
+}
+
+/// Safety: the JVM owns the initialized, exclusively borrowed block, up to 64 KiB.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_writer_encode(
+    bytes: *mut u8,
+    size: i32,
+    first: i32,
+    count: i32,
+    generation: i64,
+    next: u32,
+) -> i32 {
+    if !(1..=65536).contains(&size) || bytes.is_null() {
+        return -1;
+    }
+    let block = unsafe { core::slice::from_raw_parts_mut(bytes, size as usize) };
+    encode_index(block, first, count, generation, next).unwrap_or(-1)
 }

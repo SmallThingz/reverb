@@ -65,3 +65,18 @@ JNIEXPORT jlong JNICALL WRITER(indexSpan)(JNIEnv *env, jobject self, jbyteArray 
     (*env)->ReleasePrimitiveArrayCritical(env, bytes, block, JNI_ABORT);
     return result;
 }
+
+extern int32_t reverb_writer_encode(uint8_t *, int32_t, int32_t, int32_t, int64_t, uint32_t);
+
+JNIEXPORT jint JNICALL WRITER(encodeIndex)(JNIEnv *env, jobject self, jbyteArray bytes,
+        jint first, jint count, jlong generation, jint next) {
+    (void)self;
+    if (!bytes) return -1;
+    jsize size = (*env)->GetArrayLength(env, bytes);
+    if (size <= 0 || size > 65536) return -1;
+    void *block = (*env)->GetPrimitiveArrayCritical(env, bytes, NULL);
+    if (!block) return -1;
+    jint n = reverb_writer_encode(block, size, first, count, generation, (uint32_t)next);
+    (*env)->ReleasePrimitiveArrayCritical(env, bytes, block, 0);
+    return n;
+}

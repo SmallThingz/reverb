@@ -87,3 +87,27 @@ fn a_retained_pair_precedes_packed_linear_lookahead() {
     }
     assert_eq!(&out[..8], &[0, 0, 96, 96, 192, 192, 192, 192]);
 }
+
+#[test]
+fn native_rate_in_place_playback_handles_both_overlap_directions() {
+    let mut bytes = [0; 512];
+    for (i, sample) in bytes[..256].iter_mut().enumerate() {
+        *sample = i as u8;
+    }
+    unsafe { pcm::reverb_pcm_playback(bytes.as_mut_ptr(), 256, 1) };
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        assert_eq!(pair, &((i as i16 - 128) * 256).to_le_bytes());
+    }
+
+    let floats = [f32::NAN, f32::INFINITY, -1.0, 1.0, -0.25, 0.5 / 32768.0];
+    for (dst, x) in bytes.chunks_exact_mut(4).zip(floats) {
+        dst.copy_from_slice(&x.to_le_bytes());
+    }
+    unsafe { pcm::reverb_pcm_playback(bytes.as_mut_ptr(), floats.len() as i32, 4) };
+    for (pair, expected) in bytes
+        .chunks_exact(2)
+        .zip([0i16, 0, -32768, 32767, -8192, 1])
+    {
+        assert_eq!(pair, &expected.to_le_bytes());
+    }
+}

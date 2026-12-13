@@ -384,7 +384,7 @@ extern "C" fn reverb_silence_words(n: i32, channels: i32) -> i32 {
         return 0;
     }
     let bins = n / 2 + 1;
-    2 * channels * bins + 4 * channels + 7 + 6 * n + bins + 2
+    2 * channels * bins + 4 * channels + 7 + 6 * n + 2 * bins + 2 + GATE_WORDS as i32
 }
 
 /// Safety: C establishes the geometry, alignment, capacity and disjointness.
@@ -392,13 +392,14 @@ extern "C" fn reverb_silence_words(n: i32, channels: i32) -> i32 {
 #[no_mangle]
 unsafe extern "C" fn reverb_silence_analyze(
     storage: *mut f64,
-    pcm: *const u8,
+    pcm: *mut u8,
     n: i32,
     channels: i32,
     width: i32,
     frames: i32,
     rate: i32,
     observe: i32,
+    count: i32,
 ) -> i32 {
     let words = reverb_silence_words(n, channels);
     if words == 0
@@ -416,8 +417,44 @@ unsafe extern "C" fn reverb_silence_analyze(
         rate as f64,
     );
     let bins = n / 2 + 1;
-    let pcm = slice::from_raw_parts(pcm, m * w * ch);
     let arena = slice::from_raw_parts_mut(storage, words as usize);
+    let (arena, tail) = arena.split_at_mut(words as usize - GATE_WORDS - bins);
+    let (clock, thresholds) = tail.split_at_mut(GATE_WORDS);
+    let gate = &mut *clock.as_mut_ptr().cast::<Gate>();
+    if count > frames || count < -2 || (count != 0 && !(2..=16).contains(&gate.points)) {
+        return -1;
+    }
+    // Extend a boundary in-place, copying in the safe direction. No second
+    // Java PCM buffer, and no synthetic frames enter the retained output.
+    let m = if count < 0 {
+        let bits = if count == -1 {
+            gate.pending & 3
+        } else {
+            gate.pending >> 2
+        };
+        if bits == 0 {
+            return -1;
+        }
+        let shift = if count == -1 { 0 } else { m as i32 } - n as i32 / 2;
+        let stride = ch * w;
+        let bytes = slice::from_raw_parts_mut(pcm, n * stride);
+        for i in 0..n {
+            let dst = if shift < 0 { n - 1 - i } else { i };
+            let src = (dst as i32 + shift).clamp(0, m as i32 - 1) as usize;
+            bytes.copy_within(src * stride..(src + 1) * stride, dst * stride);
+        }
+        for c in 0..ch {
+            if bits & (1 << c) == 0 {
+                for frame in bytes.chunks_exact_mut(stride) {
+                    frame[c * w..(c + 1) * w].fill(if w == 1 { 128 } else { 0 })
+                }
+            }
+        }
+        n
+    } else {
+        m
+    };
+    let pcm = slice::from_raw_parts(pcm, m * w * ch);
     let (powers, tail) = arena.split_at_mut(ch * bins);
     let (freq, tail) = tail.split_at_mut(ch * bins);
     let (fp, tail) = tail.split_at_mut(2 * ch);
@@ -526,5 +563,343 @@ unsafe extern "C" fn reverb_silence_analyze(
         };
         input.analyze(twiddle, raw, fitted, &mut out);
     }
-    invalid
+    if count == 0 {
+        return invalid;
+    }
+    let obs = Observation::read(arena, n, ch, m, rate as i32, invalid != 0);
+    invalid | gate.step(&obs, thresholds, count, observe, rate as i32)
+}
+
+// The configuration and frame clock live behind the existing FFT workspace.
+// All fields are plain numeric values (no pointers, bools or enum discriminants).
+#[repr(C)]
+#[derive(Default)]
+struct Gate {
+    curve: [i32; 32],
+    points: u32,
+    enabled: u32,
+    minimum: f64,
+    hold: i32,
+    remaining: i32,
+    closed: i32,
+    pending: i32,
+    decision: i32,
+    count: i32,
+}
+const GATE_WORDS: usize = core::mem::size_of::<Gate>().div_ceil(8);
+const QUIET: i32 = 0;
+const CONTINUE: i32 = 1;
+const BASELINE: i32 = 2;
+const CONTINUATION_POWER: f64 = 0.251188643150958;
+
+unsafe extern "C" {
+    fn log10(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+fn power(db: f64) -> f64 {
+    unsafe { pow(10., db / 10.) }
+}
+
+fn threshold(points: &[i32], hz: f64) -> f64 {
+    for p in points.windows(4).step_by(2) {
+        let (a, b) = (p[0] as f64, p[2] as f64);
+        if hz <= a || (hz <= b && p[1] == p[3]) {
+            return p[1] as f64;
+        }
+        if hz <= b {
+            let t = unsafe { (log10(hz) - log10(a)) / (log10(b) - log10(a)) };
+            return p[1] as f64 + t * (p[3] as f64 - p[1] as f64);
+        }
+    }
+    points[points.len() - 1] as f64
+}
+
+struct Observation<'a> {
+    powers: &'a [f64],
+    freq: &'a [f64],
+    fitted: &'a [f64],
+    tones: &'a [f64],
+    stats: &'a [f64],
+    n: usize,
+    channels: usize,
+    frames: usize,
+    rate: f64,
+    invalid: bool,
+}
+impl<'a> Observation<'a> {
+    fn read(
+        data: &'a [f64],
+        n: usize,
+        channels: usize,
+        frames: usize,
+        rate: i32,
+        invalid: bool,
+    ) -> Self {
+        let k = channels * (n / 2 + 1);
+        let (powers, data) = data.split_at(k);
+        let (freq, data) = data.split_at(k);
+        let (fitted, data) = data.split_at(channels * 2);
+        let (tones, data) = data.split_at(channels * 2);
+        Self {
+            powers,
+            freq,
+            fitted,
+            tones,
+            stats: &data[..7],
+            n,
+            channels,
+            frames,
+            rate: rate as f64,
+            invalid,
+        }
+    }
+
+    fn mask(&self, start: bool, minimum: f64) -> i32 {
+        if self.frames < 2 {
+            return 0;
+        }
+        let (edge, inner) = if start { (3, 5) } else { (5, 3) };
+        let mut bits = 0;
+        for c in 0..self.channels {
+            if self.stats[1 + c] > minimum && self.stats[edge + c] > self.stats[inner + c] * 16. {
+                bits |= 1 << c
+            }
+        }
+        bits
+    }
+
+    fn classify(&self, thresholds: &[f64], points: &[i32], minimum: f64, scale: f64) -> i32 {
+        if self.invalid || (self.frames < self.n / 2 && self.stats[0] > minimum) {
+            return BASELINE;
+        }
+        let flat = points.chunks_exact(2).all(|p| p[1] == points[1]);
+        let mut decision = QUIET;
+        let mut check = |v: f64, t: f64| {
+            if v > t {
+                return true;
+            }
+            if scale < 1. && v > t * scale {
+                decision = CONTINUE
+            }
+            false
+        };
+        let bins = self.n / 2 + 1;
+        for c in 0..self.channels {
+            for (bin, &t) in thresholds.iter().enumerate().skip(1) {
+                let i = c * bins + bin;
+                let hz = self.freq[i];
+                if !(20.0..=20000.0).contains(&hz) {
+                    continue;
+                }
+                let cutoff = if !points.is_empty()
+                    && (!flat || !t.is_finite())
+                    && hz != bin as f64 * self.rate / self.n as f64
+                {
+                    power(threshold(points, hz))
+                } else {
+                    t
+                };
+                if check(self.powers[i], cutoff) {
+                    return BASELINE;
+                }
+            }
+        }
+        for (&v, &hz) in self.fitted.iter().zip(self.tones) {
+            if v <= 0. || !(20.0..=20000.0).contains(&hz) {
+                continue;
+            }
+            let t = if points.is_empty() {
+                let pos = hz * self.n as f64 / self.rate;
+                let bin = pos as usize + usize::from(pos - (pos as usize) as f64 >= 0.5);
+                thresholds[bin.clamp(1, bins - 1)]
+            } else {
+                power(threshold(points, hz))
+            };
+            if check(v, t) {
+                return BASELINE;
+            }
+        }
+        decision
+    }
+}
+
+impl Gate {
+    fn step(
+        &mut self,
+        obs: &Observation,
+        thresholds: &[f64],
+        count: i32,
+        edges: i32,
+        rate: i32,
+    ) -> i32 {
+        let hold_count = rate * 200 / 1000;
+        // A pending boundary may only promote to baseline. Never advance the
+        // clock twice, including a flush with both first and last edges.
+        let slope = (1. - CONTINUATION_POWER) / (rate - hold_count) as f64;
+        let scale = if count > 0 && self.closed == 0 && self.hold == 0 && self.remaining > 0 {
+            (1. - self.remaining as f64 * slope).clamp(CONTINUATION_POWER, 1.)
+        } else {
+            1.
+        };
+        let points = &self.curve[..2 * self.points as usize];
+        let decision = if self.enabled != 0 {
+            obs.classify(thresholds, points, self.minimum, scale)
+        } else {
+            QUIET
+        };
+        if count > 0 {
+            self.count = count;
+            self.decision = decision;
+            self.pending = 0;
+            if edges & 1 != 0 {
+                self.pending |= obs.mask(true, self.minimum)
+            }
+            if edges & 2 != 0 {
+                self.pending |= obs.mask(false, self.minimum) << 2
+            }
+        } else {
+            if decision == BASELINE {
+                self.decision = BASELINE
+            }
+            self.pending &= if count == -1 { 12 } else { 3 };
+        }
+        // Bit 0 invalid, 1..4 pending edge channels, 5 gap, 6.. retained frames.
+        if self.pending != 0 {
+            return self.pending << 1;
+        }
+        let kept = if self.enabled == 0 || self.decision == BASELINE || self.hold > 0 {
+            self.count
+        } else if self.decision == CONTINUE {
+            self.remaining.min(self.count)
+        } else {
+            0
+        };
+        if self.decision == BASELINE {
+            self.hold = hold_count;
+            self.remaining = rate
+        } else {
+            self.hold = (self.hold - self.count).max(0);
+            self.remaining = (self.remaining - self.count).max(0)
+        }
+        let gap = kept < self.count && (self.closed == 0 || kept > 0);
+        self.closed = i32::from(kept < self.count);
+        (kept << 6) | (i32::from(gap) << 5)
+    }
+}
+
+fn min_power(points: &[i32]) -> f64 {
+    points
+        .chunks_exact(2)
+        .map(|p| p[1])
+        .min()
+        .map_or(f64::INFINITY, |db| power(db as f64))
+}
+
+/// Safety: the C adapter checks aligned arena capacity, dimensions and curve length.
+#[no_mangle]
+unsafe extern "C" fn reverb_silence_config(
+    data: *mut f64,
+    n: i32,
+    ch: i32,
+    rate: i32,
+    enabled: i32,
+    points: *const i32,
+    len: i32,
+) -> i32 {
+    let words = reverb_silence_words(n, ch);
+    if words == 0 || !(4..=32).contains(&len) || len % 2 != 0 || !(7000..=192000).contains(&rate) {
+        return -1;
+    }
+    let bins = n as usize / 2 + 1;
+    let tail = data.add(words as usize - GATE_WORDS - bins);
+    let gate = &mut *tail.cast::<Gate>();
+    *gate = Gate::default();
+    let curve = slice::from_raw_parts(points, len as usize);
+    gate.curve[..curve.len()].copy_from_slice(curve);
+    gate.points = len as u32 / 2;
+    gate.enabled = enabled as u32;
+    gate.minimum = min_power(curve);
+    for (i, t) in slice::from_raw_parts_mut(tail.add(GATE_WORDS), bins)
+        .iter_mut()
+        .enumerate()
+    {
+        let hz = i as f64 * rate as f64 / n as f64;
+        *t = if (20.0..=20000.0).contains(&hz) {
+            power(threshold(curve, hz))
+        } else {
+            f64::INFINITY
+        };
+    }
+    0
+}
+
+// Diagnostics can ask about custom thresholds, independently of the live clock.
+// A negative len requests a boundary mask instead of classification.
+#[no_mangle]
+unsafe extern "C" fn reverb_silence_probe(
+    data: *const f64,
+    n: i32,
+    ch: i32,
+    rate: i32,
+    m: i32,
+    invalid: i32,
+    thresholds: *const f64,
+    curve: *const i32,
+    len: i32,
+    scale: f64,
+) -> i32 {
+    let words = reverb_silence_words(n, ch);
+    if words == 0 || len > 32 || (len >= 0 && len % 2 != 0) {
+        return -1;
+    }
+    let obs = Observation::read(
+        slice::from_raw_parts(data, words as usize),
+        n as usize,
+        ch as usize,
+        m as usize,
+        rate,
+        invalid != 0,
+    );
+    if len < 0 {
+        return obs.mask(len == -1, scale);
+    }
+    let points = slice::from_raw_parts(curve, len as usize);
+    obs.classify(
+        slice::from_raw_parts(thresholds, n as usize / 2 + 1),
+        points,
+        min_power(points),
+        scale,
+    )
+}
+
+// Fit 11 logarithmic control points from the 96 observed buckets. Adjacent
+// knots cover overlapping buckets; an entirely unmeasured interval uses -56 dB.
+#[no_mangle]
+extern "C" fn reverb_silence_calibrate(
+    peaks: &[f32; 96],
+    hz: &[i32; 11],
+    limit: i32,
+    clearance: f32,
+    out: &mut [i32; 11],
+) {
+    let bucket =
+        |f: i32| unsafe { (log10(f.clamp(20, 20000) as f64 / 20.) / 3.).clamp(0., 1.) * 95. };
+    for (i, db) in out.iter_mut().enumerate() {
+        let low = hz[i.saturating_sub(1)];
+        let high = hz[(i + 1).min(10)].min(limit);
+        let first = bucket(low) as usize;
+        let last = unsafe { ceil(bucket(high)) } as usize;
+        let measured = if low > limit || first > last {
+            -56.
+        } else {
+            peaks[first..=last]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        // Preserve the original Float addition, then round ties toward +infinity.
+        let v = (measured + clearance).clamp(-96., -6.) as f64;
+        *db = unsafe { ceil(-v - 0.5) } as i32 * -1;
+    }
 }

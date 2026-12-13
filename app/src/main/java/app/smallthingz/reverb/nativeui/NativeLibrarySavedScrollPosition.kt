@@ -1,5 +1,7 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.LibraryRouter
+
 /** Separate rememberSaveable slots of FilesScreen's populated and empty branches. */
 internal data class NativeLibrarySavedScrollPosition(
     val listPosition: NativeListSavedPosition? = null,
@@ -50,10 +52,15 @@ internal class NativeRecordingRevealRequest(
 
     fun isPending(token: String): Boolean = requestToken == token
     fun begin(token: String): Long {
-        if (isPending(token)) return checkNotNull(requestGeneration)
+        when (LibraryRouter.reveal(begin = true, matches = isPending(token),
+            current = false, suppressed = cancelledRequestToken == token)) {
+            LibraryRouter.REVEAL_UNCHANGED -> return checkNotNull(requestGeneration)
+            LibraryRouter.REVEAL_START -> cancelledRequestToken = null
+            LibraryRouter.REVEAL_SUPPRESSED -> Unit
+            else -> error("Unexpected reveal start action")
+        }
         generation++
         pendingRecordingId = null
-        if (cancelledRequestToken != token) cancelledRequestToken = null
         requestToken = token
         requestGeneration = generation
         return generation
@@ -66,8 +73,13 @@ internal class NativeRecordingRevealRequest(
     fun clearPending() { pendingRecordingId = null }
 
     fun complete(completedGeneration: Long, recordingId: String?): Boolean {
-        if (completedGeneration != requestGeneration) return false
-        val accepted = completedGeneration == generation && requestToken != cancelledRequestToken
+        val accepted = when (LibraryRouter.reveal(begin = false, matches = completedGeneration == requestGeneration,
+            current = completedGeneration == generation, suppressed = requestToken == cancelledRequestToken)) {
+            LibraryRouter.REVEAL_UNCHANGED -> return false
+            LibraryRouter.REVEAL_RETIRE -> false
+            LibraryRouter.REVEAL_ACCEPT -> true
+            else -> error("Unexpected reveal completion action")
+        }
         requestToken = null
         requestGeneration = null
         cancelledRequestToken = null

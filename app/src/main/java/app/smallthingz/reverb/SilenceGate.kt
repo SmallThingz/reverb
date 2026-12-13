@@ -4,9 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.DoubleBuffer
 import kotlin.math.PI
-import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
@@ -17,7 +15,6 @@ internal const val SILENCE_MIN_HZ = 20
 internal const val SILENCE_MAX_HZ = 20_000
 internal const val SILENCE_MIN_DB = -96
 internal const val SILENCE_MAX_POINTS = 16
-internal const val SILENCE_HOLD_MILLIS = 200
 internal const val SILENCE_GRAPH_BINS = 96
 internal const val SILENCE_DEFAULT_CLEARANCE_DB = 6f
 internal const val SILENCE_MIN_CLEARANCE_DB = -6f
@@ -47,6 +44,7 @@ internal data class SilenceGateConfig(
         return this
     }
 
+    // Diagnostic curve readout only. Live gate decisions use the configured Rust curve.
     fun threshold(hz: Double): Double {
         if (hz <= points.first().hz) return points.first().db.toDouble()
         for (i in 1 until points.size) {
@@ -94,16 +92,29 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     val hop: Int = size / 2
     val frameBytes: Int = channels * format.bytesPerSample
     val binCount: Int = size / 2 + 1
-    private val nyquistBin: Int get() = binCount - 1
     init {
         require(sampleRate in 7_000..192_000 && channels in 1..2)
-        System.loadLibrary("reverb_file_move")
+    }
+
+    companion object {
+        init { System.loadLibrary("reverb_file_move") }
+
+        @JvmStatic external fun calibrateNative(
+            peaks: FloatArray, knots: IntArray, maxHz: Int, clearanceDb: Float,
+        ): IntArray
     }
 
     private external fun scratchBytes(size: Int, channels: Int): Int
     private external fun analyzeNative(
         scratch: ByteBuffer, bytes: ByteArray, frames: Int, size: Int,
-        channels: Int, width: Int, rate: Int, observe: Boolean,
+        channels: Int, width: Int, rate: Int, observe: Int, count: Int,
+    ): Int
+    private external fun configureNative(
+        scratch: ByteBuffer, size: Int, channels: Int, rate: Int, enabled: Boolean, points: IntArray,
+    ): Int
+    private external fun probeNative(
+        scratch: ByteBuffer, size: Int, channels: Int, rate: Int, frames: Int, invalid: Boolean,
+        thresholds: DoubleArray?, points: IntArray?, scale: Double, start: Boolean,
     ): Int
 
     // One aligned arena. Views are initialized once and read only outside native calls.
@@ -121,7 +132,7 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     private val detectedFrequencies = take(channels * binCount)
     private val fittedPowers = take(channels * 2)
     private val fittedFrequencies = take(channels * 2)
-    private val observations = take(7)
+    init { words.position(words.position() + 7) } // Native boundary statistics
     private val window = take(size)
     private val twiddle = take(size)
     private var span = 0
@@ -138,33 +149,40 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     var invalidSamples: Boolean = false
         private set
 
+    private fun packed(config: SilenceGateConfig): IntArray = IntArray(config.points.size * 2) { i ->
+        val p = config.points[i / 2]
+        if (i % 2 == 0) p.hz else p.db
+    }
+
+    fun configure(config: SilenceGateConfig) {
+        check(configureNative(scratch, size, channels, sampleRate, config.enabled, packed(config.validate())) == 0)
+    }
+
     fun analyze(bytes: ByteArray, frames: Int, observeBoundaries: Boolean = false) {
+        analyzeHop(bytes, frames, if (observeBoundaries) 3 else 0, 0)
+    }
+
+    // count 0: standalone probe. Positive: original hop. -1/-2: pending start/end.
+    fun analyzeHop(bytes: ByteArray, frames: Int, edges: Int, count: Int): Int {
         require(frames in 1..size && bytes.size >= frames * frameBytes)
-        val width = if (frames in hop until size) frames else size
+        val width = if (count >= 0 && frames in hop until size) frames else size
         if (width != span) {
             for (i in 0 until width) window.put(i, 0.5 - 0.5 * cos(2 * PI * i / (width - 1)))
             span = width
         }
         val result = analyzeNative(scratch, bytes, frames, size, channels, format.bytesPerSample,
-            sampleRate, observeBoundaries)
+            sampleRate, edges, count)
         check(result >= 0) { "Invalid silence analysis geometry" }
-        invalidSamples = result != 0
-        analyzedFrames = frames
-        boundaryObservationsAvailable = observeBoundaries
+        invalidSamples = result and 1 != 0
+        analyzedFrames = if (count < 0) size else frames
+        boundaryObservationsAvailable = edges != 0
+        return result
     }
 
-    /** Only a localized transient grants an extra boundary observation. Stationary
-     * tones stay on the calibrated original window, avoiding extension sidelobes. */
     fun boundaryTransientChannels(atStart: Boolean, minimumPower: Double): Int {
-        if (!boundaryObservationsAvailable || analyzedFrames < 2) return 0
-        var eligible = 0
-        for (channel in 0 until channels) {
-            val edge = if (atStart) observations[3 + channel] else observations[5 + channel]
-            val interior = if (atStart) observations[5 + channel] else observations[3 + channel]
-            if (observations[1 + channel] > minimumPower && edge > interior * 16.0)
-                eligible = eligible or (1 shl channel)
-        }
-        return eligible
+        if (!boundaryObservationsAvailable) return 0
+        return probeNative(scratch, size, channels, sampleRate, analyzedFrames, invalidSamples,
+            null, null, minimumPower, atStart).also { check(it >= 0) }
     }
 
     fun frequency(bin: Int): Double = bin.toDouble() * sampleRate / size
@@ -172,6 +190,7 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
         return exceeds(thresholdPowers(config), config)
     }
 
+    // For diagnostic probes, including a caller-supplied custom threshold array.
     fun thresholdPowers(config: SilenceGateConfig): DoubleArray = DoubleArray(binCount) { bin ->
         val hz = frequency(bin)
         if (hz in SILENCE_MIN_HZ.toDouble()..SILENCE_MAX_HZ.toDouble()) 10.0.pow(config.threshold(hz) / 10.0)
@@ -182,33 +201,9 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
         classify(thresholds, config, 1.0) == SilenceGateDecision.BASELINE
 
     fun classify(thresholds: DoubleArray, config: SilenceGateConfig?, continuationScale: Double): SilenceGateDecision {
-        if (invalidSamples) return SilenceGateDecision.BASELINE // Never discard malformed input as silence.
-        var continuation = false
-        val flat = config != null && config.points.all { it.db == config.points.first().db }
-        // A sub-window cannot resolve every frequency. Only a peak below every
-        // possible cutoff proves it quiet; retain unresolved higher content.
-        if (config != null && analyzedFrames < hop &&
-            observations[0] > 10.0.pow(config.points.minOf { it.db } / 10.0)) return SilenceGateDecision.BASELINE
-        for (channel in 0 until channels) for (bin in 1 until binCount) {
-            val index = channel * binCount + bin
-            val hz = detectedFrequencies[index]
-            if (hz !in SILENCE_MIN_HZ.toDouble()..SILENCE_MAX_HZ.toDouble()) continue
-            val threshold = if (config != null && (!flat || !thresholds[bin].isFinite()) && hz != frequency(bin))
-                10.0.pow(config.threshold(hz) / 10.0) else thresholds[bin]
-            if (detectedPowers[index] > threshold) return SilenceGateDecision.BASELINE
-            if (!continuation && continuationScale < 1.0 && detectedPowers[index] > threshold * continuationScale)
-                continuation = true
-        }
-        for (index in 0 until fittedPowers.limit()) {
-            val hz = fittedFrequencies[index]
-            if (fittedPowers[index] <= 0.0 || hz !in SILENCE_MIN_HZ.toDouble()..SILENCE_MAX_HZ.toDouble()) continue
-            val bin = (hz * size / sampleRate).roundToInt().coerceIn(1, nyquistBin)
-            val threshold = if (config != null) 10.0.pow(config.threshold(hz) / 10.0) else thresholds[bin]
-            if (fittedPowers[index] > threshold) return SilenceGateDecision.BASELINE
-            if (!continuation && continuationScale < 1.0 && fittedPowers[index] > threshold * continuationScale)
-                continuation = true
-        }
-        return if (continuation) SilenceGateDecision.CONTINUATION else SilenceGateDecision.QUIET
+        val result = probeNative(scratch, size, channels, sampleRate, analyzedFrames, invalidSamples,
+            thresholds, config?.let(::packed), continuationScale, false)
+        return SilenceGateDecision.entries[result]
     }
 
     fun graph(): List<Float> {
@@ -247,9 +242,6 @@ internal interface SilenceGateOutput {
 }
 
 internal enum class SilenceGateDecision { QUIET, CONTINUATION, BASELINE }
-
-private const val SILENCE_CONTINUATION_MILLIS = 1000
-private const val SILENCE_CONTINUATION_POWER = 0.251188643150958 // -6 dB, evaluated once.
 
 /** Preserve the rounding at the original hop and at a partial hop's One-shot overflow. */
 internal class KeptHopTimestamps(
@@ -290,9 +282,8 @@ internal class SilenceGateStream(
     private val onSpectrum: ((SilenceSpectrum, Int) -> Unit)? = null,
 ) {
     private val spectrum = SilenceSpectrum(sampleRate, channels, format)
-    private val thresholds = spectrum.thresholdPowers(config.validate())
+    init { spectrum.configure(config) }
     private val buffer = ByteArray(spectrum.size * spectrum.frameBytes)
-    private val boundaryBuffer by lazy { ByteArray(buffer.size) }
     private val hopBytes = spectrum.hop * spectrum.frameBytes
     // Completing a window carried from the prior packet may emit up to one extra hop.
     private val keptRunCapacity by lazy {
@@ -301,17 +292,10 @@ internal class SilenceGateStream(
     private var keptRunScratch: ByteArray? = null
     private var keptRunBytes = 0
     private var keptRunSourceFrame = 0L
-    private val minimumThresholdPower = 10.0.pow(config.points.minOf { it.db } / 10.0)
     private var frames = 0
     private var sourceFrame = 0L
     private var atAnalysisStart = true
-    private var holdFrames = 0L
-    private val holdFrameCount = sampleRate.toLong() * SILENCE_HOLD_MILLIS / 1000
-    private val continuationFrameCount = sampleRate.toLong() * SILENCE_CONTINUATION_MILLIS / 1000
-    private val continuationPowerSlope = (1.0 - SILENCE_CONTINUATION_POWER) /
-        (continuationFrameCount - holdFrameCount).coerceAtLeast(1)
-    private var continuationFrames = 0L
-    private var lastKept = true // The caller may already have an open pre-gate capture span.
+    private var lastKept = true
     private var finished = false
     private var failed = false
     var retainedFrames = 0L
@@ -348,63 +332,24 @@ internal class SilenceGateStream(
         }
     }
 
-    private fun boundaryExceeds(atStart: Boolean, eligibleChannels: Int): Boolean {
-        val boundary = boundaryBuffer
-        boundary.fill(if (format == PcmSampleFormat.PCM_8) 128.toByte() else 0)
-        val count = minOf(frames, spectrum.hop)
-        val first = if (atStart) 0 else frames - count
-        val destination = if (atStart) spectrum.hop else spectrum.hop - count
-        for (frame in 0 until spectrum.size) {
-            val source = (first + frame - destination).coerceIn(0, frames - 1)
-            for (channel in 0 until channels) if ((eligibleChannels and (1 shl channel)) != 0) {
-                val offset = source * spectrum.frameBytes + channel * format.bytesPerSample
-                buffer.copyInto(boundary, frame * spectrum.frameBytes + channel * format.bytesPerSample,
-                    offset, offset + format.bytesPerSample)
-            }
-        }
-        spectrum.analyze(boundary, spectrum.size)
-        onSpectrum?.invoke(spectrum, 0)
-        return config.enabled && spectrum.exceeds(thresholds, config)
-    }
-
     private fun emit(count: Int, runLimit: Int = 0, atAnalysisEnd: Boolean = false) {
-        spectrum.analyze(buffer, frames,
-            observeBoundaries = (config.enabled || onSpectrum != null) && (atAnalysisStart || atAnalysisEnd))
+        val edges = if (config.enabled || onSpectrum != null)
+            (if (atAnalysisStart) 1 else 0) or (if (atAnalysisEnd) 2 else 0) else 0
+        var result = spectrum.analyzeHop(buffer, frames, edges, count)
         onSpectrum?.invoke(spectrum, count)
-        // Only a true baseline crossing arms this clock. Softer continuation cannot reset it,
-        // and a closed gate cannot reopen below baseline. The power ramp is precomputed once.
-        val continuationScale = if (lastKept && holdFrames == 0L && continuationFrames > 0L)
-            (1.0 - continuationFrames * continuationPowerSlope).coerceIn(SILENCE_CONTINUATION_POWER, 1.0) else 1.0
-        val decision = if (config.enabled) spectrum.classify(thresholds, config, continuationScale)
-            else SilenceGateDecision.QUIET
-        var triggered = decision == SilenceGateDecision.BASELINE
-        // A localized onset/tail has no overlapping neighbour outside the analysis segment.
-        // A snapshot ends that segment without resetting the gate's hold/continuation clock.
-        // Move only eligible transient channels to the window centre; stationary
-        // channels must not gain artificial extension sidelobes. Require an actual
-        // observed amplitude above the minimum cutoff as well as a strong energy
-        // concentration before this extra observation can retain audio.
-        // Snapshot both masks before the extra analysis replaces spectrum state.
-        if (config.enabled || onSpectrum != null) {
-            val startChannels = if (atAnalysisStart)
-                spectrum.boundaryTransientChannels(atStart = true, minimumThresholdPower) else 0
-            val endChannels = if (atAnalysisEnd)
-                spectrum.boundaryTransientChannels(atStart = false, minimumThresholdPower) else 0
-            if (startChannels != 0) triggered = boundaryExceeds(atStart = true, startChannels) || triggered
-            if (endChannels != 0) triggered = boundaryExceeds(atStart = false, endChannels) || triggered
+        // Result layout: invalid (bit 0), start/end channel masks (1..4), gap (5), kept count (6+).
+        // Only eligible edges request an additional observation. Rust advances
+        // its clock exactly once, after the last requested boundary.
+        if (result and 6 != 0) {
+            result = spectrum.analyzeHop(buffer, frames, 0, -1)
+            onSpectrum?.invoke(spectrum, 0)
         }
-        val keptCount = when {
-            !config.enabled || triggered || holdFrames > 0L -> count
-            decision == SilenceGateDecision.CONTINUATION -> minOf(count.toLong(), continuationFrames).toInt()
-            else -> 0
+        if (result and 24 != 0) {
+            result = spectrum.analyzeHop(buffer, frames, 0, -2)
+            onSpectrum?.invoke(spectrum, 0)
         }
-        if (triggered) {
-            holdFrames = holdFrameCount
-            continuationFrames = continuationFrameCount
-        } else {
-            holdFrames = (holdFrames - count).coerceAtLeast(0)
-            continuationFrames = (continuationFrames - count).coerceAtLeast(0)
-        }
+        val keptCount = result ushr 6
+        check(keptCount <= count && result and 30 == 0)
         if (keptCount > 0) {
             val byteCount = keptCount * spectrum.frameBytes
             if (runLimit == 0) {
@@ -414,7 +359,7 @@ internal class SilenceGateStream(
         }
         if (keptCount < count) {
             flushKeptRun()
-            if (lastKept || keptCount > 0) output.gap()
+            if (result and 32 != 0) output.gap()
             skippedFrames += count - keptCount
         }
         lastKept = keptCount == count
@@ -476,16 +421,7 @@ internal fun sampledSilenceCurve(peaks: List<Float>, maxHz: Int,
     require(clearanceDb.isFinite() && clearanceDb in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB)
     require(peaks.size == SILENCE_GRAPH_BINS && peaks.all { it.isFinite() })
     require(maxHz in SILENCE_MIN_HZ..SILENCE_MAX_HZ)
-    val frequencies = silenceCurveFrequencies
-    return frequencies.mapIndexed { index, hz ->
-        // Adjacent points both cover the interval: interpolation cannot undercut measured room peaks.
-        val low = frequencies[(index - 1).coerceAtLeast(0)]
-        val high = frequencies[(index + 1).coerceAtMost(frequencies.lastIndex)]
-        val first = floor(silenceFrequencyFraction(low.toDouble()) * (peaks.size - 1)).toInt()
-        val last = ceil(silenceFrequencyFraction(minOf(high, maxHz).toDouble()) * (peaks.size - 1)).toInt()
-        // The first knot beyond Nyquist still bounds interpolation inside the measured band.
-        // Only knots whose entire adjacent interval is above it use the unmeasured default.
-        val measured = if (low > maxHz || first > last) -56f else (first..last).maxOf { peaks[it] }
-        SilencePoint(hz, (measured + clearanceDb).roundToInt().coerceIn(SILENCE_MIN_DB, -6))
-    }
+    val db = SilenceSpectrum.calibrateNative(peaks.toFloatArray(), silenceCurveFrequencies.toIntArray(),
+        maxHz, clearanceDb)
+    return silenceCurveFrequencies.mapIndexed { index, hz -> SilencePoint(hz, db[index]) }
 }

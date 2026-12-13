@@ -15,6 +15,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -4021,34 +4023,35 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     private fun writeIndexBytesLocked(output: OutputStream, indexBytes: Int, recordCount: Int, generation: Long) {
-        val bytes = ByteArray(minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES))
+        // The JNI transport uses one word for state/channel/format. Rust
+        // expands each 40-byte input row in place before platform CRC and I/O.
+        val packet = ByteBuffer.allocate(minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES)).order(ByteOrder.LITTLE_ENDIAN)
+        val bytes = packet.array()
         val checksum = CRC32()
-        writeIntLE(bytes, 0, INDEX_MAGIC)
-        writeIntLE(bytes, 4, INDEX_VERSION)
-        writeLongLE(bytes, 8, generation)
-        writeIntLE(bytes, 16, nextChunkId.toInt())
-        writeIntLE(bytes, 20, recordCount)
-        var offset = INDEX_HEADER_BYTES
-        for (record in chunks) {
-            if (offset + INDEX_RECORD_BYTES + INDEX_CRC_BYTES > bytes.size) {
-                checksum.update(bytes, 0, offset)
-                output.write(bytes, 0, offset)
-                offset = 0
+        val records = chunks.iterator()
+        var first = 0
+        do {
+            val header = if (first == 0) INDEX_HEADER_BYTES else 0
+            val rows = minOf(recordCount - first, (bytes.size - header - INDEX_CRC_BYTES) / INDEX_RECORD_BYTES)
+            packet.clear()
+            repeat(rows) {
+                val r = records.next()
+                val codes = r.state.code.toInt() or (r.channelCount shl 8) or (sampleFormatCode(r.sampleFormat) shl 16)
+                packet.putInt(r.id.toInt()).putInt(codes)
+                    .putLong(r.createdAtMillis).putLong(r.payloadBytes).putLong(r.sampleFrames)
+                    .putInt(r.sampleRate).putInt(r.payloadChecksum)
             }
-            writeIntLE(bytes, offset, record.id.toInt())
-            writeIntLE(bytes, offset + 4, record.state.code.toInt())
-            writeLongLE(bytes, offset + 8, record.createdAtMillis)
-            writeLongLE(bytes, offset + 16, record.payloadBytes)
-            writeLongLE(bytes, offset + 24, record.sampleFrames)
-            writeIntLE(bytes, offset + 32, record.sampleRate)
-            writeIntLE(bytes, offset + 36, record.channelCount)
-            writeIntLE(bytes, offset + 40, sampleFormatCode(record.sampleFormat))
-            writeIntLE(bytes, offset + 44, record.payloadChecksum)
-            offset += INDEX_RECORD_BYTES
-        }
-        checksum.update(bytes, 0, offset)
-        writeIntLE(bytes, offset, checksum.value.toInt())
-        output.write(bytes, 0, offset + INDEX_CRC_BYTES)
+            val size = CaptureWriter.encodeIndex(bytes, first, recordCount, generation, nextChunkId.toInt())
+            if (size != header + rows * INDEX_RECORD_BYTES) throw IOException("Unable to serialize chunk index")
+            checksum.update(bytes, 0, size)
+            first += rows
+            if (first == recordCount) {
+                writeIntLE(bytes, size, checksum.value.toInt())
+                output.write(bytes, 0, size + INDEX_CRC_BYTES)
+            } else {
+                output.write(bytes, 0, size)
+            }
+        } while (first < recordCount)
     }
 
     private fun readIndex(file: File): LoadedIndex? {
@@ -4208,8 +4211,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val UINT32_HALF_RANGE = 0x8000_0000L
         private const val MAX_RETIREMENT_TOMBSTONE_BYTES = 256
 
-        private const val INDEX_MAGIC = 0x52564958 // RVIX
-        private const val INDEX_VERSION = 2
         private const val INDEX_WRITE_BLOCK_BYTES = 64 * 1024
         private const val INDEX_HEADER_BYTES = 24
         private const val INDEX_RECORD_BYTES = 48

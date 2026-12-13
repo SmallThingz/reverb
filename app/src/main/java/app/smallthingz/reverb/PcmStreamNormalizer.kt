@@ -4,8 +4,12 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.math.floor
 
-private object PcmTile {
+internal object PcmTile {
     init { System.loadLibrary("reverb_file_move") }
+
+    // Saved WAV previews use the absolute source fraction, not a radius-relative export phase.
+    const val PREVIEW_PHASE = -1
+    external fun playback(scratch: ByteBuffer, samples: Int, width: Int): Boolean
 
     external fun convert(
         scratch: ByteBuffer, kept: Int, size: Int, table: FloatArray?, output: ByteArray, offset: Int,

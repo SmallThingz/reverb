@@ -62,6 +62,14 @@ fun main(args: Array<String>) {
     val fast = args.contains("fast")
     var cases = 0; var decisions = 0; var graphChanges = 0; var streams = 0
     var worst = 0f
+    for (limit in listOf(20, 21, 3675, 4000, 5512, 8000, 12000, 19999, 20000)) {
+        for (clearance in listOf(-6f, -0.5f, 0f, 0.125f, 6f, 17.5f, 18f)) {
+            repeat(96) { k ->
+                val peaks = List(96) { i -> if (i==k) -24.5f else -84.625f }
+                check(oracleSampledSilenceCurve(peaks,limit,clearance) == sampledSilenceCurve(peaks,limit,clearance))
+            }
+        }
+    }
     val configs = listOf(SilenceGateConfig(true), SilenceGateConfig(true, listOf(
         SilencePoint(20, -75), SilencePoint(100, -62), SilencePoint(750, -30),
         SilencePoint(6000, -70), SilencePoint(20000, -61))))
@@ -124,23 +132,26 @@ fun main(args: Array<String>) {
 private fun bench() {
     val clock = ManagementFactory.getThreadMXBean()
     for (kind in listOf(0,7,8)) {
-        val a = OracleSpectrum(48000,2,PcmSampleFormat.PCM_16)
-        val b = SilenceSpectrum(48000,2,PcmSampleFormat.PCM_16)
-        val bytes = pcm(48000,2,a.format,a.size,kind)
         val config = SilenceGateConfig(true)
-        val thresholds = a.thresholdPowers(config)
-        var checksum = 0
+        val sink = object : SilenceGateOutput {
+            override fun audio(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long) {}
+            override fun gap() {}
+        }
+        val a = OracleStream(48000,2,PcmSampleFormat.PCM_16,config,sink)
+        val b = SilenceGateStream(48000,2,PcmSampleFormat.PCM_16,config,sink)
+        val bytes = pcm(48000,2,a.format,1024,kind)
         val times = Array(2) { mutableListOf<Long>() }
         repeat(11) { run ->
             for (path in listOf(run%2,1-run%2)) {
                 val start = clock.currentThreadCpuTime
                 repeat(64) {
-                    if (path==0) { a.analyze(bytes,a.size); checksum+=a.classify(thresholds,config,1.0).ordinal }
-                    else { b.analyze(bytes,b.size); checksum+=b.classify(thresholds,config,1.0).ordinal }
+                    if (path==0) a.accept(bytes,0,bytes.size)
+                    else b.accept(bytes,0,bytes.size)
                 }
                 if (run>=4) times[path].add((clock.currentThreadCpuTime-start)/64)
             }
+            check(a.retainedFrames==b.retainedFrames && a.skippedFrames==b.skippedFrames)
         }
-        println("kind=$kind kotlinNs=${times[0].sorted()[3]} jniNs=${times[1].sorted()[3]} checksum=$checksum")
+        println("kind=$kind kotlinNs=${times[0].sorted()[3]} jniNs=${times[1].sorted()[3]} kept=${b.retainedFrames}")
     }
 }

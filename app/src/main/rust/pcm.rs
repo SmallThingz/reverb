@@ -80,9 +80,10 @@ pub unsafe extern "C" fn reverb_pcm_tile(
     let length = count * out_width * out_channels;
     let output = core::slice::from_raw_parts_mut(output, length as usize);
     let stride = (width * channels) as usize;
+    let preview = before == -1;
     let position = |i: i64| {
         // Keep multiplication before division. Precomputing a reciprocal changes the phase.
-        before as f64
+        before.max(0) as f64
             + if grid_start.is_nan() {
                 i as f64 * source_frames as f64 / target_frames as f64
             } else {
@@ -95,8 +96,15 @@ pub unsafe extern "C" fn reverb_pcm_tile(
     if !(first_pos.abs() < 4.0e18 && last_pos.abs() < 4.0e18) {
         return 0;
     }
-    let origin = floor(first_pos) - radius as i64;
-    let needed = floor(last_pos) - origin + radius.max(1) as i64 + 2;
+    let center_at = |x: f64| {
+        if preview {
+            floor(x).clamp(0, source_frames - 1)
+        } else {
+            floor(x)
+        }
+    };
+    let origin = center_at(first_pos) - radius as i64;
+    let needed = center_at(last_pos) - origin + radius.max(1) as i64 + 2;
     let capacity = 2 * radius as usize + 515;
     if !(1..=capacity as i64).contains(&needed) {
         return 0;
@@ -138,10 +146,19 @@ pub unsafe extern "C" fn reverb_pcm_tile(
         .enumerate()
     {
         let pos = position(first + frame as i64);
-        let center = floor(pos);
-        let local = radius as f64 + (pos - center as f64);
-        let base = (center - origin + local as i64 - 2 * radius as i64) as usize;
-        let part = local - local as i64 as f64;
+        let center = center_at(pos);
+        // Preview historically interpolates directly in source space. Export instead
+        // subtracts the integer center, then adds the radius before taking the fraction.
+        let offset = center - origin - radius as i64;
+        let (base, part) = if preview {
+            (offset as usize, (pos - center as f64).clamp(0.0, 1.0))
+        } else {
+            let local = radius as f64 + (pos - center as f64);
+            (
+                (offset + local as i64 - radius as i64) as usize,
+                local - local as i64 as f64,
+            )
+        };
         let (left, right) = if radius == 0 {
             let [a, b] = decoded[base];
             let [c, d] = decoded[base + 1];
@@ -188,4 +205,23 @@ pub unsafe extern "C" fn reverb_pcm_tile(
         decoded.copy_within(pad..pad + n, 0);
     }
     length
+}
+
+/// Safety: a private direct buffer holds samples * max(2, width) initialized bytes.
+/// PCM8 expands backwards; float contracts forwards. No source outside the trim is read.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_pcm_playback(buffer: *mut u8, samples: i32, width: i32) {
+    let n = samples as usize;
+    if width == 1 {
+        for i in (0..n).rev() {
+            let high = *buffer.add(i) ^ 128;
+            *buffer.add(i * 2) = 0;
+            *buffer.add(i * 2 + 1) = high;
+        }
+    } else {
+        for i in 0..n {
+            let x = decode(core::slice::from_raw_parts(buffer.add(i * 4), 4), 4);
+            encode(core::slice::from_raw_parts_mut(buffer.add(i * 2), 2), x);
+        }
+    }
 }
