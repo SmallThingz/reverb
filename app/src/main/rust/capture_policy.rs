@@ -36,15 +36,33 @@ const RATES: [i32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_standardRates"]
-pub unsafe extern "system" fn standard_rates(env: Env, _: Object) -> Object {
+unsafe fn rate_array(env: Env, values: &[i32]) -> Object {
     let j = &**env;
-    let len = RATES.len() as i32;
+    let len = values.len() as i32;
     let rates = (j.new_int_array)(env, len);
     if !rates.is_null() {
-        (j.set_int_region)(env, rates, 0, len, RATES.as_ptr());
+        (j.set_int_region)(env, rates, 0, len, values.as_ptr());
     }
     rates
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_standardRates"]
+pub unsafe extern "system" fn standard_rates(env: Env, _: Object) -> Object {
+    rate_array(env, &RATES)
+}
+
+// Settings shows a positive custom rate even if it cannot be probed. The
+// first row is also the restored selection. No hardware access on UI edits.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_settingsRates"]
+pub unsafe extern "system" fn settings_rates(
+    env: Env, _: Object, requested: i32, fallback: i32,
+) -> Object {
+    let preferred = if requested > 0 { requested } else { fallback };
+    if preferred <= 0 { return rate_array(env, &RATES); }
+    let mut values = [preferred; RATES.len() + 1];
+    values[1..].copy_from_slice(&RATES);
+    let count = order_rates(&mut values, preferred) as usize;
+    rate_array(env, &values[..count])
 }
 
 // Try a nonstandard request too. Don't allocate, sort, or probe alternatives

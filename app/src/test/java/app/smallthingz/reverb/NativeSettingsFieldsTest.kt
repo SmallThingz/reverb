@@ -3,6 +3,14 @@ package app.smallthingz.reverb
 import org.junit.Assert.*
 import org.junit.Test
 
+/** Build a single revision just like the native Settings owner. */
+internal fun resolveNativeSettingsRestoredDraft(
+    draft: SettingsUiDraft,
+    routes: List<InputRouteMode>,
+    sources: List<AudioSourceMode> = AudioSourceMode.availableModes(),
+    fallbackRate: Int = 48_000,
+): SettingsUiDraft = NativeSettingsAudioOptions(draft.snapshot.sampleRate, routes, fallbackRate, sources).resolve(draft)
+
 class NativeSettingsFieldsTest {
     private val routes = listOf(InputRouteMode.AUTO)
     private val sources = listOf(AudioSourceMode.MIC)
@@ -11,6 +19,56 @@ class NativeSettingsFieldsTest {
         source = AudioSourceMode.MIC, channelMode = ChannelMode.MONO,
         route = InputRouteMode.AUTO, sampleRate = 48_000,
     )
+
+    @Test fun restoredRateAndDisplayedOrderingMatchTheReleasedListIncludingCustomAndInvalidInput() {
+        val standard = standardSampleRates()
+        val inputs = standard + listOf(Int.MIN_VALUE, -1, 0, 1, 7351, 44099, 44101, 123456, 655351, Int.MAX_VALUE)
+        for (requested in inputs) for (fallback in inputs) {
+            val preferred = requested.takeIf { it > 0 } ?: fallback
+            val expected = if (preferred <= 0) standard else
+                listOf(preferred) + standard.reversed().filter { it > preferred } + standard.filter { it < preferred }
+            val options = NativeSettingsAudioOptions(requested, routes, fallback, sources)
+            assertEquals(expected, options.rates)
+            val draft = SettingsUiDraft.normalized(base.copy(sampleRate = requested))
+            assertEquals(expected.first(), options.resolve(draft).snapshot.sampleRate)
+        }
+    }
+
+    @Test fun unrelatedEditsReuseAllFiveFieldsButNeverKeepStaleLabelsChoicesOrSelections() {
+        var locale = "old"
+        val labels = RecordingChoiceContent { "$locale:$it" }
+        val options = NativeSettingsAudioOptions(48000, routes, sources = sources)
+        val first = labels.bind(base, options)
+        assertSame(first, labels.bind(base.copy(quickSaveEnabled = !base.quickSaveEnabled), options))
+        assertEquals("old:${R.string.sample_rate_label}", first.rate.label)
+        assertEquals("old:${AudioSourceMode.MIC.labelRes}", first.source.optionLabel(AudioSourceMode.MIC))
+        assertEquals("44.1 kHz", first.rate.optionLabel(44100))
+        val other = NativeSettingsAudioOptions(48000, InputRouteMode.entries, sources = AudioSourceMode.entries)
+        val changed = labels.bind(base, other)
+        assertNotSame(first, changed)
+        assertSame(other.routes, changed.route.options)
+        assertSame(other.sources, changed.source.options)
+        for (next in listOf(base.copy(channelMode = ChannelMode.STEREO), base.copy(sampleRate = 44100),
+            base.copy(sampleFormat = PcmSampleFormat.PCM_FLOAT), base.copy(source = AudioSourceMode.DEFAULT),
+            base.copy(route = InputRouteMode.BUILTIN_MIC))) {
+            val previous = labels.bind(base, other)
+            val frame = labels.bind(next, other)
+            assertNotSame(previous, frame)
+            assertEquals(next.channelMode, frame.channels.selected)
+            assertEquals(next.sampleFormat, frame.format.selected)
+            assertEquals(next.sampleRate, frame.rate.selected)
+            assertEquals(next.source, frame.source.selected)
+            assertEquals(next.route, frame.route.selected)
+        }
+        val before = labels.bind(base, other)
+        locale = "new"
+        labels.invalidateLabels()
+        val after = labels.bind(base, other)
+        assertNotSame(before, after)
+        assertEquals("new:${R.string.sample_rate_label}", after.rate.label)
+        assertEquals("new:${AudioSourceMode.MIC.labelRes}", after.source.optionLabel(AudioSourceMode.MIC))
+        assertEquals("44.1 kHz", after.rate.optionLabel(44100))
+    }
 
     @Test fun restoringFieldsRetainsAllFourRawStringsAndExactBackingValues() {
         val saved = SettingsUiDraft.normalized(base.copy(
@@ -26,14 +84,14 @@ class NativeSettingsFieldsTest {
         val saved = SettingsUiDraft.normalized(base.copy(sampleRate = 0))
         val actual = resolveNativeSettingsRestoredDraft(saved, routes, sources, fallbackRate = 32_000)
         assertEquals(32_000, actual.snapshot.sampleRate)
-        assertEquals(32_000, nativeSettingsAudioOptions(actual.snapshot, routes, sources).rates.first())
+        assertEquals(32_000, NativeSettingsAudioOptions(actual.snapshot.sampleRate, routes, sources = sources).rates.first())
     }
 
     @Test fun positiveCustomRateRemainsAnExactOption() {
         val actual = resolveNativeSettingsRestoredDraft(
             SettingsUiDraft.normalized(base.copy(sampleRate = 12_345)), routes, sources)
         assertEquals(12_345, actual.snapshot.sampleRate)
-        val options = nativeSettingsAudioOptions(actual.snapshot, routes, sources)
+        val options = NativeSettingsAudioOptions(actual.snapshot.sampleRate, routes, sources = sources)
         assertEquals(12_345, options.rates.first())
         assertEquals(1, options.rates.count { it == 12_345 })
     }

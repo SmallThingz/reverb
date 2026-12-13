@@ -60,9 +60,7 @@ internal class NativeSettingsOwner(
     private var moveRevision = 0
     private var batteryObserverInstalled = false
     private var routes = supportedInputRouteModes(context)
-    var audioOptions = NativeSettingsAudioOptions(
-        routes, AudioSourceMode.availableModes(), ChannelMode.entries, standardSampleRates(),
-    )
+    var audioOptions = NativeSettingsAudioOptions(routes)
         private set
     var errors = NativeSettingsRetentionErrors()
         private set
@@ -368,7 +366,7 @@ internal class NativeSettingsOwner(
         val current = state
         if (!current.hasUnsavedChanges) return
         errors = NativeSettingsRetentionErrors()
-        audioOptions = nativeSettingsAudioOptions(current.baseline, routes)
+        audioOptions = NativeSettingsAudioOptions(current.baseline.sampleRate, routes)
         draft.undo()
         refreshBattery()
         refreshMoveAvailability()
@@ -427,7 +425,7 @@ internal class NativeSettingsOwner(
     fun channelChanged(owner: Any, value: ChannelMode) {
         if (!acceptsInput(owner)) return
         val next = snapshot.copy(channelMode = value)
-        audioOptions = nativeSettingsAudioOptions(next, routes)
+        audioOptions = NativeSettingsAudioOptions(next.sampleRate, routes)
         editSnapshot(next)
     }
 
@@ -503,10 +501,12 @@ internal class NativeSettingsOwner(
 
     private fun editResolvedAudio(next: SettingsSnapshot) {
         val current = state.displayed
-        val resolved = resolveNativeSettingsRestoredDraft(current.copy(snapshot = next), routes,
-            fallbackRate = current.snapshot.sampleRate)
-        audioOptions = nativeSettingsAudioOptions(resolved.snapshot, routes)
-        draft.edited(resolved)
+        draft.edited(resolveAudio(current.copy(snapshot = next), current.snapshot.sampleRate))
+    }
+
+    private fun resolveAudio(value: SettingsUiDraft, fallback: Int): SettingsUiDraft {
+        val options = NativeSettingsAudioOptions(value.snapshot.sampleRate, routes, fallback)
+        return options.resolve(value).also { audioOptions = options }
     }
 
     fun useDefaultDirectory(owner: Any) {
@@ -778,17 +778,11 @@ internal class NativeSettingsOwner(
                             val stored = persistence.readStoredConfiguration()
                             readMalformedSilence = stored.malformedSilence
                             routes = supportedInputRouteModes(context)
-                            val resolved = resolveNativeSettingsBaseline(stored, routes,
-                                fallbackRate = snapshot.sampleRate.takeIf { it > 0 } ?: 48_000)
-                            audioOptions = nativeSettingsAudioOptions(resolved.normalized.snapshot, routes)
-                            resolved
+                            val options = NativeSettingsAudioOptions(stored.sampleRate, routes,
+                                snapshot.sampleRate.takeIf { it > 0 } ?: 48_000)
+                            options.baseline(stored).also { audioOptions = options }
                         },
-                        restoreFields = {
-                            val resolved = resolveNativeSettingsRestoredDraft(it, routes,
-                                fallbackRate = audioOptions.rates.first())
-                            audioOptions = nativeSettingsAudioOptions(resolved.snapshot, routes)
-                            resolved
-                        },
+                        restoreFields = { resolveAudio(it, audioOptions.rates.first()) },
                     )
                     if (result == SettingsDraftHydrationResult.APPLIED) {
                         if (readMalformedSilence != null && readMalformedSilence != malformedSilence) {

@@ -9,6 +9,7 @@ internal object CapturePolicy {
     external fun bufferBytes(minimum: Int): Int
     external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
     external fun standardRates(): IntArray
+    external fun settingsRates(requested: Int, fallback: Int): IntArray
     external fun resolveRate(requested: Int, flac: Boolean, pcm16: Boolean, channels: Int,
         probe: java.util.function.IntPredicate): Int
     external fun exportSize(flac: Boolean, sampleFormat: Int): Long
@@ -120,6 +121,7 @@ internal object CapturePolicy {
         listening: Boolean, valid: Boolean, enabled: Boolean, owned: Boolean, sameRecord: Boolean,
         microphone: Boolean, command: Long, current: Long, continuity: Long, generation: Long): Boolean
     external fun bootQuery(state: LongArray, event: Int, epoch: Long, start: Long, now: Long): Boolean
+    external fun bootWorker(mode: Int, effect: java.util.function.IntUnaryOperator): Boolean
     external fun bootNotice(previous: Int, event: Int, value: Boolean, automatic: Boolean): Int
     external fun bootDeadline(now: Long): Long
     external fun bootDelay(deadline: Long, now: Long, launches: Int): Long
@@ -170,6 +172,22 @@ internal object CapturePolicy {
         fun next(stage: Int, signal: Int = OK): SaveStep = entries[saveStep(ordinal, stage, signal)]
         companion object { const val FAILED = 0; const val OK = 1; const val REVISED = 2 }
     }
+    // Inlined ordinals of save_publication::WritingEffect. No enum dispatch table.
+    object WritingEffect {
+        const val ATTEMPT = 0
+        const val MISSING = 1
+        const val CONFIRM_MISSING = 2
+        const val SLOT = 3
+        const val IDENTIFY = 4
+        const val PROVE = 5
+        const val RECHECK = 6
+        const val PRESERVE = 7
+        const val PERSIST = 8
+        const val CLEANUP = 9
+        const val QUEUE = 10
+    }
+    external fun recoverWriting(stage: Int, storage: Int, attempted: Boolean, created: Boolean,
+        saved: Boolean, effect: java.util.function.IntPredicate): Boolean
     enum class SaveProgress { SOURCE, PCM, DRAIN, VERIFIED, RECHECK, PUBLISH, COPY, PUBLISHED, CATALOG, CLEANUP }
     external fun saveStep(previous: Int, stage: Int, signal: Int): Int
     external fun saveProgress(step: Int, now: Long, previous: Long, done: Long, total: Double): Float

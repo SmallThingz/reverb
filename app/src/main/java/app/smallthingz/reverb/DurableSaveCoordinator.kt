@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import app.smallthingz.reverb.CapturePolicy.SaveProgress as Progress
 import app.smallthingz.reverb.CapturePolicy.SaveStep as Step
+import app.smallthingz.reverb.CapturePolicy.WritingEffect as Replay
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -216,62 +217,51 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             var step = Step.BEGIN.next(record.stage.code)
             if (step == Step.RESET) {
                 val partial = record.output
-                if (partial == null && record.creationName.isNotEmpty()) {
-                    if (!durableSaveCreationAttemptIsAbsent(context, record.request.directoryId, record.creationName)) {
-                        throw IOException("Output creation was interrupted; its staging attempt remains tracked")
-                    }
-                }
-                if (partial != null) {
-                    if (outputCleanupAssetState(context, partial.storageType, partial.id) == OutputCleanupAssetState.MISSING) {
-                        if (partial.storageType == RecordingStorageType.FILE &&
-                            !confirmMissingFileRecordingDurable(requireNotNull(partial.file))) {
+                var proof = record.fingerprint
+                fun target() = requireNotNull(partial)
+                val reset = CapturePolicy.recoverWriting(
+                    record.stage.code, partial?.storageType?.storageCode?.toInt() ?: 0,
+                    record.creationName.isNotEmpty(), !partial?.stagingIdentity.isNullOrBlank(), proof != null,
+                ) { op ->
+                    when (op) {
+                        Replay.ATTEMPT -> if (!durableSaveCreationAttemptIsAbsent(
+                                context, record.request.directoryId, record.creationName)
+                        ) {
+                            throw IOException("Output creation was interrupted; its staging attempt remains tracked")
+                        }
+                        Replay.MISSING -> return@recoverWriting outputCleanupAssetState(
+                            context, target().storageType, target().id) == OutputCleanupAssetState.MISSING
+                        Replay.CONFIRM_MISSING -> if (!confirmMissingFileRecordingDurable(requireNotNull(target().file))) {
                             throw IOException("Interrupted output absence is not durable")
                         }
-                        record.fingerprint?.let { fingerprint ->
-                            if (!suppressAndDeleteOutputTarget(context, partial, fingerprint)) {
-                                throw IOException("Interrupted output cleanup is pending")
-                            }
+                        Replay.SLOT -> return@recoverWriting !requireWritingStagingSlot(
+                            record, target())?.providerIdentity.isNullOrBlank()
+                        Replay.IDENTIFY -> if (resolveProviderRecordingIdentity(context, target().storageType,
+                                requireNotNull(target().uri)).isBlank()
+                        ) throw IOException("Interrupted output still has no stable identity; staging is preserved")
+                        Replay.PROVE -> {
+                            proof = proveInterruptedWrite(record, target(), checkActive)
+                            return@recoverWriting proof != null
                         }
-                    } else {
-                        val metadata = requireWritingStagingSlot(record, partial)
-                        val savedProof = record.fingerprint
-                        // MediaStore destructive replay cannot borrow missing row identity from a descriptor.
-                        val unidentifiableRow = partial.storageType == RecordingStorageType.MEDIASTORE &&
-                            metadata?.providerIdentity.isNullOrBlank()
-                        val missingCreationIdentity = partial.storageType == RecordingStorageType.MEDIASTORE &&
-                            partial.stagingIdentity.isBlank()
-                        val proof = when {
-                            savedProof != null -> savedProof
-                            missingCreationIdentity -> {
-                                // Without creation proof, a current identity only permits preserving
-                                // the old row and retrying from pins. Wait here if a fresh attempt
-                                // would have the same missing proof and just add another pending row.
-                                if (unidentifiableRow && resolveProviderRecordingIdentity(context, partial.storageType,
-                                        requireNotNull(partial.uri)).isBlank()
-                                ) throw IOException("Interrupted output still has no stable identity; staging is preserved")
-                                null
-                            }
-                            unidentifiableRow -> null
-                            else -> proveInterruptedWrite(record, partial, checkActive)
-                        }
-                        requireWritingStagingSlot(record, partial)
-                        if (proof == null) {
-                            // COPY staging is excluded from automatic publication even after restart.
-                            if (!isDurableSaveCopyStagingName(partial.stagingDisplayName, partial.displayName)) {
+                        Replay.RECHECK -> requireWritingStagingSlot(record, target())
+                        Replay.PRESERVE -> {
+                            if (!isDurableSaveCopyStagingName(target().stagingDisplayName, target().displayName)) {
                                 throw IOException("Interrupted output may still be published; staging is preserved")
                             }
                             journal.preserveWritingManifest(record)
                             DurableSaveFaultHooks.reached(id, "WRITING_ATTEMPT_PRESERVED")
-                        } else {
-                            if (savedProof == null) commit(record.copy(fingerprint = proof))
-                            // Cleanup compares current bytes AND identity to the original proof.
-                            if (!suppressAndDeleteOutputTarget(context, partial, proof)) {
-                                throw IOException("Interrupted output cleanup is pending")
-                            }
                         }
+                        Replay.PERSIST -> commit(record.copy(fingerprint = requireNotNull(proof)))
+                        Replay.CLEANUP -> if (!suppressAndDeleteOutputTarget(context, target(), requireNotNull(proof))) {
+                            throw IOException("Interrupted output cleanup is pending")
+                        }
+                        Replay.QUEUE -> commit(record.copy(stage = DurableSaveStage.QUEUED, output = null,
+                            fingerprint = null, creationName = "", error = ""))
+                        else -> return@recoverWriting false
                     }
+                    true
                 }
-                commit(record.copy(stage = DurableSaveStage.QUEUED, output = null, fingerprint = null, creationName = "", error = ""))
+                if (!reset) throw IOException("Invalid interrupted save replay")
                 step = step.next(record.stage.code)
             }
             if (step == Step.WRITE) {

@@ -20,6 +20,43 @@ import smallthingz.ui.reverb.settings.ReverbSettingsBackgroundWarningView
 import smallthingz.ui.reverb.settings.ReverbThemeSelector
 import kotlinx.coroutines.CoroutineScope
 
+/** Reuse the typed model only. Every bind still reaches the Android fields
+ * for theme, focus and open-popup reconciliation. */
+internal class RecordingChoiceContent(private val text: (Int) -> String) {
+    private val labels = HashMap<Int, String>()
+    private val sampleRates = HashMap<Int, String>()
+    private var previous: NativeSettingsAudioOptions? = null
+    private var frame: ReverbAudioOptions<ChannelMode, PcmSampleFormat, AudioSourceMode, InputRouteMode>? = null
+
+    fun invalidateLabels() {
+        labels.clear()
+        frame = null
+    }
+
+    private fun label(resource: Int) = labels.getOrPut(resource) { text(resource) }
+
+    fun bind(value: SettingsSnapshot, options: NativeSettingsAudioOptions): ReverbAudioOptions<ChannelMode, PcmSampleFormat, AudioSourceMode, InputRouteMode> {
+        val old = frame
+        if (old != null && previous === options &&
+            old.channels.selected == value.channelMode && old.format.selected == value.sampleFormat &&
+            old.rate.selected == value.sampleRate && old.source.selected == value.source &&
+            old.route.selected == value.route) return old
+        return ReverbAudioOptions(
+            DropdownContent(label(R.string.channel_mode_label),
+                requireNotNull(value.channelMode), ChannelMode.entries) { label(it.labelRes) },
+            DropdownContent(label(R.string.sample_format_label),
+                value.sampleFormat, PcmSampleFormat.entries) { label(it.labelRes) },
+            DropdownContent(label(R.string.sample_rate_label), value.sampleRate, options.rates) {
+                sampleRates.getOrPut(it) { sampleRateLabel(it) }
+            },
+            DropdownContent(label(R.string.audio_source_label),
+                requireNotNull(value.source), options.sources) { label(it.labelRes) },
+            DropdownContent(label(R.string.input_route_label),
+                requireNotNull(value.route), options.routes) { label(it.labelRes) },
+        ).also { previous = options; frame = it }
+    }
+}
+
 /** High bits retain the individual warning inputs, even when they share a row. */
 @JvmInline
 internal value class SectionChrome(val word: Int) {
@@ -186,8 +223,7 @@ internal class NativeSettingsSections(
     private inner class Recording : NativeSettingsSection {
         private var activation = owner.state.activation
         private var optionLocales: LocaleList? = null
-        private val translatedAudioLabels = HashMap<Int, String>()
-        private val sampleRateLabels = HashMap<Int, String>()
+        private val audioContent = RecordingChoiceContent { context.getString(it) }
         private var silenceRaw: String? = null
         private var histogramRaw: String? = null
         private var silence = decodeSilenceGate(owner.snapshot.silenceGate)
@@ -247,30 +283,13 @@ internal class NativeSettingsSections(
             return emptyList()
         }
 
-        private fun audioLabel(resource: Int): String =
-            translatedAudioLabels.getOrPut(resource) { context.getString(resource) }
-
         private fun audioState(): ReverbAudioOptions<ChannelMode, PcmSampleFormat, AudioSourceMode, InputRouteMode> {
             val locales = context.resources.configuration.locales
             if (optionLocales != locales) {
                 optionLocales = locales
-                translatedAudioLabels.clear()
+                audioContent.invalidateLabels()
             }
-            val value = owner.snapshot
-            val options = owner.audioOptions
-            return ReverbAudioOptions(
-                DropdownContent(audioLabel(R.string.channel_mode_label),
-                    requireNotNull(value.channelMode), options.channels) { audioLabel(it.labelRes) },
-                DropdownContent(audioLabel(R.string.sample_format_label),
-                    value.sampleFormat, PcmSampleFormat.entries) { audioLabel(it.labelRes) },
-                DropdownContent(audioLabel(R.string.sample_rate_label), value.sampleRate, options.rates) {
-                    sampleRateLabels.getOrPut(it) { sampleRateLabel(it) }
-                },
-                DropdownContent(audioLabel(R.string.audio_source_label),
-                    requireNotNull(value.source), options.sources) { audioLabel(it.labelRes) },
-                DropdownContent(audioLabel(R.string.input_route_label),
-                    requireNotNull(value.route), options.routes) { audioLabel(it.labelRes) },
-            )
+            return audioContent.bind(owner.snapshot, owner.audioOptions)
         }
         private fun recordingPresentation(): ReverbRecordingPresentation {
             return ReverbRecordingPresentation(context.getString(R.string.recording_settings_title),

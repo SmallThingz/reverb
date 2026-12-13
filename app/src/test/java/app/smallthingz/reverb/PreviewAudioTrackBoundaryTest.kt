@@ -58,14 +58,44 @@ class PreviewAudioTrackBoundaryTest {
             assertArrayEquals(pcm.copyOfRange(0, 46_080), read(0, 11_520))
         }
 
+    @Test fun reusedUnityScratchRetainsNeitherCrcProofNorReturnedPcm() =
+        withUnityRefillSnapshot { snapshot, _ ->
+            val scratch = PcmNormalizer.SegmentScratch()
+            fun read(end: Double, reuse: PcmNormalizer.SegmentScratch) = checkNotNull(
+                readTimelineUnityPcm16(snapshot, 0.0, end, 0.0, .250, 48_000, 2, reuse) {})
+            val first = read(.120, scratch)
+            val expected = first.copyOf()
+            val short = read(.040, PcmNormalizer.SegmentScratch())
+            assertArrayEquals(short, read(.040, scratch))
+            // Damage the unselected suffix, not the returned slice. A reused CRC gap
+            // buffer must still be refilled and checked on every read.
+            val segment = checkNotNull(snapshot.readShuttleSegments(0.0, .040) { it.single() })
+            java.io.RandomAccessFile(segment.record.file, "rw").use { file ->
+                val at = segment.payloadOffsetBytes + segment.payloadBytesAtAcquire - 1
+                file.seek(at)
+                val value = file.readUnsignedByte()
+                try {
+                    file.seek(at)
+                    file.write(value xor 1)
+                    assertThrows(java.io.IOException::class.java) { read(.040, scratch) }
+                } finally {
+                    file.seek(at)
+                    file.write(value)
+                }
+            }
+            assertArrayEquals(short, read(.040, scratch))
+            assertArrayEquals(expected, first)
+        }
+
     @Test fun timelineUnityRefillAllocationScalesWithoutASecondOwnedOutputCopy() =
         withUnityRefillSnapshot { snapshot, pcm ->
             val bean = checkNotNull(ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)) {
                 "Host allocation measurement requires ThreadMXBean"
             }
             assertTrue("Host thread allocation accounting must be enabled", bean.isThreadAllocatedMemoryEnabled)
+            val scratch = PcmNormalizer.SegmentScratch()
             fun read(end: Double): ByteArray = checkNotNull(readTimelineUnityPcm16(
-                snapshot, 0.0, end, 0.0, end, 96_000, 2, checkAdmission = {},
+                snapshot, 0.0, end, 0.0, end, 96_000, 2, scratch, checkAdmission = {},
             ))
             val smallBytes = 15_360 // 40 ms, 96 kHz stereo PCM16.
             val largeBytes = 46_080 // 120 ms; still one normalization batch.
@@ -93,10 +123,10 @@ class PreviewAudioTrackBoundaryTest {
             assertEquals(iterations.toLong() * (pcm[smallBytes - 1].toLong() + pcm[largeBytes - 1]), checksum)
             val difference = largeAllocated - smallAllocated
             // Both reads verify the SAME 96,000-byte source payload and use one batch.
-            // Only the verified source slice and owned output should scale with length:
-            // 2 * 30,720 bytes/read. A toByteArray copy raises this to 3 * 30,720.
-            // Allow 8 KiB/read for JVM/shadow overhead differences, not another PCM copy.
-            val budget = iterations * (2L * (largeBytes - smallBytes) + 8_192L)
+            // After warm-up only the owned output should scale with length. A new
+            // CRC gap would add up to 64 KiB/read, well above the 8 KiB allowance.
+            val budget = iterations * (largeBytes - smallBytes + 8_192L)
+            assertTrue("Per-read CRC gap allocated", smallAllocated <= iterations * (smallBytes + 8_192L))
             println("Unity refill allocation: small=$smallAllocated large=$largeAllocated " +
                 "bytes/$iterations reads each; difference=$difference budget=$budget; " +
                 "output delta=${largeBytes - smallBytes} bytes/read")

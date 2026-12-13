@@ -1,60 +1,31 @@
 package app.smallthingz.reverb
 
-/** Released option resolution; raw retention input is deliberately not normalized on restoration. */
-internal data class NativeSettingsAudioOptions(
+/** A single options revision resolves the draft and populates all five native fields. */
+internal class NativeSettingsAudioOptions(
     val routes: List<InputRouteMode>,
-    val sources: List<AudioSourceMode>,
-    val channels: List<ChannelMode>,
-    val rates: List<Int>,
-)
+    val sources: List<AudioSourceMode> = AudioSourceMode.availableModes(),
+    val rates: List<Int> = standardSampleRates(),
+) {
+    constructor(rate: Int, routes: List<InputRouteMode>, fallback: Int = 48_000,
+        sources: List<AudioSourceMode> = AudioSourceMode.availableModes()) :
+        this(routes, sources, CapturePolicy.settingsRates(rate, fallback).toList())
 
-internal fun nativeSettingsAudioOptions(
-    snapshot: SettingsSnapshot,
-    routes: List<InputRouteMode>,
-    sources: List<AudioSourceMode> = AudioSourceMode.availableModes(),
-    fallbackRate: Int = 48_000,
-): NativeSettingsAudioOptions {
-    val preferred = snapshot.sampleRate.takeIf { it > 0 } ?: fallbackRate
-    return NativeSettingsAudioOptions(
-        routes = routes,
-        sources = sources,
-        channels = ChannelMode.entries,
-        rates = orderSampleRatesByPreference(
-            buildList {
-                if (preferred > 0) add(preferred)
-                addAll(standardSampleRates())
-            },
-            preferred,
-        ),
-    )
+    /** Restore raw retention text verbatim. A saved route survives a temporarily missing device. */
+    fun resolve(draft: SettingsUiDraft): SettingsUiDraft {
+        val values = draft.snapshot
+        return draft.copy(snapshot = values.copy(
+            format = values.format ?: ExportFormat.WAV,
+            codec = ExportCodec.PCM_16,
+            route = values.route ?: InputRouteMode.AUTO,
+            source = values.source?.takeIf { it in sources } ?: sources.first(),
+            channelMode = values.channelMode ?: ChannelMode.entries.first(),
+            sampleRate = rates.first(),
+            silenceGate = encodeSilenceGate(decodeSilenceGate(values.silenceGate)),
+        ))
+    }
 }
 
-internal fun resolveNativeSettingsRestoredDraft(
-    draft: SettingsUiDraft,
-    routes: List<InputRouteMode>,
-    sources: List<AudioSourceMode> = AudioSourceMode.availableModes(),
-    fallbackRate: Int = 48_000,
-): SettingsUiDraft {
-    val values = draft.snapshot
-    val options = nativeSettingsAudioOptions(values, routes, sources, fallbackRate)
-    val preferred = values.sampleRate.takeIf { it > 0 } ?: fallbackRate
-    return draft.copy(snapshot = values.copy(
-        format = values.format ?: ExportFormat.WAV,
-        codec = ExportCodec.PCM_16,
-        route = values.route ?: InputRouteMode.AUTO,
-        source = values.source?.takeIf { it in options.sources } ?: options.sources.first(),
-        channelMode = values.channelMode?.takeIf { it in options.channels } ?: options.channels.first(),
-        sampleRate = preferred.takeIf { it in options.rates } ?: options.rates.first(),
-        silenceGate = encodeSilenceGate(decodeSilenceGate(values.silenceGate)),
-    ))
-}
-
-internal fun resolveNativeSettingsBaseline(
-    stored: NativeSettingsStoredConfiguration,
-    routes: List<InputRouteMode>,
-    sources: List<AudioSourceMode> = AudioSourceMode.availableModes(),
-    fallbackRate: Int = 48_000,
-): SettingsDraftBaseline {
+internal fun NativeSettingsAudioOptions.baseline(stored: NativeSettingsStoredConfiguration): SettingsDraftBaseline {
     val values = SettingsSnapshot(
         themeMode = stored.themeMode,
         retentionMode = stored.retention.mode,
@@ -77,7 +48,7 @@ internal fun resolveNativeSettingsBaseline(
         silenceGate = encodeSilenceGate(stored.silence.config),
         silenceHistogram = stored.silenceHistogram,
     )
-    val resolved = resolveNativeSettingsRestoredDraft(SettingsUiDraft.normalized(values), routes, sources, fallbackRate)
+    val resolved = resolve(SettingsUiDraft.normalized(values))
     return SettingsDraftBaseline(SettingsUiDraft.normalized(resolved.snapshot), stored.silence.raw)
 }
 

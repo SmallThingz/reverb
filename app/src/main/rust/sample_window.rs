@@ -372,6 +372,86 @@ pub unsafe extern "system" fn boot_query(
     result as u8
 }
 
+// Every effect is synchronous on the existing serial worker. A stop may
+// revoke an owner inside any platform call; never cache admission bits.
+#[repr(i32)]
+enum Boot {
+    Dismissed, Enabled, FailedStop, IntentCleared, CancelResume, CancelNotices,
+    Queue, Known, AwaitingProof, Discover, ResetQueue, Report, Offer, Replace,
+    Available, Offered, Post, RefreshProof, Started, AutoDismissed, Start,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Caught,  // platform Exception retained by the one worker invocation
+    Pending, // JVM still has a pending Throwable: no further calls
+}
+
+fn boot_worker(mode: i32, act: impl Fn(Boot) -> Result<bool, Failure>) -> Result<(), Failure> {
+    use Boot::*;
+    let discover = || {
+        if !act(Known)? && !act(Dismissed)? && !act(AwaitingProof)? {
+            // Check eligibility once, before both attempts. A repeated
+            // failure reopens discovery before reporting the second error.
+            for attempt in 0..2 {
+                match act(Discover) {
+                    Ok(_) => break,
+                    Err(Failure::Caught) if attempt == 0 => continue,
+                    Err(Failure::Caught) => { act(ResetQueue)?; act(Report)?; }
+                    Err(Failure::Pending) => return Err(Failure::Pending),
+                }
+            }
+        }
+        Ok(())
+    };
+    let offer = |replace| {
+        if act(if replace { Replace } else { Offer })? && !act(Dismissed)? && act(Available)? {
+            act(Offered)?;
+            if !act(Dismissed)? { act(Post)?; }
+            act(RefreshProof)?;
+        }
+        Ok(())
+    };
+    match mode {
+        1 => return discover(),
+        2 => return offer(true),
+        0 => {}
+        _ => return Err(Failure::Caught),
+    }
+    if act(Dismissed)? || !act(Enabled)? {
+        if !act(Dismissed)? && (act(FailedStop)? || act(IntentCleared)?) { return Ok(()); }
+        act(CancelResume)?;
+        act(CancelNotices)?;
+    } else {
+        // A service may have requested discovery without submitting its task yet.
+        act(Queue)?;
+        discover()?;
+        match offer(false) {
+            Err(Failure::Caught) => { act(Report)?; }
+            other => other?,
+        }
+        // Notification permission does not authorize or veto the visible route.
+        if !act(Started)? && !act(Dismissed)? && !act(AutoDismissed)? { act(Start)?; }
+    }
+    Ok(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootWorker"]
+pub unsafe extern "system" fn boot_run(env: Env, _: Object, mode: i32, target: Object) -> u8 {
+    let j = &**env;
+    if target.is_null() { return 0; }
+    let class = (j.get_object_class)(env, target);
+    if class.is_null() { return 0; }
+    let apply = (j.get_method_id)(env, class, c"applyAsInt".as_ptr(), c"(I)I".as_ptr());
+    if apply.is_null() { return 0; }
+    boot_worker(mode, |op| {
+        let v = crate::jni::Value { int: op as i32 };
+        let reply = (j.call_int_a)(env, target, apply, &v);
+        if (j.exception_check)(env) != 0 { return Err(Failure::Pending); }
+        match reply { 0 => Ok(false), 1 => Ok(true), _ => Err(Failure::Caught) }
+    }).is_ok() as u8
+}
+
 // BootResumeNoticeController.Change -> Notice. The registry can be stale:
 // local retirement (including before discovery) takes priority over its auto slot.
 // Offering and publishing are separate commits; notify() may fail after a partial

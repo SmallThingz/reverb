@@ -167,6 +167,88 @@ pub extern "system" fn next(_: Env, _: Object, previous: i32, stage: i32, signal
     }
 }
 
+// WRITING replay is synchronous: each effect must finish before the next
+// authority can be acquired. A pending Java exception aborts the sequence.
+#[repr(i32)]
+enum WritingEffect {
+    Attempt,
+    Missing,
+    ConfirmMissing,
+    Slot,
+    Identify,
+    Prove,
+    Recheck,
+    Preserve,
+    Persist,
+    Cleanup,
+    Queue,
+}
+
+fn replay_writing(
+    storage: i32,
+    attempted: bool,
+    created: bool,
+    saved: bool,
+    run: impl Fn(WritingEffect) -> Option<bool>,
+) -> Option<bool> {
+    use WritingEffect::*;
+    // Storage codes: no receipt, file, document, or MediaStore row.
+    let retired = match storage {
+        0 => !attempted || run(Attempt)?,
+        1..=3 if run(Missing)? => {
+            (storage != 1 || run(ConfirmMissing)?) && (!saved || run(Cleanup)?)
+        }
+        1..=3 => {
+            let identified = run(Slot)?;
+            // A descriptor cannot replace a missing row identity. If even
+            // a fresh attempt would lack one, wait instead of leaking rows.
+            let proven = if saved {
+                true
+            } else if storage == 3 && (!created || !identified) {
+                if !created && !identified && !run(Identify)? {
+                    return Some(false);
+                }
+                false
+            } else {
+                run(Prove)?
+            };
+            // Reobserve the slot after any provider read, even with a saved
+            // proof. Persist new evidence before attempting destructive IO.
+            run(Recheck)?
+                && if proven {
+                    (saved || run(Persist)?) && run(Cleanup)?
+                } else {
+                    run(Preserve)?
+                }
+        }
+        _ => false,
+    };
+    Some(retired && run(Queue)?)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_recoverWriting"]
+pub unsafe extern "system" fn recover_writing(
+    env: Env,
+    _: Object,
+    stage: i32,
+    storage: i32,
+    attempted: u8,
+    created: u8,
+    saved: u8,
+    effect: Object,
+) -> u8 {
+    if stage != 3 {
+        return 0;
+    }
+    let Some(run) = crate::recorder::predicate(env, effect) else {
+        return 0;
+    };
+    replay_writing(storage, attempted != 0, created != 0, saved != 0, |op| {
+        run(op as i32)
+    })
+    .unwrap_or(false) as u8
+}
+
 // Sampled counters keep the original f32 rounding. Forced milestones must
 // remain visible even when an adjacent counter update just consumed its tick.
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgress"]

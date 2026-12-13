@@ -343,38 +343,56 @@ internal class BootResumeNoticeController(
         enqueue(::discoverOnWorker)
     }
 
-    private fun discoverOnWorker() {
-        if (has(Notice.KNOWN) || dismissed.get() || awaitingCaptureProof) return
-        for (attempt in 0..1) {
+    private fun discoverOnWorker() = worker(1)
+
+    // Ordered like sample_window::Boot. Exception identity and atomic owners stay
+    // local to each invocation, including reentry from the notification callbacks.
+    private fun worker(mode: Int) {
+        var failure: Exception? = null
+        val ok = CapturePolicy.bootWorker(mode) { op ->
             try {
-                val visible = discover()
-                record(Change.DISCOVER, visible.reminder, visible.automatic)
-                refreshProof()
+                val result = when (op) {
+                    0 -> dismissed.get()
+                    1 -> readEnabled()
+                    2 -> has(Notice.FAILED_STOP)
+                    3 -> activeResume.get()?.terminal?.get()?.intentCleared == true
+                    4 -> { cancelAutomaticResume(); true }
+                    5 -> { cancelNotices(); true }
+                    6 -> { discoveryQueued.set(true); true }
+                    7 -> has(Notice.KNOWN)
+                    8 -> awaitingCaptureProof
+                    9 -> {
+                        val visible = discover()
+                        record(Change.DISCOVER, visible.reminder, visible.automatic)
+                        refreshProof()
+                        true
+                    }
+                    10 -> { discoveryQueued.set(false); true }
+                    11 -> { report(checkNotNull(failure)); true }
+                    12 -> has(Notice.OFFER)
+                    13 -> has(Notice.REPLACE)
+                    14 -> deliveryAvailable()
+                    15 -> { record(Change.OFFER); true }
+                    16 -> { record(Change.MANUAL, post()); true }
+                    17 -> { refreshProof(); true }
+                    18 -> has(Notice.STARTED)
+                    19 -> automaticStatusDismissed.get()
+                    20 -> { startResume(); true }
+                    else -> error("Unknown boot effect")
+                }
+                if (result) 1 else 0
             } catch (error: Exception) {
-                if (attempt == 0) continue
-                discoveryQueued.set(false)
-                report(error)
+                failure = error
+                -1
             }
-            return
         }
+        if (!ok) throw checkNotNull(failure)
     }
 
     fun onBoot(finished: () -> Unit) {
         enqueue {
             try {
-                if (dismissed.get() || !readEnabled()) {
-                    if (!dismissed.get() && (has(Notice.FAILED_STOP) ||
-                        activeResume.get()?.terminal?.get()?.intentCleared == true)) return@enqueue
-                    cancelAutomaticResume()
-                    cancelNotices()
-                    return@enqueue
-                }
-                // A Service can request discovery before its worker task is actually submitted.
-                discoveryQueued.set(true)
-                discoverOnWorker()
-                try { offerReminder() } catch (error: Exception) { report(error) }
-                // Notification permission is independent of the visible-Activity route.
-                if (!has(Notice.STARTED) && !dismissed.get() && !automaticStatusDismissed.get()) startResume()
+                worker(0)
             } catch (error: Exception) {
                 cancelAutomaticResume()
                 try { cancelNotices() } catch (cancelError: Exception) { error.addSuppressed(cancelError) }
@@ -452,13 +470,6 @@ internal class BootResumeNoticeController(
     private fun mayPublish(owner: AutomaticResume, notice: BootAutomaticNotice): Boolean = current(owner) &&
         owner.terminal.get().let { it == null || it === notice }
 
-    private fun offerReminder(replace: Boolean = false) {
-        if (!has(if (replace) Notice.REPLACE else Notice.OFFER) || dismissed.get() || !deliveryAvailable()) return
-        record(Change.OFFER)
-        if (!dismissed.get()) record(Change.MANUAL, post())
-        refreshProof()
-    }
-
     private fun publishAutomatic(owner: AutomaticResume, notice: BootAutomaticNotice) {
         if (!mayPublish(owner, notice)) return
         // Unknown registry state cannot license a second boot notice in the other channel.
@@ -498,7 +509,7 @@ internal class BootResumeNoticeController(
 
     private fun offerFallback(owner: AutomaticResume, notice: BootAutomaticNotice) {
         if ((notice as? BootAutomaticNotice.Failed)?.intentCleared != true && mayPublish(owner, notice))
-            offerReminder(replace = true)
+            worker(2)
     }
 
     fun dismiss() {

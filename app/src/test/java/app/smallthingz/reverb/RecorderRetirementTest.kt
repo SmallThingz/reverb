@@ -6,6 +6,61 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecorderRetirementTest {
+    @Test fun writingReplayRequiresDurableEvidenceAndStopsAtEveryThrownEffect() = with(CapturePolicy.WritingEffect) {
+        val stage = DurableSaveStage.WRITING.code
+        val file = RecordingStorageType.FILE.storageCode.toInt()
+        val media = RecordingStorageType.MEDIASTORE.storageCode.toInt()
+        val doc = RecordingStorageType.DOCUMENT.storageCode.toInt()
+        fun trace(storage: Int, vararg expected: Int,
+                  attempted: Boolean = false, saved: Boolean = false, created: Boolean = true,
+                  identified: Boolean = true, missing: Boolean = false, proven: Boolean = true) {
+            val seen = mutableListOf<Int>()
+            val failure = java.io.IOException("interrupted")
+            fun run(stop: Int = -1, veto: Boolean = false) =
+                CapturePolicy.recoverWriting(stage, storage, attempted, created, saved) { effect ->
+                    seen += effect
+                    if (seen.lastIndex == stop) {
+                        if (veto) return@recoverWriting false
+                        throw failure
+                    }
+                    when (effect) {
+                        SLOT -> identified
+                        MISSING -> missing
+                        PROVE -> proven
+                        else -> true
+                    }
+                }
+            assertTrue(run())
+            assertEquals(expected.toList(), seen)
+            for (stop in expected.indices) {
+                seen.clear()
+                assertSame(failure, assertThrows(java.io.IOException::class.java) { run(stop) })
+                assertEquals(expected.take(stop + 1), seen)
+                if (expected[stop] !in listOf(SLOT, MISSING, PROVE)) {
+                    seen.clear()
+                    assertFalse(run(stop, veto = true))
+                    assertEquals(expected.take(stop + 1), seen)
+                }
+            }
+        }
+        trace(0, QUEUE)
+        trace(0, ATTEMPT, QUEUE, attempted = true)
+        trace(file, MISSING, CONFIRM_MISSING, QUEUE, missing = true)
+        trace(file, MISSING, CONFIRM_MISSING, CLEANUP, QUEUE, missing = true, saved = true)
+        trace(media, MISSING, CLEANUP, QUEUE, missing = true, saved = true)
+        trace(file, MISSING, SLOT, PROVE, RECHECK, PERSIST, CLEANUP, QUEUE, identified = false)
+        trace(doc, MISSING, SLOT, PROVE, RECHECK, PRESERVE, QUEUE, identified = false, proven = false)
+        trace(media, MISSING, SLOT, IDENTIFY, RECHECK, PRESERVE, QUEUE, created = false, identified = false)
+        trace(media, MISSING, SLOT, RECHECK, PRESERVE, QUEUE, created = false)
+        trace(media, MISSING, SLOT, RECHECK, PRESERVE, QUEUE, identified = false)
+        trace(media, MISSING, SLOT, RECHECK, CLEANUP, QUEUE, saved = true, created = false, identified = false)
+        trace(media, MISSING, SLOT, PROVE, RECHECK, PERSIST, CLEANUP, QUEUE)
+        assertFalse(CapturePolicy.recoverWriting(stage, 99, false, false, false) { error("unknown target") })
+        assertFalse(CapturePolicy.recoverWriting(DurableSaveStage.PUBLISHED.code, file, false, true, true) {
+            error("wrong stage")
+        })
+    }
+
     @Test fun replayNeverRewritesAnAlreadyPublishedOutputAndAlwaysReprovesCompletion() {
         val prefixes = mapOf(
             DurableSaveStage.WRITING to listOf(Step.RESET, Step.WRITE, Step.PUBLISH),

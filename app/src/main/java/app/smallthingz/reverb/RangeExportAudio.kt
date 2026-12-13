@@ -357,6 +357,7 @@ internal fun readTimelineUnityPcm16(
     selectedEndSeconds: Double,
     targetSampleRate: Int,
     channelCount: Int,
+    scratch: PcmNormalizer.SegmentScratch = PcmNormalizer.SegmentScratch(),
     checkAdmission: () -> Unit,
 ): ByteArray? = withPcmConversionAdmission(checkAdmission) {
     val firstOutput = (startSeconds * targetSampleRate).roundToLong()
@@ -364,7 +365,6 @@ internal fun readTimelineUnityPcm16(
     if (endOutput <= firstOutput) return@withPcmConversionAdmission null
     val frameBytes = pcm16FrameBytes(channelCount)
     val output = PcmOutputWindow(Math.multiplyExact(Math.toIntExact(endOutput - firstOutput), frameBytes), fixed = true)
-    val scratch = PcmNormalizer.SegmentScratch()
     snapshot.readShuttleSegments(startSeconds - SHUTTLE_UNITY_EDGE_SECONDS,
         endSeconds + SHUTTLE_UNITY_EDGE_SECONDS) { segments ->
         var index = 0
@@ -863,6 +863,9 @@ internal class TimelineAudioPreviewController(
     ) : ShuttlePcmSource {
         override val durationSeconds: Double get() = snapshot.durationSeconds
         override val channelCount: Int = snapshot.channelCount
+        // One serial source worker borrows capacity only. Each refill still acquires
+        // fresh segments, checks their entire payload and owns its returned PCM.
+        private val unityScratch = PcmNormalizer.SegmentScratch()
 
         override fun readPcm16(
             startSeconds: Double,
@@ -875,7 +878,9 @@ internal class TimelineAudioPreviewController(
 
         override fun readUnityPcm16(
             start: Double, end: Double, targetRate: Int, lower: Double, upper: Double, checkAdmission: () -> Unit,
-        ): ByteArray? = readTimelineUnityPcm16(snapshot, start, end, lower, upper, targetRate, channelCount, checkAdmission)
+        ): ByteArray? = readTimelineUnityPcm16(
+            snapshot, start, end, lower, upper, targetRate, channelCount, unityScratch, checkAdmission,
+        )
 
         override fun close() = Unit
     }

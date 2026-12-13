@@ -174,9 +174,10 @@ internal fun verifyPcmRefillCosts(context: android.content.Context, report: Stri
                         }
                     }
                     check(at == expected.size)
+                    val unityScratch = PcmNormalizer.SegmentScratch()
                     for (unity in booleanArrayOf(true, false)) {
                         val path = if (unity) "unity" else "shuttle"
-                        fun read() = if (unity) readTimelineUnityPcm16(snapshot, 0.0, end, 0.0, end, rate, 2, {})
+                        fun read() = if (unity) readTimelineUnityPcm16(snapshot, 0.0, end, 0.0, end, rate, 2, unityScratch) {}
                             else readTimelineShuttlePcm16(snapshot, 0.0, end, rate, 2, {})
                         check(expected.contentEquals(read()))
                         probeCpu(report, "${path}_${rate}_$ms", 4, "pcm_refill_costs") {
