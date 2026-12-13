@@ -18,7 +18,6 @@ import androidx.annotation.StringRes
 import androidx.core.content.edit
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.max
 
 private const val PCM_WAV_HEADER_BYTES = 44L
 private const val FLOAT_WAV_HEADER_BYTES = 58L
@@ -753,7 +752,8 @@ fun isInputConfigSupported(
             channelMode.inputChannelMask,
             sampleFormat.audioEncoding,
         )
-        if (minBuffer <= 0) {
+        val bufferBytes = CapturePolicy.bufferBytes(minBuffer)
+        if (bufferBytes == 0) {
             return@run false
         }
 
@@ -773,7 +773,7 @@ fun isInputConfigSupported(
                             .setSampleRate(sampleRate)
                             .build(),
                     )
-                    .setBufferSizeInBytes(max(minBuffer * 2, 16 * 1024))
+                    .setBufferSizeInBytes(bufferBytes)
                     .build()
             },
             release = { it.release() },
@@ -811,8 +811,7 @@ internal fun isExportConfigurationSupported(
     sampleRate: Int,
     channelCount: Int,
 ): Boolean {
-    return codec == ExportCodec.PCM_16 && sampleRate > 0 && channelCount in 1..2 &&
-        (format != ExportFormat.FLAC || sampleRate <= 655350)
+    return CapturePolicy.supports(format == ExportFormat.FLAC, codec == ExportCodec.PCM_16, sampleRate, channelCount)
 }
 
 fun orderSampleRatesByPreference(
@@ -820,26 +819,9 @@ fun orderSampleRatesByPreference(
     requestedRate: Int,
 ): List<Int> {
     if (sampleRates.isEmpty()) return emptyList()
-    if (requestedRate <= 0) return sampleRates.sortedDescending()
-    val exact = mutableListOf<Int>()
-    val higher = mutableListOf<Int>()
-    val lower = mutableListOf<Int>()
-    val seen = HashSet<Int>(sampleRates.size)
-    for (rate in sampleRates) {
-        if (!seen.add(rate)) continue
-        when {
-            rate == requestedRate -> exact.add(rate)
-            rate > requestedRate -> higher.add(rate)
-            else -> lower.add(rate)
-        }
-    }
-    higher.sort()
-    lower.sortDescending()
-    return ArrayList<Int>(seen.size).apply {
-        addAll(exact)
-        addAll(higher)
-        addAll(lower)
-    }
+    val rates = sampleRates.toIntArray()
+    val count = CapturePolicy.order(rates, requestedRate)
+    return List(count) { rates[it] }
 }
 
 internal fun captureIntentPersistenceRequired(

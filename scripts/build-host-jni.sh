@@ -14,6 +14,7 @@ src=app/src/main/cpp
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" "$src/visualization.c" \
     "$src/wav.c" \
     "$src/pcm.c" \
+    "$src/capture_policy.c" \
     "$src/capture_writer.c" \
     "$src/shuttle_pcm.c" "$src/library_route.c" "$out/cargo/release/libreverb_shuttle.a" \
     -Wl,--no-undefined -Wl,--exclude-libs,ALL -lm -o "$out/libreverb_file_move.so"

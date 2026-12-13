@@ -89,3 +89,8 @@ pub extern "C" fn reverb_library_reveal(begin: u8, matches: u8, current: u8, sup
         Accept => 4,
     }
 }
+
+#[no_mangle]
+pub extern "C" fn reverb_main_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64 {
+    reverb_ui::main_screen::navigate(state, event, target, a, b)
+}

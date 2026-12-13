@@ -144,3 +144,125 @@ impl RevealAction {
         }
     }
 }
+
+/// Main screen state and derived visibility. The low word is the view snapshot;
+/// the high word preserves every bit of the signed Settings buffer target.
+/// Only the four panel flags and target come from saved state. Motion progress
+/// stays on the host: the reducer sees gesture boundaries, never frame ticks.
+pub mod main_screen {
+    const SETTINGS: i32 = 1;
+    const LIBRARY: i32 = 2;
+    const INCIDENTS: i32 = 4;
+    const ABOUT: i32 = 8;
+    const INCIDENT_MOTION: i32 = 16;
+    const SELECTING: i32 = 32;
+    const EXPANDED: i32 = 64;
+    const UNDO: i32 = 128;
+    const DRAG_SETTINGS: i32 = 256;
+    const DRAG_LIBRARY: i32 = 512;
+    const DRAG: i32 = DRAG_SETTINGS | DRAG_LIBRARY;
+    const SAVED: i32 = SETTINGS | LIBRARY | INCIDENTS | ABOUT;
+    const INPUT: i32 = SAVED | INCIDENT_MOTION | SELECTING | EXPANDED | UNDO | DRAG;
+
+    const OVERLAY: i32 = 1024;
+    const SETTINGS_ACTIVE: i32 = 2048;
+    const INCIDENTS_BACK: i32 = 4096;
+    const LIBRARY_ACTIVE: i32 = 8192;
+    const LIBRARY_BACK: i32 = 16384;
+    const HOME: i32 = 32768;
+    const DELIVERY: i32 = 65536;
+
+    const RESTORE: i32 = 0;
+    const SAVED_RECORDING: i32 = 1001;
+    const LIBRARY_SETTINGS: i32 = 1002;
+    const LIBRARY_INCIDENTS: i32 = 1003;
+    const START: i32 = 1004;
+    const END: i32 = 1005;
+    const CANCEL: i32 = 1006;
+
+    // A positive flag opens/enables, its negative closes/disables. Composite
+    // actions are atomic, including the saved-recording notification route.
+    pub fn navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64 {
+        let mut bits = state as i32 & INPUT;
+        let mut code = (state >> 32) as i32;
+        match event {
+            RESTORE => {
+                bits &= SAVED;
+                code = target;
+                if bits & INCIDENTS != 0 { bits |= INCIDENT_MOTION; }
+            }
+            SAVED_RECORDING => {
+                bits = (bits & !(SETTINGS | ABOUT | INCIDENTS | DRAG)) | LIBRARY;
+                code = -1;
+            }
+            LIBRARY_SETTINGS => {
+                bits = (bits & !LIBRARY) | SETTINGS;
+                code = -1;
+            }
+            LIBRARY_INCIDENTS => bits = (bits & !LIBRARY) | INCIDENTS,
+            START => {
+                bits &= !DRAG;
+                if a <= b * 0.48 {
+                    bits |= DRAG_SETTINGS;
+                    code = -1;
+                } else if a >= b * 0.52 {
+                    bits |= DRAG_LIBRARY;
+                }
+            }
+            END => {
+                if bits & DRAG_SETTINGS != 0 {
+                    if a >= 0.12 { bits |= SETTINGS; } else { bits &= !SETTINGS; code = -1; }
+                } else if bits & DRAG_LIBRARY != 0 {
+                    if b >= 0.12 { bits |= LIBRARY; } else { bits &= !LIBRARY; }
+                }
+                bits &= !DRAG;
+            }
+            CANCEL => bits &= !DRAG,
+            _ => {
+                let flag = event.wrapping_abs();
+                if !matches!(flag, SETTINGS | LIBRARY | INCIDENTS | ABOUT | INCIDENT_MOTION | SELECTING | EXPANDED | UNDO) {
+                    return state;
+                }
+                if event > 0 { bits |= flag; } else { bits &= !flag; }
+                if flag == SETTINGS { code = if event > 0 { target } else { -1 }; }
+            }
+        }
+
+        if bits & (INCIDENTS | INCIDENT_MOTION) != 0 { bits |= OVERLAY; }
+        if bits & ABOUT == 0 {
+            if bits & SETTINGS != 0 { bits |= SETTINGS_ACTIVE; }
+            if bits & INCIDENTS != 0 { bits |= INCIDENTS_BACK; }
+            if bits & (LIBRARY | OVERLAY) == LIBRARY {
+                bits |= LIBRARY_ACTIVE;
+                if bits & (SETTINGS | SELECTING | EXPANDED) == 0 { bits |= LIBRARY_BACK; }
+            }
+            if bits & (SETTINGS | LIBRARY | OVERLAY) == 0 { bits |= HOME; }
+            if bits & (LIBRARY_ACTIVE | UNDO) != (LIBRARY_ACTIVE | UNDO) { bits |= DELIVERY; }
+        }
+        (i64::from(code) << 32) | i64::from(bits)
+    }
+
+    #[test]
+    fn restored_incidents_hold_back_until_motion_exits() {
+        let restored = navigate(i64::from(SAVED | UNDO), RESTORE, i32::MIN, 0., 0.);
+        assert_eq!((restored >> 32) as i32, i32::MIN);
+        assert_eq!(restored as i32 & INPUT, SAVED | INCIDENT_MOTION);
+        let opened = navigate(restored, SAVED_RECORDING, 0, 0., 0.);
+        assert_eq!(opened >> 32, -1);
+        assert_eq!(opened as i32, LIBRARY | INCIDENT_MOTION | OVERLAY | DELIVERY);
+        let settled = navigate(opened, -INCIDENT_MOTION, 0, 0., 0.);
+        assert_eq!(settled as i32, LIBRARY | LIBRARY_ACTIVE | LIBRARY_BACK | DELIVERY);
+    }
+
+    #[test]
+    fn panel_boundaries_include_exact_edges_and_preserve_dead_zone() {
+        for (y, panel) in [(48., SETTINGS), (50., 0), (52., LIBRARY)] {
+            let drag = navigate(0, START, 0, y, 100.);
+            for (progress, expected) in [(0.119, 0), (0.12, panel), (f32::NAN, 0)] {
+                let end = navigate(drag, END, 0, progress, progress);
+                assert_eq!(end as i32 & INPUT, expected);
+            }
+            assert_eq!(navigate(drag, CANCEL, 0, 0., 0.) as i32 & INPUT, 0);
+        }
+    }
+}

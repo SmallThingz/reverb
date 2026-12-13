@@ -143,4 +143,27 @@ class NativeMainNavigationStateTest {
         assertFalse(state.showLibrary)
         assertTrue(state.showIncidents)
     }
+
+    @Test fun notificationDuringDragClosesOtherPanelsButKeepsIncidentExitAndSelectionGates() {
+        val state = NativeMainNavigationState(NativeMainSavedNavigation(true, Int.MIN_VALUE, true, true, false))
+        assertEquals(Int.MIN_VALUE, state.settingsBufferTargetCode)
+        state.librarySelectionActive = true
+        state.libraryUndoVisible = true
+        state.beginVerticalReveal(88f, 100f)
+        state.openSavedRecordingLibrary()
+        assertEquals(NativeMainSavedNavigation(showLibrary = true), state.save())
+        assertNull(state.dragTarget)
+        assertFalse(state.libraryActive)
+        assertTrue(state.feedbackPlacement(0f).deliveryAllowed)
+        state.bindIncidentsOverlayVisibility(false)
+        assertTrue(state.libraryActive)
+        assertFalse(state.feedbackPlacement(0f).deliveryAllowed)
+        assertFalse(state.libraryBackEnabled)
+        state.librarySelectionActive = false
+        assertTrue(state.libraryBackEnabled)
+        state.openSettings(Int.MAX_VALUE)
+        state.openIncidentsFromLibrary()
+        assertEquals(Int.MAX_VALUE, state.settingsBufferTargetCode)
+        assertTrue(state.incidentsBackEnabled)
+    }
 }

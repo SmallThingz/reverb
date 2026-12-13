@@ -37,3 +37,12 @@ JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_LibraryRouter_reveal(
     (void)receiver;
     return reverb_library_reveal(begin, matches, current, suppressed);
 }
+
+extern int64_t reverb_main_navigate(int64_t state, int32_t event, int32_t target, float a, float b);
+
+JNIEXPORT jlong JNICALL Java_app_smallthingz_reverb_LibraryRouter_navigate(
+        JNIEnv *env, jobject receiver, jlong state, jint event, jint target, jfloat a, jfloat b) {
+    (void)env;
+    (void)receiver;
+    return reverb_main_navigate(state, event, target, a, b);
+}

@@ -2038,7 +2038,8 @@ open class ReverbService : Service() {
             channelMode.inputChannelMask,
             pcmSampleFormat.audioEncoding,
         )
-        if (minBuffer <= 0) {
+        val bufferBytes = CapturePolicy.bufferBytes(minBuffer)
+        if (bufferBytes == 0) {
             Log.e(TAG, "AudioRecord min buffer invalid for $sampleRate Hz")
             return null
         }
@@ -2053,7 +2054,7 @@ open class ReverbService : Service() {
                         .setSampleRate(sampleRate)
                         .build(),
                 )
-                .setBufferSizeInBytes(maxOf(minBuffer * 2, MIN_AUDIO_RECORD_BUFFER_SIZE))
+                .setBufferSizeInBytes(bufferBytes)
                 .build()
             val configured = configureOwnedResourceOrRelease(
                 owner = record,
@@ -4181,6 +4182,7 @@ open class ReverbService : Service() {
         preparedCaptureStorage = null
         val release = audioRecordReleaseGeneration.get()
         val continuity = captureContinuityGeneration.get()
+        val cadence = CaptureCadence(storage.budget.frameBytes, storage.budget.maxReadBytes)
         try { captureIo.install(record, release, continuity, storage,
             admit = { ring -> synchronized(captureIngressLock) {
                 val accepted = captureIngress
@@ -4189,8 +4191,7 @@ open class ReverbService : Service() {
                     null
                 } else {
                     val visualizationEpoch = visualizationCallbacks.currentEpoch()
-                    val requested = captureReadByteCount(accepted.sampleRate, storage.budget.frameBytes,
-                        storage.budget.maxReadBytes, visualizationEpoch != null,
+                    val requested = cadence.requested(accepted.sampleRate, visualizationEpoch != null,
                         appUiForeground || silenceSampleRequest?.running() == true)
                     ring.reserve(CaptureReadIdentity(accepted.release, accepted.continuity, accepted.command,
                         accepted.destination.storageCode, accepted.sampleRate, accepted.channels,
@@ -6659,9 +6660,6 @@ open class ReverbService : Service() {
                 Thread(work, "reverb-stop-read-watchdog").apply { isDaemon = true }
             }.apply { removeOnCancelPolicy = true }
         }
-        const val VISUALIZATION_CAPTURE_READ_TARGET_MILLIS = 8L
-        const val INTERACTIVE_CAPTURE_READ_TARGET_MILLIS = 40L
-        const val BACKGROUND_CAPTURE_READ_TARGET_MILLIS = 1_000L
         const val EMPTY_READ_RETRY_MILLIS = 20L
         const val RETENTION_MAINTENANCE_BLOCKED_RETRY_MILLIS = 50L
         const val FULL_BUFFER_SECONDS = 60f * 60f * 24f * 365f
@@ -6729,27 +6727,6 @@ internal fun captureScratchCapacityBytes(sampleRate: Int, frameBytes: Int): Int 
     visualizationActive = false,
     appUiForeground = false,
 )
-
-internal fun captureReadByteCount(
-    sampleRate: Int,
-    frameBytes: Int,
-    capacityBytes: Int,
-    visualizationActive: Boolean,
-    appUiForeground: Boolean,
-): Int {
-    val alignedFrameBytes = frameBytes.coerceAtLeast(1)
-    val targetMillis = when {
-        visualizationActive -> ReverbService.VISUALIZATION_CAPTURE_READ_TARGET_MILLIS
-        appUiForeground -> ReverbService.INTERACTIVE_CAPTURE_READ_TARGET_MILLIS
-        else -> ReverbService.BACKGROUND_CAPTURE_READ_TARGET_MILLIS
-    }
-    val targetFrames = maxOf(1L, sampleRate.coerceAtLeast(1).toLong() * targetMillis / 1000L)
-    val boundedBytes = minOf(
-        capacityBytes.coerceAtLeast(alignedFrameBytes).toLong(),
-        targetFrames * alignedFrameBytes.toLong(),
-    ).toInt()
-    return boundedBytes - boundedBytes % alignedFrameBytes
-}
 
 internal fun serviceHasHealthyListeningLifetime(
     recorderState: Int,

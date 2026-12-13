@@ -1,0 +1,37 @@
+package app.smallthingz.reverb
+
+internal object CapturePolicy {
+    init { System.loadLibrary("reverb_file_move") }
+
+    external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
+    external fun bufferBytes(minimum: Int): Int
+    external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
+    external fun order(rates: IntArray, preference: Int): Int
+}
+
+// One reader per installed input. Cache only policy inputs, never the visualization epoch
+// or admission result: ownership is still checked afresh on every reservation.
+internal class CaptureCadence(private val frame: Int, private val capacity: Int) {
+    private var rate = 0
+    private var visual = false
+    private var foreground = false
+    private var bytes = 0
+
+    fun requested(sampleRate: Int, visualizationActive: Boolean, appUiForeground: Boolean): Int {
+        if (bytes == 0 || rate != sampleRate || visual != visualizationActive || foreground != appUiForeground) {
+            bytes = captureReadByteCount(sampleRate, frame, capacity, visualizationActive, appUiForeground)
+            rate = sampleRate
+            visual = visualizationActive
+            foreground = appUiForeground
+        }
+        return bytes
+    }
+}
+
+internal fun captureReadByteCount(
+    sampleRate: Int,
+    frameBytes: Int,
+    capacityBytes: Int,
+    visualizationActive: Boolean,
+    appUiForeground: Boolean,
+): Int = CapturePolicy.readBytes(sampleRate, frameBytes, capacityBytes, visualizationActive, appUiForeground)

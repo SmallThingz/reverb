@@ -33,4 +33,6 @@ internal object LibraryRouter {
     const val REVEAL_RETIRE = 3
     const val REVEAL_ACCEPT = 4
     external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
+
+    external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
 }

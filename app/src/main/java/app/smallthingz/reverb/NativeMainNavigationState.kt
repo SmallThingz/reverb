@@ -15,27 +15,66 @@ internal enum class NativeMainPanel { SETTINGS, LIBRARY }
 
 internal typealias NativeMainFeedbackPlacement = smallthingz.ui.reverb.ReverbMainFeedbackPlacement
 
-/**
- * Direct renderer-neutral owner of MainActivity.MainScreen's existing fields and decisions.
- * No permission, recording, persistence, generic navigation stack or duplicate screen state.
- */
+// Wire flags and events in reverb_ui::main_screen. Never saved as a packed word.
+private const val SETTINGS = 1
+private const val LIBRARY = 2
+private const val INCIDENTS = 4
+private const val ABOUT = 8
+private const val INCIDENT_MOTION = 16
+private const val SELECTING = 32
+private const val EXPANDED = 64
+private const val UNDO = 128
+private const val DRAG_SETTINGS = 256
+private const val DRAG_LIBRARY = 512
+private const val OVERLAY = 1024
+private const val SETTINGS_ACTIVE = 2048
+private const val INCIDENTS_BACK = 4096
+private const val LIBRARY_ACTIVE = 8192
+private const val LIBRARY_BACK = 16384
+private const val HOME = 32768
+private const val DELIVERY = 65536
+
+private const val SAVED_RECORDING = 1001
+private const val LIBRARY_SETTINGS = 1002
+private const val LIBRARY_INCIDENTS = 1003
+private const val START = 1004
+private const val END = 1005
+private const val CANCEL = 1006
+
+/** Android retains one Rust-produced snapshot plus live, frame-local animation state. */
 internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = NativeMainSavedNavigation()) {
-    var showSettings = restored.showSettings
-        private set
-    var settingsBufferTargetCode = restored.settingsBufferTargetCode
-        private set
-    var showAboutDialog = restored.showAboutDialog
-        private set
-    var showIncidents = restored.showIncidents
-        private set
-    var showLibrary = restored.showLibrary
-        private set
-    var librarySelectionActive = false
-    var libraryExpandedRecordingActive = false
-    var libraryUndoVisible = false
-    private var incidentMotionVisible = restored.showIncidents
-    var dragTarget: NativeMainPanel? = null
-        private set
+    private var state = LibraryRouter.navigate(
+        ((if (restored.showSettings) SETTINGS else 0) or (if (restored.showLibrary) LIBRARY else 0) or
+            (if (restored.showIncidents) INCIDENTS else 0) or (if (restored.showAboutDialog) ABOUT else 0)).toLong(),
+        0, restored.settingsBufferTargetCode, 0f, 0f)
+
+    private fun has(flag: Int) = state.toInt() and flag != 0
+    private fun send(event: Int, target: Int = -1, a: Float = 0f, b: Float = 0f) {
+        state = LibraryRouter.navigate(state, event, target, a, b)
+    }
+    private fun bind(flag: Int, enabled: Boolean) {
+        if (has(flag) != enabled) send(if (enabled) flag else -flag)
+    }
+
+    val showSettings get() = has(SETTINGS)
+    val settingsBufferTargetCode get() = (state shr 32).toInt()
+    val showAboutDialog get() = has(ABOUT)
+    val showIncidents get() = has(INCIDENTS)
+    val showLibrary get() = has(LIBRARY)
+    var librarySelectionActive: Boolean
+        get() = has(SELECTING)
+        set(value) = bind(SELECTING, value)
+    var libraryExpandedRecordingActive: Boolean
+        get() = has(EXPANDED)
+        set(value) = bind(EXPANDED, value)
+    var libraryUndoVisible: Boolean
+        get() = has(UNDO)
+        set(value) = bind(UNDO, value)
+    val dragTarget: NativeMainPanel? get() = when {
+        has(DRAG_SETTINGS) -> NativeMainPanel.SETTINGS
+        has(DRAG_LIBRARY) -> NativeMainPanel.LIBRARY
+        else -> null
+    }
     var settingsDragProgress = 0f
         private set
     var libraryDragProgress = 0f
@@ -43,54 +82,35 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     private var settingsRetained = false
     private var libraryRetained = false
 
-    val incidentsOverlayVisible get() = showIncidents || incidentMotionVisible
-    val settingsBackEnabled get() = showSettings && !showAboutDialog
-    val incidentsBackEnabled get() = showIncidents && !showAboutDialog
-    val libraryBackEnabled get() = showLibrary && !showSettings && !incidentsOverlayVisible &&
-        !librarySelectionActive && !libraryExpandedRecordingActive && !showAboutDialog
-    val homeGesturesEnabled get() = !showSettings && !showLibrary && !incidentsOverlayVisible && !showAboutDialog
-    val homeVisualizerVisible get() = homeGesturesEnabled
-    val libraryActive get() = showLibrary && !incidentsOverlayVisible && !showAboutDialog
-    val settingsPanelActive get() = showSettings && !showAboutDialog
+    val incidentsOverlayVisible get() = has(OVERLAY)
+    val settingsBackEnabled get() = has(SETTINGS_ACTIVE)
+    val incidentsBackEnabled get() = has(INCIDENTS_BACK)
+    val libraryBackEnabled get() = has(LIBRARY_BACK)
+    val homeGesturesEnabled get() = has(HOME)
+    val homeVisualizerVisible get() = has(HOME)
+    val libraryActive get() = has(LIBRARY_ACTIVE)
+    val settingsPanelActive get() = has(SETTINGS_ACTIVE)
 
     fun save() = NativeMainSavedNavigation(showSettings, settingsBufferTargetCode, showAboutDialog, showIncidents, showLibrary)
-    fun openSettings(bufferTargetCode: Int = -1) { showSettings = true; settingsBufferTargetCode = bufferTargetCode }
-    fun closeSettings() { showSettings = false; settingsBufferTargetCode = -1 }
-    fun openLibrary() { showLibrary = true }
-    fun openSavedRecordingLibrary() {
-        closeSettings()
-        closeAbout()
-        closeIncidents()
-        cancelVerticalReveal()
-        openLibrary()
-    }
-    fun closeLibrary() { showLibrary = false }
-    fun openSettingsFromLibrary() { closeLibrary(); openSettings() }
-    fun openIncidents() { showIncidents = true }
-    fun openIncidentsFromLibrary() { closeLibrary(); openIncidents() }
-    fun closeIncidents() { showIncidents = false }
-    fun openAbout() { showAboutDialog = true }
-    fun closeAbout() { showAboutDialog = false }
-    fun bindIncidentsOverlayVisibility(visible: Boolean) { incidentMotionVisible = visible }
+    fun openSettings(bufferTargetCode: Int = -1) = send(SETTINGS, bufferTargetCode)
+    fun closeSettings() = send(-SETTINGS)
+    fun openLibrary() = send(LIBRARY)
+    fun openSavedRecordingLibrary() = send(SAVED_RECORDING)
+    fun closeLibrary() = send(-LIBRARY)
+    fun openSettingsFromLibrary() = send(LIBRARY_SETTINGS)
+    fun openIncidents() = send(INCIDENTS)
+    fun openIncidentsFromLibrary() = send(LIBRARY_INCIDENTS)
+    fun closeIncidents() = send(-INCIDENTS)
+    fun openAbout() = send(ABOUT)
+    fun closeAbout() = send(-ABOUT)
+    fun bindIncidentsOverlayVisibility(visible: Boolean) = bind(INCIDENT_MOTION, visible)
 
     /** Return target so the corresponding retained Back owner calls beginForwardMotion. */
     fun beginVerticalReveal(startY: Float, height: Float,
         currentSettingsProgress: Float = 0f, currentLibraryProgress: Float = 0f): NativeMainPanel? {
-        settingsDragProgress = 0f
-        libraryDragProgress = 0f
-        dragTarget = when {
-            startY <= height * .48f -> NativeMainPanel.SETTINGS
-            startY >= height * .52f -> NativeMainPanel.LIBRARY
-            else -> null
-        }
-        when (dragTarget) {
-            NativeMainPanel.SETTINGS -> {
-                settingsBufferTargetCode = -1
-                settingsDragProgress = currentSettingsProgress.coerceIn(0f, 1f)
-            }
-            NativeMainPanel.LIBRARY -> libraryDragProgress = currentLibraryProgress.coerceIn(0f, 1f)
-            null -> Unit
-        }
+        send(START, a = startY, b = height)
+        settingsDragProgress = if (has(DRAG_SETTINGS)) currentSettingsProgress.coerceIn(0f, 1f) else 0f
+        libraryDragProgress = if (has(DRAG_LIBRARY)) currentLibraryProgress.coerceIn(0f, 1f) else 0f
         return dragTarget
     }
 
@@ -104,18 +124,8 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
         }
     }
 
-    fun endVerticalReveal() {
-        when (dragTarget) {
-            NativeMainPanel.SETTINGS -> {
-                showSettings = shouldCommitPanelReveal(settingsDragProgress)
-                if (!showSettings) settingsBufferTargetCode = -1
-            }
-            NativeMainPanel.LIBRARY -> showLibrary = shouldCommitPanelReveal(libraryDragProgress)
-            null -> Unit
-        }
-        dragTarget = null
-    }
-    fun cancelVerticalReveal() { dragTarget = null }
+    fun endVerticalReveal() = send(END, a = settingsDragProgress, b = libraryDragProgress)
+    fun cancelVerticalReveal() = send(CANCEL)
 
     fun libraryTarget() = if (dragTarget == NativeMainPanel.LIBRARY) libraryDragProgress else if (showLibrary) 1f else 0f
 
@@ -138,7 +148,7 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
             libraryVisible = showLibrary || libraryPanelProgress > 0f,
             incidentsVisible = incidentsOverlayVisible,
             settingsVisible = showSettings,
-            deliveryAllowed = !showAboutDialog && !(showLibrary && !incidentsOverlayVisible && libraryUndoVisible),
+            deliveryAllowed = has(DELIVERY),
         )
     }
 }
