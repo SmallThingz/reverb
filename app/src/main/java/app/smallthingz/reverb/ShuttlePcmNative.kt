@@ -50,11 +50,14 @@ internal object ShuttlePcmNative {
     const val ISOLATE = 64
     const val PARK = 128
 
-    // Positions are full-precision seconds; NaN represents an absent anchor.
+    // Anchor, start, end, completed anchor, refill start/end (NaN on hit), shift limit (0 = absent).
+    // Positions are full-precision seconds; NaN represents an absent position. Waits never write.
+    const val GRAIN_WORDS = 7
     external fun grainStep(
         target: Double, lower: Double, upper: Double, rate: Float, pitch: Float, continuous: Boolean,
         age: Long, sinceWrite: Long, primed: Boolean, previous: Double, handoff: Double, settled: Double,
-        interval: LongArray,
+        sampleRate: Int, nativeRate: Boolean, windowStart: Double, windowEnd: Double,
+        tailAnchor: Double, interval: LongArray,
     ): Int
 
     external fun pressure(

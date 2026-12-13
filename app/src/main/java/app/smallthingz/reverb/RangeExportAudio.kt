@@ -56,10 +56,7 @@ private const val SCRUB_AUDITION_LEAD_SECONDS = 0.02
 private const val PREVIEW_PROGRESS_INTERVAL_MILLIS = 32L
 private const val PREVIEW_DRAIN_STALL_TIMEOUT_MILLIS = 2_000L
 private const val SHUTTLE_GRAIN_OUTPUT_SECONDS = 0.024
-private const val SHUTTLE_CROSSFADE_SECONDS = 0.008
 private const val SHUTTLE_GRAIN_EDGE_SECONDS = 0.002
-private const val SHUTTLE_SOURCE_HOP_SECONDS = SHUTTLE_GRAIN_OUTPUT_SECONDS - SHUTTLE_CROSSFADE_SECONDS
-private const val SHUTTLE_MAX_TARGET_ERROR_SECONDS = SHUTTLE_SOURCE_HOP_SECONDS * 4.0
 private const val SHUTTLE_SOURCE_HOP_NANOS = 16_000_000L
 private const val SHUTTLE_UNITY_PROJECTION_NANOS = 24_000_000L
 private const val SHUTTLE_UNITY_WINDOW_SECONDS = 0.040
@@ -67,11 +64,6 @@ private const val SHUTTLE_UNITY_WINDOW_GUARD_SECONDS = 0.004
 private const val SHUTTLE_UNITY_EDGE_SECONDS = 0.002
 private const val SHUTTLE_TAIL_WAIT_NANOS = 20_000_000L
 private const val SHUTTLE_RENDER_DEADLINE_NANOS = 16_000_000L
-private const val SHUTTLE_MAX_AUDIBLE_SPEED = 3f
-private const val SHUTTLE_MAX_SOURCE_GRAIN_SECONDS =
-    SHUTTLE_GRAIN_OUTPUT_SECONDS * SHUTTLE_MAX_AUDIBLE_SPEED
-private const val SHUTTLE_CACHE_HALF_SPAN_SECONDS =
-    SHUTTLE_MAX_TARGET_ERROR_SECONDS + SHUTTLE_MAX_SOURCE_GRAIN_SECONDS
 
 internal const val RANGE_WAVEFORM_COARSE_BUCKETS = 96
 internal const val RANGE_WAVEFORM_DETAIL_BUCKETS = 512
@@ -1457,7 +1449,8 @@ internal class TimelineAudioPreviewController(
                 }
                 var transportPrimed = false
             val grainEdgeFrames = (SHUTTLE_GRAIN_EDGE_SECONDS * shuttleSampleRate).roundToInt()
-            val grainInterval = LongArray(4)
+            val grainInterval = LongArray(ShuttlePcmNative.GRAIN_WORDS)
+            val alignCache = source.nativeSampleRate == shuttleSampleRate
             val grainSlot = ShuttleGrainSlot()
             var previousTail = ByteArray(0)
             var previousAnchorSeconds: Double? = null
@@ -1558,26 +1551,11 @@ internal class TimelineAudioPreviewController(
                 if (previousTail.isEmpty() && !unityTail.hasPending) writeProgress.settledIdle()
             }
 
-            fun renderGrain(startSeconds: Double, endSeconds: Double, anchorSeconds: Double,
-                            lower: Double, upper: Double, rate: Float, pitch: Float, continuousGrains: Boolean): ByteArray? {
-                val toleranceSeconds = 0.5 / shuttleSampleRate.toDouble()
-                var window = sourceWindow
-                if (
-                    window == null ||
-                    startSeconds < window.startSeconds - toleranceSeconds ||
-                    endSeconds > window.endSeconds + toleranceSeconds
-                ) {
-                    val requestedCacheStart = (anchorSeconds - SHUTTLE_CACHE_HALF_SPAN_SECONDS)
-                        .coerceAtLeast(lower)
-                    // Align the native-rate cache without losing support for this grain.
-                    val cacheStart = if (source.nativeSampleRate == shuttleSampleRate) {
-                        val firstFrame = maxOf(floor(requestedCacheStart * shuttleSampleRate),
-                            ceil(lower * shuttleSampleRate))
-                        val alignedStart = firstFrame / shuttleSampleRate
-                        if (alignedStart in lower..startSeconds) alignedStart else requestedCacheStart
-                    } else requestedCacheStart
-                    val cacheEnd = (anchorSeconds + SHUTTLE_CACHE_HALF_SPAN_SECONDS)
-                        .coerceAtMost(upper)
+            fun renderGrain(startSeconds: Double, endSeconds: Double, lower: Double, upper: Double,
+                            rate: Float, pitch: Float): ByteArray? {
+                val cacheStart = Double.fromBits(grainInterval[4])
+                if (!cacheStart.isNaN()) {
+                    val cacheEnd = Double.fromBits(grainInterval[5])
                     checkTransportCurrent()
                     val pcm = timeShuttleStage(token, { PreviewShuttleStage.READ_NORMALIZE }) {
                         source.readPcm16(cacheStart, cacheEnd, shuttleSampleRate, lower, upper, ::checkTransportCurrent)
@@ -1585,26 +1563,15 @@ internal class TimelineAudioPreviewController(
                     checkTransportCurrent()
                     val actualDuration = pcm.size.toDouble() /
                         (shuttleSampleRate.toDouble() * frameBytes)
-                    window = ShuttlePcmWindow(
+                    sourceWindow = ShuttlePcmWindow(
                         startSeconds = cacheStart,
                         endSeconds = (cacheStart + actualDuration).coerceAtMost(source.durationSeconds),
                         pcm = pcm,
                     )
-                    sourceWindow = window
                 }
-                val activeWindow = checkNotNull(window)
+                val activeWindow = checkNotNull(sourceWindow)
                 val magnitude = abs(rate)
-                val nominalEdge = if (rate >= 0f) startSeconds else endSeconds
-                val retainedShift = grainTailAnchorSeconds?.let { tailEdge ->
-                    val nominalFrame = ((nominalEdge - activeWindow.startSeconds) * shuttleSampleRate).roundToInt()
-                    abs((tailEdge - activeWindow.startSeconds) * shuttleSampleRate - nominalFrame)
-                } ?: 0.0
-                val continuousShift = if (continuousGrains && (magnitude != 1f || retainedShift >= 0.5)) {
-                    // A tighter hop at a new rate must still be able to reach the phase
-                    // already in the unsubmitted tail. The search keeps its 4 ms hard cap.
-                    val slip = abs(magnitude - pitch) * SHUTTLE_SOURCE_HOP_SECONDS * shuttleSampleRate
-                    ceil(maxOf(slip * 2, retainedShift)).toInt() + 2
-                } else null
+                val continuousShift = grainInterval[6].toInt().takeUnless { it == 0 }
                 val measure = budget.phaseAlignmentEnabled && (magnitude > 1f || continuousShift != null) &&
                     previousTail.isNotEmpty() && startSeconds > lower && endSeconds < upper
                 val renderStarted = if (measure) shuttleNowNanos() else 0L
@@ -1802,7 +1769,9 @@ internal class TimelineAudioPreviewController(
                 val plan = ShuttlePcmNative.grainStep(target, lower, upper, rate, pitch, continuousGrains,
                     now - command.observedNanos, lastGrainWriteNanos?.let { now - it } ?: -1L,
                     transportPrimed, previousAnchorSeconds ?: Double.NaN, handoffAnchor ?: Double.NaN,
-                    settledGrainEdge ?: Double.NaN, grainInterval)
+                    settledGrainEdge ?: Double.NaN, shuttleSampleRate, alignCache,
+                    sourceWindow?.startSeconds ?: Double.NaN, sourceWindow?.endSeconds ?: Double.NaN,
+                    grainTailAnchorSeconds ?: Double.NaN, grainInterval)
                 if (plan and ShuttlePcmNative.RESET != 0) {
                     finishPendingTail()
                     previousAnchorSeconds = null
@@ -1823,7 +1792,6 @@ internal class TimelineAudioPreviewController(
                     else Thread.sleep(if (plan and ShuttlePcmNative.SHORT_WAIT != 0) 2L else 8L)
                     continue
                 }
-                val anchor = Double.fromBits(grainInterval[0])
                 val start = Double.fromBits(grainInterval[1])
                 val end = Double.fromBits(grainInterval[2])
                 val completedAnchor = Double.fromBits(grainInterval[3])
@@ -1835,7 +1803,7 @@ internal class TimelineAudioPreviewController(
                     continue
                 }
 
-                val accelerated = renderGrain(start, end, anchor, lower, upper, rate, pitch, continuousGrains)
+                val accelerated = renderGrain(start, end, lower, upper, rate, pitch)
                 if (accelerated == null) {
                     finishPendingTail()
                     previousAnchorSeconds = null

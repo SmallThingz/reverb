@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import smallthingz.ui.reverb.onboarding.nativePagerPositionThresholdFraction
 import smallthingz.ui.text.view.NativeMergedRowAccessibilityHost
 import smallthingz.ui.text.view.ParagraphView
 import android.app.Application

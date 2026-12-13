@@ -5,7 +5,7 @@ const GRAIN: f64 = 0.024;
 const HOP: f64 = GRAIN - OVERLAP;
 pub const WAIT: i32 = 1;
 const FRESH: i32 = 2;
-const RESET: i32 = 4;
+pub const RESET: i32 = 4;
 const FINISH: i32 = 8;
 const SHORT_WAIT: i32 = 16;
 const BOUNDARY: i32 = 32;
@@ -95,6 +95,46 @@ pub fn plan(
     (flags, [anchor, start, end, completed])
 }
 
+/// A cache belongs to just one source and transport. Reuse the *actual* PCM span
+/// within half a frame; a short read never earns the full requested span.
+pub fn window(
+    [anchor, start, end, _]: [f64; 4], lower: f64, upper: f64, hz: i32,
+    native_rate: bool, cached_start: f64, cached_end: f64,
+    rate: f32, pitch: f32, continuous: bool, tail: f64,
+) -> (f64, f64, i32) {
+    const HALF_SPAN: f64 = HOP * 4.0 + GRAIN * 3.0;
+    let hz = f64::from(hz);
+    let tolerance = 0.5 / hz;
+    let hit = start >= cached_start - tolerance && end <= cached_end + tolerance;
+    let (origin, limit) = if hit {
+        (cached_start, f64::NAN)
+    } else {
+        let mut first = (anchor - HALF_SPAN).max(lower);
+        if native_rate {
+            let aligned = unsafe { floor(first * hz).max(ceil(lower * hz)) } / hz;
+            // Rounding inward must not cut away the requested grain.
+            if aligned >= lower && aligned <= start { first = aligned; }
+        }
+        (first, (anchor + HALF_SPAN).min(upper))
+    };
+    let speed = rate.abs();
+    let retained = if continuous && tail.is_finite() {
+        let edge = if rate >= 0.0 { start } else { end };
+        let frame = (edge - origin) * hz;
+        // Kotlin roundToInt breaks exact halves toward +infinity. Adding 0.5
+        // before floor would also round the representable value just below it.
+        let base = unsafe { floor(frame) };
+        let nominal = (base + f64::from(frame - base >= 0.5)) as i32;
+        ((tail - origin) * hz - f64::from(nominal)).abs()
+    } else { 0.0 };
+    let shift = if continuous && (speed != 1.0 || retained >= 0.5) {
+        // Preserve the Float subtraction before projecting the slip into frames.
+        let slip = f64::from((speed - pitch).abs()) * HOP * hz;
+        (unsafe { ceil((slip * 2.0).max(retained)) } as i32).wrapping_add(2)
+    } else { 0 };
+    (if hit { f64::NAN } else { origin }, limit, shift)
+}
+
 /// One worker's two independent physical-track pressure histories. Clearing
 /// transport measurements never reverses a physical adaptation already made.
 /// Layout: grain flags, added lookahead, unity flags, previous underruns,
@@ -146,6 +186,8 @@ pub fn pressure(
 #[link(name = "m")]
 unsafe extern "C" {
     fn log(x: f64) -> f64;
+    fn floor(x: f64) -> f64;
+    fn ceil(x: f64) -> f64;
 }
 
 /// One immutable source-gesture decision. Preserve a zero-crossing's last

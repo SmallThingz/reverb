@@ -1,5 +1,11 @@
 package app.smallthingz.reverb
 
+import smallthingz.ui.reverb.onboarding.NativePagerSnapBounds
+import smallthingz.ui.reverb.onboarding.nativePagerCoerceAnimationValue
+import smallthingz.ui.reverb.onboarding.nativePagerCurrentPage
+import smallthingz.ui.reverb.onboarding.nativePagerFinalSnapDistance
+import smallthingz.ui.reverb.onboarding.nativePagerPositionThresholdFraction
+import smallthingz.ui.reverb.onboarding.nativePagerSnapBounds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

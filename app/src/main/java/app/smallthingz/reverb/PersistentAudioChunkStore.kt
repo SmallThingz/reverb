@@ -3918,8 +3918,11 @@ internal class PersistentAudioChunkStore internal constructor(
     private fun writeIndexBytesLocked(output: OutputStream, indexBytes: Int, recordCount: Int, generation: Long) {
         // The JNI transport uses one word for state/channel/format. Rust
         // expands each 40-byte input row in place before platform CRC and I/O.
-        val packet = ByteBuffer.allocate(minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES)).order(ByteOrder.LITTLE_ENDIAN)
-        val bytes = packet.array()
+        // publishAudioIndex consumes each block synchronously under the store monitor.
+        // Borrow the completed retention read's scratch; never enlarge it for a checkpoint.
+        val capacity = minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES)
+        val bytes = retentionReadBuffer?.takeIf { it.size in capacity..INDEX_WRITE_BLOCK_BYTES } ?: ByteArray(capacity)
+        val packet = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val checksum = CRC32()
         val records = chunks.iterator()
         var first = 0

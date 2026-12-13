@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import smallthingz.ui.reverb.onboarding.NativePagerDragChannel
 import smallthingz.ui.geometry.Offset
 import smallthingz.ui.unit.Density
 import smallthingz.ui.unit.Velocity

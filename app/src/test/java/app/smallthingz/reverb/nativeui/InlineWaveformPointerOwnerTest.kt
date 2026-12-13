@@ -1,5 +1,8 @@
 package app.smallthingz.reverb.nativeui
 
+import smallthingz.ui.reverb.InlineWaveformPointerBinding
+import smallthingz.ui.reverb.InlineWaveformPointerKey
+import smallthingz.ui.reverb.InlineWaveformPointerOwner
 import smallthingz.ui.geometry.Offset
 import smallthingz.ui.input.pointer.PointerType
 import smallthingz.ui.input.phase.NativeDragPointerChange

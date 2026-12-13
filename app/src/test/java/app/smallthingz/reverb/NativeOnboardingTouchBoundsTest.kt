@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import smallthingz.ui.reverb.onboarding.nativeOnboardingClipTouchBounds
+import smallthingz.ui.reverb.onboarding.nativeOnboardingMinimumTouchBounds
 import smallthingz.ui.geometry.Offset
 import smallthingz.ui.geometry.Rect
 import smallthingz.ui.geometry.Size

@@ -1,0 +1,256 @@
+{
+  "format": 1,
+  "purpose": "Exact inverse spans from compiled Kotlin to the pinned historical split. Not a claim of semantic equivalence. Each edit is [UTF-8 byte start, exclusive end, original text], in unmodified current coordinates.",
+  "historical_commit": "e5a7d5d71835187b1d7019894905c8fecf7c4672",
+  "sources": {
+    "src/main/java/app/smallthingz/reverb/AudioBlobView.kt": {
+      "compiled_sha256": "fc228b2434721949e7f579f5a8835b23efdf28eed797e1771f47e7312cbe68c3",
+      "inverse": [
+        [32, 71, ""],
+        [591, 662, ""],
+        [968, 1131, "internal class AudioBlobView(context: Context) : View(context) {\n"],
+        [4648, 4688, ""],
+        [7262, 7439, ""],
+        [7792, 7912, "        shaderTimeSeconds += dtSeconds\n        advance(dtSeconds)\n"],
+        [11339, 11375, ""],
+        [13434, 13571, ""],
+        [14341, 14478, ""],
+        [15344, 16770, ""],
+        [25291, 25422, ""],
+        [25468, 25542, "                    (sin(angle * 3f + timeSeconds * .78f) * .0056f +\n                        sin(angle * 7f - timeSeconds * .39f + 1.8f) * .0024f) * minSize * life * active\n"],
+        [25568, 25646, "                val fold = audioBlobFold(angle, timeSeconds, energy, low, high) * minSize\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/CaptureScreen.kt": {
+      "compiled_sha256": "48743b8a2aabae99794b8aaf8ce9ebc04c7727405313618496e4578734ec768c",
+      "inverse": [
+        [88, 88, "import android.app.NotificationChannel\n"],
+        [421, 464, ""],
+        [3443, 3530, "    context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(\n        NotificationChannel(\n            ReverbService.NOTIFICATION_CHANNEL_ID,\n            context.getString(R.string.app_name),\n            NotificationManager.IMPORTANCE_DEFAULT,\n        ),\n    )\n"],
+        [3559, 3581, "    private val context: Context,\n"],
+        [3675, 3928, "    override fun fileReady(recording: RecordingEntity) {\n"],
+        [3976, 4035, ""],
+        [4117, 4305, "                    ensureCaptureResultNotificationChannel(appContext)\n"],
+        [4394, 4564, "                    val platformNotificationManager = appContext.getSystemService(NotificationManager::class.java)\n"],
+        [4751, 4864, "                        ActivityCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) ==\n"],
+        [4922, 5132, ""],
+        [5286, 5472, "                        channelEnabled = platformNotificationManager\n"],
+        [5969, 6954, "                    NotificationManagerCompat.from(appContext).notify(\n                        recordingSavedNotificationTag(recording.id),\n                        RECORDING_SAVED_NOTIFICATION_ID,\n                        buildCaptureNotification(appContext, recording),\n                    )\n"],
+        [7002, 7126, "                    AppFeedbackCenter.post(appContext.getString(R.string.recording_saved), FeedbackTone.SUCCESS)\n"],
+        [10797, 10883, "internal data class BufferMetrics(\n    val seconds: Float,\n    val bytes: Long,\n)\n"],
+        [11253, 11587, "internal fun reconcileCaptureExportStatus(\n    exporting: Boolean,\n    receiverAttached: Boolean,\n    status: CaptureSaveStatus?,\n    cancellable: Boolean = true,\n): CaptureSaveStatus? = when {\n    exporting && status == null -> CaptureSaveStatus.Saving(cancellable = cancellable)\n    exporting && status is CaptureSaveStatus.Saving && status.cancellable && !cancellable -> status.copy(cancellable = false)\n    !exporting && !receiverAttached && status is CaptureSaveStatus.Saving -> null\n    else -> status\n}\n"],
+        [11588, 11919, "internal fun captureExportUiBusy(\n    exporting: Boolean,\n    receiverAttached: Boolean,\n    status: CaptureSaveStatus?,\n): Boolean = exporting || (receiverAttached && status is CaptureSaveStatus.Saving)\n"],
+        [12072, 12159, "internal data class CaptureBufferReadout(\n    val primary: String,\n    val secondary: String?,\n)\n\ninternal data class CaptureResolvedBufferState(\n    val oneShotEnabled: Boolean,\n    val oneShotFull: Boolean,\n    val loopingEnabled: Boolean,\n)\n\ninternal fun captureResolvedBufferState(\n    retentionMode: RetentionMode?,\n    oneShotEnabled: Boolean,\n    oneShotFull: Boolean,\n    loopingEnabled: Boolean,\n): CaptureResolvedBufferState {\n    val resolved = retentionMode != null\n    val resolvedOneShotEnabled = resolved && oneShotEnabled\n    return CaptureResolvedBufferState(\n        oneShotEnabled = resolvedOneShotEnabled,\n        oneShotFull = resolvedOneShotEnabled && oneShotFull,\n        loopingEnabled = resolved && loopingEnabled,\n    )\n}\n"],
+        [12343, 12551, "    if (disabled) return CaptureBufferReadout(disabledLabel, null)\n    if (retentionMode == null) return CaptureBufferReadout(\"—\", null)\n    val time = formatShortTimer(seconds.coerceAtLeast(0f))\n    val size = formatShortFileSize(bytes.coerceAtLeast(0L))\n    return if (retentionMode == RetentionMode.TIME) {\n        CaptureBufferReadout(time, size)\n    } else {\n        CaptureBufferReadout(size, time)\n    }\n"],
+        [19557, 19619, ""],
+        [20743, 20942, ""],
+        [21831, 22005, "                runCatching { onCommitted(recording) }\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/FilesScreen.kt": {
+      "compiled_sha256": "bdd8e96c770cccc5cb7865608c2d8dd724cb50deddcbfa56d62f62df27b00d67",
+      "inverse": [
+        [161, 286, "internal fun isLibraryDismissEdge(x: Float, width: Float): Boolean {\n    if (!x.isFinite() || !width.isFinite() || width <= 0f) return false\n    val edgeWidth = width * 0.13f\n    return x <= edgeWidth || x >= width - edgeWidth\n}\n"],
+        [930, 930, "\ninternal fun shouldHandoffPendingDeletionsToBackground(\n    hasPending: Boolean,\n    committedInBackground: Boolean,\n    foregroundCommitInFlight: Boolean,\n): Boolean = hasPending && !committedInBackground && !foregroundCommitInFlight\n"],
+        [5945, 5945, "\ninternal fun libraryEmptyStateVisible(\n    hasLoaded: Boolean,\n    listEmpty: Boolean,\n    isRefreshing: Boolean,\n): Boolean = hasLoaded && listEmpty && !isRefreshing\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/IncidentsBackMotion.kt": {
+      "compiled_sha256": "17c4235c541774caa1f0ebd80a15249e7b0f31618c5aff8ac8a6f09dca18f6d0",
+      "inverse": [
+        [32, 91, "import androidx.activity.BackEventCompat\nimport smallthingz.ui.animation.core.Animatable\nimport smallthingz.ui.runtime.getValue\nimport smallthingz.ui.runtime.mutableIntStateOf\nimport smallthingz.ui.runtime.mutableFloatStateOf\nimport smallthingz.ui.runtime.mutableStateOf\nimport smallthingz.ui.runtime.setValue\nimport kotlinx.coroutines.Job\n\n// Incidents owns interrupted entry and Back return independently of the other panels.\ninternal class IncidentsPredictiveBackMotionState {\n    val progress = Animatable(0f)\n    var swipeEdge by mutableIntStateOf(BackEventCompat.EDGE_NONE)\n    var gestureActive by mutableStateOf(false)\n    var commitCompleted by mutableStateOf(false)\n    var startOpenProgress by mutableFloatStateOf(1f)\n    var generation = 0L\n        private set\n    var cancellationJob: Job? = null\n\n    fun claimGesture(): Long {\n        generation++\n        cancellationJob?.cancel()\n        cancellationJob = null\n        gestureActive = false\n        swipeEdge = BackEventCompat.EDGE_NONE\n        return generation\n    }\n\n    fun abandonGesture(onDisabled: (interruptedOpenProgress: Float?) -> Unit) {\n        val visibleProgress = if (gestureActive) {\n            startOpenProgress * predictiveBackOpenProgress(progress.value)\n        } else null\n        claimGesture()\n        onDisabled(visibleProgress)\n    }\n\n    fun beginForwardMotion() {\n        // A retained panel must not carry a completed Back dismissal into its next reveal.\n        claimGesture()\n        commitCompleted = false\n    }\n\n\n}\n\n\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/IncidentsPanelMotion.kt": {
+      "compiled_sha256": "4e9e2258e2fcb2896b91a7b98ab19ed88d78e04e516b8c6c45b5887ecf949f1b",
+      "inverse": [
+        [219, 306, "    viewportWidth.coerceAtLeast(0f) * (1f - openProgress.coerceIn(0f, 1f))\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/IncidentsScreen.kt": {
+      "compiled_sha256": "e097a83071c20cb3bcabd770cdc05763d54d6f1d34c6fda9e024e9387dd541c6",
+      "inverse": [
+        [32, 537, "import android.app.ActivityManager\nimport android.app.ApplicationExitInfo\n"],
+        [562, 589, ""],
+        [1232, 2934, "internal fun recordingExitReasonLabel(reason: Int): String = when (reason) {\n    ApplicationExitInfo.REASON_UNKNOWN -> \"Unknown process exit\"\n    ApplicationExitInfo.REASON_EXIT_SELF -> \"Process exited\"\n    EXIT_REASON_ANOMALY -> \"Anomaly\"\n    ApplicationExitInfo.REASON_ANR -> \"ANR\"\n    ApplicationExitInfo.REASON_CRASH -> \"Crash\"\n    ApplicationExitInfo.REASON_CRASH_NATIVE -> \"Native crash\"\n    ApplicationExitInfo.REASON_DEPENDENCY_DIED -> \"Dependency died\"\n    ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> \"Resource limit\"\n    ApplicationExitInfo.REASON_FREEZER -> \"Freezer\"\n    ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> \"Initialization failure\"\n    ApplicationExitInfo.REASON_LOW_MEMORY -> \"Low memory\"\n    EXIT_REASON_MEMORY_LIMITER -> \"Memory limiter\"\n    ApplicationExitInfo.REASON_SIGNALED -> \"Signaled\"\n    ApplicationExitInfo.REASON_PERMISSION_CHANGE -> \"Permission change\"\n    ApplicationExitInfo.REASON_USER_REQUESTED -> \"User requested stop\"\n    ApplicationExitInfo.REASON_USER_STOPPED -> \"User stopped\"\n    ApplicationExitInfo.REASON_OTHER -> \"System stop\"\n    ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> \"Package state change\"\n    ApplicationExitInfo.REASON_PACKAGE_UPDATED -> \"Package updated\"\n    else -> \"Process exit $reason\"\n"],
+        [3119, 3258, "): String {\n    val stoppedAt = clockFormatter.format(\n        Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone),\n    )\n    val duration = recordingIncidentDowntimeMillis(incident)?.let { millis ->\n        val seconds = (millis / 1_000L + if (millis % 1_000L == 0L) 0L else 1L)\n            .coerceAtLeast(1L)\n        formatDurationInput(seconds)\n    } ?: if (incident.recoveryPending) {\n        \"…\"\n    } else {\n        \"?\"\n    }\n    return \"Stopped at $stoppedAt for $duration\"\n}\n"],
+        [3437, 3565, "): String = when (incident.kind) {\n    RecordingIncidentKind.UNEXPECTED_SHUTDOWN -> formatIncidentStopSummary(incident, clockFormatter, zone)\n    RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION -> {\n        val occurredAt = clockFormatter.format(Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone))\n        \"Microphone input issue at $occurredAt\"\n    }\n    RecordingIncidentKind.UNEXPECTED_ERROR -> {\n        val occurredAt = clockFormatter.format(\n            Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone),\n        )\n        \"Unexpected error at $occurredAt\"\n    }\n}\n"],
+        [3825, 4215, "private fun incidentImportanceLabel(importance: Int): String? = when (importance) {\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> \"Foreground\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> \"Foreground service\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> \"Visible\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> \"Perceptible\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> \"Service\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING -> \"Sleeping\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_CANT_SAVE_STATE -> \"Unsavable\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> \"Cached\"\n    500 -> \"Empty\"\n    ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE -> \"Gone\"\n    else -> importance.takeIf { it != Int.MIN_VALUE }?.let { \"Importance $it\" }\n"],
+        [4218, 4350, "private fun signalLabel(signal: Int): String = when (signal) {\n    1 -> \"SIGHUP (1)\"\n    2 -> \"SIGINT (2)\"\n    3 -> \"SIGQUIT (3)\"\n    6 -> \"SIGABRT (6)\"\n    9 -> \"SIGKILL (9)\"\n    11 -> \"SIGSEGV (11)\"\n    15 -> \"SIGTERM (15)\"\n    else -> \"signal $signal\"\n"],
+        [4353, 4714, "private fun incidentCauseLine(incident: RecordingIncident): String = buildList {\n    if (incident.kind == RecordingIncidentKind.UNEXPECTED_ERROR) add(\"App error\")\n    if (incident.exitReason != 0) add(recordingExitReasonLabel(incident.exitReason))\n    if (incident.exitStatus != Int.MIN_VALUE) {\n        add(if (incident.exitReason == ApplicationExitInfo.REASON_SIGNALED) signalLabel(incident.exitStatus) else \"status ${incident.exitStatus}\")\n    }\n    if (incident.pid > 0) add(\"PID ${incident.pid}\")\n}.joinToString(\" · \")\n"],
+        [4715, 4876, "private fun incidentRuntimeLine(incident: RecordingIncident): String = buildList {\n    incidentImportanceLabel(incident.importance)?.let(::add)\n    if (incident.rssKb >= 0L) add(\"RSS ${formatIncidentMemory(incident.rssKb)}\")\n    if (incident.pssKb > 0L) add(\"PSS ${formatIncidentMemory(incident.pssKb)}\")\n}.joinToString(\" · \")\n\nprivate fun incidentAgeLine(incident: RecordingIncident): String = buildList {\n    if (incident.processStartedAtMillis > 0L && incident.occurredAtMillis >= incident.processStartedAtMillis) {\n        add(\"process ${formatDurationInput((incident.occurredAtMillis - incident.processStartedAtMillis) / 1000L)}\")\n    }\n"],
+        [4984, 5101, "        add(\"capture ${formatDurationInput((incident.occurredAtMillis - incident.captureArmedAtMillis) / 1000L)}\")\n"],
+        [5107, 5109, "}.joinToString(\" · \")\n"],
+        [5286, 5316, "    val key: String,\n"],
+        [5466, 6206, ") {\n"],
+        [6339, 6729, "internal class IncidentHistoryPresentation(val rows: List<IncidentPresentation>) {\n    val hasAlert: Boolean = rows.any { !it.incident.acknowledged }\n"],
+        [6732, 9000, "internal enum class IncidentHistoryLoadStatus { LOADING, READY, UNAVAILABLE }\n"],
+        [9217, 9546, "    val canMutate: Boolean get() = status == IncidentHistoryLoadStatus.READY\n    val showEmptyHistory: Boolean get() = canMutate && history.rows.isEmpty()\n"],
+        [9547, 10136, "    fun loadStarted(): IncidentHistoryUiState = copy(status = IncidentHistoryLoadStatus.LOADING)\n    fun loadFailed(): IncidentHistoryUiState = copy(status = IncidentHistoryLoadStatus.UNAVAILABLE)\n    fun loadSucceeded(loaded: IncidentHistoryPresentation): IncidentHistoryUiState =\n        IncidentHistoryUiState(loaded, IncidentHistoryLoadStatus.READY)\n"],
+        [10139, 10329, "internal fun recordingIncidentPresentationKey(incident: RecordingIncident): String {\n"],
+        [10638, 10663, "    if (incident.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION) {\n"],
+        [10760, 10792, "    return if (recordingIncidentHasSessionIdentity(incident)) {\n"],
+        [11382, 11416, ""],
+        [11449, 12588, ""],
+        [12698, 14000, "    return IncidentHistoryPresentation(incidents.asReversed().map { incident ->\n"],
+        [14063, 14209, "            key = recordingIncidentPresentationKey(incident),\n            date = dateFormatter.format(Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone)),\n            stopSummary = formatIncidentSummary(incident, clockFormatter, zone),\n            cause = incidentCauseLine(incident),\n"],
+        [14262, 14319, "            age = incidentAgeLine(incident),\n"],
+        [14395, 15191, ""],
+        [15201, 15227, "    })\n"],
+        [15230, 15778, ""]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/NotificationSaveSettings.kt": {
+      "compiled_sha256": "1cc9cdb9e2288f5bdb42390bbe73fe48df11067f243e19481a80981e2e5da111",
+      "inverse": [
+        [31, 31, "\nimport smallthingz.ui.runtime.getValue\nimport smallthingz.ui.runtime.mutableStateOf\nimport smallthingz.ui.runtime.setValue\n"],
+        [310, 408, "    (seconds.coerceIn(1, 86_400) + if (forward) 1 else -1)\n        .coerceIn(1, maximum.coerceIn(1, 86_400))\n"],
+        [596, 649, "    var pending by mutableStateOf(false)\n        private set\n"],
+        [650, 701, "    fun begin(): Any = Any().also { owner ->\n        owners += owner\n        pending = true\n    }\n"],
+        [728, 757, "        if (owners.remove(owner)) pending = owners.isNotEmpty()\n"],
+        [1013, 1052, ""],
+        [2182, 2337, "        if (enabled && owner != null && owner == renderedOwner) {\n            interactionRevision = revision\n            ownerRevision = owner\n        }\n"],
+        [2754, 2841, "        val accepted = pendingSeconds?.takeIf {\n            enabled && owner != null && owner == renderedOwner &&\n                owner == ownerRevision && interactionRevision == revision\n        }\n"],
+        [3948, 4832, "        if (enabled && owner != null && owner == renderedOwner && interactionToken == null) {\n            commit(seconds, owner, apply)\n        } else null\n"],
+        [5082, 5133, "        val accepted = apply(value.coerceIn(1, maximum)) ?: return null\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/PredictiveBackMotion.kt": {
+      "compiled_sha256": "270d24df44cff9d1d7051db13acc3a4041874e6f952f9f9d07cc62985064026c",
+      "inverse": [
+        [32, 99, "import androidx.activity.BackEventCompat\nimport kotlin.math.roundToInt\n"],
+        [100, 141, "private const val PREDICTIVE_BACK_COMMIT_MAX_DURATION_MS = 220\n\ninternal fun predictiveBackCommitDurationMillis(progress: Float): Int {\n    val remaining = 1f - progress.coerceIn(0f, 1f)\n    if (remaining <= 0f) return 0\n    return (PREDICTIVE_BACK_COMMIT_MAX_DURATION_MS * remaining)\n        .roundToInt()\n        .coerceAtLeast(1)\n}\n"],
+        [521, 521, "internal fun predictiveBackPanelOpenProgress(\n    settledProgress: Float,\n    gestureActive: Boolean,\n    gestureProgress: Float,\n    commitCompleted: Boolean,\n    surfaceVisible: Boolean,\n): Float = when {\n    gestureActive -> predictiveBackOpenProgress(gestureProgress)\n    commitCompleted && !surfaceVisible -> 0f\n    else -> settledProgress.coerceIn(0f, 1f)\n}\n\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/ProgressiveWaveform.kt": {
+      "compiled_sha256": "a4bb747122f3a669724d65adbd9f0c1fc94b96cd64d13f31e765d6bbce3ade61",
+      "inverse": [
+        [32, 78, ""],
+        [737, 914, ""],
+        [961, 1024, "    readPass: (RangeWaveformPass, (Int, Float) -> Boolean) -> Unit,\n"],
+        [1077, 1194, ""],
+        [1335, 1489, "        if (pass == RangeWaveformPass.DETAIL) delay(280L)\n"],
+        [1595, 1639, "        val worker = launch(Dispatchers.IO) {\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/QuickSettingsTilesControls.kt": {
+      "compiled_sha256": "28a14808e9fe0b5e431d7f68c7e9ef9ad8205ddb26210ede3e7c8fa0e274ef2f",
+      "inverse": [
+        [31, 31, "\nimport smallthingz.ui.runtime.getValue\nimport smallthingz.ui.runtime.mutableIntStateOf\nimport smallthingz.ui.runtime.mutableLongStateOf\nimport smallthingz.ui.runtime.mutableStateOf\nimport smallthingz.ui.runtime.setValue\n"],
+        [732, 946, "    private var readyRevision by mutableStateOf<Long?>(null)\n    var visible by mutableStateOf<TileCapacities?>(null)\n"],
+        [1404, 1540, "        visible = capacities\n"],
+        [1889, 1948, "    internal var buffer by mutableStateOf(ReverbService.BufferSlot.LOOPING)\n"],
+        [1968, 2087, "    internal var seconds by mutableIntStateOf(DEFAULT_QUICK_SAVE_SECONDS)\n    internal var busy by mutableStateOf(false)\n    internal var editRevision by mutableLongStateOf(0L)\n"],
+        [4887, 5131, "    private var pendingDraft by mutableStateOf(restored)\n    internal var target by mutableStateOf<QuickSettingsTileEditorTarget?>(null)\n    internal var deleting by mutableStateOf<QuickSettingsTileDeleteTarget?>(null)\n    internal var deletingBusy by mutableStateOf(false)\n    internal var pinning by mutableStateOf<Any?>(null)\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/RangeExportEditor.kt": {
+      "compiled_sha256": "39b3df0b47156859d283868323a0d59b93df0677cc3b9ea87755149ff44803ee",
+      "inverse": [
+        [62, 106, ""],
+        [500, 500, "import kotlin.math.abs\nimport kotlin.math.cosh\nimport kotlin.math.pow\n"],
+        [531, 531, "import kotlin.math.sign\nimport kotlin.math.tanh\n"],
+        [532, 607, "internal enum class RangeEditTarget { START, END }\n"],
+        [1846, 1867, ") {\n"],
+        [1971, 2027, "    fun perform(action: () -> Unit): Boolean {\n"],
+        [2106, 2161, "    fun finish(action: () -> Unit): Boolean {\n"],
+        [2264, 2292, "    fun cancel() {\n"],
+        [4911, 5122, "    val values = ensurePositiveRangeSelection(\n        values = RangeEditValues(start.toFloat(), end.toFloat()),\n        durationSeconds = available,\n        minimumRange = selectionSeconds.toFloat(),\n        preferMovingStart = true,\n    )\n    return RestoredRangeExport(values.startSeconds, values.endSeconds)\n"],
+        [6183, 6464, "internal data class RangeEditUpdate(\n    val values: RangeEditValues,\n)\ninternal const val RANGE_BLOB_MORPH_HANDOFF_PROGRESS = 0.07f\n"],
+        [6465, 6648, "// These are the exact base-radius terms used by AudioBlobView's shader/fallback renderer:\n// baseRadius = 0.095 + life * (0.235 + activity * 0.018).\nprivate const val AUDIO_BLOB_BASE_RADIUS_FRACTION = 0.095f\nprivate const val AUDIO_BLOB_LIFE_RADIUS_FRACTION = 0.235f\nprivate const val AUDIO_BLOB_ACTIVITY_RADIUS_FRACTION = 0.018f\nprivate const val AUDIO_BLOB_COLLAPSED_LIFE = 0.38f\nprivate const val AUDIO_BLOB_DISABLED_LIFE = 0.36f\n\ninternal data class RangeMorphSourceGeometry(\n    val rootLeftInRootPx: Float,\n    val rootTopInRootPx: Float,\n    val centerXInRootPx: Float,\n    val centerYInRootPx: Float,\n    val bodyDiameterPx: Float,\n) {\n    val centerXInLocalPx: Float get() = centerXInRootPx - rootLeftInRootPx\n    val centerYInLocalPx: Float get() = centerYInRootPx - rootTopInRootPx\n}\n\ninternal fun rangeBlobBaseRadiusFraction(\n    active: Boolean,\n    enabled: Boolean,\n    activity: Float,\n): Float {\n    val life = when {\n        !enabled -> AUDIO_BLOB_DISABLED_LIFE\n        active -> 1f\n        else -> AUDIO_BLOB_COLLAPSED_LIFE\n    }\n    val liveActivity = if (active) activity.coerceIn(0f, 1f) else 0f\n    return AUDIO_BLOB_BASE_RADIUS_FRACTION +\n        life * (AUDIO_BLOB_LIFE_RADIUS_FRACTION + liveActivity * AUDIO_BLOB_ACTIVITY_RADIUS_FRACTION)\n}\n"],
+        [6688, 6794, "    rootBoundsInRoot: Rect?,\n    blobBoundsInRoot: Rect?,\n    active: Boolean,\n    enabled: Boolean,\n    activity: Float,\n"],
+        [6841, 7017, "): RangeMorphSourceGeometry? {\n    val root = rootBoundsInRoot ?: return null\n    val blob = blobBoundsInRoot ?: return null\n    val viewSize = minOf(blob.width, blob.height)\n    if (viewSize <= 0f || root.width <= 0f || root.height <= 0f) return null\n    val baseRadius = renderedBaseRadiusFraction\n        ?.takeIf { it.isFinite() && it > 0f }\n        ?: rangeBlobBaseRadiusFraction(active, enabled, activity)\n    val bodyDiameter = viewSize * 2f * baseRadius\n    return RangeMorphSourceGeometry(\n        rootLeftInRootPx = root.left,\n        rootTopInRootPx = root.top,\n        centerXInRootPx = blob.center.x,\n        centerYInRootPx = blob.center.y,\n        bodyDiameterPx = bodyDiameter,\n    )\n}\n"],
+        [7113, 7198, "    (blobDiameterPx / timelineWidthPx.coerceAtLeast(1f)).coerceAtLeast(0f)\n"],
+        [7295, 7381, "    (blobDiameterPx / timelineHeightPx.coerceAtLeast(1f)).coerceAtLeast(0f)\n"],
+        [7493, 7587, "    (sourceCenterPx - targetCenterPx) * (1f - progress.coerceIn(0f, 1f))\n"],
+        [7588, 7802, "internal fun rangeTimelineDragDeltaPx(\n    initialMarkerCenterPx: Float,\n    currentMarkerCenterPx: Float,\n    downLocalX: Float,\n    currentLocalX: Float,\n): Float = (currentMarkerCenterPx + currentLocalX) - (initialMarkerCenterPx + downLocalX)\n"],
+        [7803, 8082, "// At long offsets the 50 ms gap can round to zero. Repair only collapsed results,\n// preserving the intended fixed endpoint where a neighbouring Float is available.\nprivate fun ensurePositiveRangeSelection(\n    values: RangeEditValues,\n    durationSeconds: Float,\n    minimumRange: Float,\n    preferMovingStart: Boolean,\n): RangeEditValues {\n    val start = values.startSeconds\n    val end = values.endSeconds\n    if (durationSeconds <= 0f || !start.isFinite() || !end.isFinite() || start < end) return values\n    return if ((preferMovingStart && end > 0f) || start >= durationSeconds) {\n        val earlier = (end - minimumRange).coerceAtLeast(0f)\n        RangeEditValues(if (earlier < end) earlier else java.lang.Math.nextDown(end), end)\n    } else {\n        val later = (start + minimumRange).coerceAtMost(durationSeconds)\n        RangeEditValues(start, if (later > start) later else java.lang.Math.nextUp(start))\n    }\n"],
+        [8084, 8523, ""],
+        [8711, 8871, "): RangeEditUpdate {\n    val minimumRange = minRangeSeconds.coerceAtLeast(0f)\n    val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f\n    val boundedMinimum = minimumRange.coerceAtMost(duration)\n    var start = values.startSeconds.coerceIn(0f, duration)\n    var end = values.endSeconds.coerceIn(start, duration)\n    if (end - start < boundedMinimum) {\n        end = (start + boundedMinimum).coerceAtMost(duration)\n        start = (end - boundedMinimum).coerceAtLeast(0f)\n    }\n    when (target) {\n        RangeEditTarget.START -> {\n            val requested = requestedSeconds.coerceIn(0f, (duration - boundedMinimum).coerceAtLeast(0f))\n            if (requested > end - boundedMinimum) {\n                start = requested\n                end = (start + boundedMinimum).coerceAtMost(duration)\n            } else {\n                start = requested\n            }\n        }\n        RangeEditTarget.END -> {\n            val requested = requestedSeconds.coerceIn(boundedMinimum.coerceAtMost(duration), duration)\n            if (requested < start + boundedMinimum) {\n                end = requested\n                start = (end - boundedMinimum).coerceAtLeast(0f)\n            } else {\n                end = requested\n            }\n        }\n    }\n    return RangeEditUpdate(ensurePositiveRangeSelection(\n        values = RangeEditValues(start, end),\n        durationSeconds = duration,\n        minimumRange = boundedMinimum,\n        preferMovingStart = target == RangeEditTarget.END,\n    ))\n}\n"],
+        [11760, 11923, "): RangeEditUpdate {\n    val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f\n    val minimumRange = minRangeSeconds.coerceAtLeast(0f).coerceAtMost(duration)\n    var start = values.startSeconds.coerceIn(0f, duration)\n    var end = values.endSeconds.coerceIn(start, duration)\n    val currentDuration = (end - start).coerceAtLeast(minimumRange)\n    val requested = requestedDurationSeconds.takeIf { it.isFinite() }\n        ?.coerceAtLeast(minimumRange) ?: currentDuration\n    when (target) {\n        RangeEditTarget.START -> {\n            start = (end - requested).coerceIn(0f, (end - minimumRange).coerceAtLeast(0f))\n        }\n        RangeEditTarget.END -> {\n            end = (start + requested).coerceIn(\n                (start + minimumRange).coerceAtMost(duration),\n                duration,\n            )\n        }\n    }\n    return RangeEditUpdate(ensurePositiveRangeSelection(\n        values = RangeEditValues(start, end),\n        durationSeconds = duration,\n        minimumRange = minimumRange,\n        preferMovingStart = target == RangeEditTarget.START,\n    ))\n}\n"],
+        [11924, 12142, "private const val RANGE_FINE_TUNE_HORIZONTAL_SEEK_GAIN = 1f / 0.62f\nprivate const val RANGE_FINE_TUNE_STATE_UPDATE_NANOS = 33_333_333L\ninternal const val RANGE_FINE_TUNE_PUCK_RADIUS_DP = 24f\ninternal const val RANGE_FINE_TUNE_PUCK_HIT_RADIUS_DP = 32f\n"],
+        [12143, 12228, "internal fun rangeFineTunePuckContains(\n    pointerX: Float,\n    pointerY: Float,\n    puckX: Float,\n    puckY: Float,\n    radius: Float,\n): Boolean {\n    val dx = pointerX - puckX\n    val dy = pointerY - puckY\n    val safeRadius = radius.coerceAtLeast(0f)\n    return dx * dx + dy * dy <= safeRadius * safeRadius\n}\n"],
+        [12229, 12441, "internal fun rangeFineTuneMovementExceedsSlop(\n    deltaX: Float,\n    deltaY: Float,\n    touchSlop: Float,\n): Boolean {\n    val slop = touchSlop.coerceAtLeast(0f)\n    return deltaX * deltaX + deltaY * deltaY > slop * slop\n}\n"],
+        [12442, 12624, "/** The existing clickable occupies a square, independently of the circular drag-start test. */\ninternal fun fineSeekPointerTapInsideBounds(\n    pointerX: Float,\n    pointerY: Float,\n    puckX: Float,\n    puckY: Float,\n    halfSize: Float,\n): Boolean = abs(pointerX - puckX) <= halfSize && abs(pointerY - puckY) <= halfSize\n"],
+        [12625, 12851, "private class FineAdjustCommitAccumulator {\n    var deltaSeconds = 0f\n    var elapsedNanos = 0L\n"],
+        [12852, 13050, "    fun reset() {\n        deltaSeconds = 0f\n        elapsedNanos = 0L\n    }\n"],
+        [13051, 13183, "    fun add(deltaSeconds: Float, elapsedNanos: Long) {\n        this.deltaSeconds += deltaSeconds\n        this.elapsedNanos += elapsedNanos\n    }\n"],
+        [13184, 13398, "    fun takeDelta(): Float {\n        val delta = deltaSeconds\n        reset()\n        return delta\n    }\n}\n"],
+        [13399, 13572, "/** Pointer, frame and final-delta callbacks share one guard and one private accumulator. */\ninternal class FineSeekInputSession(\n    createInputGesture: ((Boolean) -> Unit) -> RangeInputGesture,\n    onCancel: (FineSeekInputSession, Boolean) -> Unit,\n) {\n    private val commits = FineAdjustCommitAccumulator()\n    private var pointerTapAllowed = true\n    private val input = createInputGesture { stillCurrent ->\n        commits.reset()\n        onCancel(this, stillCurrent)\n    }\n"],
+        [13573, 13745, "    fun perform(action: () -> Unit): Boolean = input.perform(action)\n"],
+        [13746, 13983, "    fun frame(\n        deltaSeconds: Float,\n        elapsedNanos: Long,\n        onCommit: (Float) -> Unit,\n        onShuttle: (Float) -> Unit,\n    ): Boolean = input.perform {\n        commits.add(deltaSeconds, elapsedNanos)\n        if (commits.elapsedNanos >= RANGE_FINE_TUNE_STATE_UPDATE_NANOS) {\n            val delta = commits.takeDelta()\n            if (delta != 0f) onCommit(delta)\n        }\n        onShuttle(commits.deltaSeconds)\n    }\n"],
+        [13984, 14190, "    fun finishFineAdjust(onCommit: (Float) -> Unit, onEnd: () -> Unit): Boolean = input.finish {\n        val delta = commits.takeDelta()\n        if (delta != 0f) onCommit(delta)\n        onEnd()\n    }\n\n    fun finish(action: () -> Unit): Boolean = input.finish(action)\n\n    fun observePointerTap(insideBounds: Boolean, consumed: Boolean) {\n        if (!insideBounds || consumed) pointerTapAllowed = false\n    }\n\n    fun finishPointerTap(action: () -> Unit): Boolean = input.finish {\n        if (pointerTapAllowed) action()\n    }\n\n    fun cancel() = input.cancel()\n}\n\ninternal fun rangeFineTuneHorizontalTouchPull(\n    pointerX: Float,\n    width: Float,\n    horizontalTravel: Float,\n): Float {\n    val centerX = width * 0.5f\n    return ((pointerX - centerX) / horizontalTravel.coerceAtLeast(1f)).coerceIn(-1f, 1f)\n}\n\ninternal fun rangeFineTuneSeekPull(horizontalVisualPull: Float): Float =\n    (horizontalVisualPull * RANGE_FINE_TUNE_HORIZONTAL_SEEK_GAIN).coerceIn(-1f, 1f)\n\ninternal fun rangeFineTuneVerticalDragPull(\n    startRawVertical: Float,\n    dragDeltaY: Float,\n    verticalTravel: Float,\n): Float = startRawVertical + dragDeltaY / verticalTravel.coerceAtLeast(1f)\n\ninternal fun rangeFineTuneConstrainedY(\n    rawVerticalPull: Float,\n    horizontalPull: Float,\n): Float {\n    val x = abs(horizontalPull.coerceIn(-1f, 1f))\n    val edgeStiffness = cosh(1.65f * x)\n    val localRadius = 0.72f / edgeStiffness.pow(0.28f)\n    val inputScale = localRadius * 1.18f * edgeStiffness.pow(0.72f)\n    return localRadius * tanh(rawVerticalPull / inputScale)\n}\n\ninternal fun rangeFineTuneTimelineRate(\n    horizontalPull: Float,\n    verticalPull: Float = 0f,\n): Float {\n    val pull = horizontalPull.coerceIn(-1f, 1f)\n    val magnitude = abs(pull)\n    if (magnitude <= 0.002f) return 0f\n    val normalized = ((magnitude - 0.002f) / 0.998f).coerceIn(0f, 1f)\n    // Fraction of the whole timeline traversed per second. This deliberately\n    // contains no absolute seconds, so gesture feel scales with clip length.\n    val horizontalRate =\n        0.00002f +\n            0.00040f * normalized +\n            0.0040f * normalized.pow(3) +\n            0.055f * normalized.pow(7)\n    val y = verticalPull.coerceIn(-1f, 1f)\n    val speedScale = if (y <= 0f) {\n        1f + 5f * (-y).pow(1.45f)\n    } else {\n        0.018f + 0.982f * (1f - y).pow(3.1f)\n    }\n    return sign(pull) * horizontalRate * speedScale\n}\n\ninternal fun rangeFineTuneDeltaSeconds(\n    horizontalPull: Float,\n    verticalPull: Float,\n    durationSeconds: Float,\n    dtSeconds: Float,\n): Float = rangeFineTuneTimelineRate(horizontalPull, verticalPull) *\n    durationSeconds.coerceAtLeast(0f) *\n    dtSeconds.coerceAtLeast(0f)\n\ninternal fun rangeFineTuneShuttleRate(\n    horizontalPull: Float,\n    verticalPull: Float,\n    durationSeconds: Float,\n): Float {\n    val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f\n    if (duration <= 0f) return 0f\n    // Transport follows actual source seconds traversed per real second, not control percentage.\n    // Audible pitch is compressed separately by the shuttle renderer.\n    return rangeFineTuneTimelineRate(\n        horizontalPull = rangeFineTuneSeekPull(horizontalPull),\n        verticalPull = verticalPull,\n    ) * duration\n}\n"],
+        [15522, 15608, ""],
+        [17321, 17534, ""],
+        [18116, 18116, "    private var lastAuditionAtMillis = 0L\n"],
+        [22152, 22185, "        gesture: RangeInputGesture,\n"],
+        [24830, 24865, "        auditionSelectedBoundary(force = true)\n"],
+        [24872, 24999, "    private fun beginScrubPlaybackHandoff() {\n"],
+        [25055, 25097, "        if (isPlaying || previewStarting) {\n"],
+        [25327, 25376, "        beginScrubPlaybackHandoff()\n        auditionSelectedBoundary(force = true)\n"],
+        [25507, 25507, "        auditionSelectedBoundary()\n"],
+        [25571, 25571, "        previewController.stop()\n"],
+        [26191, 26300, ""],
+        [26843, 26944, ""],
+        [27641, 27756, "        if (isPlaying || previewStarting) pausePreview() else startPreview()\n"],
+        [27788, 28100, ""],
+        [28988, 29320, ""],
+        [29865, 30043, ""],
+        [30165, 30462, ""],
+        [30502, 31018, ""],
+        [31050, 31095, "    private fun auditionSelectedBoundary(force: Boolean = false) {\n"],
+        [31206, 31206, "        val now = SystemClock.elapsedRealtime()\n        if (!force && now - lastAuditionAtMillis < 55L) return\n        lastAuditionAtMillis = now\n"],
+        [31247, 31393, "        previewController.audition(readySnapshot, targetValue(lastTarget).toDouble())\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/RecordingInlinePlayer.kt": {
+      "compiled_sha256": "eef092751457ba747cb92306dde39e1aabb8b9535b696821b9c5d457e2ed6c80",
+      "inverse": [
+        [63, 100, ""],
+        [236, 319, "internal fun canEnterInlineTrim(prepared: Boolean, durationMillis: Int): Boolean =\n    prepared && durationMillis > 0\n"],
+        [320, 405, "internal enum class InlineFineSeekTarget {\n    PLAYHEAD,\n    TRIM_START,\n    TRIM_END,\n}\n"],
+        [528, 1603, ""],
+        [1640, 1747, "    values: InlineFineSeekValues,\n    durationMillis: Int,\n    target: InlineFineSeekTarget,\n    requestedMillis: Int,\n"],
+        [1826, 1927, "    val duration = durationMillis.coerceAtLeast(1)\n    val minimumRange = minOf(50, duration)\n    var start = values.startMillis.coerceIn(0, duration)\n    var end = values.endMillis.coerceIn(start, duration)\n    if (end - start < minimumRange) {\n        end = (start.toLong() + minimumRange).coerceAtMost(duration.toLong()).toInt()\n        start = (end - minimumRange).coerceAtLeast(0)\n    }\n    when (target) {\n        InlineFineSeekTarget.TRIM_START -> {\n            val requested = requestedMillis.coerceIn(0, (duration - minimumRange).coerceAtLeast(0))\n            if (requested > end - minimumRange) {\n                start = requested\n                end = (start + minimumRange).coerceAtMost(duration)\n            } else {\n                start = requested\n            }\n        }\n        InlineFineSeekTarget.TRIM_END -> {\n            val requested = requestedMillis.coerceIn(minimumRange.coerceAtMost(duration), duration)\n            if (requested < start + minimumRange) {\n                end = requested\n                start = (end - minimumRange).coerceAtLeast(0)\n            } else {\n                end = requested\n            }\n        }\n        InlineFineSeekTarget.PLAYHEAD -> error(\"Playhead is not a trim boundary\")\n    }\n    return InlineFineSeekValues(\n        cursorMillis = values.cursorMillis.coerceIn(0, duration),\n        startMillis = start,\n        endMillis = end,\n    )\n"],
+        [1971, 2182, "    values: InlineFineSeekValues,\n    durationMillis: Int,\n    target: InlineFineSeekTarget,\n    deltaMillis: Int,\n): InlineFineSeekValues {\n    val duration = durationMillis.coerceAtLeast(1)\n    val cursor = values.cursorMillis.coerceIn(0, duration)\n    if (target == InlineFineSeekTarget.PLAYHEAD) {\n        val requested = (cursor.toLong() + deltaMillis.toLong()).coerceIn(0L, duration.toLong()).toInt()\n        val start = values.startMillis.coerceIn(0, duration)\n        val end = values.endMillis.coerceIn(start, duration)\n        return InlineFineSeekValues(requested, start, end)\n    }\n    val current = when (target) {\n        InlineFineSeekTarget.TRIM_START -> values.startMillis\n        InlineFineSeekTarget.TRIM_END -> values.endMillis\n        InlineFineSeekTarget.PLAYHEAD -> cursor\n    }\n    val requested = (current.toLong() + deltaMillis.toLong())\n        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())\n        .toInt()\n    return adjustInlineTrimTarget(values, duration, target, requested)\n}\n"],
+        [2221, 2307, "    pointerMillis: Int,\n    startMillis: Int,\n    endMillis: Int,\n    handleThresholdMillis: Int,\n"],
+        [2436, 2631, "    val threshold = handleThresholdMillis.coerceAtLeast(0)\n    val startDistance = kotlin.math.abs(pointerMillis - startMillis)\n    val endDistance = kotlin.math.abs(pointerMillis - endMillis)\n    return when {\n        startDistance <= threshold && startDistance <= endDistance -> InlineFineSeekTarget.TRIM_START\n        endDistance <= threshold -> InlineFineSeekTarget.TRIM_END\n        else -> activeBoundary\n    }\n"],
+        [2932, 2984, ""],
+        [3415, 3500, "            !recordingContentIdentityMatches(context, recording)\n"],
+        [3595, 3710, "        val descriptor = context.contentResolver.openFileDescriptor(recording.id.toUri(), \"r\")\n"],
+        [3790, 4075, "        if (!recordingContentIdentityMatches(context, recording) ||\n            !providerDescriptorMatchesIdentity(recording.fileIdentity, descriptor.fileDescriptor)\n        ) {\n            throwAfterClosePreservingPrimary(\n                IllegalStateException(\"Recording changed in provider while opening\"),\n"],
+        [4091, 4182, "                cleanup.close { descriptor.close() }\n"],
+        [4196, 4313, ""],
+        [4323, 4323, "        InlinePlayerMediaSource(descriptor.fileDescriptor, descriptor)\n"],
+        [5030, 5281, "    var pending: Boolean = false\n        private set\n    var resume: Boolean = false\n    private var queuedPosition: Int? = null\n"],
+        [5282, 5690, "    fun request(position: Int, resumePlayback: Boolean): Int? {\n        resume = resumePlayback\n        if (pending) {\n            queuedPosition = position\n            return null\n        }\n        pending = true\n        return position\n    }\n\n    fun completed(): Int? {\n        val next = queuedPosition\n        queuedPosition = null\n        if (next == null) pending = false\n        return next\n    }\n\n    fun cancel() {\n        pending = false\n        queuedPosition = null\n        resume = false\n    }\n"],
+        [5813, 5915, "): Int = if (target == InlineFineSeekTarget.TRIM_END) {\n    (endMillis.toLong() - 3_000L).coerceAtLeast(startMillis.toLong()).toInt()\n} else {\n    startMillis\n}\n"],
+        [5999, 6051, "    val fineSeekPosition = FineSeekPosition<InlineFineSeekTarget>()\n"],
+        [6907, 7011, "internal class InlinePlaybackRowOwner(val recordingId: String) {\n"],
+        [10875, 11225, ""],
+        [11391, 11599, "): Boolean = prepared && initialAutoStartPending && lifecycleResumed && !blocked\n"]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/SettingsScreen.kt": {
+      "compiled_sha256": "49cab7a11750fc4bc92c2c5a021c856f39867d35327ed066ca263f7ab7de5dbd",
+      "inverse": [
+        [204, 204, "import kotlin.math.roundToLong\n"],
+        [1012, 1012, "    val wakeLockEnabled: Boolean = false,\n"],
+        [1283, 1331, ""],
+        [1958, 1958, "    PrefKey.WAKE_LOCK_ENABLED,\n"],
+        [4022, 4022, "internal fun settingsEditedDuringPersistence(submittedRevision: Long, currentRevision: Long): Boolean =\n    submittedRevision != currentRevision\n\n"],
+        [4518, 4518, "internal fun settingsShouldRehydrate(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && !hasUnsavedChanges\n\n"],
+        [4678, 4678, "\ninternal fun settingsSupersededHydrationMayReleaseInteraction(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && hasUnsavedChanges\n"],
+        [5360, 5444, "    if (!minutes.isFinite() || minutes < 0.0) return null\n    val seconds = minutes * 60.0\n    if (seconds > Int.MAX_VALUE.toDouble()) return null\n    return seconds.roundToLong().toInt()\n"],
+        [6161, 6267, "    if (memoryInMegabytes <= 0.0) return 0L\n    if (memoryInMegabytes >= Long.MAX_VALUE / BYTES_IN_MEGABYTE.toDouble()) return Long.MAX_VALUE\n    return (memoryInMegabytes * BYTES_IN_MEGABYTE.toDouble()).roundToLong()\n"]
+      ]
+    },
+    "src/reference/java/app/smallthingz/reverb/PredictiveBackMotionReference.kt": {
+      "compiled_sha256": "0f9b35f0ea57c9efbc9bb884f0a74469944ec2a56caea6b772ec6bba3c82968a",
+      "inverse": [
+        [836, 1201, ""]
+      ]
+    }
+  }
+}

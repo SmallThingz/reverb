@@ -112,6 +112,8 @@ allprojects {
                 // Historical paths are kept in the manifests. Read the same compiled reference
                 // bytes after their source-set moves, with the original hashes and inverse checks.
                 def historicalSourcePaths = [
+                    'src/main/java/app/smallthingz/reverb/MainPanelPolicy.kt': 'src/reference/java/app/smallthingz/reverb/MainPanelPolicy.kt',
+                    'src/main/java/app/smallthingz/reverb/IncidentsBackMotion.kt': 'src/reference/java/app/smallthingz/reverb/IncidentsBackMotion.kt',
                     'src/main/java/app/smallthingz/reverb/AudioBlobView.kt': 'src/reliability/java/app/smallthingz/reverb/AudioBlobView.kt',
                     'src/main/java/app/smallthingz/reverb/RangeDurationWheelView.kt': 'src/reliability/java/app/smallthingz/reverb/RangeDurationWheelView.kt',
                     'src/main/java/app/smallthingz/reverb/RecordingCard.kt': 'src/reliability/java/app/smallthingz/reverb/RecordingCard.kt',
@@ -119,7 +121,7 @@ allprojects {
                 def oracleFile = { relative ->
                     new File(oracleProjectDirectory, (historicalSourcePaths[relative] ?: relative) as String)
                 }
-                def settingsSource = file('src/main/java/app/smallthingz/reverb/SettingsScreen.kt')
+                def settingsSource = oracleFile('src/main/java/app/smallthingz/reverb/SettingsScreen.kt')
                 def chromeSource = file('src/reliability/java/app/smallthingz/reverb/AppSurfaceStyle.kt')
                 def iconsSource = file('src/reliability/java/app/smallthingz/reverb/AppIcons.kt')
                 def aboutOracleSources = [
@@ -152,8 +154,8 @@ allprojects {
                     'src/main/java/app/smallthingz/reverb/RecordingCard.kt': '85b5ad0f9f97b63a57024933e8b5723050ebf5cbcbfde3f7807231c7e04d1b42',
                 ]
                 inputs.files(screenOracleSources.keySet().collect { oracleFile(it) })
-                def rangeRendererSource = file('src/main/java/app/smallthingz/reverb/RangeExportEditor.kt')
-                def inlinePlayerSource = file('src/main/java/app/smallthingz/reverb/RecordingInlinePlayer.kt')
+                def rangeRendererSource = oracleFile('src/main/java/app/smallthingz/reverb/RangeExportEditor.kt')
+                def inlinePlayerSource = oracleFile('src/main/java/app/smallthingz/reverb/RecordingInlinePlayer.kt')
                 inputs.files(rangeRendererSource, inlinePlayerSource)
                 def onboardingScreenOracle = file('src/reliability/java/app/smallthingz/reverb/ReleasedOnboardingScreenOracle.kt')
                 inputs.file(onboardingScreenOracle)
@@ -161,9 +163,11 @@ allprojects {
 
                 // Mechanical native-entry split: renderer source is QA-only, release bytes pinned.
                 def releasedMainOracle = file('src/reliability/java/app/smallthingz/reverb/ReleasedMainActivityOracle.kt')
-                def extractedMainPanelPolicy = file('src/main/java/app/smallthingz/reverb/MainPanelPolicy.kt')
+                def extractedMainPanelPolicy = oracleFile('src/main/java/app/smallthingz/reverb/MainPanelPolicy.kt')
                 inputs.files(releasedMainOracle, extractedMainPanelPolicy)
                 // Finite mechanical split: reconstruct original bytes from actual compiled files.
+                def migrationFile = rootProject.file('scripts/native-rust-source-map.json')
+                inputs.file(migrationFile)
                 def splitSourceMapFile = rootProject.file('scripts/native-renderer-source-map.json')
                 def splitSourceMap = new groovy.json.JsonSlurper().parse(splitSourceMapFile)
                 inputs.file(splitSourceMapFile)
@@ -185,10 +189,39 @@ allprojects {
                     if (splitSha256(backendSourceMapFile.bytes) != 'aee2fce6dd8f87f35b59da9b98061d9a9f962b81f2a1e37e5cb17c73c45caff2') {
                         throw new GradleException('Native backend source manifest changed')
                     }
+                    // Never substitute a detached historical file. Require the exact current
+                    // compiler input, then undo its reviewed byte spans before both older checks.
+                    byte[] migrationBytes = migrationFile.bytes
+                    if (splitSha256(migrationBytes) != '895f615d76dcc8631fb3cdc7a2d84956e3d40c3f5d47eb1219873a7e6d6e9091') {
+                        throw new GradleException('Native migration source manifest changed')
+                    }
+                    def migration = new groovy.json.JsonSlurper().parse(migrationBytes, 'UTF-8').sources
+                    def compiledReference = { relative ->
+                        byte[] actual = oracleFile(relative).bytes
+                        def adapter = migration[relative]
+                        if (adapter == null) return actual
+                        if (splitSha256(actual) != adapter.compiled_sha256) {
+                            throw new GradleException('Current native adapter source changed: ' + relative)
+                        }
+                        def stream = new java.io.ByteArrayOutputStream()
+                        int cursor = 0
+                        adapter.inverse.each { edit ->
+                            int first = edit[0] as int
+                            int after = edit[1] as int
+                            if (first < cursor || after < first || after > actual.length) {
+                                throw new GradleException('Native migration span outside source: ' + relative)
+                            }
+                            stream.write(actual, cursor, first - cursor)
+                            stream.write((edit[2] as String).getBytes('UTF-8'))
+                            cursor = after
+                        }
+                        stream.write(actual, cursor, actual.length - cursor)
+                        stream.toByteArray()
+                    }
                     def backendNormalizedBytes = [:]
                     def nativeBackendBytes = { relative ->
                         if (!backendNormalizedBytes.containsKey(relative)) {
-                            byte[] bytes = oracleFile(relative).bytes
+                            byte[] bytes = compiledReference(relative)
                             def definition = backendSourceMap.normalizations[relative] ?:
                                 backendSourceMap.references[relative]
                             if (definition != null) {
@@ -217,7 +250,16 @@ allprojects {
                         }
                         backendNormalizedBytes[relative]
                     }
-                    backendSourceMap.references.keySet().each { nativeBackendBytes(it) }
+                    backendSourceMap.normalizations.keySet().each { nativeBackendBytes(it) }
+                    // Independent QA references must still be the pinned, unmodified
+                    // reliability sources, never an inverse delta or a production alias.
+                    backendSourceMap.references.keySet().each { relative ->
+                        if (migration.containsKey(relative) || !relative.startsWith('src/reliability/java/') ||
+                            oracleFile(relative).canonicalFile != new File(oracleProjectDirectory.canonicalFile, relative)) {
+                            throw new GradleException('Independent parity source redirected: ' + relative)
+                        }
+                        nativeBackendBytes(relative)
+                    }
                     def splitActualBytes = [:]
                     splitSourceMap.outputs_sha256.each { relative, expected ->
                         def bytes = nativeBackendBytes(relative)
@@ -225,6 +267,9 @@ allprojects {
                             throw new GradleException('Native renderer split output changed: ' + relative)
                         }
                         splitActualBytes[relative] = bytes
+                    }
+                    if (!backendNormalizedBytes.keySet().containsAll(migration.keySet())) {
+                        throw new GradleException('Native migration span was not checked by the pinned manifests')
                     }
                     def normalizedSplitBytes = [:]
                     def readSplitBytes = { relative ->

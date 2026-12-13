@@ -161,6 +161,29 @@ fn library_view() -> String {
     html
 }
 
+// Fixed draft values are independent: switching mode changes the estimate,
+// not the other mode's input. Match Android's whole seconds then half-up
+// tenths of a minute, and round the reverse estimate to the nearest MiB.
+const SIZE_MIB: i64 = 512;
+const TIME_SECONDS: i64 = 6087;
+
+fn estimates() -> (String, String) {
+    let bytes = retention::amount(true, SIZE_MIB as f64);
+    let mut minutes = String::new();
+    let mut sizes = String::new();
+    for rate in [44_100, 48_000] {
+        for frame in [2, 4, 8] {
+            let bps = rate * frame;
+            let tenths = (bytes / bps + 3) / 6;
+            let mib = (TIME_SECONDS * bps + (1 << 19)) >> 20;
+            let tag = format!("<small class='hz{rate} frame{frame}'>≈ ");
+            write!(minutes, "{tag}{}.{} min</small>", tenths / 10, tenths % 10).unwrap();
+            write!(sizes, "{tag}{mib} MiB</small>").unwrap();
+        }
+    }
+    (minutes, sizes)
+}
+
 fn settings_view() -> String {
     let clean = settings_chrome(64 | 256);
     let dirty = settings_chrome(65 | 256);
@@ -194,7 +217,13 @@ fn settings_view() -> String {
     if dirty & 2 != 0 {
         html.push_str(&exits(&icon(CHECK), text("done")));
     }
-    let minutes = retention::amount(true, 512.) as f64 / (44_100. * 2. * 60.);
+    let (minutes, sizes) = estimates();
+    let time = format!(
+        "{}:{:02}:{:02}",
+        TIME_SECONDS / 3600,
+        TIME_SECONDS / 60 % 60,
+        TIME_SECONDS % 60
+    );
     write!(
         html,
         "</header><article>
@@ -207,7 +236,7 @@ fn settings_view() -> String {
           <label><input type='radio' name='retention' id='time'>{1}</label>
           <label><input type='radio' name='retention' checked>{2}</label>
         </div></div>
-        <div class='group limits'>",
+        <div class='group limits' aria-live='polite' aria-atomic='true'>",
         text("retention_mode_title"),
         text("retention_time_label"),
         text("retention_size_mode_label")
@@ -218,8 +247,8 @@ fn settings_view() -> String {
         (LOOP, "retention_loop_label"),
     ] {
         write!(html,
-            "<div><small>{glyph}{}</small><div class='size'>512 <small>MiB</small><small>≈ {minutes:.1} min</small></div>
-            <div class='time'>1:41:27<small>≈ 512 MiB</small></div></div>", text(name)).unwrap();
+            "<div><small>{glyph}{}</small><div class='size'>{SIZE_MIB} <small>MiB</small>{minutes}</div>
+            <div class='time'>{time}{sizes}</div></div>", text(name)).unwrap();
     }
     write!(
         html,
@@ -249,7 +278,7 @@ fn settings_view() -> String {
             [text("input_route_auto"), text("input_route_builtin_mic")],
         ),
     ] {
-        write!(html, "<label class='choice'>{}<select><option selected>{}</option><option>{}</option></select></label>",
+        write!(html, "<label class='choice'>{}<select><option selected>{}</option><option id='{label}-alt'>{}</option></select></label>",
             text(label), choices[0], choices[1]).unwrap();
     }
     for (name, glyph, checked) in [
@@ -336,6 +365,15 @@ form:has(input[checked]:not(:checked),input:not([checked]):checked,option:not([s
 .size,.time{font-size:1.6rem;line-height:2.25rem;margin-top:6px}
 .size small:first-child{display:inline-block}
 #settings:not(:has(#time:checked)) .time,#settings:has(#time:checked) .size{display:none}
+/* Stereo and float each double the frame size. Select the corresponding
+   estimate from the six pre-rendered rate/width pairs, including on Undo. */
+#settings:has(#sample_rate_label-alt:checked) .hz44100,
+#settings:not(:has(#sample_rate_label-alt:checked)) .hz48000,
+#settings:has(#channel_mode_label-alt:checked,#sample_format_label-alt:checked) .frame2,
+#settings:not(:has(#channel_mode_label-alt:checked,#sample_format_label-alt:checked)) .frame4,
+#settings:has(#channel_mode_label-alt:checked):has(#sample_format_label-alt:checked) .frame4,
+#settings:not(:has(#channel_mode_label-alt:checked)) .frame8,
+#settings:not(:has(#sample_format_label-alt:checked)) .frame8{display:none}
 #settings .switches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
 #settings label{font-size:.95rem;gap:8px}
 #settings .switches label:not(.choice),.choice:first-child{grid-column:1/-1}
@@ -355,3 +393,26 @@ select{display:block;font:400 .935rem/1.4rem system-ui;color:var(--ink);width:10
  .wave input{appearance:auto}.wave:before{display:none}
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_buffers_offer_native_estimates_for_every_sample_layout() {
+        let page = settings_view();
+        for (rate, frame, minutes, mib) in [
+            (44100, 2, "101.4", 512),
+            (44100, 4, "50.7", 1024),
+            (44100, 8, "25.4", 2048),
+            (48000, 2, "93.2", 557),
+            (48000, 4, "46.6", 1115),
+            (48000, 8, "23.3", 2229),
+        ] {
+            let tag = format!("<small class='hz{rate} frame{frame}'>≈ ");
+            for value in [format!("{minutes} min"), format!("{mib} MiB")] {
+                assert_eq!(page.matches(&format!("{tag}{value}</small>")).count(), 2);
+            }
+        }
+    }
+}

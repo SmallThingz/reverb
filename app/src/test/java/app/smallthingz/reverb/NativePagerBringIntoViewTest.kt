@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import smallthingz.ui.reverb.onboarding.NativePagerBringIntoViewSpec
+import smallthingz.ui.reverb.onboarding.NativePagerContentInViewOwner
+import smallthingz.ui.reverb.onboarding.nativePagerBringIntoViewDistance
 import smallthingz.ui.runtime.MonotonicFrameClock
 import smallthingz.ui.MotionDurationScale
 import smallthingz.ui.unit.Density

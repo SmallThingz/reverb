@@ -1,5 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
+import smallthingz.ui.reverb.InlineWaveformPointerBinding
+import smallthingz.ui.reverb.InlineWaveformPointerKey
+import smallthingz.ui.reverb.InlineWaveformPointerOwner
+import smallthingz.ui.reverb.inlineWaveformMinimumTouchTarget
 import org.junit.Assert.*
 import org.junit.Test
 import smallthingz.ui.geometry.Offset

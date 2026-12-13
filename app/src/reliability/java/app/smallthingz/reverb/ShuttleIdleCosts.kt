@@ -20,7 +20,7 @@ internal fun verifyShuttleIdleCosts(report: StringBuilder) {
         val task = FutureTask {
             val tail = ShuttleUnityTail(96_000, 2)
             val cursor = ShuttleUnityCursor(96_000, false).also { it.continueAt(.7) }
-            val interval = LongArray(4)
+            val interval = LongArray(ShuttlePcmNative.GRAIN_WORDS)
             fun settled() {
                 when (mode) {
                     "zero" -> check(tail.finish().isEmpty())
@@ -32,7 +32,8 @@ internal fun verifyShuttleIdleCosts(report: StringBuilder) {
                     else -> {
                         val plan = ShuttlePcmNative.grainStep(.5, .1, 1.0, rate, idle.motion.pitch,
                             idle.motion.continuous, 30_000_000, 30_000_000, true,
-                            .5, Double.NaN, Double.NaN, interval)
+                            .5, Double.NaN, Double.NaN, 96_000, false,
+                            Double.NaN, Double.NaN, Double.NaN, interval)
                         check(plan and ShuttlePcmNative.WAIT != 0 && plan and ShuttlePcmNative.PARK != 0)
                     }
                 }

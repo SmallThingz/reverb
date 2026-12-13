@@ -74,3 +74,17 @@ fn parking_never_suppresses_a_prime_or_fresh_deadline() {
         }
     }
 }
+
+#[test]
+fn nominal_phase_rounds_exact_halves_up_in_both_directions() {
+    let shift = |edge: f64, rate| {
+        let (start, end) = if rate > 0.0 { (edge, edge + 0.024) } else { (0.0, edge) };
+        grain::window([edge, start, end, edge], 0.0, 1.0, 48_000, true, 0.0, 0.1,
+            rate, 1.0, true, 0.0).2
+    };
+    let half: f64 = 0.5 / 48_000.0;
+    for rate in [-1.0, 1.0] {
+        assert_eq!(shift(half.next_down(), rate), 0);
+        assert_eq!(shift(half, rate), 3);
+    }
+}

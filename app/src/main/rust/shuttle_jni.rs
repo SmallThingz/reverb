@@ -212,17 +212,24 @@ extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_unityStep(
 unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_grainStep(
     env: Env, _this: Object, target: f64, lower: f64, upper: f64, rate: f32, pitch: f32,
     continuous: u8, age: i64, since_write: i64, primed: u8,
-    previous: f64, handoff: f64, settled: f64, reply: Object,
+    previous: f64, handoff: f64, settled: f64, hz: i32, native_rate: u8,
+    cached_start: f64, cached_end: f64, tail: f64, reply: Object,
 ) -> i32 {
     let (flags, interval) = crate::grain::plan(target, lower, upper, rate, pitch,
         continuous != 0, age, since_write, primed != 0, previous, handoff, settled);
     if flags & crate::grain::WAIT == 0 {
-        if reply.is_null() || ((**env).get_array_length)(env, reply) != 4 {
+        if hz <= 0 || reply.is_null() || ((**env).get_array_length)(env, reply) != 7 {
             throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle admission reply");
             return crate::grain::WAIT;
         }
-        let bits = interval.map(|v| v.to_bits() as i64);
-        ((**env).set_long_region)(env, reply, 0, 4, bits.as_ptr());
+        // RESET drains the old tail before rendering, but retains this source cache.
+        let tail = if flags & crate::grain::RESET != 0 { f64::NAN } else { tail };
+        let (from, to, shift) = crate::grain::window(interval, lower, upper, hz, native_rate != 0,
+            cached_start, cached_end, rate, pitch, continuous != 0, tail);
+        let [anchor, start, end, completed] = interval;
+        let mut bits = [anchor, start, end, completed, from, to, 0.0].map(|v| v.to_bits() as i64);
+        bits[6] = i64::from(shift);
+        ((**env).set_long_region)(env, reply, 0, 7, bits.as_ptr());
     }
     flags
 }

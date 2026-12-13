@@ -68,6 +68,8 @@ Custom controls use the shared click/drag adapters and `NativePagerTouchRoot` ph
 
 Released Compose renderers are retained in `app/src/reliability`, including `ReleasedMainActivityOracle`. Mixed files keep backend/state/math in production and move renderer adapters to reliability. `scripts/native-renderer-source-map.json` and `scripts/reliability.gradle` pin actual compiled outputs and reconstruct original bytes, preserving the original oracle hashes. They do not substitute a detached baseline for checking current code. Parity probes remain QA-only.
 
+For mixed files changed after the split, `scripts/native-rust-source-map.json` first pins the actual current compiler input (including moved reference helpers) and reverses only the listed UTF-8 byte spans, from left to right. Targets are the exact Git blobs at `e5a7d5d71835187b1d7019894905c8fecf7c4672:app/<historical path>`. This step precedes, and does not replace, the original two source-map checks. For a reviewed adapter change update only its current hash and inverse edits, then pin the revised map in `scripts/reliability.gradle`. Do not repin the two historical manifests. This verifies source provenance, not runtime or pixel parity.
+
 ## Retained dependencies and performance
 
 The production Views use the `native-ui` library's source-derived text/font,

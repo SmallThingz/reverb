@@ -1,15 +1,59 @@
 package app.smallthingz.reverb
 
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.zip.CRC32
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CaptureIndexTest {
+    @Test fun dirtyRetentionScratchCannotLeakIntoFailedOrRetriedCheckpoint() {
+        val root = Files.createTempDirectory("rvix-retry-").toFile()
+        try {
+            PersistentAudioChunkStore(root).use { store ->
+                val pcm = ByteArray(65540) { (it * 37).toByte() }
+                store.configure(RetentionMode.SIZE, 16L * pcm.size, 8000, 1)
+                assertEquals(pcm.size, store.append(pcm, 0, pcm.size))
+                store.configure(RetentionMode.SIZE, pcm.size - 2L, 8000, 1)
+                val scratch = store.javaClass.getDeclaredField("retentionReadBuffer")
+                    .apply { isAccessible = true }.get(store) as ByteArray
+                assertEquals(65536, scratch.size)
+                val slots = listOf(BUFFER_INDEX_A_FILE_NAME, BUFFER_INDEX_B_FILE_NAME).map { File(root, it) }
+                fun generation(file: File) = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN).getLong(8)
+                val live = slots.maxBy(::generation)
+                val prior = live.readBytes()
+                assertEquals(28 + 48, prior.size)
+                val target = slots.first { it != live }
+                val expected = prior.clone()
+                ByteBuffer.wrap(expected).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putLong(8, generation(live) + 1)
+                    val crc = CRC32().apply { update(expected, 0, expected.size - 4) }
+                    putInt(expected.size - 4, crc.value.toInt())
+                }
+
+                // Fail the move after every byte has been written and forced.
+                Files.delete(target.toPath())
+                Files.createDirectory(target.toPath())
+                scratch.fill(0x45)
+                assertThrows(IOException::class.java) { store.checkpoint() }
+                assertArrayEquals(prior, live.readBytes())
+                assertArrayEquals(expected, File(root, target.name + ".tmp").readBytes())
+                Files.delete(target.toPath())
+                scratch.fill(0x23)
+                store.checkpoint()
+                assertArrayEquals(expected, target.readBytes())
+                assertArrayEquals(expected, scratch.copyOf(expected.size))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun recoveryOrderingMatchesUnsignedGapAndOrphanHalfRingRules() {
         val random = kotlin.random.Random(9131)
         fun verify(ids: List<UInt>) {
