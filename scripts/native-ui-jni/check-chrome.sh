@@ -127,6 +127,8 @@ for (let flags = 0; flags < 32; flags++) console.log(exports.incident(1, flags, 
 for (const delay of [500n, 1000n, 16000n, 30000n]) console.log(exports.incident(2, 0, delay).toString());
 for (let flags = 0; flags < 256; flags++) console.log(exports.library_host(flags));
 for (let flags = 0; flags < 512; flags++) console.log(exports.library_binding(flags));
+for (const old of [0, 48, 57, 80, 255]) for (let holder = 0; holder < 64; holder++) for (const facts of [0, 3, 12, 16, 511])
+    console.log(exports.library_binding((old << 16) | (holder << 10) | 512 | facts));
 for (let flags = 0; flags < 512; flags++) console.log(exports.library_publication(flags));
 for (let word = 0; word < 256; word++) console.log(exports.library_undo(word));
 for (const rows of [0, 1, 5, 512, 65535]) for (const owners of [0, 1, 2, 3, 255, 256, 65535])

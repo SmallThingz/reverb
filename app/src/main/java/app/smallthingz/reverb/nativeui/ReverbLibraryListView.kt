@@ -25,7 +25,6 @@ import app.smallthingz.reverb.LibraryListSnapshot
 import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.samePlaybackRecording
 import app.smallthingz.reverb.sameRecordingActionTarget
-import app.smallthingz.reverb.PendingSave
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.formatRecordingStartTimestamp
 import app.smallthingz.reverb.formatSavedRecordingDuration
@@ -463,20 +462,18 @@ internal class ReverbLibraryListView(
         for (index in 0 until list.childCount) list.getChildViewHolder(list.getChildAt(index))?.let(block)
     }
 
-    private data class Entry(
+    // Reuse the immutable catalog item. Only adapter identity, group edges and
+    // the first-match reveal offset belong to the RecyclerView snapshot.
+    private class Entry(
         val key: String,
         val stableId: Long,
-        val header: String? = null,
-        val alwaysCompactHeader: Boolean = false,
-        val recording: RecordingEntity? = null,
-        val pendingSave: PendingSave? = null,
-        val retryFailedSaves: Boolean = false,
+        val item: LibraryListItem?, // null is the trailing spacer
         val edges: NativeGroupEdges? = null,
-        val footer: Boolean = false,
     ) {
-        // Set once while building the ID index. Position is not content for DiffUtil or copies.
         var finishedOffset = -1
-        fun isCompactHeader(position: Int) = alwaysCompactHeader || (header != null && position == 0)
+        val recording = (item as? LibraryListItem.Recording)?.recording
+        fun isCompactHeader(position: Int) = item is LibraryListItem.SaveRecoveryStatus ||
+            (item is LibraryListItem.Header && position == 0)
     }
 
     private class AdapterEntries(
@@ -507,8 +504,8 @@ internal class ReverbLibraryListView(
                 next != null && pendingStructureChanged(next) -> submitPending(next.pending)
                 next != null && snapshot !== next -> next.pending.forEachIndexed { index, item ->
                     val entry = entries.pending[index]
-                    if (item is LibraryListItem.Pending && entry.pendingSave != item.save) {
-                        entries.pending[index] = entry.copy(pendingSave = item.save)
+                    if (item is LibraryListItem.Pending && entry.item != item) {
+                        entries.pending[index] = Entry(entry.key, entry.stableId, item, entry.edges)
                         notifyItemChanged(index)
                     }
                 }
@@ -537,7 +534,7 @@ internal class ReverbLibraryListView(
             // Only the leading date header's top inset depends on whether a prefix is present.
             val firstFinished = entries.finished.firstOrNull()
             if (previous.pending.isEmpty() != pending.isEmpty() &&
-                firstFinished?.header != null && !firstFinished.alwaysCompactHeader) {
+                firstFinished?.item is LibraryListItem.Header) {
                 notifyItemChanged(pending.size)
             }
         }
@@ -558,7 +555,7 @@ internal class ReverbLibraryListView(
                 }
             }
             // Released LazyColumn always appends item { Spacer(Modifier.height(84.dp)) }.
-            finished.add(Entry("library-footer", previousByKey["library-footer"]?.stableId ?: nextStableId++, footer = true))
+            finished.add(Entry("library-footer", previousByKey["library-footer"]?.stableId ?: nextStableId++, item = null))
             val next = AdapterEntries(pending, finished)
             workObserver?.catalogDiff()
             val diff = calculateDiff(previous, next)
@@ -571,19 +568,16 @@ internal class ReverbLibraryListView(
             previousByKey: Map<String, Entry>): Entry {
             val key = libraryListItemKey(item)
             val id = previousByKey[key]?.stableId ?: nextStableId++
-            return when (item) {
-                is LibraryListItem.Header -> Entry(key, id, header = item.dateLabel)
-                is LibraryListItem.Pending -> Entry(key, id, pendingSave = item.save,
-                    edges = libraryRowEdges(
-                        first = items.getOrNull(index - 1) !is LibraryListItem.Pending,
-                        last = items.getOrNull(index + 1) !is LibraryListItem.Pending))
-                is LibraryListItem.SaveRecoveryStatus -> Entry(key, id, header = item.message, alwaysCompactHeader = true)
-                LibraryListItem.RetryFailedSaves -> Entry(key, id, retryFailedSaves = true)
-                is LibraryListItem.Recording -> Entry(key, id, recording = item.recording,
-                    edges = libraryRowEdges(
-                        first = items.getOrNull(index - 1) !is LibraryListItem.Recording,
-                        last = items.getOrNull(index + 1) !is LibraryListItem.Recording))
+            val edges = when (item) {
+                is LibraryListItem.Pending -> libraryRowEdges(
+                    first = items.getOrNull(index - 1) !is LibraryListItem.Pending,
+                    last = items.getOrNull(index + 1) !is LibraryListItem.Pending)
+                is LibraryListItem.Recording -> libraryRowEdges(
+                    first = items.getOrNull(index - 1) !is LibraryListItem.Recording,
+                    last = items.getOrNull(index + 1) !is LibraryListItem.Recording)
+                else -> null
             }
+            return Entry(key, id, item, edges)
         }
 
         private fun calculateDiff(previous: List<Entry>, next: List<Entry>) =
@@ -595,7 +589,8 @@ internal class ReverbLibraryListView(
                 override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
                     val before = previous[oldItemPosition]
                     val after = next[newItemPosition]
-                    return before == after &&
+                    return before.stableId == after.stableId && before.key == after.key &&
+                        before.edges == after.edges && before.item == after.item &&
                         before.isCompactHeader(oldItemPosition) == after.isCompactHeader(newItemPosition)
                 }
             })
@@ -616,12 +611,12 @@ internal class ReverbLibraryListView(
         }
         override fun getItemCount() = entries.size
         override fun getItemId(position: Int) = entries[position].stableId
-        override fun getItemViewType(position: Int) = when {
-            entries[position].footer -> 2
-            entries[position].header != null -> 0
-            entries[position].pendingSave != null -> 3
-            entries[position].retryFailedSaves -> 4
-            else -> 1
+        override fun getItemViewType(position: Int) = when (entries[position].item) {
+            is LibraryListItem.Header, is LibraryListItem.SaveRecoveryStatus -> 0
+            is LibraryListItem.Recording -> 1
+            null -> 2
+            is LibraryListItem.Pending -> 3
+            LibraryListItem.RetryFailedSaves -> 4
         }
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val holder = when (viewType) {
@@ -640,22 +635,25 @@ internal class ReverbLibraryListView(
             val entry = entries[position]
             var nodesChanged = true
             if (holder !is RecordingHolder) workObserver?.rowBound(entry.key)
-            if (entry.footer) {
+            val item = entry.item
+            if (item == null) {
                 holder.itemView.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT,
                     ReverbLibraryLayout.pendingRecoveryHeightPx(environment.textDensity.density))
-            } else if (entry.retryFailedSaves) {
+            } else if (item === LibraryListItem.RetryFailedSaves) {
                 (holder.itemView as ReverbLibraryTextAction).bind(environment, context.getString(R.string.library_retry)) {
                     if (rowUpdates.current?.screenActive == true) onRetryFailedSaves()
                 }
-            } else if (entry.pendingSave != null) {
+            } else if (item is LibraryListItem.Pending) {
                 (holder as PendingSaveHolder).presentation.apply {
                     setPresentationActive(rowUpdates.current?.screenActive == true)
-                    nodesChanged = bindRow(entry.pendingSave, environment, entry.edges, formattingRevision)
+                    nodesChanged = bindRow(item.save, environment, entry.edges, formattingRevision)
                 }
             } else if (holder is RecordingHolder) holder.bind(entry) else {
                 (holder.itemView as ReverbLibraryHeaderView).apply {
                     setEnvironment(environment)
-                    bind(checkNotNull(entry.header), entry.isCompactHeader(position))
+                    val label = if (item is LibraryListItem.Header) item.dateLabel
+                        else (item as LibraryListItem.SaveRecoveryStatus).message
+                    bind(label, entry.isCompactHeader(position))
                 }
             }
             if (nodesChanged) rowNodesChanged()
@@ -702,13 +700,17 @@ internal class ReverbLibraryListView(
         fun bind(entry: Entry, refresh: Boolean = false) {
             val recording = checkNotNull(entry.recording)
             val state = checkNotNull(rowUpdates.current)
-            val next = state.bindingFor(recording.id)
-            val playing = state.playingRecording?.let { samePlaybackRecording(it, recording) } == true
-            val sameFormat = refresh && boundFormattingRevision == formattingRevision
-            if (sameFormat && boundRevision == rowUpdates.bindingRevision && plan == next &&
-                model?.isPlaying == playing) return
             val previousRecording = binding?.recording
-            val previous = model.takeIf { sameFormat && previousRecording === recording }
+            val playing = state.playingRecording?.let { samePlaybackRecording(it, recording) } == true
+            val next = state.bindingFor(recording.id, plan.holder(
+                sameFormat = refresh && boundFormattingRevision == formattingRevision,
+                sameRevision = boundRevision == rowUpdates.bindingRevision,
+                samePlaying = model?.isPlaying == playing,
+                sameRecording = previousRecording === recording,
+                sameKey = binding?.key == entry.key,
+                expandedLease = expansion != null))
+            if (next.skip) return
+            val previous = if (next.reuseText) model else null
             val value = LibraryRecordingRow(
                 recordingId = recording.id,
                 title = recording.displayName,
@@ -724,13 +726,11 @@ internal class ReverbLibraryListView(
                 activationLabel = if (next.info) context.getString(R.string.recording_details_hide) else null,
             )
             workObserver?.rowBound(entry.key)
-            if (binding?.key != entry.key ||
-                (previousRecording != null && previousRecording !== recording &&
-                    !sameRecordingActionTarget(previousRecording, recording))) {
+            if (next.retire || next.verifyAsset && previousRecording != null &&
+                !sameRecordingActionTarget(previousRecording, recording)) {
                 // A reused catalog ID must not carry a held gesture into a different asset.
                 retire()
-            }
-            if (expansion != null && next.expanded && plan.info != next.info) releaseExpansion()
+            } else if (next.replaceExpansion) releaseExpansion()
             binding = entry
             plan = next
             owner = state.expandedOwner.takeIf { next.expanded }

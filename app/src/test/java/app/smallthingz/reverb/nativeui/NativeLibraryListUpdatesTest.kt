@@ -28,6 +28,31 @@ class NativeLibraryListUpdatesTest {
         active: Boolean = true,
     ) = NativeLibraryRowState(selected, selecting, blocked, owner?.id, owner, trim, active)
 
+    @Test fun holderWorkMatchesRefreshRetirementAndExpansionLifetimes() {
+        val row = "A"
+        val variants = listOf(state(), state(active = false), state(owner = Owner(row)),
+            state(owner = Owner(row), trim = row), state().copy(infoRecordingId = row),
+            state().copy(renameRecordingId = row), state().copy(infoRecordingId = "B"))
+        for (current in variants) for (previous in 0..255) for (flags in 0..63) {
+            val last = LibraryRowPlan(previous or 0x1f00) // previous work flags must not leak
+            val sameFormat = flags and 1 != 0
+            val sameRevision = flags and 2 != 0
+            val samePlaying = flags and 4 != 0
+            val sameRecording = flags and 8 != 0
+            val sameKey = flags and 16 != 0
+            val lease = flags and 32 != 0
+            val next = current.bindingFor(row)
+            val work = current.bindingFor(row, last.holder(sameFormat, sameRevision, samePlaying,
+                sameRecording, sameKey, lease))
+            val skip = sameFormat && sameRevision && samePlaying && LibraryRowPlan(previous) == next
+            assertEquals(skip, work.skip)
+            assertEquals(!skip && sameFormat && sameRecording, work.reuseText)
+            assertEquals(!skip && !sameKey, work.retire)
+            assertEquals(!skip && sameKey && !sameRecording, work.verifyAsset)
+            assertEquals(!skip && sameKey && lease && next.expanded && last.info != next.info, work.replaceExpansion)
+        }
+    }
+
     @Test fun mountedRowsProbeOnlyTheirOwnMembershipAndFullRefreshSkipsProbes() {
         class Members(val member: String) : AbstractSet<String>() {
             var reads = 0

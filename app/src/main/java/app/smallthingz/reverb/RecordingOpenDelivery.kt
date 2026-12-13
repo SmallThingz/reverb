@@ -32,51 +32,46 @@ internal class RecordingOpenResultDelivery<T : Any>(
     private val deliverFailure: ((Throwable?) -> Unit)? = null,
     private val reportUndeliveredFailureWithCause: ((Throwable?) -> Unit)? = null,
 ) {
-    private var retired = false
-    private var reportFailureAfterRetirement = true
-    private var completed = false
-    private var terminal = false
+    private enum class Event { VERIFIED, FAILED, FOREGROUND, RETIRE, SILENCE, ALLOWED }
+    private var phase = 0
     private var result: T? = null
     private var failure: Throwable? = null
 
-    fun complete(value: T?, failure: Throwable? = null) {
-        if (completed || terminal) return
-        completed = true
-        result = value
-        this.failure = failure.takeIf { value == null }
-        drain()
-    }
+    fun complete(value: T?, failure: Throwable? = null) =
+        advance(if (value == null) Event.FAILED else Event.VERIFIED, value, if (value == null) failure else null)
 
-    fun foregroundChanged() = drain()
+    fun foregroundChanged() = advance(Event.FOREGROUND)
 
-    fun retire(reportUndeliveredFailure: Boolean = true) {
-        if (retired) return
-        reportFailureAfterRetirement = reportUndeliveredFailure
-        retired = true
-        drain()
-    }
+    fun retire(reportUndeliveredFailure: Boolean = true) =
+        advance(if (reportUndeliveredFailure) Event.RETIRE else Event.SILENCE)
 
-    private fun drain() {
-        if (!completed || terminal || (!retired && !navigationAllowed())) return
-        terminal = true
-        val value = result
-        val error = failure
+    private fun advance(event: Event, value: T? = result, error: Throwable? = failure) {
+        val next = LibraryRouter.route(0x4c530008, phase or (event.ordinal shl 8))
+        phase = next and 255
+        val effect = next ushr 8
+        if (effect == 0) return
+        if (effect == 1) {
+            result = value
+            failure = error
+            if (navigationAllowed()) advance(Event.ALLOWED)
+            return
+        }
         result = null
         failure = null
         deliverTerminalResult(
             deliver = {
-                if (retired) {
-                    if (value == null && reportFailureAfterRetirement) reportFailure(error)
-                } else if (value == null) {
-                    deliverVisibleTerminalOrFallback(
+                when (effect) {
+                    2 -> deliver(checkNotNull(value))
+                    3 -> deliverVisibleTerminalOrFallback(
                         deliverVisible = {
                             if (deliverFailure != null) deliverFailure.invoke(error) else deliver(null)
                             true
                         },
                         fallback = { reportFailure(error) },
                     )
-                } else {
-                    deliver(value)
+                    4 -> reportFailure(error)
+                    5 -> Unit
+                    else -> error("Unknown recording handoff")
                 }
             },
             finish = finish,

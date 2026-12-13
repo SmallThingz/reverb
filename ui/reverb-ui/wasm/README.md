@@ -295,6 +295,12 @@ settled phase only after successful synchronous reconciliation.
 player, blocked, fresh waveform proof, active and trim requested. Output bits
 0–7: Info, rename, hidden by modal, expanded, enabled, waveform permitted,
 preview on attachment, trim requested. This is UI state, not a playback API.
+For a mounted holder, set bit 9. Bits 10–15 then report a format-preserving
+refresh, unchanged binding revision, unchanged playing state, same recording
+object, same row key and existing expansion lease. Pass the previous low
+result byte in bits 16–23. Output bits 8–12: skip, reuse formatted text,
+retire holder, verify same-key asset, replace expansion role. Failed asset
+verification retires the holder instead of replacing just its expansion.
 
 `incident(event, facts, value)` takes synthetic codes only. Event 0 uses
 kind 1–3 (shutdown, error, observation) and bits 2–7 for pending recovery,

@@ -26,8 +26,8 @@ internal data class NativeLibraryRowState<Owner : Any>(
     val waveformReadAllowed: Boolean = true,
 ) {
     /** Only visible or prefetched holders need a projection. Never send a recording ID. */
-    fun bindingFor(id: String) = LibraryRowPlan(LibraryRouter.route(0x4c530004,
-        (if (infoRecordingId != null) 1 else 0) or (if (infoRecordingId == id) 2 else 0) or
+    fun bindingFor(id: String, holder: Int = 0) = LibraryRowPlan(LibraryRouter.route(0x4c530004,
+        holder or (if (infoRecordingId != null) 1 else 0) or (if (infoRecordingId == id) 2 else 0) or
         (if (renameRecordingId != null) 4 else 0) or (if (renameRecordingId == id) 8 else 0) or
         (if (expandedRecordingId == id) 16 else 0) or (if (id in blockedIds) 32 else 0) or
         (if (waveformReadAllowed) 64 else 0) or (if (screenActive) 128 else 0) or
@@ -43,6 +43,20 @@ internal data class NativeLibraryRowState<Owner : Any>(
     val waveform get() = bits and 32 != 0
     val preview get() = bits and 64 != 0
     val trim get() = bits and 128 != 0
+
+    // Only the previous presentation byte survives. Work flags are one-shot.
+    fun holder(sameFormat: Boolean, sameRevision: Boolean, samePlaying: Boolean,
+               sameRecording: Boolean, sameKey: Boolean, expandedLease: Boolean): Int =
+        ((bits and 255) shl 16) or 512 or (if (sameFormat) 1024 else 0) or
+            (if (sameRevision) 2048 else 0) or (if (samePlaying) 4096 else 0) or
+            (if (sameRecording) 8192 else 0) or (if (sameKey) 16384 else 0) or
+            (if (expandedLease) 32768 else 0)
+
+    val skip get() = bits and 256 != 0
+    val reuseText get() = bits and 512 != 0
+    val retire get() = bits and 1024 != 0
+    val verifyAsset get() = bits and 2048 != 0
+    val replaceExpansion get() = bits and 4096 != 0
 }
 
 /** One synchronous adapter pass. Decode Rust's work mask only for mounted

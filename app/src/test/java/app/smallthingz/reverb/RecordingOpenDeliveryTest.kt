@@ -223,4 +223,49 @@ class RecordingOpenDeliveryTest {
         delivery.complete("duplicate")
         assertEquals(listOf("deliver", "finish"), events)
     }
+
+    @Test fun revocationInsideForegroundReadConsumesOnlyOnce() {
+        for (success in listOf(true, false)) for (report in listOf(true, false)) {
+            val failure = SecurityException("denied")
+            val events = mutableListOf<String>()
+            lateinit var request: RecordingOpenResultDelivery<String>
+            request = RecordingOpenResultDelivery(
+                navigationAllowed = { request.retire(report); true },
+                deliver = { error("late foreground cannot launch") },
+                reportUndeliveredFailure = { error("lost failure cause") },
+                reportUndeliveredFailureWithCause = { assertSame(failure, it); events += "report" },
+                finish = { events += "finish" },
+            )
+            request.complete(if (success) "verified" else null, failure)
+            request.foregroundChanged()
+            request.complete("duplicate")
+            assertEquals(if (!success && report) listOf("report", "finish") else listOf("finish"), events)
+        }
+    }
+
+    @Test fun firstRetirementDecidesFeedbackEvenBeforeVerification() {
+        val request = Host()
+        request.delivery.retire(false)
+        request.delivery.retire(true)
+        request.delivery.complete(null, SecurityException("late"))
+        request.focus()
+        assertEquals(listOf("finish"), request.events)
+    }
+
+    @Test fun failedForegroundReadKeepsOriginalPayloadForNextFocus() {
+        val fatal = AssertionError("navigation probe")
+        var attempts = 0
+        val events = mutableListOf<String>()
+        val request = RecordingOpenResultDelivery<String>(
+            navigationAllowed = { if (++attempts == 1) throw fatal else true },
+            deliver = { events += checkNotNull(it) },
+            reportUndeliveredFailure = { error("unexpected") },
+            finish = { events += "finish" },
+        )
+        assertSame(fatal, assertThrows(AssertionError::class.java) { request.complete("verified") })
+        request.complete("duplicate")
+        assertEquals(1, attempts)
+        request.foregroundChanged()
+        assertEquals(listOf("verified", "finish"), events)
+    }
 }

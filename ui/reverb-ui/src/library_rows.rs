@@ -85,14 +85,37 @@ pub fn binding(facts: i32) -> i32 {
     let enabled = facts & 32 == 0 && !rename && !hidden;
     let waveform = !player || facts & 64 != 0;
     let preview = expanded && facts & 128 != 0;
-    i32::from(info)
+    let next = i32::from(info)
         | (i32::from(rename) << 1)
         | (i32::from(hidden) << 2)
         | (i32::from(expanded) << 3)
         | (i32::from(enabled) << 4)
         | (i32::from(waveform) << 5)
         | (i32::from(preview) << 6)
-        | ((facts & 256) >> 1)
+        | ((facts & 256) >> 1);
+    if facts & 512 == 0 {
+        return next;
+    }
+
+    // Fold holder lifetime into the existing bound-row decision, never into a
+    // catalog scan. Old work flags must not become part of presentation equality.
+    let previous = (facts >> 16) & 255;
+    let same_format = facts & 1024 != 0;
+    let same_revision = facts & 2048 != 0;
+    let same_playing = facts & 4096 != 0;
+    if same_format && same_revision && same_playing && previous == next {
+        return next | 256;
+    }
+    let same_recording = facts & 8192 != 0;
+    let same_key = facts & 16384 != 0;
+    let has_lease = facts & 32768 != 0;
+    // Collapse keeps its exit animation. Only an expanded switch between Info
+    // and Player replaces the lease. A key change retires the entire holder.
+    let replace = same_key && has_lease && expanded && (previous ^ next) & 1 != 0;
+    next | (i32::from(same_format && same_recording) << 9)
+        | (i32::from(!same_key) << 10)
+        | (i32::from(same_key && !same_recording) << 11)
+        | (i32::from(replace) << 12)
 }
 
 /// Catalog lookups are ephemeral. Avoid an index for a bounded number of
@@ -142,6 +165,31 @@ pub fn undo(word: i32) -> i32 {
         (4, BACKGROUND) if exact => IDLE,                    // receipt settled
         (5, OPEN) | (6, FOREGROUND) => IDLE,                 // empty / finished
         _ => -1,
+    }
+}
+
+/// Notification open and Library share use the same one-shot handoff. The
+/// low byte is a per-request token, the next byte an input Event or output
+/// effect. A foreground check can reenter: only a still-held request may open.
+pub fn open_delivery(word: i32) -> i32 {
+    const NEW: i32 = 0;
+    const READY: i32 = 1;
+    const FAILED: i32 = 2;
+    const RETIRED: i32 = 3;
+    const SILENT: i32 = 4;
+    const DONE: i32 = 5;
+    let phase = word & 255;
+    match (word >> 8, phase) {
+        (0, NEW) => READY | 0x100,   // retain payload, check foreground
+        (1, NEW) => FAILED | 0x100,  // retain original failure, check foreground
+        (2, READY | FAILED) => phase | 0x100,
+        (3, NEW) => RETIRED,
+        (4, NEW) => SILENT,
+        (1, RETIRED) | (3, FAILED) => DONE | 0x400, // report without navigating
+        (0, RETIRED | SILENT) | (1, SILENT) | (3, READY) | (4, READY | FAILED) => DONE | 0x500,
+        (5, READY) => DONE | 0x200,  // launch verified Intent
+        (5, FAILED) => DONE | 0x300, // visible failure with passive fallback
+        _ => phase,                  // duplicate completion, late grant, repeated retirement
     }
 }
 
@@ -202,6 +250,17 @@ mod tests {
         assert_eq!(binding(16 | 128 | 256), 8 | 16 | 64 | 128);
         assert_eq!(binding(16 | 32 | 64), 8 | 32);
         assert_eq!(binding(128 | 256), 16 | 32 | 128);
+    }
+
+    #[test]
+    fn holder_replaces_modal_role_but_keeps_exiting_animation() {
+        let player = binding(16);
+        let held = (player << 16) | 512 | 8192 | 16384 | 32768;
+        assert_eq!(binding(held | 3), binding(3) | 4096);
+        assert_eq!(binding(held), binding(0));
+        assert_eq!(binding((held & !16384) | 3), binding(3) | 1024);
+        assert_eq!(binding((held & !8192) | 3), binding(3) | 2048 | 4096);
+        assert_eq!(binding(held | 16 | 1024 | 2048 | 4096), player | 256);
     }
 
     #[test]
