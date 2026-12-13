@@ -133,6 +133,49 @@ pub fn lookup(counts: i32) -> i32 {
     }
 }
 
+/// Retained Library catalog lifecycle. UI-thread generation checks, owner
+/// cancellation and the actual frame/IO effects stay on Android. Catalog-only
+/// refreshes never mint waveform proof or resolve a deferred playback restore.
+pub fn catalog(word: i32) -> i32 {
+    // Keep the three publication facts in their existing wire positions.
+    const LOADED: i32 = 1;
+    const SPINNER: i32 = 2;
+    const FAILED: i32 = 4;
+    const READY: i32 = 8;
+    const DEFERRED: i32 = 16;
+    const RESTORE: i32 = 32;
+    const SETTLED: i32 = 64;
+    const WAVEFORM: i32 = 256;
+    const PUBLISH: i32 = 512;
+    const PREFIX: i32 = 1024;
+    const YES: i32 = 2048;
+    let old = word & 511;
+    let event = word >> 9;
+    let opening = event & 16 != 0;
+    let automatic = event & 32 != 0;
+    let next = match event & 15 {
+        0 => old & !(RESTORE | WAVEFORM), // deactivating
+        1 => old & !(RESTORE | WAVEFORM | SETTLED), // fresh opening
+        2 => old & !LOADED, // parent metadata changed
+        3 => old & !(LOADED | FAILED | READY | DEFERRED), // hidden, spinner retires separately
+        4 => old | RESTORE | PUBLISH, // local catalog read finished
+        5 => (old & !DEFERRED) | READY | if old & DEFERRED != 0 { YES } else { 0 },
+        6 | 7 if old & READY != 0 => old | YES, // submit to the existing generation owner
+        7 => old | SPINNER | DEFERRED, // first-frame delay, coalesce pulls
+        8 => old | SPINNER,
+        9 => old & !SPINNER,
+        10 => old & !FAILED, // admitted scan
+        11 => old | SETTLED | LOADED | WAVEFORM | if opening || automatic { PUBLISH } else { 0 },
+        12 => (old & !LOADED) | SETTLED | FAILED | if opening { PUBLISH } else { 0 },
+        13 => (old & !FAILED) | LOADED, // independent catalog result
+        14 => (old & !LOADED) | FAILED,
+        _ => old,
+    };
+    let changed = old ^ next;
+    next | if changed & (LOADED | SPINNER | FAILED) != 0 { PUBLISH } else { 0 }
+        | if changed & FAILED != 0 { PREFIX } else { 0 }
+}
+
 /// A visible catalog is not "ready" until the jobs have also loaded.
 /// A process prompt blocks the trash button but must not block waveform
 /// proof or make an unopened player visible.
@@ -196,6 +239,32 @@ pub fn open_delivery(word: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_defers_one_spinner_until_frame_then_retains_proof_until_hide() {
+        let step = |state, event| catalog((state & 511) | (event << 9));
+        let pull = step(0, 7);
+        assert_eq!(pull, 2 | 16 | 512);
+        assert_eq!(step(pull, 6), 2 | 16);
+        let first = step(pull, 5);
+        assert_eq!(first, 2 | 8 | 2048);
+        assert_eq!(step(first, 5), 2 | 8);
+        assert_eq!(step(first, 6), 2 | 8 | 2048);
+        let scanned = step(first, 11);
+        assert_eq!(scanned, 1 | 2 | 8 | 64 | 256 | 512);
+        assert_eq!(step(scanned, 11), scanned & 511);
+        assert_eq!(step(scanned, 11 | 32), scanned);
+        let error = step(scanned, 12);
+        assert_eq!(error, 2 | 4 | 8 | 64 | 256 | 512 | 1024);
+        assert_eq!(step(error, 12 | 32), error & 511);
+        assert_eq!(step(error, 12 | 16), (error & 511) | 512);
+        let hidden = step(step(error, 0), 3);
+        assert_eq!(hidden, 2 | 64 | 512 | 1024);
+        let reopened = step(step(hidden, 9), 1);
+        assert_eq!(reopened, 0);
+        assert_eq!(step(reopened, 13), 1 | 512);
+        assert_eq!(step(reopened, 4), 32 | 512);
+    }
 
     #[test]
     fn only_a_matching_owner_can_end_a_window() {

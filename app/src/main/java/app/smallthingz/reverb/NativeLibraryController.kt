@@ -91,10 +91,12 @@ internal class NativeLibraryController(
     private val delivery = Runnable { deliveryPosted = false; if (!closed) deliver() }
     private var visibleDirty = true
     private var recordings by observed(librarySnapshotWithoutWaveformTrust(initial.initialRecordings), ::visibleChanged)
-    private var isRefreshing by observed(false)
-    private var hasLoaded by observed(false)
-    private var loadFailed by observed(false, ::pendingSaveSectionChanged)
-    private val refreshGeneration = LibraryRefreshGeneration { isRefreshing = it }
+    // Rust owns catalog publication and first-entry deferral. The real queue,
+    // refresh generation, spinner retirement and storage proof stay ordered here.
+    private var catalog = 0
+    private val hasLoaded get() = catalog and 1 != 0
+    private val loadFailed get() = catalog and 4 != 0
+    private val refreshGeneration = LibraryRefreshGeneration { stepCatalog(if (it) 8 else 9) }
     private var selectionSnapshot: RecordingIdSnapshot? = null
     private val selectedIds = ObservedRecordingMap { selectionSnapshot = null; invalidate() }
     private val pendingDeletions = ObservedRecordingMap(::visibleChanged)
@@ -109,12 +111,9 @@ internal class NativeLibraryController(
     private var infoRecording by observed<RecordingEntity?>(null)
     private var expandedRecordingOwner by observed<InlinePlaybackRowOwner?>(null)
     private var openingPlayback = playbackState.value.takeIf { initial.active && it.playing }
-    private var playbackRestoreReady = false
-    private var playbackRestoreRefreshFinished = false
     private var playbackRestoreCatalog: List<RecordingEntity>? = null
     private var playbackRestoreReveal: RecordingEntity? = null
     private var automaticPlaybackOwner: InlinePlaybackRowOwner? = null
-    private var waveformCatalogReady = false
     private var playingRecording = playbackState.value.let { state -> state.recording.takeIf { state.playing } }
     private var trimRequestRecordingId by observed<String?>(null)
     private var undoNotice by observed<NativeLibraryUndoNotice?>(null)
@@ -124,8 +123,6 @@ internal class NativeLibraryController(
     private val shareGeneration = intArrayOf(0)
     private val shareDelivery = arrayOfNulls<RecordingOpenResultDelivery<Intent>>(1)
     private val refreshQueue = LibraryRefreshQueue(scope) { input.active }
-    private val firstRefreshReady = booleanArrayOf(false)
-    private val deferredRefreshSpinner = booleanArrayOf(false)
     private var contextMenuRecordingId by observed<String?>(null)
     private var activeMutationRecordingIds = emptySet<String>()
     private var activeEffect: Job? = null
@@ -246,11 +243,9 @@ internal class NativeLibraryController(
             openingPlayback = playback.takeIf { it.playing }
             playingRecording = playback.recording.takeIf { playback.playing }
             playbackRestoreCatalog = null
-            playbackRestoreRefreshFinished = false
         }
         if (previous.active != next.active) {
-            playbackRestoreReady = false
-            waveformCatalogReady = false
+            stepCatalog(if (next.active) 1 else 0)
             var failure = if (!next.active) closePreservingPrimaryFailure(null) { finishPlaybackRequest(null) } else null
             // Source active-keyed DisposableEffect is disposed before its successor effects.
             // Finish old accepted handoffs even if a callback closes the new UI lifetime.
@@ -287,7 +282,7 @@ internal class NativeLibraryController(
             if (safeInitialRecordings.isNotEmpty() || recordings.isEmpty()) {
                 recordings = safeInitialRecordings
             }
-            hasLoaded = false
+            stepCatalog(2)
             reconcileCatalog(previous, recordings)
             if (input.active) refresh(showSpinner = false)
         }
@@ -301,10 +296,7 @@ internal class NativeLibraryController(
             // A hidden retained Library no longer has current storage proof. Preserve cheap
             // catalog metadata, but revoke waveform-cache trust before the next visible session.
             recordings = librarySnapshotWithoutWaveformTrust(recordings)
-            hasLoaded = false
-            loadFailed = false
-            firstRefreshReady[0] = false
-            deferredRefreshSpinner[0] = false
+            stepCatalog(3)
             refreshQueue.dropPending()
             // The Library stays composed behind the home screen. Invalidate any storage refresh
             // launched by the previous visible session so it cannot mutate retained UI state
@@ -333,18 +325,14 @@ internal class NativeLibraryController(
             }
         }
 
-        playbackRestoreReady = true
-        invalidate()
+        stepCatalog(4)
 
         // Guarantee a first frame from the local DB before any SAF/filesystem work.
         // Parent snapshots and pull-to-refresh requests wait here too, so they cannot start
         // an eager scan followed by a duplicate first-entry scan.
         frames.withFrameNanos { }
         delay(250L)
-        firstRefreshReady[0] = true
-        val showSpinner = deferredRefreshSpinner[0]
-        deferredRefreshSpinner[0] = false
-        refresh(showSpinner = showSpinner)
+        refresh(showSpinner = admitFirstRefresh())
     
         }
     }
@@ -410,7 +398,7 @@ internal class NativeLibraryController(
         // Reconcile the previous visible owners before installing a newly discovered requested row.
         deliverPlaybackRequest()
         if (closed) return
-        if (playbackRestoreReady) restorePlayingRecordingOnOpen(visible)
+        if (catalog and 32 != 0) restorePlayingRecordingOnOpen(visible)
         if (dateHeadersDirty) {
             dateHeadersDirty = false
             finishedListItems = buildLibraryListItems(context, visible)
@@ -440,11 +428,10 @@ internal class NativeLibraryController(
             expandedEffect = scope.launch { callback(expandedId != null) }
         }
         val plan = LibraryRouter.route(0x4c530006,
-            (if (hasLoaded) 1 else 0) or (if (saveJobsReadiness.loaded) 2 else 0) or
-            (if (loadFailed) 4 else 0) or (if (saveJobsReadiness.recoveryFailure != null) 8 else 0) or
+            (catalog and 261) or (if (saveJobsReadiness.loaded) 2 else 0) or
+            (if (saveJobsReadiness.recoveryFailure != null) 8 else 0) or
             deletionState.trashFacts(checkingDeletionConsent, awaitingDeletionPrompt) or
-            (if (automaticPlaybackOwner != null && expandedRecordingOwner === automaticPlaybackOwner) 128 else 0) or
-            (if (waveformCatalogReady) 256 else 0))
+            (if (automaticPlaybackOwner != null && expandedRecordingOwner === automaticPlaybackOwner) 128 else 0))
         publish(NativeLibraryPresentation(
             list = LibraryNativeListState(lastListItems, selection, selected,
                 activeMutationRecordingIds, localTrimBusyIds, expandedRecordingOwner,
@@ -453,7 +440,7 @@ internal class NativeLibraryController(
             recordings = visible,
             hasLoaded = plan and 1 != 0,
             loadFailed = plan and 2 != 0,
-            isRefreshing = isRefreshing,
+            isRefreshing = catalog and 2 != 0,
             selectedCount = selection.size,
             selectionHasBusyMutation = if (selection.size < activeMutationRecordingIds.size)
                 selection.any { it in activeMutationRecordingIds } else activeMutationRecordingIds.any { it in selection },
@@ -633,7 +620,7 @@ internal class NativeLibraryController(
             (if (expandedRecordingOwner != null) 32 else 0) or (if (renameRecording != null) 64 else 0) or
             (if (infoRecording != null) 128 else 0) or (if (contextMenuRecordingId != null) 256 else 0) or
             (if (selectedIds.isNotEmpty()) 512 else 0) or (if (trimRequestRecordingId != null) 1024 else 0) or
-            (if (playbackRestoreCatalog === visible) 2048 else 0) or (if (playbackRestoreRefreshFinished) 4096 else 0))
+            (if (playbackRestoreCatalog === visible) 2048 else 0) or (if (catalog and 64 != 0) 4096 else 0))
         when (plan) {
             0 -> return
             1 -> return cancelPlaybackRestore()
@@ -726,10 +713,22 @@ internal class NativeLibraryController(
         trimRequestRecordingId = retained(trimRequestRecordingId)?.takeIf { it == expanded }
     }
 
-    private fun pendingSaveSectionChanged() {
-        pendingItemsDirty = true
-        invalidate()
+    private fun stepCatalog(event: Int): Boolean {
+        val plan = LibraryRouter.route(0x4c530009, (event shl 9) or catalog)
+        catalog = plan and 511
+        if (plan and 1024 != 0) pendingItemsDirty = true
+        if (plan and 512 != 0) invalidate()
+        return plan and 2048 != 0
     }
+
+    private fun admitFirstRefresh() = stepCatalog(5)
+
+    private fun finishScan(success: Boolean) {
+        stepCatalog((if (success) 11 else 12) or (if (openingPlayback != null) 16 else 0) or
+            (if (automaticPlaybackOwner != null) 32 else 0))
+    }
+
+    private fun catalogResult(success: Boolean) { stepCatalog(if (success) 13 else 14) }
 
     fun retryFailedSaves() {
         performLibraryFailedSaveRetry(!closed && navigationAllowed(), DurableSaveJobs.state.value,
@@ -789,17 +788,13 @@ internal class NativeLibraryController(
         if (retryDurableSavesForLibraryRefresh(DurableSaveJobs.readiness.value, DurableSaveJobs.state.value, userInitiated)) {
             DurableSaveJobs.retryRecovery()
         }
-        if (!firstRefreshReady[0]) {
-            if (showSpinner) isRefreshing = true
-            deferredRefreshSpinner[0] = deferredRefreshSpinner[0] || showSpinner
-            return
-        }
+        if (!stepCatalog(if (showSpinner) 7 else 6)) return
         val generation = refreshGeneration.request(showSpinner)
         // A recreated host may scan during a process-owned prompt. Only a scan admitted
         // after settlement can verify that notification. The completion collector requests it.
         val playbackProofGeneration = playbackRoute.proofGeneration
         val playbackRequestToken = playbackRoute.request?.takeUnless(RecordingDeletionConsent::holdsPlayback)?.token
-        loadFailed = false
+        if (loadFailed) stepCatalog(10)
         refreshQueue.request {
             if (!refreshGeneration.isCurrent(generation)) return@request
             try {
@@ -812,10 +807,7 @@ internal class NativeLibraryController(
                 if (!refreshGeneration.isCurrent(generation)) return@request
                 val previous = recordings
                 recordings = stored
-                playbackRestoreRefreshFinished = true
-                waveformCatalogReady = true
-                if (openingPlayback != null || automaticPlaybackOwner != null) invalidate()
-                hasLoaded = true
+                finishScan(true)
                 val storedById = LibraryTargets(stored, selectedIds.keys, pendingDeletions.keys)
                 reconcileCatalog(previous, stored, storedById)
                 if (deletionState.committedInBackground) {
@@ -863,10 +855,7 @@ internal class NativeLibraryController(
                 throw cancelled
             } catch (error: Exception) {
                 if (refreshGeneration.isCurrent(generation)) {
-                    playbackRestoreRefreshFinished = true
-                    if (openingPlayback != null) invalidate()
-                    hasLoaded = false
-                    loadFailed = true
+                    finishScan(false)
                     showPassiveNotice(
                         actionableErrorMessage(context, resources.getString(R.string.recordings_refresh_failed), error),
                         FeedbackTone.ERROR,
@@ -949,8 +938,7 @@ internal class NativeLibraryController(
                     refreshed
                 }
                 if (deletePhaseFailed) {
-                    hasLoaded = true
-                    loadFailed = false
+                    catalogResult(true)
                 } else if (!hasLoaded) {
                     refresh(showSpinner = false)
                 }
@@ -970,8 +958,7 @@ internal class NativeLibraryController(
                 val refreshFailure = actionableErrorMessage(context,
                     resources.getString(R.string.delete_error_catalog), error)
                 failureMessage = if (deletePhaseFailed) "$failureMessage\n$refreshFailure" else refreshFailure
-                hasLoaded = false
-                loadFailed = true
+                catalogResult(false)
             }
         }
         if (deletionBatchFailed(pending.size, deleted + awaitingConsent, failed)) {

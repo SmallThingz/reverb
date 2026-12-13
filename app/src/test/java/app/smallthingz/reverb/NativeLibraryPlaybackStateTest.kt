@@ -40,6 +40,45 @@ class NativeLibraryPlaybackStateTest {
     private val a = recording("a")
     private val b = recording("b")
 
+    @Test fun delayedPullSurvivesSilentRequestsButNotRetirementOrAStaleScan() {
+        val scans = mutableListOf<CompletableDeferred<List<RecordingEntity>>>()
+        Fixture(listOf(a), refreshRecordings = {
+            CompletableDeferred<List<RecordingEntity>>().also { scans.add(it) }.await()
+        }).use { f ->
+            f.open()
+            f.controller.refresh()
+            f.controller.refresh(showSpinner = false)
+            f.settle()
+            assertTrue(scans.isEmpty())
+            assertTrue(f.latest.isRefreshing)
+            f.hide()
+            assertFalse(f.latest.isRefreshing)
+            f.open()
+            assertFalse(f.admitFirstRefresh())
+            f.controller.refresh()
+            f.settle()
+            assertEquals(1, scans.size)
+            f.hide()
+            f.open()
+            f.controller.refresh()
+            f.controller.refresh(showSpinner = false)
+            f.settle()
+            assertTrue(f.admitFirstRefresh())
+            f.controller.refresh()
+            f.settle()
+            assertEquals(1, scans.size)
+            scans.first().complete(listOf(b))
+            f.settle()
+            assertEquals(2, scans.size)
+            assertEquals(listOf(a), f.latest.recordings)
+            assertTrue(f.latest.isRefreshing)
+            scans.last().complete(listOf(a, b))
+            f.settle()
+            assertEquals(listOf(a, b), f.latest.recordings)
+            assertFalse(f.latest.isRefreshing)
+        }
+    }
+
     @Test fun verifiedNotificationExpandsNewRowOnceAndRejectsReusedIdentity() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         try {
@@ -52,9 +91,7 @@ class NativeLibraryPlaybackStateTest {
                 assertEquals(listOf(a), f.latest.recordings)
                 assertTrue(f.controller.navigationAllowed())
                 // The fixture holds the first frame. Admit the real refresh queue without the startup delay.
-                val ready = NativeLibraryController::class.java.getDeclaredField("firstRefreshReady")
-                    .apply { isAccessible = true }.get(f.controller) as BooleanArray
-                ready[0] = true
+                f.admitFirstRefresh()
                 val completed = mutableListOf<RecordingEntity?>()
                 var starts = 0
                 fun request(token: String, rows: List<RecordingEntity>) {
@@ -833,9 +870,7 @@ class NativeLibraryPlaybackStateTest {
             library.open()
             assertTrue(library.controller.navigationAllowed())
             // Keep the startup frame parked, as in the new-row test. Subsequent requests use the real refresh queue.
-            val ready = NativeLibraryController::class.java.getDeclaredField("firstRefreshReady")
-                .apply { isAccessible = true }.get(library.controller) as BooleanArray
-            ready[0] = true
+            library.admitFirstRefresh()
         }
 
         fun setWindowFocus(value: Boolean) {
@@ -923,6 +958,9 @@ class NativeLibraryPlaybackStateTest {
             assertEquals("Fixture rows must survive real catalog decoding", rows.toSet(), dao.listAll().toSet())
         }
 
+        fun admitFirstRefresh(): Boolean = NativeLibraryController::class.java.getDeclaredMethod("admitFirstRefresh")
+            .apply { isAccessible = true }.invoke(controller) as Boolean
+
         fun publishRefreshResult(rows: List<RecordingEntity>?) {
             // Seed only the completed scanner result while its first frame remains parked. The
             // real queued deliver() still reconciles visible rows, validates opening transport,
@@ -930,14 +968,8 @@ class NativeLibraryPlaybackStateTest {
             val type = NativeLibraryController::class.java
             if (rows != null) type.getDeclaredMethod("setRecordings", List::class.java)
                 .apply { isAccessible = true }.invoke(controller, rows)
-            type.getDeclaredMethod("setHasLoaded", java.lang.Boolean.TYPE)
+            type.getDeclaredMethod("finishScan", java.lang.Boolean.TYPE)
                 .apply { isAccessible = true }.invoke(controller, rows != null)
-            type.getDeclaredMethod("setLoadFailed", java.lang.Boolean.TYPE)
-                .apply { isAccessible = true }.invoke(controller, rows == null)
-            type.getDeclaredField("waveformCatalogReady")
-                .apply { isAccessible = true }.setBoolean(controller, rows != null)
-            type.getDeclaredField("playbackRestoreRefreshFinished")
-                .apply { isAccessible = true }.setBoolean(controller, true)
             controller.dateFormattingChanged()
             settle()
         }

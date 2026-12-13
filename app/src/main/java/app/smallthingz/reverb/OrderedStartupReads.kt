@@ -23,19 +23,22 @@ internal fun <I, O> forEachOrderedStartupRead(
         Thread(task, "ReverbHistoryRead").apply { isDaemon = true }
     }
     try {
+        // The owner joins every submitted reader and consumes the batch before reuse.
+        val results = arrayOfNulls<Any?>(batchSize)
+        val pending = ArrayList<Future<*>>(parallelism - 1)
+        val next = AtomicInteger()
         var start = 0
         while (start < inputs.size) {
-            val end = start + minOf(batchSize, inputs.size - start)
-            val results = arrayOfNulls<Any?>(end - start)
+            val count = minOf(batchSize, inputs.size - start)
             val batchStart = start
-            val next = AtomicInteger(parallelism)
+            next.set(parallelism)
             fun readPartition(partition: Int) {
-                if (partition < results.size) results[partition] = read(inputs[batchStart + partition], partition)
+                if (partition < count) results[partition] = read(inputs[batchStart + partition], partition)
                 // Small shared groups let fast cores help slower cores without one task per file.
                 while (true) {
                     val first = next.getAndAdd(8)
-                    if (first >= results.size) break
-                    for (index in first until minOf(first + 8, results.size)) {
+                    if (first >= count) break
+                    for (index in first until minOf(first + 8, count)) {
                         results[index] = read(inputs[batchStart + index], partition)
                     }
                 }
@@ -45,7 +48,6 @@ internal fun <I, O> forEachOrderedStartupRead(
                 val primary = failure
                 if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
             }
-            val pending = ArrayList<Future<*>>(parallelism - 1)
             try {
                 for (partition in 1 until parallelism) pending += executor.submit { readPartition(partition) }
                 readPartition(0)
@@ -70,11 +72,13 @@ internal fun <I, O> forEachOrderedStartupRead(
             }
             if (interrupted) Thread.currentThread().interrupt()
             failure?.let { throw it }
-            for (result in results) {
+            pending.clear()
+            for (i in 0 until count) {
                 @Suppress("UNCHECKED_CAST")
-                consume(result as O)
+                consume(results[i] as O)
+                results[i] = null
             }
-            start = end
+            start += count
         }
     } finally {
         // Every submitted read has reached terminal before the consumer or an error can escape.

@@ -2070,7 +2070,8 @@ internal class PersistentAudioChunkStore internal constructor(
                 StoragePathState.PRESENT -> if (!observation.isRegularFile) return null
             }
         }
-        val id = file.name.toUIntOrNull()?.takeIf { file.name == it.toString() }
+        val name = file.name
+        val id = name.toUIntOrNull()?.takeIf { name == it.toString() }
         return StartupChunkRead(file, id, if (id == null) null else
             readChunkHeaderSnapshot(file, allowCached = true, observedStat = native, bytes = bytes))
     }

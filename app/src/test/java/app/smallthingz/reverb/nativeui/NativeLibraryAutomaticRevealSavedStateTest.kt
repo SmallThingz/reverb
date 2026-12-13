@@ -169,7 +169,7 @@ class NativeLibraryAutomaticRevealSavedStateTest {
             type.getDeclaredField("openingPlayback").apply { isAccessible = true }.set(screen.owner, null)
             type.getDeclaredField("playingRecording").apply { isAccessible = true }
                 .set(screen.owner, playback.recording.takeIf { playback.playing })
-            type.getDeclaredMethod("setHasLoaded", java.lang.Boolean.TYPE).apply { isAccessible = true }
+            type.getDeclaredMethod("catalogResult", java.lang.Boolean.TYPE).apply { isAccessible = true }
                 .invoke(screen.owner, true)
             type.getDeclaredField("saveJobsReadiness").apply { isAccessible = true }
                 .set(screen.owner, DurableSaveJobs.Readiness(loaded = true))

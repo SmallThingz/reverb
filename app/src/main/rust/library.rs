@@ -71,6 +71,9 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x4c53_0006 {
         return reverb_ui::library_rows::publication(flags);
     }
+    if gesture == 0x4c53_0009 {
+        return reverb_ui::library_rows::catalog(flags);
+    }
     if gesture == 0x4c53_0008 {
         return reverb_ui::library_rows::open_delivery(flags);
     }
