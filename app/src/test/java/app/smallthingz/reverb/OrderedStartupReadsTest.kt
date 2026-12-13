@@ -16,7 +16,8 @@ class OrderedStartupReadsTest {
         val peak = AtomicInteger()
         val readThreads = Collections.synchronizedSet(mutableSetOf<Thread>())
         val observed = ArrayList<Int>()
-        forEachOrderedStartupRead(Array(1027) { it }, 4, batchSize = 64, read = { value ->
+        forEachOrderedStartupRead(Array(1027) { it }, 4, batchSize = 64, read = { value, lane ->
+            if (value % 64 < 4) assertEquals(value % 64, lane)
             val count = active.incrementAndGet()
             peak.accumulateAndGet(count, ::maxOf)
             try {
@@ -39,7 +40,7 @@ class OrderedStartupReadsTest {
         val begun = CountDownLatch(4)
         var consumed = 0
         val error = assertThrows(IOException::class.java) {
-            forEachOrderedStartupRead(Array(8) { it }, 4, batchSize = 4, read = { value ->
+            forEachOrderedStartupRead(Array(8) { it }, 4, batchSize = 4, read = { value, _ ->
                 begun.countDown()
                 check(begun.await(10, TimeUnit.SECONDS))
                 try {
@@ -62,7 +63,7 @@ class OrderedStartupReadsTest {
         val reads = AtomicInteger()
         val owner = Thread {
             try {
-                forEachOrderedStartupRead(Array(4) { it }, 2, batchSize = 4, read = { value ->
+                forEachOrderedStartupRead(Array(4) { it }, 2, batchSize = 4, read = { value, _ ->
                     if (value == 1) {
                         blockedReader.countDown()
                         check(release.await(10, TimeUnit.SECONDS))
@@ -94,7 +95,7 @@ class OrderedStartupReadsTest {
         val original = IOException("recovery failure")
         val error = assertThrows(IOException::class.java) {
             forEachOrderedStartupRead(Array(32) { it }, 4, batchSize = 8,
-                read = { reads.incrementAndGet(); it }) { throw original }
+                read = { value, _ -> reads.incrementAndGet(); value }) { throw original }
         }
         assertSame(original, error)
         assertEquals(8, reads.get())
@@ -103,9 +104,10 @@ class OrderedStartupReadsTest {
     @Test fun serialAndNullableReadsPreserveExactResults() {
         val owner = Thread.currentThread()
         val observed = ArrayList<Int?>()
-        forEachOrderedStartupRead(Array(9) { it }, 1, read = {
+        forEachOrderedStartupRead(Array(9) { it }, 1, read = { value, lane ->
             assertSame(owner, Thread.currentThread())
-            if (it % 2 == 0) null else it
+            assertEquals(0, lane)
+            if (value % 2 == 0) null else value
         }, consume = observed::add)
         assertEquals(List(9) { if (it % 2 == 0) null else it }, observed)
     }

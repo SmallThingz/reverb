@@ -7,6 +7,7 @@ pub(crate) type Env = *mut *const Table;
 
 #[repr(C)]
 pub(crate) union Value {
+    pub object: Object,
     pub long: i64,
     pub int: i32,
 }
@@ -15,22 +16,33 @@ pub(crate) union Value {
 pub(crate) struct Table {
     _slots_0_to_5: [*const c_void; 6],
     pub find_class: unsafe extern "system" fn(Env, *const c_char) -> Object,
-    _slots_7_to_13: [*const c_void; 7],
+    _slots_7_to_12: [*const c_void; 6],
+    pub throw: unsafe extern "system" fn(Env, Object) -> i32,
     pub throw_new: unsafe extern "system" fn(Env, Object, *const c_char) -> i32,
-    _slots_15_to_23: [*const c_void; 9],
+    pub exception_occurred: unsafe extern "system" fn(Env) -> Object,
+    _slot_16: *const c_void,
+    pub exception_clear: unsafe extern "system" fn(Env),
+    _slots_18_to_23: [*const c_void; 6],
     pub is_same_object: unsafe extern "system" fn(Env, Object, Object) -> u8,
-    _slots_25_to_30: [*const c_void; 6],
+    _slots_25_to_29: [*const c_void; 5],
+    pub new_object_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> Object,
     pub get_object_class: unsafe extern "system" fn(Env, Object) -> Object,
-    _slot_32: *const c_void,
+    pub is_instance_of: unsafe extern "system" fn(Env, Object, Object) -> u8,
     pub get_method_id:
         unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
-    _slots_34_to_38: [*const c_void; 5],
+    _slots_34_to_35: [*const c_void; 2],
+    pub call_object_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> Object,
+    _slots_37_to_38: [*const c_void; 2],
     pub call_boolean_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
     _slots_40_to_50: [*const c_void; 11],
     pub call_int_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> i32,
     _slots_52_to_62: [*const c_void; 11],
     pub call_void_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
-    _slots_64_to_162: [*const c_void; 99],
+    _slots_64_to_112: [*const c_void; 49],
+    pub get_static_method_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
+    _slots_114_to_142: [*const c_void; 29],
+    pub call_static_void_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
+    _slots_144_to_162: [*const c_void; 19],
     pub new_string: unsafe extern "system" fn(Env, *const u16, i32) -> Object,
     pub get_string_length: unsafe extern "system" fn(Env, Object) -> i32,
     pub get_string_chars: unsafe extern "system" fn(Env, Object, *mut u8) -> *const u16,
@@ -79,13 +91,21 @@ const _: () = {
     use core::mem::{offset_of, size_of};
     let pointer = size_of::<*const c_void>();
     assert!(offset_of!(Table, find_class) == 6 * pointer);
+    assert!(offset_of!(Table, throw) == 13 * pointer);
     assert!(offset_of!(Table, throw_new) == 14 * pointer);
+    assert!(offset_of!(Table, exception_occurred) == 15 * pointer);
+    assert!(offset_of!(Table, exception_clear) == 17 * pointer);
     assert!(offset_of!(Table, is_same_object) == 24 * pointer);
+    assert!(offset_of!(Table, new_object_a) == 30 * pointer);
     assert!(offset_of!(Table, get_object_class) == 31 * pointer);
+    assert!(offset_of!(Table, is_instance_of) == 32 * pointer);
     assert!(offset_of!(Table, get_method_id) == 33 * pointer);
+    assert!(offset_of!(Table, call_object_method_a) == 36 * pointer);
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
     assert!(offset_of!(Table, call_int_a) == 51 * pointer);
     assert!(offset_of!(Table, call_void_a) == 63 * pointer);
+    assert!(offset_of!(Table, get_static_method_id) == 113 * pointer);
+    assert!(offset_of!(Table, call_static_void_method_a) == 143 * pointer);
     assert!(offset_of!(Table, new_string) == 163 * pointer);
     assert!(offset_of!(Table, get_string_length) == 164 * pointer);
     assert!(offset_of!(Table, get_string_chars) == 165 * pointer);

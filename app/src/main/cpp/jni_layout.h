@@ -11,13 +11,21 @@
 #endif
 #define JNI_SLOT(name, index) _Static_assert(offsetof(struct JNI_TABLE, name) == (index) * sizeof(void *), #name)
 JNI_SLOT(FindClass, 6);
+JNI_SLOT(Throw, 13);
 JNI_SLOT(ThrowNew, 14);
+JNI_SLOT(ExceptionOccurred, 15);
+JNI_SLOT(ExceptionClear, 17);
 JNI_SLOT(IsSameObject, 24);
+JNI_SLOT(NewObjectA, 30);
 JNI_SLOT(GetObjectClass, 31);
+JNI_SLOT(IsInstanceOf, 32);
 JNI_SLOT(GetMethodID, 33);
+JNI_SLOT(CallObjectMethodA, 36);
 JNI_SLOT(CallBooleanMethodA, 39);
 JNI_SLOT(CallIntMethodA, 51);
 JNI_SLOT(CallVoidMethodA, 63);
+JNI_SLOT(GetStaticMethodID, 113);
+JNI_SLOT(CallStaticVoidMethodA, 143);
 JNI_SLOT(NewString, 163);
 JNI_SLOT(GetStringLength, 164);
 JNI_SLOT(GetStringChars, 165);

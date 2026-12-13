@@ -12,6 +12,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PersistentAudioChunkStoreRecoveryIndexTest {
+    @Test fun parallelHeadersStayDistinctAcrossBatchesAndActiveTailIsReproved() = withRoot { root ->
+        assertTrue(chunk(root, 0).parentFile.mkdirs())
+        val expected = ByteArray(513 * 96)
+        for (id in 0..512) {
+            val pcm = ByteArray(96) { (id * 47 + it * 29).toByte() }
+            pcm.copyInto(expected, id * pcm.size)
+            val active = id == 512
+            val prefix = if (active) 64 else pcm.size
+            val checksum = CRC32().apply { update(pcm, 0, prefix) }.value.toInt()
+            val header = ByteArray(128)
+            assertTrue(CaptureWriter.encodeChunkHeader(header, id, 1000L + id, 8000, 1,
+                PcmSampleFormat.PCM_16.storageCode.toInt(), false, if (active) 1 else 2,
+                checksum, prefix.toLong(), prefix / 2L))
+            chunk(root, id).writeBytes(header + pcm)
+        }
+        repeat(2) {
+            open(root).use { store ->
+                configure(store)
+                assertEquals(513, requireNotNull(store.peekSnapshot()).chunkCount)
+                assertArrayEquals(expected, readAll(store))
+            }
+        }
+    }
+
     @Test
     fun noncanonicalRetirementFilenameLeavesLivePcmInTimeline() = withRoot { root ->
         val parts = seed(root)

@@ -126,6 +126,7 @@ mod journal_wire;
 mod catalog;
 mod service_command;
 mod retention_scheduler;
+mod boot_receiver;
 mod capture_policy;
 mod capture_ring_jni;
 mod capture_mailbox;

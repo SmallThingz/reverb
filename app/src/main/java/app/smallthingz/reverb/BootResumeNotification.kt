@@ -45,6 +45,22 @@ internal object BootResumeNotification {
         controller(context).onBoot(finished)
     }
 
+    // Called by the generated receiver's native entry. One token per broadcast,
+    // shared even if a misbehaving executor both accepts work and throws.
+    @JvmStatic fun enqueueBroadcast(app: Context, pending: BroadcastReceiver.PendingResult, done: AtomicBoolean) {
+        onBoot(app) { finishBroadcast(pending, done) }
+    }
+
+    @JvmStatic fun finishBroadcast(pending: BroadcastReceiver.PendingResult, done: AtomicBoolean) {
+        if (done.compareAndSet(false, true)) pending.finish()
+    }
+
+    @JvmStatic fun rejectedBroadcast(context: Context, error: Exception) {
+        Log.w("BootCompletedReceiver", "Unable to schedule recording resume notification", error)
+        RecordingIncidentStore.recordUnexpectedErrorInBackground(context,
+            "Schedule recording resume notification", error)
+    }
+
     fun cancelAutomaticResume() { controller?.cancelAutomaticResume() }
 
     fun dismissAutomaticStatus(context: Context) { controller(context).dismissAutomaticStatus() }

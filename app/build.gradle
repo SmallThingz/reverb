@@ -179,9 +179,8 @@ configurations.configureEach { configuration ->
     }
 }
 
-// Stable manifest identities only. Compile once on the host, never per ABI.
-// The generated classes call super() and return a fixed slot. All Android
-// callbacks and dispatch remain inherited from QuickSaveTileService.
+// Compile manifest identities once on the host, never per ABI. The eight
+// tiles only supply their slot. The receiver binds directly to native Rust.
 def tileOutput = layout.buildDirectory.dir('generated/quickSaveTiles')
 def tileTool = tileOutput.map { it.file('emit' + (File.separator == '\\' ? '.exe' : '')) }
 def compileTileEmitter = tasks.register('compileQuickSaveTileEmitter', Exec) {

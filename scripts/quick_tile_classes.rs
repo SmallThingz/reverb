@@ -1,4 +1,4 @@
-// Emit only eight Android component identities. No policy or lifecycle bytecode.
+// Manifest identities only. No policy or lifecycle bytecode.
 use std::{env, fs, path::PathBuf};
 const TILES: [&str; 8] = [
     "LoopingQuickSaveTileService",
@@ -10,39 +10,91 @@ const TILES: [&str; 8] = [
     "QuickSaveTile7",
     "QuickSaveTile8",
 ];
-fn class(name: &str, slot: u8) -> Vec<u8> {
-    let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 61, 0, 12];
-    let words = |buf: &mut Vec<u8>, values: &[u16]| {
-        buf.extend(values.iter().flat_map(|x| x.to_be_bytes()));
-    };
-    let utf = |buf: &mut Vec<u8>, s: &str| {
-        assert!(s.bytes().all(|b| b.is_ascii_graphic()));
-        buf.push(1);
-        words(buf, &[s.len().try_into().unwrap()]);
-        buf.extend(s.as_bytes());
-    };
-    utf(&mut bytes, &format!("app/smallthingz/reverb/{name}"));
-    bytes.extend([7, 0, 1]);
-    utf(&mut bytes, "app/smallthingz/reverb/QuickSaveTileService");
-    bytes.extend([7, 0, 3]);
-    for ty in ["<init>", "()V", "Code", "getOptionSlot", "()I"] {
-        utf(&mut bytes, ty);
+struct Class(Vec<u8>);
+impl Class {
+    fn u16(&mut self, n: u16) {
+        self.0.extend(n.to_be_bytes())
     }
-    bytes.extend([12, 0, 5, 0, 6, 10, 0, 4, 0, 10]); // #11 = super.<init>()V
-    words(&mut bytes, &[0x31, 2, 4, 0, 0, 2]); // public final, no fields
-    let mut method = |flags, name, sig, code: &[u8]| {
+    fn words(&mut self, words: &[u16]) {
+        for &word in words {
+            self.u16(word)
+        }
+    }
+    fn cp(&mut self, tag: u8, payload: &[u16]) {
+        self.0.push(tag);
+        self.words(payload);
+    }
+    fn utf(&mut self, s: &str) {
+        assert!(s.bytes().all(|b| b.is_ascii_graphic()));
+        self.cp(1, &[s.len().try_into().unwrap()]);
+        self.0.extend(s.as_bytes());
+    }
+    fn method(&mut self, access: u16, name: u16, sig: u16, frame: u16, code: &[u8]) {
         let len = u16::try_from(code.len()).unwrap();
-        words(
-            &mut bytes,
-            &[flags, name, sig, 1, 7, 0, 12 + len, 1, 1, 0, len],
-        );
-        bytes.extend(code);
-        words(&mut bytes, &[0, 0]);
-    };
-    method(1, 5, 6, &[0x2a, 0xb7, 0, 11, 0xb1]); // public: super()
-    method(4, 8, 9, &[0x10, slot, 0xac]); // protected: bipush slot, ireturn
-    words(&mut bytes, &[0]);
-    bytes
+        self.words(&[access, name, sig, 1, 7, 0, 12 + len, frame, frame, 0, len]);
+        self.0.extend(code);
+        self.words(&[0, 0]);
+    }
+}
+
+fn class(name: &str, slot: u8) -> Vec<u8> {
+    let mut c = Class(Vec::new());
+    c.words(&[0xcafe, 0xbabe, 0, 61, 12]);
+    c.utf(&format!("app/smallthingz/reverb/{name}"));
+    c.cp(7, &[1]);
+    c.utf("app/smallthingz/reverb/QuickSaveTileService");
+    c.cp(7, &[3]);
+    for ty in ["<init>", "()V", "Code", "getOptionSlot", "()I"] {
+        c.utf(ty);
+    }
+    c.cp(12, &[5, 6]);
+    c.cp(10, &[4, 10]);
+    c.words(&[0x31, 2, 4, 0, 0, 2]);
+    c.method(1, 5, 6, 1, &[0x2a, 0xb7, 0, 11, 0xb1]); // super()
+    c.method(4, 8, 9, 1, &[0x10, slot, 0xac]); // protected: bipush slot, ireturn
+    c.words(&[0]);
+    c.0
+}
+
+fn boot_receiver() -> Vec<u8> {
+    let name = "app/smallthingz/reverb/BootCompletedReceiver";
+    let mut c = Class(Vec::new());
+    c.words(&[0xcafe, 0xbabe, 0, 61, 23]);
+    c.utf(name);
+    c.cp(7, &[1]);
+    c.utf("android/content/BroadcastReceiver");
+    c.cp(7, &[3]);
+    c.utf("<init>");
+    c.utf("()V");
+    c.utf("Code");
+    c.cp(12, &[5, 6]);
+    c.cp(10, &[4, 8]);
+    c.utf("deliver");
+    c.utf("java/lang/System");
+    c.cp(7, &[11]);
+    c.utf("loadLibrary");
+    c.utf("(Ljava/lang/String;)V");
+    c.cp(12, &[13, 14]);
+    c.cp(10, &[12, 15]);
+    c.utf("reverb_file_move");
+    c.cp(8, &[17]);
+    c.utf("onReceive");
+    c.utf("(Landroid/content/Context;Landroid/content/Intent;)V");
+    c.cp(12, &[10, 20]);
+    c.cp(10, &[2, 21]); // #22 = this.deliver(Context,Intent)
+    c.words(&[0x31, 2, 4, 0, 0, 3]); // public final, no instance state
+    c.method(1, 5, 6, 1, &[0x2a, 0xb7, 0, 9, 0xb1]); // super()
+                                                     // Load on actual delivery, never during manifest registration. No policy
+                                                     // here: System.loadLibrary(...); this.deliver(context, intent); return.
+    c.method(
+        1,
+        19,
+        20,
+        3,
+        &[0x12, 18, 0xb8, 0, 16, 0x2a, 0x2b, 0x2c, 0xb7, 0, 22, 0xb1],
+    );
+    c.words(&[0x102, 10, 20, 0, 0]); // private native deliver; no Code
+    c.0
 }
 
 // These are compatibility pins, not a schema inference engine. A change to
@@ -51,7 +103,8 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let dir = PathBuf::from(args.next().unwrap()).join("app/smallthingz/reverb");
     let mut source = || fs::read_to_string(args.next().unwrap()).unwrap();
-    let manifest = source();
+    // Git may check out XML as CRLF. Keep the contract literal otherwise exact.
+    let manifest = source().replace("\r\n", "\n");
     let service = source();
     let options = source();
     assert_eq!(
@@ -125,13 +178,22 @@ fn main() {
         .next()
         .unwrap()
         .starts_with("else -> throw IllegalArgumentException("));
+    assert_eq!(manifest.matches(r#".BootCompletedReceiver""#).count(), 1);
+    assert!(manifest.contains(
+        r#"<receiver android:name=".BootCompletedReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>"#
+    ));
     fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("BootCompletedReceiver.class"), boot_receiver()).unwrap();
     for (slot, name) in TILES.iter().enumerate() {
         fs::write(dir.join(format!("{name}.class")), class(name, slot as u8)).unwrap();
     }
     assert_eq!(
         fs::read_dir(dir).unwrap().count(),
-        TILES.len(),
+        TILES.len() + 1,
         "unexpected generated item; clean and rebuild"
     );
 }

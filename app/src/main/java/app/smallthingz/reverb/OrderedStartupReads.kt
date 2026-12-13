@@ -5,17 +5,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Only read ahead. Recovery/mutations stay ordered on the store's owner thread. */
+/** Lanes are exclusive through a batch, including stolen groups. Return detached results:
+ * the next read can reuse its lane's scratch before ordered consumption starts. */
 internal fun <I, O> forEachOrderedStartupRead(
     inputs: Array<I>,
     parallelism: Int,
     batchSize: Int = 256,
-    read: (I) -> O,
+    read: (input: I, lane: Int) -> O,
     consume: (O) -> Unit,
 ) {
     require(parallelism in 1..4 && batchSize > 0)
     if (parallelism == 1 || inputs.size < batchSize) {
-        inputs.forEach { consume(read(it)) }
+        inputs.forEach { consume(read(it, 0)) }
         return
     }
     val executor = Executors.newFixedThreadPool(parallelism - 1) { task ->
@@ -29,13 +30,13 @@ internal fun <I, O> forEachOrderedStartupRead(
             val batchStart = start
             val next = AtomicInteger(parallelism)
             fun readPartition(partition: Int) {
-                if (partition < results.size) results[partition] = read(inputs[batchStart + partition])
+                if (partition < results.size) results[partition] = read(inputs[batchStart + partition], partition)
                 // Small shared groups let fast cores help slower cores without one task per file.
                 while (true) {
                     val first = next.getAndAdd(8)
                     if (first >= results.size) break
                     for (index in first until minOf(first + 8, results.size)) {
-                        results[index] = read(inputs[batchStart + index])
+                        results[index] = read(inputs[batchStart + index], partition)
                     }
                 }
             }
