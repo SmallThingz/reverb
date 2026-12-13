@@ -17,7 +17,9 @@ pub(crate) struct Table {
     pub find_class: unsafe extern "system" fn(Env, *const c_char) -> Object,
     _slots_7_to_13: [*const c_void; 7],
     pub throw_new: unsafe extern "system" fn(Env, Object, *const c_char) -> i32,
-    _slots_15_to_30: [*const c_void; 16],
+    _slots_15_to_23: [*const c_void; 9],
+    pub is_same_object: unsafe extern "system" fn(Env, Object, Object) -> u8,
+    _slots_25_to_30: [*const c_void; 6],
     pub get_object_class: unsafe extern "system" fn(Env, Object) -> Object,
     _slot_32: *const c_void,
     pub get_method_id:
@@ -46,7 +48,10 @@ pub(crate) struct Table {
     _slots_209_to_211: [*const c_void; 3],
     pub set_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i64),
     pub set_float_region: unsafe extern "system" fn(Env, Object, i32, i32, *const f32),
-    _slots_214_to_227: [*const c_void; 14],
+    _slots_214_to_221: [*const c_void; 8],
+    pub get_critical: unsafe extern "system" fn(Env, Object, *mut u8) -> Object,
+    pub release_critical: unsafe extern "system" fn(Env, Object, Object, i32),
+    _slots_224_to_227: [*const c_void; 4],
     pub exception_check: unsafe extern "system" fn(Env) -> u8,
     _slot_229: *const c_void,
     pub direct_address: unsafe extern "system" fn(Env, Object) -> *mut c_void,
@@ -58,6 +63,7 @@ const _: () = {
     let pointer = size_of::<*const c_void>();
     assert!(offset_of!(Table, find_class) == 6 * pointer);
     assert!(offset_of!(Table, throw_new) == 14 * pointer);
+    assert!(offset_of!(Table, is_same_object) == 24 * pointer);
     assert!(offset_of!(Table, get_object_class) == 31 * pointer);
     assert!(offset_of!(Table, get_method_id) == 33 * pointer);
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
@@ -73,7 +79,33 @@ const _: () = {
     assert!(offset_of!(Table, set_byte_region) == 208 * pointer);
     assert!(offset_of!(Table, set_long_region) == 212 * pointer);
     assert!(offset_of!(Table, set_float_region) == 213 * pointer);
+    assert!(offset_of!(Table, get_critical) == 222 * pointer);
+    assert!(offset_of!(Table, release_critical) == 223 * pointer);
     assert!(offset_of!(Table, exception_check) == 228 * pointer);
     assert!(offset_of!(Table, direct_address) == 230 * pointer);
     assert!(offset_of!(Table, direct_capacity) == 231 * pointer);
 };
+
+/// Lend a primitive array for bounded, synchronous work only. Prior to entry,
+/// check lengths and disjointness. The pointer must not escape the closure.
+/// No blocking, callbacks or JNI calls except nested critical sections.
+/// A failed pin leaves any pending exception intact and never invokes action.
+#[inline]
+pub(crate) unsafe fn critical<T>(
+    env: Env,
+    array: Object,
+    write: bool,
+    action: impl FnOnce(*mut u8) -> T,
+) -> Option<T> {
+    const JNI_ABORT: i32 = 2;
+    if array.is_null() {
+        return None;
+    }
+    let data = ((**env).get_critical)(env, array, core::ptr::null_mut());
+    if data.is_null() {
+        return None;
+    }
+    let result = action(data.cast());
+    ((**env).release_critical)(env, array, data, if write { 0 } else { JNI_ABORT });
+    Some(result)
+}

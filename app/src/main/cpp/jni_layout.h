@@ -12,6 +12,7 @@
 #define JNI_SLOT(name, index) _Static_assert(offsetof(struct JNI_TABLE, name) == (index) * sizeof(void *), #name)
 JNI_SLOT(FindClass, 6);
 JNI_SLOT(ThrowNew, 14);
+JNI_SLOT(IsSameObject, 24);
 JNI_SLOT(GetObjectClass, 31);
 JNI_SLOT(GetMethodID, 33);
 JNI_SLOT(CallBooleanMethodA, 39);
@@ -27,6 +28,8 @@ JNI_SLOT(GetFloatArrayRegion, 205);
 JNI_SLOT(SetByteArrayRegion, 208);
 JNI_SLOT(SetLongArrayRegion, 212);
 JNI_SLOT(SetFloatArrayRegion, 213);
+JNI_SLOT(GetPrimitiveArrayCritical, 222);
+JNI_SLOT(ReleasePrimitiveArrayCritical, 223);
 JNI_SLOT(ExceptionCheck, 228);
 JNI_SLOT(GetDirectBufferAddress, 230);
 JNI_SLOT(GetDirectBufferCapacity, 231);
