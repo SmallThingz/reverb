@@ -1,4 +1,4 @@
-#include <jni.h>
+#include "../../main/cpp/jni_layout.h"
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -6,20 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef PRODUCTION_SOURCE
-#error "Pass the absolute production shuttle_pcm.c path in PRODUCTION_SOURCE"
-#endif
-
-/* Count production frees without changing the host runner's linker flags. */
-static void track_native_free(void *pointer);
-#define free track_native_free
-#include PRODUCTION_SOURCE
-#undef free
-
-/* The benchmark also compiles against the pre-migration, float-only JNI signature. */
+/* The benchmark still builds the original C baseline. Current tests call the
+   same Rust entry points as the Android/JVM loaders through the real JNI ABI. */
 #ifdef LEGACY_RAW_FIR
+#include PRODUCTION_SOURCE
 #define RAW_FILTER(...) Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(__VA_ARGS__)
 #else
+#define SHUTTLE_OUTPUT_BLOCK_FRAMES 2305
+extern jlong JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_createScratchNative(
+        JNIEnv *, jobject, jfloatArray, jobject);
+extern void JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_releaseScratchNative(
+        JNIEnv *, jobject, jlong);
+extern jfloatArray JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+        JNIEnv *, jobject, jlong, jbyteArray, jint, jint, jint, jboolean, jint, jint,
+        jdouble, jobject, jbyteArray);
 #define RAW_FILTER(...) Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(__VA_ARGS__, NULL)
 #endif
 
@@ -51,17 +51,21 @@ typedef struct {
 
 static Mock mock;
 static int fail_scratch_malloc;
-static size_t expected_scratch_size;
+/* Preserve the pre-port storage ceiling; validate against the actual allocation. */
+static const size_t expected_scratch_size = (6913 + 2 * 214) * 4 + 32769 * 4 + 18440;
+static size_t last_malloc_size;
 static int scratch_malloc_failures, unexpected_mallocs_while_armed;
 
-static void track_native_free(void *pointer) {
+void __real_free(void *pointer);
+void __wrap_free(void *pointer) {
     if (pointer != NULL) mock.native_frees++;
-    free(pointer);
+    __real_free(pointer);
 }
 
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size) {
     mock.native_mallocs++;
+    last_malloc_size = size;
     mock.callbacks_at_malloc = mock.callback_calls;
     if (fail_scratch_malloc) {
         fail_scratch_malloc = 0;
@@ -139,6 +143,12 @@ static void JNICALL fake_call_void_method(JNIEnv *env, jobject object, jmethodID
         mock.pending = 1;
         mock.exception = "CallbackFailure";
     }
+}
+
+static void JNICALL fake_call_void_method_a(JNIEnv *env, jobject object, jmethodID method,
+                                             const jvalue *args) {
+    if (args != NULL) abort();
+    fake_call_void_method(env, object, method);
 }
 
 static jsize JNICALL fake_get_array_length(JNIEnv *env, jarray array) {
@@ -228,6 +238,7 @@ static const struct JNINativeInterface_ jni_functions = {
     .GetObjectClass = fake_get_object_class,
     .GetMethodID = fake_get_method_id,
     .CallVoidMethod = fake_call_void_method,
+    .CallVoidMethodA = fake_call_void_method_a,
     .GetArrayLength = fake_get_array_length,
     .GetByteArrayRegion = fake_get_byte_array_region,
     .GetFloatArrayRegion = fake_get_float_array_region,
@@ -360,7 +371,6 @@ static float scalar_boundary_sample(int frame, int channel, int reverse, const f
 }
 
 int main(void) {
-    expect(sizeof(((ShuttleScratch *)0)->output) == 18440, "output_scratch_within_one_stereo_grain");
     enum { TABLE_COUNT = 32769 };
     jfloat *table_values = malloc(TABLE_COUNT * sizeof(*table_values));
     if (table_values == NULL) return 2;
@@ -373,6 +383,7 @@ int main(void) {
     jobject checkpoint = (jobject)&checkpoint_token;
 
     jlong handle = expect_new_owner(&table, checkpoint, "owner_allocates_and_copies_table_once");
+    expect(last_malloc_size == expected_scratch_size, "scratch_within_one_stereo_grain_budget");
     if (handle == 0) {
         free(table_values);
         return 1;
@@ -621,7 +632,6 @@ int main(void) {
            "create_cancellation_precedes_allocation_and_table_copy");
 
     reset_mock();
-    expected_scratch_size = sizeof(ShuttleScratch);
     fail_scratch_malloc = 1;
     failed_handle = create_scratch(&table, checkpoint);
     fail_scratch_malloc = 0;

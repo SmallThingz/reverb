@@ -17,20 +17,22 @@ static int open_error, open_calls, nonregular;
 static int alloc_calls, frees, fail_alloc_at, copy_calls, fail_copy_at, pending;
 static int boundary_errors, ownership_errors, live_count;
 static void *live_pointers[16];
-static void *fixture_malloc(size_t size) {
+extern void *__real_malloc(size_t);
+extern void __real_free(void *);
+void *__wrap_malloc(size_t size) {
     alloc_calls++;
     if (alloc_calls == fail_alloc_at) return NULL;
-    void *pointer = malloc(size);
+    void *pointer = __real_malloc(size);
     if (pointer != NULL) {
         int slot;
         for (slot = 0; slot < 16 && live_pointers[slot] != NULL; slot++) { }
-        if (slot == 16) { ownership_errors++; free(pointer); return NULL; }
+        if (slot == 16) { ownership_errors++; __real_free(pointer); return NULL; }
         live_pointers[slot] = pointer;
         live_count++;
     }
     return pointer;
 }
-static void fixture_free(void *pointer) {
+void __wrap_free(void *pointer) {
     if (pointer == NULL) return;
     int slot;
     for (slot = 0; slot < 16 && live_pointers[slot] != pointer; slot++) { }
@@ -38,7 +40,7 @@ static void fixture_free(void *pointer) {
     live_pointers[slot] = NULL;
     live_count--;
     frees++;
-    free(pointer);
+    __real_free(pointer);
 }
 static int fixture_open(const char *path, int flags) {
     open_calls++;
@@ -71,19 +73,18 @@ static int fixture_close(int descriptor) {
     if (close_error) { errno = close_error; return -1; }
     return 0;
 }
-#define malloc fixture_malloc
-#define free fixture_free
 #define open fixture_open
 #define fstatat fixture_fstatat
 #define syscall fixture_syscall
 #define close fixture_close
 #include PRODUCTION_SOURCE
-#undef malloc
-#undef free
 #undef open
 #undef fstatat
 #undef syscall
 #undef close
+
+extern jint JNICALL Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
+        JNIEnv *, jobject, jbyteArray, jbyteArray, jbyteArray);
 
 struct bytes { const char *data; jsize size; };
 static jsize JNICALL array_length(JNIEnv *env, jarray array) {

@@ -87,13 +87,7 @@ impl Scheduler {
 }
 
 // IDs mirror the event constants in RetentionMaintenanceScheduler.kt.
-#[no_mangle]
-pub extern "C" fn reverb_retention_transition(
-    state: &mut Scheduler,
-    event: i32,
-    id: i64,
-    flag: u8,
-) -> i32 {
+fn reverb_retention_transition(state: &mut Scheduler, event: i32, id: i64, flag: u8) -> i32 {
     let owns = state.flags & QUEUED != 0 && state.pass == id;
     match event {
         0 => {
@@ -125,4 +119,32 @@ pub extern "C" fn reverb_retention_transition(
         _ => return 0,
     }
     1
+}
+
+use crate::jni::{Env, Object};
+const _: () = assert!(core::mem::size_of::<Scheduler>() == 5 * core::mem::size_of::<i64>());
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionTransition"]
+pub unsafe extern "system" fn transition(
+    env: Env,
+    _: Object,
+    state: Object,
+    event: i32,
+    id: i64,
+    flag: u8,
+) -> i32 {
+    let jni = &**env;
+    if state.is_null() || (jni.get_array_length)(env, state) != 5 {
+        return -1;
+    }
+    // The service monitor owns this fixed state. Scheduler is five contiguous i64s,
+    // all bit patterns valid. No pinned arrays or persistent native handles.
+    let mut scheduler: Scheduler = core::mem::zeroed();
+    (jni.get_long_region)(env, state, 0, 5, core::ptr::addr_of_mut!(scheduler).cast());
+    if (jni.exception_check)(env) != 0 {
+        return -1;
+    }
+    let result = reverb_retention_transition(&mut scheduler, event, id, flag);
+    (jni.set_long_region)(env, state, 0, 5, core::ptr::addr_of!(scheduler).cast());
+    result
 }

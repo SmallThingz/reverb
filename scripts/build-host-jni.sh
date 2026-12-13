@@ -19,8 +19,7 @@ done <"$src/jni_rust_symbols"
     -include "$src/jni_layout.h" \
     "$src/no_replace_file_move.c" \
     "$src/pcm.c" \
-    "$src/capture_policy.c" \
     "$src/capture_writer.c" \
-    "$src/shuttle_pcm.c" "$out/cargo/release/libreverb_shuttle.a" \
+    "$out/cargo/release/libreverb_shuttle.a" \
     -Wl,--no-undefined -Wl,--version-script="$src/jni_exports.map" \
     "$@" -lm -o "$out/libreverb_file_move.so"

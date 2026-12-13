@@ -1,8 +1,11 @@
 //! Same-parent, no-replace publication. The caller retains responsibility
 //! for stable object identity, digest, journal and parent directory sync.
-use core::ffi::{c_char, CStr};
+use crate::jni::{Env, Object};
+use core::ffi::{c_char, c_void, CStr};
 
 // Asserted against each NDK target's headers by no_replace_file_move.c.
+const ENOMEM: i32 = 12;
+const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 const ENAMETOOLONG: i32 = 36;
 const ENOSYS: i32 = 38;
@@ -10,6 +13,8 @@ const EOPNOTSUPP: i32 = 95;
 const NAME_REJECTED: i32 = 65536;
 
 extern "C" {
+    fn malloc(len: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
     fn reverb_open_parent(parent: *const c_char) -> i32;
     fn reverb_regular_at(fd: i32, name: *const c_char) -> i32;
     fn reverb_rename_at(fd: i32, from: *const c_char, to: *const c_char) -> i32;
@@ -59,19 +64,69 @@ fn publish(parent: &CStr, from: &CStr, to: &CStr) -> i32 {
     }
 }
 
-/// # Safety
-/// JNI owns three non-null, immutable, NUL-terminated strings until return.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_publish(
-    parent: *const c_char,
-    from: *const c_char,
-    to: *const c_char,
-) -> i32 {
-    unsafe {
-        publish(
-            CStr::from_ptr(parent),
-            CStr::from_ptr(from),
-            CStr::from_ptr(to),
-        )
+// Kotlin already encoded standard UTF-8; JNI strings would use modified UTF-8.
+// Hold each allocation across subsequent copies, including exception cleanup.
+struct Path(*mut u8);
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        unsafe { free(self.0.cast()) }
     }
+}
+
+impl Path {
+    unsafe fn copy(env: Env, input: Object) -> Result<Self, i32> {
+        if input.is_null() {
+            return Err(EINVAL);
+        }
+        let table = *env;
+        let len = ((*table).get_array_length)(env, input);
+        if len <= 0 {
+            return Err(EINVAL);
+        }
+        let n = len as usize;
+        if n >= isize::MAX as usize {
+            return Err(ENOMEM);
+        }
+        let bytes = malloc(n + 1).cast::<u8>();
+        if bytes.is_null() {
+            return Err(ENOMEM);
+        }
+        let path = Path(bytes);
+        ((*table).get_byte_region)(env, input, 0, len, bytes.cast());
+        // A failed copy may leave uninitialized memory. Keep the exception pending.
+        if ((*table).exception_check)(env) != 0 {
+            return Err(EFAULT);
+        }
+        if core::slice::from_raw_parts(bytes, n)
+            .iter()
+            .any(|&b| b == 0)
+        {
+            return Err(EINVAL);
+        }
+        bytes.add(n).write(0);
+        Ok(path)
+    }
+
+    fn name(&self) -> &CStr {
+        // Successful copy guaranteed a terminator within this allocation.
+        unsafe { CStr::from_ptr(self.0.cast()) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
+    env: Env,
+    _: Object,
+    parent: Object,
+    from: Object,
+    to: Object,
+) -> i32 {
+    let run = || -> Result<i32, i32> {
+        let parent = Path::copy(env, parent)?;
+        let from = Path::copy(env, from)?;
+        let to = Path::copy(env, to)?;
+        Ok(publish(parent.name(), from.name(), to.name()))
+    };
+    run().unwrap_or_else(|error| error)
 }

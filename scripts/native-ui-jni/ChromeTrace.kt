@@ -2,4 +2,5 @@ package app.smallthingz.reverb
 fun main() {
     for (count in intArrayOf(-1,0,1,2,Int.MAX_VALUE)) for (flags in 0..2047)
         println(LibraryRouter.route(0x4c430000 or flags,count))
+    for (flags in 0..63) println(LibraryRouter.route(0x4c4d0000, flags))
 }

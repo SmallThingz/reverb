@@ -41,19 +41,23 @@ CC_BIN=${CC:-cc}
 GCOV_BIN=${GCOV:-gcov}
 command -v "$CC_BIN" >/dev/null 2>&1 || { echo "C compiler not found: $CC_BIN" >&2; exit 2; }
 command -v "$GCOV_BIN" >/dev/null 2>&1 || { echo "gcov not found: $GCOV_BIN" >&2; exit 2; }
-sha256sum "$NATIVE_SOURCE" "$RUST_SOURCE" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_no_replace_host.sh" \
+sha256sum "$NATIVE_SOURCE" "$RUST_SOURCE" "$(dirname "$RUST_SOURCE")/jni.rs" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_no_replace_host.sh" \
     "$JAVA_ROOT/include/jni.h" "$JAVA_ROOT/include/linux/jni_md.h" > "$OUTPUT_DIR/source-bindings.sha256"
 "$CC_BIN" --version > "$OUTPUT_DIR/compiler-version.txt" 2>&1
 "$GCOV_BIN" --version > "$OUTPUT_DIR/gcov-version.txt" 2>&1
 export RUSTUP_AUTO_INSTALL=0
-rustup run nightly-2025-09-18 rustc --edition=2021 --crate-type=lib --emit=obj \
-    -C panic=abort -C opt-level=s "$RUST_SOURCE" -o "$OUTPUT_DIR/no_replace.o"
+(
+    cd "$(dirname "$RUST_SOURCE")"
+    echo '#![no_std] mod jni; mod no_replace;' | rustup run nightly-2025-09-18 rustc \
+        --edition=2021 --crate-type=lib --emit=obj -C panic=abort -C opt-level=s \
+        -o "$OUTPUT_DIR/no_replace.o" -
+)
 if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O0 -g --coverage \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -fno-fast-math -fno-associative-math -ffp-contract=off \
     -I"$JAVA_ROOT/include" -I"$JAVA_ROOT/include/linux" \
     -DPRODUCTION_SOURCE="\"$NATIVE_SOURCE\"" "$HARNESS_SOURCE" \
-    "$OUTPUT_DIR/no_replace.o" -o "$OUTPUT_DIR/no-replace-jni-harness" > "$OUTPUT_DIR/compile.stdout" 2> "$OUTPUT_DIR/compile.stderr"; then
+    "$OUTPUT_DIR/no_replace.o" -Wl,--wrap=malloc -Wl,--wrap=free -o "$OUTPUT_DIR/no-replace-jni-harness" > "$OUTPUT_DIR/compile.stdout" 2> "$OUTPUT_DIR/compile.stderr"; then
     COMPILE_STATUS=0
 else
     COMPILE_STATUS=$?

@@ -5,15 +5,14 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { abort() }
 }
 
-/// Safety: called synchronously by shuttle_pcm.c with disjoint, aligned scratch regions.
+/// Safety: called synchronously by shuttle_jni with disjoint, aligned scratch regions.
 /// PCM contains frames × channels initialized i16 values, table has 32769 initialized
 /// floats; PCM has space for radius extra frames on each side. Output can hold (end - first) × channels floats, initially uninitialized.
 /// If non-null, packed points at (end - first) × channels PCM16 slots inside this
 /// block's output, at or before out. Write samples in order so no unread float is overwritten.
 /// JNI bounds: 1..=6913 frames, 1/2 channels, 0 <= first < end <= outputs <= frames,
 /// radius = 0 at unity, otherwise ceil(32 * step / 0.9) <= 214.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_shuttle_tile(
+unsafe fn shuttle_tile(
     pcm: *mut i16, table: &[f32; 32769], out: *mut f32,
     frames: i32, channels: i32, reverse: i32, outputs: i32,
     step: f64, radius: i32, first: i32, end: i32, packed: *mut [u8; 2],
@@ -84,6 +83,7 @@ pub unsafe extern "C" fn reverb_shuttle_tile(
     }
 }
 
+mod shuttle_jni;
 mod silence;
 mod library;
 

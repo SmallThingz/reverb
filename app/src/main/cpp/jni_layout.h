@@ -10,12 +10,20 @@
 #define JNI_TABLE JNINativeInterface_
 #endif
 #define JNI_SLOT(name, index) _Static_assert(offsetof(struct JNI_TABLE, name) == (index) * sizeof(void *), #name)
+JNI_SLOT(FindClass, 6);
+JNI_SLOT(ThrowNew, 14);
 JNI_SLOT(GetObjectClass, 31);
 JNI_SLOT(GetMethodID, 33);
 JNI_SLOT(CallBooleanMethodA, 39);
+JNI_SLOT(CallVoidMethodA, 63);
 JNI_SLOT(GetArrayLength, 171);
 JNI_SLOT(NewByteArray, 176);
+JNI_SLOT(NewFloatArray, 181);
+JNI_SLOT(GetIntArrayElements, 187);
+JNI_SLOT(ReleaseIntArrayElements, 195);
 JNI_SLOT(GetByteArrayRegion, 200);
+JNI_SLOT(GetLongArrayRegion, 204);
+JNI_SLOT(GetFloatArrayRegion, 205);
 JNI_SLOT(SetByteArrayRegion, 208);
 JNI_SLOT(SetLongArrayRegion, 212);
 JNI_SLOT(SetFloatArrayRegion, 213);

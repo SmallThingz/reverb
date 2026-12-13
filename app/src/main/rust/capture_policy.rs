@@ -1,20 +1,31 @@
+use crate::jni::{Env, Object};
+
 // No hardware queries here. Keep Android's integer arithmetic, including wrapping on
 // an implausibly large reported minimum, and apply the same floor for probe and open.
-#[no_mangle]
-pub extern "C" fn reverb_input_buffer(minimum: i32) -> i32 {
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bufferBytes"]
+pub extern "system" fn input_buffer(_: Env, _: Object, minimum: i32) -> i32 {
     if minimum <= 0 {
         return 0;
     }
     minimum.wrapping_mul(2).max(16 * 1024)
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_input_supported(flac: u8, pcm16: u8, rate: i32, channels: i32) -> u8 {
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_supports"]
+pub extern "system" fn input_supported(
+    _: Env,
+    _: Object,
+    flac: u8,
+    pcm16: u8,
+    rate: i32,
+    channels: i32,
+) -> u8 {
     (pcm16 != 0 && rate > 0 && (1..=2).contains(&channels) && (flac == 0 || rate <= 655350)) as u8
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_read_bytes(
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_readBytes"]
+pub extern "system" fn read_bytes(
+    _: Env,
+    _: Object,
     rate: i32,
     frame: i32,
     capacity: i32,
@@ -35,8 +46,7 @@ pub extern "C" fn reverb_read_bytes(
 }
 
 /// Safety: JNI lends an exclusive initialized IntArray for this call.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_order_rates(ptr: *mut i32, len: i32, requested: i32) -> i32 {
+unsafe fn reverb_order_rates(ptr: *mut i32, len: i32, requested: i32) -> i32 {
     if len <= 0 || len as usize > isize::MAX as usize / 4 || ptr.is_null() {
         return 0;
     }
@@ -89,14 +99,7 @@ const MANUAL: i32 = 0;
 const AVAILABLE: i32 = 1;
 const STARTUP: i32 = 2;
 
-#[no_mangle]
-pub extern "C" fn reverb_capture_slot(
-    mode: i32,
-    preferred: i32,
-    enabled: u8,
-    full: u8,
-    looping: u8,
-) -> i32 {
+fn reverb_capture_slot(mode: i32, preferred: i32, enabled: u8, full: u8, looping: u8) -> i32 {
     let writable = enabled != 0 && full == 0;
     let automatic = mode == AVAILABLE || mode == STARTUP;
     match preferred {
@@ -110,8 +113,10 @@ pub extern "C" fn reverb_capture_slot(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_capture_tap(
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_tap"]
+pub extern "system" fn capture_tap(
+    _: Env,
+    _: Object,
     requested: i32,
     listening: u8,
     active: i32,
@@ -142,8 +147,10 @@ const FAIL_SAMPLE: i32 = 1;
 const RESTART_LIVE: i32 = 2;
 const HOLD_INPUT: i32 = 4;
 
-#[no_mangle]
-pub extern "C" fn reverb_settings_plan(
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_settingsPlan"]
+pub extern "system" fn settings_plan(
+    _: Env,
+    _: Object,
     known: u8,
     old_rate: i32,
     old_format: i32,
@@ -168,8 +175,10 @@ pub extern "C" fn reverb_settings_plan(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_settings_resume(
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_resumeLoop"]
+pub extern "system" fn settings_resume(
+    _: Env,
+    _: Object,
     size: u8,
     loop_seconds: i64,
     loop_bytes: i64,
@@ -232,7 +241,6 @@ const fn lifetime_table() -> [u8; 128] {
     decisions
 }
 
-#[no_mangle]
 pub static REVERB_CAPTURE_LIFETIME: [u8; 128] = lifetime_table();
 
 // RecordingTileService observes the cache on both the audio owner and Android
@@ -329,7 +337,6 @@ mod tiles {
         out
     }
 
-    #[no_mangle]
     pub static REVERB_RECORDING_TILES: [u8; 344] = table();
 }
 
@@ -393,5 +400,61 @@ const fn foreground_table() -> [u8; 96] {
     table
 }
 
-#[no_mangle]
 pub static REVERB_FOREGROUND: [u8; 96] = foreground_table();
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_slot"]
+pub extern "system" fn slot(
+    _: Env,
+    _: Object,
+    mode: i32,
+    preferred: i32,
+    enabled: u8,
+    full: u8,
+    looping: u8,
+) -> i32 {
+    reverb_capture_slot(mode, preferred, enabled, full, looping)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_order"]
+pub unsafe extern "system" fn order(env: Env, _: Object, rates: Object, requested: i32) -> i32 {
+    if rates.is_null() {
+        return 0;
+    }
+    let jni = &**env;
+    let count = (jni.get_array_length)(env, rates);
+    if count <= 0 {
+        return 0;
+    }
+    let values = (jni.get_int_elements)(env, rates, core::ptr::null_mut());
+    if values.is_null() {
+        return 0;
+    }
+    let used = reverb_order_rates(values, count, requested);
+    (jni.release_int_elements)(env, rates, values, 0);
+    used
+}
+
+unsafe fn copy_policy(env: Env, data: &[u8]) -> Object {
+    let jni = &**env;
+    let length = data.len() as i32;
+    let table = (jni.new_byte_array)(env, length);
+    if !table.is_null() {
+        (jni.set_byte_region)(env, table, 0, length, data.as_ptr().cast());
+    }
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_lifetimeTable"]
+pub unsafe extern "system" fn lifetime(env: Env, _: Object) -> Object {
+    copy_policy(env, &REVERB_CAPTURE_LIFETIME)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_foregroundTable"]
+pub unsafe extern "system" fn foreground(env: Env, _: Object) -> Object {
+    copy_policy(env, &REVERB_FOREGROUND)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_recordingTiles"]
+pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
+    copy_policy(env, &tiles::REVERB_RECORDING_TILES)
+}

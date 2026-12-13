@@ -18,3 +18,10 @@ two-bit glyph/label/action token (1 close/`clear_selection`, 2 share/`share_reco
 3 delete/`delete_recording`), followed by enabled, destructive tone and grouped
 surface bits. Use the demo's local mock callbacks only. The model never performs
 an action. Android retains its XML locale resources, widget geometry and input owners.
+
+`recording_menu(facts)` accepts the flags in `recording_menu`. The low two
+bits give hide, await layout, show/rebind, or replace, respectively. For the
+last two, read six 5-bit slots starting at bit 2. The low three bits of each
+slot are a label/glyph/action token: 1 rename, 2 info, 3 share, 4 trim,
+5 delete, 6 multi-select. The other two bits are enabled and destructive.
+Use synthetic demo rows only. Neither function can invoke recording actions.

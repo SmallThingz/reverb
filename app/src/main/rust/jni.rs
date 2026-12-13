@@ -13,19 +13,35 @@ pub(crate) union Value {
 
 #[repr(C)]
 pub(crate) struct Table {
-    _up_to_31: [*const c_void; 31],
+    _slots_0_to_5: [*const c_void; 6],
+    pub find_class: unsafe extern "system" fn(Env, *const c_char) -> Object,
+    _slots_7_to_13: [*const c_void; 7],
+    pub throw_new: unsafe extern "system" fn(Env, Object, *const c_char) -> i32,
+    _slots_15_to_30: [*const c_void; 16],
     pub get_object_class: unsafe extern "system" fn(Env, Object) -> Object,
     _slot_32: *const c_void,
-    pub get_method_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
+    pub get_method_id:
+        unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
     _slots_34_to_38: [*const c_void; 5],
     pub call_boolean_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
-    _slots_40_to_170: [*const c_void; 131],
+    _slots_40_to_62: [*const c_void; 23],
+    pub call_void_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
+    _slots_64_to_170: [*const c_void; 107],
     pub get_array_length: unsafe extern "system" fn(Env, Object) -> i32,
     _slots_172_to_175: [*const c_void; 4],
     pub new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
-    _slots_177_to_199: [*const c_void; 23],
+    _slots_177_to_180: [*const c_void; 4],
+    pub new_float_array: unsafe extern "system" fn(Env, i32) -> Object,
+    _slots_182_to_186: [*const c_void; 5],
+    pub get_int_elements: unsafe extern "system" fn(Env, Object, *mut u8) -> *mut i32,
+    _slots_188_to_194: [*const c_void; 7],
+    pub release_int_elements: unsafe extern "system" fn(Env, Object, *mut i32, i32),
+    _slots_196_to_199: [*const c_void; 4],
     pub get_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i8),
-    _slots_201_to_207: [*const c_void; 7],
+    _slots_201_to_203: [*const c_void; 3],
+    pub get_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i64),
+    pub get_float_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut f32),
+    _slots_206_to_207: [*const c_void; 2],
     pub set_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i8),
     _slots_209_to_211: [*const c_void; 3],
     pub set_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i64),
@@ -40,12 +56,20 @@ pub(crate) struct Table {
 const _: () = {
     use core::mem::{offset_of, size_of};
     let pointer = size_of::<*const c_void>();
+    assert!(offset_of!(Table, find_class) == 6 * pointer);
+    assert!(offset_of!(Table, throw_new) == 14 * pointer);
     assert!(offset_of!(Table, get_object_class) == 31 * pointer);
     assert!(offset_of!(Table, get_method_id) == 33 * pointer);
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
+    assert!(offset_of!(Table, call_void_a) == 63 * pointer);
     assert!(offset_of!(Table, get_array_length) == 171 * pointer);
     assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
+    assert!(offset_of!(Table, new_float_array) == 181 * pointer);
+    assert!(offset_of!(Table, get_int_elements) == 187 * pointer);
+    assert!(offset_of!(Table, release_int_elements) == 195 * pointer);
     assert!(offset_of!(Table, get_byte_region) == 200 * pointer);
+    assert!(offset_of!(Table, get_long_region) == 204 * pointer);
+    assert!(offset_of!(Table, get_float_region) == 205 * pointer);
     assert!(offset_of!(Table, set_byte_region) == 208 * pointer);
     assert!(offset_of!(Table, set_long_region) == 212 * pointer);
     assert!(offset_of!(Table, set_float_region) == 213 * pointer);

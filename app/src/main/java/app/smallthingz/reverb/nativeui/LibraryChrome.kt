@@ -35,3 +35,26 @@ internal class LibraryChrome private constructor(val count: Int, private val fac
         }
     }
 }
+
+/** An immutable menu plan, never a lease on a row or an action target. */
+internal class RecordingMenu private constructor(private val facts: Int, private val bits: Int) {
+    val hide get() = bits == 0
+    val awaitingLayout get() = bits == 1
+    val replace get() = bits and 3 == 3
+    fun slot(index: Int) = (bits ushr (2 + 5 * index)) and 31
+
+    fun project(requested: Boolean, laidOut: Boolean, active: Boolean, sameLifetime: Boolean,
+                busy: Boolean, canDelete: Boolean): RecordingMenu {
+        var flags = 0
+        if (requested) flags = flags or 1
+        if (laidOut) flags = flags or 2
+        if (active) flags = flags or 4
+        if (sameLifetime) flags = flags or 8
+        if (busy) flags = flags or 16
+        if (canDelete) flags = flags or 32
+        if (flags == facts) return this
+        return RecordingMenu(flags, LibraryRouter.route(0x4c4d0000, flags))
+    }
+
+    companion object { val Initial = RecordingMenu(-1, 0) }
+}

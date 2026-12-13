@@ -1,0 +1,137 @@
+//! Worker-owned FIR storage. JNI copies only complete windows and output blocks;
+//! no Java array is pinned during DSP, admission checks or nested reads.
+use crate::jni::{Env, Object};
+use core::{ffi::CStr, mem::size_of, ptr::{null, null_mut}};
+
+const MAX_FRAMES: i32 = 6913;
+const MAX_RADIUS: usize = 214;
+const TABLE: usize = 32769;
+const TILE: i32 = 128;
+// One 24 ms stereo grain at 96 kHz, including independently rounded endpoints.
+const BLOCK: i32 = 2305;
+
+struct Scratch {
+    pcm: [i16; (MAX_FRAMES as usize + 2 * MAX_RADIUS) * 2],
+    table: [f32; TABLE],
+    output: [f32; BLOCK as usize * 2],
+}
+
+extern "C" {
+    fn malloc(size: usize) -> Object;
+    fn free(ptr: Object);
+}
+
+unsafe fn throw(env: Env, name: &CStr, message: &CStr) {
+    let class = ((**env).find_class)(env, name.as_ptr());
+    if !class.is_null() {
+        ((**env).throw_new)(env, class, message.as_ptr());
+    }
+}
+
+unsafe fn checkpoint_method(env: Env, checkpoint: Object) -> Object {
+    let class = ((**env).get_object_class)(env, checkpoint);
+    if class.is_null() { return null_mut(); }
+    ((**env).get_method_id)(env, class, c"run".as_ptr(), c"()V".as_ptr())
+}
+
+unsafe fn admitted(env: Env, checkpoint: Object, run: Object) -> bool {
+    ((**env).call_void_a)(env, checkpoint, run, null());
+    ((**env).exception_check)(env) == 0
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_createScratchNative(
+    env: Env, _this: Object, table: Object, checkpoint: Object,
+) -> i64 {
+    if table.is_null() || checkpoint.is_null() || ((**env).get_array_length)(env, table) != TABLE as i32 {
+        throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle FIR scratch inputs");
+        return 0;
+    }
+    let run = checkpoint_method(env, checkpoint);
+    if run.is_null() || !admitted(env, checkpoint, run) { return 0; }
+    let scratch = malloc(size_of::<Scratch>()).cast::<Scratch>();
+    if scratch.is_null() {
+        throw(env, c"java/lang/OutOfMemoryError", c"Cannot allocate bounded shuttle FIR scratch");
+        return 0;
+    }
+    // Only borrow the initialized kernel table after a successful region copy.
+    ((**env).get_float_region)(env, table, 0, TABLE as i32, (&raw mut (*scratch).table).cast());
+    if ((**env).exception_check)(env) != 0 {
+        free(scratch.cast());
+        return 0;
+    }
+    scratch as i64
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_releaseScratchNative(
+    _env: Env, _this: Object, handle: i64,
+) {
+    free(handle as Object);
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+    env: Env, _this: Object, handle: i64, input: Object, start: i32, frames: i32, channels: i32,
+    reverse: u8, outputs: i32, count: i32, step: f64, checkpoint: Object, output: Object,
+) -> Object {
+    if handle == 0 || input.is_null() || checkpoint.is_null() || !(1..=2).contains(&channels)
+        || start < 0 || !(1..=MAX_FRAMES).contains(&frames) || !(1..=frames).contains(&outputs)
+        || !(1..=outputs).contains(&count)
+        || (!output.is_null() && ((**env).get_array_length)(env, output) != count * channels * 2)
+        || !(1.0..=6.0).contains(&step)
+        || (outputs > 1 && step != (frames - 1) as f64 / (outputs - 1) as f64)
+    {
+        throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle FIR geometry");
+        return null_mut();
+    }
+    let first_byte = i64::from(start) * i64::from(channels * 2);
+    let len = frames * channels * 2;
+    if first_byte + i64::from(len) > i64::from(((**env).get_array_length)(env, input)) {
+        throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle FIR input bounds");
+        return null_mut();
+    }
+    let run = checkpoint_method(env, checkpoint);
+    let cancelled = || !admitted(env, checkpoint, run);
+    if run.is_null() || cancelled() { return null_mut(); }
+
+    // Handle ownership is exclusive to Scratch.render. Creation initialized the table;
+    // PCM and output are uninitialized until each region copy or tile writes them.
+    let scratch = handle as *mut Scratch;
+    let radius = if step > 1.0 {
+        let support = 32.0 * step / 0.9;
+        support as i32 + (support > support as i32 as f64) as i32
+    } else { 0 };
+    let pcm = (&raw mut (*scratch).pcm).cast::<i16>().add((radius * channels) as usize);
+    ((**env).get_byte_region)(env, input, first_byte as i32, len, pcm.cast());
+    if ((**env).exception_check)(env) != 0 { return null_mut(); }
+    let out = (&raw mut (*scratch).output).cast::<f32>();
+    let mut result: Object = null_mut();
+    let mut block = 0;
+    let mut first = 0;
+    while first < count {
+        if first % TILE == 0 && cancelled() { return null_mut(); }
+        let end = (first + TILE - first % TILE).min(block + BLOCK).min(count);
+        let offset = ((first - block) * channels) as usize;
+        let packed = if output.is_null() { null_mut() } else { out.cast::<[u8; 2]>().add(offset) };
+        super::shuttle_tile(pcm, &(*scratch).table, out.add(offset), frames, channels,
+            reverse.into(), outputs, step, radius, first, end, packed);
+        first = end;
+        if end == count && cancelled() { return null_mut(); }
+        if end < count && end - block < BLOCK { continue; }
+
+        let samples = (end - block) * channels;
+        if output.is_null() {
+            if result.is_null() {
+                result = ((**env).new_float_array)(env, count * channels);
+                if result.is_null() { return null_mut(); }
+            }
+            ((**env).set_float_region)(env, result, block * channels, samples, out);
+        } else {
+            ((**env).set_byte_region)(env, output, block * channels * 2, samples * 2, out.cast());
+        }
+        if ((**env).exception_check)(env) != 0 { return null_mut(); }
+        block = end;
+    }
+    result
+}

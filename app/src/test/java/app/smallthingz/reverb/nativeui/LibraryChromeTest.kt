@@ -34,4 +34,23 @@ class LibraryChromeTest {
             }
         }
     }
+
+    @Test fun popupWaitsForLayoutAndRebindsTheRightTargets() {
+        for (flags in 0..63) {
+            fun has(bit: Int) = flags and bit != 0
+            fun render(previous: RecordingMenu) =
+                previous.project(has(1), has(2), has(4), has(8), has(16), has(32))
+            val model = render(RecordingMenu.Initial)
+            assertSame(model, render(model))
+            assertEquals(!has(1), model.hide)
+            assertEquals(has(1) && !has(2), model.awaitingLayout)
+            assertEquals(has(1) && has(2) && has(4) && !has(8), model.replace)
+            if (has(1) && has(2)) for (i in 0..5) {
+                val slot = model.slot(i)
+                assertEquals(i + 1, slot and 7)
+                assertEquals(!has(16) && (i != 4 || has(32)), slot and 8 != 0)
+                assertEquals(i == 4, slot and 16 != 0)
+            }
+        }
+    }
 }

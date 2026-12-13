@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(reverb_file_move LANGUAGES C)
-add_library(reverb_file_move SHARED no_replace_file_move.c shuttle_pcm.c)
-set_source_files_properties(shuttle_pcm.c PROPERTIES
-    COMPILE_OPTIONS "-fno-fast-math;-fno-associative-math;-ffp-contract=off")
+add_library(reverb_file_move SHARED no_replace_file_move.c)
 target_link_libraries(reverb_file_move PRIVATE m)
 set_target_properties(reverb_file_move PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
 # Stable debug paths keep the linker-generated build ID independent of checkout location.
@@ -29,7 +27,6 @@ find_program(RUSTUP rustup REQUIRED)
 get_filename_component(src "${CMAKE_CURRENT_SOURCE_DIR}/../rust" REALPATH)
 get_filename_component(ui "${src}/../../../../ui/reverb-ui" REALPATH)
 target_sources(reverb_file_move PRIVATE silence.c)
-target_sources(reverb_file_move PRIVATE capture_policy.c)
 target_sources(reverb_file_move PRIVATE capture_writer.c)
 target_sources(reverb_file_move PRIVATE pcm.c)
 set(jni_map "${CMAKE_CURRENT_SOURCE_DIR}/jni_exports.map")
@@ -52,6 +49,7 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/no_replace.rs"
         "${src}/wav.rs" "${src}/wav_jni.rs" "${src}/jni.rs" "${src}/library_jni.rs"
         "${src}/pcm.rs"
+        "${src}/shuttle_jni.rs"
         "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")

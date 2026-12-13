@@ -9,16 +9,15 @@ git show "${REVERB_BASELINE:-142bae7419055ffc219f0336822dc866c1435549}:app/src/m
 RUSTUP_AUTO_INSTALL=0 rustup run nightly-2025-09-18 cargo build --release --frozen \
     --target-dir "$out/cargo" --manifest-path app/src/main/rust/Cargo.toml
 for mode in base rust; do
-    source=$PWD/app/src/main/cpp/shuttle_pcm.c
     args=()
     case "$mode" in
-        base) source=$out/base.c; args=(-DLEGACY_RAW_FIR) ;;
+        base) args=(-DLEGACY_RAW_FIR -DPRODUCTION_SOURCE="\"$out/base.c\"") ;;
         rust) args=("$out/cargo/release/libreverb_shuttle.a") ;;
     esac
-    "${CC:-clang}" -O3 -std=c11 -Wall -Wextra -Werror \
+    "${CC:-cc}" -O3 -std=c11 -Wall -Wextra -Werror \
         -fno-fast-math -fno-associative-math -ffp-contract=off \
-        -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -DPRODUCTION_SOURCE="\"$source\"" \
-        app/src/test/cpp/shuttle_jni_bench.c "${args[@]}" -Wl,--gc-sections -Wl,--wrap=malloc -lm -o "$out/$mode"
+        -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+        app/src/test/cpp/shuttle_jni_bench.c "${args[@]}" -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=free -lm -o "$out/$mode"
 done
 cd "$out"
 for run in 1 2 3 4 5; do

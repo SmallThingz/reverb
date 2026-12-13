@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 HARNESS_SOURCE="$REPO_ROOT/app/src/test/cpp/shuttle_jni_harness.c"
-NATIVE_SOURCE="$REPO_ROOT/app/src/main/cpp/shuttle_pcm.c"
+JNI_LAYOUT="$REPO_ROOT/app/src/main/cpp/jni_layout.h"
 OUTPUT_DIR="$REPO_ROOT/app/build/native-shuttle-host"
 
 if [ "$#" -eq 2 ] && [ "$1" = "--output-dir" ]; then
@@ -44,24 +44,18 @@ command -v "$CC_BIN" >/dev/null 2>&1 || { echo "C compiler not found: $CC_BIN" >
 command -v "$GCOV_BIN" >/dev/null 2>&1 || { echo "gcov not found: $GCOV_BIN" >&2; exit 2; }
 
 RUST="$REPO_ROOT/app/src/main/rust"
-sha256sum "$NATIVE_SOURCE" "$RUST/visualization.rs" "$RUST/visualization_ffi.rs" \
-    "$RUST/silence.rs" \
-    "$RUST/capture_writer.rs" \
-    "$RUST/wav.rs" \
-    "$RUST/pcm.rs" "$RUST/phase.rs" \
-    "$RUST/library.rs" "$REPO_ROOT/ui/reverb-ui/src/lib.rs" "$REPO_ROOT/ui/reverb-ui/Cargo.toml" \
-    "$RUST/shuttle.rs" "$RUST/Cargo.toml" "$RUST/Cargo.lock" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_shuttle_host.sh" > "$OUTPUT_DIR/source-bindings.sha256"
+sha256sum "$JNI_LAYOUT" "$RUST"/*.rs "$REPO_ROOT/ui/reverb-ui/src/lib.rs" "$REPO_ROOT/ui/reverb-ui/Cargo.toml" \
+    "$RUST/Cargo.toml" "$RUST/Cargo.lock" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_shuttle_host.sh" > "$OUTPUT_DIR/source-bindings.sha256"
 "$CC_BIN" --version > "$OUTPUT_DIR/compiler-version.txt" 2>&1
 "$GCOV_BIN" --version > "$OUTPUT_DIR/gcov-version.txt" 2>&1
-RUSTUP_AUTO_INSTALL=0 rustup run nightly-2025-09-18 cargo build --frozen --release \
+RUSTFLAGS="-Zsanitizer=address" RUSTUP_AUTO_INSTALL=0 rustup run nightly-2025-09-18 cargo build --frozen --release \
     --manifest-path "$RUST/Cargo.toml" --target-dir "$OUTPUT_DIR/cargo"
 set -- "$OUTPUT_DIR/cargo/release/libreverb_shuttle.a"
 if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O0 -g --coverage \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -fno-fast-math -fno-associative-math -ffp-contract=off \
     -I"$JAVA_ROOT/include" -I"$JAVA_ROOT/include/linux" \
-    -DPRODUCTION_SOURCE="\"$NATIVE_SOURCE\"" \
-    "$HARNESS_SOURCE" "$@" -Wl,--gc-sections -Wl,--wrap=malloc -lm -o "$OUTPUT_DIR/shuttle-jni-harness" \
+    "$HARNESS_SOURCE" "$@" -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=free -lm -o "$OUTPUT_DIR/shuttle-jni-harness" \
     > "$OUTPUT_DIR/compile.stdout" 2> "$OUTPUT_DIR/compile.stderr"; then
     COMPILE_STATUS=0
 else

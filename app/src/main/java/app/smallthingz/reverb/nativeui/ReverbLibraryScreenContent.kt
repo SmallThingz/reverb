@@ -109,7 +109,7 @@ internal class ReverbLibraryScreenContent(
     private var activeMenu: MenuLifetime? = null
     private class PointerMenuOrigin(val id: String, val anchor: View, val point: NativeMenuOrigin)
     private var pointerMenuOrigin: PointerMenuOrigin? = null
-    private var menuAwaitingLayout = false
+    private var menuModel = RecordingMenu.Initial
     private var selectionBackActive = false
     private var selectionBackProgress = 0f
     private var selectionBackDirection = 1f
@@ -494,33 +494,51 @@ internal class ReverbLibraryScreenContent(
             }
         }
         val recording = value.menuRecording
-        if (recording == null) {
+        val anchor = recording?.let { list.attachedRecordingAnchor(it.id) }
+        val active = activeMenu
+        val laidOut = anchor?.isLaidOut == true
+        val existing = if (recording != null && laidOut)
+            menuLifetimes.firstOrNull { it.id == recording.id && it.anchor === anchor } else null
+        val model = menuModel.project(
+            requested = recording != null,
+            laidOut = laidOut,
+            active = active != null,
+            sameLifetime = active != null && active === existing,
+            busy = recording != null && (recording.id in value.list.activeMutationIds ||
+                recording.id in value.list.localOperationBusyIds),
+            canDelete = value.acceptsDeletions,
+        )
+        menuModel = model
+        if (model.hide) {
             pointerMenuOrigin = null
-            activeMenu?.let { menus.hide(it.identity) }
+            active?.let { menus.hide(it.identity) }
             activeMenu = null
-            menuAwaitingLayout = false
             return
         }
-        val anchor = list.attachedRecordingAnchor(recording.id)
-        if (anchor == null || !anchor.isLaidOut) { menuAwaitingLayout = true; return }
-        menuAwaitingLayout = false
+        if (model.awaitingLayout) return
+        checkNotNull(recording)
+        checkNotNull(anchor)
         pointerMenuOrigin = pointerMenuOrigin?.takeIf { it.id == recording.id && it.anchor === anchor }
-        val lifetime = menuLifetimes.firstOrNull { it.id == recording.id && it.anchor === anchor }
-            ?: MenuLifetime(recording.id, anchor).also(menuLifetimes::add)
-        if (activeMenu !== lifetime) activeMenu?.let { menus.hide(it.identity) }
+        val lifetime = existing ?: MenuLifetime(recording.id, anchor).also(menuLifetimes::add)
+        if (model.replace) menus.hide(checkNotNull(active).identity)
         activeMenu = lifetime
-        val busy = recording.id in value.list.activeMutationIds || recording.id in value.list.localOperationBusyIds
-        fun item(label: Int, icon: ReverbIcon, enabled: Boolean = !busy, destructive: Boolean = false,
-                 action: () -> Unit) = ReverbMenuAction(context.getString(label), icon, destructive, enabled, action)
-        menus.show(lifetime.identity, anchor, listOf(
-            item(R.string.rename_recording, ReverbIcon.Edit) { owner.rename(recording) },
-            item(R.string.recording_info, ReverbIcon.Info) { owner.info(recording) },
-            item(R.string.share_recording, ReverbIcon.Share) { owner.share(recording) },
-            item(R.string.trim_recording, ReverbIcon.Trim) { owner.trim(recording) },
-            item(R.string.delete_recording, ReverbIcon.Delete, !busy && value.acceptsDeletions,
-                destructive = true) { owner.deleteRecordings(listOf(recording)) },
-            item(R.string.multi_select, ReverbIcon.MultiSelect) { owner.multiSelect(recording) },
-        ), origin = pointerMenuOrigin?.point, onDismissRequest = owner::dismissMenu)
+        // Rebind fresh target leases even when the model is unchanged.
+        val actions = List(6) { index ->
+            val slot = model.slot(index)
+            fun item(label: Int, icon: ReverbIcon, action: () -> Unit) =
+                ReverbMenuAction(context.getString(label), icon, slot and 16 != 0, slot and 8 != 0, action)
+            when (slot and 7) {
+                1 -> item(R.string.rename_recording, ReverbIcon.Edit) { owner.rename(recording) }
+                2 -> item(R.string.recording_info, ReverbIcon.Info) { owner.info(recording) }
+                3 -> item(R.string.share_recording, ReverbIcon.Share) { owner.share(recording) }
+                4 -> item(R.string.trim_recording, ReverbIcon.Trim) { owner.trim(recording) }
+                5 -> item(R.string.delete_recording, ReverbIcon.Delete) { owner.deleteRecordings(listOf(recording)) }
+                6 -> item(R.string.multi_select, ReverbIcon.MultiSelect) { owner.multiSelect(recording) }
+                else -> error("Invalid recording menu slot")
+            }
+        }
+        menus.show(lifetime.identity, anchor, actions, origin = pointerMenuOrigin?.point,
+            onDismissRequest = owner::dismissMenu)
     }
 
     /** Parent source selection predictive owner is registered before lazily created row owners. */
@@ -616,7 +634,7 @@ internal class ReverbLibraryScreenContent(
                         validation = renameHeader?.presentation?.owner?.state?.error != null)
             }
         }
-        if (menuAwaitingLayout) presentation?.let(::renderMenu)
+        if (menuModel.awaitingLayout) presentation?.let(::renderMenu)
     }
     override fun close() {
         if (closed) return

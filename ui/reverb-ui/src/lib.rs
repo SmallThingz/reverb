@@ -483,3 +483,47 @@ pub mod library_chrome {
         model
     }
 }
+
+/// Recording popup presentation. A missing layout is not a dismissal:
+/// the current popup must stay alive until the replacement has an anchor.
+pub mod recording_menu {
+    pub const REQUESTED: i32 = 1;
+    pub const LAID_OUT: i32 = 2;
+    pub const HAS_ACTIVE: i32 = 4;
+    pub const SAME_LIFETIME: i32 = 8;
+    pub const BUSY: i32 = 16;
+    pub const CAN_DELETE: i32 = 32;
+
+    // Low two bits: hide, await layout, show/rebind, or replace.
+    const HIDE: i32 = 0;
+    const WAIT: i32 = 1;
+    const SHOW: i32 = 2;
+    const REPLACE: i32 = 3;
+    const RENAME: u32 = 1;
+    const INFO: u32 = 2;
+    const SHARE: u32 = 3;
+    const TRIM: u32 = 4;
+    const DELETE: u32 = 5;
+    const MULTI_SELECT: u32 = 6;
+    const ENABLED: u32 = 8;
+    const DESTRUCTIVE: u32 = 16;
+
+    pub fn project(facts: i32) -> i32 {
+        if facts & REQUESTED == 0 { return HIDE; }
+        if facts & LAID_OUT == 0 { return WAIT; }
+        let mut word = if facts & (HAS_ACTIVE | SAME_LIFETIME) == HAS_ACTIVE {
+            REPLACE
+        } else {
+            SHOW
+        } as u32;
+        let enabled = if facts & BUSY == 0 { ENABLED } else { 0 };
+        let delete = if facts & CAN_DELETE != 0 { enabled } else { 0 };
+        word |= (RENAME | enabled) << 2;
+        word |= (INFO | enabled) << 7;
+        word |= (SHARE | enabled) << 12;
+        word |= (TRIM | enabled) << 17;
+        word |= (DELETE | DESTRUCTIVE | delete) << 22;
+        word |= (MULTI_SELECT | enabled) << 27;
+        word as i32
+    }
+}
