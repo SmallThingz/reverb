@@ -33,6 +33,8 @@ fun main() {
     var packedCount = 0
     ShuttlePcmNative.openRun().use {
         for ((frames, outputs) in listOf(4 to 1, 7 to 2, 31 to 31, 257 to 234,
+            // Exact 2x and a one-frame change either way, crossing a tile edge.
+            256 to 129, 257 to 129, 258 to 129, 3457 to 2305, 6913 to 1153,
             2534 to 2304, 6912 to 2304, 6913 to 2306, 6913 to 6913)) {
             for (channels in 1..2) for (reverse in listOf(false, true)) {
                 val first = 13

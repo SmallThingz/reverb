@@ -198,6 +198,13 @@ available. Bits 0–2 of the result enable trim controls, active display and
 preparing indicator. Bits 3–4 select no clock, trim clock or ordinary clock.
 Bits 5–7 set seek readiness, fine-seek enablement and the playing indicator.
 
+`player_binding(facts)` extends that projection with error presence (bit 13),
+target (bits 14–15: playhead, start, end) and bits 16–18 from the previous
+result, initially zero for each recording revision. The low byte is unchanged.
+Bits 8–10 identify the pointer tree; bits 11–12 retain the interaction key (0),
+switch to the selected trim target (1) or use playhead plus prepared state (2).
+Apply these instructions only when the low 16 input bits change.
+
 `player_source(facts)` accepts synthetic matched, prepared, playing, requested,
 trim, dragging, visible, resumed, waveform authorized, deferred, owned and
 started flags (bits 0–11). Bits 0–5 select ready, offer pause, preparing,

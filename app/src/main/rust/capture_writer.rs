@@ -56,7 +56,7 @@ pub(crate) fn reverb_writer_available(
     align(bytes, frame)
 }
 
-pub(crate) fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
+fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
     if frame <= 0 || rate <= 0 || limit <= 0 {
         return 0;
     }
@@ -68,6 +68,14 @@ pub(crate) fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) 
     };
     // Retain several immutable chunks even for very small windows.
     align((window / MIN_CHUNKS).max(frame).min(MAX_PAYLOAD), frame)
+}
+
+/// Configuration-scoped grant for aligned writes strictly inside a chunk.
+/// Looping capacity is independent of the amount retained. One-shot must
+/// recheck its live byte/time budget on every append, even inside the cap.
+pub(crate) fn reverb_writer_grant(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
+    let cap = reverb_writer_limit(mode, limit, rate, frame);
+    if cap > 0 && mode & LOOPING == 0 { -1 } else { cap }
 }
 
 pub(crate) fn reverb_writer_trim(

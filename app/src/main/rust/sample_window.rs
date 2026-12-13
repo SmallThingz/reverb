@@ -379,6 +379,9 @@ enum Boot {
     Dismissed, Enabled, FailedStop, IntentCleared, CancelResume, CancelNotices,
     Queue, Known, AwaitingProof, Discover, ResetQueue, Report, Offer, Replace,
     Available, Offered, Post, RefreshProof, Started, AutoDismissed, Start,
+    OwnsResume, SameTerminal, FailedCleared, AutoAvailable, HasAuto, Retire,
+    HasManual, CancelManual, Reserve, PostAuto, Delivered, SaveError, Suppress,
+    HasFailure, Unexpected, CancelOwner, ClaimFailure, PublishClaim,
 }
 
 #[derive(Clone, Copy)]
@@ -412,9 +415,75 @@ fn boot_worker(mode: i32, act: impl Fn(Boot) -> Result<bool, Failure>) -> Result
         }
         Ok(())
     };
+    // Re-read the atomics after every boundary at which a stale resume could
+    // publish. Never use delivery permission to decide whether to start it.
+    let eligible = || -> Result<bool, Failure> {
+        Ok(!act(Dismissed)? && !act(AutoDismissed)? && act(OwnsResume)? && act(SameTerminal)?)
+    };
+    let fallback = || {
+        if !act(FailedCleared)? && eligible()? { offer(true)?; }
+        Ok(())
+    };
+    let publish = || {
+        if act(AutoAvailable)? {
+            if act(HasAuto)? { act(Retire)?; }
+            if act(HasManual)? { act(CancelManual)?; }
+            if !eligible()? { return Ok(()); }
+            // notify() can throw after changing either slot. Reserve first.
+            act(Reserve)?;
+            if act(PostAuto)? { act(Delivered)?; return Ok(()); }
+        }
+        if act(HasAuto)? { act(Retire)?; }
+        fallback()
+    };
     match mode {
         1 => return discover(),
-        2 => return offer(true),
+        4 => {
+            // No notice has been supplied: eligible requires an unclaimed terminal.
+            if !eligible()? { return Ok(()); }
+            if !act(HasFailure)? { return act(CancelOwner).map(|_| ()); }
+            let enabled = if act(Unexpected)? { true } else {
+                match act(Enabled) {
+                    Ok(value) => value,
+                    Err(Failure::Caught) => {
+                        act(Report)?;
+                        return act(CancelOwner).map(|_| ());
+                    }
+                    Err(Failure::Pending) => return Err(Failure::Pending),
+                }
+            };
+            // Reading durable intent may have stopped or replaced us, or granted
+            // a recorder failure the exclusive right to publish its own terminal.
+            if !eligible()? { return Ok(()); }
+            if !enabled { act(CancelOwner)?; }
+            else if act(ClaimFailure)? { act(PublishClaim)?; }
+            return Ok(());
+        }
+        2 | 3 => {
+            // An accepted terminal stop must not restore the manual reminder.
+            if mode == 3 && act(FailedCleared)? && eligible()? {
+                match act(CancelManual) {
+                    Ok(_) => { act(RefreshProof)?; }
+                    Err(Failure::Caught) => { act(Report)?; }
+                    Err(Failure::Pending) => return Err(Failure::Pending),
+                }
+            }
+            if !eligible()? { return Ok(()); }
+            discover()?;
+            if !act(Known)? || !eligible()? { return Ok(()); }
+            return match publish() {
+                Err(Failure::Caught) => {
+                    act(SaveError)?;
+                    match act(Retire).and_then(|_| fallback()) {
+                        Err(Failure::Caught) => { act(Suppress)?; }
+                        other => other?,
+                    }
+                    act(Report)?;
+                    Ok(())
+                }
+                other => other,
+            };
+        }
         0 => {}
         _ => return Err(Failure::Caught),
     }

@@ -122,6 +122,11 @@ pub extern "C" fn player_controls(facts: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn player_binding(facts: i32) -> i32 {
+    reverb_ui::seek::binding(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn player_chrome(facts: i32) -> i32 {
     reverb_ui::seek::player(facts)
 }

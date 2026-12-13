@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_clock,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_lookup,library_pending,library_progress,library_publication,library_reopen,library_undo,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_clock,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_lookup,library_pending,library_progress,library_publication,library_reopen,library_undo,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_binding,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -95,6 +95,7 @@ for (const op of [36, 37, 40, 41, 44, 45, 48, 49])
 for (let f = 0; f < 4096; f++) console.log(exports.player_source(f));
 for (let f = 0; f < 512; f++) console.log(exports.player_controls((f & 63) | ((f & 64) << 1) | ((f & 384) << 6)));
 for (let facts = 0; facts < 8192; facts++) console.log(exports.player_chrome(facts));
+for (let word = 0; word < 512; word++) console.log(exports.player_binding((word & 7) | ((word >> 3) << 13)));
 for (const hz of [20, 21, 999, 19999, 20000]) for (let db = -96; db <= 0; db++)
     console.log(exports.curve_controls(hz === 20 ? 0 : 20, hz, hz === 20000 ? 0 : 20000, db).toString());
 for (let dx = -190; dx <= 190; dx++) for (const dy of [-111, -4, 0, 81])

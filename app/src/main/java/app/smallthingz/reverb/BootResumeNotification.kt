@@ -347,9 +347,12 @@ internal class BootResumeNoticeController(
 
     // Ordered like sample_window::Boot. Exception identity and atomic owners stay
     // local to each invocation, including reentry from the notification callbacks.
-    private fun worker(mode: Int) {
+    private fun worker(mode: Int, owner: AutomaticResume? = null, notice: BootAutomaticNotice? = null,
+        ended: BootResumeFailure? = null) {
+        var primary: Exception? = null
+        var publishing = false
         var failure: Exception? = null
-        val ok = CapturePolicy.bootWorker(mode) { op ->
+        val effect = java.util.function.IntUnaryOperator { op ->
             try {
                 val result = when (op) {
                     0 -> dismissed.get()
@@ -378,6 +381,30 @@ internal class BootResumeNoticeController(
                     18 -> has(Notice.STARTED)
                     19 -> automaticStatusDismissed.get()
                     20 -> { startResume(); true }
+                    21 -> activeResume.get() === owner!!
+                    22 -> owner!!.terminal.get().let { it == null || it === notice }
+                    23 -> (notice as? BootAutomaticNotice.Failed)?.intentCleared == true
+                    24 -> { publishing = true; automaticDeliveryAvailable() }
+                    25 -> has(Notice.AUTOMATIC)
+                    26 -> { retireAutomaticNotice(); true }
+                    27 -> has(Notice.MANUAL)
+                    28 -> { cancel(); record(Change.MANUAL, false); true }
+                    29 -> { record(Change.RESERVE); automaticNoticeOwner = owner; true }
+                    30 -> postAutomatic(checkNotNull(notice))
+                    31 -> { record(Change.DELIVERED, (notice as? BootAutomaticNotice.Failed)?.intentCleared == true); true }
+                    32 -> { primary = checkNotNull(failure); true }
+                    33 -> {
+                        val error = checkNotNull(primary)
+                        if (failure !== error) error.addSuppressed(checkNotNull(failure))
+                        failure = error
+                        true
+                    }
+                    34 -> ended != null
+                    35 -> ended == BootResumeFailure.UNEXPECTED
+                    36 -> { cancelAutomaticResume(owner!!); true }
+                    37 -> owner!!.terminal.compareAndSet(null, BootAutomaticNotice.Failed(checkNotNull(ended)))
+                    // A claimed terminal is immutable. Reentry cannot swap it or end another owner.
+                    38 -> { publishTerminal(owner!!, checkNotNull(owner.terminal.get())); true }
                     else -> error("Unknown boot effect")
                 }
                 if (result) 1 else 0
@@ -386,7 +413,12 @@ internal class BootResumeNoticeController(
                 -1
             }
         }
-        if (!ok) throw checkNotNull(failure)
+        try {
+            if (!CapturePolicy.bootWorker(mode, effect)) throw checkNotNull(failure)
+        } finally {
+            // Also required when a JVM Error escapes an effect with a reserved slot.
+            if (publishing) refreshProof()
+        }
     }
 
     fun onBoot(finished: () -> Unit) {
@@ -409,7 +441,7 @@ internal class BootResumeNoticeController(
         activeResume.set(owner)
         try {
             val work = resume({ retryAllowed(owner) }, BootResumeEvents(
-                attempting = { deadline -> publishAutomatic(owner, BootAutomaticNotice.Trying(deadline)) },
+                attempting = { deadline -> worker(2, owner, BootAutomaticNotice.Trying(deadline)) },
                 ended = { failure -> endResume(owner, failure) },
                 cancel = { cancelAutomaticResume(owner) },
                 captureBindingAccepted = { if (retryAllowed(owner)) owner.captureBindingAccepted = true },
@@ -425,19 +457,8 @@ internal class BootResumeNoticeController(
         }
     }
 
-    private fun endResume(owner: AutomaticResume, failure: BootResumeFailure?) {
-        if (!retryAllowed(owner)) return
-        if (failure == null) return cancelAutomaticResume(owner)
-        val enabled = try { failure == BootResumeFailure.UNEXPECTED || readEnabled() }
-        catch (error: Exception) {
-            report(error)
-            return cancelAutomaticResume(owner)
-        }
-        if (!retryAllowed(owner)) return
-        if (!enabled) return cancelAutomaticResume(owner)
-        val notice = BootAutomaticNotice.Failed(failure)
-        if (owner.terminal.compareAndSet(null, notice)) publishTerminal(owner, notice)
-    }
+    private fun endResume(owner: AutomaticResume, failure: BootResumeFailure?) =
+        worker(4, owner, ended = failure)
 
     /** Called at the current recorder intent transition. No platform notification work on that thread. */
     fun captureFailed(notice: BootAutomaticNotice.Failed): Boolean {
@@ -451,14 +472,7 @@ internal class BootResumeNoticeController(
     }
 
     private fun publishTerminal(owner: AutomaticResume, notice: BootAutomaticNotice.Failed) {
-        if (notice.intentCleared && mayPublish(owner, notice)) {
-            try {
-                cancel()
-                record(Change.MANUAL, false)
-                refreshProof()
-            } catch (error: Exception) { report(error) }
-        }
-        publishAutomatic(owner, notice)
+        worker(3, owner, notice)
         if (activeResume.compareAndSet(owner, null)) automaticNoticeOwner = null
     }
 
@@ -466,51 +480,6 @@ internal class BootResumeNoticeController(
         !dismissed.get() && !automaticStatusDismissed.get() && activeResume.get() === owner
 
     private fun retryAllowed(owner: AutomaticResume): Boolean = current(owner) && owner.terminal.get() == null
-
-    private fun mayPublish(owner: AutomaticResume, notice: BootAutomaticNotice): Boolean = current(owner) &&
-        owner.terminal.get().let { it == null || it === notice }
-
-    private fun publishAutomatic(owner: AutomaticResume, notice: BootAutomaticNotice) {
-        if (!mayPublish(owner, notice)) return
-        // Unknown registry state cannot license a second boot notice in the other channel.
-        // Keep the helper independent, and retry discovery at the next notice transition.
-        discoverOnWorker()
-        if (!has(Notice.KNOWN) || !mayPublish(owner, notice)) return
-        try {
-            if (automaticDeliveryAvailable()) {
-                if (has(Notice.AUTOMATIC)) retireAutomaticNotice()
-                if (has(Notice.MANUAL)) {
-                    cancel()
-                    record(Change.MANUAL, false)
-                }
-                if (!mayPublish(owner, notice)) return
-                record(Change.RESERVE) // A throwing notify call can leave either owned slot present.
-                automaticNoticeOwner = owner
-                if (postAutomatic(notice)) {
-                    record(Change.DELIVERED, (notice as? BootAutomaticNotice.Failed)?.intentCleared == true)
-                    return
-                }
-            }
-            if (has(Notice.AUTOMATIC)) retireAutomaticNotice()
-            offerFallback(owner, notice)
-        } catch (error: Exception) {
-            try {
-                // A failing platform publication may already have changed its exact notification slot.
-                retireAutomaticNotice()
-                offerFallback(owner, notice)
-            } catch (fallbackError: Exception) {
-                if (fallbackError !== error) error.addSuppressed(fallbackError)
-            }
-            report(error)
-        } finally {
-            refreshProof()
-        }
-    }
-
-    private fun offerFallback(owner: AutomaticResume, notice: BootAutomaticNotice) {
-        if ((notice as? BootAutomaticNotice.Failed)?.intentCleared != true && mayPublish(owner, notice))
-            worker(2)
-    }
 
     fun dismiss() {
         if (!dismissed.compareAndSet(false, true)) return

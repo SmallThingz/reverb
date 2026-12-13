@@ -11,7 +11,8 @@ internal object CaptureWriter {
     }
 
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
-    external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
+    /** Zero: disabled. Negative: plan every append. Positive: exclusive aligned append ceiling. */
+    external fun grant(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
     const val ACTIVE_BOUNDARY = -1L
     const val RETIRE = -2L

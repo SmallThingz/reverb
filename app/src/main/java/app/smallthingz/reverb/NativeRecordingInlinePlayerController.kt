@@ -15,8 +15,6 @@ import app.smallthingz.reverb.nativeui.LibraryPlayerUiState
 import smallthingz.ui.components.waveform.ProgressiveWaveformData
 import app.smallthingz.reverb.nativeui.SpringFineSeekBinding
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.properties.ReadWriteProperty
-import kotlin.reflect.KProperty
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -37,7 +35,7 @@ private object EmptyInlineWaveform {
     val frame = ProgressiveWaveformData(coarse, 0, detail, 0, false)
 }
 
-internal data class NativeInlinePlayerCallbacks(
+internal class NativeInlinePlayerCallbacks(
     val onTrimRequestConsumed: () -> Unit,
     val onTrimSaved: (RecordingEntity) -> Unit,
     val onTrimStateUncertain: () -> Unit,
@@ -55,13 +53,14 @@ internal data class NativeInlinePlayerInput(
     val callbacks: NativeInlinePlayerCallbacks,
     val waveformReadAllowed: Boolean = true,
 )
-internal data class NativeInlinePlayerPresentation(
+internal class NativeInlinePlayerPresentation(
     val state: LibraryPlayerUiState,
     val actions: LibraryPlayerActions,
     val fineSeek: SpringFineSeekBinding,
     val waveform: ProgressiveWaveformData,
     val waveformLoading: Boolean,
     val waveformMorphStarted: Boolean,
+    val nodeKey: Byte,
 )
 
 private enum class WaveformReadAdmission { PENDING, CLAIMED, REVOKED }
@@ -95,7 +94,8 @@ internal class NativeRecordingInlinePlayerController(
     private val recordingId = initial.recording.id
     private var closed = false
     private var deliveryPosted = false
-    private var trimSaving by observed(false)
+    private var trimSaving = false
+        set(value) { if (field != value) { field = value; invalidate() } }
     private val activeTrimReceiver = AtomicReference<InlineTrimResultReceiver?>(null)
     private var backActive = false
     private var backProgress = 0f
@@ -109,16 +109,6 @@ internal class NativeRecordingInlinePlayerController(
     init {
         session.start()
         invalidate()
-    }
-
-    private fun <T> observed(initial: T): ReadWriteProperty<Any?, T> = object : ReadWriteProperty<Any?, T> {
-        private var value = initial
-        override fun getValue(thisRef: Any?, property: KProperty<*>): T = value
-        override fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
-            if (this.value == value) return
-            this.value = value
-            invalidate()
-        }
     }
 
     private fun invalidate() {
@@ -213,32 +203,48 @@ internal class NativeRecordingInlinePlayerController(
         val playbackBookkeeping = InlinePlayerBookkeeping()
         private val revisionScope = CoroutineScope(rowScope.coroutineContext + Job(rowScope.coroutineContext[Job]))
         private var disposed = false
-        private var prepared by observed(false)
-        private var isPlaying by observed(false)
-        private var trimPlaybackStarting by observed(false)
+        private var prepared = false
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var isPlaying = false
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var trimPlaybackStarting = false
+            set(value) { if (field != value) { field = value; invalidate() } }
         private var trimStartGeneration = 0L
         // Primitive fields avoid boxing every scrub and trim preview position.
         private var currentPosition = 0
             set(value) { if (field != value) { field = value; invalidate() } }
         private val trimClockIdentity = Any()
-        private var trimClock by observed<PlaybackPositionAnchor?>(null)
-        private var duration by observed(recording.durationMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
-        private var isScrubbing by observed(false)
+        private var trimClock: PlaybackPositionAnchor? = null
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var duration = recording.durationMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var isScrubbing = false
+            set(value) { if (field != value) { field = value; invalidate() } }
         private var ordinaryScrubAuthority: RecordingScrubAuthority? = null
-        var trimMode by observed(false)
+        var trimMode = false
+            set(value) { if (field != value) { field = value; invalidate() } }
         private var trimStartMillis = 0
             set(value) { if (field != value) { field = value; invalidate() } }
         private var trimEndMillis = duration
             set(value) { if (field != value) { field = value; invalidate() } }
-        var trimError by observed<String?>(null)
-        private var fineSeekTarget by observed(InlineFineSeekTarget.PLAYHEAD)
-        private var coarseWaveform by observed(EmptyInlineWaveform.coarse)
-        private var coarseBuiltCount by observed(0)
-        private var detailWaveform by observed(EmptyInlineWaveform.detail)
-        private var detailBuiltCount by observed(0)
-        private var waveformPass by observed(RangeWaveformPass.COARSE)
-        private var waveformLoading by observed(!deferredWaveform)
-        private var waveformMorphStarted by observed(false)
+        var trimError: String? = null
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var fineSeekTarget = InlineFineSeekTarget.PLAYHEAD
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var coarseWaveform = EmptyInlineWaveform.coarse
+            set(value) { if (field !== value) { field = value; invalidate() } }
+        private var coarseBuiltCount = 0
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var detailWaveform = EmptyInlineWaveform.detail
+            set(value) { if (field !== value) { field = value; invalidate() } }
+        private var detailBuiltCount = 0
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var waveformPass = RangeWaveformPass.COARSE
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var waveformLoading = !deferredWaveform
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var waveformMorphStarted = false
+            set(value) { if (field != value) { field = value; invalidate() } }
         private var lastWaveform = EmptyInlineWaveform.frame
         private var lastCoarse = EmptyInlineWaveform.coarse
         private var lastDetail = EmptyInlineWaveform.detail
@@ -1042,20 +1048,7 @@ internal class NativeRecordingInlinePlayerController(
         private val fineSeekUpdateShuttle: (Float, Float) -> Unit = ::updateInlineFineSeekShuttle
         private val fineSeekEndAdjust: () -> Unit = ::endInlineFineSeek
         private val fineSeekCancelAdjust: () -> Unit = ::pauseForLifecycle
-        private var presentationFineSeekTarget = InlineFineSeekTarget.PLAYHEAD
-        private var presentationFineSeekKey = "$key:$presentationFineSeekTarget"
-        private var presentationOrdinaryPrepared = false
-
-        private fun currentFineSeekInteractionKey(): String {
-            val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
-            if (presentationFineSeekTarget != target || !trimMode && presentationOrdinaryPrepared != prepared) {
-                presentationFineSeekTarget = target
-                presentationOrdinaryPrepared = prepared
-                presentationFineSeekKey = if (trimMode) "$key:$target" else "$key:$target:$prepared"
-            }
-            return presentationFineSeekKey
-        }
-
+        private var presentationFineSeekKey = "$key:${InlineFineSeekTarget.PLAYHEAD}"
         private var lastPlayerFacts = -1
         private var playerChrome = 0
         private var lastFineSeek: SpringFineSeekBinding? = null
@@ -1064,7 +1057,7 @@ internal class NativeRecordingInlinePlayerController(
             val enabled = playerChrome and 64 != 0
             val playing = playerChrome and 128 != 0
             val seconds = duration.toFloat() / 1000f
-            val key = currentFineSeekInteractionKey()
+            val key = presentationFineSeekKey
             val previous = lastFineSeek
             if (previous != null && previous.enabled == enabled && previous.isPlaying == playing &&
                 previous.durationSeconds == seconds && previous.interactionKey == key) return previous
@@ -1083,10 +1076,15 @@ internal class NativeRecordingInlinePlayerController(
                 (if (isScrubbing) 64 else 0) or (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
                 (if (backActive) 256 else 0) or (if (trimPlaybackStarting) 512 else 0) or
                 (if (isPlaying) 1024 else 0) or (if (source and 4 != 0) 2048 else 0) or
-                (if (!trimMode && RecordingPlayback.canScrub(recording)) 4096 else 0)
+                (if (!trimMode && RecordingPlayback.canScrub(recording)) 4096 else 0) or
+                (if (trimError != null) 8192 else 0) or (fineSeekTarget.ordinal shl 14)
             // Keep continuous progress and the live clock out of the discrete cache.
             if (facts != lastPlayerFacts) {
-                playerChrome = inlinePlayerChrome(facts)
+                playerChrome = inlinePlayerBinding(facts, playerChrome)
+                when (playerChrome and 0x1800) {
+                    0x0800 -> presentationFineSeekKey = "$key:$fineSeekTarget"
+                    0x1000 -> presentationFineSeekKey = "$key:${InlineFineSeekTarget.PLAYHEAD}:$prepared"
+                }
                 lastPlayerFacts = facts
             }
             val state = LibraryPlayerUiState(key, prepared, isPlaying, duration, currentPosition, trimMode, trimSaving,
@@ -1111,7 +1109,8 @@ internal class NativeRecordingInlinePlayerController(
                 lastCoarse = coarseWaveform
                 lastDetail = detailWaveform
             }
-            return NativeInlinePlayerPresentation(state, presentationActions, fineSeek, lastWaveform, waveformLoading, waveformMorphStarted)
+            return NativeInlinePlayerPresentation(state, presentationActions, fineSeek, lastWaveform,
+                waveformLoading, waveformMorphStarted, nodeKey = ((playerChrome ushr 8) and 7).toByte())
         }
 
         override fun close() {

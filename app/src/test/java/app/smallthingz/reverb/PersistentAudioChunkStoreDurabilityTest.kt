@@ -23,6 +23,32 @@ import org.junit.Test
 
 class PersistentAudioChunkStoreDurabilityTest {
     @Test
+    fun loopingAppendGrantFollowsLiveResizeAndExactChunkEdges() = withStoreRoot { root ->
+        val pcm = pcmBytes(1066)
+        PersistentAudioChunkStore(root).use { store ->
+            fun append(offset: Int, bytes: Int, chunks: Int) {
+                assertEquals(bytes, store.append(pcm, offset, bytes))
+                assertEquals(chunks, requireNotNull(store.peekSnapshot()).chunkCount)
+            }
+            configure(store, 65536)
+            append(0, 32, 1)
+            configure(store, 256) // 16-byte cap: seal the existing oversized chunk first.
+            append(32, 6, 2)
+            append(38, 10, 2) // Exact edge seals now, not on the next append.
+            configureTime(store, 1) // 1000-byte cap; no new chunk for an inner write.
+            append(48, 18, 3)
+            append(66, 996, 4) // Cross the new edge by 14 bytes.
+            configure(store, 32768)
+            append(1062, 4, 4)
+            assertArrayEquals(pcm, readAll(store))
+        }
+        PersistentAudioChunkStore(root).use { store ->
+            configure(store, 32768)
+            assertArrayEquals(pcm, readAll(store))
+        }
+    }
+
+    @Test
     fun failedIndexPublicationKeepsPreviousSlotAndRetryCreatesFreshStaging() = withStoreRoot { root ->
         val target = File(root, BUFFER_INDEX_A_FILE_NAME)
         val previous = pcmBytes(64)

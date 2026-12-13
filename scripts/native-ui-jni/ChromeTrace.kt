@@ -62,6 +62,7 @@ fun main() {
     for (facts in 0..511) println(LibraryRouter.route(0x504c0001,
         (facts and 63) or ((facts and 64) shl 1) or ((facts and 384) shl 6)))
     for (facts in 0..8191) println(LibraryRouter.route(0x504c0000, facts))
+    for (word in 0..511) println(LibraryRouter.route(0x504c0003, (word and 7) or ((word ushr 3) shl 13)))
     for (hz in intArrayOf(20, 21, 999, 19999, 20000)) for (db in -96..0)
         println(LibraryRouter.curveControls(if (hz == 20) 0 else 20, hz, if (hz == 20000) 0 else 20000, db))
     for (dx in -190..190) for (dy in intArrayOf(-111, -4, 0, 81))

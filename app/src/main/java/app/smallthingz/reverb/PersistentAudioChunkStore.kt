@@ -350,6 +350,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private var activePayloadCrc = CRC32()
     private val writerMode: Int get() = retentionMode.storageCode.toInt() or
         (if (overwriteOldest) CaptureWriter.LOOPING else 0)
+    private var writerGrant = 0L
     private var activeDurablePayloadBytes = 0L
     private var activeAppendBoundaryFailure: IOException? = null
     private var terminalStorageFailure: IOException? = null
@@ -442,12 +443,15 @@ internal class PersistentAudioChunkStore internal constructor(
             finalizeActiveLocked()
         }
 
+        // A resize can leave a chunk open. Never carry its previous ceiling across configuration.
+        writerGrant = 0L
         retentionMode = requestedRetentionMode
         retentionValue = normalizedRetention
         deferredRetentionCleanup = deferRetentionCleanup
         configuredSampleRate = normalizedSampleRate
         configuredChannelCount = normalizedChannelCount
         configuredSampleFormat = sampleFormat
+        writerGrant = CaptureWriter.grant(writerMode, retentionValue, configuredSampleRate, normalizedFrameBytes)
 
         if (overwriteOldest && activeRecord != null && retentionExceededLocked()) {
             finalizeActiveLocked()
@@ -528,8 +532,11 @@ internal class PersistentAudioChunkStore internal constructor(
                     if (record == null) break
                 }
 
-                val plan = CaptureWriter.plan(remaining, writerMode, retentionValue, retainedPayloadBytes,
-                    retainedDurationSeconds, configuredSampleRate, frameBytes, record.payloadBytes)
+                // Only frame-aligned inner writes use the grant. Every edge, including
+                // an already-full chunk after a resize, goes through Rust settlement.
+                val plan = if (record.payloadBytes in 0L until (writerGrant - remaining)) remaining
+                    else CaptureWriter.plan(remaining, writerMode, retentionValue, retainedPayloadBytes,
+                        retainedDurationSeconds, configuredSampleRate, frameBytes, record.payloadBytes)
                 if (plan == 0) break
                 val alignedWriteCount = if (plan < 0) plan.inv() else plan
                 if (alignedWriteCount > 0) {
@@ -2683,8 +2690,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private fun createActiveChunkLocked(startedAtMillis: Long? = null): ChunkRecord? {
         val predecessor = pendingCaptureContinuationId
         pendingCaptureContinuationId = null
-        val frameBytes = configuredFrameBytesLocked()
-        if (frameBytes <= 0 || chunkPayloadLimitLocked(frameBytes) <= 0L) return null
+        if (writerGrant == 0L) return null
 
         val id = nextChunkId
         val file = File(chunksDirectory, id.toString())
@@ -3716,9 +3722,6 @@ internal class PersistentAudioChunkStore internal constructor(
         val frameBytes = configuredChannelCount.toLong() * configuredSampleFormat.bytesPerSample.toLong()
         return frameBytes.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt() ?: 0
     }
-
-    private fun chunkPayloadLimitLocked(frameBytes: Int): Long =
-        CaptureWriter.limit(writerMode, retentionValue, configuredSampleRate, frameBytes)
 
     private fun totalPayloadBytesLocked(): Long {
         return retainedPayloadBytes

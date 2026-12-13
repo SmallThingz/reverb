@@ -16,8 +16,8 @@ writer!(Java_app_smallthingz_reverb_CaptureWriter_plan(count: i32, mode: i32, li
     reverb_writer_plan(count, mode, limit, used, seconds, rate, frame, payload));
 writer!(Java_app_smallthingz_reverb_CaptureWriter_available(mode: i32, limit: i64, used: i64, seconds: f64, rate: i32, frame: i32) -> i64,
     reverb_writer_available(mode, limit, used, seconds, rate, frame));
-writer!(Java_app_smallthingz_reverb_CaptureWriter_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64,
-    reverb_writer_limit(mode, limit, rate, frame));
+writer!(Java_app_smallthingz_reverb_CaptureWriter_grant(mode: i32, limit: i64, rate: i32, frame: i32) -> i64,
+    reverb_writer_grant(mode, limit, rate, frame));
 writer!(Java_app_smallthingz_reverb_CaptureWriter_trim(mode: i32, limit: i64, used: i64, seconds: f64, units: i64, rate: i32, frame: i32) -> i64,
     reverb_writer_trim(mode, limit, used, seconds, units, rate, frame));
 writer!(Java_app_smallthingz_reverb_CaptureWriter_trimSuffix(payload: i64, offset: i64, keep: i64, frame: i32) -> i64,

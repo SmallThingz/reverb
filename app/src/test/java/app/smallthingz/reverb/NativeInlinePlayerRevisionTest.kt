@@ -7,6 +7,31 @@ import org.junit.Test
 
 class NativeInlinePlayerRevisionTest {
     @Test
+    fun bindingPreservesChromeNodeMembershipAndGestureHistory() {
+        val playhead = InlineFineSeekTarget.PLAYHEAD
+        for (facts in 0..8191) {
+            val chrome = inlinePlayerChrome(facts)
+            val prepared = facts and 1 != 0
+            val trim = facts and 2 != 0
+            val enabled = (prepared || !trim) && facts and 4 == 0
+            for (raw in InlineFineSeekTarget.entries) for (error in 0..1) {
+                val input = facts or (error shl 13) or (raw.ordinal shl 14)
+                val target = if (trim) raw else playhead
+                val nodes = (if (enabled) 1 else 0) or (if (trim) 2 else 0) or (error shl 2)
+                for (old in InlineFineSeekTarget.entries) for (ready in 0..1) {
+                    val history = (old.ordinal shl 16) or (ready shl 18)
+                    val changed = old != target || !trim && (ready != 0) != prepared
+                    val action = if (!changed) 0 else if (trim) 1 else 2
+                    val next = if (!changed) history else
+                        (target.ordinal shl 16) or (if (prepared) 1 shl 18 else 0)
+                    assertEquals(chrome or (nodes shl 8) or (action shl 11) or next,
+                        inlinePlayerBinding(input, history or 0xffff))
+                }
+            }
+        }
+    }
+
+    @Test
     fun sameRowRevisionComparisonMatchesReleasedKeyAcrossEveryDependency() {
         val original = RecordingEntity(
             id = "content://recordings/item|with-separator",

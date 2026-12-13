@@ -133,9 +133,7 @@ internal class NativeLibraryPlayerLease(
         player.bind(environment, next.state, next.actions, next.fineSeek)
         player.setWaveform(next.waveform)
         motion.bind(next.waveform, next.waveformLoading, next.waveformMorphStarted)
-        if (previous == null || previous.fineSeek.enabled != next.fineSeek.enabled ||
-            previous.state.trimMode != next.state.trimMode ||
-            (previous.state.trimError == null) != (next.state.trimError == null)) changedNodes()
+        if (previous == null || previous.nodeKey != next.nodeKey) changedNodes()
     }
 
     override fun setEnvironment(environment: ReverbViewEnvironment) {

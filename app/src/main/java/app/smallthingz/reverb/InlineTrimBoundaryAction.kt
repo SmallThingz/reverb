@@ -10,6 +10,10 @@ internal fun inlinePlayerFacts(prepared: Boolean, trimMode: Boolean, saving: Boo
 
 internal fun inlinePlayerChrome(facts: Int) = LibraryRouter.route(0x504c0000, facts)
 
+// Only target/preparation history survives a change to the discrete player facts.
+internal fun inlinePlayerBinding(facts: Int, previous: Int) =
+    LibraryRouter.route(0x504c0003, facts or (previous and 0x70000))
+
 internal fun inlineTrimBoundaryActionAllowed(
     prepared: Boolean,
     trimMode: Boolean,

@@ -320,6 +320,27 @@ pub fn player(facts: i32) -> i32 {
         | (i32::from(facts & (PLAYING | STARTING) != 0) << 7)
 }
 
+/// Keep gesture identity and pointer-tree invalidation on the same decision as chrome.
+/// A change in preparation while trimming must not reset a live gesture or consume
+/// the ordinary preparation transition when the playhead returns.
+pub fn binding(facts: i32) -> i32 {
+    let chrome = player(facts);
+    let trim = facts & TRIM != 0;
+    let target = if trim { (facts >> 14) & 3 } else { PLAYHEAD };
+    let previous = (facts >> 16) & 7;
+    let next = target | ((facts & PREPARED) << 2);
+    let (token, key) = if previous & 3 == target && (trim || previous == next) {
+        (previous, 0)
+    } else if trim {
+        (next, 1)
+    } else {
+        (next, 2)
+    };
+    // Node membership depends only on fine-seek enablement, trim mode and error presence.
+    let nodes = ((chrome >> 6) & 1) | (facts & TRIM) | ((facts >> 11) & 4);
+    chrome | (nodes << 8) | (key << 11) | (token << 16)
+}
+
 #[test]
 fn a_gesture_owns_the_clock_but_back_alone_only_blocks_trim_input() {
     let ready = 1 | 2 | 16 | 32;

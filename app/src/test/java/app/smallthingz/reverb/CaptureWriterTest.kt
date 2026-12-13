@@ -5,6 +5,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureWriterTest {
+    @Test fun onlyLoopingCanAdmitInnerWritesWithoutConsultingTheLiveBudget() {
+        for (mode in listOf(CaptureWriter.SIZE, CaptureWriter.TIME)) {
+            assertEquals(0L, CaptureWriter.grant(mode, 0L, 48000, 4))
+            assertEquals(-1L, CaptureWriter.grant(mode, 1L, 48000, 4))
+            for (rate in listOf(44100, 48000, 96000)) for (frame in listOf(2, 4, 6, 8)) {
+                val loop = mode or CaptureWriter.LOOPING
+                val cap = CaptureWriter.grant(loop, 65536, rate, frame)
+                assertTrue(cap > 2 * frame)
+                assertEquals(0L, cap % frame)
+                fun plan(payload: Long) = CaptureWriter.plan(frame, loop, 65536,
+                    Long.MAX_VALUE, Double.POSITIVE_INFINITY, rate, frame, payload)
+                assertEquals(frame, plan(cap - 2 * frame))
+                assertEquals(frame.inv(), plan(cap - frame))
+                assertEquals(0.inv(), plan(cap))
+            }
+        }
+    }
+
     @Test fun nativeTimeBudgetPreservesTheOriginalFractionalFrameTolerance() {
         for (rate in listOf(7350, 8000, 44100, 48000, 96000)) {
             for (frame in listOf(1, 2, 4, 8)) {
