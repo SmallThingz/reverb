@@ -85,14 +85,6 @@ internal fun oneShotWritableBytes(
 ): Long = CaptureWriter.available(retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes,
     retainedDurationSeconds, sampleRate, frameBytes)
 
-internal fun oneShotRetainedChunkBytes(
-    retentionValue: Long,
-    retainedBeforeChunk: Long,
-    chunkPayloadBytes: Long,
-    frameBytes: Int,
-): Long = CaptureWriter.trim(CaptureWriter.SIZE, retentionValue, retainedBeforeChunk, 0.0,
-    chunkPayloadBytes, 0, frameBytes)
-
 internal fun loopingDropChunkBytesForSize(
     excessBytes: Long,
     chunkPayloadBytes: Long,
@@ -768,30 +760,30 @@ internal class PersistentAudioChunkStore internal constructor(
         return selectWindowLocked(start, end, frameRate, if (end == totalDuration) timelineFrames else -1L)
     }
 
-    // One bounded scratch area under the store monitor. It carries no PCM or
-    // references to records and is not needed by background-only recording.
-    private var windowTile: LongArray? = null
+    // One bounded scalar scratch for windows and retention under the store
+    // monitor. Callers consume all outputs before invoking any callbacks.
+    private var catalogTile: LongArray? = null
 
-    private fun beginWindow(): LongArray {
-        val tile = windowTile ?: LongArray(WINDOW_STATE + WINDOW_ROWS * WINDOW_STRIDE).also { windowTile = it }
-        tile.fill(0L, 0, WINDOW_STATE)
+    private fun beginCatalogTile(): LongArray {
+        val tile = catalogTile ?: LongArray(CATALOG_STATE + WINDOW_ROWS * WINDOW_STRIDE).also { catalogTile = it }
+        tile.fill(0L, 0, CATALOG_STATE)
         return tile
     }
 
     // Whole, single-rate catalogs require only (frames, timestamp) per input
     // row. This packs three times the rows without increasing the scratch.
     private fun snapshotTimelineLocked(rate: Int, duration: Double): RangeLease? {
-        val tile = beginWindow()
+        val tile = beginCatalogTile()
         val segments = ArrayList<Segment>(chunks.size)
         val input = chunks.iterator()
         val output = chunks.iterator()
         var left = 0.0
         var remaining = chunks.size
         while (remaining > 0) {
-            val rows = minOf(remaining, (tile.size - WINDOW_STATE) / 2)
+            val rows = minOf(remaining, (tile.size - CATALOG_STATE) / 2)
             for (i in 0 until rows) {
                 val record = input.next()
-                val p = WINDOW_STATE + 2 * i
+                val p = CATALOG_STATE + 2 * i
                 tile[p] = if (record.sampleRate > 0) record.sampleFrames else 0L
                 tile[p + 1] = record.createdAtMillis
             }
@@ -800,7 +792,7 @@ internal class PersistentAudioChunkStore internal constructor(
             }
             for (i in 0 until rows) {
                 val record = output.next()
-                val p = WINDOW_STATE + 2 * i
+                val p = CATALOG_STATE + 2 * i
                 if (tile[p] < 0L) continue
                 val right = Double.fromBits(tile[p + 1])
                 segments += Segment(
@@ -821,7 +813,7 @@ internal class PersistentAudioChunkStore internal constructor(
         parent: List<Segment>? = null, from: Int = 0,
         leading: List<Segment> = emptyList(), trailing: List<Segment> = emptyList(),
     ): RangeLease? {
-        val tile = beginWindow()
+        val tile = beginCatalogTile()
         val mode = if (parent == null) WINDOW_LIVE else WINDOW_NESTED
         val size = parent?.size ?: chunks.size
         val segments = ArrayList<Segment>()
@@ -842,7 +834,7 @@ internal class PersistentAudioChunkStore internal constructor(
             for (i in 0 until rows) {
                 val source = parent?.get(base + i)
                 val record = source?.record ?: input!!.next()
-                val p = WINDOW_STATE + i * WINDOW_STRIDE
+                val p = CATALOG_STATE + i * WINDOW_STRIDE
                 tile[p] = source?.frameCount ?: record.sampleFrames
                 tile[p + 1] = record.sampleRate.toLong()
                 tile[p + 2] = source?.startFrame ?: 0L
@@ -858,7 +850,7 @@ internal class PersistentAudioChunkStore internal constructor(
             for (i in 0 until rows) {
                 val source = parent?.get(base + i)
                 val record = source?.record ?: output!!.next()
-                val p = WINDOW_STATE + i * WINDOW_STRIDE
+                val p = CATALOG_STATE + i * WINDOW_STRIDE
                 val frames = tile[p + 1]
                 when (frames) {
                     0L -> continue
@@ -1153,7 +1145,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val outcome = if (overwriteOldest) {
             cleanupLoopingRetentionStepLocked()
         } else {
-            truncateOneShotRetentionStepLocked()
+            applyOneShotRetentionLocked(deferred = true)
         }
         val progressed = outcome == RetentionStepOutcome.PROGRESSED
         val needsMore = retentionMaintenanceNeededLocked()
@@ -2953,103 +2945,67 @@ internal class PersistentAudioChunkStore internal constructor(
         return RetentionStepOutcome.PROGRESSED
     }
 
-    private fun truncateOneShotRetentionStepLocked(): RetentionStepOutcome {
-        if (overwriteOldest || retentionValue <= 0L || !retentionExceededLocked()) return RetentionStepOutcome.BLOCKED
+    private fun truncateOneShotRetentionLocked(): Boolean =
+        applyOneShotRetentionLocked(deferred = false) == RetentionStepOutcome.PROGRESSED
+
+    private fun applyOneShotRetentionLocked(deferred: Boolean): RetentionStepOutcome {
+        if (overwriteOldest || retentionValue <= 0L || !retentionExceededLocked()) {
+            if (!deferred) pendingOneShotRetentionTruncation = false
+            return RetentionStepOutcome.BLOCKED
+        }
         finalizeActiveLocked()
-        val newest = chunks.peekLast() ?: return RetentionStepOutcome.BLOCKED
-        val keepBytes = when (retentionMode) {
-            RetentionMode.SIZE -> oneShotRetainedChunkBytes(
-                retentionValue = retentionValue,
-                retainedBeforeChunk = (retainedPayloadBytes - newest.payloadBytes).coerceAtLeast(0L),
-                chunkPayloadBytes = newest.payloadBytes,
-                frameBytes = newest.frameBytes,
-            )
-            RetentionMode.TIME -> retainedTimeBoundaryBytesLocked(newest)
+        val tile = beginCatalogTile()
+        val retire = planOneShotSuffixLocked(tile, deferred)
+        if (deferred && retire < 0) return RetentionStepOutcome.BLOCKED
+        val keep = tile[2]
+
+        // Snapshot only the retiring suffix by identity. Check the cutoff pin
+        // before retiring or trimming any of these records.
+        val newest = chunks.descendingIterator()
+        val suffix = if (retire > 1) List(retire) { newest.next() } else emptyList()
+        val single = if (retire == 1) newest.next() else null
+        val partial = if (keep > 0L) newest.next() else null
+        if (partial != null && rangeProtectedLocked(partial)) {
+            pendingOneShotRetentionTruncation = true
+            return RetentionStepOutcome.LEASE_BLOCKED
         }
-        if (keepBytes >= newest.payloadBytes) return RetentionStepOutcome.BLOCKED
-        if (keepBytes > 0L) {
-            if (rangeProtectedLocked(newest)) {
-                pendingOneShotRetentionTruncation = true
-                return RetentionStepOutcome.LEASE_BLOCKED
-            }
-            truncateFinalizedChunkLocked(newest, keepBytes)
-        } else {
-            removeNewestChunkAndRetireLocked(newest, failOnCleanupError = true)
-        }
-        lastWriteAtMillis = chunks.peekLast()?.let { currentNewest ->
-            safeAdd(currentNewest.createdAtMillis, (currentNewest.durationSeconds * 1000.0).toLong())
+
+        // Tombstone successors newest first. A failure cannot leave a live
+        // continuation marker pointing through a shortened predecessor.
+        if (single != null) removeNewestChunkAndRetireLocked(single, failOnCleanupError = deferred)
+        for (record in suffix) removeNewestChunkAndRetireLocked(record)
+        if (partial != null) truncateFinalizedChunkLocked(partial, keep)
+        lastWriteAtMillis = chunks.peekLast()?.let { last ->
+            safeAdd(last.createdAtMillis, (last.durationSeconds * 1000.0).toLong())
         } ?: 0L
+        if (!deferred) pendingOneShotRetentionTruncation = retentionExceededLocked()
         return RetentionStepOutcome.PROGRESSED
     }
 
-    private fun truncateOneShotRetentionLocked(): Boolean {
-        if (overwriteOldest) {
-            pendingOneShotRetentionTruncation = false
-            return false
+    /** Returns whole suffix length or -1 if everything fits. Tile[2] is the partial prefix, if any. */
+    private fun planOneShotSuffixLocked(tile: LongArray, deferred: Boolean): Int {
+        val records = if (deferred) chunks.descendingIterator() else chunks.iterator()
+        var remaining = if (deferred) minOf(1, chunks.size) else chunks.size
+        if (deferred) {
+            tile[0] = retainedPayloadBytes
+            tile[1] = retainedDurationSeconds.toRawBits()
         }
-        if (!retentionExceededLocked()) {
-            pendingOneShotRetentionTruncation = false
-            return false
-        }
-
-        finalizeActiveLocked()
-        val current = chunks.toList()
-        var retainedBytesBeforeChunk = 0L
-        var retainedDurationBeforeChunk = 0.0
-        var cutoffIndex = current.size
-        var partialRecord: ChunkRecord? = null
-        var partialPayloadBytes = 0L
-
-        for ((index, record) in current.withIndex()) {
-            val keepBytes = when (retentionMode) {
-                RetentionMode.SIZE -> oneShotRetainedChunkBytes(
-                    retentionValue = retentionValue,
-                    retainedBeforeChunk = retainedBytesBeforeChunk,
-                    chunkPayloadBytes = record.payloadBytes,
-                    frameBytes = record.frameBytes,
-                )
-                RetentionMode.TIME -> oneShotRetainedChunkBytesForTime(
-                    retentionSeconds = retentionValue,
-                    retainedDurationBeforeChunk = retainedDurationBeforeChunk,
-                    chunkSampleFrames = record.sampleFrames,
-                    sampleRate = record.sampleRate,
-                    frameBytes = record.frameBytes,
-                )
+        while (remaining > 0) {
+            val rows = minOf(remaining, (tile.size - CATALOG_STATE) / 4)
+            for (i in 0 until rows) {
+                val record = records.next()
+                val p = CATALOG_STATE + i * 4
+                tile[p] = record.payloadBytes
+                tile[p + 1] = record.sampleFrames
+                tile[p + 2] = record.sampleRate.toLong()
+                tile[p + 3] = record.frameBytes.toLong()
             }
-            if (keepBytes == record.payloadBytes) {
-                retainedBytesBeforeChunk += record.payloadBytes
-                retainedDurationBeforeChunk += record.durationSeconds
-                continue
-            }
-            cutoffIndex = index
-            if (keepBytes > 0L) {
-                partialRecord = record
-                partialPayloadBytes = keepBytes
-            }
-            break
+            val retire = CaptureWriter.oneShotSuffix(tile, remaining, writerMode, retentionValue, deferred)
+            if (retire >= 0) return retire
+            if (retire != -1) throw IOException("Invalid one-shot retention catalog")
+            remaining -= rows
         }
-
-        if (partialRecord != null && rangeProtectedLocked(partialRecord)) {
-            pendingOneShotRetentionTruncation = true
-            return false
-        }
-
-        // Retire the newest suffix durably before shortening its predecessor. A crash
-        // or failed replacement sync must never leave a valid successor continuation
-        // marker pointing through the removed tail of the cutoff chunk.
-        val firstRetiredIndex = cutoffIndex + if (partialRecord != null) 1 else 0
-        for (index in current.lastIndex downTo firstRetiredIndex) {
-            removeNewestChunkAndRetireLocked(current[index])
-        }
-        if (partialRecord != null) {
-            truncateFinalizedChunkLocked(partialRecord, partialPayloadBytes)
-        }
-
-        lastWriteAtMillis = chunks.peekLast()?.let { newest ->
-            safeAdd(newest.createdAtMillis, (newest.durationSeconds * 1000.0).toLong())
-        } ?: 0L
-        pendingOneShotRetentionTruncation = retentionExceededLocked()
-        return true
+        return -1
     }
 
     private fun requireFinalizedChunkPayloadIntegrityLocked(record: ChunkRecord) {
@@ -4198,7 +4154,7 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val WINDOW_LIVE = 0
         private const val WINDOW_NESTED = 1
         private const val WINDOW_FULL = 2
-        private const val WINDOW_STATE = 6
+        private const val CATALOG_STATE = 6
         private const val WINDOW_ROWS = 32
         private const val WINDOW_STRIDE = 6
         private const val WINDOW_BEFORE = -1L

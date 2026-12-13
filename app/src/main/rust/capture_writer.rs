@@ -534,3 +534,69 @@ pub unsafe extern "C" fn reverb_writer_window(
     }
     1
 }
+
+// One-shot shrink keeps the oldest prefix. Eager cleanup walks the original
+// per-record clock, not the compensated global sum. A deferred step instead
+// tests only the newest row against that global sum, excluding the row itself.
+fn one_shot_suffix(
+    tile: &mut [i64],
+    remaining: i32,
+    mode: i32,
+    limit: i64,
+    deferred: bool,
+) -> Option<i32> {
+    if remaining <= 0 || !matches!(mode, 0 | TIME) || limit <= 0 || (deferred && remaining != 1) {
+        return None;
+    }
+    let (state, rows) = tile.split_at_mut(6);
+    let mut bytes = state[0];
+    let mut duration = seconds(state[1]);
+    state[2] = 0;
+    for (i, row) in rows.chunks_exact(4).enumerate() {
+        let (payload, frames) = (row[0], row[1]);
+        let rate = i32::try_from(row[2]).ok()?;
+        let frame = i32::try_from(row[3]).ok()?;
+        if rate <= 0
+            || frame <= 0
+            || !(0..=MAX_PAYLOAD).contains(&payload)
+            || frames.checked_mul(i64::from(frame))? != payload
+        {
+            return None;
+        }
+        let span = frames as f64 / rate as f64;
+        if deferred {
+            bytes = bytes.saturating_sub(payload).max(0);
+            duration = (duration - span).max(0.0);
+        }
+        let units = if mode == TIME { frames } else { payload };
+        let keep = reverb_writer_trim(mode, limit, bytes, duration, units, rate, frame);
+        if keep < payload {
+            // Retire whole successors before shortening a partially retained row.
+            state[2] = keep;
+            return Some(remaining - i as i32 - i32::from(keep > 0));
+        }
+        bytes = bytes.checked_add(payload)?;
+        duration += span;
+    }
+    state[0] = bytes;
+    state[1] = bits(duration);
+    Some(-1) // Every row in this tile fits.
+}
+
+/// Safety: JNI holds one exclusive, aligned catalog tile for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_writer_suffix(
+    data: *mut i64,
+    size: i32,
+    remaining: i32,
+    mode: i32,
+    limit: i64,
+    deferred: i32,
+) -> i32 {
+    let rows = remaining.min(48);
+    if rows < 1 || size < 6 + rows * 4 || data.is_null() || !data.is_aligned() {
+        return -2;
+    }
+    let tile = unsafe { core::slice::from_raw_parts_mut(data, 6 + rows as usize * 4) };
+    one_shot_suffix(tile, remaining, mode, limit, deferred != 0).unwrap_or(-2)
+}

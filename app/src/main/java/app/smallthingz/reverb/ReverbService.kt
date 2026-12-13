@@ -3059,7 +3059,7 @@ open class ReverbService : Service() {
                 retentionOnly = !healthyListeningLifetime && !higherPriorityDataSyncOwner,
                 foregroundServiceTypes = foregroundServiceTypes,
                 content = foregroundNotificationContent(
-                    exporting = false, clearing = false, retaining = !healthyListeningLifetime,
+                    ForegroundPlan.work(healthyListeningLifetime, false, false, !healthyListeningLifetime),
                 ),
             ) {
                 if ((foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) == 0) {
@@ -5915,16 +5915,14 @@ open class ReverbService : Service() {
     }
 
     private fun foregroundNotificationContent(
-        exporting: Boolean,
-        clearing: Boolean,
-        retaining: Boolean,
+        plan: ForegroundPlan,
         recordingText: Int = R.string.quick_tile_recording,
     ): ForegroundNotificationContent {
-        val contentText = when {
-            clearing -> R.string.clearing_buffer
-            retaining -> R.string.updating_buffer_retention
-            exporting -> R.string.saving
-            else -> recordingText
+        val contentText = when (plan.role) {
+            ForegroundPlan.Role.CLEAR -> R.string.clearing_buffer
+            ForegroundPlan.Role.RETENTION -> R.string.updating_buffer_retention
+            ForegroundPlan.Role.EXPORT -> R.string.saving
+            ForegroundPlan.Role.RECORDING -> recordingText
         }
         return ForegroundNotificationContent(getString(R.string.app_name), getString(contentText))
     }
@@ -5958,10 +5956,11 @@ open class ReverbService : Service() {
         if (publishedText == recordingText) return
         try {
             val manager = getSystemService(NotificationManager::class.java) ?: return
-            val content = foregroundNotificationContent(false, false, false, recordingText)
+            val plan = ForegroundPlan.work(true, false, false, false)
+            val content = foregroundNotificationContent(plan, recordingText)
             manager.notify(
                 FOREGROUND_NOTIFICATION_ID,
-                buildNotification(false, false, false, content, onlyAlertOnce = true),
+                buildNotification(plan, content, onlyAlertOnce = true),
             )
             publishedRecordingNotificationText = recordingText
         } catch (error: RuntimeException) {
@@ -5970,9 +5969,7 @@ open class ReverbService : Service() {
     }
 
     private fun buildNotification(
-        exporting: Boolean,
-        clearing: Boolean,
-        retaining: Boolean,
+        plan: ForegroundPlan,
         content: ForegroundNotificationContent,
         onlyAlertOnce: Boolean = false,
     ): Notification {
@@ -5988,7 +5985,7 @@ open class ReverbService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(onlyAlertOnce)
             .apply {
-                if (!exporting && !clearing && !retaining && getConfiguredQuickSaveEnabled(this@ReverbService)) {
+                if (plan.offerQuickSave && getConfiguredQuickSaveEnabled(this@ReverbService)) {
                     val saveIntent = Intent(this@ReverbService, ReverbService::class.java).setAction(ACTION_QUICK_SAVE)
                     val saveAction = PendingIntent.getForegroundService(this@ReverbService, 472, saveIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -6007,32 +6004,25 @@ open class ReverbService : Service() {
         check(Looper.myLooper() == Looper.getMainLooper()) { "Foreground transitions belong to main" }
         check(!serviceDestroying) { "Recorder foreground owner was destroyed" }
         require(types != 0) { "Foreground service requires at least one active type" }
-        val recordingText = if (exporting || clearing || retaining ||
-            types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE == 0
-        ) {
-            null
-        } else {
-            recordingNotificationText()
-        }
+        val plan = foregroundPublication.plan(
+            types, types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0, exporting, clearing, retaining,
+        )
+        val recordingText = if (plan.observeMicrophone) recordingNotificationText() else null
         publishedRecordingNotificationText = null
         foregroundPublication.publish(
-            types = types,
-            exporting = exporting,
-            clearing = clearing,
-            retaining = retaining,
-            content = { foregroundNotificationContent(exporting, clearing, retaining,
-                recordingText ?: R.string.quick_tile_recording) },
+            plan,
+            content = { foregroundNotificationContent(plan, recordingText ?: R.string.quick_tile_recording) },
         ) { content ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     FOREGROUND_NOTIFICATION_ID,
-                    buildNotification(exporting, clearing, retaining, content),
+                    buildNotification(plan, content),
                     types,
                 )
             } else {
                 startForeground(
                     FOREGROUND_NOTIFICATION_ID,
-                    buildNotification(exporting, clearing, retaining, content),
+                    buildNotification(plan, content),
                 )
             }
             foregroundServiceTypes = types
@@ -6747,39 +6737,38 @@ internal fun retentionMaintenanceMayRun(
     foregroundServiceTimedOut: Boolean,
 ): Boolean = !serviceDestroying && !foregroundServiceTimedOut
 
+private fun foregroundRefreshFlags(types: Int, listening: Boolean = false, higher: Boolean = false) =
+    ForegroundPlan.refresh(
+        idle = types == 0,
+        microphone = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0,
+        sync = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC != 0,
+        listening = listening,
+        higher = higher,
+    )
+
 internal fun retentionMaintenanceHasProtectedLifetime(
     healthyListeningLifetime: Boolean,
     higherPriorityWorkActive: Boolean,
     foregroundServiceTypes: Int,
-): Boolean = (healthyListeningLifetime &&
-    foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0) ||
-    (higherPriorityWorkActive && foregroundServiceTypes != 0)
+): Boolean = foregroundRefreshFlags(foregroundServiceTypes, healthyListeningLifetime, higherPriorityWorkActive) and 1 != 0
 
 internal fun exportShouldRefreshDataSyncNotification(foregroundServiceTypes: Int): Boolean =
-    foregroundServiceTypes == 0 ||
-        (foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0
+    foregroundRefreshFlags(foregroundServiceTypes) and 2 != 0
 
 internal fun clearShouldRefreshDataSyncNotification(
     foregroundServiceTypes: Int,
     exportActive: Boolean,
-): Boolean = foregroundServiceTypes == 0 ||
-    (
-        (foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0 &&
-            !exportActive
-    )
+): Boolean = foregroundRefreshFlags(foregroundServiceTypes, higher = exportActive) and 4 != 0
 
 internal fun foregroundServiceTypesForWork(
     listening: Boolean,
     exporting: Boolean,
     clearing: Boolean = false,
     retaining: Boolean = false,
-): Int = when {
-    // Never combine the limited dataSync type with long-lived microphone capture.
-    // The microphone FGS already owns the service lifetime while recording; if capture
-    // stops during data-sync work we switch to dataSync at that boundary.
-    listening -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-    exporting || clearing || retaining -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-    else -> 0
+): Int = when (ForegroundPlan.work(listening, exporting, clearing, retaining).owner) {
+    ForegroundPlan.Owner.MICROPHONE -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    ForegroundPlan.Owner.DATA_SYNC -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+    ForegroundPlan.Owner.NONE -> 0
 }
 
 internal fun captureCommandRollbackRequiresFailClosed(

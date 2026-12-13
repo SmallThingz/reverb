@@ -332,3 +332,66 @@ mod tiles {
     #[no_mangle]
     pub static REVERB_RECORDING_TILES: [u8; 344] = table();
 }
+
+// Shared foreground owner and notification reducer. The first 64 entries plan
+// a publication. The next 32 decide whether an existing owner protects work.
+const fn foreground_table() -> [u8; 96] {
+    let mut table = [0; 96];
+    let mut i = 0;
+    while i < 64 {
+        let export = i & 1 != 0;
+        let clear = i & 2 != 0;
+        let retain = i & 4 != 0;
+        let microphone = i & 8 != 0;
+        let sync = i & 16 != 0;
+        let only_sync = i & 32 != 0;
+        let role = if clear {
+            2
+        } else if retain {
+            3
+        } else if export {
+            1
+        } else {
+            0
+        };
+        // A long-lived microphone service must not also claim time-limited dataSync.
+        let owner = if microphone {
+            1
+        } else if role != 0 {
+            2
+        } else {
+            0
+        };
+        let microphone_status = role == 0 && microphone;
+        let quick_save = role == 0;
+        // Proof is valid only after Android accepts this exact transition. Equal
+        // localized strings never let another role borrow a retention publication.
+        let clear_proof = sync && clear;
+        let retention_proof = only_sync && retain && !export && !clear;
+        table[i] = role
+            | (owner << 2)
+            | ((microphone_status as u8) << 4)
+            | ((quick_save as u8) << 5)
+            | ((clear_proof as u8) << 6)
+            | ((retention_proof as u8) << 7);
+        i += 1;
+    }
+    i = 0;
+    while i < 32 {
+        let idle = i & 1 != 0;
+        let microphone = i & 2 != 0;
+        let sync = i & 4 != 0;
+        let listening = i & 8 != 0;
+        let higher = i & 16 != 0;
+        let protected = (listening && microphone) || (higher && !idle);
+        let refresh_export = idle || sync;
+        let refresh_clear = idle || (sync && !higher);
+        table[64 + i] =
+            protected as u8 | ((refresh_export as u8) << 1) | ((refresh_clear as u8) << 2);
+        i += 1;
+    }
+    table
+}
+
+#[no_mangle]
+pub static REVERB_FOREGROUND: [u8; 96] = foreground_table();

@@ -2,13 +2,30 @@ package app.smallthingz.reverb
 
 import java.io.Closeable
 
-/** Shuttle-only FIR batching. The Rust kernel is required. */
+/** One shuttle worker owns FIR scratch and each edited PCM packet. */
 internal object ShuttlePcmNative {
     // A 24 ms grain at 96 kHz and the 3x audible cap, plus independently rounded endpoints.
     internal const val MAX_SOURCE_FRAMES = 6_913
     // Runnable.run is an Android interface method, so shrinking cannot rename this JNI entry.
     private val admissionCheckpoint = Runnable { checkPcmConversionNotInterrupted() }
     init { System.loadLibrary("reverb_file_move") }
+
+    const val FADE_IN = 1
+    const val FADE_OUT = 2
+    const val REVERSE = 4
+    const val WINDOW = 8
+    const val RELEASE = 9
+    const val BLEND = 10
+
+    // At most one 24 ms grain or 26 ms unity packet per call. Never pin the source cache.
+    fun process(pcm: ByteArray, channels: Int, edgeFrames: Int, mode: Int, previous: ByteArray? = null) {
+        if (pcm.isEmpty() || mode == 0 || previous === pcm) return
+        check(edges(pcm, previous, channels, edgeFrames, mode)) { "Invalid shuttle PCM edges" }
+    }
+
+    private external fun edges(
+        pcm: ByteArray, previous: ByteArray?, channels: Int, edge: Int, mode: Int,
+    ): Boolean
 
     private val workerScratch = ThreadLocal<Scratch>()
 

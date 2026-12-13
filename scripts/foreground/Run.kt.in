@@ -1,0 +1,21 @@
+    fun run(types: Int): List<String> {
+        // Seed a prior valid publication, so failure must invalidate, not reuse it.
+        promoteForeground(1, false, retaining = true)
+        armed = true
+        serviceDestroying = flag(32)
+        foregroundServiceTimedOut = flag(64)
+        try {
+            promoteForeground(types, flag(1), flag(2), flag(4))
+            refreshCapturePolicyNotificationOnMain()
+            micStatus++
+            refreshCapturePolicyNotificationOnMain()
+            if (flag(16)) stopForegroundTracked()
+        } catch (e: RuntimeException) {
+            events += "failure:${e.message}"
+        }
+        events += "clear:${foregroundPublication.hasPublishedBufferClear(foregroundServiceTypes)}"
+        foregroundPublication.publishRetentionIfNeeded(true, foregroundServiceTypes,
+            ForegroundNotificationContent("1", "4")) { events += "republish" }
+        events += "$foregroundServiceTypes/$publishedRecordingNotificationText"
+        return events
+    }

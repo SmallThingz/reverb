@@ -13,6 +13,7 @@ internal object CaptureWriter {
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
     external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
+    external fun oneShotSuffix(tile: LongArray, remaining: Int, mode: Int, limit: Long, deferred: Boolean): Int
     external fun window(
         tile: LongArray, rows: Int, mode: Int, clock: Int, start: Double, end: Double, endCap: Long,
     ): Boolean

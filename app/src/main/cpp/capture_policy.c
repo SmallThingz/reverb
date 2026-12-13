@@ -71,20 +71,27 @@ JNIEXPORT jboolean JNICALL POLICY(resumeLoop)(JNIEnv *env, jobject self, jboolea
             looping, one, hold, gate, recording, unchanged);
 }
 
+static jbyteArray copy_policy(JNIEnv *env, const jbyte *data, jsize length) {
+    jbyteArray table = (*env)->NewByteArray(env, length);
+    if (table) (*env)->SetByteArrayRegion(env, table, 0, length, data);
+    return table;
+}
+
 JNIEXPORT jbyteArray JNICALL POLICY(lifetimeTable)(JNIEnv *env, jobject self) {
     (void)self;
-    const jsize length = sizeof REVERB_CAPTURE_LIFETIME;
-    jbyteArray table = (*env)->NewByteArray(env, length);
-    if (table) (*env)->SetByteArrayRegion(env, table, 0, length, REVERB_CAPTURE_LIFETIME);
-    return table;
+    return copy_policy(env, REVERB_CAPTURE_LIFETIME, sizeof REVERB_CAPTURE_LIFETIME);
 }
 
 extern const jbyte REVERB_RECORDING_TILES[344];
 
 JNIEXPORT jbyteArray JNICALL POLICY(recordingTiles)(JNIEnv *env, jobject self) {
     (void)self;
-    const jsize length = sizeof REVERB_RECORDING_TILES;
-    jbyteArray table = (*env)->NewByteArray(env, length);
-    if (table) (*env)->SetByteArrayRegion(env, table, 0, length, REVERB_RECORDING_TILES);
-    return table;
+    return copy_policy(env, REVERB_RECORDING_TILES, sizeof REVERB_RECORDING_TILES);
+}
+
+extern const jbyte REVERB_FOREGROUND[96];
+
+JNIEXPORT jbyteArray JNICALL POLICY(foregroundTable)(JNIEnv *env, jobject self) {
+    (void)self;
+    return copy_policy(env, REVERB_FOREGROUND, sizeof REVERB_FOREGROUND);
 }

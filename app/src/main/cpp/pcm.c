@@ -54,3 +54,25 @@ JNIEXPORT jfloat JNICALL Java_app_smallthingz_reverb_PcmTile_peak(
     (*env)->ReleasePrimitiveArrayCritical(env, pcm, (void *)bytes, JNI_ABORT);
     return peak;
 }
+
+extern int32_t reverb_pcm_edges(uint8_t *, int32_t, const uint8_t *, int32_t,
+        int32_t, int32_t, int32_t);
+
+JNIEXPORT jboolean JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_edges(
+        JNIEnv *env, jobject self, jbyteArray pcm, jbyteArray previous,
+        jint channels, jint requested, jint mode) {
+    (void)self;
+    if (!pcm) return JNI_FALSE;
+    jint bytes = (*env)->GetArrayLength(env, pcm);
+    jint prior = previous ? (*env)->GetArrayLength(env, previous) : 0;
+    if (!bytes) return JNI_TRUE;
+    if (prior && (*env)->IsSameObject(env, pcm, previous)) return JNI_FALSE;
+    /* One worker grain; neither array remains pinned over admission or playback. */
+    uint8_t *out = (*env)->GetPrimitiveArrayCritical(env, pcm, NULL);
+    if (!out) return JNI_FALSE;
+    const uint8_t *old = prior ? (*env)->GetPrimitiveArrayCritical(env, previous, NULL) : NULL;
+    int ok = (!prior || old) && reverb_pcm_edges(out, bytes, old, prior, channels, requested, mode);
+    if (old) (*env)->ReleasePrimitiveArrayCritical(env, previous, (void *)old, JNI_ABORT);
+    (*env)->ReleasePrimitiveArrayCritical(env, pcm, out, 0);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}

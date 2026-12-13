@@ -168,3 +168,24 @@ fn probe_peak_ignores_invalid_floats_and_unread_suffix() {
     assert_eq!(peak(&[128; 512], 512, 1), 0.0);
     assert_eq!(peak(&[128; 513], 513, 1), -1.0);
 }
+
+#[test]
+fn shuttle_edges_keep_stereo_order_and_mix_the_start_of_the_tail() {
+    let mut out = [1, 0, 2, 0, 3, 0, 4, 0, 99];
+    unsafe {
+        assert_eq!(
+            pcm::reverb_pcm_edges(out.as_mut_ptr(), 9, core::ptr::null(), 0, 2, 0, 4),
+            1
+        );
+    }
+    assert_eq!(out, [3, 0, 4, 0, 1, 0, 2, 0, 99]);
+    // A single-frame overlap uses gain 0.5, with half ties rounding toward +infinity.
+    let previous = [4, 0, 0xfb, 0xff, 0, 0, 0, 0];
+    unsafe {
+        assert_eq!(
+            pcm::reverb_pcm_edges(out.as_mut_ptr(), 9, previous.as_ptr(), 8, 2, 1, 10),
+            1
+        );
+    }
+    assert_eq!(out, [4, 0, 0, 0, 1, 0, 2, 0, 99]);
+}

@@ -266,3 +266,126 @@ pub unsafe extern "C" fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) 
         }
     }
 }
+
+#[inline]
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn scale(frame: &mut [[u8; 2]], gain: f32) {
+    for sample in frame {
+        *sample = (nearest(i16::from_le_bytes(*sample) as f32 * gain) as i16).to_le_bytes();
+    }
+}
+
+/// Safety: JNI lends one exclusive PCM16 packet and an optional disjoint prior tail.
+/// Both are little-endian, unaligned; a partial final frame is never processed.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_pcm_edges(
+    pcm: *mut u8,
+    bytes: i32,
+    previous: *const u8,
+    previous_bytes: i32,
+    channels: i32,
+    requested: i32,
+    mode: i32,
+) -> i32 {
+    if !(1..=2).contains(&channels)
+        || pcm.is_null()
+        || bytes < 0
+        || previous_bytes < 0
+        || previous_bytes > 0 && previous.is_null()
+    {
+        return 0;
+    }
+    // Wire values in ShuttlePcmNative. Unity flags compose; other operations do not.
+    const ENTER: i32 = 1;
+    const EXIT: i32 = 2;
+    const REVERSE: i32 = 4;
+    const WINDOW: i32 = 8;
+    const RELEASE: i32 = 9;
+    const BLEND: i32 = 10;
+    let ch = channels as usize;
+    let frames = bytes as usize / (2 * ch);
+    let samples = core::slice::from_raw_parts_mut(pcm.cast::<[u8; 2]>(), frames * ch);
+    let edge = (requested.max(0) as usize).min(frames);
+    match mode {
+        0..=7 => {
+            if mode & REVERSE != 0 {
+                if ch == 1 {
+                    samples.reverse();
+                } else {
+                    samples.as_chunks_mut::<2>().0.reverse();
+                }
+            }
+            // A short block may be tapered twice. Round the entrance before the exit.
+            for side in [ENTER, EXIT] {
+                if mode & side == 0 {
+                    continue;
+                }
+                for step in 0..edge {
+                    let at = if side == ENTER {
+                        step
+                    } else {
+                        frames - 1 - step
+                    };
+                    scale(
+                        &mut samples[at * ch..(at + 1) * ch],
+                        smooth(step as f32 / edge as f32),
+                    );
+                }
+            }
+        }
+        WINDOW => {
+            // Window: unity in the interior. Only the two short edges need work.
+            let n = edge.min(frames.div_ceil(2));
+            for step in 0..n {
+                let gain = smooth(step as f32 / (n - 1).max(1) as f32);
+                let last = frames - step - 1;
+                scale(&mut samples[step * ch..(step + 1) * ch], gain);
+                scale(&mut samples[last * ch..(last + 1) * ch], gain);
+            }
+        }
+        RELEASE => {
+            for (step, frame) in samples[(frames - edge) * ch..]
+                .chunks_exact_mut(ch)
+                .enumerate()
+            {
+                let t = if edge == 1 {
+                    1.0
+                } else {
+                    step as f32 / (edge - 1) as f32
+                };
+                scale(frame, 1.0 - smooth(t));
+            }
+        }
+        BLEND => {
+            let prior = previous_bytes as usize / (2 * ch);
+            let n = if prior == 0 { edge } else { edge.min(prior) };
+            let span = if prior == 0 { requested } else { n as i32 };
+            let denom = span.wrapping_add(1) as f32;
+            // Always use the beginning of a pending tail, even for truncated grains.
+            let tail = if prior == 0 {
+                &[][..]
+            } else {
+                core::slice::from_raw_parts(previous.cast::<[u8; 2]>(), n * ch)
+            };
+            for (step, frame) in samples[..n * ch].chunks_exact_mut(ch).enumerate() {
+                let gain = smooth((step + 1) as f32 / denom);
+                if prior == 0 {
+                    scale(frame, gain);
+                    continue;
+                }
+                for (channel, value) in frame.iter_mut().enumerate() {
+                    let old = tail[step * ch + channel];
+                    let x = i16::from_le_bytes(old) as f32 * (1.0 - gain)
+                        + i16::from_le_bytes(*value) as f32 * gain;
+                    *value = (nearest(x) as i16).to_le_bytes();
+                }
+            }
+        }
+        _ => return 0,
+    }
+    1
+}

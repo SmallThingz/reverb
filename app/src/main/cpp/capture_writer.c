@@ -95,3 +95,18 @@ JNIEXPORT jboolean JNICALL WRITER(window)(JNIEnv *env, jobject self, jlongArray 
     (*env)->ReleasePrimitiveArrayCritical(env, data, tile, 0);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
+
+extern int32_t reverb_writer_suffix(int64_t *, int32_t, int32_t, int32_t, int64_t, int32_t);
+
+JNIEXPORT jint JNICALL WRITER(oneShotSuffix)(JNIEnv *env, jobject self, jlongArray data,
+        jint remaining, jint mode, jlong limit, jboolean deferred) {
+    (void)self;
+    if (!data) return -2;
+    jsize size = (*env)->GetArrayLength(env, data);
+    if (size > 6 + 48 * 4) return -2;
+    void *tile = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
+    if (!tile) return -2;
+    jint result = reverb_writer_suffix(tile, size, remaining, mode, limit, deferred);
+    (*env)->ReleasePrimitiveArrayCritical(env, data, tile, 0);
+    return result;
+}

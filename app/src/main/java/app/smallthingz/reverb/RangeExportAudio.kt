@@ -287,7 +287,7 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
     fun append(packet: ByteArray, nowNanos: Long): ByteArray {
         val previous = pending
         val previousBytes = if (overlapsNext) {
-            blendShuttleEntrance(packet, pending, channelCount)
+            ShuttlePcmNative.process(packet, channelCount, pending.size / frameBytes, ShuttlePcmNative.BLEND, pending)
             0
         } else previous.size
         overlapsNext = false
@@ -325,18 +325,6 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
     fun takePending(): ByteArray = pending.also {
         pending = ByteArray(0)
         overlapsNext = false
-    }
-}
-
-private fun blendShuttleEntrance(current: ByteArray, previous: ByteArray, channels: Int) {
-    val frames = minOf(current.size, previous.size) / pcm16FrameBytes(channels)
-    for (frame in 0 until frames) {
-        val phase = (frame + 1).toFloat() / (frames + 1)
-        val gain = phase * phase * (3f - 2f * phase)
-        repeat(channels) { channel ->
-            val sample = frame * channels + channel
-            current.writePcm16(sample, (previous.readPcm16(sample) * (1f - gain) + current.readPcm16(sample) * gain).roundToInt())
-        }
     }
 }
 
@@ -431,36 +419,11 @@ internal class ShuttleUnityPcm(private val sampleRate: Int, private val channelC
         val first = ((block.firstFrame - window.start) * frameBytes).toInt()
         val last = ((block.endFrame - window.start) * frameBytes).toInt()
         val output = window.pcm.copyOfRange(first, last)
-        if (block.reverse) reverseShuttlePcm16InPlace(output, frameBytes)
-        val frames = output.size / frameBytes
-
-        fun taper(fromStart: Boolean) {
-            val count = minOf(edgeFrames, frames)
-            for (step in 0 until count) {
-                val frame = if (fromStart) step else frames - 1 - step
-                val phase = step.toFloat() / count
-                val gain = phase * phase * (3f - 2f * phase)
-                repeat(channelCount) { channel ->
-                    val sample = frame * channelCount + channel
-                    output.writePcm16(sample, (output.readPcm16(sample) * gain).roundToInt())
-                }
-            }
-        }
-        if (block.fadeIn) taper(fromStart = true)
-        if (block.reachesBoundary && taperBoundary) taper(fromStart = false)
+        val mode = (if (block.reverse) ShuttlePcmNative.REVERSE else 0) or
+            (if (block.fadeIn) ShuttlePcmNative.FADE_IN else 0) or
+            (if (block.reachesBoundary && taperBoundary) ShuttlePcmNative.FADE_OUT else 0)
+        ShuttlePcmNative.process(output, channelCount, edgeFrames, mode)
         return output
-    }
-}
-
-private fun reverseShuttlePcm16InPlace(pcm: ByteArray, frameBytes: Int) {
-    repeat(pcm.size / frameBytes / 2) { frame ->
-        val left = frame * frameBytes
-        val right = pcm.size - left - frameBytes
-        repeat(frameBytes) { byte ->
-            val saved = pcm[left + byte]
-            pcm[left + byte] = pcm[right + byte]
-            pcm[right + byte] = saved
-        }
     }
 }
 
@@ -669,61 +632,24 @@ internal fun renderShuttlePcm16(
     signedRate, channelCount,
 )
 
-private fun ByteArray.readPcm16(sample: Int): Int {
-    val index = sample * 2
-    return ((this[index + 1].toInt() shl 8) or (this[index].toInt() and 0xff)).toShort().toInt()
-}
-
 private fun ByteArray.writePcm16(sample: Int, value: Int) {
     val index = sample * 2
     this[index] = (value and 0xff).toByte()
     this[index + 1] = ((value ushr 8) and 0xff).toByte()
 }
 
-internal fun windowShuttlePcm16(input: ByteArray, edgeFrames: Int, channelCount: Int = 1): ByteArray {
-    val frameBytes = pcm16FrameBytes(channelCount)
-    val frameCount = input.size / frameBytes
-    if (frameCount <= 0) return ByteArray(0)
-    val edge = minOf(edgeFrames.coerceAtLeast(0), (frameCount + 1) / 2)
-    if (edge <= 0) return input.copyOf(frameCount * frameBytes)
-    val output = input.copyOf(frameCount * frameBytes)
-    val rampDenominator = (edge - 1).coerceAtLeast(1).toFloat()
-    for (frame in 0 until frameCount) {
-        val fromStart = (frame.toFloat() / rampDenominator).coerceIn(0f, 1f)
-        val fromEnd = ((frameCount - 1 - frame).toFloat() / rampDenominator).coerceIn(0f, 1f)
-        val phase = minOf(fromStart, fromEnd)
-        val gain = phase * phase * (3f - 2f * phase)
-        val firstSample = frame * channelCount
-        for (channel in 0 until channelCount) {
-            val sample = firstSample + channel
-            val value = (output.readPcm16(sample) * gain).roundToInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            output.writePcm16(sample, value)
-        }
-    }
+private fun copyShuttleEdges(input: ByteArray, channels: Int, edge: Int, mode: Int): ByteArray {
+    val stride = pcm16FrameBytes(channels)
+    val output = input.copyOf(input.size / stride * stride)
+    if (edge > 0) ShuttlePcmNative.process(output, channels, edge, mode)
     return output
 }
 
-internal fun fadeOutShuttlePcm16(input: ByteArray, channelCount: Int = 1, edgeFrames: Int = Int.MAX_VALUE): ByteArray {
-    val frameBytes = pcm16FrameBytes(channelCount)
-    val frameCount = input.size / frameBytes
-    if (frameCount <= 0) return ByteArray(0)
-    val output = input.copyOf(frameCount * frameBytes)
-    val edge = edgeFrames.coerceIn(0, frameCount)
-    val firstFadeFrame = frameCount - edge
-    for (frame in firstFadeFrame until frameCount) {
-        val t = if (edge == 1) 1f else (frame - firstFadeFrame).toFloat() / (edge - 1).toFloat()
-        val fade = 1f - t * t * (3f - 2f * t)
-        val firstSample = frame * channelCount
-        for (channel in 0 until channelCount) {
-            val sample = firstSample + channel
-            val value = (output.readPcm16(sample) * fade).roundToInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            output.writePcm16(sample, value)
-        }
-    }
-    return output
-}
+internal fun windowShuttlePcm16(input: ByteArray, edgeFrames: Int, channelCount: Int = 1): ByteArray =
+    copyShuttleEdges(input, channelCount, edgeFrames, ShuttlePcmNative.WINDOW)
+
+internal fun fadeOutShuttlePcm16(input: ByteArray, channelCount: Int = 1, edgeFrames: Int = Int.MAX_VALUE): ByteArray =
+    copyShuttleEdges(input, channelCount, edgeFrames, ShuttlePcmNative.RELEASE)
 
 internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelCount: Int = 1): ByteArray {
     val frameBytes = pcm16FrameBytes(channelCount)
@@ -860,39 +786,9 @@ internal fun crossfadeShuttlePcm16(
     val tailFrames = minOf(requestedOverlap, currentFrames)
     val bodyFrames = currentFrames - tailFrames
     val previousFrames = (previousTail?.size ?: 0) / frameBytes
-    val mixedFrames = minOf(previousFrames, bodyFrames, requestedOverlap)
-    val output = ByteArray(bodyFrames * frameBytes)
-
-    var outFrame = 0
-    if (mixedFrames > 0 && previousTail != null) {
-        repeat(mixedFrames) { index ->
-            val t = (index + 1).toFloat() / (mixedFrames + 1).toFloat()
-            val blend = t * t * (3f - 2f * t)
-            for (channel in 0 until channelCount) {
-                // The pending tail starts at the next source anchor. A truncated grain
-                // must mix its beginning with that same beginning, not a later tail suffix.
-                val previous = previousTail.readPcm16(index * channelCount + channel)
-                val next = current.readPcm16(index * channelCount + channel)
-                val mixed = (previous * (1f - blend) + next * blend)
-                    .roundToInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                output.writePcm16(outFrame * channelCount + channel, mixed)
-            }
-            outFrame++
-        }
-    }
-    if (previousFrames == 0 && entranceFrames > 0) {
-        for (frame in 0 until minOf(entranceFrames, bodyFrames)) {
-            val t = (frame + 1).toFloat() / (entranceFrames + 1).toFloat()
-            val fade = t * t * (3f - 2f * t)
-            for (channel in 0 until channelCount) {
-                val value = current.readPcm16(frame * channelCount + channel)
-                output.writePcm16(outFrame * channelCount + channel, (value * fade).roundToInt())
-            }
-            outFrame++
-        }
-    }
-    current.copyInto(output, outFrame * frameBytes, outFrame * frameBytes, bodyFrames * frameBytes)
+    val output = current.copyOf(bodyFrames * frameBytes)
+    val edge = if (previousFrames == 0) entranceFrames else requestedOverlap
+    if (edge > 0) ShuttlePcmNative.process(output, channelCount, edge, ShuttlePcmNative.BLEND, previousTail)
     val tail = if (tailFrames > 0) {
         current.copyOfRange(bodyFrames * frameBytes, currentFrames * frameBytes)
     } else {
