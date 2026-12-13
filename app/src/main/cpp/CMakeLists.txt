@@ -50,7 +50,8 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/pcm.rs" "${src}/pcm_jni.rs"
         "${src}/shuttle_jni.rs"
         "${src}/phase.rs"
-        "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs" VERBATIM)
+        "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs"
+        "${ui}/src/quick_tiles.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")

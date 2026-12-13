@@ -40,3 +40,14 @@ ready, Back motion, scrolling. The result gives the page and footer page in
 bits 0–1 and 2–3, Continue highlight and Back enabled in bits 4 and 5, and
 the interactive page + 1 in bits 6–7 (0 means no page). No permission events,
 Android callbacks, microphone or device access are exposed.
+
+`tile_section(count, limit, facts)` and `tile_editor(seconds, maximum, facts)`
+share bits 0–3: interaction ready, resumed, idle, duration editing allowed.
+Use -1 for an unloaded count or maximum. Section bits 4–7: active, current
+revision, editor open, load failed. Result bits 0–5: retry enabled, rows
+enabled, show creation, creation enabled, loading, prompt to apply changes.
+For the editor, bits 4–8: interactive (not exiting), capacity fresh, pending
+gesture, message present, shortened duration confirmation. Shift the quantized
+wheel maximum left 9. Result bits 0–8: controls enabled, show wheel, enable
+wheel, enable Save, enable Cancel, loading, unavailable, reduce duration,
+Save anyway. Use synthetic values only; neither function creates a tile.

@@ -121,6 +121,11 @@ pub extern "C" fn reverb_settings_duration(event: i32, value: i32, maximum: i32,
         -1 => Edit::Backward,
         2 => Edit::Settle,
         3 => return unit(value).unwrap_or(0),
+        0x5154_0000 => return reverb_ui::quick_tiles::section(value, maximum, flags),
+        0x5154_0001 => return reverb_ui::quick_tiles::editor(value, maximum, flags),
+        0x5154_0002 | 0x5154_0003 => {
+            return reverb_ui::quick_tiles::review(value, maximum, flags, event & 1 != 0);
+        }
         _ => return 0,
     };
     let wheel = Wheel {

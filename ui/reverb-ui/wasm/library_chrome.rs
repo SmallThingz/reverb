@@ -29,3 +29,13 @@ pub extern "C" fn settings_chrome(facts: i32) -> i32 {
 pub extern "C" fn onboarding_chrome(facts: i32) -> i32 {
     reverb_ui::onboarding::chrome(facts)
 }
+
+#[no_mangle]
+pub extern "C" fn tile_section(count: i32, limit: i32, facts: i32) -> i32 {
+    reverb_ui::quick_tiles::section(count, limit, facts)
+}
+
+#[no_mangle]
+pub extern "C" fn tile_editor(seconds: i32, maximum: i32, facts: i32) -> i32 {
+    reverb_ui::quick_tiles::editor(seconds, maximum, facts)
+}

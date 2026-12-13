@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod onboarding;
+pub mod quick_tiles;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Gesture {

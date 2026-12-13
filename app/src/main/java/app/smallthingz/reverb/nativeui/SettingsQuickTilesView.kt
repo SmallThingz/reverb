@@ -131,25 +131,23 @@ internal class SettingsQuickTilesView(
 
     private fun renderOnce() {
         bindListAppearance(environment)
-        val items = owner.options.orEmpty()
+        val options = owner.options
+        val chrome = owner.chrome(options?.size ?: -1)
+        val items = options.orEmpty()
         rowViews.retain(items)
         val children = mutableListOf<View>()
         for (option in items) {
             val row = rowViews.getOrCreate(option)
             row.bind(option, quickSaveTileAddedState(option, owner.observations),
-                owner.interactive && !owner.editorState.editorOpen && owner.failure == null,
-                environment)
+                chrome.rowsEnabled, environment)
             children += row
         }
-        if (owner.options == null && owner.failure == null) {
+        if (chrome.loading) {
             bindLoading()
             children += loadingRow
         }
-        val canShowCreation = owner.failure == null && owner.options != null && items.size < QUICK_SAVE_TILE_COUNT
-        if (canShowCreation) {
-            create.bind(context.getString(R.string.tiles_ui_create),
-                owner.interactive && !owner.editorState.editorOpen &&
-                    owner.inputs.durationSubmissionAllowed, environment)
+        if (chrome.showCreate) {
+            create.bind(context.getString(R.string.tiles_ui_create), chrome.createEnabled, environment)
             children += creation
         }
 
@@ -159,11 +157,11 @@ internal class SettingsQuickTilesView(
             inline = QuickTileInlineView(context, nextOwner, owner.lifecycle, environment, inputRoot)
         }
         inline?.bind(environment, nextOwner != null)
-        creation.editor(if (nextOwner != null) inline else null, canShowCreation)
+        creation.editor(if (nextOwner != null) inline else null, chrome.showCreate)
         // The source action and editor share this exact row and its surrounding surface.
         if (creation.hasEditor && creation !in children) children += creation
-        bindListContent(children, !owner.inputs.durationSubmissionAllowed,
-            owner.failure ?: owner.observationFailure, context.getString(R.string.tiles_ui_retry), owner.interactive)
+        bindListContent(children, chrome.applyFirst,
+            owner.failure ?: owner.observationFailure, context.getString(R.string.tiles_ui_retry), chrome.interactive)
         deleteTargetChanged(owner.editorState.deleting?.takeIf { owner.inputs.active })
         requestLayout()
     }
@@ -237,14 +235,13 @@ internal class QuickTileInlineView(
             optionLocales = resources.configuration.locales
             options = tileBufferOptions(context)
         }
-        val capacity = owner.capacity
-        val showWheel = owner.durationSubmissionAllowed && capacity != null && capacity.maximumSeconds >= 1
-        if (showWheel) {
+        val chrome = owner.chrome(interactive)
+        if (chrome.showWheel) {
             maximum = owner.capacityLoad.wheelMaximum
             val current = wheel ?: NativeNotificationDurationWheel(context, lifecycle,
                 owner.durationInteraction, { owner.wheelOwner(maximum) },
                 owner::changeSeconds, tile = true, interactionChanged = owner::interactionChanged).also { wheel = it; replaceWheelView(it.view) }
-            current.bind(owner.target.seconds, maximum, interactive && owner.enabled && owner.capacityReady,
+            current.bind(owner.target.seconds, maximum, chrome.wheelEnabled,
                 owner.target.wheelOwner(owner.renderedRevision), next)
         } else wheel?.let {
             wheel = null
@@ -252,18 +249,17 @@ internal class QuickTileInlineView(
             replaceWheelView(null)
         }
         val loadingText = when {
-            !owner.durationSubmissionAllowed -> null
-            capacity == null && owner.message == null -> context.getString(R.string.tiles_ui_loading)
-            capacity != null && capacity.maximumSeconds < 1 -> context.getString(R.string.tiles_ui_unavailable)
+            chrome.loading -> context.getString(R.string.tiles_ui_loading)
+            chrome.unavailable -> context.getString(R.string.tiles_ui_unavailable)
             else -> null
         }
-        val warningText = if (showWheel && owner.target.seconds > maximum)
+        val warningText = if (chrome.reduceDuration)
             context.getString(R.string.tiles_ui_reduce_duration, formatDurationInput(owner.target.seconds)) else null
-        bindInlineLayout(next, options, owner.target.buffer, interactive && owner.enabled,
+        bindInlineLayout(next, options, owner.target.buffer, chrome.enabled,
             loadingText, warningText, owner.message, context.getString(R.string.cancel),
-            interactive && !owner.target.busy,
-            context.getString(if (owner.shortened == null) R.string.tiles_ui_save else R.string.tiles_ui_save_anyway),
-            interactive && owner.saveEnabled)
+            chrome.cancelEnabled,
+            context.getString(if (chrome.saveAnyway) R.string.tiles_ui_save_anyway else R.string.tiles_ui_save),
+            chrome.saveEnabled)
         if (beganExit) wheel?.cancelInteraction()
     }
     override fun close() {

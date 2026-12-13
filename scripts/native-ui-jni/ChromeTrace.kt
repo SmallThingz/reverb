@@ -6,4 +6,8 @@ fun main() {
     for (flags in 0..1023) println(LibraryRouter.route(0x53540000, flags))
     for (flags in 0..4095) println(LibraryRouter.route(0x4f430000, flags))
     for (pager in 0..2047) println(LibraryRouter.route(0x4f430000, (pager shl 12) or 5))
+    for (count in intArrayOf(-1, 0, 7, 8)) for (flags in 0..255)
+        println(LibraryRouter.duration(0x51540000, count, 8, flags))
+    for (limit in intArrayOf(-1, 0, 59, 60, 120)) for (flags in 0..511)
+        println(LibraryRouter.duration(0x51540001, 60, limit, flags or (limit.coerceAtLeast(1) shl 9)))
 }
