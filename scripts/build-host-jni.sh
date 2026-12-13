@@ -18,7 +18,6 @@ done <"$src/jni_rust_symbols"
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
     -include "$src/jni_layout.h" \
     "$src/no_replace_file_move.c" \
-    "$src/pcm.c" \
     "$out/cargo/release/libreverb_shuttle.a" \
     -Wl,--no-undefined -Wl,--version-script="$src/jni_exports.map" \
     "$@" -lm -o "$out/libreverb_file_move.so"

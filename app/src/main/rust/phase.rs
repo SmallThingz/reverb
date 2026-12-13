@@ -15,8 +15,7 @@ struct Tap {
 
 /// Safety: JNI lends two immutable, little-endian arrays for this call only.
 /// Search spans at most +/-4 ms at 96 kHz. No callbacks or heap allocations.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_phase_candidate(
+pub(super) unsafe fn reverb_phase_candidate(
     window: *const u8,
     bytes: i32,
     tail: *const u8,

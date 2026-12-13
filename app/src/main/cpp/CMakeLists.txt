@@ -27,7 +27,6 @@ find_program(RUSTUP rustup REQUIRED)
 get_filename_component(src "${CMAKE_CURRENT_SOURCE_DIR}/../rust" REALPATH)
 get_filename_component(ui "${src}/../../../../ui/reverb-ui" REALPATH)
 target_sources(reverb_file_move PRIVATE silence.c)
-target_sources(reverb_file_move PRIVATE pcm.c)
 set(jni_map "${CMAKE_CURRENT_SOURCE_DIR}/jni_exports.map")
 set_property(TARGET reverb_file_move APPEND PROPERTY LINK_DEPENDS "${jni_map}")
 target_compile_options(reverb_file_move PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/jni_layout.h")
@@ -47,7 +46,7 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/capture_writer.rs" "${src}/capture_writer_jni.rs"
         "${src}/no_replace.rs"
         "${src}/wav.rs" "${src}/wav_jni.rs" "${src}/jni.rs" "${src}/library_jni.rs"
-        "${src}/pcm.rs"
+        "${src}/pcm.rs" "${src}/pcm_jni.rs"
         "${src}/shuttle_jni.rs"
         "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)

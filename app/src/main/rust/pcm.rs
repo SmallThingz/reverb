@@ -36,8 +36,7 @@ fn encode(out: &mut [u8], value: f32) {
 /// Safety: the JNI adapter supplies 32769 table entries when non-null,
 /// a private 8-byte-aligned direct buffer of (4*radius + 516)*8 initialized bytes,
 /// and a disjoint 2048-byte output. All arithmetic below is bounded before slicing.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_pcm_tile(
+pub(super) unsafe fn reverb_pcm_tile(
     scratch: *mut [f32; 2],
     kept: i32,
     size: i32,
@@ -214,8 +213,7 @@ pub unsafe extern "C" fn reverb_pcm_tile(
 
 /// Safety: a private direct buffer holds samples * max(2, width) initialized bytes.
 /// PCM8 expands backwards; float contracts forwards. No source outside the trim is read.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_pcm_playback(buffer: *mut u8, samples: i32, width: i32) {
+pub(super) unsafe fn reverb_pcm_playback(buffer: *mut u8, samples: i32, width: i32) {
     let n = samples as usize;
     if width == 1 {
         for i in (0..n).rev() {
@@ -232,8 +230,7 @@ pub unsafe extern "C" fn reverb_pcm_playback(buffer: *mut u8, samples: i32, widt
 }
 
 /// Safety: the caller lends a verified, whole-sample probe of at most 512 bytes.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) -> f32 {
+pub(super) unsafe fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) -> f32 {
     if data.is_null()
         || !(1..=512).contains(&len)
         || !matches!(width, 1 | 2 | 4)
@@ -281,8 +278,7 @@ fn scale(frame: &mut [[u8; 2]], gain: f32) {
 
 /// Safety: JNI lends one exclusive PCM16 packet and an optional disjoint prior tail.
 /// Both are little-endian, unaligned; a partial final frame is never processed.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_pcm_edges(
+pub(super) unsafe fn reverb_pcm_edges(
     pcm: *mut u8,
     bytes: i32,
     previous: *const u8,
