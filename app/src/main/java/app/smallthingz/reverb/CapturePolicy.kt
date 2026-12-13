@@ -23,7 +23,19 @@ internal object CapturePolicy {
     const val DRAIN = 1
     external fun ingress(destroying: Boolean, listening: Boolean, authority: Boolean, enabled: Boolean, blocked: Boolean): Int
     external fun adoptReader(requested: Long, current: Long, listening: Boolean, running: Boolean): Int
-    external fun nextRestart(attempts: Int): Int
+    external fun nextRestart(attempts: Int, sameContinuity: Boolean): Int
+    const val DETACH = 1
+    const val RETIRE = 2
+    external fun restartPublication(bound: Boolean, sameInput: Boolean, previous: Long, current: Long, ingress: Int): Int
+    external fun needsStopEvidence(live: Boolean, packets: Int, blocked: Boolean, gate: Boolean,
+        epoch: Long, interrupted: Long): Boolean
+    enum class InputEffect {
+        SEAL, CURRENT, RELEASE, PREPARE, CREATE, INSTALL, DISCARD, INITIALIZED,
+        START, RECORDING, ARM, READY, QUEUE, ACTIVATE,
+    }
+    const val STARTED = 1
+    const val INVALID_INPUT = 2
+    external fun launchInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
     external fun replacementConsumed(bytes: Int, sameInput: Boolean, epoch: Long, release: Long,
         continuity: Long, packet: Long, interrupted: Long): Boolean
     external fun drainCurrent(continuity: Long, currentContinuity: Long, command: Long, currentCommand: Long,

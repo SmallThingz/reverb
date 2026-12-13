@@ -44,8 +44,10 @@ pub extern "system" fn adopt_reader(
 // Three consecutive DEAD_OBJECT replacements. Installation, zero-length reads and
 // old drained PCM do not count as progress. Return zero to take the fatal path.
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_nextRestart"]
-pub extern "system" fn next_restart(_: Env, _: Object, attempts: i32) -> i32 {
-    if (0..3).contains(&attempts) {
+pub extern "system" fn next_restart(_: Env, _: Object, attempts: i32, same_continuity: u8) -> i32 {
+    if same_continuity == 0 {
+        1
+    } else if (0..3).contains(&attempts) {
         attempts + 1
     } else {
         0
@@ -471,4 +473,139 @@ pub unsafe extern "system" fn commit_intent(
         effect,
     )
     .unwrap_or(0)
+}
+
+// An exact, attached input may still prove progress through its completed PCM
+// even when an intervening Stop has revoked authority for future reads.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_restartPublication"]
+pub extern "system" fn restart_publication(
+    _: Env,
+    _: Object,
+    bound: u8,
+    same_input: u8,
+    previous: i64,
+    current: i64,
+    ingress: i32,
+) -> i32 {
+    if bound != 0 && same_input != 0 {
+        0
+    }
+    // Keep the exact proof.
+    else if previous == current && ingress == 2 {
+        1
+    }
+    // Detach, retain original outage.
+    else {
+        2
+    } // Retire an unrelated or terminal chain.
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_needsStopEvidence"]
+pub extern "system" fn needs_stop_evidence(
+    _: Env,
+    _: Object,
+    live: u8,
+    packets: i32,
+    blocked: u8,
+    gate: u8,
+    epoch: i64,
+    interrupted: i64,
+) -> u8 {
+    (live != 0 || (packets > 0 && blocked == 0) || (gate != 0 && epoch > interrupted)) as u8
+}
+
+// Cold microphone acquisition only. Each effect runs synchronously on the
+// writer, never on the hot reader. Java checks identity and performs an
+// ownership-sensitive assignment in one critical section. Rust never holds
+// a lock, VM pin, or reference across another invocation.
+#[repr(i32)]
+enum InputEffect {
+    Seal,
+    Current,
+    Release,
+    Prepare,
+    Create,
+    Install,
+    Discard,
+    Initialized,
+    Start,
+    Recording,
+    Arm,
+    Ready,
+    Queue,
+    Activate,
+}
+
+const RETIRED: i32 = 0;
+const STARTED: i32 = 1;
+const INVALID_INPUT: i32 = 2;
+
+fn launch(recovery: bool, effect: impl Fn(InputEffect) -> Option<bool>) -> Option<i32> {
+    use InputEffect::*;
+    if recovery {
+        // A seal can commit a One-shot -> Looping handoff. Revalidate exact
+        // continuity, not the destination command version, before and after release.
+        effect(Seal)?;
+        if !effect(Current)? || !effect(Release)? || !effect(Current)? {
+            return Some(RETIRED);
+        }
+        effect(Prepare)?;
+    }
+    let created = effect(Create)?;
+    if recovery && !created {
+        return Some(INVALID_INPUT);
+    }
+    if !effect(Install)? {
+        // Never clear a replacement by releasing an input we failed to install.
+        effect(Discard)?;
+        return Some(RETIRED);
+    }
+    // Initial acquisition also publishes a null result before checking whether
+    // the command was superseded. Recovery checks initialization first.
+    if !recovery && !effect(Current)? {
+        effect(Release)?;
+        return Some(RETIRED);
+    }
+    if !created || !effect(Initialized)? {
+        return Some(INVALID_INPUT);
+    }
+    if recovery && !effect(Current)? {
+        effect(Release)?;
+        return Some(RETIRED);
+    }
+    if !effect(Start)? {
+        return Some(RETIRED);
+    }
+    if !effect(Current)? {
+        effect(Release)?;
+        return Some(RETIRED);
+    }
+    if !effect(Recording)? {
+        return Some(INVALID_INPUT);
+    }
+    if !effect(Arm)? || !effect(Ready)? {
+        // On ordinary Start the owning Stop/persistence cleanup retires the slot.
+        if recovery {
+            effect(Release)?;
+        }
+        return Some(RETIRED);
+    }
+    if !effect(Queue)? {
+        return Some(RETIRED);
+    }
+    effect(Activate)?;
+    Some(STARTED)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_launchInput"]
+pub unsafe extern "system" fn launch_input(
+    env: Env,
+    _: Object,
+    recovery: u8,
+    callback: Object,
+) -> i32 {
+    let Some(effect) = predicate(env, callback) else {
+        return RETIRED;
+    };
+    launch(recovery != 0, |op| effect(op as i32)).unwrap_or(RETIRED)
 }

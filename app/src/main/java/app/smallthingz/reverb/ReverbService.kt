@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.CapturePolicy.InputEffect
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import android.annotation.SuppressLint
@@ -310,7 +311,7 @@ open class ReverbService : Service() {
     )
 
     private class CaptureRestartChain(val continuityGeneration: Long, val observedAtMillis: Long) {
-        var attempts = 0
+        var attempts = 1
         var input: CaptureIoCoordinator.Input? = null
     }
     // Guarded by listeningIntentLock. Installation is not progress; only consumed replacement
@@ -1709,40 +1710,73 @@ open class ReverbService : Service() {
             CapturePolicy.OPEN_INPUT -> Unit
             else -> return
         }
-        val record = createAudioRecord()
-        audioRecord = record
-        audioRecordGeneration = generation
-        if (serviceDestroying || generation != listeningCommandGeneration.get() || !isListeningEnabled()) {
-            releaseAudioRecord()
-            return
-        }
-        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-            failListeningOnAudioThread(getString(R.string.audio_input_init_failed), null, generation)
-            return
-        }
+        launchAudioInput(generation, continuousRestart)
+    }
 
-        try {
-            registerCapturePolicyObservation(record)
-            record.startRecording()
-        } catch (error: RuntimeException) {
-            Log.e(TAG, "AudioRecord.startRecording failed", error)
-            failListeningOnAudioThread(getString(R.string.audio_input_init_failed), error, generation)
-            return
+    // Only platform effects run here. The same Rust state machine drives initial
+    // acquisition and DEAD_OBJECT recovery, with exact release/retirement rules.
+    private fun launchAudioInput(
+        generation: Long, continuousRestart: Boolean, owner: CaptureInputOperationOwner? = null,
+    ): Boolean {
+        var record: CaptureAudioInput? = null
+        val result = CapturePolicy.launchInput(owner != null) { code ->
+            when (InputEffect.entries[code]) {
+                InputEffect.SEAL -> { sealActiveChunks(); true }
+                InputEffect.CURRENT -> if (owner != null) continuingCaptureGeneration(owner) != null else
+                    !serviceDestroying && generation == listeningCommandGeneration.get() && isListeningEnabled()
+                InputEffect.RELEASE -> releaseAudioRecordIfOwned(owner)
+                InputEffect.PREPARE -> { prepareCaptureReadBuffersOnAudioThread(); true }
+                InputEffect.CREATE -> { record = createAudioRecord(); record != null }
+                InputEffect.INSTALL -> if (owner == null) {
+                    audioRecord = record
+                    audioRecordGeneration = generation
+                    true
+                } else synchronized(listeningIntentLock) {
+                    val current = continuingCaptureGeneration(owner) ?: return@synchronized false
+                    audioRecord = record
+                    audioRecordGeneration = current
+                    owner.input = record
+                    true
+                }
+                InputEffect.DISCARD -> { releaseDetachedAudioRecord(checkNotNull(record)); true }
+                InputEffect.INITIALIZED -> checkNotNull(record).state == AudioRecord.STATE_INITIALIZED
+                InputEffect.START -> try {
+                    val input = checkNotNull(record)
+                    registerCapturePolicyObservation(input)
+                    input.startRecording()
+                    true
+                } catch (error: RuntimeException) {
+                    if (owner != null) throw error
+                    Log.e(TAG, "AudioRecord.startRecording failed", error)
+                    failListeningOnAudioThread(getString(R.string.audio_input_init_failed), error, generation)
+                    false
+                }
+                InputEffect.RECORDING -> checkNotNull(record).recordingState == AudioRecord.RECORDSTATE_RECORDING
+                InputEffect.ARM -> if (owner == null) armCaptureIncidentTrackingOnAudioThread(continuousRestart)
+                    else synchronized(listeningIntentLock) {
+                        continuingCaptureGeneration(owner) != null &&
+                            armCaptureIncidentTrackingOnAudioThread(continuousRestart = true)
+                    }
+                InputEffect.READY -> if (owner == null) {
+                    !serviceDestroying && generation == listeningCommandGeneration.get() &&
+                        state == STATE_LISTENING && isListeningEnabled()
+                } else synchronized(listeningIntentLock) {
+                    audioRecordGeneration = continuingCaptureGeneration(owner) ?: return@synchronized false
+                    true
+                }
+                InputEffect.QUEUE -> {
+                    lastDurabilitySyncRequestNanos = System.nanoTime()
+                    if (owner == null) publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
+                    startQueuedCapture()
+                }
+                InputEffect.ACTIVATE -> { activateCapturePolicyObservation(checkNotNull(record)); true }
+            }
         }
-        if (serviceDestroying || generation != listeningCommandGeneration.get() || !isListeningEnabled()) {
-            releaseAudioRecord()
-            return
-        }
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+        if (result == CapturePolicy.INVALID_INPUT) {
+            if (owner != null) throw IOException("Audio input disconnected")
             failListeningOnAudioThread(getString(R.string.audio_input_init_failed), null, generation)
-            return
         }
-        if (!armCaptureIncidentTrackingOnAudioThread(continuousRestart = continuousRestart)) return
-        if (serviceDestroying || generation != listeningCommandGeneration.get() || state != STATE_LISTENING || !isListeningEnabled()) return
-        lastDurabilitySyncRequestNanos = System.nanoTime()
-        publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
-        if (!startQueuedCapture()) return
-        activateCapturePolicyObservation(record)
+        return result == CapturePolicy.STARTED
     }
 
     // The writer binds the first accepted packet to its armed native input. Automatic Stop
@@ -1766,7 +1800,7 @@ open class ReverbService : Service() {
         }
     }
 
-    private data class PendingKnownCaptureStop(
+    private class PendingKnownCaptureStop(
         val token: KnownCaptureStopToken,
         val input: CaptureIoCoordinator.Input?,
     ) {
@@ -1786,11 +1820,10 @@ open class ReverbService : Service() {
             val token = RecordingIncidentStore.beginKnownCaptureStop(this)
             val input = if (::captureIo.isInitialized) captureIo.currentInput() else null
             val status = input?.storage?.ring?.status()
-            val pendingPcm = status != null && (status.terminal == null ||
-                (status.occupiedPackets > 0 && !persistenceFailureBlocked))
-            val pendingGate = silenceGateStream != null &&
-                captureGateOutputMayCommit(silenceGateEpoch, persistenceInterruptedCaptureEpoch)
-            if ((pendingPcm || pendingGate) && !token.armed) {
+            if (!token.armed && CapturePolicy.needsStopEvidence(
+                    status != null && status.terminal == null, status?.occupiedPackets ?: 0,
+                    persistenceFailureBlocked, silenceGateStream != null, silenceGateEpoch, persistenceInterruptedCaptureEpoch,
+                )) {
                 throw IOException("Accepted capture PCM has no armed session evidence")
             }
             pendingKnownCaptureStop = PendingKnownCaptureStop(token, input)
@@ -3927,11 +3960,11 @@ open class ReverbService : Service() {
         captureRestartChain?.let { chain ->
             // Stop/forced native release revoke future reads, not already-completed PCM.
             // Keep its exact queued-input proof until consumption or terminal detach.
-            if (chain.input != null && captureIo.currentInput() !== chain.input) chain.input = null
-            if (chain.input == null && (chain.continuityGeneration != captureContinuityGeneration.get() ||
-                    recorderIngress() != CapturePolicy.LIVE)) {
-                // Known Stop owns disarm; other terminal paths own interruption reporting.
-                captureRestartChain = null
+            when (CapturePolicy.restartPublication(chain.input != null,
+                chain.input != null && captureIo.currentInput() === chain.input,
+                chain.continuityGeneration, captureContinuityGeneration.get(), recorderIngress())) {
+                CapturePolicy.DETACH -> chain.input = null
+                CapturePolicy.RETIRE -> captureRestartChain = null
             }
         }
         val policy = capturePolicyOwner
@@ -4138,12 +4171,15 @@ open class ReverbService : Service() {
         if (error is NativeReadFailure && error.status == AudioRecord.ERROR_DEAD_OBJECT) {
             val exhaustedAt = synchronized(listeningIntentLock) {
                 if (continuingCaptureGeneration(owner) == null) return
-                val chain = captureRestartChain?.takeIf { it.continuityGeneration == owner.continuityGeneration }
-                    ?: CaptureRestartChain(owner.continuityGeneration, error.observedAtMillis).also { captureRestartChain = it }
-                val next = CapturePolicy.nextRestart(chain.attempts)
-                if (next == 0) chain.attempts else {
-                    chain.attempts = next
-                    null
+                val chain = captureRestartChain
+                when (val next = CapturePolicy.nextRestart(chain?.attempts ?: 0,
+                    chain?.continuityGeneration == owner.continuityGeneration)) {
+                    0 -> checkNotNull(chain).attempts
+                    1 -> {
+                        captureRestartChain = CaptureRestartChain(owner.continuityGeneration, error.observedAtMillis)
+                        null
+                    }
+                    else -> { checkNotNull(chain).attempts = next; null }
                 }
             }
             if (exhaustedAt == null) {
@@ -4223,67 +4259,7 @@ open class ReverbService : Service() {
         val generation = continuingCaptureGeneration(owner) ?: return false
 
         return try {
-            // Finishing a held gate can automatically hand One-shot overflow to Looping.
-            // That changes the command, but this exact continuous input still owns recovery.
-            sealActiveChunks()
-            if (continuingCaptureGeneration(owner) == null) return false
-            if (!releaseAudioRecordIfOwned(owner)) return false
-            if (continuingCaptureGeneration(owner) == null) return false
-
-            prepareCaptureReadBuffersOnAudioThread()
-            val record = createAudioRecord() ?: throw IOException("Audio input disconnected")
-            val installed = synchronized(listeningIntentLock) {
-                val currentGeneration = continuingCaptureGeneration(owner)
-                if (currentGeneration == null) false else {
-                    audioRecord = record
-                    audioRecordGeneration = currentGeneration
-                    owner.input = record
-                    true
-                }
-            }
-            if (!installed) {
-                // This newly constructed input never acquired the Service slot. Releasing
-                // it must not clear a replacement installed by another operation.
-                releaseDetachedAudioRecord(record)
-                return false
-            }
-            if (record.state != AudioRecord.STATE_INITIALIZED) throw IOException("Audio input disconnected")
-            if (continuingCaptureGeneration(owner) == null) {
-                releaseAudioRecordIfOwned(owner)
-                return false
-            }
-            registerCapturePolicyObservation(record)
-            record.startRecording()
-            if (continuingCaptureGeneration(owner) == null) {
-                releaseAudioRecordIfOwned(owner)
-                return false
-            }
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IOException("Audio input disconnected")
-            }
-            val armed = synchronized(listeningIntentLock) {
-                continuingCaptureGeneration(owner) != null &&
-                    armCaptureIncidentTrackingOnAudioThread(continuousRestart = true)
-            }
-            if (!armed) {
-                releaseAudioRecordIfOwned(owner)
-                return false
-            }
-            val ready = synchronized(listeningIntentLock) {
-                val currentGeneration = continuingCaptureGeneration(owner)
-                if (currentGeneration == null) false else {
-                    audioRecordGeneration = currentGeneration
-                    true
-                }
-            }
-            if (!ready) {
-                releaseAudioRecordIfOwned(owner)
-                return false
-            }
-            lastDurabilitySyncRequestNanos = System.nanoTime()
-            if (!startQueuedCapture()) return false
-            activateCapturePolicyObservation(record)
-            true
+            launchAudioInput(generation, continuousRestart = true, owner = owner)
         } catch (error: Exception) {
             Log.e(TAG, "Unable to recover AudioRecord", error)
             failListeningOnAudioThread(
@@ -4508,14 +4484,13 @@ open class ReverbService : Service() {
             ) {
                 recorderErrors.captureProcessCommand(::reportTerminalCaptureFailure) {
                     try {
-                        when {
-                            tap < latestAcceptedStopTap ->
-                                publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
-                            stop == null || !stop.usesExactStop -> executeQuickTileCommandOnAudioThread(bufferSlot, control)
-                            else -> {
-                                executeCaptureStop(stop, bufferSlot, control, tap)
+                        when (CapturePolicy.routeTap(tap, latestAcceptedStopTap, stop?.usesExactStop == true)) {
+                            CapturePolicy.TOGGLE -> executeQuickTileCommandOnAudioThread(bufferSlot, control)
+                            CapturePolicy.EXACT_STOP -> {
+                                executeCaptureStop(checkNotNull(stop), bufferSlot, control, tap)
                                 publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
                             }
+                            else -> publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
                         }
                     } catch (error: Exception) {
                         Log.e(TAG, "Quick Settings capture command failed", error)

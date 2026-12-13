@@ -23,7 +23,7 @@ class RecorderTransitionsTest {
     }
 
     @Test fun noProgressBudgetEndsOnlyOnExactConsumedReplacementPcm() {
-        assertEquals(listOf(1, 2, 3, 0), (0..3).map(CapturePolicy::nextRestart))
+        assertEquals(listOf(1, 2, 3, 0), (0..3).map { CapturePolicy.nextRestart(it, true) })
         val old = Long.MIN_VALUE + 42
         val newer = old + (1L shl 32)
         repeat(32) { bits ->
