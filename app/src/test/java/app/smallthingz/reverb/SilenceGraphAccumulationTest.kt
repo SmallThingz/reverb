@@ -95,6 +95,39 @@ class SilenceGraphAccumulationTest {
         }
     }
 
+    @Test fun successiveStereoEdgeFitsMatchFreshMonoWindowsBitForBit() {
+        val rate = 16_000
+        val format = PcmSampleFormat.PCM_FLOAT
+        val stereo = SilenceSpectrum(rate, 2, format)
+        val curve = SilenceGateConfig(true, listOf(SilencePoint(20, -24), SilencePoint(20_000, -24)))
+        fun buffer(bytes: Int) = ByteBuffer.allocate(bytes).order(ByteOrder.nativeOrder())
+        val partial = stereo.hop + 113
+        for ((frames, loud) in listOf(partial to true, stereo.size to false, stereo.size to true, partial to false)) {
+            // Both edge fits need residuals, not the isolated-tone shortcut. Only the
+            // right channel changes level; no previous fit may survive the next window.
+            val left = buffer(frames * format.bytesPerSample)
+            val right = buffer(left.capacity())
+            val pair = buffer(frames * stereo.frameBytes)
+            repeat(frames) { i ->
+                val low = sin(2 * PI * 24 * i / rate)
+                val high = sin(2 * PI * 7976 * i / rate + 0.4)
+                val l = (0.02 * low + 0.003 * high).toFloat()
+                val r = (0.003 * low + (if (loud) 0.2 else 0.01) * high).toFloat()
+                left.putFloat(l)
+                right.putFloat(r)
+                pair.putFloat(l).putFloat(r)
+            }
+            fun fresh(channel: ByteBuffer) = SilenceSpectrum(rate, 1, format).apply {
+                analyze(channel.array(), frames)
+            }.graph()
+            val a = fresh(left)
+            val b = fresh(right)
+            stereo.analyze(pair.array(), frames)
+            assertEquals("frames=$frames loud=$loud", loud, stereo.exceeds(curve))
+            assertSameBits("frames=$frames loud=$loud", FloatArray(a.size) { max(a[it], b[it]) }, stereo.graph().toFloatArray())
+        }
+    }
+
     @Test fun floorsEmptyBucketsAndPreservesExactBandEdges() {
         val spectrum = SilenceSpectrum(48_000, 2, PcmSampleFormat.PCM_FLOAT)
         val detectedPowers = array(spectrum, "detectedPowers")

@@ -198,7 +198,10 @@ impl Window<'_> {
         }
     }
 
-    fn calibrate(&self, raw: &[f64], fitted: &mut [f64], out: &mut Spectrum) {
+    fn calibrate(&self, scratch: &mut [f64], out: &mut Spectrum) {
+        // Edge eligibility is the final consumer of the raw FFT powers.
+        // Each residual overwrites its entire fitted prefix before reading it.
+        let raw = &scratch[..self.n / 2 + 1];
         let ny = self.n / 2;
         let low = raw[1..=self.edges].iter().any(|&v| v > raw[self.edges + 1]);
         let high = self.rate as usize / 2 <= 20000
@@ -238,7 +241,7 @@ impl Window<'_> {
                 } else {
                     ny - self.edges..=ny
                 };
-                self.residual(hz, f, fitted, bins, out);
+                self.residual(hz, f, scratch, bins, out);
             }
             out.fp[index] = f.power;
             out.fh[index] = if (hz - 20.).abs() < 0.0001 { 20. } else { hz };
@@ -248,7 +251,7 @@ impl Window<'_> {
         }
     }
 
-    fn analyze(&self, twiddle: &[f64], raw: &mut [f64], fitted: &mut [f64], out: &mut Spectrum) {
+    fn analyze(&self, twiddle: &[f64], scratch: &mut [f64], out: &mut Spectrum) {
         let n = self.n;
         let ny = n / 2;
         if self.frames < n {
@@ -261,6 +264,7 @@ impl Window<'_> {
         }
         fft(out.re, out.im, twiddle);
         let scale = 4. / (self.gain * self.gain);
+        let raw = &mut scratch[..=ny];
         for (i, x) in raw.iter_mut().enumerate() {
             *x = out.abs2(i)
                 * if i == 0 || i == ny {
@@ -321,7 +325,7 @@ impl Window<'_> {
             out.hz[i] = hz;
         }
         if self.frames >= ny {
-            self.calibrate(raw, fitted, out)
+            self.calibrate(scratch, out)
         }
     }
 }
@@ -383,7 +387,7 @@ fn reverb_silence_words(n: i32, channels: i32) -> i32 {
         return 0;
     }
     let bins = n / 2 + 1;
-    2 * channels * bins + 4 * channels + 7 + 6 * n + 2 * bins + 2 + GATE_WORDS as i32
+    2 * channels * bins + 4 * channels + 7 + 6 * n + bins + 2 + GATE_WORDS as i32
 }
 
 /// Safety: JNI adapter establishes the geometry, alignment, capacity and disjointness.
@@ -463,8 +467,7 @@ unsafe fn reverb_silence_analyze(
     let (re, tail) = tail.split_at_mut(n);
     let (im, tail) = tail.split_at_mut(n);
     let (samples, tail) = tail.split_at_mut(n);
-    let (fitted, tail) = tail.split_at_mut(n);
-    let (raw, cache) = tail.split_at_mut(bins);
+    let (scratch, cache) = tail.split_at_mut(n);
     let pad = (n - m) / 2;
     let partial = m >= n / 2 && m < n;
     let span = if partial { m } else { n };
@@ -559,7 +562,7 @@ unsafe fn reverb_silence_analyze(
             fp: &mut fp[2 * c..2 * c + 2],
             fh: &mut fh[2 * c..2 * c + 2],
         };
-        input.analyze(twiddle, raw, fitted, &mut out);
+        input.analyze(twiddle, scratch, &mut out);
     }
     if count == 0 {
         return invalid;

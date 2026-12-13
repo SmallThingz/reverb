@@ -177,21 +177,21 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
         return layerPlan
     }
 
-    // Compare the rounded physical bottom, not the layer: changing screens
+    // Compare rounded physical padding, not the layer: changing screens
     // with equal padding must not request layout. Never sample on animation ticks.
     private var geometry = -1
     private var density = 0f
     private var inset = 0
-    private var bottom = 0
-    fun feedbackBottom(plan: MainLayerPlan, navigationBottom: Int, scale: Float): Int {
+    private var padding = 0L
+    fun feedbackPadding(plan: MainLayerPlan, navigationBottom: Int, scale: Float): Long {
         val key = plan.feedbackGeometry
         if (key != geometry || inset != navigationBottom || density != scale) {
-            bottom = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, 0, 0, scale,
-                0, 0, 0, navigationBottom, key, -2, 0).toInt()
+            padding = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, 0, 0, scale,
+                0, 0, 0, navigationBottom, key, -2, 0)
             geometry = key
             density = scale
             inset = navigationBottom
         }
-        return bottom
+        return padding
     }
 }

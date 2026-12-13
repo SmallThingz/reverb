@@ -27,12 +27,14 @@ class NativeMainNavigationStateTest {
             assertEquals(expected.deliveryAllowed, plan.deliveryAllowed)
             for (scale in floatArrayOf(.75f, 1.25f, 2.625f, 3.5f)) for (inset in intArrayOf(0, 89)) {
                 val padding = ReverbMainLayout.feedbackBottomPx(expected, inset, scale)
-                assertEquals(padding, state.feedbackBottom(plan, inset, scale))
+                val side = (expected.horizontalPaddingDp * scale).roundToInt()
+                val physicalPadding = state.feedbackPadding(plan, inset, scale)
+                assertEquals(padding, physicalPadding.toInt())
+                assertEquals(side, (physicalPadding shr 32).toInt())
                 // Side insets must not shift this centered physical overlay (including RTL).
                 val w = if (facts and 16 != 0) 17 else 1081
                 val h = if (facts and 128 != 0) 30 else 2321
                 val child = if (facts and 256 != 0) 1084 else 400
-                val side = (expected.horizontalPaddingDp * scale).roundToInt()
                 val specs = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, w, h, scale,
                     3, 91, 4, inset, plan.feedbackGeometry, -1, 0)
                 assertEquals(Int.MIN_VALUE or (w - 2 * side).coerceAtLeast(0), (specs shr 32).toInt())
@@ -43,6 +45,17 @@ class NativeMainNavigationStateTest {
                 assertEquals(h - padding - 103, origin.toInt())
             }
         }
+    }
+
+    @Test fun densityRebindCanChangeSidesWithoutChangingBottom() {
+        val state = NativeMainNavigationState()
+        val plan = MainLayerPlan((18L shl 13) or (20L shl 6))
+        val before = state.feedbackPadding(plan, 0, 324 / 160f)
+        val after = state.feedbackPadding(plan, 0, 325 / 160f)
+        assertEquals(41, before.toInt())
+        assertEquals(41, after.toInt())
+        assertEquals(36, (before shr 32).toInt())
+        assertEquals(37, (after shr 32).toInt())
     }
 
     @Test fun restorationKeepsOnlyReleasedSaveableFields() {

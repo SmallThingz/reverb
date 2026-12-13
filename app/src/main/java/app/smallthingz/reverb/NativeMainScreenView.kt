@@ -137,7 +137,7 @@ internal class NativeMainScreenView private constructor(
     private var libraryInlineModal = false
     private var lastSaveFeedbackVisible: Boolean? = null
     private val feedbackLayout = ReverbSlotLayout()
-    private var measuredFeedbackBottom = Int.MIN_VALUE
+    private var measuredFeedbackPadding = Long.MIN_VALUE
     private var captureRestorationAvailable = true
     private var pendingAboutScrollPosition = restored?.aboutScrollPosition
     private var playbackRequestToken: String? = null
@@ -643,8 +643,8 @@ internal class NativeMainScreenView private constructor(
         }
         updateDrawOrder(plan)
         updateSurfaceAdmission()
-        val bottom = navigation.feedbackBottom(plan, navigationBottom, environment.textDensity.density)
-        if (bottom != measuredFeedbackBottom) { measuredFeedbackBottom = bottom; requestLayout() }
+        val padding = navigation.feedbackPadding(plan, navigationBottom, environment.textDensity.density)
+        if (padding != measuredFeedbackPadding) { measuredFeedbackPadding = padding; requestLayout() }
         invalidate()
     }
 
