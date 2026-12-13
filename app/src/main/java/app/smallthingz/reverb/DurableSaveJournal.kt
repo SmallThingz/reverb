@@ -8,6 +8,14 @@ import java.util.zip.CRC32
 
 internal class InvalidDurableSaveManifest(message: String, cause: Throwable? = null) : IOException(message, cause)
 
+internal object SaveSegmentWire {
+    init { System.loadLibrary("reverb_file_move") }
+    const val BYTES = 114
+    const val FIELDS = 18
+    external fun encodeTail(bytes: ByteArray, fields: LongArray): Boolean
+    external fun decodeTail(bytes: ByteArray, fields: LongArray): Int
+}
+
 internal enum class DurableSaveStage(val code: Int) {
     PINNING(1), QUEUED(2), WRITING(3), VERIFIED(4), PUBLISHING(5), PUBLISHED(6), COMPLETE(7), FAILED(8), CANCELLED(9);
     companion object {
@@ -407,8 +415,11 @@ internal class DurableSaveJournal(
                 sourceNames[DurablePcmPins.sourceFile(sourceDirectory, proof).absolutePath] = proof.name
             }
             with(record.source.range) {
+                val segmentWire = SegmentWireScratch()
                 out.writeLong(startedAtMillis); out.writeLong(endedAtMillis); out.writeDouble(durationSeconds)
-                out.segments(segments, sourceNames); out.segments(leadingContext, sourceNames); out.segments(trailingContext, sourceNames)
+                out.segments(segments, sourceNames, segmentWire)
+                out.segments(leadingContext, sourceNames, segmentWire)
+                out.segments(trailingContext, sourceNames, segmentWire)
             }
             out.writeInt(sourceCount)
             record.source.objects.forEach { proof ->
@@ -480,7 +491,9 @@ internal class DurableSaveJournal(
             val start = input.readLong(); val end = input.readLong(); val duration = input.readDouble()
             // Wall clocks can move backwards between chunks; PCM duration is frame-derived.
             if (start < 0 || end < 0 || !duration.isFinite() || duration <= 0) throw IOException("Invalid save time")
-            val encodedRange = FrozenPcmRange(input.segments(directory), input.segments(directory), input.segments(directory), start, end, duration)
+            val segmentWire = SegmentWireScratch()
+            val encodedRange = FrozenPcmRange(input.segments(directory, segmentWire),
+                input.segments(directory, segmentWire), input.segments(directory, segmentWire), start, end, duration)
             if (encodedRange.segments.isEmpty()) throw IOException("Empty save source")
             val count = input.count()
             if (count == 0) throw IOException("Unpinned save source")
@@ -581,44 +594,66 @@ internal class DurableSaveJournal(
         if (it !in 0..DurablePcmPins.MAX_OBJECTS) throw IOException("Invalid save source count")
     }
 
-    private fun DataOutputStream.segments(segments: List<PersistentAudioChunkStore.Segment>, sourceNames: Map<String, String>) {
+    private class SegmentWireScratch {
+        val bytes = ByteArray(SaveSegmentWire.BYTES)
+        val fields = LongArray(SaveSegmentWire.FIELDS)
+    }
+
+    private fun DataOutputStream.segments(
+        segments: List<PersistentAudioChunkStore.Segment>,
+        sourceNames: Map<String, String>,
+        wire: SegmentWireScratch,
+    ) {
         if (segments.size > DurablePcmPins.MAX_OBJECTS) throw IOException("Too many save segments")
         writeInt(segments.size)
+        val fields = wire.fields
         for (segment in segments) {
             with(segment.record) {
-                writeLong(id.toLong()); text(sourceNames[file.absolutePath] ?: throw IOException("Unowned source path")); writeLong(createdAtMillis); writeLong(payloadBytes)
-                writeLong(sampleFrames); writeInt(sampleRate); writeInt(channelCount); writeByte(sampleFormat.storageCode.toInt())
-                writeInt(payloadChecksum); writeLong(headerGeneration); writeLong(payloadOffsetBytes)
+                writeLong(id.toLong())
+                text(sourceNames[file.absolutePath] ?: throw IOException("Unowned source path"))
+                fields[0] = createdAtMillis
+                fields[1] = payloadBytes
+                fields[2] = sampleFrames
+                fields[3] = sampleRate.toLong()
+                fields[4] = channelCount.toLong()
+                fields[5] = sampleFormat.storageCode.toLong()
+                fields[6] = payloadChecksum.toLong()
+                fields[7] = headerGeneration
+                fields[8] = payloadOffsetBytes
             }
             with(segment) {
-                writeLong(startFrame); writeLong(frameCount); writeLong(payloadOffsetBytes)
-                writeLong(payloadBytesAtAcquire); writeInt(payloadChecksumAtAcquire); writeDouble(timelineStartSeconds)
-                writeDouble(timelineEndSeconds); writeBoolean(continuesPreviousChunkAtAcquire); writeLong(timelineStartFrame)
+                fields[9] = startFrame
+                fields[10] = frameCount
+                fields[11] = payloadOffsetBytes
+                fields[12] = payloadBytesAtAcquire
+                fields[13] = payloadChecksumAtAcquire.toLong()
+                fields[14] = timelineStartSeconds.toBits()
+                fields[15] = timelineEndSeconds.toBits()
+                fields[16] = if (continuesPreviousChunkAtAcquire) 1L else 0L
+                fields[17] = timelineStartFrame
             }
+            if (!SaveSegmentWire.encodeTail(wire.bytes, fields)) throw IOException("Unable to encode PCM geometry")
+            write(wire.bytes)
         }
     }
 
-    private fun DataInputStream.segments(directory: File): List<PersistentAudioChunkStore.Segment> = List(count()) {
+    private fun DataInputStream.segments(directory: File, wire: SegmentWireScratch): List<PersistentAudioChunkStore.Segment> = List(count()) {
         val id = readLong(); val name = text()
         if (id !in 0..UInt.MAX_VALUE.toLong()) throw IOException("Invalid PCM object id")
         val file = DurablePcmPins.pinnedFilePath(directory, name)
-        val record = PersistentAudioChunkStore.ChunkRecord(id.toUInt(), file, PersistentAudioChunkStore.ChunkState.FINALIZED,
-            readLong(), readLong(), readLong(), readInt(), readInt(),
-            PcmSampleFormat.fromStorageCode(readUnsignedByte()) ?: throw IOException("Invalid PCM format"),
-            readInt(), readLong(), readLong())
-        val segment = PersistentAudioChunkStore.Segment(record, readLong(), readLong(), readLong(), readLong(), readInt(),
-            readDouble(), readDouble(), readBoolean(), readLong())
-        if (record.sampleRate !in 1..384000 || record.channelCount !in 1..2 || record.createdAtMillis < 0 ||
-            record.payloadOffsetBytes < 0 || record.payloadBytes <= 0 || record.sampleFrames <= 0 ||
-            record.payloadBytes / record.frameBytes != record.sampleFrames || record.payloadBytes % record.frameBytes != 0L ||
-            segment.payloadOffsetBytes != record.payloadOffsetBytes || segment.payloadBytesAtAcquire <= 0 ||
-            segment.payloadBytesAtAcquire > record.payloadBytes || segment.payloadBytesAtAcquire % record.frameBytes != 0L ||
-            segment.startFrame < 0 || segment.frameCount <= 0 ||
-            segment.startFrame > segment.payloadBytesAtAcquire / record.frameBytes - segment.frameCount ||
-            !segment.timelineStartSeconds.isFinite() || !segment.timelineEndSeconds.isFinite() ||
-            segment.timelineStartSeconds < 0 || segment.timelineEndSeconds < segment.timelineStartSeconds) {
-            throw IOException("Invalid pinned PCM geometry")
+        readFully(wire.bytes)
+        val fields = wire.fields
+        when (SaveSegmentWire.decodeTail(wire.bytes, fields)) {
+            0 -> Unit
+            1 -> throw IOException("Invalid PCM format")
+            2 -> throw IOException("Invalid pinned PCM geometry")
+            else -> throw IOException("Unable to decode PCM geometry")
         }
-        segment
+        val record = PersistentAudioChunkStore.ChunkRecord(id.toUInt(), file, PersistentAudioChunkStore.ChunkState.FINALIZED,
+            fields[0], fields[1], fields[2], fields[3].toInt(), fields[4].toInt(),
+            PcmSampleFormat.fromStorageCode(fields[5].toInt()) ?: throw IOException("Invalid PCM format"),
+            fields[6].toInt(), fields[7], fields[8])
+        PersistentAudioChunkStore.Segment(record, fields[9], fields[10], fields[11], fields[12], fields[13].toInt(),
+            Double.fromBits(fields[14]), Double.fromBits(fields[15]), fields[16] != 0L, fields[17])
     }
 }
