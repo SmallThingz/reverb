@@ -11,6 +11,25 @@ class CaptureRingOwnershipTest {
     private fun ring() = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
     private val identity = CaptureReadIdentity(2, 3, 4, 1, 44_100, 1, 2, 2, 0)
 
+    @Test fun formatBudgetMatchesReadAndDescriptorBoundaries() {
+        for (rate in listOf(7_350, 7_374, 7_375, 8_000, 11_025, 44_100, 48_000, 95_999, 96_000)) {
+            for (channels in 1..2) for (sample in listOf(1, 2, 4)) {
+                val budget = CapturePcmBudget.forFormat(rate, channels, sample)
+                val frame = channels * sample
+                assertEquals(frame, budget.frameBytes)
+                assertEquals(rate * frame, budget.maxReadBytes)
+                assertEquals(rate * frame * 4, budget.ringBytes)
+                assertEquals(rate * frame * 6L, budget.totalPcmBytes)
+                assertEquals(3 + (4 * rate - 1) / (8 * rate / 1000), budget.packetCount)
+            }
+        }
+        for (rate in listOf(Int.MIN_VALUE, 7_349, 96_001, Int.MAX_VALUE)) {
+            assertThrows(IllegalArgumentException::class.java) { CapturePcmBudget.forFormat(rate, 1, 1) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { CapturePcmBudget.forFormat(44_100, 3, 1) }
+        assertThrows(IllegalArgumentException::class.java) { CapturePcmBudget.forFormat(44_100, 1, 3) }
+    }
+
     @Test fun maximalSequenceGapsSurviveByteAndDescriptorWrap() {
         val ring = ring()
         val source = ByteBuffer.allocateDirect(8)

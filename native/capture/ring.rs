@@ -34,7 +34,7 @@ const NO_PROGRESS: u16 = 250;
 // Store only the length and the gap to the preceding accepted sequence.
 const LENGTH_BITS: u32 = 20;
 const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
-const MAX_READ: i32 = 786_432;
+pub const MAX_READ: i32 = 786_432;
 const _: () = assert!(MAX_READ as u32 <= LENGTH_MASK && (NO_PROGRESS as u32) <= u32::MAX >> LENGTH_BITS);
 pub const INVALID: i64 = -1;
 pub const INPUT_STALLED: i64 = -2;
@@ -93,19 +93,24 @@ pub struct Ring {
     terminal: Terminal,
 }
 
+pub fn budget_bytes(frame: i32, max_read: i32, capacity: i32, slots: i32) -> Option<i64> {
+    let bytes = i64::from(capacity) + 2 * i64::from(max_read);
+    ((1..=8).contains(&frame)
+        && (1..=MAX_READ).contains(&max_read)
+        && max_read % frame == 0
+        && capacity >= 2 * max_read
+        && capacity % frame == 0
+        && bytes <= 4_608_000
+        && (2..=MAX_PACKETS as i32).contains(&slots))
+        .then_some(bytes)
+}
+
 impl Ring {
     pub fn new(epoch: i64, frame: i32, max_read: i32, capacity: i32, slots: i32) -> Option<Self> {
-        if epoch <= 0
-            || !(1..=8).contains(&frame)
-            || !(1..=MAX_READ).contains(&max_read)
-            || max_read % frame != 0
-            || capacity < 2 * max_read
-            || capacity % frame != 0
-            || capacity as i64 + 2 * max_read as i64 > 4608000
-            || !(2..=514).contains(&slots)
-        {
+        if epoch <= 0 {
             return None;
         }
+        budget_bytes(frame, max_read, capacity, slots)?;
         Some(Self {
             epoch,
             frame,

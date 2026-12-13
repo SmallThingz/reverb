@@ -10,21 +10,16 @@ internal data class CapturePcmBudget(
     val ringBytes: Int,
     val packetCount: Int,
 ) {
-    val totalPcmBytes: Long = ringBytes.toLong() + maxReadBytes.toLong() * 2
-    init {
-        require(frameBytes in 1..8 && maxReadBytes in 1..786_432 && maxReadBytes % frameBytes == 0)
-        require(ringBytes > 0 && ringBytes.toLong() >= maxReadBytes.toLong() * 2 && ringBytes % frameBytes == 0)
-        require(packetCount in 2..514 && totalPcmBytes <= 4_608_000L)
-    }
+    private external fun nativeTotal(frame: Int, max: Int, capacity: Int, slots: Int): Long
+    val totalPcmBytes = nativeTotal(frameBytes, maxReadBytes, ringBytes, packetCount).also { require(it > 0) }
+
     companion object {
+        init { System.loadLibrary("reverb_file_move") }
+        @JvmStatic private external fun nativeFormat(rate: Int, channels: Int, width: Int): IntArray?
+
         fun forFormat(rate: Int, channels: Int, bytesPerSample: Int): CapturePcmBudget {
-            require(rate in 7_350..96_000 && channels in 1..2 && bytesPerSample in listOf(1, 2, 4))
-            val frameBytes = channels * bytesPerSample
-            val maxReadFrames = minOf(rate, (768 * 1024) / frameBytes)
-            val shortestReadFrames = maxOf(1, rate * 8 / 1000)
-            val ringFrames = Math.addExact(Math.multiplyExact(rate, 2), Math.multiplyExact(maxReadFrames, 2))
-            val packetCount = (ringFrames + shortestReadFrames - 1) / shortestReadFrames + 2
-            return CapturePcmBudget(frameBytes, maxReadFrames * frameBytes, ringFrames * frameBytes, packetCount)
+            val values = requireNotNull(nativeFormat(rate, channels, bytesPerSample))
+            return CapturePcmBudget(values[0], values[1], values[2], values[3])
         }
     }
 }

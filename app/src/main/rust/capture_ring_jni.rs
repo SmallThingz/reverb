@@ -76,3 +76,35 @@ unsafe extern "system" fn step(
     }
     owner.reply[0]
 }
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePcmBudget_nativeTotal"]
+extern "system" fn total(
+    _: Env, _: Object, frame: i32, max: i32, capacity: i32, slots: i32,
+) -> i64 {
+    ring::budget_bytes(frame, max, capacity, slots).unwrap_or(0)
+}
+
+// Once per format, never per read. Keep the original 8 ms descriptor ceiling
+// and room for two seconds of backlog plus two full background reads.
+#[export_name = "Java_app_smallthingz_reverb_CapturePcmBudget_nativeFormat"]
+unsafe extern "system" fn format(
+    env: Env, _: Object, rate: i32, channels: i32, width: i32,
+) -> Object {
+    if !(7_350..=96_000).contains(&rate)
+        || !(1..=2).contains(&channels)
+        || !matches!(width, 1 | 2 | 4)
+    {
+        return core::ptr::null_mut();
+    }
+    let frame = channels * width;
+    let max_frames = rate.min(ring::MAX_READ / frame);
+    let shortest = rate * 8 / 1000;
+    let frames = 2 * rate + 2 * max_frames;
+    let slots = (frames + shortest - 1) / shortest + 2;
+    let values = [frame, max_frames * frame, frames * frame, slots];
+    let out = ((**env).new_int_array)(env, 4);
+    if !out.is_null() {
+        ((**env).set_int_region)(env, out, 0, 4, values.as_ptr());
+    }
+    out
+}

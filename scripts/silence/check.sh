@@ -24,6 +24,7 @@ sed -n '1,/^internal const val SILENCE_MIN_HZ/{ /^internal const val SILENCE_MIN
 # Unoptimized debug kernel with overflow and bounds checks, same production JNI.
 src=$PWD/app/src/main/rust
 printf '#[path="%s/jni.rs"] mod jni;\n#[path="%s/silence.rs"] mod silence;\n' "$src" "$src" >"$d/debug.rs"
+printf '#[path="%s/capture_ring_jni.rs"] mod capture_ring_jni;\n' "$src" >>"$d/debug.rs"
 rustup run nightly-2025-09-18 rustc --edition 2021 --crate-type cdylib -C panic=abort \
     -C debug-assertions=yes -C overflow-checks=yes "$d/debug.rs" -o "$d/libreverb_file_move.so"
 LD_LIBRARY_PATH="$d" "${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.CompareKt debug "$@"
