@@ -28,8 +28,11 @@ The app links `ring.rs` into the Rust shuttle. The standalone C API in
   full fences until END_RELEASE. STOP drops an outstanding read; generic
   teardown permits it. A writer failure discards queued packets but cannot
   silently acknowledge a reader or writer.
-- AudioRecord, 8/40/1000 ms cadence, service permissions, 20 ms retry,
-  stop deadlines and capture-driven durability remain outside the queue.
+- The input epoch owns read-post claims, the first-read control barrier,
+  the 20 ms empty retry, forced retirement, one-shot failure delivery and
+  processed frames. Only a successful callback credits frames at DONE.
+  Android owns Handler dispatch, AudioRecord, foreground permissions and
+  clocks. Neither a callback nor an Android post runs under the ring lock.
 
 ## Control mailbox
 

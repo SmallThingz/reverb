@@ -22,7 +22,7 @@ enum CaptureOp {
     STATUS=0, RESERVE=1, /* requested, frame bytes -> sequence, accepted bytes, logical start */
     ACK=2, /* sequence, actual bytes -> kept, stage in writer scratch, ring offset */
     POLL=3, /* through sequence -> sequence, byte count, logical start */
-    TRANSFER=4, DONE=5, /* packet sequence */
+    TRANSFER=4, DONE=5, /* packet sequence, DONE b != 0 counts delivered frames */
     FENCE=6, /* flags (pause 1, wait 2, deferred 4) -> id, after sequence */
     OPTIONAL=7, STOP_FENCE=8, /* stop: only if reading -> id, after sequence */
     PREFIX=9, PREPARE=10, MAY_EXECUTE=11, RELEASE_PAUSE=12, FINISH=13, /* fence id */
@@ -30,6 +30,11 @@ enum CaptureOp {
     AFTER=15, /* fence id -> current after sequence */
     BEGIN_RELEASE=16, END_RELEASE=17, STOP=18, /* preserve in-flight */
     INPUT_FAILED=19, WRITER_FAILED=20,
-    TAKE=21 /* POLL and TRANSFER together, same arguments/result as POLL */
+    TAKE=21, /* POLL and TRANSFER together, same arguments/result as POLL */
+    KICK_READ=22, /* pending controls -> posted */
+    ENTER_READ=23, /* consumes a posted read */
+    RETRY_READ=24, /* denied=0, otherwise delay (ms) + 1 */
+    REVOKE=25, RETIRE=26, /* forced release; retire with a != 0 for matching input */
+    CLAIM_FAILURE=27, READ_POSTED=28, PROCESSED_FRAMES=29
 };
 #endif

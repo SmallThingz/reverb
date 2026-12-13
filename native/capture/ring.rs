@@ -25,6 +25,15 @@ const INPUT_FAILED: i32 = 19;
 const WRITER_FAILED: i32 = 20;
 // Production writer claims its scratch and packet in one transition.
 const TAKE: i32 = 21;
+const KICK_READ: i32 = 22;
+const ENTER_READ: i32 = 23;
+const RETRY_READ: i32 = 24;
+const REVOKE: i32 = 25;
+const RETIRE: i32 = 26;
+const CLAIM_FAILURE: i32 = 27;
+const READ_POSTED: i32 = 28;
+const PROCESSED_FRAMES: i32 = 29;
+const EMPTY_RETRY_MS: i64 = 20;
 
 const MAX_PACKETS: usize = 514;
 const MAX_FENCES: usize = 68;
@@ -82,6 +91,12 @@ pub struct Ring {
     writing: Option<Packet>,
     transferred: bool,
     scratch_sequence: i64,
+    processed_frames: i64,
+    started: bool,
+    read_posted: bool,
+    externally_released: bool,
+    retired: bool,
+    failure_delivered: bool,
     empty: u16,
     high_bytes: i64,
     high_packets: usize,
@@ -129,6 +144,12 @@ impl Ring {
             writing: None,
             transferred: false,
             scratch_sequence: 0,
+            processed_frames: 0,
+            started: false,
+            read_posted: false,
+            externally_released: false,
+            retired: false,
+            failure_delivered: false,
             empty: 0,
             high_bytes: 0,
             high_packets: 0,
@@ -189,7 +210,7 @@ impl Ring {
     }
 
     fn reserve(&mut self, request: i64, frame: i64, output: &mut [i64; 13]) -> i64 {
-        if self.terminal != Terminal::Open || self.paused != 0 {
+        if self.retired || self.terminal != Terminal::Open || self.paused != 0 {
             return 0;
         }
         if self.reading.is_some()
@@ -402,6 +423,28 @@ impl Ring {
         }
     }
 
+    fn schedulable(&self) -> bool {
+        !self.retired && self.terminal == Terminal::Open && self.paused == 0 && self.reading.is_none()
+    }
+
+    // Claim exactly one Handler post. A new epoch waits for controls accepted
+    // before installation. Only a native return can own a delayed empty retry.
+    fn claim_read(&mut self, retry: bool, pending: bool) -> i64 {
+        if !retry {
+            if !self.started && pending {
+                return 0;
+            }
+            self.started = true;
+        } else if self.terminal == Terminal::Open && self.reading.is_some() {
+            return INVALID;
+        }
+        if !self.schedulable() || self.read_posted {
+            return 0;
+        }
+        self.read_posted = true;
+        if retry && self.empty > 0 { 1 + EMPTY_RETRY_MS } else { 1 }
+    }
+
     fn apply(&mut self, op: i32, a: i64, b: i64, output: &mut [i64; 13]) -> i64 {
         match op {
             STATUS => 1,
@@ -415,15 +458,18 @@ impl Ring {
                 result
             }
             TRANSFER | DONE => {
-                if self.writing.is_none_or(|p| p.sequence != a) {
+                let Some(packet) = self.writing.as_ref().filter(|p| p.sequence == a) else {
                     return INVALID;
-                }
+                };
                 if op == TRANSFER {
                     if self.transferred {
                         return INVALID;
                     }
                     self.transferred = true;
                 } else {
+                    if b != 0 {
+                        self.processed_frames = self.processed_frames.wrapping_add(i64::from(packet.bytes / self.frame));
+                    }
                     self.transferred = false;
                     self.writing = None;
                 }
@@ -460,11 +506,38 @@ impl Ring {
                 self.releasing = false;
                 1
             }
-            STOP => {
+            KICK_READ => self.claim_read(false, a != 0),
+            RETRY_READ => self.claim_read(true, false),
+            ENTER_READ => {
+                let claimed = self.read_posted && !self.retired;
+                self.read_posted = false;
+                claimed as i64
+            }
+            RETIRE => {
+                if !self.externally_released {
+                    if a == 0 { return 0; }
+                    if self.packets() != 0 { return INVALID; }
+                }
+                self.retired = true;
+                self.read_posted = false;
+                1
+            }
+            CLAIM_FAILURE => {
+                if self.failure_delivered || !self.drained() {
+                    return 0;
+                }
+                self.failure_delivered = true;
+                1
+            }
+            READ_POSTED => self.read_posted as i64,
+            PROCESSED_FRAMES => self.processed_frames,
+            STOP | REVOKE => {
+                self.externally_released |= op == REVOKE;
+                let preserve = op == STOP && a != 0;
                 if self.terminal == Terminal::Open
-                    || (self.terminal == Terminal::Teardown && a == 0)
+                    || (self.terminal == Terminal::Teardown && !preserve)
                 {
-                    self.terminal = if a == 0 {
+                    self.terminal = if !preserve {
                         Terminal::Stop
                     } else {
                         Terminal::Teardown
@@ -473,6 +546,7 @@ impl Ring {
                 1
             }
             INPUT_FAILED => {
+                self.read_posted = false;
                 if self.terminal != Terminal::WriterFailure {
                     self.terminal = Terminal::InputFailure;
                 }
@@ -536,8 +610,7 @@ impl Ring {
             reply[8] = self.reading.is_some() as i64;
             reply[9] = (self.controls > 0) as i64;
         }
-        reply[10] =
-            (self.terminal == Terminal::Open && self.paused == 0 && self.reading.is_none()) as i64;
+        reply[10] = self.schedulable() as i64;
         reply[11] = self.drained() as i64;
         reply[12] = (self.queued > 0) as i64;
     }

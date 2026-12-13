@@ -2021,7 +2021,7 @@ class ActualServiceLifecycleTest {
         try {
             val started = entered.await(8, TimeUnit.SECONDS)
             assertTrue("Native zero-read continuation did not enter: thread=${input.thread.state}, " +
-                "posted=${input.readPosted.get()}, ring=${input.storage.ring.status()}", started)
+                "posted=${input.storage.ring.readPosted()}, ring=${input.storage.ring.status()}", started)
         } finally {
             input.handler.removeCallbacks(advanceRetry)
         }

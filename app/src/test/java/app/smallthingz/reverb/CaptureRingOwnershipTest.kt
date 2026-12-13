@@ -11,6 +11,61 @@ class CaptureRingOwnershipTest {
     private fun ring() = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
     private val identity = CaptureReadIdentity(2, 3, 4, 1, 44_100, 1, 2, 2, 0)
 
+    @Test fun startupControlAndRetryOwnExactlyOneReadPost() {
+        val ring = ring()
+        assertFalse(ring.claimReadKick(pending = true))
+        assertFalse(ring.enterRead())
+        assertTrue(ring.claimReadKick(pending = false))
+        assertFalse(ring.claimReadKick(pending = false))
+        assertTrue(ring.enterRead())
+        assertFalse(ring.enterRead())
+        val source = ByteBuffer.allocateDirect(8)
+        val lease = ring.reserve(identity, 8)!!
+        assertThrows(IllegalStateException::class.java) { ring.claimReadRetryMillis() }
+        assertFalse(ring.complete(lease, source, 0, 0, null, 0))
+        assertEquals(20L, ring.claimReadRetryMillis())
+        assertEquals(-1L, ring.claimReadRetryMillis())
+        assertFalse(ring.claimReadKick(pending = false))
+        assertTrue(ring.readPosted())
+        assertTrue(ring.enterRead())
+        val pause = ring.reserveFence(true)
+        assertEquals(-1L, ring.claimReadRetryMillis())
+        ring.completeFence(pause)
+        assertTrue(ring.claimReadKick(pending = true))
+        assertTrue(ring.enterRead())
+        assertTrue(ring.complete(ring.reserve(identity, 8)!!, source, 6, 0, null, 0))
+        assertEquals(0L, ring.claimReadRetryMillis())
+        ring.inputFailed()
+        assertFalse(ring.readPosted())
+        assertFalse(ring.claimFailure())
+        val packet = ring.takeForWriter(Long.MAX_VALUE)!!
+        assertEquals(0L, ring.processedFrames())
+        ring.completePacket(packet, delivered = true)
+        assertEquals(3L, ring.processedFrames())
+        assertTrue(ring.claimFailure())
+        assertFalse(ring.claimFailure())
+        assertFalse(ring.claimReadKick(pending = false))
+    }
+
+    @Test fun forcedRetirementCancelsPostsButStillAcceptsTheLateAcknowledgement() {
+        val ring = ring()
+        assertFalse(ring.retireInput(matchingRecord = false))
+        assertTrue(ring.claimReadKick(pending = false))
+        assertTrue(ring.enterRead())
+        val read = ring.reserve(identity, 8)!!
+        assertThrows(IllegalStateException::class.java) { ring.retireInput(matchingRecord = true) }
+        ring.revokeInput()
+        assertTrue(ring.retireInput(matchingRecord = false))
+        assertFalse(ring.complete(read, ByteBuffer.allocate(8), 8, 0, null, 0))
+        assertEquals(-1L, ring.claimReadRetryMillis())
+        assertTrue(ring.isDrained())
+        val next = ring()
+        assertTrue(next.claimReadKick(pending = false))
+        assertTrue(next.retireInput(matchingRecord = true))
+        assertFalse(next.enterRead())
+        assertFalse(next.claimReadKick(pending = false))
+    }
+
     @Test fun formatBudgetMatchesReadAndDescriptorBoundaries() {
         for (rate in listOf(7_350, 7_374, 7_375, 8_000, 11_025, 44_100, 48_000, 95_999, 96_000)) {
             for (channels in 1..2) for (sample in listOf(1, 2, 4)) {

@@ -35,15 +35,9 @@ internal class CaptureIoCoordinator(
     ) {
         internal val thread = HandlerThread("reverb-native-input", Process.THREAD_PRIORITY_AUDIO)
         internal lateinit var handler: Handler
-        internal val readPosted = AtomicBoolean()
-        internal val retired = AtomicBoolean()
-        internal val externallyReleased = AtomicBoolean()
         internal val lifecycleLock = Any()
         @Volatile internal var failure: Throwable? = null
-        @Volatile var processedFrames: Long = 0L
-            internal set
-        internal var failureDelivered = false
-        @Volatile internal var started = false
+        val processedFrames: Long get() = storage.ring.processedFrames()
         internal lateinit var read: Runnable
     }
     class StopFence(val input: Input, val onlyIfReading: Boolean) {
@@ -75,7 +69,6 @@ internal class CaptureIoCoordinator(
             next.handler = Handler(next.thread.looper)
             input = next
         } catch (error: Throwable) {
-            next.retired.set(true)
             next.thread.quitSafely()
             throw error // The caller still owns and releases the uninstalled native record.
         }
@@ -178,14 +171,10 @@ internal class CaptureIoCoordinator(
     /** Only a drained/pause-fenced owner can release native input; main timeout keeps its explicit exception. */
     fun detach(record: CaptureAudioInput?): Boolean {
         val current = input ?: return true
-        if (current.record !== record && !(record == null && current.externallyReleased.get())) return false
+        if (record != null && current.record !== record) return false
         synchronized(current.lifecycleLock) {
-            check(current.externallyReleased.get() ||
-                current.storage.ring.status().occupiedPackets == 0) {
-                "Input release overtook accepted PCM/native return"
-            }
+            if (!current.storage.ring.retireInput(record != null)) return false
             input = null
-            current.retired.set(true)
             commands.retireWaitingBoundaries { boundary ->
                 val token = boundary.fence
                 if (boundary.input === current && token != null && current.storage.ring.prefixDrained(token)) {
@@ -204,10 +193,7 @@ internal class CaptureIoCoordinator(
 
     /** Does not recycle native scratch; the admitted read still owns its acknowledgement. */
     fun revokeAfterForcedNativeRelease(record: CaptureAudioInput?) {
-        input?.takeIf { it.record === record }?.let {
-            it.externallyReleased.set(true)
-            it.storage.ring.stop(preserveInFlight = false)
-        }
+        input?.takeIf { it.record === record }?.storage?.ring?.revokeInput()
     }
 
     fun beginForcedStopRelease(current: Input): Boolean {
@@ -222,27 +208,22 @@ internal class CaptureIoCoordinator(
     }
 
     private fun kickReader(current: Input) {
-        if (current.retired.get() || input !== current) return
-        // Commands accepted before a replacement input existed cannot name its ring. Run those
-        // commands before admitting the first read in that new epoch.
-        if (!current.started && commands.hasPending()) return
-        current.started = true
-        if (!current.storage.ring.canScheduleRead()) return
-        if (!current.readPosted.compareAndSet(false, true)) return
+        if (input !== current) return
+        val ring = current.storage.ring
+        // Evaluate mailbox state before acquiring the ring monitor.
+        if (!ring.claimReadKick(commands.hasPending())) return
         if (!current.handler.post(current.read)) {
-            current.readPosted.set(false)
-            current.storage.ring.inputFailed()
+            ring.inputFailed()
             current.failure = IOException("Native input worker rejected capture read")
             wakeWriter()
         }
     }
 
     private fun readOnce(current: Input) {
-        current.readPosted.set(false)
-        if (current.retired.get() || input !== current) return
         val ring = current.storage.ring
+        if (!ring.enterRead() || input !== current) return
         val lease = try { synchronized(current.lifecycleLock) {
-            if (current.retired.get() || input !== current) null else current.admit(ring)
+            if (input !== current) null else current.admit(ring)
         } } catch (error: Throwable) {
             ring.inputFailed(); current.failure = error; wakeWriter(); return
         }
@@ -252,11 +233,9 @@ internal class CaptureIoCoordinator(
             return // A fence completion, not a poll/spin, owns resumption.
         }
         val buffer = current.storage.native
-        var delivered = 0
         try {
             buffer.clear()
             val count = current.record.read(buffer, lease.requestedBytes, AudioRecord.READ_BLOCKING)
-            delivered = count
             val endedNanos = System.nanoTime()
             val endedMillis = System.currentTimeMillis()
             if (count < 0) throw NativeReadFailure(count, endedMillis)
@@ -277,17 +256,13 @@ internal class CaptureIoCoordinator(
         }
         // A forced release may retire this input while native code is returning. Acknowledging
         // its lease is still required; waking the already-closed writer is not a new failure.
-        if (current.retired.get() || input !== current) return
+        if (input !== current) return
         wakeWriter()
-        if (ring.shouldRescheduleRead()) {
-            // Zero reads use the same bounded retry delay as the existing recorder.
-            if (current.readPosted.compareAndSet(false, true)) {
-                if (!current.handler.postDelayed(current.read, if (delivered > 0) 0L else 20L)) {
-                    current.readPosted.set(false)
-                    ring.inputFailed(); current.failure = IOException("Native input reschedule rejected")
-                    wakeWriter()
-                }
-            }
+        val delay = ring.claimReadRetryMillis()
+        if (delay >= 0 && !current.handler.postDelayed(current.read, delay)) {
+            ring.inputFailed()
+            current.failure = IOException("Native input reschedule rejected")
+            wakeWriter()
         }
     }
 
@@ -299,8 +274,7 @@ internal class CaptureIoCoordinator(
         if (commands.hasFailed()) return
         input?.let { current ->
             val failure = current.failure
-            if (failure != null && !current.failureDelivered && current.storage.ring.isDrained()) {
-                current.failureDelivered = true
+            if (failure != null && current.storage.ring.claimFailure()) {
                 onInputFailure(current, failure)
             }
         }
@@ -326,27 +300,25 @@ internal class CaptureIoCoordinator(
         val ring = current.storage.ring
         val packet = ring.takeForWriter(boundary?.fence?.afterSequence ?: Long.MAX_VALUE)
         if (packet != null) {
+            var delivered = false
             try {
                 onPacket(current, packet, ring.writerBytes(packet))
-                current.processedFrames += packet.byteCount / packet.lease.identity.frameBytes
+                delivered = true
             } catch (error: Throwable) {
                 ring.writerFailed()
                 onWriterFailure(error)
-            } finally { ring.completePacket(packet) }
+            } finally { ring.completePacket(packet, delivered) }
             // A packet frees capacity, not an admission pause. Full rings fail rather than park.
             // Native completion owns its next read (including the empty-read delay),
             // and controls resume paused input. Do not race readPosted before reserve.
             // Newly admitted commands and native completions post their own wakeups.
             // This packet can also unblock a claimed fence or the final failure delivery.
-            if (control != null || ring.hasQueuedPackets() ||
-                (current.failure != null && !current.failureDelivered)
-            ) {
+            if (control != null || ring.hasQueuedPackets() || current.failure != null) {
                 wakeWriter()
             }
         } else {
             val failure = current.failure
-            if (failure != null && !current.failureDelivered && ring.isDrained()) {
-                current.failureDelivered = true
+            if (failure != null && ring.claimFailure()) {
                 onInputFailure(current, failure)
             }
         }

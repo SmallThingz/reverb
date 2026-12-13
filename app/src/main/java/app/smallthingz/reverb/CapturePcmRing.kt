@@ -54,6 +54,14 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val INPUT_FAILED = 19
         private const val WRITER_FAILED = 20
         private const val TAKE = 21
+        private const val KICK_READ = 22
+        private const val ENTER_READ = 23
+        private const val RETRY_READ = 24
+        private const val REVOKE = 25
+        private const val RETIRE = 26
+        private const val CLAIM_FAILURE = 27
+        private const val READ_POSTED = 28
+        private const val PROCESSED_FRAMES = 29
 
         init { System.loadLibrary("reverb_file_move") }
     }
@@ -238,9 +246,9 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         copyToScratch(packet)
         return writerScratch
     }
-    @Synchronized fun completePacket(packet: Packet) {
+    @Synchronized fun completePacket(packet: Packet, delivered: Boolean = false) {
         require(writing === packet)
-        check(step(DONE, packet.lease.sequence) == 1L)
+        check(step(DONE, packet.lease.sequence, if (delivered) 1 else 0) == 1L)
         writing = null
     }
 
@@ -258,11 +266,22 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     }
     @Synchronized fun exhaustionFailure() = if (terminal() == Terminal.EXHAUSTED) exhaustion else null
     @Synchronized fun canScheduleRead(): Boolean = flag(10)
-    @Synchronized fun shouldRescheduleRead(): Boolean {
-        if (terminal() != null) return false
-        check(reading == null) { "Native acknowledgement left its lease owned" }
-        return flag(10)
+    @Synchronized fun claimReadKick(pending: Boolean): Boolean = step(KICK_READ, if (pending) 1 else 0) == 1L
+    @Synchronized fun enterRead() = step(ENTER_READ) == 1L
+    @Synchronized fun claimReadRetryMillis(): Long {
+        val result = step(RETRY_READ)
+        check(result >= 0) { "Native acknowledgement left its lease owned" }
+        return result - 1 // -1: no post; otherwise a delay in milliseconds.
     }
+    @Synchronized fun revokeInput() { check(step(REVOKE) == 1L) }
+    @Synchronized fun retireInput(matchingRecord: Boolean): Boolean {
+        val result = step(RETIRE, if (matchingRecord) 1 else 0)
+        check(result >= 0) { "Input release overtook accepted PCM/native return" }
+        return result == 1L
+    }
+    @Synchronized fun claimFailure() = step(CLAIM_FAILURE) == 1L
+    @Synchronized fun readPosted() = step(READ_POSTED) == 1L
+    @Synchronized fun processedFrames() = step(PROCESSED_FRAMES)
     @Synchronized fun hasQueuedPackets() = flag(12)
     @Synchronized fun isDrained() = flag(11)
 }

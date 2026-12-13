@@ -12,7 +12,8 @@ if [[ -n ${BASELINE:-} ]]; then
 else
     cp "$src/CaptureIoCoordinator.kt" "$out/"
 fi
-sed 's/fun canScheduleRead(): Boolean = /fun canScheduleRead(): Boolean = counted() \&\& /' "$src/CapturePcmRing.kt" > "$out/CapturePcmRing.kt"
+sed -e 's/fun canScheduleRead(): Boolean = /fun canScheduleRead(): Boolean = counted() \&\& /' \
+    -e 's/fun claimReadKick(pending: Boolean): Boolean = /fun claimReadKick(pending: Boolean): Boolean = counted() \&\& /' "$src/CapturePcmRing.kt" > "$out/CapturePcmRing.kt"
 echo 'package android.media; object AudioRecord { const val READ_BLOCKING = 0 }' > "$out/Media.kt"
 echo 'package android.util; object Log { fun e(tag:String,msg:String,t:Throwable): Nothing = throw t }' > "$out/Log.kt"
 "${KOTLINC:-kotlinc}" "$src"/{CaptureReadIdentity,CaptureControlMailbox}.kt "$out"/*.kt scripts/reader-owner/*.kt -d "$out/classes"
