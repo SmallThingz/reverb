@@ -92,20 +92,16 @@ enum class ExportCodec(val storageCode: Byte) {
     }
 }
 
-private const val WAVE_FORMAT_PCM: Short = 1
-private const val WAVE_FORMAT_IEEE_FLOAT: Short = 3
-
 enum class PcmSampleFormat(
     @param:StringRes @field:StringRes val labelRes: Int,
     val bitsPerSample: Int,
     val bytesPerSample: Int,
     val audioEncoding: Int,
-    val wavFormatTag: Short,
     val storageCode: Byte,
 ) {
-    PCM_8(R.string.sample_format_pcm_8, 8, 1, AudioFormat.ENCODING_PCM_8BIT, WAVE_FORMAT_PCM, 1),
-    PCM_16(R.string.sample_format_pcm_16, 16, 2, AudioFormat.ENCODING_PCM_16BIT, WAVE_FORMAT_PCM, 2),
-    PCM_FLOAT(R.string.sample_format_float_32, 32, 4, AudioFormat.ENCODING_PCM_FLOAT, WAVE_FORMAT_IEEE_FLOAT, 3),
+    PCM_8(R.string.sample_format_pcm_8, 8, 1, AudioFormat.ENCODING_PCM_8BIT, 1),
+    PCM_16(R.string.sample_format_pcm_16, 16, 2, AudioFormat.ENCODING_PCM_16BIT, 2),
+    PCM_FLOAT(R.string.sample_format_float_32, 32, 4, AudioFormat.ENCODING_PCM_FLOAT, 3),
     ;
 
     companion object {
