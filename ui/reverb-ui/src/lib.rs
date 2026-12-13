@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod onboarding;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Gesture {
     Tap,

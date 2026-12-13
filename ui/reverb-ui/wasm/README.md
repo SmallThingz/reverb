@@ -31,3 +31,12 @@ pending duration, pending permission, editors enabled, loading toolbar Back,
 active, hydration blocked (bits 0–9). Result bits 0–3: Undo instead of Back,
 Done enabled, navigation enabled, intercept system Back. Keep the host callbacks
 local to the demo. This is not save authorization.
+
+`onboarding_chrome(facts)` is read-only. Use demo booleans (bits 0–11 as
+in `../src/onboarding.rs`); do not request browser permissions. Bits 12–13 and
+14–15 are settled and target page (0–2). Bits 16–17 pin a predictive Back
+source page + 1, or 0 for no preview. Bits 18–22: finishing, closed, window
+ready, Back motion, scrolling. The result gives the page and footer page in
+bits 0–1 and 2–3, Continue highlight and Back enabled in bits 4 and 5, and
+the interactive page + 1 in bits 6–7 (0 means no page). No permission events,
+Android callbacks, microphone or device access are exposed.

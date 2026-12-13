@@ -101,6 +101,9 @@ internal class NativeOnboardingScreenView private constructor(
     private var state = initialState
     private var closed = false
     private var reportedPage = -1
+    private var permissionBits = initialState.permissions.permissionFacts()
+    private var lastChromeFacts = -1
+    private var chrome = 0
     private var contentLaidOut = false
     private var safeDrawing = Rect()
     private val screenLayout = ReverbOnboardingScreenLayout(density)
@@ -274,6 +277,7 @@ internal class NativeOnboardingScreenView private constructor(
     /** Replacement keeps draft state external; no per-page copy mutates an owner independently. */
     fun bind(value: OnboardingPageContentState) {
         state = value
+        permissionBits = value.permissions.permissionFacts()
         pages.forEach { it.bind(value, environment.palette) }
         preview?.bind(value.copy(interactionEnabled = false), environment.palette)
         if (stateIsFinishing && backMotion.active) cancelBack()
@@ -345,16 +349,22 @@ internal class NativeOnboardingScreenView private constructor(
     }
 
     private fun publishState() {
-        val target = navigation.predictiveBackTarget
-        val page = target?.sourcePage ?: pager.settledPage
-        val footerPage = target?.sourcePage ?: minOf(page, pager.targetPage)
-        footer.bind(page, footerPage, footerPage != 0 || state.permissions.isReadyForHighlightedContinue(),
+        val source = navigation.predictiveBackTarget?.sourcePage ?: -1
+        val ready = inputScope != null && isAttachedToWindow && contentLaidOut && isShown && windowVisibility == VISIBLE
+        val facts = permissionBits or (pager.settledPage shl 12) or (pager.targetPage shl 14) or
+            ((source + 1) shl 16) or (if (stateIsFinishing) 1 shl 18 else 0) or
+            (if (closed) 1 shl 19 else 0) or (if (ready) 1 shl 20 else 0) or
+            (if (backMotion.active) 1 shl 21 else 0) or (if (pager.isScrollInProgress) 1 shl 22 else 0)
+        // Pager offset changes every frame; discrete presentation facts rarely do.
+        if (lastChromeFacts != facts) {
+            chrome = LibraryRouter.route(0x4f430000, facts)
+            lastChromeFacts = facts
+        }
+        footer.bind(chrome and 3, (chrome ushr 2) and 3, chrome and 16 != 0,
             stateIsFinishing, environment.palette)
         if (this::horizontal.isInitialized) horizontal.updateEnabled()
-        backCallback.isEnabled = (page > 0 || target != null) && !stateIsFinishing && !closed
-        val visiblePage = if (!closed && inputScope != null && isAttachedToWindow && contentLaidOut && isShown &&
-            windowVisibility == VISIBLE && !stateIsFinishing && !backMotion.active &&
-            !pager.isScrollInProgress && pager.targetPage == pager.settledPage) pager.settledPage else -1
+        backCallback.isEnabled = chrome and 32 != 0
+        val visiblePage = (chrome ushr 6) - 1
         for (index in pages.indices) pages[index].pageInteractionAllowed(index == visiblePage)
         if (reportedPage != visiblePage) {
             reportedPage = visiblePage // Set before callback: owner publication may synchronously bind this screen.
