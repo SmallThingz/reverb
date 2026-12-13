@@ -27,6 +27,8 @@ internal object CaptureWriter {
     ): Boolean
     external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
+    const val DUPLICATE_ID = -2
+    /** With next = -1, order the full ring or report a repeated row ID. */
     external fun orderRecovered(ids: IntArray, next: Long): Int
     external fun checkpoint(header: ByteArray): Int
     external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long

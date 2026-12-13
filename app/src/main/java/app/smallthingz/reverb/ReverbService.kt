@@ -485,10 +485,13 @@ open class ReverbService : Service() {
                 IllegalStateException(detail),
             )
         }
+        // A pin/lease release carries no pass ID or store decision. The backlog
+        // is inspected afresh on the audio owner after this main-thread signal.
+        val releaseHint = RetentionReleaseHint(mainHandler::post, ::scheduleRetentionMaintenanceIfNeeded)
         loopingAudioChunkStore = PersistentAudioChunkStore(
             this,
             onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = { mainHandler.post { scheduleRetentionMaintenanceIfNeeded() } },
+            onMaintenanceNeeded = releaseHint,
         )
         oneShotAudioChunkStore = PersistentAudioChunkStore(
             this,
@@ -496,7 +499,7 @@ open class ReverbService : Service() {
             legacyCacheFolderName = null,
             overwriteOldest = false,
             onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = { mainHandler.post { scheduleRetentionMaintenanceIfNeeded() } },
+            onMaintenanceNeeded = releaseHint,
         )
         createNotificationChannel()
         BootResumeNotification.discoverExistingNotice(this)
@@ -3936,6 +3939,14 @@ open class ReverbService : Service() {
         scheduleRetentionMaintenanceIfNeeded()
     }
 
+    private val durabilitySyncTask = Runnable {
+        try {
+            syncDirtyAudioPayloads()
+        } finally {
+            durabilitySyncInFlight.set(false)
+        }
+    }
+
     private fun requestDurabilitySyncIfDue(nowNanos: Long = System.nanoTime()) {
         check(audioHandler.looper == Looper.myLooper())
         if (serviceDestroying || state != STATE_LISTENING || audioRecord == null) return
@@ -3944,13 +3955,7 @@ open class ReverbService : Service() {
         if (!durabilitySyncInFlight.compareAndSet(false, true)) return
         lastDurabilitySyncRequestNanos = nowNanos
         try {
-            durabilitySyncExecutor.execute {
-                try {
-                    syncDirtyAudioPayloads()
-                } finally {
-                    durabilitySyncInFlight.set(false)
-                }
-            }
+            durabilitySyncExecutor.execute(durabilitySyncTask)
         } catch (error: RejectedExecutionException) {
             durabilitySyncInFlight.set(false)
             if (state == STATE_LISTENING) {
@@ -5454,6 +5459,8 @@ open class ReverbService : Service() {
         admitRetentionMaintenancePass(passId)
     }
 
+    private val retryRetentionMaintenance = Runnable { enqueueRetentionMaintenancePass() }
+
     private fun enqueueRetentionMaintenancePass() {
         if (!retentionMaintenanceMayRun(serviceDestroying, foregroundServiceTimedOut)) {
             retentionMaintenanceState.clear()
@@ -5563,10 +5570,7 @@ open class ReverbService : Service() {
         if (completion == RetentionPassCompletion.WAIT_FOR_LEASE) return
         if (needsMore && retentionMaintenanceState.isActive()) {
             if (blocked) {
-                mainHandler.postDelayed(
-                    { enqueueRetentionMaintenancePass() },
-                    RETENTION_MAINTENANCE_BLOCKED_RETRY_MILLIS,
-                )
+                mainHandler.postDelayed(retryRetentionMaintenance, RETENTION_MAINTENANCE_BLOCKED_RETRY_MILLIS)
             } else {
                 enqueueRetentionMaintenancePass()
             }

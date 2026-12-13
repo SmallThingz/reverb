@@ -643,7 +643,7 @@ pub extern "C" fn reverb_writer_loop_cut(
     }
 }
 
-/// Recovery only. The JVM lends a private array of unique scanned chunk IDs.
+/// Recovery only. The JVM lends a private array of scanned or indexed IDs.
 /// Sort in place, returning the length of its live prefix. With an index only
 /// the unambiguous forward half-ring is live. Otherwise the first largest
 /// unsigned gap determines the cut, including ties across the zero boundary.
@@ -662,6 +662,9 @@ pub unsafe extern "C" fn reverb_writer_order(ids: *mut u32, count: i32, next: i6
     let mut start = 0;
     for i in 1..ids.len() {
         let gap = ids[i] - ids[i - 1];
+        if gap == 0 {
+            return -2; // Duplicate in the full-ring index, not a JNI access failure.
+        }
         if gap > largest {
             largest = gap;
             start = i;

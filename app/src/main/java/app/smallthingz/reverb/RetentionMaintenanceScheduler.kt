@@ -165,3 +165,29 @@ internal fun settleIdleServiceLifetime(
     stopForeground()
     if (!settingsActive()) stopService()
 }
+
+/** One pending main wake per service, never a cached store observation. */
+internal class RetentionReleaseHint(
+    private val post: (Runnable) -> Boolean,
+    private val inspect: () -> Unit,
+) : Runnable, () -> Unit {
+    private var queued = false
+
+    // Serialize enqueue success with concurrent releases. Handler.post only
+    // queues work; no store I/O, lifetime admission or cleanup runs here.
+    @Synchronized override fun invoke() {
+        if (queued) return
+        queued = true
+        var accepted = false
+        try {
+            accepted = post(this)
+        } finally {
+            if (!accepted) queued = false
+        }
+    }
+
+    override fun run() {
+        synchronized(this) { queued = false }
+        inspect() // A release during inspection must be able to request another pass.
+    }
+}

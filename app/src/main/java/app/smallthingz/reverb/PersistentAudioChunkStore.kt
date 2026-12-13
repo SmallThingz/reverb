@@ -4018,8 +4018,14 @@ internal class PersistentAudioChunkStore internal constructor(
         // Strictly forward steps cannot repeat a row until at least one full
         // lap. Preserve the old uniqueness rule even for sparse multi-lap IDs.
         if (span >= 0x1_0000_0000L) {
-            val ids = HashSet<UInt>()
-            index.forEachRow { _, _, id -> if (!ids.add(id)) return null }
+            val ids = IntArray(body / INDEX_RECORD_BYTES)
+            var row = 0
+            index.forEachRow { _, _, id -> ids[row++] = id.toInt() }
+            when (CaptureWriter.orderRecovered(ids, -1L)) {
+                CaptureWriter.DUPLICATE_ID -> return null
+                ids.size -> Unit
+                else -> throw IOException("Unable to check chunk index IDs")
+            }
         }
         return index
     }

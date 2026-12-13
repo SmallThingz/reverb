@@ -118,6 +118,17 @@ class CaptureIndexTest {
                 expect(false, intArrayOf(0, 0x60000000, -0x40000000, 0))
                 expect(false, intArrayOf(0, 1, 0x60000000, -0x40000000, 1))
 
+                // Step 2^30 revisits the first ID after four rows. Step 2^30+1
+                // instead visits all 2^32 IDs. Neither stream has an illegal step.
+                for (count in listOf(1364, 1365, 2729, 65536)) {
+                    expect(true, IntArray(count) { it * 0x40000001 })
+                    expect(false, IntArray(count) { it * 0x40000000 })
+                    val distant = IntArray(count) { it * 0x40000001 }
+                    // The next legal step wraps back to an ID from the first tile.
+                    distant[count - 1] = (count - 1) % 4 * 0x40000001
+                    expect(false, distant)
+                }
+
                 file.writeBytes(file.readBytes().copyOf(29))
                 assertEquals(null, read.invoke(store, file))
                 expect(true, ids)
