@@ -103,13 +103,3 @@ abstract class QuickSaveTileService : TileService() {
         super.onDestroy()
     }
 }
-
-// Keep the original two component identities; neither now fixes the user's buffer choice.
-class LoopingQuickSaveTileService : QuickSaveTileService() { override val optionSlot = 0 }
-class OneShotQuickSaveTileService : QuickSaveTileService() { override val optionSlot = 1 }
-class QuickSaveTile3 : QuickSaveTileService() { override val optionSlot = 2 }
-class QuickSaveTile4 : QuickSaveTileService() { override val optionSlot = 3 }
-class QuickSaveTile5 : QuickSaveTileService() { override val optionSlot = 4 }
-class QuickSaveTile6 : QuickSaveTileService() { override val optionSlot = 5 }
-class QuickSaveTile7 : QuickSaveTileService() { override val optionSlot = 6 }
-class QuickSaveTile8 : QuickSaveTileService() { override val optionSlot = 7 }
