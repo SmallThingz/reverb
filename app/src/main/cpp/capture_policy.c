@@ -49,3 +49,32 @@ JNIEXPORT jint JNICALL POLICY(tap)(JNIEnv *env, jobject self, jint requested, jb
     (void)env; (void)self;
     return reverb_capture_tap(requested, listening, active, enabled, full, looping);
 }
+
+extern jint reverb_settings_plan(jboolean, jint, jint, jint, jint, jint, jint, jint, jint, jint, jint);
+extern jboolean reverb_settings_resume(jboolean, jlong, jlong, jlong, jlong, jint,
+        jboolean, jboolean, jboolean, jboolean, jboolean, jboolean);
+extern const jbyte REVERB_CAPTURE_LIFETIME[128];
+
+JNIEXPORT jint JNICALL POLICY(settingsPlan)(JNIEnv *env, jobject self, jboolean known,
+        jint old_rate, jint old_format, jint old_source, jint old_channels, jint old_route,
+        jint rate, jint format, jint source, jint channels, jint route) {
+    (void)env; (void)self;
+    return reverb_settings_plan(known, old_rate, old_format, old_source, old_channels, old_route,
+            rate, format, source, channels, route);
+}
+
+JNIEXPORT jboolean JNICALL POLICY(resumeLoop)(JNIEnv *env, jobject self, jboolean size,
+        jlong loop_seconds, jlong loop_bytes, jlong one_seconds, jlong one_bytes, jint frame_bytes,
+        jboolean looping, jboolean one, jboolean hold, jboolean gate, jboolean recording, jboolean unchanged) {
+    (void)env; (void)self;
+    return reverb_settings_resume(size, loop_seconds, loop_bytes, one_seconds, one_bytes, frame_bytes,
+            looping, one, hold, gate, recording, unchanged);
+}
+
+JNIEXPORT jbyteArray JNICALL POLICY(lifetimeTable)(JNIEnv *env, jobject self) {
+    (void)self;
+    const jsize length = sizeof REVERB_CAPTURE_LIFETIME;
+    jbyteArray table = (*env)->NewByteArray(env, length);
+    if (table) (*env)->SetByteArrayRegion(env, table, 0, length, REVERB_CAPTURE_LIFETIME);
+    return table;
+}

@@ -41,3 +41,16 @@ JNIEXPORT jboolean JNICALL Java_app_smallthingz_reverb_PcmTile_playback(
     reverb_pcm_playback(bytes, samples, width);
     return JNI_TRUE;
 }
+
+extern float reverb_pcm_peak(const uint8_t *, int32_t, int32_t);
+
+JNIEXPORT jfloat JNICALL Java_app_smallthingz_reverb_PcmTile_peak(
+        JNIEnv *env, jobject self, jbyteArray pcm, jint length, jint width) {
+    (void)self;
+    if (!pcm || length > (*env)->GetArrayLength(env, pcm)) return -1.0f;
+    const uint8_t *bytes = (*env)->GetPrimitiveArrayCritical(env, pcm, NULL);
+    if (!bytes) return -1.0f;
+    float peak = reverb_pcm_peak(bytes, length, width);
+    (*env)->ReleasePrimitiveArrayCritical(env, pcm, (void *)bytes, JNI_ABORT);
+    return peak;
+}

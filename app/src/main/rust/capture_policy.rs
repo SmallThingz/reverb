@@ -135,3 +135,102 @@ pub extern "C" fn reverb_capture_tap(
         0 /* START */
     }
 }
+
+// Reconfiguration has two observation points. Input comparison precedes sample
+// failure (which can revoke listening); retention resolves later under its own lock.
+const FAIL_SAMPLE: i32 = 1;
+const RESTART_LIVE: i32 = 2;
+const HOLD_INPUT: i32 = 4;
+
+#[no_mangle]
+pub extern "C" fn reverb_settings_plan(
+    known: u8,
+    old_rate: i32,
+    old_format: i32,
+    old_source: i32,
+    old_channels: i32,
+    old_route: i32,
+    rate: i32,
+    format: i32,
+    source: i32,
+    channels: i32,
+    route: i32,
+) -> i32 {
+    // Compare requested input only. Compression and output container changes must
+    // never relabel or interrupt an already running hardware fallback.
+    if known == 0
+        || (old_rate, old_format, old_source, old_channels, old_route)
+            != (rate, format, source, channels, route)
+    {
+        FAIL_SAMPLE | RESTART_LIVE | HOLD_INPUT
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn reverb_settings_resume(
+    size: u8,
+    loop_seconds: i64,
+    loop_bytes: i64,
+    one_seconds: i64,
+    one_bytes: i64,
+    frame_bytes: i32,
+    looping_enabled: u8,
+    one_enabled: u8,
+    hold_input: u8,
+    gate_changed: u8,
+    recording_loop: u8,
+    one_unchanged: u8,
+) -> u8 {
+    if hold_input != 0
+        || gate_changed != 0
+        || recording_loop == 0
+        || one_unchanged == 0
+        || looping_enabled == 0
+    {
+        return 0;
+    }
+    // Only positivity matters: SIZE must hold at least one complete frame.
+    let enabled = |seconds: i64, bytes: i64| {
+        if size != 0 {
+            frame_bytes > 0 && bytes >= i64::from(frame_bytes)
+        } else {
+            seconds > 0
+        }
+    };
+    (enabled(loop_seconds, loop_bytes) && enabled(one_seconds, one_bytes) == (one_enabled != 0))
+        as u8
+}
+
+// Compile the finite lifetime state space once. Android indexes this table with
+// fresh facts at every existing observation point, including after reentrant work.
+const fn lifetime_table() -> [u8; 128] {
+    let mut decisions = [0; 128];
+    let mut i = 0;
+    while i < decisions.len() {
+        let intent = i & 1 != 0;
+        let blocked = i & 2 != 0;
+        let timeout = i & 4 != 0;
+        let persistence_failed = i & 8 != 0;
+        let destroying = i & 16 != 0;
+        let foreground = i & 32 != 0;
+        let retry_available = i & 64 != 0;
+        if intent && !persistence_failed {
+            if !blocked && !timeout {
+                decisions[i] |= 1; // sticky, pending restore or healthy listening
+            }
+            if !destroying && !blocked {
+                decisions[i] |= 2; // automatic start (timeout intentionally not a veto)
+            }
+            if !destroying && foreground && (timeout || (blocked && retry_available)) {
+                decisions[i] |= 4; // focus-driven retry
+            }
+        }
+        i += 1;
+    }
+    decisions
+}
+
+#[no_mangle]
+pub static REVERB_CAPTURE_LIFETIME: [u8; 128] = lifetime_table();

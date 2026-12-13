@@ -33,10 +33,10 @@ class RecordingReadCleanupTest {
                 samplePcmWaveformEnvelopeProgressive(
                     layout = WavPcmLayout(8_000, 1, PcmSampleFormat.PCM_16, 0L, 32L),
                     pass = RangeWaveformPass.COARSE,
-                    readPcm = { _, frames, scratch ->
+                    readPcm = { _, frames, scratch, base ->
                         repeat(frames) { frame ->
-                            scratch[frame * 2] = 0
-                            scratch[frame * 2 + 1] = 64
+                            scratch[base + frame * 2] = 0
+                            scratch[base + frame * 2 + 1] = 64
                         }
                     },
                     onBucket = { _, _ -> true },

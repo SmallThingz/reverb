@@ -1,0 +1,88 @@
+
+// Only dependencies of the extracted service method. No simulated device or I/O.
+const val DEFAULT_FLAC_COMPRESSION = 5
+enum class ExportFormat { WAV, FLAC }
+enum class ExportCodec { PCM_16 }
+enum class PcmSampleFormat(val bytesPerSample: Int) { PCM_8(1), PCM_16(2), PCM_FLOAT(4) }
+enum class ChannelMode(val channelCount: Int) { MONO(1), STEREO(2) }
+enum class AudioSourceMode { DEFAULT, MIC }
+enum class InputRouteMode { AUTO, BUILTIN_MIC }
+enum class RetentionMode { SIZE, TIME }
+enum class BufferSlot { ONE_SHOT, LOOPING }
+class RetentionRecoveryPublication
+private object Looper { fun myLooper() = this }
+private object R { object string { const val silence_input_changed = 1 } }
+
+internal class ServiceTrace(private val bits: Int, private val failure: String) {
+    private val events = mutableListOf<String>()
+    private fun flag(mask: Int) = bits and mask != 0
+    private fun mark(event: String) {
+        events += event
+        if (event == failure) error(event)
+    }
+    private val STATE_LISTENING = ReverbService.STATE_LISTENING
+    private var state = if (flag(1)) STATE_LISTENING else 0
+    private var durableListeningIntentEnabled = flag(2)
+    private var serviceDestroying = flag(4)
+    private val captureStoresAdmitted = !flag(8)
+    private val persistenceFailureBlocked = flag(16)
+    private var durableCaptureIntentAuthorityValid = !flag(32)
+    private val loopingBufferEnabled = !flag(64)
+    private val oneShotBufferEnabled = !flag(128)
+    private val activeBufferSlot = if (flag(256)) BufferSlot.ONE_SHOT else BufferSlot.LOOPING
+    private val channelMode = ChannelMode.STEREO
+    private val pcmSampleFormat = PcmSampleFormat.PCM_16
+    private val base = ReverbService.RecorderConfigurationSnapshot(ExportFormat.WAV, ExportCodec.PCM_16,
+        pcmSampleFormat, 48000, AudioSourceMode.MIC, channelMode, InputRouteMode.AUTO)
+    private var configuredCaptureSnapshot = if (flag(512)) null else base
+    private var outputFormat = base.format
+    private var outputCodec = base.codec
+    private var silenceGateConfig = 0
+    private var captureStoresReady = false
+    private val audioHandler = object { val looper = Looper }
+    private fun getString(id: Int) = id
+    private inner class Sample {
+        fun fail(id: Int) {
+            mark("fail$id")
+            if (flag(1024)) state = 0
+            if (flag(2048)) durableListeningIntentEnabled = false
+        }
+    }
+    private var silenceSampleRequest: Sample? = Sample()
+    private fun loadSilenceGatePreferences() { mark("gate"); if (flag(4096)) silenceGateConfig++ }
+    private fun readConfiguredCaptureSnapshot() = base.copy(format = ExportFormat.FLAC,
+        sampleRate = if (flag(8192)) 44100 else 48000).also { mark("read") }
+    private fun isListeningEnabled() = durableListeningIntentEnabled.also { mark("intent") }
+    private fun sealActiveChunks() = mark("seal")
+    private fun releaseAudioRecord() = mark("release")
+    private fun startAudioInputOnAudioThread(continuousRestart: Boolean) = mark("start$continuousRestart")
+    private fun loadConfiguredPreferences() = mark("reload")
+    private fun publishConfigurationSnapshot() = mark("publish")
+    private val oneShotAudioChunkStore = object {
+        fun retentionConfigurationMatches(mode: RetentionMode, value: Long): Boolean {
+            mark("match$mode$value")
+            return !flag(16384)
+        }
+    }
+    private val captureIo = object { fun releaseExecutingControlPause() = mark("resume") }
+    private fun configurePersistentBuffer(publication: RetentionRecoveryPublication?, resolved: (RetentionConfiguration) -> Unit) {
+        mark("begin")
+        if (flag(32768)) durableCaptureIntentAuthorityValid = false
+        if (flag(65536)) serviceDestroying = true
+        resolved(RetentionConfiguration(RetentionMode.SIZE, 60, 1024, 60, 2048))
+        mark("end")
+    }
+    private fun ensureActiveCaptureTargetOnAudioThread() = (!flag(131072)).also { mark("target") }
+    private fun hasWritableCaptureTarget() = (!flag(262144)).also { mark("writable") }
+    private fun pauseListeningForNoWritableBufferOnAudioThread() = mark("full")
+    private fun syncOneShotFullQuickTileOnAudioThread() = mark("tile")
+    private fun refreshForegroundNotificationAfterSettings() = mark("notify")
+    fun run(legacy: Boolean): List<String> {
+        try {
+            if (legacy) applyBaseline() else applyConfiguredPreferencesOnAudioThread()
+        } catch (e: IllegalStateException) {
+            events += "exception:${e.message}"
+        }
+        events += "$captureStoresReady/$outputFormat/${silenceSampleRequest == null}/$state"
+        return events
+    }

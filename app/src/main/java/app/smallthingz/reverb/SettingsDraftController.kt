@@ -18,11 +18,27 @@ internal class SettingsDraftController(
     val directoryPicker = savedDirectoryPicker?.let(SettingsDirectoryPickerState::restore)
         ?: SettingsDirectoryPickerState(initiallyActive)
 
-    private var active = initiallyActive
-    private var alive = true
+    // Wire values match reverb_ui::settings. Never persist this transient snapshot.
+    private enum class Event(val code: Int) {
+        OPEN(1), CLOSE(2), READING(3), LOADED(4), SUPERSEDED(5),
+        BEGIN_SAVE(6), COMMITTED(7), FINISHED(8), DISPOSE(9), EDIT(10)
+    }
+    private var phase = 0
+    private fun has(bit: Int) = phase and bit != 0
+    private val active get() = has(1)
+    private val hydrated get() = has(2)
+    private val interactionReady get() = has(4)
+    private val alive get() = !has(16)
+    private val inputAllowed get() = has(64)
+    private val resetPreview get() = has(128)
+    private val republish get() = has(256)
+    private val keepEdits get() = has(512)
+    private val keepOutput get() = has(1024)
+
+    private fun send(event: Event, edited: Boolean = false, outputChanged: Boolean = false) {
+        phase = LibraryRouter.draft(phase, event.code, unsaved, edited, outputChanged)
+    }
     private var activation = Any()
-    private var hydrated = false
-    private var interactionReady = false
     private var baseline = SettingsSnapshot()
     private var displayed = SettingsUiDraft.normalized(baseline)
     private var unsaved = false
@@ -33,6 +49,7 @@ internal class SettingsDraftController(
     private var persistence: PersistenceAttempt? = null
 
     init {
+        if (initiallyActive) send(Event.OPEN)
         directoryPicker.setPanelActive(initiallyActive)
         if (!initiallyActive) restoration.discard()
     }
@@ -47,29 +64,23 @@ internal class SettingsDraftController(
         )
 
     val needsHydration: Boolean
-        get() = alive && settingsShouldRehydrate(active, persistence != null, unsaved)
+        get() = has(32)
 
     /** Rendered callbacks retain this identity, not a Boolean copied before close/reopen. */
     fun acceptsInput(renderedActivation: Any, panelIsActuallyActive: Boolean): Boolean =
-        alive && active && hydrated && interactionReady &&
-            activation === renderedActivation && panelIsActuallyActive
+        inputAllowed && activation === renderedActivation && panelIsActuallyActive
 
     fun setActive(value: Boolean) {
         if (!alive || active == value) return
-        active = value
+        send(if (value) Event.OPEN else Event.CLOSE)
         activation = Any()
-        interactionReady = false
         directoryPicker.setPanelActive(value)
         if (!value) {
             restoration.discard()
-            if (persistence == null) {
+            if (resetPreview) {
                 undoDraft()
                 onThemePreview(null)
             }
-        } else if (settingsRetainedDraftMayReleaseInteraction(
-                active, hydrated, persistence != null, unsaved,
-            )) {
-            interactionReady = true
         }
         publish()
     }
@@ -86,7 +97,7 @@ internal class SettingsDraftController(
         if (!needsHydration) return SettingsDraftHydrationResult.NOT_NEEDED
         val owner = activation
         val expectedRevision = editRevision
-        interactionReady = false
+        send(Event.READING)
         publish()
         val durable = barrier.readSettled(readDurable)
         if (!alive || !active || activation !== owner) {
@@ -96,10 +107,8 @@ internal class SettingsDraftController(
             durable.normalized
         }
         if (hydration == null) {
-            if (settingsSupersededHydrationMayReleaseInteraction(active, persistence != null, unsaved)) {
-                interactionReady = true
-                publish()
-            }
+            send(Event.SUPERSEDED)
+            if (republish) publish()
             return SettingsDraftHydrationResult.SUPERSEDED
         }
 
@@ -112,9 +121,8 @@ internal class SettingsDraftController(
             outputRevision++
             restoreFields(hydration.displayed)
         } else hydration.displayed
-        recomputeUnsaved()
-        hydrated = true
-        interactionReady = true
+        unsaved = displayed.hasUnsavedChanges(baseline)
+        send(Event.LOADED)
         onThemePreview(hydration.themePreview)
         applyPendingDirectoryResult()
         publish()
@@ -157,6 +165,7 @@ internal class SettingsDraftController(
         if (persistence != null) return null
         return PersistenceAttempt().also {
             persistence = it
+            send(Event.BEGIN_SAVE)
             publish()
         }
     }
@@ -182,18 +191,13 @@ internal class SettingsDraftController(
     fun committed(submission: Submission, committedFormat: ExportFormat,
         committedAutoStartAfterRestart: Boolean = submission.snapshot.autoStartAfterRestart): Boolean {
         check(persistence === submission.attempt)
-        val editedWhileSaving = settingsEditedDuringPersistence(submission.editRevision, editRevision)
+        send(Event.COMMITTED, submission.editRevision != editRevision, submission.outputRevision != outputRevision)
         val durable = submission.snapshot.copy(format = committedFormat,
             autoStartAfterRestart = committedAutoStartAfterRestart)
         baseline = durable
         silenceRaw = submission.snapshot.silenceGate
-        val output = reconcileSettingsOutputAfterCommit(
-            currentFormat = displayed.snapshot.format ?: ExportFormat.WAV,
-            committedFormat = committedFormat,
-            submittedOutputRevision = submission.outputRevision,
-            currentOutputRevision = outputRevision,
-        )
-        displayed = if (editedWhileSaving) {
+        displayed = if (keepEdits) {
+            val output = if (keepOutput) displayed.snapshot.format ?: ExportFormat.WAV else committedFormat
             // Auto-start edits (including permission returns) are blocked during persistence.
             displayed.copy(snapshot = displayed.snapshot.copy(format = output,
                 autoStartAfterRestart = committedAutoStartAfterRestart))
@@ -214,15 +218,11 @@ internal class SettingsDraftController(
     fun finishPersistence(attempt: PersistenceAttempt) {
         if (persistence !== attempt) return
         persistence = null
+        send(Event.FINISHED)
         if (!alive) return
-        if (!active) {
+        if (resetPreview) {
             undoDraft()
             onThemePreview(null)
-        } else {
-            // This activation owns readiness; a retired save callback never owns that cell.
-            interactionReady = settingsRetainedDraftMayReleaseInteraction(
-                active, hydrated, false, unsaved,
-            )
         }
         publish()
     }
@@ -247,14 +247,13 @@ internal class SettingsDraftController(
     /** Cancels UI ownership only. It must never cancel or retire an accepted durable save. */
     fun dispose() {
         if (!alive) return
-        alive = false
-        interactionReady = false
+        send(Event.DISPOSE)
         activation = Any()
     }
 
     private fun applyPendingDirectoryResult(): Boolean {
         if (!alive || !active || !isPanelActive()) return false
-        val value = directoryPicker.takePendingResult(alive && active && hydrated && interactionReady)
+        val value = directoryPicker.takePendingResult(inputAllowed)
             ?: return false
         displayed = displayed.copy(snapshot = displayed.snapshot.copy(exportDirectoryUri = value))
         editRevision++
@@ -271,11 +270,16 @@ internal class SettingsDraftController(
         calibrationResetRevision++
         displayed = SettingsUiDraft.normalized(baseline)
         unsaved = false
+        if (active && persistence == null) send(Event.EDIT)
         onThemePreview(baseline.themeMode)
     }
 
     private fun recomputeUnsaved() {
-        unsaved = displayed.hasUnsavedChanges(baseline)
+        val dirty = displayed.hasUnsavedChanges(baseline)
+        if (dirty == unsaved) return
+        unsaved = dirty
+        // Only a clean/dirty boundary can change read eligibility between lifecycle events.
+        if (active && persistence == null) send(Event.EDIT)
     }
 
     private fun publish() {

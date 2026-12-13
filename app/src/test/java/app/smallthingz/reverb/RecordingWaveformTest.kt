@@ -24,13 +24,13 @@ class RecordingWaveformTest {
         val delivered = mutableListOf<Int>()
         val envelope = samplePcmWaveformEnvelopeProgressive(
             layout, RangeWaveformPass.COARSE,
-            readPcm = { first, frames, scratch ->
+            readPcm = { first, frames, scratch, base ->
                 assertEquals(20, frames)
                 if (scratchOwner == null) scratchOwner = scratch else assertSame(scratchOwner, scratch)
-                scratch.fill(0)
+                scratch.fill(0, base, base + frames * layout.frameBytes)
                 // A pulse in the right channel near the end of the first bucket.
                 if (70L in first until first + frames) {
-                    val offset = (70L - first).toInt() * 4 + 2
+                    val offset = base + (70L - first).toInt() * 4 + 2
                     scratch[offset + 1] = 0x60
                 }
                 reads += first
@@ -49,11 +49,11 @@ class RecordingWaveformTest {
         var reads = 0
         val envelope = samplePcmWaveformEnvelopeProgressive(
             layout, RangeWaveformPass.DETAIL,
-            readPcm = { first, frames, scratch ->
+            readPcm = { first, frames, scratch, base ->
                 assertEquals(0L, first)
                 assertEquals(1, frames)
-                scratch[0] = 0
-                scratch[1] = 0x40
+                scratch[base] = 0
+                scratch[base + 1] = 0x40
                 reads++
             },
             onBucket = { _, _ -> false },
@@ -71,7 +71,7 @@ class RecordingWaveformTest {
         val actual = assertThrows(IOException::class.java) {
             samplePcmWaveformEnvelopeProgressive(
                 layout, RangeWaveformPass.COARSE,
-                readPcm = { _, _, _ -> if (++reads == 2) throw failure },
+                readPcm = { _, _, _, _ -> if (++reads == 2) throw failure },
                 onBucket = { _, _ -> published = true; true },
             )
         }
@@ -523,7 +523,7 @@ class RecordingWaveformTest {
             (sample.toInt() and 0xff).toByte(),
             ((sample.toInt() ushr 8) and 0xff).toByte(),
         )
-        assertEquals(0.5f, waveformSampleMagnitude(bytes, 0, PcmSampleFormat.PCM_16), 0.001f)
+        assertEquals(0.5f, PcmTile.probePeak(bytes, bytes.size, PcmSampleFormat.PCM_16), 0.001f)
     }
 
     @Test

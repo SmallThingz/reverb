@@ -26,8 +26,8 @@ class WavProbeBufferReuseTest {
         val new = ProbeChannel(bytes)
         val oldBuckets = ArrayList<Pair<Int, Int>>()
         val newBuckets = ArrayList<Pair<Int, Int>>()
-        val expected = samplePcmWaveformEnvelopeProgressive(layout, pass, { first, count, scratch ->
-            baselineReadAt(old, offset + first * layout.frameBytes, scratch, count * layout.frameBytes)
+        val expected = samplePcmWaveformEnvelopeProgressive(layout, pass, { first, count, scratch, base ->
+            baselineReadAt(old, offset + first * layout.frameBytes, scratch, count * layout.frameBytes, base)
         }) { bucket, value -> oldBuckets.add(bucket to value.toRawBits()); bucket < 11 }
         val actual = sampleWavWaveformEnvelopeProgressive(new, layout, pass) { bucket, value ->
             newBuckets.add(bucket to value.toRawBits()); bucket < 11
@@ -69,12 +69,12 @@ class WavProbeBufferReuseTest {
         assertSame(failure, assertThrows(IOException::class.java) { requireReadAt(channel, 0, ByteArray(8), 8) })
     }
 
-    // Exact 7d894ce requireReadAt scalar implementation, renamed only.
-    private fun baselineReadAt(channel: FileChannel, position: Long, bytes: ByteArray, count: Int) {
-        require(count in 0..bytes.size)
+    // Scalar baseline with the same offset into the shared bucket.
+    private fun baselineReadAt(channel: FileChannel, position: Long, bytes: ByteArray, count: Int, base: Int) {
+        require(count in 0..bytes.size - base)
         var readTotal = 0
         while (readTotal < count) {
-            val buffer = ByteBuffer.wrap(bytes, readTotal, count - readTotal)
+            val buffer = ByteBuffer.wrap(bytes, base + readTotal, count - readTotal)
             val read = channel.read(buffer, position + readTotal)
             if (read <= 0) throw IOException("Unexpected end of WAV file")
             readTotal += read

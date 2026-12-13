@@ -10,16 +10,40 @@ internal fun captureSettingsMayResumeLoopingInput(
     silenceGateChanged: Boolean,
     recordingLooping: Boolean,
     oneShotRetentionUnchanged: Boolean,
+): Boolean = CapturePolicy.resumeLoop(
+    retention.mode == RetentionMode.SIZE, retention.loopingSeconds, retention.loopingSizeBytes,
+    retention.oneShotSeconds, retention.oneShotSizeBytes, frameBytes,
+    loopingEnabled, oneShotEnabled, inputConfigurationChanged, silenceGateChanged,
+    recordingLooping, oneShotRetentionUnchanged,
+)
+
+@JvmInline
+internal value class CaptureSettingsPlan(private val flags: Int) {
+    val invalidateSample: Boolean get() = flags and 1 != 0
+    val restartLive: Boolean get() = flags and 2 != 0
+    val holdInput: Boolean get() = flags and 4 != 0
+}
+
+internal fun captureSettingsPlan(
+    previous: ReverbService.RecorderConfigurationSnapshot?,
+    current: ReverbService.RecorderConfigurationSnapshot,
+): CaptureSettingsPlan {
+    val old = previous ?: current
+    return CaptureSettingsPlan(CapturePolicy.settingsPlan(
+        previous != null, old.sampleRate, old.sampleFormat.ordinal, old.sourceMode.ordinal,
+        old.channelMode.ordinal, old.routeMode.ordinal,
+        current.sampleRate, current.sampleFormat.ordinal, current.sourceMode.ordinal,
+        current.channelMode.ordinal, current.routeMode.ordinal,
+    ))
+}
+
+// A sample failure can reenter the service. Do not snapshot recorder state or
+// durable authority before it, or elide the original live intent read.
+internal inline fun CaptureSettingsPlan.applyInput(
+    failSample: () -> Unit,
+    listening: () -> Boolean,
+    enabled: () -> Boolean,
 ): Boolean {
-    if (inputConfigurationChanged || silenceGateChanged || !recordingLooping || !oneShotRetentionUnchanged) return false
-    val loopingValue = when (retention.mode) {
-        RetentionMode.SIZE -> retention.loopingSizeBytes
-        RetentionMode.TIME -> retention.loopingSeconds
-    }
-    val oneShotValue = when (retention.mode) {
-        RetentionMode.SIZE -> retention.oneShotSizeBytes
-        RetentionMode.TIME -> retention.oneShotSeconds
-    }
-    return loopingEnabled && normalizeRetentionValue(retention.mode, loopingValue, frameBytes) > 0L &&
-        (normalizeRetentionValue(retention.mode, oneShotValue, frameBytes) > 0L) == oneShotEnabled
+    if (invalidateSample) failSample()
+    return listening() && enabled() && restartLive
 }

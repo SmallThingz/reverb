@@ -284,4 +284,31 @@ class SettingsDraftControllerTest {
         assertEquals(uri, controller.state.displayed.snapshot.exportDirectoryUri)
         assertTrue(controller.saveDraft().isEmpty())
     }
+
+    @Test fun admissionTracksDirtyBoundariesAndRejectsStaleActivation() = runBlocking {
+        val controller = Host().controller()
+        controller.read()
+        val rendered = controller.state.activation
+        val clean = controller.state.displayed
+        assertTrue(controller.needsHydration)
+        controller.edited(clean.copy(oneShotTimeText = "unfinished"))
+        assertFalse(controller.needsHydration)
+        assertTrue(controller.acceptsInput(rendered, true))
+        controller.edited(clean)
+        assertTrue(controller.needsHydration)
+        val save = requireNotNull(controller.beginPersistence())
+        assertFalse(controller.needsHydration)
+        assertTrue(controller.acceptsInput(rendered, true))
+        controller.setActive(false)
+        controller.setActive(true)
+        controller.finishPersistence(save)
+        assertTrue(controller.needsHydration)
+        assertFalse(controller.acceptsInput(rendered, true))
+        assertFalse(controller.acceptsInput(controller.state.activation, true))
+        controller.read()
+        assertTrue(controller.acceptsInput(controller.state.activation, true))
+        controller.dispose()
+        assertFalse(controller.needsHydration)
+        assertFalse(controller.acceptsInput(controller.state.activation, true))
+    }
 }

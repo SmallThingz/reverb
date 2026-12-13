@@ -147,3 +147,24 @@ fn decoded_flac_keeps_rate_denominator_and_extends_last_frame() {
         assert_eq!(pair, &code.to_le_bytes());
     }
 }
+
+#[test]
+fn probe_peak_ignores_invalid_floats_and_unread_suffix() {
+    fn peak(bytes: &[u8], len: i32, width: i32) -> f32 {
+        assert!(len as usize <= bytes.len());
+        unsafe { pcm::reverb_pcm_peak(bytes.as_ptr(), len, width) }
+    }
+    assert_eq!(peak(&[128, 192, 0], 2, 1), 0.5);
+    assert_eq!(peak(&[128, 192, 0], 3, 1), 1.0);
+    assert_eq!(peak(&[0, 0x80], 2, 2), 1.0);
+    let bytes: Vec<_> = [f32::NEG_INFINITY, f32::NAN, -0.125, 1.1]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(peak(&bytes, 8, 4).to_bits(), 0);
+    assert_eq!(peak(&bytes, 12, 4), 0.125);
+    assert_eq!(peak(&bytes, 16, 4), 1.0);
+    assert_eq!(peak(&bytes, 15, 4), -1.0);
+    assert_eq!(peak(&[128; 512], 512, 1), 0.0);
+    assert_eq!(peak(&[128; 513], 513, 1), -1.0);
+}

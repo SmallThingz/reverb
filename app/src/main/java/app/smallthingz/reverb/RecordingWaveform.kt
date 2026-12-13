@@ -12,7 +12,6 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Base64
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -569,8 +568,8 @@ internal fun readRecordingWaveformEnvelopeProgressive(
 ): FloatArray = withRecordingWavChannel(context, recording, cleanup) { channel ->
     if (channelHasFlac(channel)) {
         cleanup.use(FlacPcmDecoder(channel, cleanup), release = { it.close() }) { decoder ->
-            samplePcmWaveformEnvelopeProgressive(decoder.info.pcmLayout, pass, { first, frames, scratch ->
-                var position = 0
+            samplePcmWaveformEnvelopeProgressive(decoder.info.pcmLayout, pass, { first, frames, scratch, offsetBytes ->
+                var position = offsetBytes
                 decoder.readFrames(first, frames.toLong()) { bytes, offset, count ->
                     bytes.copyInto(scratch, position, offset, offset + count)
                     position += count
@@ -590,71 +589,47 @@ internal fun sampleWavWaveformEnvelopeProgressive(
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
 ): FloatArray {
     var probeBuffer: ByteBuffer? = null
-    return samplePcmWaveformEnvelopeProgressive(layout, pass, { first, frames, scratch ->
+    return samplePcmWaveformEnvelopeProgressive(layout, pass, { first, frames, scratch, offsetBytes ->
         val buffer = probeBuffer ?: ByteBuffer.wrap(scratch).also { probeBuffer = it }
-        requireReadAt(channel, layout.dataOffsetBytes + first * layout.frameBytes, buffer, frames * layout.frameBytes)
+        requireReadAt(channel, layout.dataOffsetBytes + first * layout.frameBytes, buffer, frames * layout.frameBytes, offsetBytes)
     }, onBucket)
 }
 
-/** Both containers sample the same PCM positions and reuse one probe-sized buffer. */
+internal fun interface WaveformProbeReader {
+    fun read(first: Long, frames: Int, scratch: ByteArray, offsetBytes: Int)
+}
+
+/** Both containers sample the same PCM positions and reuse one bucket (384 bytes at most). */
 internal fun samplePcmWaveformEnvelopeProgressive(
     layout: WavPcmLayout,
     pass: RangeWaveformPass,
-    readPcm: (first: Long, frames: Int, scratch: ByteArray) -> Unit,
+    readPcm: WaveformProbeReader,
     onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
 ): FloatArray {
     val buckets = pass.bucketCount
     val envelope = FloatArray(buckets)
     val totalFrames = layout.frameCount
     if (totalFrames <= 0L) return envelope
-    val scratch = ByteArray(pass.framesPerProbe * layout.frameBytes)
+    val readFrames = minOf(pass.framesPerProbe.toLong(), totalFrames).toInt()
+    val probeBytes = readFrames * layout.frameBytes
+    val scratch = ByteArray(pass.probesPerBucket * probeBytes)
 
     for (bucket in 0 until buckets) {
         val bucketStart = totalFrames * bucket.toLong() / buckets.toLong()
         val bucketEndExclusive = totalFrames * (bucket + 1L) / buckets.toLong()
         val bucketFrames = (bucketEndExclusive - bucketStart).coerceAtLeast(1L)
-        var peak = 0f
         repeat(pass.probesPerBucket) { probe ->
             val centerFrame = bucketStart +
                 bucketFrames * (probe * 2L + 1L) / (pass.probesPerBucket * 2L)
-            val readFrames = minOf(pass.framesPerProbe.toLong(), totalFrames).toInt()
             val startFrame = (centerFrame - readFrames / 2L)
                 .coerceIn(0L, totalFrames - readFrames.toLong())
-            readPcm(startFrame, readFrames, scratch)
-            var offset = 0
-            repeat(readFrames) {
-                repeat(layout.channelCount) {
-                    peak = maxOf(peak, waveformSampleMagnitude(scratch, offset, layout.sampleFormat))
-                    offset += layout.sampleFormat.bytesPerSample
-                }
-            }
+            readPcm.read(startFrame, readFrames, scratch, probe * probeBytes)
         }
-        val shaped = shapeWaveformMagnitude(peak.coerceIn(0f, 1f))
+        val shaped = shapeWaveformMagnitude(PcmTile.probePeak(scratch, scratch.size, layout.sampleFormat))
         envelope[bucket] = shaped
         if (!onBucket(bucket, shaped)) break
     }
     return envelope
-}
-
-internal fun waveformSampleMagnitude(
-    bytes: ByteArray,
-    offset: Int,
-    format: PcmSampleFormat,
-): Float = when (format) {
-    PcmSampleFormat.PCM_8 -> abs(((bytes[offset].toInt() and 0xff) - 128) / 128f)
-    PcmSampleFormat.PCM_16 -> {
-        val value = ((bytes[offset].toInt() and 0xff) or (bytes[offset + 1].toInt() shl 8))
-            .toShort().toInt()
-        abs(value / 32768f)
-    }
-    PcmSampleFormat.PCM_FLOAT -> {
-        val bits = (bytes[offset].toInt() and 0xff) or
-            ((bytes[offset + 1].toInt() and 0xff) shl 8) or
-            ((bytes[offset + 2].toInt() and 0xff) shl 16) or
-            (bytes[offset + 3].toInt() shl 24)
-        val value = Float.fromBits(bits)
-        if (value.isFinite()) abs(value).coerceIn(0f, 1f) else 0f
-    }
 }
 
 internal fun requireReadAt(
@@ -673,9 +648,11 @@ internal fun requireReadAt(
     position: Long,
     buffer: ByteBuffer,
     count: Int,
+    offsetBytes: Int = 0,
 ) {
     buffer.clear()
-    buffer.limit(count)
+    buffer.limit(offsetBytes + count)
+    buffer.position(offsetBytes)
     var readTotal = 0
     while (readTotal < count) {
         val read = channel.read(buffer, position + readTotal)

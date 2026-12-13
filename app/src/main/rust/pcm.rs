@@ -230,3 +230,39 @@ pub unsafe extern "C" fn reverb_pcm_playback(buffer: *mut u8, samples: i32, widt
         }
     }
 }
+
+/// Safety: the caller lends a verified, whole-sample probe of at most 512 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_pcm_peak(data: *const u8, len: i32, width: i32) -> f32 {
+    if data.is_null()
+        || !(1..=512).contains(&len)
+        || !matches!(width, 1 | 2 | 4)
+        || len & (width - 1) != 0
+    {
+        return -1.0;
+    }
+    let bytes = core::slice::from_raw_parts(data, len as usize);
+    // Normalize only the peak, not every sample. Widen before taking abs so
+    // the negative endpoints (-128, -32768) are representable as positives.
+    match width {
+        1 => bytes.iter().fold(0, |m, &b| m.max((b as i32 - 128).abs())) as f32 / 128.0,
+        2 => {
+            let peak = bytes.chunks_exact(2).fold(0, |m, b| {
+                m.max((i16::from_le_bytes([b[0], b[1]]) as i32).abs())
+            });
+            peak as f32 / 32768.0
+        }
+        _ => {
+            // Absolute IEEE-754 bits are ordered like nonnegative floats.
+            let peak = bytes.chunks_exact(4).fold(0, |m, b| {
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x7fff_ffff;
+                if bits < f32::INFINITY.to_bits() {
+                    m.max(bits)
+                } else {
+                    m
+                }
+            });
+            f32::from_bits(peak).min(1.0)
+        }
+    }
+}

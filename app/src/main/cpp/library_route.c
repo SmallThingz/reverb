@@ -55,3 +55,12 @@ JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_LibraryRouter_duration(
     (void)receiver;
     return reverb_settings_duration(event, value, maximum, flags);
 }
+
+extern int32_t reverb_settings_draft(int32_t state, int32_t event, uint8_t dirty, uint8_t edited, uint8_t output_changed);
+
+JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_LibraryRouter_draft(
+        JNIEnv *env, jobject receiver, jint state, jint event, jboolean dirty, jboolean edited, jboolean output_changed) {
+    (void)env;
+    (void)receiver;
+    return reverb_settings_draft(state, event, dirty, edited, output_changed);
+}

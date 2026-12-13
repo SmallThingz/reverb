@@ -11,6 +11,15 @@ internal object CapturePolicy {
     const val STARTUP = 2
     external fun slot(mode: Int, preferred: Int, enabled: Boolean, full: Boolean, looping: Boolean): Int
     external fun tap(requested: Int, listening: Boolean, active: Int, enabled: Boolean, full: Boolean, looping: Boolean): Int
+    external fun settingsPlan(
+        known: Boolean, oldRate: Int, oldFormat: Int, oldSource: Int, oldChannels: Int, oldRoute: Int,
+        rate: Int, format: Int, source: Int, channels: Int, route: Int,
+    ): Int
+    external fun resumeLoop(
+        size: Boolean, loopSeconds: Long, loopBytes: Long, oneSeconds: Long, oneBytes: Long, frameBytes: Int,
+        looping: Boolean, one: Boolean, hold: Boolean, gate: Boolean, recording: Boolean, unchanged: Boolean,
+    ): Boolean
+    external fun lifetimeTable(): ByteArray
     external fun order(rates: IntArray, preference: Int): Int
 }
 

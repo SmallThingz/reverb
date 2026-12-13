@@ -333,3 +333,93 @@ pub mod duration {
         assert_eq!(unit(3600), Some(3600));
     }
 }
+
+/// Retained Settings screen. Android keeps the actual draft, owner identities
+/// and durable transaction. Actions project gates once, never on frame reads.
+pub mod settings {
+    const ACTIVE: i32 = 1;
+    const HYDRATED: i32 = 2;
+    const READY: i32 = 4;
+    const SAVING: i32 = 8;
+    const DISPOSED: i32 = 16;
+    const READ: i32 = 32;
+    const INPUT: i32 = 64;
+    const RESET: i32 = 128;
+    const REPUBLISH: i32 = 256;
+    const KEEP_EDITS: i32 = 512;
+    const KEEP_OUTPUT: i32 = 1024;
+
+    const OPEN: i32 = 1;
+    const CLOSE: i32 = 2;
+    const READING: i32 = 3;
+    const LOADED: i32 = 4;
+    const SUPERSEDED: i32 = 5;
+    const BEGIN_SAVE: i32 = 6;
+    const COMMITTED: i32 = 7;
+    const FINISHED: i32 = 8;
+    const DISPOSE: i32 = 9;
+    const EDIT: i32 = 10;
+
+    pub fn transition(state: i32, event: i32, dirty: bool, edited: bool, output_changed: bool) -> i32 {
+        let mut next = state & (ACTIVE | HYDRATED | READY | SAVING | DISPOSED);
+        match event {
+            OPEN => next |= ACTIVE,
+            CLOSE => next &= !ACTIVE,
+            READING => next &= !READY,
+            LOADED => next |= HYDRATED | READY,
+            SUPERSEDED => {
+                if next & (ACTIVE | SAVING) == ACTIVE && dirty {
+                    next |= READY | REPUBLISH;
+                }
+            }
+            BEGIN_SAVE => next |= SAVING, // ordinary edits remain legal during Save
+            COMMITTED => {
+                if edited {
+                    next |= KEEP_EDITS;
+                    if output_changed { next |= KEEP_OUTPUT; }
+                }
+            }
+            FINISHED => next &= !SAVING,
+            DISPOSE => next = (next | DISPOSED) & !READY,
+            EDIT => {}
+            _ => return state,
+        }
+        if matches!(event, OPEN | CLOSE | FINISHED) && next & DISPOSED == 0 {
+            next &= !READY;
+            if next & SAVING == 0 {
+                if next & ACTIVE == 0 {
+                    next |= RESET;
+                } else if next & HYDRATED != 0 && dirty {
+                    next |= READY;
+                }
+            }
+        }
+        if next & (ACTIVE | DISPOSED) == ACTIVE {
+            if next & SAVING == 0 && !dirty { next |= READ; }
+            if next & (HYDRATED | READY) == (HYDRATED | READY) { next |= INPUT; }
+        }
+        next
+    }
+
+    #[test]
+    fn old_save_cannot_enable_reopened_clean_or_unhydrated_controls() {
+        for hydrated in [false, true] {
+            for dirty in [false, true] {
+                let step = |state, event| transition(state, event, dirty, false, false);
+                let panel = if hydrated { ACTIVE | HYDRATED | READY } else { ACTIVE };
+                let saving = step(panel, BEGIN_SAVE);
+                assert_eq!(saving & INPUT != 0, hydrated);
+                let closed = step(saving, CLOSE);
+                assert_eq!(closed & (RESET | INPUT | READ), 0);
+                assert_ne!(step(closed, FINISHED) & RESET, 0);
+                let reopened = step(closed, OPEN);
+                assert_eq!(reopened & (READY | INPUT | READ), 0);
+                let settled = step(reopened, FINISHED);
+                assert_eq!(settled & INPUT != 0, hydrated && dirty);
+                assert_eq!(settled & READ != 0, !dirty);
+                let retired = step(step(reopened, DISPOSE), FINISHED);
+                assert_eq!(retired & (INPUT | RESET | READ), 0);
+            }
+        }
+    }
+}

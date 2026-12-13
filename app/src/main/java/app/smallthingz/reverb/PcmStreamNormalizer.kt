@@ -7,6 +7,11 @@ import kotlin.math.floor
 internal object PcmTile {
     init { System.loadLibrary("reverb_file_move") }
 
+    private external fun peak(pcm: ByteArray, length: Int, width: Int): Float
+
+    fun probePeak(pcm: ByteArray, length: Int, format: PcmSampleFormat): Float =
+        peak(pcm, length, format.bytesPerSample).also { if (it < 0f) throw IOException("Invalid waveform probe") }
+
     external fun playback(scratch: ByteBuffer, samples: Int, width: Int): Boolean
 
     // before >= 0: export halo frames. before < 0: saved-preview denominator (-1 for

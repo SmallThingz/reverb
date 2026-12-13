@@ -3342,12 +3342,15 @@ open class ReverbService : Service() {
         val previousGateConfig = silenceGateConfig
         loadSilenceGatePreferences()
         val configured = readConfiguredCaptureSnapshot()
-        val captureConfigChanged = captureInputConfigurationChanged(configuredCaptureSnapshot, configured)
-        if (captureConfigChanged) {
-            silenceSampleRequest?.fail(getString(R.string.silence_input_changed))
-            silenceSampleRequest = null
-        }
-        val restartInput = state == STATE_LISTENING && isListeningEnabled() && captureConfigChanged
+        val plan = captureSettingsPlan(configuredCaptureSnapshot, configured)
+        val restartInput = plan.applyInput(
+            failSample = {
+                silenceSampleRequest?.fail(getString(R.string.silence_input_changed))
+                silenceSampleRequest = null
+            },
+            listening = { state == STATE_LISTENING },
+            enabled = { isListeningEnabled() },
+        )
 
         if (restartInput) {
 
@@ -3372,7 +3375,7 @@ open class ReverbService : Service() {
                     durableCaptureIntentAuthorityValid && durableListeningIntentEnabled &&
                     captureSettingsMayResumeLoopingInput(retention, loopingBufferEnabled, oneShotBufferEnabled,
                         channelMode.channelCount * pcmSampleFormat.bytesPerSample,
-                        inputConfigurationChanged = captureConfigChanged,
+                        inputConfigurationChanged = plan.holdInput,
                         silenceGateChanged = previousGateConfig != silenceGateConfig,
                         recordingLooping = activeBufferSlot == BufferSlot.LOOPING,
                         oneShotRetentionUnchanged = oneShotAudioChunkStore.retentionConfigurationMatches(
@@ -6725,12 +6728,9 @@ internal fun serviceHasHealthyListeningLifetime(
     foregroundStartBlocked: Boolean,
     foregroundServiceTimedOut: Boolean,
     persistenceFailureBlocked: Boolean,
-): Boolean =
-    recorderState == ReverbService.STATE_LISTENING &&
-        listeningIntentEnabled &&
-        !foregroundStartBlocked &&
-        !foregroundServiceTimedOut &&
-        !persistenceFailureBlocked
+): Boolean = recorderState == ReverbService.STATE_LISTENING && settingsRuntimeKeepaliveShouldBeSticky(
+    listeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked,
+)
 
 internal fun serviceHasPendingCaptureInitializationLifetime(
     initializationPending: Boolean,
@@ -6738,8 +6738,9 @@ internal fun serviceHasPendingCaptureInitializationLifetime(
     foregroundStartBlocked: Boolean,
     foregroundServiceTimedOut: Boolean,
     persistenceFailureBlocked: Boolean,
-): Boolean = initializationPending && listeningIntentEnabled &&
-    !foregroundStartBlocked && !foregroundServiceTimedOut && !persistenceFailureBlocked
+): Boolean = initializationPending && settingsRuntimeKeepaliveShouldBeSticky(
+    listeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked,
+)
 
 internal fun retentionMaintenanceMayRun(
     serviceDestroying: Boolean,
@@ -6842,8 +6843,9 @@ internal fun shouldAttemptAutomaticListeningStart(
     serviceDestroying: Boolean,
     foregroundStartBlocked: Boolean,
     persistenceFailureBlocked: Boolean,
-): Boolean = listeningIntentEnabled && !serviceDestroying &&
-    !foregroundStartBlocked && !persistenceFailureBlocked
+): Boolean = captureLifetimeAllows(
+    AUTO_START, listeningIntentEnabled, foregroundStartBlocked, false, persistenceFailureBlocked, serviceDestroying,
+)
 
 internal fun shouldEnsureRuntimeCaptureAfterInitialization(
     listeningIntentEnabled: Boolean,
@@ -6898,12 +6900,10 @@ internal fun shouldRetrySuspendedListeningWithForegroundUi(
     foregroundServiceTimedOut: Boolean,
     persistenceFailureBlocked: Boolean,
     foregroundStartRetryAvailable: Boolean,
-): Boolean = listeningIntentEnabled && !serviceDestroying && appUiForeground &&
-    // Dismissing our error sheet restores window focus. That is eligibility evidence for a
-    // microphone-FGS retry, not evidence that failed storage is healthy. Explicit Start owns
-    // retrying persistence; otherwise the error sheet itself would repeatedly restart capture.
-    !persistenceFailureBlocked &&
-    ((foregroundStartBlocked && foregroundStartRetryAvailable) || foregroundServiceTimedOut)
+): Boolean = captureLifetimeAllows(
+    RETRY_FOREGROUND, listeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut,
+    persistenceFailureBlocked, serviceDestroying, appUiForeground, foregroundStartRetryAvailable,
+)
 
 internal enum class AudioThreadShutdownWaitResult {
     COMPLETED,
@@ -7069,9 +7069,7 @@ internal fun defaultStartupBufferSlot(
 internal fun captureInputConfigurationChanged(
     previous: ReverbService.RecorderConfigurationSnapshot?,
     current: ReverbService.RecorderConfigurationSnapshot,
-): Boolean = previous == null || previous.sampleFormat != current.sampleFormat ||
-    previous.sampleRate != current.sampleRate || previous.sourceMode != current.sourceMode ||
-    previous.channelMode != current.channelMode || previous.routeMode != current.routeMode
+): Boolean = captureSettingsPlan(previous, current).invalidateSample
 
 internal fun quickSaveRange(availableSeconds: Double, requestedSeconds: Int): Pair<Double, Double> {
     require(validQuickSaveSeconds(requestedSeconds))

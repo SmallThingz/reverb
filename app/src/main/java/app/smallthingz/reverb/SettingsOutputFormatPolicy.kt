@@ -16,11 +16,3 @@ internal fun commitSettingsForSelectedOutput(
     if (!isCodecSupported(output, codec, sampleRate, channelMode)) return false
     return commit(output)
 }
-
-/** A later output edit or Undo owns its value even when it returns to the submitted selection. */
-internal fun reconcileSettingsOutputAfterCommit(
-    currentFormat: ExportFormat,
-    committedFormat: ExportFormat,
-    submittedOutputRevision: Long,
-    currentOutputRevision: Long,
-): ExportFormat = if (submittedOutputRevision == currentOutputRevision) committedFormat else currentFormat

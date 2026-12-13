@@ -112,9 +112,6 @@ internal fun settingsServiceBindingCallbackIsCurrent(
 internal fun settingsShouldOwnServiceBinding(active: Boolean, persisting: Boolean): Boolean =
     active || persisting
 
-internal fun settingsEditedDuringPersistence(submittedRevision: Long, currentRevision: Long): Boolean =
-    submittedRevision != currentRevision
-
 internal data class SettingsRetentionModeChange(
     val mode: RetentionMode,
     val preserveInputDrafts: Boolean,
@@ -130,22 +127,10 @@ internal fun settingsRetentionModeChange(
 internal fun settingsSaveMayContinueAfterCommit(hasUnsavedChanges: Boolean): Boolean =
     !hasUnsavedChanges
 
-internal fun settingsShouldRehydrate(
-    active: Boolean,
-    persisting: Boolean,
-    hasUnsavedChanges: Boolean,
-): Boolean = active && !persisting && !hasUnsavedChanges
-
 internal fun settingsHydrationMayApply(
     expectedEditRevision: Long,
     currentEditRevision: Long,
 ): Boolean = expectedEditRevision == currentEditRevision
-
-internal fun settingsSupersededHydrationMayReleaseInteraction(
-    active: Boolean,
-    persisting: Boolean,
-    hasUnsavedChanges: Boolean,
-): Boolean = active && !persisting && hasUnsavedChanges
 
 internal suspend fun <T> runCommittedSettingsMove(
     persistSettings: suspend () -> Boolean,

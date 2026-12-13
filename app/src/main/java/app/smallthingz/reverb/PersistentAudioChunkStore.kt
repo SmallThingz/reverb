@@ -1463,13 +1463,7 @@ internal class PersistentAudioChunkStore internal constructor(
                         val access = currentAccess ?: return@repeat
                         access.seek(segment.payloadOffsetBytes + byteOffset)
                         access.readFully(scratch, 0, readBytes)
-                        var offset = 0
-                        repeat(readFrames) {
-                            repeat(record.channelCount) {
-                                peak = maxOf(peak, waveformSampleMagnitude(scratch, offset, record.sampleFormat))
-                                offset += record.sampleFormat.bytesPerSample
-                            }
-                        }
+                        peak = maxOf(peak, PcmTile.probePeak(scratch, readBytes, record.sampleFormat))
                     }
                     val value = peak.coerceIn(0f, 1f)
                     envelope[bucket] = value
