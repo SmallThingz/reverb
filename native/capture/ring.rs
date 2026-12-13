@@ -1,0 +1,453 @@
+//! One state owner per AudioRecord epoch. No callbacks, clocks, heap work or PCM pointers.
+//! A sequence identifies an immutable admission record in the caller's buffer pool.
+
+// The C ABI accepts arbitrary integers. Reject unknown opcodes without casting to enum.
+const STATUS: i32 = 0;
+const RESERVE: i32 = 1;
+const ACK: i32 = 2;
+const POLL: i32 = 3;
+const TRANSFER: i32 = 4;
+const DONE: i32 = 5;
+const FENCE: i32 = 6;
+const OPTIONAL: i32 = 7;
+const STOP_FENCE: i32 = 8;
+const PREFIX: i32 = 9;
+const PREPARE: i32 = 10;
+const MAY_EXECUTE: i32 = 11;
+const RELEASE_PAUSE: i32 = 12;
+const FINISH: i32 = 13;
+const UNBLOCKS: i32 = 14;
+const AFTER: i32 = 15;
+const BEGIN_RELEASE: i32 = 16;
+const END_RELEASE: i32 = 17;
+const STOP: i32 = 18;
+const INPUT_FAILED: i32 = 19;
+const WRITER_FAILED: i32 = 20;
+
+const MAX_PACKETS: usize = 514;
+const MAX_FENCES: usize = 68;
+const NO_PROGRESS: u16 = 250;
+pub const INVALID: i64 = -1;
+pub const INPUT_STALLED: i64 = -2;
+
+#[derive(Clone, Copy, Default)]
+struct Packet {
+    sequence: i64,
+    start: i64,
+    bytes: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Fence {
+    id: i64,
+    after: i64,
+    wait_for_read: bool,
+    paused: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(i64)]
+enum Terminal {
+    Open,
+    Exhausted,
+    Stop,
+    Teardown,
+    WriterFailure,
+    InputFailure,
+}
+
+pub struct Ring {
+    pub epoch: i64,
+    frame: i32,
+    max_read: i32,
+    capacity: i32,
+    slots: usize,
+    queue: [Packet; MAX_PACKETS],
+    head: usize,
+    queued: usize,
+    sequence: i64,
+    tail: i64,
+    reading: Option<Packet>,
+    writing: Option<Packet>,
+    transferred: bool,
+    empty: u16,
+    high_bytes: i64,
+    high_packets: usize,
+    fences: [Fence; MAX_FENCES],
+    controls: usize,
+    fence_id: i64,
+    paused: usize,
+    deferred: Option<usize>,
+    releasing: bool,
+    terminal: Terminal,
+}
+
+impl Ring {
+    pub fn new(epoch: i64, frame: i32, max_read: i32, capacity: i32, slots: i32) -> Option<Self> {
+        if epoch <= 0
+            || !(1..=8).contains(&frame)
+            || !(1..=786432).contains(&max_read)
+            || max_read % frame != 0
+            || capacity < 2 * max_read
+            || capacity % frame != 0
+            || capacity as i64 + 2 * max_read as i64 > 4608000
+            || !(2..=514).contains(&slots)
+        {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            frame,
+            max_read,
+            capacity,
+            slots: slots as usize,
+            queue: [Packet::default(); MAX_PACKETS],
+            head: 0,
+            queued: 0,
+            sequence: 0,
+            tail: 0,
+            reading: None,
+            writing: None,
+            transferred: false,
+            empty: 0,
+            high_bytes: 0,
+            high_packets: 0,
+            fences: [Fence::default(); MAX_FENCES],
+            controls: 0,
+            fence_id: 0,
+            paused: 0,
+            deferred: None,
+            releasing: false,
+            terminal: Terminal::Open,
+        })
+    }
+
+    fn front(&self) -> Option<Packet> {
+        (self.queued != 0).then(|| self.queue[self.head])
+    }
+
+    // A transferred packet still owns a sequence, but no longer occupies FIFO bytes.
+    fn used(&self) -> i64 {
+        let writer = self.writing.filter(|_| !self.transferred);
+        writer
+            .or_else(|| self.front())
+            .or(self.reading)
+            .map_or(0, |first| self.tail - first.start)
+    }
+
+    fn occupied(&self) -> i64 {
+        self.used()
+            + self
+                .writing
+                .filter(|_| self.transferred)
+                .map_or(0, |p| p.bytes as i64)
+    }
+
+    fn packets(&self) -> usize {
+        self.queued + self.reading.is_some() as usize + self.writing.is_some() as usize
+    }
+
+    fn drained(&self) -> bool {
+        self.packets() == 0 && !self.releasing
+    }
+
+    pub fn can_close(&self) -> bool {
+        self.drained() && self.controls == 0
+    }
+
+    fn reserve(&mut self, request: i64, frame: i64, output: &mut [i64; 13]) -> i64 {
+        if self.terminal != Terminal::Open || self.paused != 0 {
+            return 0;
+        }
+        if self.reading.is_some()
+            || frame != self.frame as i64
+            || !(1..=self.max_read as i64).contains(&request)
+            || request % frame != 0
+        {
+            return INVALID;
+        }
+        let packets = self.queued + (self.writing.is_some() && !self.transferred) as usize;
+        let bytes = request.min(self.capacity as i64 - self.used());
+        if packets == self.slots || bytes == 0 {
+            self.terminal = Terminal::Exhausted;
+            return 0;
+        }
+        let start = if packets == 0 { 0 } else { self.tail };
+        let Some(tail) = start.checked_add(bytes) else {
+            return INVALID;
+        };
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            return INVALID;
+        };
+        self.tail = tail;
+        self.sequence = sequence;
+        self.reading = Some(Packet {
+            sequence,
+            start,
+            bytes: bytes as i32,
+        });
+        self.high_bytes = self.high_bytes.max(self.occupied());
+        self.high_packets = self.high_packets.max(self.packets());
+        output[1] = bytes;
+        output[2] = start;
+        sequence
+    }
+
+    fn complete(&mut self, sequence: i64, count: i64, output: &mut [i64; 13]) -> i64 {
+        let Some(mut p) = self.reading else {
+            return INVALID;
+        };
+        if p.sequence != sequence
+            || !(0..=p.bytes as i64).contains(&count)
+            || count % self.frame as i64 != 0
+        {
+            return INVALID;
+        }
+        if count > 0 {
+            self.empty = 0;
+        } else if self.terminal == Terminal::Open {
+            self.empty += 1;
+            if self.empty == NO_PROGRESS {
+                // Publish the error first. The caller must still acknowledge this lease with zero.
+                self.terminal = Terminal::InputFailure;
+                return INPUT_STALLED;
+            }
+        }
+        self.reading = None;
+        self.tail = p.start;
+        if count == 0
+            || matches!(
+                self.terminal,
+                Terminal::Stop | Terminal::WriterFailure | Terminal::InputFailure
+            )
+        {
+            return 0;
+        }
+        output[1] = (self.queued == 0 && self.writing.is_none()) as i64;
+        output[2] = p.start % self.capacity as i64;
+        self.tail += count;
+        p.bytes = count as i32;
+        self.queue[(self.head + self.queued) % self.slots] = p;
+        self.queued += 1;
+        1
+    }
+
+    fn poll(&mut self, through: i64, output: &mut [i64; 13]) -> i64 {
+        if self.writing.is_some() {
+            return INVALID;
+        }
+        let Some(p) = self.front().filter(|p| p.sequence <= through) else {
+            return 0;
+        };
+        self.head = (self.head + 1) % self.slots;
+        self.queued -= 1;
+        self.writing = Some(p);
+        output[1] = p.bytes as i64;
+        output[2] = p.start;
+        p.sequence
+    }
+
+    fn freeze(&mut self) {
+        if let Some(index) = self.deferred.take() {
+            let f = &mut self.fences[index];
+            f.after = self.sequence;
+            f.paused = true;
+            self.paused += 1;
+        }
+    }
+
+    fn fence(&mut self, flags: i64, output: &mut [i64; 13]) -> i64 {
+        // Bits: 1 pause, 2 wait for native return, 4 defer pause until first drain.
+        if !matches!(flags, 1 | 2 | 3 | 7) {
+            return INVALID;
+        }
+        let Some(index) = self.fences.iter().position(|f| f.id == 0) else {
+            return INVALID;
+        };
+        let Some(id) = self.fence_id.checked_add(1) else {
+            return INVALID;
+        };
+        self.freeze();
+        self.fence_id = id;
+        self.controls += 1;
+        let paused = flags & 1 != 0 && flags & 4 == 0;
+        if flags & 4 != 0 {
+            self.deferred = Some(index);
+        }
+        self.paused += paused as usize;
+        self.fences[index] = Fence {
+            id,
+            after: self.sequence,
+            paused,
+            wait_for_read: flags & 2 != 0,
+        };
+        output[1] = self.sequence;
+        id
+    }
+
+    fn find(&self, id: i64) -> Option<usize> {
+        self.fences.iter().position(|f| id > 0 && f.id == id)
+    }
+
+    fn prefix(&self, f: Fence) -> bool {
+        if f.wait_for_read && self.releasing {
+            return false;
+        }
+        let oldest = self
+            .writing
+            .or_else(|| self.front())
+            .or(self.reading.filter(|_| f.wait_for_read));
+        oldest.is_none_or(|p| p.sequence > f.after)
+    }
+
+    fn control(&mut self, op: i32, id: i64, other: i64) -> i64 {
+        let Some(index) = self.find(id) else {
+            return INVALID;
+        };
+        let f = self.fences[index];
+        match op {
+            PREFIX => self.prefix(f) as i64,
+            PREPARE => {
+                if !self.prefix(f) {
+                    return 0;
+                }
+                if self.deferred == Some(index) {
+                    self.freeze();
+                }
+                self.prefix(self.fences[index]) as i64
+            }
+            MAY_EXECUTE => {
+                if self.prefix(f) {
+                    (self.terminal == Terminal::Open) as i64
+                } else {
+                    INVALID
+                }
+            }
+            RELEASE_PAUSE => {
+                if self.deferred == Some(index) || !self.prefix(f) {
+                    return INVALID;
+                }
+                self.paused -= f.paused as usize;
+                self.fences[index].paused = false;
+                1
+            }
+            FINISH => {
+                if self.deferred == Some(index) {
+                    self.deferred = None;
+                }
+                self.paused -= f.paused as usize;
+                self.fences[index] = Fence::default();
+                self.controls -= 1;
+                1
+            }
+            UNBLOCKS => {
+                let Some(blocked) = self.find(other).map(|i| self.fences[i]) else {
+                    return INVALID;
+                };
+                (!f.wait_for_read
+                    && blocked.wait_for_read
+                    && self.reading.is_some_and(|p| p.sequence <= blocked.after)
+                    && self.prefix(f)) as i64
+            }
+            AFTER => f.after,
+            _ => INVALID,
+        }
+    }
+
+    fn apply(&mut self, op: i32, a: i64, b: i64, output: &mut [i64; 13]) -> i64 {
+        match op {
+            STATUS => 1,
+            RESERVE => self.reserve(a, b, output),
+            ACK => self.complete(a, b, output),
+            POLL => self.poll(a, output),
+            TRANSFER | DONE => {
+                if self.writing.is_none_or(|p| p.sequence != a) {
+                    return INVALID;
+                }
+                if op == TRANSFER {
+                    if self.transferred {
+                        return INVALID;
+                    }
+                    self.transferred = true;
+                } else {
+                    self.transferred = false;
+                    self.writing = None;
+                }
+                1
+            }
+            FENCE => self.fence(a, output),
+            OPTIONAL => {
+                if self.deferred.is_some() {
+                    0
+                } else {
+                    self.fence(2, output)
+                }
+            }
+            STOP_FENCE => self.fence(
+                if a != 0 && self.reading.is_none() {
+                    3
+                } else {
+                    1
+                },
+                output,
+            ),
+            PREFIX..=AFTER => self.control(op, a, b),
+            BEGIN_RELEASE => {
+                if self.reading.is_none() || self.releasing {
+                    return 0;
+                }
+                self.releasing = true;
+                1
+            }
+            END_RELEASE => {
+                if !self.releasing {
+                    return INVALID;
+                }
+                self.releasing = false;
+                1
+            }
+            STOP => {
+                if self.terminal == Terminal::Open
+                    || (self.terminal == Terminal::Teardown && a == 0)
+                {
+                    self.terminal = if a == 0 {
+                        Terminal::Stop
+                    } else {
+                        Terminal::Teardown
+                    };
+                }
+                1
+            }
+            INPUT_FAILED => {
+                if self.terminal != Terminal::WriterFailure {
+                    self.terminal = Terminal::InputFailure;
+                }
+                1
+            }
+            WRITER_FAILED => {
+                self.terminal = Terminal::WriterFailure;
+                self.queued = 0;
+                self.head = 0;
+                1
+            }
+            _ => INVALID,
+        }
+    }
+
+    pub fn step(&mut self, op: i32, a: i64, b: i64) -> [i64; 13] {
+        let mut reply = [0; 13];
+        reply[0] = self.apply(op, a, b, &mut reply);
+        reply[3] = self.terminal as i64;
+        reply[4] = self.occupied();
+        reply[5] = self.high_bytes;
+        reply[6] = self.packets() as i64;
+        reply[7] = self.high_packets as i64;
+        reply[8] = self.reading.is_some() as i64;
+        reply[9] = (self.controls > 0) as i64;
+        reply[10] =
+            (self.terminal == Terminal::Open && self.paused == 0 && self.reading.is_none()) as i64;
+        reply[11] = self.drained() as i64;
+        reply[12] = (self.queued > 0) as i64;
+        reply
+    }
+}
