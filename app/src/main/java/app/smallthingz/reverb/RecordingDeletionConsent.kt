@@ -79,9 +79,8 @@ internal object RecordingDeletionConsent {
     private class Execution(val request: RecordingDeletionConsentRequest, val journal: RecordingDeletionJournalBatch?) {
         var nextIndex = 0
         val results = arrayOfNulls<RecordingDeletionAttempt>(request.targets.size)
-        var promptIndices: List<Int> = emptyList()
+        var promptIndices = IntArray(0)
         var launch: RecordingDeletionConsentLaunch? = null
-        var completed = false
         var preparing = true
     }
     private var active: Execution? = null
@@ -370,7 +369,7 @@ internal object RecordingDeletionConsent {
                     chunk.targets.map { it.value })
                 synchronized(this) {
                     check(active === execution)
-                    execution.promptIndices = chunk.targets.map { it.index }
+                    execution.promptIndices = IntArray(chunk.targets.size) { chunk.targets[it].index }
                     execution.launch = launch
                     check(pending.publishPrompt(request.token, launch.token))
                     signal()
@@ -407,8 +406,7 @@ internal object RecordingDeletionConsent {
 
     private fun completeRename(execution: Execution, failure: Exception? = null) {
         synchronized(this) {
-            if (active !== execution || execution.completed) return
-            execution.completed = true
+            if (active !== execution || !pending.beginSettlement(execution.request.token)) return
             val work = checkNotNull(execution.request.rename)
             renames.remove(execution.request.token)
             pending.complete(execution.request.token)
@@ -422,20 +420,23 @@ internal object RecordingDeletionConsent {
     private suspend fun complete(context: Context, execution: Execution) {
         if (execution.request.rename != null) { completeRename(execution); return }
         synchronized(this) {
-            if (active !== execution || execution.completed) return
-            execution.completed = true
+            if (active !== execution || !pending.beginSettlement(execution.request.token)) return
         }
         try {
             RecordingRepository.flushConsentDeletionJournal(checkNotNull(execution.journal))
-            val settled = execution.results.indices.filter { execution.results[it] != null }
-            val failures = settled.withIndex().mapNotNull { (index, originalIndex) ->
-                (execution.results[originalIndex] as? RecordingDeletionAttempt.Failed)?.let { index to it.failure }
-            }.toMap()
-            val result = checkNotNull(execution.journal).result(
-                settled.map { execution.results[it] == RecordingDeletionAttempt.Deleted }).copy(failures = failures)
+            val outcomes = ArrayList<Boolean>()
+            val failures = linkedMapOf<Int, RecordingDeletionFailure>()
+            for (attempt in execution.results) {
+                if (attempt == null) continue // denied or not yet prompted: no outcome or feedback row
+                if (attempt is RecordingDeletionAttempt.Failed) failures[outcomes.size] = attempt.failure
+                outcomes.add(attempt == RecordingDeletionAttempt.Deleted)
+            }
+            val result = checkNotNull(execution.journal).result(outcomes).copy(failures = failures)
             if (failures.isNotEmpty() || result.cleanupFailed) {
-                AppFeedbackCenter.post(recordingDeletionBatchFailureMessage(context,
-                    settled.map { execution.request.targets[it].recording }, result), FeedbackTone.ERROR)
+                val rows = execution.request.targets.mapIndexedNotNull { index, target ->
+                    if (execution.results[index] != null) target.recording else null
+                }
+                AppFeedbackCenter.post(recordingDeletionBatchFailureMessage(context, rows, result), FeedbackTone.ERROR)
             }
         } finally {
             val receipts = synchronized(this) {

@@ -1573,58 +1573,40 @@ internal fun revalidateConsentedDeletionIntent(
     it.id == selectedId && !it.assetDeleted && originalContentStillMatches()
 }
 
-internal fun encodePendingDeletionIntent(intent: PendingDeletionIntent): String {
-    val id = encodePendingDeletionField(intent.id)
-    if (pendingDeletionHasAnyMoveTargetField(intent)) {
-        val sourceStorage = intent.storageType ?: return ""
-        val targetStorage = intent.moveTargetStorageType ?: return ""
-        val targetId = intent.moveTargetId?.takeIf { it.isNotBlank() } ?: return ""
-        val targetIdentity = intent.moveTargetIdentity?.takeIf { it.isNotBlank() } ?: return ""
-        if (sourceStorage == RecordingStorageType.FILE &&
-            (intent.claimToken.isNullOrBlank() || intent.fileIdentity.isNullOrBlank())
-        ) return ""
-        if (sourceStorage != RecordingStorageType.FILE &&
-            (!intent.claimToken.isNullOrBlank() || !intent.fileIdentity.isNullOrBlank())
-        ) return ""
-        return buildString {
-            append(PENDING_DELETION_V4_PREFIX)
-            append(id).append('|')
-            append(intent.byteCount).append('|')
-            append(intent.sha256Hex.lowercase()).append('|')
-            append(if (intent.assetDeleted) '1' else '0').append('|')
-            append(sourceStorage.storageCode.toInt()).append('|')
-            append(intent.claimToken.orEmpty()).append('|')
-            append(intent.fileIdentity?.let(::encodePendingDeletionField).orEmpty()).append('|')
-            append(targetStorage.storageCode.toInt()).append('|')
-            append(encodePendingDeletionField(targetId)).append('|')
-            append(encodePendingDeletionField(targetIdentity))
+private object DeletionWire {
+    init { System.loadLibrary("reverb_file_move") }
+    val encoder: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
+    external fun version(source: Int, hasClaimFields: Boolean, token: Boolean, identity: Boolean,
+        moving: Boolean, completeTarget: Boolean): Int
+    external fun scan(raw: String, torn: Boolean): IntArray?
+}
+
+internal fun encodePendingDeletionIntent(intent: PendingDeletionIntent): String = with(intent) {
+    val source = storageType?.storageCode?.toInt() ?: 0
+    val version = DeletionWire.version(source, claimToken != null || fileIdentity != null,
+        !claimToken.isNullOrBlank(), !fileIdentity.isNullOrBlank(), pendingDeletionHasAnyMoveTargetField(this),
+        moveTargetStorageType != null && !moveTargetId.isNullOrBlank() && !moveTargetIdentity.isNullOrBlank())
+    if (version == 0) return ""
+    val encoded = encodePendingDeletionField(id)
+    val identity = fileIdentity?.let(::encodePendingDeletionField).orEmpty()
+    val target = moveTargetId?.let(::encodePendingDeletionField).orEmpty()
+    val proof = moveTargetIdentity?.let(::encodePendingDeletionField).orEmpty()
+    // V4 has 10 separators, version, 20 count digits, deletion and two storage codes.
+    val capacity = 35L + encoded.length + sha256Hex.length + claimToken.orEmpty().length +
+        identity.length + target.length + proof.length
+    buildString(capacity.coerceAtMost(8192L).toInt()) {
+        append('v').append(version).append('|').append(encoded).append('|')
+        append(byteCount).append('|').append(sha256Hex.lowercase()).append('|').append(if (assetDeleted) '1' else '0')
+        if (version >= 3) append('|').append(source).append('|').append(claimToken.orEmpty()).append('|').append(identity)
+        if (version == 4) {
+            append('|').append(checkNotNull(moveTargetStorageType).storageCode.toInt()).append('|')
+            append(target).append('|').append(proof)
         }
-    }
-    if (intent.storageType == null && intent.claimToken == null && intent.fileIdentity == null) {
-        return buildString {
-            append(PENDING_DELETION_V1_PREFIX)
-            append(id).append('|')
-            append(intent.byteCount).append('|')
-            append(intent.sha256Hex.lowercase()).append('|')
-            append(if (intent.assetDeleted) '1' else '0')
-        }
-    }
-    val storage = intent.storageType ?: return ""
-    val token = intent.claimToken.orEmpty()
-    return buildString {
-        append(PENDING_DELETION_V3_PREFIX)
-        append(id).append('|')
-        append(intent.byteCount).append('|')
-        append(intent.sha256Hex.lowercase()).append('|')
-        append(if (intent.assetDeleted) '1' else '0').append('|')
-        append(storage.storageCode.toInt()).append('|')
-        append(token).append('|')
-        append(intent.fileIdentity?.let(::encodePendingDeletionField).orEmpty())
     }
 }
 
 private fun encodePendingDeletionField(value: String): String =
-    Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(StandardCharsets.UTF_8))
+    DeletionWire.encoder.encodeToString(value.toByteArray(StandardCharsets.UTF_8))
 
 private fun decodePendingDeletionField(value: String): String? =
     runCatching { String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8) }
@@ -1650,73 +1632,43 @@ internal fun pendingDeletionHasAnyMoveTargetField(intent: PendingDeletionIntent)
     intent.moveTargetStorageType != null || intent.moveTargetId != null || intent.moveTargetIdentity != null
 
 
+// The native scan returns field ends, storage codes and a positive byte count.
+// Non-ASCII decimals defer to the runtime's Character.digit implementation.
+private fun IntArray.field(raw: String, index: Int): String = raw.substring(this[index - 1] + 1, this[index])
+private fun IntArray.storage(raw: String, index: Int): RecordingStorageType? {
+    val code = this[if (index == 5) 11 else 12]
+    return RecordingStorageType.fromStorageCode(if (code == -1) field(raw, index).toIntOrNull() ?: return null else code)
+}
+
 internal fun decodePendingDeletionIntent(raw: String): PendingDeletionIntent? {
-    val parts = raw.split('|')
-    val version = parts.firstOrNull() ?: return null
-    val expectedSize = when (version) {
-        "v1" -> 5
-        "v2", "v3" -> 8
-        "v4" -> 11
-        else -> return null
-    }
-    if (parts.size != expectedSize) return null
+    val fields = DeletionWire.scan(raw, torn = false) ?: return null
+    val id = decodePendingDeletionField(fields.field(raw, 1)) ?: return null
+    val size = (fields[13].toLong() shl 32) or (fields[14].toLong() and 0xffffffffL)
+    val bytes = if (size > 0L) size else fields.field(raw, 2).toLongOrNull()?.takeIf { it > 0L } ?: return null
+    val hash = fields.field(raw, 3).lowercase()
+    val deleted = raw[fields[3] + 1] == '1'
+    if (raw[1] == '1') return PendingDeletionIntent(id, bytes, hash, deleted)
 
-    val base = decodePendingDeletionBase(parts) ?: return null
-    if (version == "v1") return base
-
-    val sourceStorage = decodePendingDeletionStorageType(version, parts[5]) ?: return null
-    if (!recordingStorageIdIsValid(sourceStorage, base.id)) return null
-    val claimToken: String?
-    val sourceIdentity: String?
-    if (sourceStorage == RecordingStorageType.FILE) {
-        claimToken = parts[6].takeIf { it.isNotBlank() }
-            ?.let { runCatching { UUID.fromString(it).toString() }.getOrNull() }
-            ?: return null
-        sourceIdentity = decodePendingDeletionField(parts[7]) ?: return null
+    val source = fields.storage(raw, 5) ?: return null
+    if (!recordingStorageIdIsValid(source, id)) return null
+    val token: String?
+    val identity: String?
+    if (source == RecordingStorageType.FILE) {
+        token = runCatching { UUID.fromString(fields.field(raw, 6)).toString() }.getOrNull() ?: return null
+        identity = decodePendingDeletionField(fields.field(raw, 7)) ?: return null
     } else {
-        if (version != "v4" || parts[6].isNotBlank() || parts[7].isNotBlank()) return null
-        claimToken = null
-        sourceIdentity = null
+        if (raw[1] != '4' || fields.field(raw, 6).isNotBlank() || fields.field(raw, 7).isNotBlank()) return null
+        token = null
+        identity = null
     }
+    if (raw[1] != '4') return PendingDeletionIntent(id, bytes, hash, deleted, source, token, identity)
 
-    val withSource = base.copy(
-        storageType = sourceStorage,
-        claimToken = claimToken,
-        fileIdentity = sourceIdentity,
-    )
-    if (version != "v4") return withSource.takeIf { sourceStorage == RecordingStorageType.FILE }
-
-    val targetStorage = RecordingStorageType.fromStorageCode(parts[8].toIntOrNull() ?: return null)
-        ?: return null
-    val targetId = decodePendingDeletionField(parts[9]) ?: return null
-    if (!recordingStorageIdIsValid(targetStorage, targetId)) return null
-    val targetIdentity = decodePendingDeletionField(parts[10]) ?: return null
-    return withSource.copy(
-        moveTargetStorageType = targetStorage,
-        moveTargetId = targetId,
-        moveTargetIdentity = targetIdentity,
-    )
+    val target = fields.storage(raw, 8) ?: return null
+    val targetId = decodePendingDeletionField(fields.field(raw, 9)) ?: return null
+    if (!recordingStorageIdIsValid(target, targetId)) return null
+    val targetIdentity = decodePendingDeletionField(fields.field(raw, 10)) ?: return null
+    return PendingDeletionIntent(id, bytes, hash, deleted, source, token, identity, target, targetId, targetIdentity)
 }
-
-private fun decodePendingDeletionBase(parts: List<String>): PendingDeletionIntent? {
-    val id = decodePendingDeletionField(parts[1]) ?: return null
-    val byteCount = parts[2].toLongOrNull()?.takeIf { it > 0L } ?: return null
-    val sha256 = parts[3].lowercase()
-    if (sha256.length != 64 || sha256.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
-    val deleted = when (parts[4]) {
-        "0" -> false
-        "1" -> true
-        else -> return null
-    }
-    return PendingDeletionIntent(id, byteCount, sha256, deleted)
-}
-
-private fun decodePendingDeletionStorageType(version: String, value: String): RecordingStorageType? =
-    when (version) {
-        "v2" -> RecordingStorageType.fromLegacyName(value)
-        "v3", "v4" -> value.toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
-        else -> null
-    }
 
 private fun isEncodedPendingDeletionEntry(raw: String): Boolean =
     raw.startsWith(PENDING_DELETION_V1_PREFIX) ||
@@ -1744,11 +1696,9 @@ internal fun pendingDeletionSuppressedId(raw: String): String? {
 
 internal fun tornPendingDeletionFileSourceId(raw: String): String? {
     if (decodePendingDeletionIntent(raw) != null) return null
-    val parts = raw.split('|')
-    if (parts.size < 6) return null
-    val storageType = decodePendingDeletionStorageType(parts[0], parts[5])
-    if (storageType != RecordingStorageType.FILE) return null
-    val sourceId = decodePendingDeletionField(parts[1]) ?: return null
+    val fields = DeletionWire.scan(raw, torn = true) ?: return null
+    if (fields.storage(raw, 5) != RecordingStorageType.FILE) return null
+    val sourceId = decodePendingDeletionField(fields.field(raw, 1)) ?: return null
     val source = File(sourceId)
     return sourceId.takeIf { source.isAbsolute && source.parentFile != null }
 }

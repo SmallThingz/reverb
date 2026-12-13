@@ -99,12 +99,100 @@ fn reanchor(held: f32, anchor: f32, raw: f32) -> f32 {
     }
 }
 
+// Panel target in the high word; low bit is snap vs tween. The host keeps
+// the frame subscription, not a new animation per raw drag sample.
+fn panel(previous: i64, facts: i32, drag: f32, presented: f32) -> i64 {
+    const VISIBLE: i32 = 1;
+    const DRAGGING: i32 = 2;
+    const COMMITTED: i32 = 4;
+    const BACK_OWNER: i32 = 8;
+    const RUNNING: i32 = 16;
+    let visible = facts & VISIBLE != 0;
+    let dragging = facts & DRAGGING != 0;
+    let snap = dragging || (!visible && facts & COMMITTED != 0);
+    let target = if dragging {
+        drag
+    } else {
+        u8::from(visible) as f32
+    };
+    let running = facts & RUNNING != 0;
+    let was_snap = previous & 1 != 0;
+    let old = f32::from_bits((previous >> 32) as u32);
+    let command = if facts & BACK_OWNER != 0 || (running && old == target && was_snap == snap) {
+        0 // retain the current owner
+    } else if target == presented {
+        2 // retire an obsolete target, no frame needed
+    } else if running && was_snap && snap {
+        4 // coalesce into the outstanding snap
+    } else {
+        6 // replace
+    };
+    pack(target, command | i64::from(snap))
+}
+
+/// Predictive starts and ordinary Back can both interrupt an in-flight panel
+/// opening or cancellation. Only the live Android callback owns the channel.
+fn back(facts: i32) -> i64 {
+    let enabled = facts & 1 != 0;
+    let panel = facts & 2 != 0;
+    let animate = facts & 4 != 0;
+    let cancelling = facts & 8 != 0;
+    let active = facts & 16 != 0;
+    let moved = facts & 32 != 0;
+    let predictive_channel = facts & 64 != 0;
+    let committed = facts & 128 != 0;
+    // A start or press can be fresh (0), reverse the old settle (1),
+    // take a panel's exact pose (2), or finish the live channel (3).
+    let origin = if enabled && panel {
+        2
+    } else {
+        i64::from(cancelling)
+    };
+    let start = if origin == 1 && !animate { 0 } else { origin };
+    let press = if predictive_channel { 3 } else { origin };
+    let cancel = if cancelling {
+        1
+    } else if enabled && animate && active && moved {
+        2
+    } else {
+        0
+    };
+    let retire = enabled && !committed && (panel || animate);
+    start | (cancel << 2) | (press << 4) | (i64::from(retire) << 6)
+}
+
+/// Keep both reveal fractions in the same order throughout the gesture.
+/// Begin uses the visible poses; subsequent updates preserve physical pixels.
+fn reveal(poses: i64, routes: i32, delta: f32, height: f32) -> i64 {
+    let update = |route, held| {
+        let fraction = if routes & route == 0 {
+            0.0
+        } else if routes & 4 != 0 {
+            held
+        } else if height <= 0.0 {
+            0.0
+        } else if route == 1 {
+            (held * height + delta) / height
+        } else {
+            (held * height - delta) / height
+        };
+        fraction.clamp(0.0, 1.0)
+    };
+    pack(
+        update(1, f32::from_bits((poses >> 32) as u32)),
+        update(2, f32::from_bits(poses as u32)).to_bits() as i64,
+    )
+}
+
 pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
     match event {
         0 => down(a, b),
         1 => movement(state, flags, a, b),
         2 => pull(a, b, flags as f32),
         3 => reanchor(a, b, f32::from_bits(flags as u32)).to_bits() as i64,
+        4 => panel(state, flags, a, b),
+        5 => back(flags),
+        6 => reveal(state, flags, a, b),
         _ => 0,
     }
 }
@@ -112,6 +200,36 @@ pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_bursts_share_one_frame_until_cancelled_or_replaced() {
+        let pending = panel(0, 2, 0.25, 0.0);
+        assert_eq!(pending, pack(0.25, 7));
+        assert_eq!(panel(pending, 18, 0.5, 0.0), pack(0.5, 5));
+        assert_eq!(panel(pending, 18, 0.25, 0.0), pack(0.25, 1));
+        assert_eq!(panel(pending, 18, 0.0, 0.0), pack(0.0, 3));
+        assert_eq!(panel(pending, 17, 0.5, 0.0), pack(1.0, 6));
+        assert_eq!(panel(pending, 24, 0.5, 0.0), pack(0.0, 0));
+        assert_eq!(panel(0, 4, 0.0, 0.5), pack(0.0, 7));
+    }
+
+    #[test]
+    fn cancellation_never_settles_twice_or_clears_a_commit() {
+        assert_eq!(back(1 | 4 | 16 | 32), 8 | 64);
+        assert_eq!(back(1 | 4 | 16 | 32 | 8), 1 | 4 | 16 | 64);
+        assert_eq!(back(1 | 2 | 64 | 128), 2 | 48);
+        assert_eq!(back(2 | 4 | 16 | 32), 0);
+    }
+
+    #[test]
+    fn reveal_preserves_accepted_pose_and_reverses_for_library() {
+        let poses = pack(0.3, 0.8f32.to_bits() as i64);
+        let start = reveal(poses, 6, 0.0, 0.0);
+        assert_eq!(start, pack(0.0, 0.8f32.to_bits() as i64));
+        assert_eq!(reveal(start, 2, 30.0, 100.0), 0.5f32.to_bits() as i64);
+        assert_eq!(reveal(poses, 1, 20.0, 100.0), pack(0.5, 0));
+        assert_eq!(reveal(poses, 1, 20.0, 0.0), 0);
+    }
 
     #[test]
     fn replacement_keeps_post_slop_travel_but_consumed_release_never_commits() {

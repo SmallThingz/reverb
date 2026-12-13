@@ -32,6 +32,11 @@ fun main() {
     }
     for (delta in -200..600) println(LibraryRouter.drag(2, 0L, 80, 120f, delta.toFloat()))
     for (raw in 0..100) println(LibraryRouter.drag(3, 0L, (raw / 100f).toRawBits(), .25f, .4f))
+    for (mode in 0..1) for (flags in 0..31) for (pose in floatArrayOf(0f, .2f, .5f, 1f))
+        println(LibraryRouter.drag(4, (pose.toRawBits().toLong() shl 32) or mode.toLong(), flags, .5f, .2f))
+    for (flags in 0..255) println(LibraryRouter.drag(5, 0L, flags, 0f, 0f))
+    for (route in 0..7) for (delta in -50..50)
+        println(LibraryRouter.drag(6, 0x3e8000003f000000L, route, delta.toFloat(), 100f))
     for (facts in 0..1023) println(LibraryRouter.route(0x41430000, facts))
     for (facts in 0..2047) println(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
     for (event in 0..8) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))

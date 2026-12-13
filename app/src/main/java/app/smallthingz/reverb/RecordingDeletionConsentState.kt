@@ -1,12 +1,23 @@
 package app.smallthingz.reverb
 
+internal object ConsentWire {
+    init { System.loadLibrary("reverb_file_move") }
+    external fun advance(phase: Int, event: Int, matches: Boolean): Int
+}
+
 /** Process-only requests never restore destructive authority after process death. */
 internal class RecordingDeletionConsentState<T>(private val token: (T) -> String) {
-    private enum class Phase { PREPARING, CREATING, READY, AWAITING_RESULT, RETRYING }
     private val queued = linkedMapOf<String, T>()
     private var active: String? = null
-    private var phase: Phase? = null
+    private var phase = 0
     private var prompt: String? = null
+
+    private fun advance(event: Int, matches: Boolean): Boolean {
+        val next = ConsentWire.advance(phase, event, matches)
+        if (next < 0) return false
+        phase = next
+        return true
+    }
 
     @Synchronized fun offer(value: T) { queued.putIfAbsent(token(value), value) }
 
@@ -20,52 +31,45 @@ internal class RecordingDeletionConsentState<T>(private val token: (T) -> String
 
     @Synchronized fun claim(): T? {
         if (active != null) return null
-        return queued.values.firstOrNull()?.also { active = token(it); phase = Phase.PREPARING }
+        val slot = queued.values.firstOrNull() ?: return null
+        val key = token(slot)
+        if (!advance(0, active == null)) return null
+        active = key
+        return slot
     }
 
     /** Only the active batch may call this factory; queued API30 batches have no sender yet. */
     fun <R : Any> createRequest(batchToken: String, factory: () -> R): R? {
-        synchronized(this) {
-            if (active != batchToken || phase != Phase.PREPARING) return null
-            phase = Phase.CREATING
-        }
+        synchronized(this) { if (!advance(1, active == batchToken)) return null }
         return factory()
     }
 
     @Synchronized fun publishPrompt(batchToken: String, promptToken: String): Boolean {
-        if (active != batchToken || phase != Phase.CREATING) return false
+        if (!advance(2, active == batchToken)) return false
         prompt = promptToken
-        phase = Phase.READY
         return true
     }
 
-    @Synchronized fun claimPrompt(): String? {
-        if (phase != Phase.READY) return null
-        phase = Phase.AWAITING_RESULT
-        return prompt
-    }
+    @Synchronized fun claimPrompt(): String? = if (advance(3, prompt != null)) prompt else null
 
-    @Synchronized fun finish(expectedToken: String): T? {
-        if (phase != Phase.AWAITING_RESULT || prompt != expectedToken) return null
-        phase = Phase.RETRYING
-        return active?.let { queued[it] }
-    }
+    @Synchronized fun finish(expectedToken: String): T? =
+        if (advance(4, prompt == expectedToken)) active?.let { queued[it] } else null
 
     @Synchronized fun continueBatch(batchToken: String): Boolean {
-        if (active != batchToken || (phase != Phase.RETRYING && phase != Phase.CREATING)) return false
+        if (!advance(5, active == batchToken)) return false
         prompt = null
-        phase = Phase.PREPARING
         return true
     }
 
+    /** Keep playback held and later senders blocked until the journal and feedback settle. */
+    @Synchronized fun beginSettlement(batchToken: String): Boolean = advance(6, active == batchToken)
+
     @Synchronized fun complete(batchToken: String): T? {
-        if (active != batchToken) return null
+        if (!advance(7, active == batchToken)) return null
         active = null
         prompt = null
-        phase = null
         return queued.remove(batchToken)
     }
 
-    @Synchronized fun contains(expectedToken: String): Boolean =
-        phase == Phase.AWAITING_RESULT && prompt == expectedToken
+    @Synchronized fun contains(expectedToken: String): Boolean = advance(8, prompt == expectedToken)
 }

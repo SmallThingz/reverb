@@ -57,7 +57,7 @@ internal object ShuttlePcmNative {
         var inUse = false
             private set
 
-        inline fun render(action: (Long) -> FloatArray?): FloatArray? {
+        inline fun <T> render(action: (Long) -> T): T {
             check(!inUse) { "Nested shuttle scratch use" }
             inUse = true
             try {
@@ -77,19 +77,34 @@ internal object ShuttlePcmNative {
         }
     }
 
-    // Phase verification needs the exact unrounded FIR prefix, not a quantized signal.
+    // The numerical oracle reads the unrounded FIR prefix; production phase checks stay native.
     fun filter(
         input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
         reverse: Boolean, outputFrames: Int, sampleFrames: Int, sourceStep: Double,
-    ): FloatArray = checkNotNull(runFilter(input, firstSourceFrame, sourceFrames, channelCount, reverse,
-        outputFrames, sampleFrames, sourceStep, null))
+    ): FloatArray = checkNotNull(runFilter(input, firstSourceFrame, sourceFrames, channelCount,
+        outputFrames, sampleFrames, sourceStep) { handle ->
+        filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
+            outputFrames, sampleFrames, sourceStep, admissionCheckpoint, null)
+    })
+
+    fun coherent(
+        input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
+        reverse: Boolean, outputFrames: Int, overlap: Int, sourceStep: Double, tail: ByteArray,
+    ): Boolean = runFilter(input, firstSourceFrame, sourceFrames, channelCount,
+        outputFrames, overlap, sourceStep) { handle ->
+        coherentWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
+            outputFrames, overlap, sourceStep, admissionCheckpoint, tail)
+    }
 
     fun render(
         input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int, reverse: Boolean,
         outputFrames: Int, sourceStep: Double,
     ): ByteArray {
         val output = ByteArray(outputFrames * channelCount * 2)
-        runFilter(input, firstSourceFrame, sourceFrames, channelCount, reverse, outputFrames, outputFrames, sourceStep, output)
+        runFilter(input, firstSourceFrame, sourceFrames, channelCount, outputFrames, outputFrames, sourceStep) { handle ->
+            filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
+                outputFrames, outputFrames, sourceStep, admissionCheckpoint, output)
+        }
         // Packing is fused into each tile. Preserve the separate publication checks after
         // releasing scratch, including reentrant admission and the terminal cancellation gate.
         for (frame in 0 until outputFrames step 128) checkPcmConversionNotInterrupted()
@@ -97,10 +112,10 @@ internal object ShuttlePcmNative {
         return output
     }
 
-    private fun runFilter(
+    private inline fun <T> runFilter(
         input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
-        reverse: Boolean, outputFrames: Int, sampleFrames: Int, sourceStep: Double, output: ByteArray?,
-    ): FloatArray? {
+        outputFrames: Int, sampleFrames: Int, sourceStep: Double, operation: (Long) -> T,
+    ): T {
         require(channelCount in 1..2)
         require(firstSourceFrame >= 0 && sourceFrames > 0)
         require((firstSourceFrame.toLong() + sourceFrames) * channelCount * 2 <= input.size)
@@ -114,10 +129,7 @@ internal object ShuttlePcmNative {
         val run = workerScratch.get()?.takeUnless { it.inUse }
         val scratch = run ?: Scratch()
         val result = try {
-            scratch.render { handle ->
-                filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
-                    outputFrames, sampleFrames, sourceStep, admissionCheckpoint, output)
-            }
+            scratch.render(operation)
         } finally {
             if (run == null) scratch.close()
         }
@@ -128,6 +140,11 @@ internal object ShuttlePcmNative {
     private external fun createScratchNative(kernelTable: FloatArray, checkpoint: Runnable): Long
 
     private external fun releaseScratchNative(handle: Long)
+
+    private external fun coherentWithScratchNative(
+        handle: Long, input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
+        reverse: Boolean, outputFrames: Int, overlap: Int, sourceStep: Double, checkpoint: Runnable, tail: ByteArray,
+    ): Boolean
 
     private external fun filterWithScratchNative(
         handle: Long,

@@ -108,6 +108,24 @@ class PersistentAudioChunkStoreCacheLifetimeTest {
         previous.close()
     }
 
+    @Test
+    fun pressureDropsDerivedHeadersWithoutRevokingExistingRangeOrFutureRecovery() = withFixture { f ->
+        f.seed()
+        val before = f.open()
+        val first = requireNotNull(cached(f.chunk(0)))
+        val second = requireNotNull(cached(f.chunk(1)))
+        PersistentAudioChunkStore.trimChunkHeaderCache()
+        assertNull(cached(f.chunk(0)))
+        assertNull(cached(f.chunk(1)))
+        assertArrayEquals(f.parts[0] + f.parts[1], readPcm(before))
+        before.close()
+
+        val after = f.open()
+        assertNotSame(first, requireNotNull(cached(f.chunk(0))))
+        assertNotSame(second, requireNotNull(cached(f.chunk(1))))
+        assertArrayEquals(f.parts[0] + f.parts[1], readPcm(after))
+    }
+
     private class Fixture(val root: File) {
         val stores = mutableListOf<PersistentAudioChunkStore>()
         val leases = mutableListOf<PersistentAudioChunkStore.RangeLease>()

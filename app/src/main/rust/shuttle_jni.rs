@@ -75,6 +75,33 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_filterWit
     env: Env, _this: Object, handle: i64, input: Object, start: i32, frames: i32, channels: i32,
     reverse: u8, outputs: i32, count: i32, step: f64, checkpoint: Object, output: Object,
 ) -> Object {
+    filter(env, handle, input, start, frames, channels, reverse, outputs, count, step, checkpoint, output, None)
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_coherentWithScratchNative(
+    env: Env, _this: Object, handle: i64, input: Object, start: i32, frames: i32, channels: i32,
+    reverse: u8, outputs: i32, count: i32, step: f64, checkpoint: Object, tail: Object,
+) -> u8 {
+    let mut accepted = false;
+    filter(env, handle, input, start, frames, channels, reverse, outputs, count, step,
+        checkpoint, null_mut(), Some((tail, &mut accepted)));
+    accepted as u8
+}
+
+unsafe fn filter(
+    env: Env, handle: i64, input: Object, start: i32, frames: i32, channels: i32,
+    reverse: u8, outputs: i32, count: i32, step: f64, checkpoint: Object, output: Object,
+    verification: Option<(Object, &mut bool)>,
+) -> Object {
+    if let Some((tail, _)) = &verification {
+        if tail.is_null() || !(1..=2).contains(&channels) || !(16..=BLOCK).contains(&count)
+            || count > outputs / 3 || ((**env).get_array_length)(env, *tail) < count * channels * 2
+        {
+            throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle phase overlap");
+            return null_mut();
+        }
+    }
     if handle == 0 || input.is_null() || checkpoint.is_null() || !(1..=2).contains(&channels)
         || start < 0 || !(1..=MAX_FRAMES).contains(&frames) || !(1..=frames).contains(&outputs)
         || !(1..=outputs).contains(&count)
@@ -113,7 +140,7 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_filterWit
         if first % TILE == 0 && cancelled() { return null_mut(); }
         let end = (first + TILE - first % TILE).min(block + BLOCK).min(count);
         let offset = ((first - block) * channels) as usize;
-        let packed = if output.is_null() { null_mut() } else { out.cast::<[u8; 2]>().add(offset) };
+        let packed = if output.is_null() && verification.is_none() { null_mut() } else { out.cast::<[u8; 2]>().add(offset) };
         super::shuttle_tile(pcm, &(*scratch).table, out.add(offset), frames, channels,
             reverse.into(), outputs, step, radius, first, end, packed);
         first = end;
@@ -121,6 +148,19 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_filterWit
         if end < count && end - block < BLOCK { continue; }
 
         let samples = (end - block) * channels;
+        if let Some((tail, accepted)) = verification {
+            // The overlap fits one block. Filtering is complete, so reuse the input
+            // scratch for the tail. Neither Java array is pinned during callbacks.
+            let prior = (&raw mut (*scratch).pcm).cast::<[u8; 2]>();
+            ((**env).get_byte_region)(env, tail, 0, samples * 2, prior.cast());
+            if ((**env).exception_check)(env) != 0 { return null_mut(); }
+            *accepted = crate::phase::coherent_prefix(
+                core::slice::from_raw_parts(prior, samples as usize),
+                core::slice::from_raw_parts(out.cast::<[u8; 2]>(), samples as usize),
+                channels as usize, || !cancelled(),
+            );
+            return null_mut();
+        }
         if output.is_null() {
             if result.is_null() {
                 result = ((**env).new_float_array)(env, count * channels);

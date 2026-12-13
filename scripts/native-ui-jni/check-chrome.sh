@@ -61,6 +61,14 @@ for (let raw = 0; raw <= 100; raw++) {
     rawBits.setFloat32(0, raw / 100);
     console.log(exports.drag(3, 0n, rawBits.getInt32(0), 0.25, 0.4).toString());
 }
+for (let mode = 0n; mode <= 1n; mode++) for (let flags = 0; flags < 32; flags++)
+    for (const pose of [0, .2, .5, 1]) {
+        rawBits.setFloat32(0, pose);
+        console.log(exports.drag(4, BigInt(rawBits.getInt32(0)) << 32n | mode, flags, .5, .2).toString());
+    }
+for (let flags = 0; flags < 256; flags++) console.log(exports.drag(5, 0n, flags, 0, 0).toString());
+for (let route = 0; route < 8; route++) for (let delta = -50; delta <= 50; delta++)
+    console.log(exports.drag(6, 0x3e8000003f000000n, route, delta, 100).toString());
 for (let facts = 0; facts < 1024; facts++) console.log(exports.activity(facts));
 for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
 for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target++)

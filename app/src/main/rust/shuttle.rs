@@ -36,7 +36,8 @@ unsafe fn shuttle_tile(
                 pcm.add(((frames-1+k)*channels) as usize), channels as usize);
         }
     }
-    let cutoff = 0.9 / step;
+    // Scaling by a power of two is exact throughout this bounded FIR domain.
+    let table_scale = (0.9 / step) * 1024.0;
     let mut weights = [0.0; 429];
     let mut previous = f64::NAN;
     let mut norm = 1.0;
@@ -56,9 +57,9 @@ unsafe fn shuttle_tile(
         if phase != previous {
             norm = 0.0;
             for (k, weight) in taps.iter_mut().enumerate() {
-                let x = ((k as i32 - radius) as f64 - phase).abs() * cutoff * 1024.0;
-                *weight = if x >= 32768.0 { 0.0 } else {
-                    let i = x as u32 as usize;
+                let x = ((k as i32 - radius) as f64 - phase).abs() * table_scale;
+                let i = x as u32 as usize;
+                *weight = if i >= 32768 { 0.0 } else {
                     // Subtract at f32 precision to match PcmRateConverter.
                     table[i] as f64 + (table[i+1] - table[i]) as f64 * (x - i as f64)
                 };
@@ -67,10 +68,18 @@ unsafe fn shuttle_tile(
             previous = phase;
         }
         let mut sum = [0.0, 0.0];
-        for (k, &weight) in taps.iter().enumerate() {
-            let sample = src.offset(((k as i32 - radius) * stride) as isize);
-            sum[0] += i16::from_le(*sample) as f64 * weight;
-            if channels == 2 { sum[1] += i16::from_le(*sample.add(1)) as f64 * weight; }
+        let mut sample = src.offset((-radius * stride) as isize);
+        if channels == 2 {
+            for &weight in taps.iter() {
+                sum[0] += i16::from_le(*sample) as f64 * weight;
+                sum[1] += i16::from_le(*sample.add(1)) as f64 * weight;
+                sample = sample.wrapping_offset(stride as isize);
+            }
+        } else {
+            for &weight in taps.iter() {
+                sum[0] += i16::from_le(*sample) as f64 * weight;
+                sample = sample.wrapping_offset(stride as isize);
+            }
         }
         dst.write((sum[0] / norm) as f32);
         if channels == 2 { dst.add(1).write((sum[1] / norm) as f32); }
@@ -96,6 +105,8 @@ mod pcm;
 mod pcm_jni;
 mod phase;
 mod playback;
+mod consent;
+mod deletion_wire;
 mod retention_scheduler;
 mod capture_policy;
 mod capture_ring_jni;

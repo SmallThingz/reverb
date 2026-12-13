@@ -68,11 +68,13 @@ class ReverbApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         DurablePcmPins.trimSourcePathCache()
+        PersistentAudioChunkStore.trimChunkHeaderCache()
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
         DurablePcmPins.trimSourcePathCache()
+        PersistentAudioChunkStore.trimChunkHeaderCache()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

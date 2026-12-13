@@ -9,7 +9,7 @@ import smallthingz.ui.animation.predictiveBackCommitDurationMillis
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.OnBackPressedDispatcher
-import smallthingz.ui.animation.core.Animatable
+import smallthingz.ui.animation.core.animate
 import smallthingz.ui.animation.core.FastOutSlowInEasing
 import smallthingz.ui.animation.core.tween
 import smallthingz.ui.runtime.MonotonicFrameClock
@@ -43,7 +43,7 @@ internal class NativeLibraryPredictiveBack(
     private val frame: (active: Boolean, progress: Float, direction: Float) -> Unit,
 ) : AutoCloseable {
     private val scope = CoroutineScope(parentScope.coroutineContext + frames + Job(parentScope.coroutineContext[Job]))
-    private val progress = Animatable(0f)
+    private var progress = 0f
     private var edge = BackEventCompat.EDGE_NONE
     private var gestureActive = false
     private var committed = false
@@ -71,12 +71,24 @@ internal class NativeLibraryPredictiveBack(
         publish()
     }
 
+    /** Snapshot only at ownership boundaries. Android retains channels, jobs and the panel lease. */
+    private fun plan(enabled: Boolean): Int = LibraryRouter.drag(5, 0L,
+        (if (enabled) 1 else 0) or (if (takeCurrentBackProgress != null) 2 else 0) or
+        (if (animateCancellation) 4 else 0) or (if (cancelling) 8 else 0) or
+        (if (gestureActive) 16 else 0) or (if (progress > 0f) 32 else 0) or
+        (if (activeChannel != null && predictive) 64 else 0) or (if (committed) 128 else 0), 0f, 0f).toInt()
+
+    private fun origin(mode: Int) = when (mode) {
+        1 -> progress
+        2 -> checkNotNull(takeCurrentBackProgress).invoke().coerceIn(0f, 1f)
+        else -> 0f
+    }
+
     private val callback = object : OnBackPressedCallback(false) {
         override fun handleOnBackStarted(backEvent: BackEventCompat) {
-            val restartingCancellation = animateCancellation && cancelling
-            val panelProgress = if (isEnabled) takeCurrentBackProgress?.invoke()?.coerceIn(0f, 1f) else null
-            val heldProgress = panelProgress ?: if (restartingCancellation) progress.value else 0f
-            val anchored = restartingCancellation || panelProgress != null
+            val mode = plan(isEnabled) and 3
+            val heldProgress = origin(mode)
+            val anchored = mode != 0
             val rawAnchor = if (anchored) backEvent.progress.coerceIn(0f, 1f) else null
             retireGesture()
             if (isEnabled) {
@@ -87,15 +99,14 @@ internal class NativeLibraryPredictiveBack(
         }
         override fun handleOnBackProgressed(backEvent: BackEventCompat) { activeChannel?.trySend(backEvent) }
         override fun handleOnBackCancelled() {
-            if (cancelling) return
-            if (animateCancellation && gestureActive && progress.value > 0f && isEnabled)
-                settleCancelledGesture()
-            else cancelGesture()
+            when (plan(isEnabled) and 12) {
+                4 -> return
+                8 -> settleCancelledGesture()
+                else -> cancelGesture()
+            }
         }
         override fun handleOnBackPressed() {
-            val panelProgress = if (isEnabled && (activeChannel == null || !predictive))
-                takeCurrentBackProgress?.invoke()?.coerceIn(0f, 1f) else null
-            val resumedProgress = panelProgress ?: if (cancelling) progress.value else 0f
+            val resumedProgress = origin((plan(isEnabled) ushr 4) and 3)
             if (activeChannel != null && !predictive) retireGesture()
             predictive = false
             // Initial publication can synchronously replace this gesture. Close only its channel.
@@ -108,8 +119,7 @@ internal class NativeLibraryPredictiveBack(
     fun bind(enabled: Boolean, onBack: () -> Unit) {
         if (closed) return
         this.onBack = onBack
-        val retireDisabledGesture = !enabled && callback.isEnabled &&
-            (takeCurrentBackProgress != null || animateCancellation) && !committed
+        val retireDisabledGesture = !enabled && callback.isEnabled && plan(true) and 64 != 0
         if (!enabled && callback.isEnabled && activeJob?.isActive == false) cancelGesture()
         callback.isEnabled = enabled
         if (retireDisabledGesture) cancelGesture()
@@ -119,17 +129,17 @@ internal class NativeLibraryPredictiveBack(
         enabledEffect = scope.launch {
             if (enabled) {
                 committed = false
-                if (!gestureActive) progress.snapTo(0f)
+                if (!gestureActive) progress = 0f
             } else if (!committed) {
                 gestureActive = false
                 edge = BackEventCompat.EDGE_NONE
-                progress.snapTo(0f)
+                progress = 0f
             }
             publish()
         }
     }
     private fun publish() {
-        if (!closed) frame(gestureActive, progress.value, predictiveBackHorizontalDirection(edge))
+        if (!closed) frame(gestureActive, progress, predictiveBackHorizontalDirection(edge))
     }
 
     private fun launchGesture(initialProgress: Float = 0f, rawAnchor: Float? = null): Channel<BackEventCompat> {
@@ -143,28 +153,28 @@ internal class NativeLibraryPredictiveBack(
             try {
                 if (!callback.isEnabled) return@launch
                 committed = false
-                progress.snapTo(initialProgress)
+                progress = initialProgress
                 gestureActive = true
                 publish()
                 currentCoroutineContext().ensureActive()
                 channel.consumeAsFlow().collect { event ->
                     edge = event.swipeEdge
                     val rawProgress = event.progress.coerceIn(0f, 1f)
-                    progress.snapTo(if (rawAnchor == null) rawProgress
-                        else restartedGestureProgress(initialProgress, rawAnchor, rawProgress))
+                    progress = if (rawAnchor == null) rawProgress
+                        else restartedGestureProgress(initialProgress, rawAnchor, rawProgress)
                     publish()
                     currentCoroutineContext().ensureActive()
                 }
-                val duration = predictiveBackCommitDurationMillis(progress.value)
-                if (duration == 0) { progress.snapTo(1f); publish() }
-                else progress.animateTo(1f, tween(duration, easing = FastOutSlowInEasing)) { publish() }
+                val duration = predictiveBackCommitDurationMillis(progress)
+                if (duration == 0) { progress = 1f; publish() }
+                else settle(owner, 1f, duration)
                 currentCoroutineContext().ensureActive()
                 completed = true
                 committed = true
                 onBack()
             } catch (cancelled: CancellationException) {
                 if (!currentCoroutineContext().isActive) throw cancelled
-                progress.animateTo(0f, tween(160, easing = FastOutSlowInEasing)) { publish() }
+                settle(owner, 0f, 160)
             } finally {
                 finishGesture(owner, completed)
             }
@@ -174,22 +184,21 @@ internal class NativeLibraryPredictiveBack(
         job.start()
         return channel
     }
+    private suspend fun settle(owner: Job?, target: Float, duration: Int) {
+        animate(progress, target, animationSpec = tween(duration, easing = FastOutSlowInEasing)) { value, _ ->
+            if (activeJob === owner) {
+                progress = value
+                publish()
+            }
+        }
+    }
     private fun settleCancelledGesture() {
-        val retiredJob = activeJob
-        val retiredChannel = activeChannel
-        // Revoke before cancellation: the old finally block cannot clear the replacement owner.
-        activeJob = null
-        activeChannel = null
-        activeJobStarted = false
-        predictive = false
-        cancelling = true
-        retiredJob?.cancel()
-        retiredChannel?.cancel(CancellationException("onBack cancelled"))
+        retireGesture(settling = true)
         val settle = scope.launch(start = CoroutineStart.LAZY) {
             val owner = currentCoroutineContext()[Job]
             if (activeJob === owner) activeJobStarted = true
             try {
-                progress.animateTo(0f, tween(160, easing = FastOutSlowInEasing)) { publish() }
+                settle(owner, 0f, 160)
             } finally {
                 finishGesture(owner, completed = false)
             }
@@ -227,8 +236,9 @@ internal class NativeLibraryPredictiveBack(
             publish()
         }
     }
-    private fun retireGesture() {
-        cancelling = false
+    // Revoke before cancellation so the old finally block cannot clear a replacement.
+    private fun retireGesture(settling: Boolean = false) {
+        cancelling = settling
         val job = activeJob
         val channel = activeChannel
         activeJob = null
@@ -236,7 +246,7 @@ internal class NativeLibraryPredictiveBack(
         activeChannel = null
         predictive = false
         job?.cancel()
-        channel?.cancel()
+        channel?.cancel(if (settling) CancellationException("onBack cancelled") else null)
     }
     override fun close() {
         if (closed) return

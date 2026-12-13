@@ -174,3 +174,67 @@ pub(super) unsafe fn reverb_phase_candidate(
         best
     }
 }
+
+#[derive(Clone, Copy)]
+struct Correlation {
+    sum: [i64; 2],
+    power: [i64; 2],
+    cross: i64,
+    min: [i16; 2],
+    max: [i16; 2],
+}
+
+impl Correlation {
+    const EMPTY: Self = Self {
+        sum: [0; 2], power: [0; 2], cross: 0,
+        min: [i16::MAX; 2], max: [i16::MIN; 2],
+    };
+
+    // An overlap is at most 2304 frames. All PCM16 products and sums remain
+    // exactly representable on conversion to f64, including signed minima.
+    fn push(&mut self, a: i16, b: i16) {
+        for (i, x) in [a, b].into_iter().enumerate() {
+            self.min[i] = self.min[i].min(x);
+            self.max[i] = self.max[i].max(x);
+            self.sum[i] += i64::from(x);
+            self.power[i] += i64::from(x) * i64::from(x);
+        }
+        self.cross += i64::from(a) * i64::from(b);
+    }
+
+    fn coherent(&self, n: f64) -> bool {
+        let sum = self.sum.map(|v| v as f64);
+        let mean = sum.map(|v| v / n);
+        let variance = [0, 1].map(|i| (self.power[i] as f64 - sum[i] * mean[i]).max(0.0));
+        let floor = n * 32.0 * 32.0;
+        if variance[0] < floor || variance[1] < floor {
+            return variance[0] < floor && variance[1] < floor;
+        }
+        for i in 0..2 {
+            let peak = (self.min[i] as f64 - mean[i]).abs().max((self.max[i] as f64 - mean[i]).abs());
+            if peak * peak * n > 9.0 * variance[i] { return false; }
+        }
+        let covariance = self.cross as f64 - sum[0] * mean[1];
+        covariance / unsafe { sqrt(variance[0] * variance[1]) } >= 0.98
+    }
+}
+
+/// Final attack and correlation gate on the same rounded PCM as the renderer.
+/// Every channel must agree; one quiet channel cannot mask a transient in another.
+pub(super) fn coherent_prefix(
+    tail: &[[u8; 2]], candidate: &[[u8; 2]], channels: usize, mut admit: impl FnMut() -> bool,
+) -> bool {
+    if !(1..=2).contains(&channels) || tail.len() != candidate.len()
+        || tail.len() % channels != 0 || !(16..=2304).contains(&(tail.len() / channels))
+    { return false; }
+    let mut lanes = [Correlation::EMPTY; 2];
+    for (a, b) in tail.chunks(128 * channels).zip(candidate.chunks(128 * channels)) {
+        if !admit() { return false; }
+        for (left, right) in a.chunks_exact(channels).zip(b.chunks_exact(channels)) {
+            for i in 0..channels {
+                lanes[i].push(i16::from_le_bytes(left[i]), i16::from_le_bytes(right[i]));
+            }
+        }
+    }
+    lanes[..channels].iter().all(|lane| lane.coherent((tail.len() / channels) as f64))
+}

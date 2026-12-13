@@ -24,3 +24,15 @@ internal class PredictiveBackGestureCallbacks(
     val onBack: () -> Unit,
     val onFinished: () -> Unit,
 )
+
+internal fun predictiveBackPanelOpenProgress(
+    settledProgress: Float,
+    gestureActive: Boolean,
+    gestureProgress: Float,
+    commitCompleted: Boolean,
+    surfaceVisible: Boolean,
+): Float = when {
+    gestureActive -> predictiveBackOpenProgress(gestureProgress)
+    commitCompleted && !surfaceVisible -> 0f
+    else -> settledProgress.coerceIn(0f, 1f)
+}

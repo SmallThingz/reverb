@@ -29,6 +29,27 @@ import kotlin.coroutines.CoroutineContext
 
 @RunWith(Parameterized::class)
 class NativeMainPanelMotionTest(private val queued: Boolean) {
+    @Test fun dragBurstCoalescesUntilTheFrameAndCancelsWithoutAStaleSnap() {
+        for (settings in listOf(false, true)) Fixture(queued, settings).use { f ->
+            f.drag(0f, down = true)
+            repeat(100) { f.drag(6f + it) }
+            assertEquals(1, f.requests)
+            assertEquals(1, f.pendingFrames)
+            assertEquals(0f, f.panel.panelProgress, 0f)
+            f.at(0)
+            assertEquals(f.dragProgress, f.panel.panelProgress, 0f)
+            assertEquals(0, f.pendingFrames)
+            f.drag(250f)
+            val held = f.panel.panelProgress
+            f.cancelDrag()
+            f.at(10)
+            assertEquals(held, f.panel.panelProgress, 0f)
+            f.at(230)
+            assertEquals(0f, f.panel.panelProgress, 0f)
+            assertEquals(0, f.pendingFrames)
+        }
+    }
+
     @Test fun homeRevealTakesOverOrdinaryCloseAtSlopWithPhysicalDeltaAndRelease() {
         for (settings in listOf(false, true)) Fixture(queued, settings).use { f ->
             f.openRoute(); f.at(0); f.at(220)
@@ -309,6 +330,7 @@ class NativeMainPanelMotionTest(private val queued: Boolean) {
         }
         val visible get() = if (settings) navigation.showSettings else navigation.showLibrary
         val pendingFrames get() = clock.pendingCount
+        val requests get() = clock.requests
         val homeGesturesEnabled get() = navigation.homeGesturesEnabled
         val dragProgress get() = if (settings) navigation.settingsDragProgress else navigation.libraryDragProgress
         var handoffProgress = Float.NaN
@@ -365,10 +387,13 @@ class NativeMainPanelMotionTest(private val queued: Boolean) {
     private class TestFrameClock : MonotonicFrameClock {
         private val pending = mutableListOf<(Long) -> Unit>()
         val pendingCount get() = pending.size
+        var requests = 0
+            private set
         override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = suspendCancellableCoroutine { continuation ->
             val request: (Long) -> Unit = { time ->
                 if (continuation.isActive) continuation.resumeWith(runCatching { onFrame(time) })
             }
+            requests++
             pending.add(request)
             continuation.invokeOnCancellation { pending.remove(request) }
         }

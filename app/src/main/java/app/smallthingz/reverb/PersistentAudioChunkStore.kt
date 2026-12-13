@@ -3811,7 +3811,7 @@ internal class PersistentAudioChunkStore internal constructor(
     /** A failed mutation may lose a cache hit, never storage or retirement authority. */
     private fun invalidateChunkHeaderCache(file: File) {
         val key = file.absolutePath
-        synchronized(chunkHeaderCache) { chunkHeaderCache.remove(key) }
+        synchronized(chunkHeaderCacheLock) { chunkHeaderCache.remove(key) }
     }
 
     // Destructive verification deliberately bypasses the startup cache.
@@ -3827,12 +3827,13 @@ internal class PersistentAudioChunkStore internal constructor(
             try {
                 val before = observedStat ?: Os.lstat(file.path)
                 if (!OsConstants.S_ISREG(before.st_mode) || before.st_size < CHUNK_HEADER_BYTES) return null
+                val key = if (allowCached) file.absolutePath else null
+                val cacheEpoch = if (key != null) synchronized(chunkHeaderCacheLock) {
+                    val cached = chunkHeaderCache[key]
+                    if (cached?.stamp?.matches(before) == true) return cached.snapshot
+                    chunkHeaderCacheEpoch
+                } else 0L
                 val stamp = ChunkHeaderStamp(before)
-                val key = file.absolutePath
-                if (allowCached) {
-                    val cached = synchronized(chunkHeaderCache) { chunkHeaderCache[key] }
-                    if (cached?.stamp == stamp) return cached.snapshot
-                }
                 val bytes = ByteArray(CHUNK_HEADER_BYTES)
                 val descriptor = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
                 val snapshot = withOwnedResource(descriptor, release = { Os.close(it) }) { opened ->
@@ -3847,12 +3848,14 @@ internal class PersistentAudioChunkStore internal constructor(
                     ) throw IOException("Chunk changed during header read")
                     parseChunkHeader(bytes)?.let { ChunkHeaderSnapshot(it, stamp.size) }
                 }
-                if (allowCached && snapshot?.header?.state == ChunkState.FINALIZED) {
-                    synchronized(chunkHeaderCache) {
-                        chunkHeaderCache[key] = CachedChunkHeader(stamp, snapshot)
-                        if (chunkHeaderCache.size > MAX_CACHED_CHUNK_HEADERS) {
-                            val oldest = chunkHeaderCache.entries.iterator()
-                            oldest.next(); oldest.remove()
+                if (key != null && snapshot?.header?.state == ChunkState.FINALIZED) {
+                    synchronized(chunkHeaderCacheLock) {
+                        if (chunkHeaderCacheEpoch == cacheEpoch) {
+                            chunkHeaderCache[key] = CachedChunkHeader(stamp, snapshot)
+                            if (chunkHeaderCache.size > MAX_CACHED_CHUNK_HEADERS) {
+                                val oldest = chunkHeaderCache.entries.iterator()
+                                oldest.next(); oldest.remove()
+                            }
                         }
                     }
                 }
@@ -4117,7 +4120,20 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val WINDOW_AFTER = -2L
         private const val RECOVERY_RETIREMENT_BATCH = 64
         private const val MAX_CACHED_CHUNK_HEADERS = 32_768
-        private val chunkHeaderCache = LinkedHashMap<String, CachedChunkHeader>(256, 0.75f, true)
+        private val chunkHeaderCacheLock = Any()
+        private var chunkHeaderCacheEpoch = 0L
+        private var chunkHeaderCache = emptyChunkHeaderCache()
+
+        private fun emptyChunkHeaderCache() = LinkedHashMap<String, CachedChunkHeader>(256, 0.75f, true)
+
+        // Derived startup cache only. Actual chunk owners, retained ranges and
+        // retirement proofs do not depend on this map. Drop the table in one
+        // step, including its path and header backing objects; a read that was
+        // already in flight cannot repopulate the retired generation.
+        internal fun trimChunkHeaderCache() = synchronized(chunkHeaderCacheLock) {
+            chunkHeaderCacheEpoch++
+            if (chunkHeaderCache.isNotEmpty()) chunkHeaderCache = emptyChunkHeaderCache()
+        }
         private const val CHUNK_HEADER_BYTES = 128
         private const val CHUNK_CONTINUES_PREVIOUS = 1
         private const val CHUNK_SLOT_BYTES = 40

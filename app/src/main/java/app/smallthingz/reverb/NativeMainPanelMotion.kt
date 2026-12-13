@@ -1,8 +1,7 @@
 package app.smallthingz.reverb
 
 import androidx.activity.OnBackPressedDispatcher
-import smallthingz.ui.animation.core.Animatable
-import smallthingz.ui.animation.core.snap
+import smallthingz.ui.animation.core.animate
 import smallthingz.ui.animation.core.tween
 import smallthingz.ui.runtime.MonotonicFrameClock
 import androidx.lifecycle.LifecycleOwner
@@ -15,7 +14,7 @@ import kotlinx.coroutines.launch
 
 /**
  * One presented pose shared by ordinary navigation and the existing predictive Back owner.
- * Ownership changes rebase the retained Animatable; retired jobs cannot publish stale frames.
+ * Rust owns retargeting; the Android frame clock publishes only the latest admitted pose.
  * The actual window supplies the gated frame clock and duration scale for both owners.
  */
 internal class NativeMainPanelMotion(
@@ -28,14 +27,12 @@ internal class NativeMainPanelMotion(
 ) : AutoCloseable {
     private val scope = CoroutineScope(parentScope.coroutineContext + Job(parentScope.coroutineContext[Job]))
     private val frames = requireNotNull(scope.coroutineContext[MonotonicFrameClock])
-    private val animated = Animatable(if (initiallyVisible) 1f else 0f)
-    private var presentedProgress = animated.value
-    private var targetProgress = animated.value
-    private var targetSnaps = false
+    private var presentedProgress = if (initiallyVisible) 1f else 0f
+    private var targetFacts = if (initiallyVisible) 1 else 0
+    private var dragPose = 0f
     private var animation: Job? = null
     private var animationGeneration = 0L
-    private var animationTarget = animated.value
-    private var animationSnaps = false
+    private var animationTarget = 0L
     private var gestureActive = false
     private var closed = false
     private val back = NativeLibraryPredictiveBack(dispatcher, lifecycleOwner, scope, frames) { active, progress, _ ->
@@ -65,21 +62,31 @@ internal class NativeMainPanelMotion(
     }
 
     private fun animatePanel() {
-        if (closed || gestureActive || back.ownsProgress) return
-        if (animation?.isActive == true && animationTarget == targetProgress && animationSnaps == targetSnaps) return
+        if (closed) return
+        val facts = targetFacts or (if (gestureActive || back.ownsProgress) 8 else 0) or
+            (if (animation?.isActive == true) 16 else 0)
+        val plan = LibraryRouter.drag(4, animationTarget, facts, dragPose, presentedProgress)
+        when (plan.toInt() and 6) {
+            0 -> return
+            2 -> return retireAnimation()
+            4 -> { animationTarget = plan; return }
+        }
         retireAnimation()
-        if (presentedProgress == targetProgress) return
         val generation = animationGeneration
         val start = presentedProgress
-        val target = targetProgress
-        val snaps = targetSnaps
-        animationTarget = target
-        animationSnaps = snaps
+        animationTarget = plan
         val next = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                animated.snapTo(start)
-                if (closed || gestureActive || generation != animationGeneration) return@launch
-                animated.animateTo(target, if (snaps) snap() else tween(220)) {
+                if (plan and 1L != 0L) {
+                    frames.withFrameNanos {
+                        if (!closed && !gestureActive && generation == animationGeneration) {
+                            // Release before publication: a reentrant update must book a new frame.
+                            animation = null
+                            presentedProgress = Float.fromBits((animationTarget ushr 32).toInt())
+                            changed()
+                        }
+                    }
+                } else animate(start, Float.fromBits((plan ushr 32).toInt()), animationSpec = tween(220)) { value, _ ->
                     if (!closed && !gestureActive && generation == animationGeneration) {
                         presentedProgress = value
                         changed()
@@ -96,8 +103,8 @@ internal class NativeMainPanelMotion(
     /** Called after the actual retained navigation fields change, like the released SideEffect. */
     fun bind(visible: Boolean, dragging: Boolean, dragProgress: Float, backEnabled: Boolean, onBack: () -> Unit) {
         if (closed) return
-        targetProgress = if (dragging) dragProgress else if (visible) 1f else 0f
-        targetSnaps = dragging || (back.commitCompleted && !visible)
+        targetFacts = (if (visible) 1 else 0) or (if (dragging) 2 else 0) or (if (back.commitCompleted) 4 else 0)
+        dragPose = dragProgress
         back.bind(backEnabled, onBack)
         animatePanel()
     }

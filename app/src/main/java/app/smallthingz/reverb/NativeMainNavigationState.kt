@@ -106,10 +106,10 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
         has(DRAG_LIBRARY) -> NativeMainPanel.LIBRARY
         else -> null
     }
-    var settingsDragProgress = 0f
-        private set
-    var libraryDragProgress = 0f
-        private set
+    private var poses = 0L
+    val settingsDragProgress get() = Float.fromBits((poses ushr 32).toInt())
+    val libraryDragProgress get() = Float.fromBits(poses.toInt())
+    private val revealRoute get() = (state.toInt() and (DRAG_SETTINGS or DRAG_LIBRARY)) ushr 8
 
     val incidentsOverlayVisible get() = has(OVERLAY)
     val settingsBackEnabled get() = has(SETTINGS_ACTIVE)
@@ -138,19 +138,14 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     fun beginVerticalReveal(startY: Float, height: Float,
         currentSettingsProgress: Float = 0f, currentLibraryProgress: Float = 0f): NativeMainPanel? {
         send(START, a = startY, b = height)
-        settingsDragProgress = if (has(DRAG_SETTINGS)) currentSettingsProgress.coerceIn(0f, 1f) else 0f
-        libraryDragProgress = if (has(DRAG_LIBRARY)) currentLibraryProgress.coerceIn(0f, 1f) else 0f
+        val held = (currentSettingsProgress.toRawBits().toLong() shl 32) or
+            (currentLibraryProgress.toRawBits().toLong() and 0xffffffffL)
+        poses = LibraryRouter.drag(6, held, revealRoute or 4, 0f, 0f)
         return dragTarget
     }
 
     fun verticalRevealDelta(amount: Float, height: Float) {
-        when (dragTarget) {
-            NativeMainPanel.SETTINGS -> settingsDragProgress =
-                panelRevealProgress(settingsDragProgress * height + amount, height)
-            NativeMainPanel.LIBRARY -> libraryDragProgress =
-                panelRevealProgress(libraryDragProgress * height - amount, height)
-            null -> Unit
-        }
+        if (revealRoute != 0) poses = LibraryRouter.drag(6, poses, revealRoute, amount, height)
     }
 
     fun endVerticalReveal() = send(END, a = settingsDragProgress, b = libraryDragProgress)

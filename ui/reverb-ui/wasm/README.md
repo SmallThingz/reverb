@@ -104,6 +104,16 @@ flags and the held distance and delta in a/b; high/low words give raw float
 bits for total distance and visible offset. Event 3 re-anchors predictive
 Back with the raw float bits of progress in flags and held/anchor in a/b.
 
+Event 4 retargets a panel given its last accepted goal, visible/dragging/
+committed/Back-owned/running flags and drag/presented fractions in a/b.
+The high word gives the target; low bit selects snap. Bits 1–2 request
+retain, retire, coalesce or replace. Event 5 takes enabled, panel, animated
+cancel, cancelling, active, nonzero, predictive channel and committed flags.
+Bit pairs 0–1 and 4–5 choose start and press origins (fresh, held, panel,
+finish channel). Bits 2–3 cancel, ignore or settle. Bit 6 retires on disable.
+Event 6 holds Settings/Library fractions in the high/low words. Flags 0–2
+select Settings, Library or initial pose sampling; a/b give delta and height.
+
 `activity(facts)` uses bits 0–9: onboarding, loaded page, denied, restart
 invitation, mounted main, mounted pager, shown pager, attached, unchanged
 environment and mounted feedback. Low bits 0–1 return Main, loading,

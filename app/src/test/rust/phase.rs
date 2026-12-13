@@ -34,3 +34,35 @@ fn periodic_ties_prefer_nearest_then_first_in_order() {
     assert_eq!(search(&pcm, &tail[..79], 8, 56), -1);
     assert_eq!(search(&pcm, tail, 8, 113), -1);
 }
+
+#[test]
+fn coherence_requires_each_lane_and_rejects_solo_transients() {
+    let tone: Vec<_> = (0..256).flat_map(|i| {
+        let value = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+        [value.to_le_bytes(), 800i16.to_le_bytes()]
+    }).collect();
+    let mut altered = tone.clone();
+    let accepts = |pair: &[[u8; 2]]| phase::coherent_prefix(&tone, pair, 2, || true);
+    assert!(accepts(&tone));
+    altered[17] = i16::MAX.to_le_bytes();
+    assert!(!accepts(&altered));
+    assert!(!phase::coherent_prefix(&altered, &altered, 2, || true));
+    altered = tone.iter().map(|s| (!i16::from_le_bytes(*s)).to_le_bytes()).collect();
+    assert!(!accepts(&altered));
+    assert!(phase::coherent_prefix(&[[0; 2]; 32], &[[30; 2]; 32], 1, || true));
+}
+
+#[test]
+fn coherence_fences_each_tile_and_rejects_partial_or_oversized_input() {
+    let pcm = [[0; 2]; 4608];
+    for n in [16, 127, 128, 129, 2304] {
+        let frames = &pcm[..n * 2];
+        let mut checks = 0;
+        let stop = (n + 127) / 128;
+        assert!(!phase::coherent_prefix(frames, frames, 2, || { checks += 1; checks < stop }));
+        assert_eq!(checks, stop);
+    }
+    assert!(!phase::coherent_prefix(&pcm, &pcm, 1, || true));
+    assert!(!phase::coherent_prefix(&pcm, &pcm[..2], 2, || true));
+    assert!(!phase::coherent_prefix(&pcm[..33], &pcm[..33], 2, || true));
+}
