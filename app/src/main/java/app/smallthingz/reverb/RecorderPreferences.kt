@@ -830,12 +830,7 @@ internal fun captureIntentPersistenceRequired(
     requestedEnabled: Boolean,
     previousStoredSlot: ReverbService.BufferSlot?,
     requestedSlot: ReverbService.BufferSlot,
-): Boolean = !authorityValid || captureIntentNeedsPersistence(
-    previousEnabled = previousEnabled,
-    requestedEnabled = requestedEnabled,
-    previousStoredSlot = previousStoredSlot,
-    requestedSlot = requestedSlot,
-)
+): Boolean = CapturePolicy.intentWrites(authorityValid, previousEnabled, requestedEnabled, previousStoredSlot == requestedSlot)
 
 internal fun getConfiguredFlacCompression(context: Context): Int =
     getRecorderPreferences(context).safeInt(PrefKey.FLAC_COMPRESSION_LEVEL, DEFAULT_FLAC_COMPRESSION)

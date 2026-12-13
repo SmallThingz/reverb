@@ -51,6 +51,22 @@ internal object CapturePolicy {
     external fun openInput(writable: Boolean, requested: Long, current: Long, destroying: Boolean, listening: Boolean): Int
     external fun recoveryCurrent(destroying: Boolean, sameInput: Boolean, release: Long, currentRelease: Long,
         continuity: Long, currentContinuity: Long, listening: Boolean, enabled: Boolean): Boolean
+    const val SELECT = 0
+    const val START = 1
+    const val STOP = 2
+    const val HANDOFF = 3
+    const val WRITE_SLOT = 1
+    const val WRITE_ENABLED = 2
+    const val WRITE_BOTH = 3
+    const val RESERVE_STOP = 4
+    const val ROLLBACK = 5
+    const val PUBLISH = 2
+    const val VERSION = 4
+    const val REPAIR = 8
+    const val RESERVATION_LOST = -2
+    external fun intentWrites(valid: Boolean, previous: Boolean, start: Boolean, stored: Boolean): Boolean
+    external fun commitIntent(kind: Int, valid: Boolean, previous: Boolean, stored: Boolean, active: Boolean,
+        effect: java.util.function.IntPredicate): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
     external fun foregroundTable(): ByteArray

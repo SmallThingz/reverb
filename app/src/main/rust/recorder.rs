@@ -218,29 +218,18 @@ pub unsafe extern "system" fn probe_inputs(
     {
         return 0;
     }
-    let jni = &**env;
-    let class = (jni.get_object_class)(env, probe);
-    if class.is_null() {
+    let Some(test) = predicate(env, probe) else {
         return 0;
-    }
-    // java.util.function.IntPredicate is a platform ABI (API 24+), not an
-    // application callback name requiring a ProGuard exception.
-    let test = (jni.get_method_id)(env, class, c"test".as_ptr(), c"(I)Z".as_ptr());
-    if test.is_null() {
-        return 0;
-    }
+    };
     for r in choices(routes, route) {
         for s in choices(sources, source) {
             for c in choices(channels, channel) {
                 for f in choices(formats, format) {
                     let key = i32::from_le_bytes([r as u8, s as u8, c as u8, f as u8]);
-                    let arg = crate::jni::Value { int: key };
-                    let accepted = (jni.call_boolean_a)(env, probe, test, &arg);
-                    if (jni.exception_check)(env) != 0 {
-                        return 0;
-                    }
-                    if accepted != 0 {
-                        return 1;
+                    match test(key) {
+                        Some(false) => continue,
+                        Some(true) => return 1,
+                        None => return 0, // Java exception
                     }
                 }
             }
@@ -340,4 +329,146 @@ pub extern "system" fn recovery_current(
         && continuity == current_continuity
         && listening != 0
         && enabled != 0) as u8
+}
+
+// The callback and method ID are local to one synchronous JNI frame. Never
+// execute another effect after a Java exception, including rollback: Android
+// exception policy lives in the effect itself, exactly as on the managed path.
+unsafe fn predicate(env: Env, target: Object) -> Option<impl Fn(i32) -> Option<bool>> {
+    if target.is_null() {
+        return None;
+    }
+    let jni = &**env;
+    let class = (jni.get_object_class)(env, target);
+    if class.is_null() {
+        return None;
+    }
+    // java.util.function.IntPredicate has a stable platform ABI on API 24+.
+    let test = (jni.get_method_id)(env, class, c"test".as_ptr(), c"(I)Z".as_ptr());
+    if test.is_null() {
+        return None;
+    }
+    Some(move |code| {
+        let value = crate::jni::Value { int: code };
+        let ok = (jni.call_boolean_a)(env, target, test, &value);
+        ((jni.exception_check)(env) == 0).then_some(ok != 0)
+    })
+}
+
+const SELECT: i32 = 0;
+const START: i32 = 1;
+const STOP: i32 = 2;
+const HANDOFF: i32 = 3;
+// Ordered Android effects. Failure restores the exact raw preference pair,
+// not a re-encoding of the previously decoded values.
+const WRITE_SLOT: i32 = 1;
+const WRITE_ENABLED: i32 = 2;
+const WRITE_BOTH: i32 = 3;
+const RESERVE_STOP: i32 = 4;
+const ROLLBACK: i32 = 5;
+// Positive results authorize publication. Zero rejects the command after a
+// successful rollback. Negative results additionally require fail-closed pause.
+const ACCEPT: i32 = 1;
+const PUBLISH: i32 = 2;
+const VERSION: i32 = 4;
+const REPAIR: i32 = 8;
+const COMMIT_LOST: i32 = -1;
+const RESERVATION_LOST: i32 = -2;
+
+fn intent_write(valid: bool, previous: bool, start: bool, stored: bool) -> i32 {
+    if !valid || (start && (!previous || !stored)) {
+        WRITE_BOTH
+    } else if previous && !start {
+        WRITE_ENABLED
+    } else {
+        0
+    }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_intentWrites"]
+pub extern "system" fn intent_writes(
+    _: Env,
+    _: Object,
+    valid: u8,
+    previous: u8,
+    start: u8,
+    stored: u8,
+) -> u8 {
+    (intent_write(valid != 0, previous != 0, start != 0, stored != 0) != 0) as u8
+}
+
+fn transact(
+    kind: i32,
+    valid: bool,
+    previous: bool,
+    stored: bool,
+    active: bool,
+    effect: impl Fn(i32) -> Option<bool>,
+) -> Option<i32> {
+    let (write, result) = match kind {
+        SELECT | HANDOFF if valid => {
+            // Explicit selection repairs an unstored destination even when
+            // already active. Internal handoff only changes a different target.
+            if active && (stored || kind == HANDOFF) {
+                return Some(ACCEPT);
+            }
+            (
+                if stored { 0 } else { WRITE_SLOT },
+                ACCEPT | PUBLISH | VERSION,
+            )
+        }
+        START => {
+            let write = intent_write(valid, previous, true, stored);
+            let publish = if write != 0 { PUBLISH } else { 0 };
+            let bump = if write != 0 || !active { VERSION } else { 0 };
+            (write, ACCEPT | publish | bump)
+        }
+        STOP => {
+            let bump = if previous { VERSION } else { 0 };
+            let repair = if valid { 0 } else { REPAIR };
+            (
+                intent_write(valid, previous, false, stored),
+                ACCEPT | PUBLISH | bump | repair,
+            )
+        }
+        _ => return Some(0),
+    };
+    if write != 0 && !effect(write)? {
+        return Some(if effect(ROLLBACK)? { 0 } else { COMMIT_LOST });
+    }
+    // Even an idempotent Stop must reserve the completed-prefix drain. A failed
+    // reservation cannot retire input ownership or publish disabled intent.
+    if kind == STOP && !effect(RESERVE_STOP)? {
+        return Some(if effect(ROLLBACK)? {
+            0
+        } else {
+            RESERVATION_LOST
+        });
+    }
+    Some(result)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_commitIntent"]
+pub unsafe extern "system" fn commit_intent(
+    env: Env,
+    _: Object,
+    kind: i32,
+    valid: u8,
+    previous: u8,
+    stored: u8,
+    active: u8,
+    callback: Object,
+) -> i32 {
+    let Some(effect) = predicate(env, callback) else {
+        return 0;
+    };
+    transact(
+        kind,
+        valid != 0,
+        previous != 0,
+        stored != 0,
+        active != 0,
+        effect,
+    )
+    .unwrap_or(0)
 }

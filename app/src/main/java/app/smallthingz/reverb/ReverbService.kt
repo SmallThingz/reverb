@@ -1096,56 +1096,25 @@ open class ReverbService : Service() {
             val previousStoredSlot = durableCaptureBufferSlot
             val previousPreferences = snapshotCaptureIntentPreferences(prefs)
             previousActiveBuffer = activeBufferSlot
-            val resolvedGeneration = if (activeBufferSlot == bufferSlot && previousStoredSlot == bufferSlot) {
-                listeningCommandGeneration.get()
-            } else if (!captureSlotNeedsPersistence(previousStoredSlot, bufferSlot)) {
-                activeBufferSlot = bufferSlot
-                targetChanged = true
-                switchingWhileRecording = isLogicalListeningState(
-                    state,
-                    durableListeningIntentEnabled,
-                )
-                listeningCommandGeneration.incrementAndGet()
-            } else if (!commitRecorderPreferenceMutation(
-                    commit = {
-                        prefs.edit().putInt(PrefKey.CAPTURE_BUFFER_SLOT, bufferSlot.storageCode.toInt()).commit()
-                    },
-                    onException = { error ->
-                        Log.e(TAG, "Capture destination commit threw", error)
-                        RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                            this,
-                            "Capture destination preference commit",
-                            error,
-                        )
-                    },
-                )
-            ) {
-                val rollbackPersisted = restoreCaptureIntentAfterFailedMutation(
-                    prefs = prefs,
-                    snapshot = previousPreferences,
-                    authorityWasValid = true,
-                )
-                if (captureCommandRollbackRequiresFailClosed(rollbackPersisted)) {
+            val result = commitDestinationLocked(prefs, previousPreferences, previousStoredSlot, bufferSlot,
+                handoff = false)
+            val resolvedGeneration = when {
+                result < 0 -> {
                     Log.e(TAG, "Unable to durably restore capture destination after failed selection")
-                    rollbackFailure = IOException(
-                        "Unable to restore capture destination after failed selection",
-                    )
+                    rollbackFailure = IOException("Unable to restore capture destination after failed selection")
+                    null
                 }
-                null
-            } else {
-                activeBufferSlot = bufferSlot
-                targetChanged = true
-                switchingWhileRecording = isLogicalListeningState(
-                    state,
-                    durableListeningIntentEnabled,
-                )
-                // Target selection is observable state even while idle, so version it too. The
-                // stop path follows the durable listening=false intent and is intentionally not
-                // cancelled by an unrelated target version change.
-                listeningCommandGeneration.incrementAndGet()
-            }
-            if (resolvedGeneration != null && targetChanged) {
-                durableCaptureBufferSlot = bufferSlot
+                result == 0 -> null
+                result and CapturePolicy.PUBLISH == 0 -> listeningCommandGeneration.get()
+                else -> {
+                    activeBufferSlot = bufferSlot
+                    targetChanged = true
+                    switchingWhileRecording = isLogicalListeningState(state, durableListeningIntentEnabled)
+                    // Explicit target selection is observable even while idle.
+                    val next = listeningCommandGeneration.incrementAndGet()
+                    durableCaptureBufferSlot = bufferSlot
+                    next
+                }
             }
             if (resolvedGeneration != null && targetChanged && switchingWhileRecording) {
                 // Keep the QS handoff marker ordered with the slot transaction. A later automatic
@@ -1244,6 +1213,32 @@ open class ReverbService : Service() {
         return rollbackPersisted
     }
 
+    // Rust sequences the write and any rollback before the caller publishes a slot.
+    private fun commitDestinationLocked(
+        prefs: SharedPreferences,
+        previous: CaptureIntentPreferenceSnapshot,
+        stored: BufferSlot?,
+        requested: BufferSlot,
+        handoff: Boolean,
+    ): Int = CapturePolicy.commitIntent(
+        if (handoff) CapturePolicy.HANDOFF else CapturePolicy.SELECT,
+        valid = true, previous = durableListeningIntentEnabled, stored = stored == requested,
+        active = activeBufferSlot == requested,
+    ) { effect ->
+        when (effect) {
+            CapturePolicy.ROLLBACK -> restoreCaptureIntentAfterFailedMutation(prefs, previous, authorityWasValid = true)
+            CapturePolicy.WRITE_SLOT -> commitRecorderPreferenceMutation(
+                commit = { prefs.edit().putInt(PrefKey.CAPTURE_BUFFER_SLOT, requested.storageCode.toInt()).commit() },
+                onException = { error ->
+                    val action = if (handoff) "Capture handoff" else "Capture destination"
+                    Log.e(TAG, "$action commit threw", error)
+                    RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "$action preference commit", error)
+                },
+            )
+            else -> error("Invalid recorder destination effect")
+        }
+    }
+
     private fun setListeningEnabled(
         enabled: Boolean,
         requestedBufferSlot: BufferSlot? = null,
@@ -1259,97 +1254,73 @@ open class ReverbService : Service() {
             val previousStoredSlot = durableCaptureBufferSlot
             val previousPreferences = snapshotCaptureIntentPreferences(prefs)
             val requestedSlot = requestedBufferSlot ?: persistedCaptureBufferSlot() ?: activeBufferSlot
-            val runtimeSlotChanged = enabled && requestedSlot != activeBufferSlot
-            val stopIntentChanged = !enabled && previousEnabled
-            val needsPersistence = captureIntentPersistenceRequired(
-                authorityValid = authorityWasValid,
-                previousEnabled = previousEnabled,
-                requestedEnabled = enabled,
-                previousStoredSlot = previousStoredSlot,
-                requestedSlot = requestedSlot,
-            )
-            val commandGeneration = if (!needsPersistence) {
-                if (enabled) {
-                    activeBufferSlot = requestedSlot
-                    foregroundStartBlocked = false
-                    foregroundServiceTimedOut = false
-                    persistenceFailureBlocked = false
-                }
-                if (runtimeSlotChanged) listeningCommandGeneration.incrementAndGet()
-                else listeningCommandGeneration.get()
-            } else {
-                val editor = prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, enabled)
-                if (enabled || !authorityWasValid) {
-                    editor.putInt(PrefKey.CAPTURE_BUFFER_SLOT, requestedSlot.storageCode.toInt())
-                }
-                if (!commitRecorderPreferenceMutation(
-                        commit = editor::commit,
-                        onException = { error ->
-                            Log.e(TAG, "Recorder intent commit threw", error)
-                            RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                                this,
-                                "Recorder intent preference commit",
-                                error,
-                            )
-                        },
-                    )
-                ) {
-                    val rollbackPersisted = restoreCaptureIntentAfterFailedMutation(
-                        prefs = prefs,
-                        snapshot = previousPreferences,
-                        authorityWasValid = authorityWasValid,
-                    )
-                    if (captureCommandRollbackRequiresFailClosed(rollbackPersisted)) {
-                        Log.e(TAG, "Unable to durably restore recorder intent after failed command")
-                        intentRollbackFailure = IOException(
-                            "Unable to restore recorder intent after failed command persistence",
-                        )
+            var stopGeneration = 0L
+            val result = CapturePolicy.commitIntent(
+                if (enabled) CapturePolicy.START else CapturePolicy.STOP, authorityWasValid, previousEnabled,
+                previousStoredSlot == requestedSlot, activeBufferSlot == requestedSlot,
+            ) { effect ->
+                when (effect) {
+                    CapturePolicy.ROLLBACK ->
+                        restoreCaptureIntentAfterFailedMutation(prefs, previousPreferences, authorityWasValid)
+                    CapturePolicy.RESERVE_STOP -> {
+                        stopGeneration = listeningCommandGeneration.get()
+                        try {
+                            reserveKnownCaptureStopForDrain()
+                            true
+                        } catch (error: Exception) {
+                            Log.e(TAG, "Unable to reserve pending Stop evidence", error)
+                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Prepare pending Stop evidence", error)
+                            false
+                        }
                     }
-                    null
-                } else if (enabled) {
-                    durableCaptureIntentAuthorityValid = true
-                    durableListeningIntentEnabled = true
-                    durableCaptureBufferSlot = requestedSlot
-                    activeBufferSlot = requestedSlot
-                    foregroundStartBlocked = false
-                    foregroundServiceTimedOut = false
-                    persistenceFailureBlocked = false
-                    listeningCommandGeneration.incrementAndGet()
-                } else {
-                    // Reserve the armed session below before revoking input admission. Its
-                    // disarm belongs to the eventual durable completed-prefix seal.
-                    listeningCommandGeneration.get()
+                    CapturePolicy.WRITE_ENABLED, CapturePolicy.WRITE_BOTH -> {
+                        val editor = prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, enabled)
+                        if (effect == CapturePolicy.WRITE_BOTH) {
+                            editor.putInt(PrefKey.CAPTURE_BUFFER_SLOT, requestedSlot.storageCode.toInt())
+                        }
+                        commitRecorderPreferenceMutation(editor::commit) { error ->
+                            Log.e(TAG, "Recorder intent commit threw", error)
+                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Recorder intent preference commit", error)
+                        }
+                    }
+                    else -> error("Invalid recorder intent effect")
                 }
             }
-            val acceptedGeneration = if (commandGeneration == null || enabled) {
-                commandGeneration
-            } else {
-                val reserved = try {
-                    reserveKnownCaptureStopForDrain()
-                    true
-                } catch (error: Exception) {
-                    Log.e(TAG, "Unable to reserve pending Stop evidence", error)
-                    RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Prepare pending Stop evidence", error)
-                    false
+            val acceptedGeneration = when {
+                result < 0 -> {
+                    intentRollbackFailure = if (result == CapturePolicy.RESERVATION_LOST) {
+                        IOException("Unable to restore recorder intent after rejected Stop reservation")
+                    } else {
+                        Log.e(TAG, "Unable to durably restore recorder intent after failed command")
+                        IOException("Unable to restore recorder intent after failed command persistence")
+                    }
+                    null
                 }
-                if (reserved) {
-                    // Publish lifetime ownership before disabled intent can make Main observe
-                    // an idle Service. The accepted drain, not its evidence token, owns release.
+                result == 0 -> null
+                enabled -> {
+                    if (result and CapturePolicy.PUBLISH != 0) {
+                        durableCaptureIntentAuthorityValid = true
+                        durableListeningIntentEnabled = true
+                        durableCaptureBufferSlot = requestedSlot
+                    }
+                    activeBufferSlot = requestedSlot
+                    foregroundStartBlocked = false
+                    foregroundServiceTimedOut = false
+                    persistenceFailureBlocked = false
+                    if (result and CapturePolicy.VERSION != 0) listeningCommandGeneration.incrementAndGet()
+                    else listeningCommandGeneration.get()
+                }
+                else -> {
+                    // The accepted drain must own lifetime before Main sees disabled intent.
                     if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
                     finishCapturePolicyAtKnownStop()
                     durableCaptureIntentAuthorityValid = true
                     durableListeningIntentEnabled = false
                     durableCaptureBufferSlot = requestedSlot
-                    if (captureIntentRepairClearsPersistenceBlock(authorityWasValid,
-                            stopReservationAccepted = true)) persistenceFailureBlocked = false
+                    if (result and CapturePolicy.REPAIR != 0) persistenceFailureBlocked = false
                     captureContinuityGeneration.incrementAndGet()
-                    if (stopIntentChanged) listeningCommandGeneration.incrementAndGet() else commandGeneration
-                } else {
-                    val rollbackPersisted = restoreCaptureIntentAfterFailedMutation(
-                        prefs = prefs, snapshot = previousPreferences, authorityWasValid = authorityWasValid)
-                    if (!rollbackPersisted) intentRollbackFailure = IOException(
-                        "Unable to restore recorder intent after rejected Stop reservation")
-                    null
+                    if (result and CapturePolicy.VERSION != 0) listeningCommandGeneration.incrementAndGet()
+                    else stopGeneration
                 }
             }
             if (acceptedGeneration != null) {
@@ -1455,27 +1426,10 @@ open class ReverbService : Service() {
             val previousPreferences = snapshotCaptureIntentPreferences(prefs)
             val listeningEnabled = durableListeningIntentEnabled
             failedWhileListening = isLogicalListeningState(state, listeningEnabled)
-            if (captureSlotNeedsPersistence(previousStoredSlot, resolved) &&
-                !commitRecorderPreferenceMutation(
-                    commit = {
-                        prefs.edit().putInt(PrefKey.CAPTURE_BUFFER_SLOT, resolved.storageCode.toInt()).commit()
-                    },
-                    onException = { error ->
-                        Log.e(TAG, "Capture handoff commit threw", error)
-                        RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                            this,
-                            "Capture handoff preference commit",
-                            error,
-                        )
-                    },
-                )
-            ) {
-                val rollbackPersisted = restoreCaptureIntentAfterFailedMutation(
-                    prefs = prefs,
-                    snapshot = previousPreferences,
-                    authorityWasValid = true,
-                )
-                rollbackFailed = captureCommandRollbackRequiresFailClosed(rollbackPersisted)
+            val result = commitDestinationLocked(prefs, previousPreferences, previousStoredSlot, resolved,
+                handoff = true)
+            if (result <= 0) {
+                rollbackFailed = result < 0
                 if (rollbackFailed) {
                     Log.e(TAG, "Unable to durably restore capture destination after failed handoff")
                 }
@@ -6737,8 +6691,7 @@ internal fun captureIntentNeedsPersistence(
     requestedEnabled: Boolean,
     previousStoredSlot: ReverbService.BufferSlot?,
     requestedSlot: ReverbService.BufferSlot,
-): Boolean = previousEnabled != requestedEnabled ||
-    (requestedEnabled && captureSlotNeedsPersistence(previousStoredSlot, requestedSlot))
+): Boolean = CapturePolicy.intentWrites(true, previousEnabled, requestedEnabled, previousStoredSlot == requestedSlot)
 
 internal fun shouldAttemptAutomaticListeningStart(
     listeningIntentEnabled: Boolean,
