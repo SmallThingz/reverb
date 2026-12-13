@@ -20,6 +20,7 @@ internal object CapturePolicy {
         looping: Boolean, one: Boolean, hold: Boolean, gate: Boolean, recording: Boolean, unchanged: Boolean,
     ): Boolean
     external fun lifetimeTable(): ByteArray
+    external fun recordingTiles(): ByteArray
     external fun order(rates: IntArray, preference: Int): Int
 }
 

@@ -38,11 +38,32 @@ internal fun recordingTileCaptureState(
     nativeInputRecording: Boolean,
     inputGeneration: Long,
     commandGeneration: Long,
-): RecordingTileCaptureState = when {
-    !captureAllowed || !nativeInputRecording || inputGeneration == Long.MIN_VALUE ->
-        RecordingTileCaptureState.UNAVAILABLE
-    inputGeneration != commandGeneration -> RecordingTileCaptureState.GENERATION_PENDING
-    else -> RecordingTileCaptureState.RECORDING
+): RecordingTileCaptureState = RecordingTileCaptureState.entries[TilePolicy.get(320,
+    captureAllowed.bit(1) or nativeInputRecording.bit(2) or
+        (inputGeneration == Long.MIN_VALUE).bit(4) or (inputGeneration == commandGeneration).bit(8),
+)]
+
+private fun Boolean.bit(mask: Int) = if (this) mask else 0
+
+// One immutable Rust table for both threads. Only equality facts cross the
+// policy boundary: generations stay full-width and Android retains all owners.
+private object TilePolicy {
+    private val table = CapturePolicy.recordingTiles()
+    fun get(offset: Int, key: Int): Int = table[offset + key].toInt()
+
+    fun projection(
+        slot: ReverbService.BufferSlot,
+        snapshot: RecordingTileSnapshot,
+        accepted: ReverbService.BufferSlot? = null,
+    ): Int = get(0,
+        (slot == ReverbService.BufferSlot.ONE_SHOT).bit(1) or snapshot.oneShotEnabled.bit(2) or
+            snapshot.oneShotFull.bit(4) or snapshot.loopingEnabled.bit(8) or
+            (snapshot.activeBuffer == slot).bit(16) or snapshot.listening.bit(32) or
+            (accepted != null).bit(64) or (accepted == slot).bit(128),
+    )
+
+    fun runtime(intent: Boolean, active: Boolean, pending: Boolean): Int =
+        get(336, intent.bit(1) or active.bit(2) or pending.bit(4))
 }
 
 internal enum class RecordingTileUiState {
@@ -63,19 +84,7 @@ internal enum class RecordingTileClickAction {
 internal fun recordingTileUiState(
     bufferSlot: ReverbService.BufferSlot,
     snapshot: RecordingTileSnapshot,
-): RecordingTileUiState {
-    val enabled = when (bufferSlot) {
-        ReverbService.BufferSlot.ONE_SHOT -> snapshot.oneShotEnabled
-        ReverbService.BufferSlot.LOOPING -> snapshot.loopingEnabled
-    }
-    return when {
-        !enabled -> RecordingTileUiState.DISABLED
-        bufferSlot == ReverbService.BufferSlot.ONE_SHOT && snapshot.oneShotFull -> RecordingTileUiState.FULL
-        snapshot.listening && snapshot.activeBuffer == bufferSlot -> RecordingTileUiState.RECORDING
-        snapshot.activeBuffer == bufferSlot -> RecordingTileUiState.ACTIVE
-        else -> RecordingTileUiState.AVAILABLE
-    }
-}
+): RecordingTileUiState = RecordingTileUiState.entries[TilePolicy.projection(bufferSlot, snapshot) and 7]
 
 internal fun recordingTileDurationSeconds(
     bufferSlot: ReverbService.BufferSlot,
@@ -88,7 +97,7 @@ internal fun recordingTileDurationSeconds(
 internal fun recordingTileShowsDuration(
     bufferSlot: ReverbService.BufferSlot,
     snapshot: RecordingTileSnapshot,
-): Boolean = !(snapshot.listening && snapshot.activeBuffer == bufferSlot)
+): Boolean = TilePolicy.projection(bufferSlot, snapshot) and 32 != 0
 
 internal fun recordingTileRefreshPriority(
     bufferSlot: ReverbService.BufferSlot,
@@ -98,7 +107,7 @@ internal fun recordingTileRefreshPriority(
 internal fun isTileCaptureActuallyRecording(
     listeningIntentEnabled: Boolean,
     runtimeCaptureActive: Boolean,
-): Boolean = listeningIntentEnabled && runtimeCaptureActive
+): Boolean = TilePolicy.runtime(listeningIntentEnabled, runtimeCaptureActive, false) and 1 != 0
 
 internal fun recordingTileSnapshot(
     listeningIntentEnabled: Boolean,
@@ -112,42 +121,35 @@ internal fun recordingTileSnapshot(
     commandGeneration: Long = Long.MIN_VALUE,
     captureGenerationPending: Boolean = false,
     durationCountersKnown: Boolean = false,
-): RecordingTileSnapshot = RecordingTileSnapshot(
-    listening = isTileCaptureActuallyRecording(listeningIntentEnabled, runtimeCaptureActive),
-    activeBuffer = activeBuffer,
-    oneShotEnabled = oneShotEnabled,
-    oneShotFull = oneShotFull,
-    loopingEnabled = loopingEnabled,
-    oneShotSeconds = oneShotSeconds,
-    loopingSeconds = loopingSeconds,
-    commandGeneration = commandGeneration,
-    captureGenerationPending = listeningIntentEnabled && !runtimeCaptureActive && captureGenerationPending,
-    durationCountersKnown = durationCountersKnown,
-)
+): RecordingTileSnapshot {
+    val facts = TilePolicy.runtime(listeningIntentEnabled, runtimeCaptureActive, captureGenerationPending)
+    return RecordingTileSnapshot(
+        listening = facts and 1 != 0,
+        activeBuffer = activeBuffer,
+        oneShotEnabled = oneShotEnabled,
+        oneShotFull = oneShotFull,
+        loopingEnabled = loopingEnabled,
+        oneShotSeconds = oneShotSeconds,
+        loopingSeconds = loopingSeconds,
+        commandGeneration = commandGeneration,
+        captureGenerationPending = facts and 2 != 0,
+        durationCountersKnown = durationCountersKnown,
+    )
+}
 
 internal fun recordingTileClickAction(
     bufferSlot: ReverbService.BufferSlot,
     snapshot: RecordingTileSnapshot,
-): RecordingTileClickAction = when (recordingTileUiState(bufferSlot, snapshot)) {
-    RecordingTileUiState.RECORDING -> RecordingTileClickAction.STOP
-    RecordingTileUiState.ACTIVE,
-    RecordingTileUiState.AVAILABLE,
-    -> if (snapshot.listening) RecordingTileClickAction.SWITCH else RecordingTileClickAction.START
-    RecordingTileUiState.FULL,
-    RecordingTileUiState.DISABLED,
-    -> RecordingTileClickAction.NONE
-}
+): RecordingTileClickAction = recordingTileQueuedClickAction(bufferSlot, snapshot, null)
 
 /** Command intent may lead microphone startup; published tile state must still use actual capture. */
 internal fun recordingTileQueuedClickAction(
     bufferSlot: ReverbService.BufferSlot,
     snapshot: RecordingTileSnapshot,
     acceptedCaptureBuffer: ReverbService.BufferSlot?,
-): RecordingTileClickAction = recordingTileClickAction(
-    bufferSlot,
-    if (acceptedCaptureBuffer == null) snapshot
-    else snapshot.copy(listening = true, activeBuffer = acceptedCaptureBuffer),
-)
+): RecordingTileClickAction = RecordingTileClickAction.entries[
+    (TilePolicy.projection(bufferSlot, snapshot, acceptedCaptureBuffer) shr 3) and 3
+]
 
 internal fun stoppedRecordingTileSnapshot(
     persisted: RecordingTileSnapshot,
@@ -271,23 +273,25 @@ internal class RecordingTileHandoff(
     var sourceRefreshScheduled = false
     var sourceRefreshAttempts = 0
 
+    private fun decision(snapshot: RecordingTileSnapshot, cacheGeneration: Long = cacheGenerationAtStart) =
+        TilePolicy.get(256,
+            (cacheGeneration != cacheGenerationAtStart).bit(1) or
+                (snapshot.commandGeneration == commandGeneration).bit(2) or
+                snapshot.listening.bit(4) or snapshot.captureGenerationPending.bit(8) or
+                (snapshot.activeBuffer == target).bit(16) or (snapshot.activeBuffer == source).bit(32),
+        )
+
     fun shouldRetireFor(snapshot: RecordingTileSnapshot, cacheGeneration: Long): Boolean =
-        cacheGeneration != cacheGenerationAtStart && (snapshot.commandGeneration != commandGeneration ||
-            (!snapshot.listening && !(snapshot.captureGenerationPending && snapshot.activeBuffer == target)) ||
-            (snapshot.activeBuffer != source && snapshot.activeBuffer != target))
+        decision(snapshot, cacheGeneration) and 1 != 0
 
     fun awaitsSourceRefresh(snapshot: RecordingTileSnapshot, cacheGeneration: Long): Boolean =
-        cacheGeneration != cacheGenerationAtStart && ownsLiveTarget(snapshot)
+        decision(snapshot, cacheGeneration) and 2 != 0
 
     fun suppressesRecordingState(bufferSlot: ReverbService.BufferSlot, snapshot: RecordingTileSnapshot): Boolean =
-        bufferSlot == target && ownsLiveTarget(snapshot)
+        bufferSlot == target && decision(snapshot) and 4 != 0
 
     fun acknowledgesSource(bufferSlot: ReverbService.BufferSlot, snapshot: RecordingTileSnapshot): Boolean =
-        bufferSlot == source && snapshot.commandGeneration == commandGeneration && snapshot.activeBuffer == target &&
-            (snapshot.listening || snapshot.captureGenerationPending)
-
-    private fun ownsLiveTarget(snapshot: RecordingTileSnapshot): Boolean =
-        snapshot.commandGeneration == commandGeneration && snapshot.listening && snapshot.activeBuffer == target
+        bufferSlot == source && decision(snapshot) and 8 != 0
 }
 
 internal enum class RecordingTilePresence { UNKNOWN, PRESENT, REMOVED }

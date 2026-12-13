@@ -234,3 +234,101 @@ const fn lifetime_table() -> [u8; 128] {
 
 #[no_mangle]
 pub static REVERB_CAPTURE_LIFETIME: [u8; 128] = lifetime_table();
+
+// RecordingTileService observes the cache on both the audio owner and Android
+// main thread. Compile all small boolean decisions once; never retain their
+// answers between snapshots. Enum order is checked against the Kotlin oracle.
+mod tiles {
+    // Projection byte: low 3 UI state, next 2 click action, bit 5 show duration.
+    // An accepted command can own a destination before hardware adoption, but
+    // that authority must never turn the visible projection into "recording".
+    const fn projection(i: usize) -> u8 {
+        let one = i & 1 != 0;
+        let enabled = if one { i & 2 != 0 } else { i & 8 != 0 };
+        let full = one && i & 4 != 0;
+        let selected = i & 16 != 0;
+        let listening = i & 32 != 0;
+        let accepted = i & 64 != 0;
+        let accepted_here = i & 128 != 0;
+        let recording = selected && listening;
+        let ui = if !enabled {
+            4 // disabled
+        } else if full {
+            3
+        } else if recording {
+            0
+        } else if selected {
+            1 // active, not recording
+        } else {
+            2 // available
+        };
+        let click = if !enabled || full {
+            3 // none, even if active
+        } else if (accepted && accepted_here) || (!accepted && recording) {
+            2 // stop
+        } else if accepted || listening {
+            1 // switch
+        } else {
+            0 // start
+        };
+        ui | (click << 3) | ((!recording as u8) << 5)
+    }
+
+    const fn handoff(i: usize) -> u8 {
+        let published = i & 1 != 0;
+        let current = i & 2 != 0;
+        let listening = i & 4 != 0;
+        let pending = i & 8 != 0;
+        let target = i & 16 != 0;
+        let source = i & 32 != 0;
+        let live = current && listening && target;
+        // Only a post-marker publication can retire or trigger a source refresh.
+        // An inactive source render may acknowledge a pending generation early.
+        let retire =
+            published && (!current || !(listening || pending && target) || !(source || target));
+        let refresh = published && live;
+        let acknowledge = current && target && (listening || pending);
+        retire as u8 | ((refresh as u8) << 1) | ((live as u8) << 2) | ((acknowledge as u8) << 3)
+    }
+
+    const fn table() -> [u8; 344] {
+        let mut out = [0; 344];
+        let mut i = 0;
+        while i < 256 {
+            out[i] = projection(i);
+            i += 1;
+        }
+        i = 0;
+        while i < 64 {
+            out[256 + i] = handoff(i);
+            i += 1;
+        }
+        i = 0;
+        while i < 16 {
+            let allowed = i & 1 != 0;
+            let native_recording = i & 2 != 0;
+            let missing_generation = i & 4 != 0;
+            let same_generation = i & 8 != 0;
+            out[320 + i] = if !allowed || !native_recording || missing_generation {
+                0 // unavailable
+            } else if !same_generation {
+                1 // generation pending
+            } else {
+                2 // recording
+            };
+            i += 1;
+        }
+        i = 0;
+        while i < 8 {
+            let intent = i & 1 != 0;
+            let active = i & 2 != 0;
+            let pending = i & 4 != 0;
+            out[336 + i] = (intent && active) as u8 | (((intent && !active && pending) as u8) << 1);
+            i += 1;
+        }
+        out
+    }
+
+    #[no_mangle]
+    pub static REVERB_RECORDING_TILES: [u8; 344] = table();
+}

@@ -78,3 +78,13 @@ JNIEXPORT jbyteArray JNICALL POLICY(lifetimeTable)(JNIEnv *env, jobject self) {
     if (table) (*env)->SetByteArrayRegion(env, table, 0, length, REVERB_CAPTURE_LIFETIME);
     return table;
 }
+
+extern const jbyte REVERB_RECORDING_TILES[344];
+
+JNIEXPORT jbyteArray JNICALL POLICY(recordingTiles)(JNIEnv *env, jobject self) {
+    (void)self;
+    const jsize length = sizeof REVERB_RECORDING_TILES;
+    jbyteArray table = (*env)->NewByteArray(env, length);
+    if (table) (*env)->SetByteArrayRegion(env, table, 0, length, REVERB_RECORDING_TILES);
+    return table;
+}
