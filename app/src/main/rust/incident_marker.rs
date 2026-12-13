@@ -120,3 +120,56 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_select
     (jni.set_long_region)(env, output, 0, (count * 3) as i32, retained.as_ptr().cast());
     if (jni.exception_check)(env) == 0 { count as i32 } else { -1 }
 }
+
+struct IncidentIdentity {
+    kind: i32,
+    pid: i32,
+    started: i64,
+    armed: i64,
+    occurred: i64,
+    observation: i64,
+}
+
+impl IncidentIdentity {
+    fn has_capture_session(&self) -> bool { self.pid > 0 && self.armed > 0 }
+}
+
+fn matches(left: &IncidentIdentity, right: &IncidentIdentity) -> i32 {
+    const ERROR: i32 = 2;
+    const OBSERVATION: i32 = 3;
+    let process_matches = left.started <= 0 || right.started <= 0 || left.started == right.started;
+    let same_session = left.kind != OBSERVATION && right.kind != OBSERVATION &&
+        left.has_capture_session() && left.pid == right.pid && left.armed == right.armed && process_matches;
+    let shared_reference = if left.kind != right.kind {
+        false
+    } else if left.kind == OBSERVATION {
+        left.pid == right.pid && left.started == right.started && left.observation > 0 &&
+            left.observation == right.observation
+    } else if same_session {
+        true
+    } else if left.kind == ERROR && ((!process_matches) ||
+        (left.pid > 0 && right.pid > 0 && left.pid != right.pid))
+    {
+        false
+    } else {
+        // Only a legacy record can fall back to the exact occurrence time.
+        !(left.has_capture_session() && right.has_capture_session()) && left.occurred == right.occurred
+    };
+    let exact = shared_reference && left.pid == right.pid && left.started == right.started &&
+        left.armed == right.armed && left.occurred == right.occurred;
+    i32::from(same_session) | (i32::from(shared_reference) << 1) | (i32::from(exact) << 2)
+}
+
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_matchIncident(
+    _env: Env, _receiver: Object, left_kind: i32, left_pid: i32, left_started: i64, left_armed: i64,
+    left_occurred: i64, left_observation: i64, right_kind: i32, right_pid: i32,
+    right_started: i64, right_armed: i64, right_occurred: i64, right_observation: i64,
+) -> i32 {
+    matches(
+        &IncidentIdentity { kind: left_kind, pid: left_pid, started: left_started, armed: left_armed,
+            occurred: left_occurred, observation: left_observation },
+        &IncidentIdentity { kind: right_kind, pid: right_pid, started: right_started, armed: right_armed,
+            occurred: right_occurred, observation: right_observation },
+    )
+}

@@ -13,4 +13,11 @@ internal object RecordingMarkerWire {
     ): Boolean
     external fun decode(bytes: ByteArray, hasBoot: Boolean, output: LongArray): Boolean
     external fun selectProcessOwners(block: ByteArray, rows: Int, output: LongArray, previous: Int): Int
+    const val SESSION = 1
+    const val REFERENCE = 2
+    const val EXACT = 4
+    external fun matchIncident(
+        leftKind: Int, leftPid: Int, leftStarted: Long, leftArmed: Long, leftOccurred: Long, leftObservation: Long,
+        rightKind: Int, rightPid: Int, rightStarted: Long, rightArmed: Long, rightOccurred: Long, rightObservation: Long,
+    ): Int
 }

@@ -84,4 +84,31 @@ class RecordingMarkerWireTest {
         org.junit.Assert.assertEquals(-1, RecordingMarkerWire.selectProcessOwners(bytes.array(), 1, retained, count))
         assertArrayEquals(before, retained)
     }
+
+    @Test fun exactAndLegacyIncidentIdentityMatchPreviousRules() {
+        val ids = ArrayList<LongArray>()
+        for (kind in 1L..3L) for (pid in -1L..2L) for (started in -1L..2L)
+            for (armed in -1L..2L) for (occurred in 5L..6L) for (observation in 0L..2L)
+                ids += longArrayOf(kind, pid, started, armed, occurred, observation)
+        fun identity(x: LongArray) = x[1] > 0 && x[3] > 0
+        for (a in ids) for (b in ids) {
+            val mismatch = a[2] > 0 && b[2] > 0 && a[2] != b[2]
+            val session = a[0] != 3L && b[0] != 3L && identity(a) &&
+                a[1] == b[1] && a[3] == b[3] && !mismatch
+            val reference = when {
+                a[0] != b[0] -> false
+                a[0] == 3L -> a[1] == b[1] && a[2] == b[2] && a[5] > 0L && a[5] == b[5]
+                session -> true
+                a[0] == 2L && (mismatch || (a[1] > 0L && b[1] > 0L && a[1] != b[1])) -> false
+                identity(a) && identity(b) -> false
+                else -> a[4] == b[4]
+            }
+            val exact = reference && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4]
+            val expected = (if (session) 1 else 0) or (if (reference) 2 else 0) or (if (exact) 4 else 0)
+            org.junit.Assert.assertEquals(expected, RecordingMarkerWire.matchIncident(
+                a[0].toInt(), a[1].toInt(), a[2], a[3], a[4], a[5],
+                b[0].toInt(), b[1].toInt(), b[2], b[3], b[4], b[5],
+            ))
+        }
+    }
 }

@@ -319,64 +319,38 @@ internal inline fun runIncidentHistoryMutation(
     }
 }
 
-internal fun recordingIncidentsShareCaptureSession(
-    left: RecordingIncident,
-    right: RecordingIncident,
-): Boolean {
-    if (left.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION ||
-        right.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION) return false
-    if (left.pid <= 0 || right.pid != left.pid) return false
-    if (left.captureArmedAtMillis <= 0L || right.captureArmedAtMillis != left.captureArmedAtMillis) return false
-    if (left.processStartedAtMillis > 0L && right.processStartedAtMillis > 0L &&
-        left.processStartedAtMillis != right.processStartedAtMillis
-    ) {
-        return false
-    }
-    return true
-}
+private fun incidentIdentityMatch(left: RecordingIncident, right: RecordingIncident): Int =
+    RecordingMarkerWire.matchIncident(
+        left.kind.storageCode.toInt(), left.pid, left.processStartedAtMillis, left.captureArmedAtMillis,
+        left.occurredAtMillis, left.observationId, right.kind.storageCode.toInt(), right.pid,
+        right.processStartedAtMillis, right.captureArmedAtMillis, right.occurredAtMillis, right.observationId,
+    )
 
-internal fun recordingIncidentHasSessionIdentity(
-    incident: RecordingIncident,
-): Boolean = incident.pid > 0 && incident.captureArmedAtMillis > 0L
+internal fun recordingIncidentsShareCaptureSession(left: RecordingIncident, right: RecordingIncident): Boolean =
+    incidentIdentityMatch(left, right) and RecordingMarkerWire.SESSION != 0
 
-internal fun recordingIncidentReferenceMatches(
-    candidate: RecordingIncident,
-    reference: RecordingIncident,
-): Boolean {
-    if (candidate.kind != reference.kind) return false
-    if (candidate.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION) {
-        return candidate.pid == reference.pid && candidate.processStartedAtMillis == reference.processStartedAtMillis &&
-            candidate.observationId > 0L && candidate.observationId == reference.observationId
-    }
-    if (recordingIncidentsShareCaptureSession(candidate, reference)) return true
-    if (candidate.kind == RecordingIncidentKind.UNEXPECTED_ERROR &&
-        ((candidate.pid > 0 && reference.pid > 0 && candidate.pid != reference.pid) ||
-            (candidate.processStartedAtMillis > 0L && reference.processStartedAtMillis > 0L &&
-                candidate.processStartedAtMillis != reference.processStartedAtMillis))
-    ) return false
+internal fun recordingIncidentHasSessionIdentity(incident: RecordingIncident): Boolean =
+    incident.pid > 0 && incident.captureArmedAtMillis > 0L
 
-    // Exact interruption timestamp is retained only as a legacy identity fallback. Once both
-    // records carry capture-session identity, a session mismatch is authoritative even when two
-    // independent incidents happen to land on the same wall-clock millisecond.
-    if (recordingIncidentHasSessionIdentity(candidate) &&
-        recordingIncidentHasSessionIdentity(reference)
-    ) {
-        return false
-    }
-    return candidate.occurredAtMillis == reference.occurredAtMillis
-}
+internal fun recordingIncidentReferenceMatches(candidate: RecordingIncident, reference: RecordingIncident): Boolean =
+    incidentIdentityMatch(candidate, reference) and RecordingMarkerWire.REFERENCE != 0
 
 /** Shared mutation authority: retain legacy compatibility, but never choose an arbitrary match. */
 internal fun recordingIncidentMutationIndex(
     existing: List<RecordingIncident>,
     target: RecordingIncident,
 ): Int? {
-    val matches = existing.indices.filter { recordingIncidentReferenceMatches(existing[it], target) }
-    return matches.singleOrNull() ?: matches.singleOrNull { index ->
-        val candidate = existing[index]
-        candidate.pid == target.pid && candidate.processStartedAtMillis == target.processStartedAtMillis &&
-            candidate.captureArmedAtMillis == target.captureArmedAtMillis && candidate.occurredAtMillis == target.occurredAtMillis
+    var unique = -1
+    var exact = -1
+    for ((index, candidate) in existing.withIndex()) {
+        val match = incidentIdentityMatch(candidate, target)
+        if (match and RecordingMarkerWire.REFERENCE == 0) continue
+        unique = if (unique == -1) index else -2
+        if (match and RecordingMarkerWire.EXACT != 0) {
+            exact = if (exact == -1) index else -2
+        }
     }
+    return (if (unique >= 0) unique else exact).takeIf { it >= 0 }
 }
 
 internal fun toggleRecordingIncidentAcknowledgementInHistory(
