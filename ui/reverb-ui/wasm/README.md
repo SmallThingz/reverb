@@ -98,3 +98,12 @@ Back preview, trim starting, playing, ordinary preparing, ordinary scrub
 available. Bits 0–2 of the result enable trim controls, active display and
 preparing indicator. Bits 3–4 select no clock, trim clock or ordinary clock.
 Bits 5–7 set seek readiness, fine-seek enablement and the playing indicator.
+
+`curve_controls(previous, hz, next, db)` takes neighbouring frequencies (0
+at an endpoint). Low bits 0–5: previous, next, lower Hz, higher Hz, raise
+cutoff, lower cutoff. The 16-bit fields at 16 and 32 give inclusive Hz limits.
+`curve_drag(x, y, dx, dy, slop, left, top, width, height)` takes the original
+point centre and travel since DOWN. Use negative slop once crossed. A result
+of -1 means below threshold; otherwise read a normalized log-axis position
+(raw f32 high word) and signed dB cutoff (low word). Use synthetic points,
+not microphone data.

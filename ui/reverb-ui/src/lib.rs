@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod curve;
 pub mod gesture;
 pub mod layers;
 pub mod layout;

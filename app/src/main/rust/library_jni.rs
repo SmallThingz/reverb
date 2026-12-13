@@ -30,3 +30,8 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_drag(event: i32, state: i64, fl
     reverb_ui::gesture::step(event, state, flags, a, b));
 route!(Java_app_smallthingz_reverb_LibraryRouter_seek(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64,
     reverb_ui::seek::project(op, duration, start, end, value, aux));
+route!(Java_app_smallthingz_reverb_LibraryRouter_curveControls(previous: i32, hz: i32, next: i32, db: i32) -> i64,
+    reverb_ui::curve::controls(previous, hz, next, db));
+route!(Java_app_smallthingz_reverb_LibraryRouter_curveDrag(x: f32, y: f32, dx: f32, dy: f32, slop: f32,
+    left: f32, top: f32, width: f32, height: f32) -> i64,
+    reverb_ui::curve::Plot { left, top, width, height }.drag(x, y, dx, dy, slop));

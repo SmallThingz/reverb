@@ -30,4 +30,8 @@ fun main() {
         for (value in intArrayOf(Int.MIN_VALUE, -1, 0, 17, 80, .5f.toRawBits(), Int.MAX_VALUE))
             println(LibraryRouter.seek(event * 4 + target, duration, 10, 75, value, 1f.toRawBits()))
     for (facts in 0..8191) println(LibraryRouter.route(0x504c0000, facts))
+    for (hz in intArrayOf(20, 21, 999, 19999, 20000)) for (db in -96..0)
+        println(LibraryRouter.curveControls(if (hz == 20) 0 else 20, hz, if (hz == 20000) 0 else 20000, db))
+    for (dx in -190..190) for (dy in intArrayOf(-111, -4, 0, 81))
+        println(LibraryRouter.curveDrag(217f, 132f, dx.toFloat(), dy.toFloat(), 8f, 37f, 31f, 360f, 192f))
 }

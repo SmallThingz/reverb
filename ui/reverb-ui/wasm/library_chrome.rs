@@ -70,3 +70,16 @@ pub extern "C" fn seek(op: i32, duration: i32, start: i32, end: i32, value: i32,
 pub extern "C" fn player_chrome(facts: i32) -> i32 {
     reverb_ui::seek::player(facts)
 }
+
+#[no_mangle]
+pub extern "C" fn curve_controls(previous: i32, hz: i32, next: i32, db: i32) -> i64 {
+    reverb_ui::curve::controls(previous, hz, next, db)
+}
+
+#[no_mangle]
+pub extern "C" fn curve_drag(
+    x: f32, y: f32, dx: f32, dy: f32, slop: f32,
+    left: f32, top: f32, width: f32, height: f32,
+) -> i64 {
+    reverb_ui::curve::Plot { left, top, width, height }.drag(x, y, dx, dy, slop)
+}
