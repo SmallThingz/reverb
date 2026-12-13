@@ -30,6 +30,16 @@ The app links `ring.rs` into the Rust shuttle. The standalone C API in
 - AudioRecord, 8/40/1000 ms cadence, service permissions, 20 ms retry,
   stop deadlines and capture-driven durability remain outside the queue.
 
+## Control mailbox
+
+One service-lifetime Rust mailbox keeps all 68 slots in acceptance order,
+including claimed and running commands. A normal command cannot consume a
+Stop, drain, emergency or terminal reservation. On a dispatch failure only
+waiting and claimed slots become rejectable; rejection follows the same FIFO
+without constructing a list. The VM binds callback references to slots under
+the existing mailbox monitor. Its fence factory may acquire the ring monitor;
+neither Rust owner invokes a callback. An empty PCM wake crosses no mailbox JNI.
+
 ## Reproduce
 
 Linux with a JDK 21 JAVA_HOME, Kotlin/JVM (tested 2.4), C compiler and

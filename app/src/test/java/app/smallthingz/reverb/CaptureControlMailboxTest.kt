@@ -9,6 +9,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureControlMailboxTest {
+    @Test fun staleTicketsCannotBeginOrRetireAReusedSlot() {
+        val mailbox = CaptureControlMailbox<Int>()
+        offer(mailbox, 1, Receiver())
+        val head = mailbox.claim()!!
+        offer(mailbox, 2, Receiver(), CaptureControlMailbox.Kind.STOP_DRAIN)
+        offer(mailbox, 3, Receiver())
+        val drain = mailbox.claimWaiting(CaptureControlMailbox.Kind.STOP_DRAIN) {
+            assertEquals(2, it); true
+        }!!
+        assertSame(head, mailbox.claim())
+        assertEquals(CaptureControlMailbox.Phase.RUNNING, drain.phase)
+        mailbox.finish(drain)
+        offer(mailbox, 4, Receiver(), CaptureControlMailbox.Kind.STOP_DRAIN)
+        assertTrue(mailbox.begin(head))
+        mailbox.finish(head)
+        val next = mailbox.claim()!!
+        assertEquals(3, next.boundary)
+        assertTrue(mailbox.begin(next))
+        mailbox.finish(next)
+        val replacement = mailbox.claim()!!
+        assertEquals(4, replacement.boundary)
+        assertEquals(CaptureControlMailbox.Phase.FINISHED, drain.phase)
+        assertFalse(mailbox.begin(drain))
+        assertNull(mailbox.beginStopBeforeBlockedRead(drain) { error("stale ticket") })
+        assertTrue(mailbox.begin(replacement))
+        assertThrows(IllegalStateException::class.java) { mailbox.finish(drain) }
+        mailbox.finish(replacement)
+        assertFalse(mailbox.hasPending())
+        assertEquals(0, mailbox.occupied())
+    }
+
     @Test fun stopFailureAndTerminalReservationsRemainIndependentInBothAdmissionOrders() {
         for (failureFirst in listOf(false, true)) {
             val mailbox = CaptureControlMailbox<Int>()

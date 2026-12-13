@@ -1,124 +1,102 @@
 package app.smallthingz.reverb
 
-/** Bounded control ownership, including the command currently waiting for its PCM prefix. */
+import java.nio.ByteBuffer
+
+/** The monitor binds VM callbacks to Rust slots. No callback is run by native code. */
 internal class CaptureControlMailbox<B> {
     enum class Admission { ACCEPTED, CLOSED, FULL, DISPATCH_FAILED, BUSY }
     enum class Kind { NORMAL, STOP_COMMAND, STOP_DRAIN, EMERGENCY, TERMINAL }
     companion object {
         const val NORMAL_CAPACITY = 64
         const val MAX_CAPACITY = NORMAL_CAPACITY + 4
+        private const val PROBE = 1
+        private const val COMMIT = 2
+        private const val CLOSE = 3
+        private const val FALLBACK = 4
+        private const val CLAIM = 5
+        private const val BEGIN = 6
+        private const val CANDIDATE = 7
+        private const val START_WAITING = 8
+        private const val FINISH = 9
+        private const val FAIL = 10
+        private const val REJECT = 11
+        init { System.loadLibrary("reverb_file_move") }
     }
     internal enum class Phase { WAITING, CLAIMED, RUNNING, REJECT_READY, REJECT_RUNNING, FINISHED }
     class Ticket<B> internal constructor(
         val boundary: B, val kind: Kind, val work: () -> Unit, val rejected: () -> Unit,
-        internal val sequence: Long,
+        internal val slot: Int, private var state: ByteBuffer?,
     ) {
-        internal var phase = Phase.WAITING
+        internal val phase: Phase
+            get() = state?.let { Phase.entries[it.get(3 + slot).toInt() - 1] } ?: Phase.FINISHED
+        internal fun release() { state = null }
     }
+
+    private external fun nativeBytes(): Int
+    private external fun nativeStep(storage: ByteBuffer, op: Int, a: Int, b: Int): Int
+    private val state = ByteBuffer.allocateDirect(nativeBytes())
     private val tickets = arrayOfNulls<Ticket<B>>(MAX_CAPACITY)
-    private val pending = ArrayDeque<Ticket<B>>(MAX_CAPACITY)
-    private var active: Ticket<B>? = null
-    private var closed = false
-    private var terminalAccepted = false
-    private var failed = false
-    private var sequence = 0L
+    private fun step(op: Int, a: Int = 0, b: Int = 0) =
+        nativeStep(state, op, a, b).also { check(it >= -1) }
+    private fun ticket(slot: Int) = if (slot < 0) null else checkNotNull(tickets[slot])
 
-    @Synchronized fun closeAdmission() { closed = true }
+    @Synchronized fun closeAdmission() { step(CLOSE) }
+    @Synchronized fun claimTerminalAfterDispatchFailure() = step(FALLBACK) == 1
 
-    @Synchronized fun claimTerminalAfterDispatchFailure(): Boolean {
-        if (!failed || terminalAccepted) return false
-        terminalAccepted = true
-        return true
-    }
-
-    /** A null boundary declines as BUSY without owning a ticket or callback. The factory must not perform I/O. */
+    /** The boundary factory only reserves a fence under the existing mailbox → ring lock order. */
     @Synchronized fun offer(kind: Kind, boundary: () -> B?, work: () -> Unit, rejected: () -> Unit): Admission {
-        if (failed) return Admission.DISPATCH_FAILED
-        if (terminalAccepted) return Admission.CLOSED
-        if (closed && kind != Kind.TERMINAL) return Admission.CLOSED
-        // Each mandatory owner has its own reservation. In particular an accepted Stop
-        // command can enqueue its drain without consuming failure or terminal capacity.
-        val occupied = tickets.count { it?.kind == kind }
-        val capacity = if (kind == Kind.NORMAL) NORMAL_CAPACITY else 1
-        if (occupied >= capacity) return Admission.FULL
-        check(sequence < Long.MAX_VALUE)
+        val admission = Admission.entries[step(PROBE, kind.ordinal)]
+        if (admission != Admission.ACCEPTED) return admission
         val reserved = boundary() ?: return Admission.BUSY
-        val ticket = Ticket<B>(reserved, kind, work, rejected, ++sequence)
-        tickets[tickets.indexOfFirst { it == null }] = ticket
-        pending.addLast(ticket)
-        if (kind == Kind.TERMINAL) { closed = true; terminalAccepted = true }
-        return Admission.ACCEPTED
+        val slot = step(COMMIT, kind.ordinal)
+        tickets[slot] = Ticket(reserved, kind, work, rejected, slot, state)
+        return admission
     }
 
-    @Synchronized fun claim(): Ticket<B>? {
-        active?.let { return it }
-        if (failed || pending.isEmpty()) return null
-        return pending.removeFirst().also { it.phase = Phase.CLAIMED; active = it }
-    }
+    // No JNI crossing on an ordinary PCM wake with an empty command mailbox.
+    @Synchronized fun claim(): Ticket<B>? = if (state.get(1).toInt() == 0) null else ticket(step(CLAIM))
+    @Synchronized fun begin(ticket: Ticket<B>) =
+        tickets[ticket.slot] === ticket && step(BEGIN, ticket.slot) == 1
 
-    /** Dispatch failure may revoke CLAIMED work, but never a callback which already began. */
-    @Synchronized fun begin(ticket: Ticket<B>): Boolean {
-        if (ticket.phase != Phase.CLAIMED || failed) return false
-        check(active === ticket)
-        ticket.phase = Phase.RUNNING
-        return true
-    }
-
-    /** The parked head retains its ticket and fence while an exact Stop revokes its blocked read. */
-    @Synchronized fun beginStopBeforeBlockedRead(
-        blocked: Ticket<B>,
-        canUnblock: (B) -> Boolean,
-    ): Ticket<B>? {
-        if (failed || active !== blocked || blocked.phase != Phase.CLAIMED) return null
-        val stop = pending.firstOrNull { canUnblock(it.boundary) } ?: return null
-        check(pending.remove(stop))
-        stop.phase = Phase.RUNNING
-        return stop
-    }
-
-    @Synchronized fun finish(ticket: Ticket<B>) {
-        check(ticket.phase == Phase.RUNNING || ticket.phase == Phase.REJECT_RUNNING)
-        if (active === ticket) active = null
-        val index = tickets.indexOfFirst { it === ticket }
-        check(index >= 0)
-        tickets[index] = null
-        ticket.phase = Phase.FINISHED
-    }
-
-    /** The writer may retire a queued drain whose exact input it has already sealed/released. */
-    @Synchronized fun claimWaiting(kind: Kind, matches: (B) -> Boolean): Ticket<B>? {
-        if (failed) return null
-        val ticket = pending.firstOrNull { it.kind == kind && matches(it.boundary) } ?: return null
-        check(ticket.phase == Phase.WAITING && pending.remove(ticket))
-        ticket.phase = Phase.RUNNING
-        return ticket
-    }
-
-    @Synchronized fun failDispatch(): Boolean {
-        if (failed) return false
-        failed = true
-        closed = true
-        pending.clear()
-        tickets.forEach { ticket ->
-            if (ticket?.phase == Phase.WAITING || ticket?.phase == Phase.CLAIMED) {
-                ticket.phase = Phase.REJECT_READY
-                if (active === ticket) active = null
+    private fun startMatching(filter: Int, matches: (B) -> Boolean): Ticket<B>? {
+        var cursor = 0
+        while (true) {
+            val candidate = step(CANDIDATE, filter, cursor)
+            if (candidate < 0) return null
+            cursor = candidate ushr 8
+            val ticket = checkNotNull(tickets[candidate and 255])
+            if (matches(ticket.boundary)) {
+                check(tickets[ticket.slot] === ticket && step(START_WAITING, ticket.slot) == 1)
+                return ticket
             }
         }
-        return true
     }
 
-    @Synchronized fun claimRejection(): Ticket<B>? =
-        tickets.filterNotNull().filter { it.phase == Phase.REJECT_READY }.minByOrNull { it.sequence }
-            ?.also { it.phase = Phase.REJECT_RUNNING }
+    @Synchronized fun beginStopBeforeBlockedRead(blocked: Ticket<B>, canUnblock: (B) -> Boolean): Ticket<B>? =
+        if (tickets[blocked.slot] !== blocked) null else startMatching(-1 - blocked.slot, canUnblock)
 
-    @Synchronized fun hasPending(): Boolean = pending.isNotEmpty() || active != null
+    @Synchronized fun claimWaiting(kind: Kind, matches: (B) -> Boolean) = startMatching(kind.ordinal, matches)
+
+    @Synchronized fun finish(ticket: Ticket<B>) {
+        check(tickets[ticket.slot] === ticket && step(FINISH, ticket.slot) == 1)
+        tickets[ticket.slot] = null
+        ticket.release()
+    }
+
+    @Synchronized fun failDispatch() = step(FAIL) == 1
+    @Synchronized fun claimRejection() = ticket(step(REJECT))
+
     /** Internal memory bookkeeping only; never execute command or receiver callbacks here. */
     @Synchronized fun retireWaitingBoundaries(retire: (B) -> Unit) {
         tickets.forEach { ticket ->
-            if (ticket?.phase == Phase.WAITING || ticket?.phase == Phase.CLAIMED) retire(ticket.boundary)
+            when (ticket?.phase) {
+                Phase.WAITING, Phase.CLAIMED -> retire(ticket.boundary)
+                else -> Unit
+            }
         }
     }
-    @Synchronized fun hasFailed(): Boolean = failed
-    @Synchronized fun occupied(): Int = tickets.count { it != null }
+
+    @Synchronized fun hasFailed() = state.get(0).toInt() != 0
+    @Synchronized fun hasPending() = state.get(1).toInt() != 0
+    @Synchronized fun occupied() = state.get(2).toInt()
 }
