@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.nio.ByteBuffer
 import java.util.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -52,5 +53,35 @@ class RecordingMarkerWireTest {
         assertTrue(RecordingMarkerWire.encode(wire, true, 0, 0, 1, 0, 0, 0))
         assertFalse(RecordingMarkerWire.decode(wire, true, output))
         assertFalse(RecordingMarkerWire.decode(wire.copyOf(RecordingMarkerWire.LEGACY), false, output))
+    }
+
+    @Test fun oversizedProcessQueueKeepsExactlyTheNewestValidatedOwners() {
+        val random = Random(4192)
+        val blockRows = RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK
+        val bytes = ByteBuffer.allocate(RecordingMarkerWire.PROCESS_OWNER_BYTES * blockRows)
+        val retained = LongArray(MAX_PENDING_APP_PROCESSES * 3)
+        val expected = ArrayList<Triple<Int, Long, Long>>()
+        var count = 0
+        repeat(192) { block ->
+            val rows = 1 + block % blockRows
+            bytes.clear()
+            repeat(rows) {
+                val owner = Triple(random.nextInt(512) + 1, random.nextInt(64) + 1L, random.nextInt(512) + 1L)
+                expected += owner
+                bytes.putInt(owner.first).putLong(owner.second).putLong(owner.third)
+            }
+            count = RecordingMarkerWire.selectProcessOwners(bytes.array(), rows, retained, count)
+            val newest = expected.sortedWith(compareBy({ it.third }, { it.second }, { it.first }))
+                .takeLast(MAX_PENDING_APP_PROCESSES)
+            org.junit.Assert.assertEquals(newest.size, count)
+            org.junit.Assert.assertEquals(newest, List(count) {
+                Triple(retained[it * 3].toInt(), retained[it * 3 + 1], retained[it * 3 + 2])
+            })
+        }
+        bytes.clear()
+        bytes.putInt(0).putLong(1L).putLong(2L)
+        val before = retained.copyOf()
+        org.junit.Assert.assertEquals(-1, RecordingMarkerWire.selectProcessOwners(bytes.array(), 1, retained, count))
+        assertArrayEquals(before, retained)
     }
 }

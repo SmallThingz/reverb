@@ -61,3 +61,62 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_decode
     (jni.set_long_region)(env, output, 0, WORDS as i32, fields.as_ptr());
     u8::from((jni.exception_check)(env) == 0)
 }
+
+// Legacy app-process queues can exceed today's bounded shortlist. Android's
+// adapter still hashes every original row and verifies EOF, not just the winners.
+const KEEP_OWNERS: usize = 32;
+const OWNER_BYTES: usize = 20;
+const OWNERS_PER_BLOCK: usize = 64;
+type Owner = [i64; 3];
+
+fn key(owner: &Owner) -> (i64, i64, i64) {
+    (owner[2], owner[1], owner[0])
+}
+
+fn newest_process_owners(
+    wire: &[u8], retained: &mut [Owner; KEEP_OWNERS], mut count: usize,
+) -> Option<usize> {
+    if count > retained.len() || wire.len() % OWNER_BYTES != 0 { return None; }
+    for row in wire.chunks_exact(OWNER_BYTES) {
+        let pid = i64::from(i32::from_be_bytes(row[..4].try_into().ok()?));
+        let started = i64::from_be_bytes(row[4..12].try_into().ok()?);
+        let ended = i64::from_be_bytes(row[12..].try_into().ok()?);
+        if pid <= 0 || started <= 0 || ended <= 0 { return None; }
+        let owner = [pid, started, ended];
+        if count == KEEP_OWNERS {
+            if key(&owner) <= key(&retained[0]) { continue; }
+            retained.copy_within(1..count, 0);
+            count -= 1;
+        }
+        let index = retained[..count].partition_point(|row| key(row) <= key(&owner));
+        retained.copy_within(index..count, index + 1);
+        retained[index] = owner;
+        count += 1;
+    }
+    Some(count)
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_selectProcessOwners(
+    env: Env, _receiver: Object, block: Object, rows: i32, output: Object, previous: i32,
+) -> i32 {
+    let jni = &**env;
+    if block.is_null() || output.is_null() || !(1..=OWNERS_PER_BLOCK as i32).contains(&rows) ||
+        !(0..=KEEP_OWNERS as i32).contains(&previous) ||
+        (jni.get_array_length)(env, block) != (OWNERS_PER_BLOCK * OWNER_BYTES) as i32 ||
+        (jni.get_array_length)(env, output) != (KEEP_OWNERS * 3) as i32
+    { return -1; }
+    let mut bytes = [0u8; OWNERS_PER_BLOCK * OWNER_BYTES];
+    let mut retained = [[0i64; 3]; KEEP_OWNERS];
+    let length = rows * OWNER_BYTES as i32;
+    (jni.get_byte_region)(env, block, 0, length, bytes.as_mut_ptr().cast());
+    if (jni.exception_check)(env) != 0 { return -1; }
+    if previous != 0 {
+        (jni.get_long_region)(env, output, 0, previous * 3, retained.as_mut_ptr().cast());
+        if (jni.exception_check)(env) != 0 { return -1; }
+    }
+    let Some(count) = newest_process_owners(&bytes[..length as usize], &mut retained, previous as usize)
+        else { return -1 };
+    (jni.set_long_region)(env, output, 0, (count * 3) as i32, retained.as_ptr().cast());
+    if (jni.exception_check)(env) == 0 { count as i32 } else { -1 }
+}

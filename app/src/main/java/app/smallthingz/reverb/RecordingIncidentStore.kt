@@ -30,7 +30,6 @@ import java.io.IOException
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.IdentityHashMap
-import java.util.PriorityQueue
 
 internal const val EXIT_REASON_MEMORY_LIMITER = 17
 internal const val EXIT_REASON_ANOMALY = 18
@@ -2123,20 +2122,26 @@ internal object RecordingIncidentStore {
         }
         // V2 had no product limit and could persist a rotated order. Validate even the owners
         // we evict. The enclosing exact-EOF and descriptor checks precede any compaction write.
-        val newest = PriorityQueue(MAX_PENDING_APP_PROCESSES, appExitAge)
         // A failed rename may leave the prior file. Bind every owner byte, including evictions,
         // so an unrelated replacement with the same retained shortlist cannot authorize replay.
         val digest = MessageDigest.getInstance("SHA-256")
         val owners = DataInputStream(DigestInputStream(input, digest))
-        repeat(count) {
-            val owner = readOwner(owners)
-            if (newest.size < MAX_PENDING_APP_PROCESSES) newest.add(owner)
-            else if (appExitAge.compare(owner, newest.element()) > 0) {
-                newest.remove()
-                newest.add(owner)
-            }
+        val block = ByteArray(RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK * RecordingMarkerWire.PROCESS_OWNER_BYTES)
+        val newest = LongArray(MAX_PENDING_APP_PROCESSES * 3)
+        var remaining = count
+        var retained = 0
+        while (remaining > 0) {
+            val rows = minOf(remaining, RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK)
+            owners.readFully(block, 0, rows * RecordingMarkerWire.PROCESS_OWNER_BYTES)
+            retained = RecordingMarkerWire.selectProcessOwners(block, rows, newest, retained)
+            if (retained < 0) throw IOException("Invalid legacy pending app process state")
+            remaining -= rows
         }
-        return AppProcessRecoveryState(current, newest.sortedWith(appExitAge), oversizedOwnerDigest = digest.digest().asList())
+        val bounded = List(retained) {
+            val offset = it * 3
+            PendingAppProcessExit(AppProcessMarker(newest[offset].toInt(), newest[offset + 1]), newest[offset + 2])
+        }
+        return AppProcessRecoveryState(current, bounded, oversizedOwnerDigest = digest.digest().asList())
     }
 
     private fun writeProcessState(
