@@ -95,6 +95,7 @@ mod pcm_jni;
 mod phase;
 mod retention_scheduler;
 mod capture_policy;
+mod capture_ring_jni;
 mod capture_writer;
 mod wav_jni;
 mod jni;

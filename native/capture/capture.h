@@ -29,6 +29,7 @@ enum CaptureOp {
     UNBLOCKS=14, /* stop id, blocked id */
     AFTER=15, /* fence id -> current after sequence */
     BEGIN_RELEASE=16, END_RELEASE=17, STOP=18, /* preserve in-flight */
-    INPUT_FAILED=19, WRITER_FAILED=20
+    INPUT_FAILED=19, WRITER_FAILED=20,
+    TAKE=21 /* POLL and TRANSFER together, same arguments/result as POLL */
 };
 #endif

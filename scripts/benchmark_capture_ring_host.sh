@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 echo "Raw results: $out"
 src=app/src/main/java/app/smallthingz/reverb
-git show "${REVERB_BASELINE:-142bae7419055ffc219f0336822dc866c1435549}:$src/CapturePcmRing.kt" > "$out/Base.kt"
+git show "${REVERB_BASELINE:-a06330718d302cffedf1ec0bdd0fda8529e6e378}:$src/CapturePcmRing.kt" > "$out/Base.kt"
 cat > "$out/Bench.kt" <<'KT'
 package app.smallthingz.reverb
 
@@ -17,9 +17,10 @@ fun main() {
     val clock = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
     val id = Thread.currentThread().threadId()
     check(clock.isCurrentThreadCpuTimeSupported && clock.isThreadAllocatedMemorySupported)
-    for ((rate, channels, width) in listOf(Triple(44100,1,2),Triple(48000,2,2),Triple(96000,2,4))) {
+    for ((rate, channels, width, cadence) in listOf(listOf(44100,1,2,8),listOf(44100,1,2,1000),
+        listOf(48000,2,2,1000),listOf(96000,2,4,1000))) {
         val budget = CapturePcmBudget.forFormat(rate, channels, width)
-        val size = budget.maxReadBytes
+        val size = rate * cadence / 1000 * budget.frameBytes
         val q = CapturePcmRing(budget)
         val source = ByteBuffer.allocateDirect(size)
         val identity = CaptureReadIdentity(1,2,3,0,rate,channels,width,2,0)
@@ -50,9 +51,17 @@ fun main() {
     }
 }
 KT
-sed -e 's@// BASE_SCRATCH@val scratch = ByteArray(size)@' \
-    -e 's/val bytes = q.transferToWriter(packet)/q.transferToWriter(packet, scratch); val bytes = scratch/' \
-    "$out/Bench.kt" > "$out/Before.kt"
+if grep -q 'transferToWriter(packet: Packet, target:' "$out/Base.kt"; then
+    sed -e 's@// BASE_SCRATCH@val scratch = ByteArray(size)@' \
+        -e 's/val bytes = q.transferToWriter(packet)/q.transferToWriter(packet, scratch); val bytes = scratch/' \
+        "$out/Bench.kt" > "$out/Before.kt"
+else
+    cp "$out/Bench.kt" "$out/Before.kt"
+fi
+sed -i -e 's/q.poll()/q.takeForWriter(Long.MAX_VALUE)/' \
+    -e 's/q.transferToWriter(packet)/q.writerBytes(packet)/' "$out/Bench.kt"
+scripts/build-host-jni.sh "$out"
+export LD_LIBRARY_PATH="$out${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 "${KOTLINC:-kotlinc}" "$src"/{CaptureReadIdentity,CaptureControlMailbox}.kt "$out"/{Base,Before}.kt -d "$out/base"
 "${KOTLINC:-kotlinc}" "$src"/{CaptureReadIdentity,CaptureControlMailbox,CapturePcmRing}.kt "$out/Bench.kt" -d "$out/new"
 "${KOTLIN:-kotlin}" -cp "$out/base" app.smallthingz.reverb.BeforeKt > "$out/baseline.txt"

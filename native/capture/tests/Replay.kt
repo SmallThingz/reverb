@@ -11,7 +11,7 @@ private object Probe {
 
 private fun Boolean.bit() = if (this) 1L else 0L
 
-/** Run the actual Kotlin queue beside the native state, comparing every transition. */
+/** Compare every production adapter transition (or a historical Kotlin oracle) with the C probe. */
 private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
     private val q = CapturePcmRing(budget)
     private val identity = CaptureReadIdentity(epoch, 2, 3, 0, 44100, 1, budget.frameBytes, 2, 0)
@@ -193,7 +193,7 @@ private fun measure() {
         }
     }
     check(Probe.close(epoch))
-    System.err.println("Median thread ns/packet: Kotlin (2 bytes) = ${kotlin.sorted()[2]}, " +
+    System.err.println("Median thread ns/packet: queue under test (2 bytes) = ${kotlin.sorted()[2]}, " +
         "test JNI metadata only (5 calls) = ${jni.sorted()[2]}")
 }
 

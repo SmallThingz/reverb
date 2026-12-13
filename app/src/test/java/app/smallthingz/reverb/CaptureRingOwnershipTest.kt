@@ -1,0 +1,108 @@
+package app.smallthingz.reverb
+
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Test
+
+class CaptureRingOwnershipTest {
+    private fun ring() = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
+    private val identity = CaptureReadIdentity(2, 3, 4, 1, 44_100, 1, 2, 2, 0)
+
+    @Test fun maximalSequenceGapsSurviveByteAndDescriptorWrap() {
+        val ring = ring()
+        val source = ByteBuffer.allocateDirect(8)
+        fun publish(value: Int) {
+            val ticket = ring.reserve(identity, 8)!!
+            source.putLong(0, value.toLong())
+            assertTrue(ring.complete(ticket, source, 8, value.toLong(), null, 0))
+        }
+        fun drain(value: Int) {
+            val sequence = 1L + 250 * value
+            assertNull(ring.takeForWriter(sequence - 1))
+            val packet = ring.takeForWriter(sequence)!!
+            assertEquals(sequence, packet.lease.sequence)
+            assertSame(identity, packet.lease.identity)
+            assertEquals(value.toLong(), ByteBuffer.wrap(ring.writerBytes(packet)).long)
+            ring.completePacket(packet)
+        }
+        publish(0)
+        repeat(30) { i ->
+            repeat(249) {
+                assertFalse(ring.complete(ring.reserve(identity, 8)!!, source, 0, 0, null, 0))
+            }
+            publish(i + 1)
+            drain(i)
+        }
+        drain(30)
+        assertEquals(16, ring.status().highWaterBytes)
+        assertTrue(ring.isDrained())
+    }
+
+    @Test fun writerRetainsScratchWhileProducerReusesSlots() {
+        val ring = ring()
+        val space = Semaphore(3)
+        val ready = Semaphore(0)
+        val pool = Executors.newFixedThreadPool(2)
+        val total = 20_000
+        try {
+            val reader = pool.submit {
+                val source = ByteBuffer.allocateDirect(8)
+                repeat(total) { n ->
+                    space.acquire()
+                    val lease = ring.reserve(identity, 8)!!
+                    val count = 2 + (n % 4) * 2
+                    repeat(count) { source.put(it, (n + it).toByte()) }
+                    check(ring.complete(lease, source, count, n.toLong(), null, 0))
+                    ready.release()
+                }
+            }
+            val writer = pool.submit {
+                repeat(total) { n ->
+                    ready.acquire()
+                    val packet = ring.takeForWriter(Long.MAX_VALUE)!!
+                    space.release()
+                    assertEquals(n + 1L, packet.lease.sequence)
+                    assertEquals(2 + (n % 4) * 2, packet.byteCount)
+                    assertEquals(n.toLong(), packet.endedAtNanos)
+                    val scratch = ring.writerBytes(packet)
+                    repeat(packet.byteCount) { assertEquals((n + it).toByte(), scratch[it]) }
+                    ring.completePacket(packet)
+                }
+            }
+            reader.get(20, TimeUnit.SECONDS)
+            writer.get(20, TimeUnit.SECONDS)
+            assertTrue(ring.isDrained())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun lateAckCannotReachFreshOwnerOrOverrideStop() {
+        val old = ring()
+        val fresh = ring()
+        val stale = old.reserve(identity, 8)!!
+        val live = fresh.reserve(identity, 8)!!
+        val source = ByteBuffer.allocateDirect(8)
+        assertThrows(IllegalArgumentException::class.java) { fresh.complete(stale, source, 8, 0, null, 0) }
+        val fence = old.reserveFence(true)
+        old.stop(true)
+        assertTrue(old.beginForcedStopRelease())
+        old.stop(false)
+        assertFalse(old.complete(stale, source, 8, 0, null, 0))
+        assertFalse(old.prefixDrained(fence))
+        old.finishForcedStopRelease()
+        assertTrue(old.prefixDrained(fence))
+        old.completeFence(fence)
+        assertEquals(1L, fence.afterSequence)
+        assertThrows(IllegalArgumentException::class.java) { old.completeFence(fence) }
+        assertTrue(old.isDrained())
+        assertTrue(fresh.complete(live, source, 8, 0, null, 0))
+        val packet = fresh.takeForWriter(1)!!
+        assertSame(live, packet.lease)
+        fresh.completePacket(packet)
+        assertTrue(fresh.isDrained())
+    }
+}

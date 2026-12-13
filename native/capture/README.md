@@ -1,58 +1,50 @@
-# Android capture ownership candidate
+# Android capture ownership
 
-Standalone parity gate, **not linked into the app**. The current service still
-runs exactly one Kotlin queue. This Rust implementation is intended to replace
-its ownership decisions, not run beside it in production.
+The app links `ring.rs` into the Rust shuttle. The standalone C API in
+`capture.h` is a test harness, not a second queue in the service.
 
 ## Ownership contract
 
-- One handle per immutable input epoch. Keep the pointer in trusted native glue,
-  not a Java-visible integer. Serialize every operation and lifetime transition
-  under the same lock. Epoch checks reject late callbacks to a live owner;
-  they cannot validate a dangling address. Do not retain a lock across a
-  blocking microphone read, disk write, Android callback or other external code.
-- The caller retains the original destination, timestamps, admission identity
-  and format for each sequence. Validate byte limits, alignment, generation
-  and backing storage **before** ACK. A positive accepted ACK gives a staging
-  decision and offset. Under the same lock, copy from direct buffer offset zero
-  to the existing writer scratch when idle, else to the wrapping FIFO.
-  Before releasing the lock after TRANSFER, copy a non-staged packet to
-  scratch. The sink owns those bytes until DONE, including on exception.
-  No service should dispatch the above with five separate test JNI calls:
-  coalesce POLL + TRANSFER and move storage inside Rust at integration.
-- The ring charges idle staged packets until TRANSFER, regardless of when the
-  writer is scheduled. Capacity, byte high water and descriptor exhaustion
-  therefore follow the original Kotlin queue. The Rust state stores up to
-  514 metadata slots and 68 fences in one allocation. It allocates **no PCM**.
-- Failed native reads still require ACK(0). On the 250th consecutive zero
-  read, publish the input failure before the final ACK(0). Forced release
-  holds full fences until END_RELEASE. STOP drops an outstanding read;
-  generic teardown permits it. A writer failure discards queued packets but
-  does not silently acknowledge a reader or writer. Finish all fences and
-  drain before close; reopen with a fresh epoch, never reset in place.
-- Keep Android AudioRecord blocking reads, 8/40/1000 ms cadence, service and
-  foreground permissions, 20 ms retry, stop deadlines and capture-driven
-  1 Hz durability schedule outside this synchronous state machine.
+- Each input has a private direct buffer containing the Rust state and a
+  native-endian reply. The VM keeps it live through outstanding leases and
+  fences, even after retirement. No native address, JNI reference or PCM
+  pointer is retained. The ring monitor serializes every operation, including
+  copies and reference-slot updates, but never a blocking microphone read,
+  writer callback or Android lifecycle transition.
+- Rust owns FIFO admission, sequence ordering, byte and descriptor accounting,
+  scratch ownership, zero-read policy, fence cutovers, forced release and
+  terminal state. Up to 514 queued descriptors and 68 fences fit in under 4 KiB.
+  Descriptors store a 20-bit length and the gap from the previous accepted
+  sequence (at most 249 empty reads before a successful read). The front
+  stores the full sequence and logical byte start.
+- The VM retains capture identity and timestamps on the original lease. ACK
+  stages idle reads directly into the existing writer scratch, otherwise
+  into the wrapping byte FIFO. TAKE combines POLL + TRANSFER and copies
+  unstaged bytes into scratch. Only DONE releases scratch, including when
+  the sink throws. Split operations remain for ownership-boundary tests.
+- Failed reads still require ACK(0). On the 250th consecutive zero read,
+  publish the input failure before the final ACK(0). Forced release holds
+  full fences until END_RELEASE. STOP drops an outstanding read; generic
+  teardown permits it. A writer failure discards queued packets but cannot
+  silently acknowledge a reader or writer.
+- AudioRecord, 8/40/1000 ms cadence, service permissions, 20 ms retry,
+  stop deadlines and capture-driven durability remain outside the queue.
 
 ## Reproduce
 
 Linux with a JDK 21 JAVA_HOME, Kotlin/JVM (tested 2.4), C compiler and
-rustup nightly-2025-09-18 installed. No third-party crates or SDK required.
+rustup nightly-2025-09-18 installed. No SDK required for these checks:
 
     native/capture/tests/replay.sh
-    REVERB_BASELINE=142bae7 native/capture/tests/replay.sh
+    REVERB_BASELINE=a063307 native/capture/tests/replay.sh
+    bash scripts/reader-owner/check.sh
+    bash scripts/benchmark_capture_ring_host.sh
 
-The host-only C bridge is intentionally serialized, single-instance and
-test-only. Each trace row contains epoch, operation, a, b and the thirteen
-Kotlin oracle values described in capture.h. The replay checks Rust responses
-after every step and separately checks byte identity using the offsets and
-staging decisions. Timing output is a host boundary microbenchmark, not
-comparable recorder throughput: Kotlin copies a tiny payload; the JNI test
-only moves metadata and exports debug status.
-
-Before replacing Kotlin, qualify real Android lock/retirement interleavings,
-partial reads, file durability and screen-off behavior. Run Android reliability
-selectors capture_frame_identity, capture_settings_drain,
-capture_teardown_identity, capture_prepared_storage_memory,
-capture_preview_concurrency and the process-death recovery pair.
-After cutover keep the Kotlin implementation solely as a test oracle.
+Compare both trace hashes. The first checks production JNI against the
+standalone state machine; the second uses the pre-cutover Kotlin queue as
+an independent oracle. The replay checks replies after every transition
+and byte identity using the staging and offset decisions. The host benchmark
+compares full packet handoffs, not Android recorder throughput, RAM or power.
+Run CaptureRingOwnershipTest for concurrent producer/consumer wrap, forced
+release and late callback coverage. Device qualification still requires
+the capture reliability selectors and screen-off tests.

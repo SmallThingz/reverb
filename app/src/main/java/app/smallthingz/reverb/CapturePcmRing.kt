@@ -29,266 +29,245 @@ internal data class CapturePcmBudget(
     }
 }
 
-/** Variable-sized FIFO reservations avoid charging an entire background batch for an 8 ms read. */
+/**
+ * The monitor serializes the Rust FIFO, its VM references and PCM moves together.
+ * It is never held across AudioRecord, a writer callback or an Android transition.
+ */
 internal class CapturePcmRing(val budget: CapturePcmBudget) {
     companion object {
-        // At the reader's normal 20 ms empty-read retry cadence this allows about five seconds.
         const val MAX_CONSECUTIVE_EMPTY_READS = 250
+        // Same wire operations as native/capture/ring.rs.
+        private const val RESERVE = 1
+        private const val ACK = 2
+        private const val POLL = 3
+        private const val TRANSFER = 4
+        private const val DONE = 5
+        private const val FENCE = 6
+        private const val OPTIONAL = 7
+        private const val STOP_FENCE = 8
+        private const val PREFIX = 9
+        private const val PREPARE = 10
+        private const val MAY_EXECUTE = 11
+        private const val RELEASE_PAUSE = 12
+        private const val FINISH = 13
+        private const val UNBLOCKS = 14
+        private const val AFTER = 15
+        private const val BEGIN_RELEASE = 16
+        private const val END_RELEASE = 17
+        private const val STOP = 18
+        private const val INPUT_FAILED = 19
+        private const val WRITER_FAILED = 20
+        private const val TAKE = 21
+
+        init { System.loadLibrary("reverb_file_move") }
     }
     enum class Terminal { EXHAUSTED, STOP, TEARDOWN, WRITER_FAILURE, INPUT_FAILURE }
+
+    // A lease is published to the writer once, only after ACK. Do not allocate a
+    // second packet for each 8 ms foreground read or retain mutable reader state.
     class Lease internal constructor(
         internal val owner: CapturePcmRing, internal val start: Long,
         val sequence: Long, val identity: CaptureReadIdentity, val requestedBytes: Int,
-    )
-    class Packet internal constructor(
-        val lease: Lease, val byteCount: Int, val endedAtNanos: Long,
-        val captureStartedAtNanos: Long?, val endedAtMillis: Long,
-    )
+    ) : Packet() {
+        override val lease: Lease get() = this
+    }
+    sealed class Packet {
+        abstract val lease: Lease
+        var byteCount: Int = 0
+            private set
+        var endedAtNanos: Long = 0
+            private set
+        var captureStartedAtNanos: Long? = null
+            private set
+        var endedAtMillis: Long = 0
+            private set
+        internal var staged: Boolean = false
+            private set
+
+        internal fun publish(count: Int, end: Long, start: Long?, millis: Long, scratch: Boolean) {
+            byteCount = count
+            endedAtNanos = end
+            captureStartedAtNanos = start
+            endedAtMillis = millis
+            staged = scratch
+        }
+    }
     class Fence internal constructor(
-        internal val owner: CapturePcmRing, afterSequence: Long, val pauseAdmission: Boolean,
-        internal val waitForNativeReturn: Boolean, deferPause: Boolean,
+        internal val owner: CapturePcmRing, internal val id: Long,
+        internal val waitForNativeReturn: Boolean,
     ) {
-        @Volatile var afterSequence = afterSequence
-            internal set
-        internal var completed = false
-        internal var admissionPaused = pauseAdmission && !deferPause
+        internal var completedAfter = -1L
+        val afterSequence: Long get() = owner.after(this)
     }
     data class Status(val terminal: Terminal?, val occupiedBytes: Int, val highWaterBytes: Int,
         val occupiedPackets: Int, val highWaterPackets: Int, val reading: Boolean, val fence: Boolean)
 
+    private external fun nativeBytes(): Int
+    private external fun nativeInit(storage: ByteBuffer, frame: Int, max: Int, capacity: Int, slots: Int): Int
+    private external fun nativeStep(storage: ByteBuffer, op: Int, a: Long, b: Long): Long
+
+    // One allocation per input epoch, not a native handle. A late callback keeps
+    // this owner live; retiring an input cannot free or repurpose the storage.
+    private val state = ByteBuffer.allocateDirect(nativeBytes()).order(java.nio.ByteOrder.nativeOrder())
+    private val base = nativeInit(state, budget.frameBytes, budget.maxReadBytes, budget.ringBytes, budget.packetCount)
+        .also { check(it >= 0) }
     private val bytes = ByteArray(budget.ringBytes)
     private val writerScratch = ByteArray(budget.maxReadBytes)
     val writerScratchBytes: Int get() = writerScratch.size
     private val events = arrayOfNulls<Packet>(budget.packetCount)
-    private var eventHead = 0
-    private var eventCount = 0
-    private var tail = 0L
-    private var sequence = 0L
     private var reading: Lease? = null
-    private var consecutiveEmptyReads = 0
     private var writing: Packet? = null
-    private var headInScratch = false
-    private var writerTransferred = false
-    private var fenceCount = 0
-    private var pausedFences = 0
-    private var deferredPause: Fence? = null
-    private var terminal: Terminal? = null
-    private var forcedStopReleasePending = false
     private var exhaustion: IOException? = null
-    private var highWaterBytes = 0
-    private var highWaterPackets = 0
+
+    private fun word(index: Int) = state.getLong(base + index * 8)
+    private fun step(op: Int, a: Long = 0, b: Long = 0) = nativeStep(state, op, a, b)
+    private fun flag(index: Int) = word(index) != 0L
+    private fun terminal() = Terminal.entries.getOrNull(word(3).toInt() - 1)
 
     @Synchronized fun reserve(identity: CaptureReadIdentity, requestedBytes: Int): Lease? {
-        if (terminal != null || pausedFences != 0) return null
-        check(reading == null)
-        require(identity.frameBytes == budget.frameBytes && requestedBytes in 1..budget.maxReadBytes &&
-            requestedBytes % budget.frameBytes == 0)
-        val occupied = ringBytesInUse()
-        val packets = eventCount + if (writing != null && !writerTransferred) 1 else 0
-        val readBytes = minOf(requestedBytes, bytes.size - occupied)
-        if (packets == events.size || readBytes == 0) {
-            exhaustion = IOException("Capture PCM backlog exhausted: $occupied/${bytes.size} ring bytes, " +
-                "$packets/${events.size} packet slots, $requestedBytes bytes requested")
-            terminal = Terminal.EXHAUSTED
+        val sequence = step(RESERVE, requestedBytes.toLong(), identity.frameBytes.toLong())
+        if (sequence < 0) {
+            check(reading == null)
+            require(identity.frameBytes == budget.frameBytes && requestedBytes in 1..budget.maxReadBytes &&
+                requestedBytes % budget.frameBytes == 0)
+            error("Capture sequence or byte position overflow")
+        }
+        if (sequence == 0L) {
+            if (exhaustion == null && terminal() == Terminal.EXHAUSTED) {
+                exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${bytes.size} ring bytes, " +
+                    "${word(2)}/${events.size} packet slots, $requestedBytes bytes requested")
+            }
             return null
         }
-        if (packets == 0) tail = 0
-        check(sequence < Long.MAX_VALUE && tail <= Long.MAX_VALUE - readBytes)
-        val lease = Lease(this, tail, ++sequence, identity, readBytes)
-        tail += readBytes
-        reading = lease
-        highWaterBytes = maxOf(highWaterBytes, outstandingBytes())
-        highWaterPackets = maxOf(highWaterPackets, outstandingPackets())
-        return lease
+        return Lease(this, word(2), sequence, identity, word(1).toInt()).also { reading = it }
     }
 
-    /** Caller acknowledges native return even on error; rejected bytes are never copied into live PCM. */
     @Synchronized fun complete(
         lease: Lease, source: ByteBuffer, count: Int, endedAtNanos: Long,
         captureStartedAtNanos: Long?, endedAtMillis: Long,
     ): Boolean {
-        require(lease.owner === this && reading === lease)
-        require(count in 0..lease.requestedBytes && count % budget.frameBytes == 0)
-        require(source.limit() >= count)
-        if (count > 0) consecutiveEmptyReads = 0
-        else if (terminal == null && ++consecutiveEmptyReads == MAX_CONSECUTIVE_EMPTY_READS) {
-            terminal = Terminal.INPUT_FAILURE
-            // The native reader publishes the failure before acknowledging this final lease.
-            throw IOException("AudioRecord returned zero bytes on $consecutiveEmptyReads consecutive blocking reads")
+        require(reading === lease && source.limit() >= count)
+        val result = step(ACK, lease.sequence, count.toLong())
+        if (result == -2L) {
+            // The final lease stays live until the input owner has published the error.
+            throw IOException("AudioRecord returned zero bytes on $MAX_CONSECUTIVE_EMPTY_READS consecutive blocking reads")
         }
-        val keep = count > 0 && terminal != Terminal.STOP && terminal != Terminal.WRITER_FAILURE && terminal != Terminal.INPUT_FAILURE
-        val used = if (keep) count else 0
-        check(tail == lease.start + lease.requestedBytes)
-        tail = lease.start + used
+        require(result >= 0)
         reading = null
-        if (keep) {
-            // An empty FIFO and no active sink give this packet exclusive scratch access.
-            // Still charge the full ring reservation until transfer: admission, sequence
-            // fences and exhaustion must not depend on when the writer gets scheduled.
-            source.position(0)
-            if (writing == null && eventCount == 0) {
-                source.get(writerScratch, 0, count)
-                headInScratch = true
-            } else {
-                val offset = (lease.start % bytes.size).toInt()
-                val first = minOf(count, bytes.size - offset)
-                source.get(bytes, offset, first)
-                if (first < count) source.get(bytes, 0, count - first)
-            }
-            enqueue(Packet(lease, count, endedAtNanos, captureStartedAtNanos, endedAtMillis))
+        if (result == 0L) return false
+        val staged = flag(1)
+        source.position(0)
+        if (staged) {
+            source.get(writerScratch, 0, count)
+        } else {
+            val offset = word(2).toInt()
+            val first = minOf(count, bytes.size - offset)
+            source.get(bytes, offset, first)
+            if (first < count) source.get(bytes, 0, count - first)
         }
-        return keep
+        lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis, staged)
+        events[word(13).toInt()] = lease
+        return true
     }
 
-    /** Only the intent phase of an exact Stop can exclude an outstanding native reservation. */
     @Synchronized fun reserveFence(
         pauseAdmission: Boolean, waitForNativeReturn: Boolean = true,
         deferPauseUntilPrefixDrained: Boolean = false,
     ): Fence {
-        check(fenceCount < CaptureControlMailbox.MAX_CAPACITY)
         check(waitForNativeReturn || pauseAdmission)
         require(!deferPauseUntilPrefixDrained || (pauseAdmission && waitForNativeReturn))
-        // A later control freezes the preceding deferred cutover BEFORE taking its own
-        // prefix. Otherwise that cutover could expand past this control's PCM boundary.
-        activateDeferredPause()
-        fenceCount++
-        val token = Fence(this, sequence, pauseAdmission, waitForNativeReturn, deferPauseUntilPrefixDrained)
-        if (deferPauseUntilPrefixDrained) deferredPause = token
-        else if (pauseAdmission) pausedFences++
-        return token
+        val flags = (if (pauseAdmission) 1L else 0L) or (if (waitForNativeReturn) 2L else 0L) or
+            (if (deferPauseUntilPrefixDrained) 4L else 0L)
+        return Fence(this, step(FENCE, flags).also { check(it > 0) }, waitForNativeReturn)
     }
-
-    /** Optional observations cannot freeze a pending cutover. Check and reserve under the same ring lock. */
     @Synchronized fun tryReserveOptionalFence(): Fence? {
-        if (deferredPause != null) return null
-        return reserveFence(pauseAdmission = false)
+        val id = step(OPTIONAL)
+        check(id >= 0)
+        return if (id == 0L) null else Fence(this, id, true)
+    }
+    @Synchronized fun reserveStopFence(onlyIfReading: Boolean): Fence {
+        val id = step(STOP_FENCE, if (onlyIfReading) 1 else 0)
+        check(id > 0)
+        return Fence(this, id, onlyIfReading && reading == null)
     }
 
-    /** The head keeps its ticket while any reads admitted during its older prefix drain settle. */
-    @Synchronized fun prepareFenceForExecution(token: Fence): Boolean {
-        if (!prefixDrained(token)) return false
-        if (deferredPause === token) activateDeferredPause()
-        return prefixDrained(token)
+    private fun control(op: Int, token: Fence, other: Long = 0L): Long {
+        require(token.owner === this && token.completedAfter < 0)
+        return step(op, token.id, other).also { check(it >= 0) }
     }
-
-    private fun activateDeferredPause() {
-        val token = deferredPause ?: return
-        deferredPause = null // Activation is once-only, even after the executing owner releases its pause.
-        token.afterSequence = sequence
-        token.admissionPaused = true
-        pausedFences++
-    }
-    @Synchronized fun reserveStopFence(onlyIfReading: Boolean): Fence =
-        reserveFence(pauseAdmission = true, waitForNativeReturn = onlyIfReading && reading == null)
-
-    @Synchronized fun prefixDrained(token: Fence): Boolean {
-        require(token.owner === this && !token.completed)
-        if (token.waitForNativeReturn && forcedStopReleasePending) return false
-        val oldest = writing?.lease ?: events[eventHead]?.lease
-            ?: reading?.takeIf { token.waitForNativeReturn } ?: return true
-        return oldest.sequence > token.afterSequence
-    }
+    @Synchronized private fun after(token: Fence) =
+        if (token.completedAfter >= 0) token.completedAfter else control(AFTER, token)
+    @Synchronized fun prefixDrained(token: Fence) = control(PREFIX, token) != 0L
+    @Synchronized fun prepareFenceForExecution(token: Fence) = control(PREPARE, token) != 0L
+    @Synchronized fun fenceMayExecute(token: Fence) = control(MAY_EXECUTE, token) != 0L
     @Synchronized fun stopCanUnblockFence(stop: Fence, blocked: Fence): Boolean {
-        val nativeRead = reading ?: return false
-        return !stop.waitForNativeReturn && blocked.waitForNativeReturn &&
-            nativeRead.sequence <= blocked.afterSequence && prefixDrained(stop)
+        require(blocked.owner === this && blocked.completedAfter < 0)
+        return control(UNBLOCKS, stop, blocked.id) != 0L
     }
+    @Synchronized fun completeFence(token: Fence) {
+        val finalSequence = control(AFTER, token)
+        control(FINISH, token)
+        token.completedAfter = finalSequence
+    }
+    @Synchronized fun releaseFencePause(token: Fence) { control(RELEASE_PAUSE, token) }
+    @Synchronized fun beginForcedStopRelease() = step(BEGIN_RELEASE) == 1L
+    @Synchronized fun finishForcedStopRelease() { check(step(END_RELEASE) == 1L) }
 
-    /** Win native cleanup while the read still holds the full fence. */
-    @Synchronized fun beginForcedStopRelease(): Boolean {
-        if (reading == null || forcedStopReleasePending) return false
-        forcedStopReleasePending = true
-        return true
-    }
-
-    @Synchronized fun finishForcedStopRelease() {
-        check(forcedStopReleasePending)
-        forcedStopReleasePending = false
-    }
-    @Synchronized fun poll(throughSequence: Long = Long.MAX_VALUE): Packet? {
-        check(writing == null)
-        if (eventCount == 0) return null
-        val packet = checkNotNull(events[eventHead])
-        if (packet.lease.sequence > throughSequence) return null
-        events[eventHead] = null; eventHead = (eventHead + 1) % events.size; eventCount--
+    private fun claim(op: Int, through: Long): Packet? {
+        val sequence = step(op, through)
+        check(sequence >= 0)
+        if (sequence == 0L) return null
+        val index = word(13).toInt()
+        val packet = checkNotNull(events[index])
+        check(packet.lease.sequence == sequence)
+        events[index] = null
         writing = packet
         return packet
     }
-    /** Borrow the first byteCount bytes until completePacket, even if the sink throws. */
+    private fun copyToScratch(packet: Packet) {
+        if (packet.staged) return
+        val offset = (packet.lease.start % bytes.size).toInt()
+        val first = minOf(packet.byteCount, bytes.size - offset)
+        bytes.copyInto(writerScratch, 0, offset, offset + first)
+        if (first < packet.byteCount) bytes.copyInto(writerScratch, first, 0, packet.byteCount - first)
+    }
+    // The service always takes the head and scratch together. Keep the split
+    // operations below for tests of the pre-transfer ownership boundary.
+    @Synchronized fun takeForWriter(throughSequence: Long): Packet? =
+        claim(TAKE, throughSequence)?.also { copyToScratch(it) }
+
+    fun writerBytes(packet: Packet): ByteArray {
+        check(packet === writing)
+        return writerScratch
+    }
+    @Synchronized fun poll(throughSequence: Long = Long.MAX_VALUE): Packet? = claim(POLL, throughSequence)
     @Synchronized fun transferToWriter(packet: Packet): ByteArray {
         require(writing === packet)
-        check(!writerTransferred)
-        if (!headInScratch) {
-            val offset = (packet.lease.start % bytes.size).toInt()
-            val first = minOf(packet.byteCount, bytes.size - offset)
-            bytes.copyInto(writerScratch, 0, offset, offset + first)
-            if (first < packet.byteCount) bytes.copyInto(writerScratch, first, 0, packet.byteCount - first)
-        }
-        writerTransferred = true
+        check(step(TRANSFER, packet.lease.sequence) == 1L)
+        copyToScratch(packet)
         return writerScratch
     }
     @Synchronized fun completePacket(packet: Packet) {
         require(writing === packet)
+        check(step(DONE, packet.lease.sequence) == 1L)
         writing = null
-        headInScratch = false
-        writerTransferred = false
     }
-    @Synchronized fun fenceMayExecute(token: Fence): Boolean {
-        require(token.owner === this && !token.completed)
-        check(prefixDrained(token))
-        return terminal == null
-    }
-    @Synchronized fun completeFence(token: Fence) {
-        require(token.owner === this && !token.completed)
-        token.completed = true
-        if (deferredPause === token) deferredPause = null
-        fenceCount--
-        if (token.admissionPaused) pausedFences--
-        check(fenceCount >= 0 && pausedFences >= 0)
-    }
-    /** Keep the control's FIFO ownership while releasing only its native-admission pause. */
-    @Synchronized fun releaseFencePause(token: Fence) {
-        require(token.owner === this && !token.completed)
-        check(prefixDrained(token) && deferredPause !== token)
-        if (token.admissionPaused) {
-            token.admissionPaused = false
-            pausedFences--
-        }
-        check(pausedFences >= 0)
-    }
-    @Synchronized fun stop(preserveInFlight: Boolean) {
-        if (terminal == null || (terminal == Terminal.TEARDOWN && !preserveInFlight)) {
-            terminal = if (preserveInFlight) Terminal.TEARDOWN else Terminal.STOP
-        }
-    }
-    @Synchronized fun inputFailed() { if (terminal != Terminal.WRITER_FAILURE) terminal = Terminal.INPUT_FAILURE }
+
+    @Synchronized fun stop(preserveInFlight: Boolean) { check(step(STOP, if (preserveInFlight) 1 else 0) == 1L) }
+    @Synchronized fun inputFailed() { check(step(INPUT_FAILED) == 1L) }
     @Synchronized fun writerFailed() {
-        terminal = Terminal.WRITER_FAILURE
-        events.fill(null); eventHead = 0; eventCount = 0
+        check(step(WRITER_FAILED) == 1L)
+        events.fill(null)
     }
-    private fun outstandingPackets() = eventCount + (if (reading != null) 1 else 0) + (if (writing != null) 1 else 0)
-    // Physical ownership follows capture order. A transferred packet still owns its fence in writer scratch.
-    private fun ringBytesInUse(): Int {
-        val writerLease = if (writerTransferred) null else writing?.lease
-        val oldest = writerLease ?: events[eventHead]?.lease ?: reading ?: return 0
-        return (tail - oldest.start).toInt()
-    }
-    private fun outstandingBytes() = ringBytesInUse() + if (writerTransferred) checkNotNull(writing).byteCount else 0
-    @Synchronized fun status() = Status(terminal, outstandingBytes(), highWaterBytes,
-        outstandingPackets(), highWaterPackets, reading != null, fenceCount != 0)
-    @Synchronized fun exhaustionFailure() = if (terminal == Terminal.EXHAUSTED) exhaustion else null
-    // Native completion or the last pause release owns resumption. Capacity remains an
-    // admission check so a full ring still reports exhaustion instead of silently parking.
-    @Synchronized fun canScheduleRead(): Boolean = terminal == null && pausedFences == 0 && reading == null
+    @Synchronized fun status() = Status(terminal(), word(4).toInt(), word(5).toInt(),
+        word(6).toInt(), word(7).toInt(), flag(8), flag(9))
+    @Synchronized fun exhaustionFailure() = if (terminal() == Terminal.EXHAUSTED) exhaustion else null
+    @Synchronized fun canScheduleRead(): Boolean = flag(10)
     @Synchronized fun shouldRescheduleRead(): Boolean {
-        if (terminal != null) return false
+        if (terminal() != null) return false
         check(reading == null) { "Native acknowledgement left its lease owned" }
-        return pausedFences == 0
+        return flag(10)
     }
-    @Synchronized fun hasQueuedPackets(): Boolean = eventCount != 0
-    @Synchronized fun isDrained() = reading == null && writing == null && eventCount == 0 && !forcedStopReleasePending
-    private fun enqueue(event: Packet) {
-        check(eventCount < events.size)
-        events[(eventHead + eventCount) % events.size] = event; eventCount++
-    }
+    @Synchronized fun hasQueuedPackets() = flag(12)
+    @Synchronized fun isDrained() = flag(11)
 }

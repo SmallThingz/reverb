@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 src=app/src/main/java/app/smallthingz/reverb
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+scripts/build-host-jni.sh "$out"
+export LD_LIBRARY_PATH="$out${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 if [[ -n ${BASELINE:-} ]]; then
     git show "$BASELINE:$src/CaptureIoCoordinator.kt" > "$out/CaptureIoCoordinator.kt"
 else

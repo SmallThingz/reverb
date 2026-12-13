@@ -3,7 +3,7 @@
 
 // The C ABI accepts arbitrary integers. Reject unknown opcodes without casting to enum.
 const STATUS: i32 = 0;
-const RESERVE: i32 = 1;
+pub const RESERVE: i32 = 1;
 const ACK: i32 = 2;
 const POLL: i32 = 3;
 const TRANSFER: i32 = 4;
@@ -23,10 +23,19 @@ const END_RELEASE: i32 = 17;
 const STOP: i32 = 18;
 const INPUT_FAILED: i32 = 19;
 const WRITER_FAILED: i32 = 20;
+// Production writer claims its scratch and packet in one transition.
+const TAKE: i32 = 21;
 
 const MAX_PACKETS: usize = 514;
 const MAX_FENCES: usize = 68;
 const NO_PROGRESS: u16 = 250;
+// A successful packet can have at most 249 zero reads before it. All other
+// dropped reads are terminal. Byte starts are contiguous while a FIFO exists.
+// Store only the length and the gap to the preceding accepted sequence.
+const LENGTH_BITS: u32 = 20;
+const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
+const MAX_READ: i32 = 786_432;
+const _: () = assert!(MAX_READ as u32 <= LENGTH_MASK && (NO_PROGRESS as u32) <= u32::MAX >> LENGTH_BITS);
 pub const INVALID: i64 = -1;
 pub const INPUT_STALLED: i64 = -2;
 
@@ -62,7 +71,9 @@ pub struct Ring {
     max_read: i32,
     capacity: i32,
     slots: usize,
-    queue: [Packet; MAX_PACKETS],
+    queue: [u32; MAX_PACKETS],
+    first_start: i64,
+    first_sequence: i64,
     head: usize,
     queued: usize,
     sequence: i64,
@@ -86,7 +97,7 @@ impl Ring {
     pub fn new(epoch: i64, frame: i32, max_read: i32, capacity: i32, slots: i32) -> Option<Self> {
         if epoch <= 0
             || !(1..=8).contains(&frame)
-            || !(1..=786432).contains(&max_read)
+            || !(1..=MAX_READ).contains(&max_read)
             || max_read % frame != 0
             || capacity < 2 * max_read
             || capacity % frame != 0
@@ -101,7 +112,9 @@ impl Ring {
             max_read,
             capacity,
             slots: slots as usize,
-            queue: [Packet::default(); MAX_PACKETS],
+            queue: [0; MAX_PACKETS],
+            first_start: 0,
+            first_sequence: 0,
             head: 0,
             queued: 0,
             sequence: 0,
@@ -123,7 +136,11 @@ impl Ring {
     }
 
     fn front(&self) -> Option<Packet> {
-        (self.queued != 0).then(|| self.queue[self.head])
+        (self.queued != 0).then(|| Packet {
+            sequence: self.first_sequence,
+            start: self.first_start,
+            bytes: (self.queue[self.head] & LENGTH_MASK) as i32,
+        })
     }
 
     // A transferred packet still owns a sequence, but no longer occupies FIFO bytes.
@@ -151,6 +168,7 @@ impl Ring {
         self.packets() == 0 && !self.releasing
     }
 
+    #[allow(dead_code)] // The Android and standalone entry points use different helpers.
     pub fn can_close(&self) -> bool {
         self.drained() && self.controls == 0
     }
@@ -194,7 +212,7 @@ impl Ring {
     }
 
     fn complete(&mut self, sequence: i64, count: i64, output: &mut [i64; 13]) -> i64 {
-        let Some(mut p) = self.reading else {
+        let Some(p) = self.reading else {
             return INVALID;
         };
         if p.sequence != sequence
@@ -203,6 +221,7 @@ impl Ring {
         {
             return INVALID;
         }
+        let gap = u32::from(self.empty) + 1;
         if count > 0 {
             self.empty = 0;
         } else if self.terminal == Terminal::Open {
@@ -226,8 +245,11 @@ impl Ring {
         output[1] = (self.queued == 0 && self.writing.is_none()) as i64;
         output[2] = p.start % self.capacity as i64;
         self.tail += count;
-        p.bytes = count as i32;
-        self.queue[(self.head + self.queued) % self.slots] = p;
+        if self.queued == 0 {
+            self.first_sequence = p.sequence;
+            self.first_start = p.start;
+        }
+        self.queue[(self.head + self.queued) % self.slots] = (gap << LENGTH_BITS) | count as u32;
         self.queued += 1;
         1
     }
@@ -241,6 +263,10 @@ impl Ring {
         };
         self.head = (self.head + 1) % self.slots;
         self.queued -= 1;
+        if self.queued != 0 {
+            self.first_sequence += i64::from(self.queue[self.head] >> LENGTH_BITS);
+            self.first_start += i64::from(p.bytes);
+        }
         self.writing = Some(p);
         output[1] = p.bytes as i64;
         output[2] = p.start;
@@ -359,7 +385,13 @@ impl Ring {
             STATUS => 1,
             RESERVE => self.reserve(a, b, output),
             ACK => self.complete(a, b, output),
-            POLL => self.poll(a, output),
+            POLL | TAKE => {
+                let result = self.poll(a, output);
+                if op == TAKE && result > 0 {
+                    self.transferred = true;
+                }
+                result
+            }
             TRANSFER | DONE => {
                 if self.writing.is_none_or(|p| p.sequence != a) {
                     return INVALID;
@@ -432,6 +464,19 @@ impl Ring {
             }
             _ => INVALID,
         }
+    }
+
+    #[allow(dead_code)] // The Android and standalone entry points use different helpers.
+    pub fn exhaustion(&self) -> Option<(i64, i64)> {
+        (self.terminal == Terminal::Exhausted).then(|| (
+            self.used(), self.queued as i64 + i64::from(self.writing.is_some() && !self.transferred),
+        ))
+    }
+
+    // Reference slots are managed by the VM; only this owner changes FIFO order.
+    #[allow(dead_code)] // The Android and standalone entry points use different helpers.
+    pub fn event_slot(&self, op: i32) -> usize {
+        if op == ACK { (self.head + self.queued) % self.slots } else { self.head }
     }
 
     pub fn step(&mut self, op: i32, a: i64, b: i64) -> [i64; 13] {

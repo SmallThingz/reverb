@@ -324,10 +324,10 @@ internal class CaptureIoCoordinator(
         }
         val current = boundary?.input ?: input ?: return
         val ring = current.storage.ring
-        val packet = ring.poll(boundary?.fence?.afterSequence ?: Long.MAX_VALUE)
+        val packet = ring.takeForWriter(boundary?.fence?.afterSequence ?: Long.MAX_VALUE)
         if (packet != null) {
             try {
-                onPacket(current, packet, ring.transferToWriter(packet))
+                onPacket(current, packet, ring.writerBytes(packet))
                 current.processedFrames += packet.byteCount / packet.lease.identity.frameBytes
             } catch (error: Throwable) {
                 ring.writerFailed()

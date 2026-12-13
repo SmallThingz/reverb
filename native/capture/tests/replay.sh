@@ -17,6 +17,9 @@ if [[ -n "${REVERB_BASELINE:-}" ]]; then
         git show "$REVERB_BASELINE:$src/$file.kt" > "$out/$file.kt"
     done
     src=$out
+else
+    scripts/build-host-jni.sh "$out"
+    export LD_LIBRARY_PATH="$out${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 files=("$src"/{CaptureControlMailbox,CaptureReadIdentity,CapturePcmRing}.kt)
 if grep -q 'transferToWriter(packet: Packet, target:' "$src/CapturePcmRing.kt"; then
