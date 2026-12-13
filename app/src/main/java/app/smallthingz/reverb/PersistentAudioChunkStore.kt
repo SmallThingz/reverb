@@ -3010,6 +3010,8 @@ internal class PersistentAudioChunkStore internal constructor(
         record: ChunkRecord,
         offset: Long,
         count: Long,
+        suffix: Long,
+        scratch: ByteArray,
         output: RandomAccessFile,
         retainedChecksum: CRC32,
     ): CopyDigest = RandomAccessFile(record.file, "r").use { input ->
@@ -3018,7 +3020,6 @@ internal class PersistentAudioChunkStore internal constructor(
         val digest = MessageDigest.getInstance("SHA-256")
         val payloadChecksum = CRC32()
         val headerSize = Math.toIntExact(record.payloadOffsetBytes)
-        val scratch = retentionBufferFor(maxOf(record.payloadBytes, record.payloadOffsetBytes))
         input.readFully(scratch, 0, headerSize)
         digest.update(scratch, 0, headerSize)
         fun copySection(length: Long, retain: Boolean) {
@@ -3037,7 +3038,7 @@ internal class PersistentAudioChunkStore internal constructor(
         }
         copySection(offset, false)
         copySection(count, true)
-        copySection(record.payloadBytes - offset - count, false)
+        copySection(suffix, false)
         if (input.read() != -1) throw IOException("Retention source chunk size changed: ${record.id}")
         if (payloadChecksum.value.toInt() != record.payloadChecksum) {
             throw IOException("Retention source chunk checksum changed: ${record.id}")
@@ -3055,12 +3056,9 @@ internal class PersistentAudioChunkStore internal constructor(
         val previousContinuation = pendingCaptureContinuationId
         pendingCaptureContinuationId = null
         require(record.refCount == 0) { "Cannot truncate a referenced chunk" }
-        require(payloadBytes in 1 until record.payloadBytes) { "Invalid truncated payload size: $payloadBytes" }
-        require(payloadBytes % record.frameBytes.toLong() == 0L) { "Truncated payload must be frame aligned" }
-        require(sourcePayloadOffsetBytes >= 0L) { "Invalid source payload offset" }
-        require(sourcePayloadOffsetBytes % record.frameBytes.toLong() == 0L) { "Source offset must be frame aligned" }
-        require(sourcePayloadOffsetBytes + payloadBytes <= record.payloadBytes) { "Truncated payload exceeds source" }
-        val preservesTail = sourcePayloadOffsetBytes > 0L && sourcePayloadOffsetBytes + payloadBytes == record.payloadBytes
+        val suffix = CaptureWriter.trimSuffix(record.payloadBytes, sourcePayloadOffsetBytes, payloadBytes, record.frameBytes)
+        require(suffix >= 0L) { "Invalid retained PCM span" }
+        val preservesTail = suffix == 0L
 
         if (record === activeRecord) finalizeActiveLocked()
         if (record.state != ChunkState.FINALIZED) throw IOException("Retention source chunk is not finalized: ${record.id}")
@@ -3097,7 +3095,11 @@ internal class PersistentAudioChunkStore internal constructor(
             output = RandomAccessFile(temp, "rw")
             writeInitialChunkHeader(replacement, output)
             val checksum = CRC32()
-            val originalFileDigest = copyVerifiedRetentionRange(record, sourcePayloadOffsetBytes, payloadBytes, output, checksum)
+            // The store monitor serializes these full reads. Reuse only the bytes, never a digest.
+            val scratch = retentionBufferFor(maxOf(record.payloadBytes, record.payloadOffsetBytes))
+            val originalFileDigest = copyVerifiedRetentionRange(
+                record, sourcePayloadOffsetBytes, payloadBytes, suffix, scratch, output, checksum,
+            )
             replacement.payloadBytes = payloadBytes
             replacement.sampleFrames = payloadBytes / replacement.frameBytes.toLong()
             replacement.payloadChecksum = checksum.value.toInt()
@@ -3106,12 +3108,13 @@ internal class PersistentAudioChunkStore internal constructor(
             val closing = output
             output = null
             closing.close()
-            val replacementFileDigest = FileInputStream(temp).use(::sha256)
+            fun digest(file: File) = FileInputStream(file).use { transferWithSha256(it, null, scratch) }
+            val replacementFileDigest = digest(temp)
             try {
                 invalidateChunkHeaderCache(record.file)
                 atomicChunkReplace(temp, record.file)
             } catch (moveError: Exception) {
-                val observedTarget = runCatching { FileInputStream(record.file).use(::sha256) }.getOrNull()
+                val observedTarget = runCatching { digest(record.file) }.getOrNull()
                 when (
                     classifyAtomicChunkReplacementAfterFailure(
                         original = originalFileDigest,

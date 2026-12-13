@@ -442,8 +442,7 @@ internal class NativeLibraryController(
         val plan = LibraryRouter.route(0x4c530006,
             (if (hasLoaded) 1 else 0) or (if (saveJobsReadiness.loaded) 2 else 0) or
             (if (loadFailed) 4 else 0) or (if (saveJobsReadiness.recoveryFailure != null) 8 else 0) or
-            (if (deletionState.acceptsDeletions) 16 else 0) or (if (checkingDeletionConsent) 32 else 0) or
-            (if (awaitingDeletionPrompt) 64 else 0) or
+            deletionState.trashFacts(checkingDeletionConsent, awaitingDeletionPrompt) or
             (if (automaticPlaybackOwner != null && expandedRecordingOwner === automaticPlaybackOwner) 128 else 0) or
             (if (waveformCatalogReady) 256 else 0))
         publish(NativeLibraryPresentation(
@@ -1043,7 +1042,7 @@ internal class NativeLibraryController(
     }
 
     fun deleteRecordings(targets: Collection<RecordingEntity>) {
-        if (closed || checkingDeletionConsent || awaitingDeletionPrompt || !deletionState.acceptsDeletions) return
+        if (closed || !deletionState.acceptsRequest(checkingDeletionConsent, awaitingDeletionPrompt)) return
         if (targets.any { isLocallyBusy(it.id) || recordingMutations.isActive(it.id) || pendingSaveOwns(it) }) return
         val batch = targets.filterNot { it.id in pendingDeletions }
         if (batch.isEmpty()) return
@@ -1173,8 +1172,7 @@ internal class NativeLibraryController(
     }
 
     fun undoDelete(undoWindow: Long) {
-        if (checkingDeletionConsent && leftDuringDeletionCheck) return
-        if (!deletionState.undo(undoWindow)) return
+        if (!deletionState.undo(undoWindow, checkingDeletionConsent, leftDuringDeletionCheck)) return
         deletionJob[0]?.cancel()
         deletionJob[0] = null
         pendingDeletions.clear()

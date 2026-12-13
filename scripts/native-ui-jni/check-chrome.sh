@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_clock,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_lookup,library_pending,library_progress,library_publication,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_clock,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_lookup,library_pending,library_progress,library_publication,library_reopen,library_undo,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -119,6 +119,7 @@ for (const delay of [500n, 1000n, 16000n, 30000n]) console.log(exports.incident(
 for (let flags = 0; flags < 256; flags++) console.log(exports.library_host(flags));
 for (let flags = 0; flags < 512; flags++) console.log(exports.library_binding(flags));
 for (let flags = 0; flags < 512; flags++) console.log(exports.library_publication(flags));
+for (let word = 0; word < 256; word++) console.log(exports.library_undo(word));
 for (const rows of [0, 1, 5, 512, 65535]) for (const owners of [0, 1, 2, 3, 255, 256, 65535])
     console.log(exports.library_lookup((rows << 16) | owners));
 for (let flags = 0; flags < 8192; flags++) {

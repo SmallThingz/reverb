@@ -45,12 +45,27 @@ internal data class NativeLibraryRowState<Owner : Any>(
     val trim get() = bits and 128 != 0
 }
 
-internal data class NativeLibraryListUpdate(
-    val catalogChanged: Boolean,
-    val allVisibleRows: Boolean,
-    val recordingIds: Set<String>,
+/** One synchronous adapter pass. Decode Rust's work mask only for mounted
+ * holders; never enumerate a selection just to discard off-screen changes. */
+internal class NativeLibraryListUpdate(
+    private val work: Int,
+    val before: NativeLibraryRowState<*>?,
+    val after: NativeLibraryRowState<*>,
 ) {
-    fun affects(recordingId: String): Boolean = allVisibleRows || recordingId in recordingIds
+    val catalogChanged get() = work and 1 != 0
+    val allVisibleRows get() = work and 2 != 0
+    fun affects(id: String): Boolean = allVisibleRows || targets(id)
+
+    // Membership is a symmetric difference; owner renewal or a changed
+    // playback payload must also refresh when both IDs are identical.
+    fun targets(id: String): Boolean =
+        work and 8 != 0 && (id in checkNotNull(before).selectedIds) != (id in after.selectedIds) ||
+        work and 16 != 0 && (id in checkNotNull(before).blockedIds) != (id in after.blockedIds) ||
+        work and 32 != 0 && (id == before?.expandedRecordingId || id == after.expandedRecordingId) ||
+        work and 64 != 0 && (id == before?.trimRequestRecordingId || id == after.trimRequestRecordingId) ||
+        work and 128 != 0 && (id == before?.infoRecordingId || id == after.infoRecordingId) ||
+        work and 256 != 0 && (id == before?.renameRecordingId || id == after.renameRecordingId) ||
+        work and 512 != 0 && (id == before?.playingRecording?.id || id == after.playingRecording?.id)
 }
 
 /**
@@ -84,27 +99,18 @@ internal class NativeLibraryListUpdates<Owner : Any> {
         if (changes == 0) return null
         val work = LibraryRouter.route(0x4c530001, changes)
         val selected = when {
-            previous != null && changes and 4 == 0 -> previous.selectedIds
+            previous != null && work and 8 == 0 -> previous.selectedIds
             state.selectedIds is RecordingIdSnapshot -> state.selectedIds
             else -> state.selectedIds.toSet()
         }
-        val blocked = if (previous != null && changes and 8 == 0) previous.blockedIds else state.blockedIds.toSet()
-        val affected = if (work < 8) emptySet() else buildSet {
-            if (work and 8 != 0) changedMembers(checkNotNull(previous).selectedIds, selected, this)
-            if (work and 16 != 0) changedMembers(checkNotNull(previous).blockedIds, blocked, this)
-            fun mark(before: String?, after: String?) { if (before != null) add(before); if (after != null) add(after) }
-            if (work and 32 != 0) mark(previous?.expandedRecordingId, state.expandedRecordingId)
-            if (work and 64 != 0) mark(previous?.trimRequestRecordingId, state.trimRequestRecordingId)
-            if (work and 128 != 0) mark(previous?.infoRecordingId, state.infoRecordingId)
-            if (work and 256 != 0) mark(previous?.renameRecordingId, state.renameRecordingId)
-            if (work and 512 != 0) mark(previous?.playingRecording?.id, state.playingRecording?.id)
-        }
-        this.catalog = catalog
-        current = if (selected === state.selectedIds && blocked === state.blockedIds) state
+        val blocked = if (previous != null && work and 16 == 0) previous.blockedIds else state.blockedIds.toSet()
+        val next = if (selected === state.selectedIds && blocked === state.blockedIds) state
             else state.copy(selectedIds = selected, blockedIds = blocked)
+        this.catalog = catalog
+        current = next
         revision++
         if (work and 4 != 0) bindingRevision++
-        return NativeLibraryListUpdate(work and 1 != 0, work and 2 != 0, affected)
+        return NativeLibraryListUpdate(work, previous, next)
     }
 
     fun clear() {
@@ -112,10 +118,5 @@ internal class NativeLibraryListUpdates<Owner : Any> {
         current = null
         revision++
         bindingRevision++
-    }
-
-    private fun changedMembers(previous: Set<String>, next: Set<String>, result: MutableSet<String>) {
-        previous.forEach { if (it !in next) result.add(it) }
-        next.forEach { if (it !in previous) result.add(it) }
     }
 }

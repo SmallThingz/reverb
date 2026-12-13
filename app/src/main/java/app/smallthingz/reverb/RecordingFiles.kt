@@ -2592,8 +2592,13 @@ private fun transferWithSha256(
     bufferSize: Int,
 ): CopyDigest {
     require(bufferSize > 0) { "Buffer must be positive" }
+    return transferWithSha256(input, output, ByteArray(bufferSize))
+}
+
+/** Scratch is borrowed only for this read; each pass hashes the live stream through EOF. */
+internal fun transferWithSha256(input: InputStream, output: OutputStream?, buffer: ByteArray): CopyDigest {
+    require(buffer.isNotEmpty()) { "Buffer must be positive" }
     val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(bufferSize)
     var total = 0L
     while (true) {
         val count = input.read(buffer)

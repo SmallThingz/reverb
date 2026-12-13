@@ -1,11 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.runtime.getValue
-import smallthingz.ui.runtime.mutableIntStateOf
-import smallthingz.ui.runtime.mutableLongStateOf
-import smallthingz.ui.runtime.mutableStateOf
-import smallthingz.ui.runtime.setValue
-
 internal data class TileCapacity(val maximumSeconds: Int, val retainedSeconds: Double?)
 
 /** Both choices share one format limit and one coherent retention snapshot. */
@@ -22,8 +16,8 @@ internal data class TileCapacities(
 internal class TileCapacityLoad {
     internal class Request(val revision: Long)
     private var request: Request? = null
-    private var readyRevision by mutableStateOf<Long?>(null)
-    var visible by mutableStateOf<TileCapacities?>(null)
+    private var readyRevision: Long? = null
+    var visible: TileCapacities? = null
         private set
 
     // One quantization per accepted capacity, never during wheel binding or input.
@@ -41,7 +35,7 @@ internal class TileCapacityLoad {
     fun finish(candidate: Request, liveRevision: Long?, capacities: TileCapacities): Boolean {
         if (!isCurrent(candidate, liveRevision)) return false
         wheelMaximum = quickTileRepresentableSeconds(capacities.maximumSeconds)
-        visible = capacities
+        if (visible != capacities) visible = capacities
         readyRevision = candidate.revision
         return true
     }
@@ -52,11 +46,11 @@ internal class TileCapacityLoad {
 
 /** Drafts and accepted mutations belong to the Settings screen, not a recycled lazy item. */
 internal class QuickSettingsTileEditorTarget {
-    internal var buffer by mutableStateOf(ReverbService.BufferSlot.LOOPING)
+    internal var buffer = ReverbService.BufferSlot.LOOPING
         private set
-    internal var seconds by mutableIntStateOf(DEFAULT_QUICK_SAVE_SECONDS)
-    internal var busy by mutableStateOf(false)
-    internal var editRevision by mutableLongStateOf(0L)
+    internal var seconds = DEFAULT_QUICK_SAVE_SECONDS
+    internal var busy = false
+    internal var editRevision = 0L
     private var wheelOwnerInitialized = false
     private var lastWheelParentRevision = 0L
     private var lastWheelEditRevision = 0L
@@ -123,11 +117,11 @@ internal class QuickSettingsTileDeleteTarget(val option: QuickSaveTileOption, va
 internal class QuickSettingsTilesEditorState private constructor(restored: QuickSettingsTileEditorTarget?) {
     constructor() : this(null)
 
-    private var pendingDraft by mutableStateOf(restored)
-    internal var target by mutableStateOf<QuickSettingsTileEditorTarget?>(null)
-    internal var deleting by mutableStateOf<QuickSettingsTileDeleteTarget?>(null)
-    internal var deletingBusy by mutableStateOf(false)
-    internal var pinning by mutableStateOf<Any?>(null)
+    private var pendingDraft = restored
+    internal var target: QuickSettingsTileEditorTarget? = null
+    internal var deleting: QuickSettingsTileDeleteTarget? = null
+    internal var deletingBusy = false
+    internal var pinning: Any? = null
     val mutationInProgress: Boolean get() = target?.busy == true || deletingBusy
     val editorOpen: Boolean get() = pendingDraft != null || target != null || deleting != null || mutationInProgress
 

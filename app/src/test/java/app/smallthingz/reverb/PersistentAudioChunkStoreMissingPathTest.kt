@@ -125,8 +125,8 @@ class PersistentAudioChunkStoreMissingPathTest {
     private fun indexFixture(root: File): File = File(root, "racing-index").apply { writeBytes(ByteArray(128)) }
 
     private fun readIndex(store: PersistentAudioChunkStore, file: File): Any? = try {
-        PersistentAudioChunkStore::class.java.getDeclaredMethod("readIndex", File::class.java)
-            .apply { isAccessible = true }.invoke(store, file)
+        PersistentAudioChunkStore::class.java.getDeclaredMethod("readIndex", File::class.java, Long::class.javaObjectType)
+            .apply { isAccessible = true }.invoke(store, file, null)
     } catch (error: InvocationTargetException) {
         throw error.targetException
     }

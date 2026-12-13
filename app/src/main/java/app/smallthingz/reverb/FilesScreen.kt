@@ -28,12 +28,6 @@ internal fun finishLibraryExpandedBack(
 internal fun deletionBatchFailed(requestedCount: Int, deletedCount: Int, hadError: Boolean): Boolean =
     hadError || deletedCount < requestedCount
 
-internal fun shouldHandoffPendingDeletionsToBackground(
-    hasPending: Boolean,
-    committedInBackground: Boolean,
-    foregroundCommitInFlight: Boolean,
-): Boolean = hasPending && !committedInBackground && !foregroundCommitInFlight
-
 internal suspend fun runCommittedRecordingRename(
     rename: suspend () -> RecordingEntity?,
     onTerminal: (Result<RecordingEntity?>) -> Unit,

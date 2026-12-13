@@ -271,6 +271,13 @@ sparse or full index. IDs and deletion authority never cross this boundary.
 failed, trash permitted, consent check, prompt, automatic player open,
 waveform proof. Bits 0–3 return ready, failed, trash and waveform enabled.
 
+`library_undo(word)` models the notice only. Bits 0–1: idle, open,
+foreground, background; bit 2: exact revision match (pending rows for
+handoff); bits 3–4: checking, left during check. Event above bit 4:
+extend, deadline, Undo, handoff, settled receipt, empty scan, finished
+foreground. Result -1 rejects; otherwise the next phase. Publish the
+settled phase only after successful synchronous reconciliation.
+
 `library_binding(facts)` takes Info shown/here, rename shown/here, open
 player, blocked, fresh waveform proof, active and trim requested. Output bits
 0–7: Info, rename, hidden by modal, expanded, enabled, waveform permitted,

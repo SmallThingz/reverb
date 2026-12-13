@@ -7,6 +7,41 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LibraryDeletionStateTest {
+    @Test fun promptAndCheckBlockNewRequestsNotAnAlreadyOwnedWindow() {
+        val state = LibraryDeletionState()
+        assertTrue(state.acceptsRequest(false, false))
+        val window = state.extendUndoWindow()!!
+        assertFalse(state.acceptsRequest(true, false))
+        assertFalse(state.acceptsRequest(false, true))
+        assertFalse(state.undo(window, checking = true, left = true))
+        assertFalse(state.undo(window + (1L shl 32)))
+        assertTrue(state.undo(window, checking = true))
+        assertTrue(state.undo(state.extendUndoWindow()!!, left = true))
+    }
+
+    @Test fun settlementCannotExposeANewWindowBeforePublicationReturns() {
+        val state = LibraryDeletionState()
+        val revision = state.handoffToBackground(hasPending = true)!!
+        assertFalse(state.completeBackgroundCommit(revision + (1L shl 32)) { error("stale") })
+        val failure = IllegalStateException("publication failed")
+        try {
+            state.completeBackgroundCommit(revision) { throw failure }
+            error("missing failure")
+        } catch (error: IllegalStateException) {
+            assertTrue(error === failure)
+        }
+        assertTrue(state.completeBackgroundCommit(revision) {
+            state.reconcileNoPendingTargets()
+            state.completeForegroundCommit()
+            assertFalse(state.acceptsRequest(false, false))
+            assertNull(state.extendUndoWindow())
+            assertNull(state.handoffToBackground(true))
+            assertTrue(state.backgroundCommitRevision == revision)
+        })
+        assertTrue(state.acceptsRequest(false, false))
+        assertFalse(state.completeBackgroundCommit(revision) { error("duplicate") })
+    }
+
     @Test
     fun rapidDeletesExtendUndoWithoutBlockingTheNextDelete() {
         val state = LibraryDeletionState()

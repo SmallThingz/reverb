@@ -88,6 +88,7 @@ fun main() {
     for (facts in 0..255) println(LibraryRouter.route(0x4c530003, facts))
     for (facts in 0..511) println(LibraryRouter.route(0x4c530004, facts))
     for (facts in 0..511) println(LibraryRouter.route(0x4c530006, facts))
+    for (word in 0..255) println(LibraryRouter.route(0x4c530007, word))
     for (rows in intArrayOf(0, 1, 5, 512, 65535)) for (owners in intArrayOf(0, 1, 2, 3, 255, 256, 65535))
         println(LibraryRouter.route(0x4c530005, (rows shl 16) or owners))
     for (facts in 0..8191) {

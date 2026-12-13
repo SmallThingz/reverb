@@ -102,6 +102,18 @@ pub(crate) fn reverb_writer_trim(
     }
 }
 
+/// Bytes after a retained span, or -1 for invalid partial replacement geometry.
+/// A zero suffix proves that the old tail survives and can keep its successor link.
+pub(crate) fn reverb_writer_trim_suffix(payload: i64, offset: i64, keep: i64, frame: i32) -> i64 {
+    let frame = i64::from(frame);
+    if frame <= 0 || keep <= 0 || keep >= payload || offset < 0 || offset > payload - keep
+        || offset % frame != 0 || keep % frame != 0 || payload % frame != 0
+    {
+        return -1;
+    }
+    payload - keep - offset
+}
+
 pub(crate) fn reverb_writer_prefix(
     start: i64,
     observed: i64,

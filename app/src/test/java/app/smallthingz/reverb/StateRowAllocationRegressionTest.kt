@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import app.smallthingz.reverb.nativeui.NativeLibraryListUpdates
 import app.smallthingz.reverb.nativeui.NativeLibraryRowState
+import app.smallthingz.reverb.nativeui.recordingIds
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals

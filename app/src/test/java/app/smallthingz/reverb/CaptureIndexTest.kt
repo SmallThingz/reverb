@@ -84,7 +84,7 @@ class CaptureIndexTest {
         try {
             PersistentAudioChunkStore(root).use { store ->
                 val file = File(root, "fixture")
-                val read = store.javaClass.getDeclaredMethod("readIndex", File::class.java).apply { isAccessible = true }
+                val read = store.javaClass.getDeclaredMethod("readIndex", File::class.java, Long::class.javaObjectType).apply { isAccessible = true }
                 fun expect(valid: Boolean, ids: IntArray, edit: ByteBuffer.() -> Unit = {}) {
                     val bytes = ByteBuffer.allocate(28 + 48 * ids.size).order(ByteOrder.LITTLE_ENDIAN)
                     val next = (ids.lastOrNull() ?: -1) + 1
@@ -97,7 +97,7 @@ class CaptureIndexTest {
                     val crc = CRC32().apply { update(bytes.array(), 0, bytes.capacity() - 4) }
                     bytes.putInt(bytes.capacity() - 4, crc.value.toInt())
                     file.writeBytes(bytes.array())
-                    assertEquals(valid, read.invoke(store, file) != null)
+                    assertEquals(valid, read.invoke(store, file, null) != null)
                 }
 
                 for (count in listOf(0, 1, 1363, 1364, 1365, 2728, 2729)) {
@@ -130,10 +130,10 @@ class CaptureIndexTest {
                 }
 
                 file.writeBytes(file.readBytes().copyOf(29))
-                assertEquals(null, read.invoke(store, file))
+                assertEquals(null, read.invoke(store, file, null))
                 expect(true, ids)
                 file.writeBytes(file.readBytes().also { it[68] = 1 })
-                assertEquals(null, read.invoke(store, file))
+                assertEquals(null, read.invoke(store, file, null))
             }
         } finally {
             root.deleteRecursively()

@@ -1,9 +1,21 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.LibraryRouter
 import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.RecordingStorageType
 import org.junit.Assert.*
 import org.junit.Test
+
+// Enumerate affected IDs only in the test oracle, not the RecyclerView update.
+internal val NativeLibraryListUpdate.recordingIds: Set<String>
+    get() = buildSet {
+        for (row in listOfNotNull(before, after)) {
+            row.selectedIds.filterTo(this) { targets(it) }
+            row.blockedIds.filterTo(this) { targets(it) }
+            listOfNotNull(row.expandedRecordingId, row.trimRequestRecordingId, row.infoRecordingId,
+                row.renameRecordingId, row.playingRecording?.id).filterTo(this) { targets(it) }
+        }
+    }
 
 class NativeLibraryListUpdatesTest {
     private class Owner(val id: String)
@@ -15,6 +27,50 @@ class NativeLibraryListUpdatesTest {
         trim: String? = null,
         active: Boolean = true,
     ) = NativeLibraryRowState(selected, selecting, blocked, owner?.id, owner, trim, active)
+
+    @Test fun mountedRowsProbeOnlyTheirOwnMembershipAndFullRefreshSkipsProbes() {
+        class Members(val member: String) : AbstractSet<String>() {
+            var reads = 0
+            override val size get() = error("unused size")
+            override fun iterator(): Iterator<String> = error("offscreen enumeration")
+            override fun contains(element: String): Boolean { reads++; return element == member }
+        }
+        val left = Members("A")
+        val right = Members("B")
+        fun plan(changes: Int) = NativeLibraryListUpdate(LibraryRouter.route(0x4c530001, changes),
+            state(selected = left), state(selected = right))
+        val selection = plan(4)
+        assertEquals(0, left.reads + right.reads)
+        assertFalse(selection.affects("unrelated"))
+        assertTrue(selection.affects("A"))
+        assertTrue(selection.affects("B"))
+        assertEquals(6, left.reads + right.reads)
+        assertTrue(plan(4 or 16).affects("unrelated"))
+        assertFalse(plan(2).affects("unrelated"))
+        assertEquals(6, left.reads + right.reads)
+    }
+
+    @Test fun delayedHolderChecksUseTheOriginalFrozenPairEvenAfterClearAndReopen() {
+        val updates = NativeLibraryListUpdates<Owner>()
+        val catalog = Any()
+        val old = mutableSetOf("A", "both")
+        val next = mutableSetOf("B", "both")
+        updates.submit(catalog, state(old, true))
+        val revision = updates.bindingRevision
+        val delta = updates.submit(catalog, state(next, true))!!
+        assertEquals(revision + 1, updates.bindingRevision)
+        old.clear(); next.clear()
+        val rename = updates.submit(catalog, state().copy(renameRecordingId = "editor"))!!
+        assertTrue(rename.allVisibleRows)
+        assertTrue(rename.targets("editor"))
+        assertFalse(rename.targets("other"))
+        updates.clear()
+        updates.submit(Any(), state(setOf("new"), true))
+        assertTrue(delta.affects("A"))
+        assertTrue(delta.affects("B"))
+        assertFalse(delta.affects("both"))
+        assertFalse(delta.affects("new"))
+    }
 
     @Test fun waveformProofBindsOnlyExpandedOwnerWithoutCatalogWork() {
         val updates = NativeLibraryListUpdates<Owner>()

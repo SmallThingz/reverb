@@ -39,6 +39,7 @@ internal object CaptureWriter {
         bytes: ByteArray, generation: Long, state: Int, checksum: Int, payload: Long, frames: Long,
     ): Int
     external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long
+    external fun trimSuffix(payload: Long, offset: Long, keep: Long, frame: Int): Long
     external fun prefix(start: Long, observed: Long, requested: Int, frame: Int): Int
 
     /** Zero: stop. Positive: write count. Negative: write the inverted count and seal. */

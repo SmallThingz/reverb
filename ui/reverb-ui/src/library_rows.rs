@@ -124,9 +124,53 @@ pub fn publication(facts: i32) -> i32 {
         | (i32::from(waveform) << 3)
 }
 
+/// Optimistic UI ownership only. The adapter supplies exact revision equality
+/// (or pending rows on handoff), never a recording, permission or receipt.
+/// An empty refresh can revoke an open notice, not a physical owner.
+pub fn undo(word: i32) -> i32 {
+    const IDLE: i32 = 0;
+    const OPEN: i32 = 1;
+    const FOREGROUND: i32 = 2;
+    const BACKGROUND: i32 = 3;
+    let exact = word & 4 != 0;
+    let leaving_during_check = word & 24 == 24;
+    match (word >> 5, word & 3) {
+        (0, IDLE | OPEN) => OPEN,                            // extend
+        (1, OPEN) if exact => FOREGROUND,                    // deadline
+        (2, OPEN) if exact && !leaving_during_check => IDLE, // Undo
+        (3, IDLE | OPEN) if exact => BACKGROUND,             // pending on stop
+        (4, BACKGROUND) if exact => IDLE,                    // receipt settled
+        (5, OPEN) | (6, FOREGROUND) => IDLE,                 // empty / finished
+        _ => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_owner_can_end_a_window() {
+        for facts in 0..32 {
+            let phase = facts & 3;
+            let current = facts & 4 != 0;
+            let held = facts & 8 != 0 && facts & 16 != 0;
+            let expected = [
+                (phase < 2, 1),
+                (phase == 1 && current, 2),
+                (phase == 1 && current && !held, 0),
+                (phase < 2 && current, 3),
+                (phase == 3 && current, 0),
+                (phase == 1, 0),
+                (phase == 2, 0),
+                (false, 0),
+            ];
+            for (event, (accepted, next)) in expected.into_iter().enumerate() {
+                let word = (event as i32) << 5 | facts;
+                assert_eq!(undo(word), if accepted { next } else { -1 });
+            }
+        }
+    }
 
     #[test]
     fn no_catalog_sized_lookup_for_a_sparse_selection() {

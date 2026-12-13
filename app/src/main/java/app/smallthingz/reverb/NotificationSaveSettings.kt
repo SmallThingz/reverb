@@ -1,9 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.runtime.getValue
-import smallthingz.ui.runtime.mutableStateOf
-import smallthingz.ui.runtime.setValue
-
 /** The parent acknowledges only this synchronous edit, including any canonicalized duration. */
 internal data class NotificationDurationCommit(val seconds: Int, val owner: Long)
 
@@ -13,16 +9,12 @@ internal fun notificationDurationStepSeconds(seconds: Int, maximum: Int, forward
 /** Save admission shared by the wheel and its containing Settings/tile Save action. */
 internal class NotificationDurationInteractionState {
     private val owners = mutableSetOf<Any>()
-    var pending by mutableStateOf(false)
-        private set
+    val pending: Boolean get() = owners.isNotEmpty()
 
-    fun begin(): Any = Any().also { owner ->
-        owners += owner
-        pending = true
-    }
+    fun begin(): Any = Any().also { owners += it }
 
     fun end(owner: Any) {
-        if (owners.remove(owner)) pending = owners.isNotEmpty()
+        owners.remove(owner)
     }
 }
 
