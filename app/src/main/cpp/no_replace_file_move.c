@@ -15,8 +15,9 @@
 #error "The selected Android ABI must expose SYS_renameat2"
 #endif
 
-/* Outside Linux errno range: pathname rejection was observed before directory close. */
-#define REVERB_MOVE_NAME_TOO_LONG 65536
+_Static_assert(EINVAL == 22 && ENAMETOOLONG == 36 && ENOSYS == 38 && EOPNOTSUPP == 95,
+               "no_replace.rs requires Linux Android errno values");
+extern int reverb_publish(const char *, const char *, const char *);
 
 /* JNI strings use modified UTF-8; receive strictly encoded standard UTF-8 bytes instead. */
 static char *path_bytes(JNIEnv *env, jbyteArray input, int *error) {
@@ -34,8 +35,25 @@ static char *path_bytes(JNIEnv *env, jbyteArray input, int *error) {
     return result;
 }
 
-static int basename_valid(const char *name) {
-    return strchr(name, '/') == NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+/* Keep the typed platform ABI here, especially 32-bit stat layouts. */
+int reverb_open_parent(const char *parent) {
+    int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    return fd < 0 ? -errno : fd;
+}
+
+int reverb_regular_at(int fd, const char *source) {
+    struct stat info;
+    if (fstatat(fd, source, &info, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+    return S_ISREG(info.st_mode) ? 0 : EINVAL;
+}
+
+int reverb_rename_at(int fd, const char *source, const char *destination) {
+    /* libc renameat2 starts at API 30; the syscall works at minSdk 28. */
+    return syscall(SYS_renameat2, fd, source, fd, destination, RENAME_NOREPLACE) == 0 ? 0 : errno;
+}
+
+int reverb_close_parent(int fd) {
+    return close(fd) == 0 ? 0 : errno;
 }
 
 JNIEXPORT jint JNICALL
@@ -44,7 +62,6 @@ Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
         jbyteArray source_bytes, jbyteArray destination_bytes) {
     (void)receiver;
     int result = 0;
-    int directory = -1;
     char *parent = NULL, *source = NULL, *destination = NULL;
     parent = path_bytes(env, parent_bytes, &result);
     if (parent == NULL) goto done;
@@ -52,26 +69,8 @@ Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
     if (source == NULL) goto done;
     destination = path_bytes(env, destination_bytes, &result);
     if (destination == NULL) goto done;
-    if (parent[0] != '/' || !basename_valid(source) || !basename_valid(destination)) {
-        result = EINVAL; goto done;
-    }
-    directory = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (directory < 0) { result = errno; goto done; }
-    struct stat source_stat;
-    if (fstatat(directory, source, &source_stat, AT_SYMLINK_NOFOLLOW) != 0) {
-        result = errno; goto done;
-    }
-    if (!S_ISREG(source_stat.st_mode)) { result = EINVAL; goto done; }
-    /* libc renameat2 starts at API 30; the public syscall ABI also works at minSdk 28. */
-    if (syscall(SYS_renameat2, directory, source, directory, destination, RENAME_NOREPLACE) != 0) {
-        result = errno;
-        /* Only this validated, fixed-flag operation can report unsupported, not open/fstat. */
-        if (result == ENOSYS || result == EOPNOTSUPP || result == EINVAL) result = -result;
-    }
+    result = reverb_publish(parent, source, destination);
 done:
-    if (result == ENAMETOOLONG) result = REVERB_MOVE_NAME_TOO_LONG;
-    /* Never retry close. A close failure must not turn an uncertain result into copy admission. */
-    if (directory >= 0 && close(directory) != 0 && result <= 0) result = errno;
     free(destination);
     free(source);
     free(parent);

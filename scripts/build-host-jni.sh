@@ -13,10 +13,11 @@ set --
 while IFS= read -r symbol; do
     set -- "$@" "-Wl,-u,$symbol"
 done <"$src/jni_rust_symbols"
-"${CC:-cc}" -std=c11 -Os -Wall -Wextra -Werror -fPIC -shared -fno-fast-math -ffp-contract=off \
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -Os -Wall -Wextra -Werror -fPIC -shared -fno-fast-math -ffp-contract=off \
     "$src/silence.c" \
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
     -include "$src/jni_layout.h" \
+    "$src/no_replace_file_move.c" \
     "$src/pcm.c" \
     "$src/capture_policy.c" \
     "$src/capture_writer.c" \
