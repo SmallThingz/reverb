@@ -46,3 +46,12 @@ JNIEXPORT jlong JNICALL Java_app_smallthingz_reverb_LibraryRouter_navigate(
     (void)receiver;
     return reverb_main_navigate(state, event, target, a, b);
 }
+
+extern int32_t reverb_settings_duration(int32_t event, int32_t value, int32_t maximum, int32_t flags);
+
+JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_LibraryRouter_duration(
+        JNIEnv *env, jobject receiver, jint event, jint value, jint maximum, jint flags) {
+    (void)env;
+    (void)receiver;
+    return reverb_settings_duration(event, value, maximum, flags);
+}

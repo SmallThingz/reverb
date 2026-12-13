@@ -295,14 +295,16 @@ internal class NativeQuickTileInlineOwner(
 
     fun wheelOwner(maximum: Int): Long? = admission()?.takeIf {
         attached && !target.busy &&
-            capacityLoad.ready(it)?.maximumSeconds?.let(::quickTileRepresentableSeconds) == maximum
+            capacityLoad.ready(it) != null && capacityLoad.wheelMaximum == maximum
     }?.let(target::wheelOwner)
 
-    fun changeSeconds(seconds: Int, maximum: Int): NotificationDurationCommit? {
+    fun changeSeconds(seconds: Int): NotificationDurationCommit? {
         val revision = admission()
         if (!enabled || target.busy || revision == null || capacityLoad.ready(revision) == null) return null
+        // The binding already applied wire quantization and the admitted wheel maximum.
+        if (seconds !in 1..capacityLoad.wheelMaximum) return null
         target.editRevision++
-        target.seconds = quickTileRepresentableSeconds(seconds.coerceIn(1, maximum))
+        target.seconds = seconds
         shortened = null
         message = null
         val result = NotificationDurationCommit(target.seconds, target.wheelOwner(revision))

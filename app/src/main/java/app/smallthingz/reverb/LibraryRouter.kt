@@ -35,4 +35,5 @@ internal object LibraryRouter {
     external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
 
     external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
+    external fun duration(event: Int, value: Int, maximum: Int, flags: Int): Int
 }

@@ -11,7 +11,6 @@ import app.smallthingz.reverb.NotificationDurationBinding
 import app.smallthingz.reverb.NotificationDurationCommit
 import app.smallthingz.reverb.NotificationDurationInteractionState
 import app.smallthingz.reverb.R
-import app.smallthingz.reverb.notificationDurationStepSeconds
 import kotlin.math.roundToInt
 import smallthingz.ui.components.NativeDurationWheelView
 import smallthingz.ui.reverb.settings.ReverbNotificationDurationEditor
@@ -23,11 +22,11 @@ internal class NativeNotificationDurationWheel(
     interactionState:NotificationDurationInteractionState,
     private val readOwner:()->Long?,
     private val change:(Int)->NotificationDurationCommit?,
-    private val stepDuration:(Int,Int,Boolean)->Int=::notificationDurationStepSeconds,
+    tile:Boolean=false,
     private val interactionChanged:()->Unit={},
 ):ReverbNotificationDurationEditor {
     override val view=NativeDurationWheelView(context)
-    private val binding=NotificationDurationBinding(interactionState)
+    private val binding=NotificationDurationBinding(interactionState,tile)
     private var maximum=1
     private var enabled=false
     private var interactionRetired=false
@@ -93,14 +92,15 @@ internal class NativeNotificationDurationWheel(
         view.setMaximumDurationSeconds(maximum.toDouble())
         view.setDurationSeconds(binding.seconds.toDouble())
     }
-    private fun commit(value:Int):Boolean {
+    private fun commit(value:Int) = input { binding.commitInput(value,readOwner(),change) }
+    private fun step(forward:Boolean) = input { binding.step(forward,readOwner(),change) }
+    private inline fun input(edit:()->Int?):Boolean {
         try {
-            val accepted=binding.commitInput(value,readOwner(),change)?:return false
+            val accepted=edit()?:return false
             view.setDurationSeconds(accepted.toDouble())
             return true
         } finally {interactionChanged()}
     }
-    private fun step(forward:Boolean)=commit(stepDuration(binding.seconds,maximum,forward))
     /** End logical ownership now while the containing surface retains these pixels for its exit. */
     override fun cancelInteraction() {
         if(closed||interactionRetired)return

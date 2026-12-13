@@ -8,8 +8,7 @@ import smallthingz.ui.runtime.setValue
 internal data class NotificationDurationCommit(val seconds: Int, val owner: Long)
 
 internal fun notificationDurationStepSeconds(seconds: Int, maximum: Int, forward: Boolean): Int =
-    (seconds.coerceIn(1, 86_400) + if (forward) 1 else -1)
-        .coerceIn(1, maximum.coerceIn(1, 86_400))
+    LibraryRouter.duration(DurationEdit.direction(forward), seconds, maximum, DurationEdit.READY)
 
 /** Save admission shared by the wheel and its containing Settings/tile Save action. */
 internal class NotificationDurationInteractionState {
@@ -30,6 +29,7 @@ internal class NotificationDurationInteractionState {
 /** A pending native settle cannot overwrite a newer Settings edit, rollback, or save. */
 internal class NotificationDurationBinding(
     private val interactionState: NotificationDurationInteractionState = NotificationDurationInteractionState(),
+    private val tile: Boolean = false,
 ) {
     var seconds = 1
         private set
@@ -60,10 +60,9 @@ internal class NotificationDurationBinding(
         val nextToken = interactionState.begin()
         cancelInteraction()
         interactionToken = nextToken
-        if (enabled && owner != null && owner == renderedOwner) {
-            interactionRevision = revision
-            ownerRevision = owner
-        }
+        // An intervening owner, enabled, value or capacity change advances revision.
+        interactionRevision = revision
+        ownerRevision = owner
     }
 
     fun select(seconds: Int) {
@@ -78,10 +77,7 @@ internal class NotificationDurationBinding(
         apply: (Int) -> NotificationDurationCommit?,
         resetDisplay: (Int) -> Unit,
     ): Int? {
-        val accepted = pendingSeconds?.takeIf {
-            enabled && owner != null && owner == renderedOwner &&
-                owner == ownerRevision && interactionRevision == revision
-        }
+        val accepted = pendingSeconds?.let { propose(DurationEdit.SETTLE, it, owner) }
         val completedToken = interactionToken
         interactionToken = null
         invalidateInteraction()
@@ -112,9 +108,19 @@ internal class NotificationDurationBinding(
     }
 
     fun commitInput(seconds: Int, owner: Long?, apply: (Int) -> NotificationDurationCommit?): Int? =
-        if (enabled && owner != null && owner == renderedOwner && interactionToken == null) {
-            commit(seconds, owner, apply)
-        } else null
+        propose(DurationEdit.SET, seconds, owner)?.let { commit(it, requireNotNull(owner), apply) }
+
+    fun step(forward: Boolean, owner: Long?, apply: (Int) -> NotificationDurationCommit?): Int? =
+        propose(DurationEdit.direction(forward), seconds, owner)?.let { commit(it, requireNotNull(owner), apply) }
+
+    private fun propose(event: Int, value: Int, owner: Long?): Int? {
+        var flags = if (tile) DurationEdit.TILE else 0
+        if (enabled) flags = flags or DurationEdit.ENABLED
+        if (owner != null && owner == renderedOwner) flags = flags or DurationEdit.LIVE_OWNER
+        if (interactionToken != null) flags = flags or DurationEdit.INTERACTING
+        if (owner == ownerRevision && interactionRevision == revision) flags = flags or DurationEdit.SAME_GESTURE
+        return LibraryRouter.duration(event, value, maximum, flags).takeUnless { it == 0 }
+    }
 
     fun release() {
         enabled = false
@@ -124,7 +130,7 @@ internal class NotificationDurationBinding(
 
     private fun commit(value: Int, owner: Long, apply: (Int) -> NotificationDurationCommit?): Int? {
         val acceptedRevision = revision
-        val accepted = apply(value.coerceIn(1, maximum)) ?: return null
+        val accepted = apply(value) ?: return null
         // Only an accepted callback can advance our rendered owner without a new Compose frame.
         // A reentrant outside update still owns the binding and must not be overwritten here.
         if (!enabled || revision != acceptedRevision || renderedOwner != owner ||

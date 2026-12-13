@@ -420,4 +420,32 @@ class NotificationDurationBindingTest {
         assertFalse(interaction.pending)
         assertEquals(30, binding.seconds)
     }
+
+    @Test fun tileWheelUsesOneAdmissionForStepsAndSettles() {
+        val state = NotificationDurationInteractionState()
+        val wheel = NotificationDurationBinding(state, tile = true)
+        wheel.update(999, 61_199, enabled = true, owner = 7L)
+        var owner = 7L
+        val change: (Int) -> NotificationDurationCommit = { NotificationDurationCommit(it, ++owner) }
+        assertEquals(1_020, wheel.step(true, owner, change))
+        assertEquals(999, wheel.step(false, owner, change))
+        assertEquals(999, wheel.commitInput(1_019, owner, change))
+        wheel.beginInteraction(owner)
+        wheel.select(61_199)
+        assertNull(wheel.step(true, owner, change))
+        assertEquals(59_940, wheel.finishInteraction(owner, change))
+        assertFalse(state.pending)
+        assertNull(wheel.step(false, owner - 1, change))
+        assertEquals(11L, owner)
+    }
+
+    @Test fun tileMaximumIsQuantizedOnlyByTheWinningCapacityLoad() {
+        val load = TileCapacityLoad()
+        val stale = load.begin(1L)!!
+        val current = load.begin(2L)!!
+        assertTrue(load.finish(current, 2L, TileCapacities(61_199, null, null)))
+        assertFalse(load.finish(stale, 1L, TileCapacities(999, null, null)))
+        assertEquals(59_940, load.wheelMaximum)
+        assertEquals(61_199, load.ready(2L)?.maximumSeconds)
+    }
 }

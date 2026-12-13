@@ -26,6 +26,10 @@ internal class TileCapacityLoad {
     var visible by mutableStateOf<TileCapacities?>(null)
         private set
 
+    // One quantization per accepted capacity, never during wheel binding or input.
+    var wheelMaximum = 1
+        private set
+
     fun begin(revision: Long?): Request? {
         readyRevision = null
         return revision?.let(::Request).also { request = it }
@@ -36,6 +40,7 @@ internal class TileCapacityLoad {
 
     fun finish(candidate: Request, liveRevision: Long?, capacities: TileCapacities): Boolean {
         if (!isCurrent(candidate, liveRevision)) return false
+        wheelMaximum = quickTileRepresentableSeconds(capacities.maximumSeconds)
         visible = capacities
         readyRevision = candidate.revision
         return true

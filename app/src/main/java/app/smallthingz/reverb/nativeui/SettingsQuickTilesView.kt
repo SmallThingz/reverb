@@ -14,8 +14,6 @@ import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.formatDurationInput
 import app.smallthingz.reverb.quickSaveTileAddedState
 import app.smallthingz.reverb.quickSaveTileBitmap
-import app.smallthingz.reverb.quickTileRepresentableSeconds
-import app.smallthingz.reverb.quickTileStepSeconds
 import smallthingz.ui.components.NativeInlineContentMorph
 import smallthingz.ui.common.SegmentOption
 import smallthingz.ui.reverb.settings.ReverbQuickTileEditor
@@ -242,11 +240,10 @@ internal class QuickTileInlineView(
         val capacity = owner.capacity
         val showWheel = owner.durationSubmissionAllowed && capacity != null && capacity.maximumSeconds >= 1
         if (showWheel) {
-            maximum = quickTileRepresentableSeconds(requireNotNull(capacity).maximumSeconds)
+            maximum = owner.capacityLoad.wheelMaximum
             val current = wheel ?: NativeNotificationDurationWheel(context, lifecycle,
                 owner.durationInteraction, { owner.wheelOwner(maximum) },
-                { owner.changeSeconds(it, maximum) }, ::quickTileStepSeconds,
-                owner::interactionChanged).also { wheel = it; replaceWheelView(it.view) }
+                owner::changeSeconds, tile = true, interactionChanged = owner::interactionChanged).also { wheel = it; replaceWheelView(it.view) }
             current.bind(owner.target.seconds, maximum, interactive && owner.enabled && owner.capacityReady,
                 owner.target.wheelOwner(owner.renderedRevision), next)
         } else wheel?.let {

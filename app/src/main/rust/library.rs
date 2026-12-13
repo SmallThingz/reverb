@@ -94,3 +94,25 @@ pub extern "C" fn reverb_library_reveal(begin: u8, matches: u8, current: u8, sup
 pub extern "C" fn reverb_main_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64 {
     reverb_ui::main_screen::navigate(state, event, target, a, b)
 }
+
+// A zero result declines an edit. Valid durations and unit divisors are positive.
+#[no_mangle]
+pub extern "C" fn reverb_settings_duration(event: i32, value: i32, maximum: i32, flags: i32) -> i32 {
+    use reverb_ui::duration::{unit, Edit, Wheel};
+    let event = match event {
+        0 => Edit::Set,
+        1 => Edit::Forward,
+        -1 => Edit::Backward,
+        2 => Edit::Settle,
+        3 => return unit(value).unwrap_or(0),
+        _ => return 0,
+    };
+    let wheel = Wheel {
+        tile: flags & 1 != 0,
+        enabled: flags & 2 != 0,
+        live_owner: flags & 4 != 0,
+        interacting: flags & 8 != 0,
+        same_gesture: flags & 16 != 0,
+    };
+    wheel.edit(event, value, maximum).unwrap_or(0)
+}

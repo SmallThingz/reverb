@@ -266,3 +266,70 @@ pub mod main_screen {
         }
     }
 }
+
+/// Shared Settings and Quick Settings wheel policy. Drag samples stay local;
+/// only an attempted edit, a published capacity, or a wire conversion enters.
+pub mod duration {
+    const DAY: i32 = 86_400;
+    const LAST_MINUTE: i32 = 999 * 60;
+
+    fn tile_floor(seconds: i32) -> i32 {
+        match seconds.clamp(1, DAY) {
+            n @ 1..=999 => n,
+            n @ 1000..=LAST_MINUTE => (n / 60 * 60).max(999),
+            n => (n / 3600 * 3600).max(LAST_MINUTE),
+        }
+    }
+
+    pub fn unit(seconds: i32) -> Option<i32> {
+        if tile_floor(seconds) != seconds {
+            return None;
+        }
+        Some(if seconds % 3600 == 0 { 3600 } else if seconds % 60 == 0 { 60 } else { 1 })
+    }
+
+    pub enum Edit { Set, Forward, Backward, Settle }
+
+    pub struct Wheel {
+        pub tile: bool,
+        pub enabled: bool,
+        pub live_owner: bool,
+        pub interacting: bool,
+        pub same_gesture: bool,
+    }
+
+    impl Wheel {
+        pub fn edit(self, event: Edit, value: i32, maximum: i32) -> Option<i32> {
+            if !self.enabled || !self.live_owner { return None; }
+            let current = value.clamp(1, DAY);
+            let next = match event {
+                Edit::Settle if !self.interacting || !self.same_gesture => return None,
+                Edit::Settle => current,
+                _ if self.interacting => return None,
+                Edit::Set => current,
+                Edit::Backward => current - 1,
+                Edit::Forward if !self.tile || current < 999 => current + 1,
+                Edit::Forward if current < LAST_MINUTE => (current / 60 + 1) * 60,
+                Edit::Forward => (current / 3600 + 1) * 3600,
+            };
+            let bounded = next.clamp(1, maximum.clamp(1, DAY));
+            Some(if self.tile { tile_floor(bounded) } else { bounded })
+        }
+    }
+
+    #[test]
+    fn gesture_ownership_and_step_boundaries() {
+        let wheel = |tile, interacting, same_gesture| Wheel {
+            tile, enabled: true, live_owner: true, interacting, same_gesture,
+        };
+        assert_eq!(wheel(true, false, false).edit(Edit::Forward, 999, DAY), Some(1020));
+        assert_eq!(wheel(false, false, false).edit(Edit::Forward, 999, DAY), Some(1000));
+        assert_eq!(wheel(true, false, false).edit(Edit::Backward, 61200, DAY), Some(59940));
+        assert_eq!(wheel(true, true, true).edit(Edit::Settle, 61200, 61199), Some(59940));
+        assert_eq!(wheel(true, true, false).edit(Edit::Settle, 20, DAY), None);
+        assert_eq!(wheel(true, true, true).edit(Edit::Set, 20, DAY), None);
+        assert_eq!(wheel(true, false, true).edit(Edit::Settle, 20, DAY), None);
+        assert_eq!(unit(1000), None);
+        assert_eq!(unit(3600), Some(3600));
+    }
+}
