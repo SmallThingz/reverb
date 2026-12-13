@@ -11,9 +11,9 @@ import org.junit.Test
 class NativeMainNavigationStateTest {
     // The legacy placement object is now a test oracle, never a frame dependency.
     private fun NativeMainNavigationState.feedbackPlacement(progress: Float): ReverbMainFeedbackPlacement {
-        val plan = layers(progress)
+        val plan = shell(0f, progress, retain = false)
         val geometry = plan.feedbackGeometry
-        return ReverbMainFeedbackPlacement(plan.deliveryAllowed,
+        return ReverbMainFeedbackPlacement(deliveryAllowed,
             ReverbMainFeedbackLayer.entries[(plan.bits.toInt() ushr 2) and 3],
             geometry ushr 13, (geometry ushr 6) and 127, geometry and 32 != 0)
     }
@@ -21,10 +21,10 @@ class NativeMainNavigationStateTest {
     @Test fun mainFeedbackMatchesPlatformInsetsAndRoundingAcrossLayerChanges() {
         val state = NativeMainNavigationState()
         for (facts in 0..2047) {
-            val plan = MainLayerPlan(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
+            val plan = MainShellPlan(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
             val expected = ReverbMainLayout.feedbackPlacement(facts and 34 != 0, facts and 4 != 0,
                 facts and 1 != 0, facts and 8 != 0)
-            assertEquals(expected.deliveryAllowed, plan.deliveryAllowed)
+            assertEquals(expected.deliveryAllowed, plan.bits and 16L != 0L)
             for (scale in floatArrayOf(.75f, 1.25f, 2.625f, 3.5f)) for (inset in intArrayOf(0, 89)) {
                 val padding = ReverbMainLayout.feedbackBottomPx(expected, inset, scale)
                 val side = (expected.horizontalPaddingDp * scale).roundToInt()
@@ -49,7 +49,7 @@ class NativeMainNavigationStateTest {
 
     @Test fun densityRebindCanChangeSidesWithoutChangingBottom() {
         val state = NativeMainNavigationState()
-        val plan = MainLayerPlan((18L shl 13) or (20L shl 6))
+        val plan = MainShellPlan((18L shl 13) or (20L shl 6))
         val before = state.feedbackPadding(plan, 0, 324 / 160f)
         val after = state.feedbackPadding(plan, 0, 325 / 160f)
         assertEquals(41, before.toInt())
@@ -98,14 +98,14 @@ class NativeMainNavigationStateTest {
 
     @Test fun hiddenPanelsRetainTheirExistingOwnersAfterFirstReveal() {
         val state = NativeMainNavigationState()
-        assertFalse(state.surfaces(0f, 0f).mountSettings)
+        assertFalse(state.shell(0f, 0f).mountSettings)
         state.beginVerticalReveal(0f, 100f)
-        assertTrue(state.surfaces(0f, 0f).mountSettings)
+        assertTrue(state.shell(0f, 0f).mountSettings)
         state.cancelVerticalReveal()
-        assertTrue(state.surfaces(0f, 0f).mountSettings)
-        assertFalse(state.surfaces(0f, 0f).mountLibrary)
-        assertTrue(state.surfaces(0f, .01f).mountLibrary)
-        assertTrue(state.surfaces(0f, 0f).mountLibrary)
+        assertTrue(state.shell(0f, 0f).mountSettings)
+        assertFalse(state.shell(0f, 0f).mountLibrary)
+        assertTrue(state.shell(0f, .01f).mountLibrary)
+        assertTrue(state.shell(0f, 0f).mountLibrary)
     }
 
     @Test fun selectionAndExpansionBlockOnlyParentLibraryBack() {
@@ -152,7 +152,7 @@ class NativeMainNavigationStateTest {
         assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 20, false), state.feedbackPlacement(0f))
         state.closeSettings()
         assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
-        assertFalse(state.surfaces(.5f, 0f).saveFeedback)
+        assertFalse(state.shell(.5f, 0f).saveFeedback)
         assertTrue(state.homeVisualizerVisible)
     }
 
@@ -216,5 +216,32 @@ class NativeMainNavigationStateTest {
         state.openIncidentsFromLibrary()
         assertEquals(Int.MAX_VALUE, state.settingsBufferTargetCode)
         assertTrue(state.incidentsBackEnabled)
+    }
+
+    @Test fun measuringAPreviewDoesNotLeaseItsPanelAndRetainedAdmissionNeverLeaksIntoHitOrder() {
+        val state = NativeMainNavigationState()
+        assertTrue(state.shell(.2f, 0f, retain = false).mountSettings)
+        assertFalse(state.shell(0f, 0f).mountSettings)
+        state.openLibrary()
+        val open = state.shell(0f, 1f, hasLibrary = true)
+        assertTrue(open.toolbarInput)
+        val modal = state.shell(0f, 1f, hasLibrary = true, modal = true, backdrop = true)
+        assertFalse(modal.toolbarInput)
+        val dismissed = state.shell(0f, 1f, hasLibrary = true, backdrop = true)
+        assertEquals(modal.paint, dismissed.paint)
+        assertEquals(open.input, dismissed.input)
+        assertTrue(dismissed.toolbarInput)
+        state.closeLibrary()
+        val closing = state.shell(0f, .2f, hasLibrary = true)
+        assertTrue(closing.home)
+        assertFalse(closing.saveFeedback)
+        assertFalse(closing.toolbarInput)
+        state.openLibrary()
+        assertEquals(open, state.shell(0f, .2f, hasLibrary = true))
+        state.closeLibrary()
+        val home = state.shell(0f, 0f, hasLibrary = true)
+        assertTrue(home.saveFeedback)
+        assertTrue(home.mountLibrary)
+        assertFalse(NativeMainNavigationState(state.save()).shell(0f, 0f).mountLibrary)
     }
 }

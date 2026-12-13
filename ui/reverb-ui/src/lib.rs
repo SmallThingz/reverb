@@ -279,6 +279,54 @@ pub mod main_screen {
             | (i32::from(feedback) << 10)
     }
 
+    /// One discrete projection for the Android frame owner. Keep the lower
+    /// 54-bit layer layout, but use its delivery slot for save visibility:
+    /// delivery already lives on the navigation word. The ten upper bits
+    /// hold admission + mount leases, never included in either token row.
+    pub fn shell(state: i64, facts: i32) -> i64 {
+        let bits = state as i32;
+        let surfaces = surfaces(state, facts);
+        let layers = crate::layers::project(
+            (bits & (SETTINGS | LIBRARY))
+                | (i32::from(bits & OVERLAY != 0) << 2)
+                | (i32::from(bits & SELECTING != 0) << 4)
+                | ((facts & 4) << 3) // Library revealed
+                | ((facts & 0x70) << 2) // preview, retained Settings and Library
+                | ((facts & 1) << 9) // modal
+                | ((facts & 128) << 3), // backdrop
+        );
+        layers | (i64::from(surfaces & 1024) >> 6) | (i64::from(surfaces & 1023) << 54)
+    }
+
+    #[test]
+    fn shell_matches_separate_mount_input_and_paint_for_all_panel_facts() {
+        // Generate navigation words through the same reducer; keep the old
+        // adapter's layer packing as an independent compatibility oracle.
+        for route in 0..=255 {
+            for drag in [0, DRAG_SETTINGS, DRAG_LIBRARY] {
+                let state = navigate(i64::from(route | drag), if route & UNDO != 0 { UNDO } else { -UNDO }, -1, 0., 0.);
+                let state = state | (i64::from(i32::MIN) << 32);
+                for f in 0..1024 {
+                    let plan = shell(state, f);
+                    let legacy = (route & 3)
+                        | if route & (INCIDENTS | INCIDENT_MOTION) != 0 { 4 } else { 0 }
+                        | if state as i32 & DELIVERY != 0 { 8 } else { 0 }
+                        | if route & SELECTING != 0 { 16 } else { 0 }
+                        | if f & 4 != 0 { 32 } else { 0 }
+                        | if f & 16 != 0 { 64 } else { 0 }
+                        | if f & 32 != 0 { 128 } else { 0 }
+                        | if f & 64 != 0 { 256 } else { 0 }
+                        | if f & 1 != 0 { 512 } else { 0 }
+                        | if f & 128 != 0 { 1024 } else { 0 };
+                    let admission = surfaces(state, f & 0x30f);
+                    assert_eq!((plan as u64 >> 54) as i32, admission & 1023);
+                    assert_eq!(plan & 16 != 0, admission & 1024 != 0);
+                    assert_eq!(plan & ((1i64 << 54) - 1) & !16, crate::layers::project(legacy) & !16);
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_a_committed_surface_or_modal_can_take_input() {
         for restored in 0..16 {

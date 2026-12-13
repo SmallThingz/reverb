@@ -1597,7 +1597,11 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private data class ParsedHeader(
+    // Detached metadata only: neither the lane scratch nor a descriptor escapes the read.
+    // The tooling fallback has no platform stamp and never enters the Android cache.
+    private class ChunkHeaderSnapshot(
+        val length: Long,
+        val stamp: ChunkHeaderStamp?,
         val id: UInt,
         val state: ChunkState,
         val generation: Long,
@@ -1608,9 +1612,10 @@ internal class PersistentAudioChunkStore internal constructor(
         val channelCount: Int,
         val sampleFormat: PcmSampleFormat,
         val payloadChecksum: Int,
-        val payloadOffsetBytes: Long,
         val continuesPreviousChunk: Boolean,
-    )
+    ) {
+        val payloadOffsetBytes: Long get() = CHUNK_HEADER_BYTES.toLong()
+    }
 
     private fun releaseDirectoryAfterTerminalLocked() {
         if (!closed || activeRangeLeases != 0) return
@@ -2096,7 +2101,7 @@ internal class PersistentAudioChunkStore internal constructor(
                 if (startup.header == null) null else {
                     // Only immutable finalized geometry is prefetched. ACTIVE crash recovery
                     // reopens on this thread before validating or modifying its payload.
-                    readChunkRecord(file, id, startup.header.takeIf { it.header.state == ChunkState.FINALIZED })
+                    readChunkRecord(file, id, startup.header.takeIf { it.state == ChunkState.FINALIZED })
                 }
             } catch (error: IOException) {
                 // A transient filesystem/provider failure is not evidence of corruption.
@@ -2583,15 +2588,14 @@ internal class PersistentAudioChunkStore internal constructor(
         filenameId: UInt,
         prefetchedFinalizedHeader: ChunkHeaderSnapshot?,
     ): ChunkRecord? {
-        val diskHeader = prefetchedFinalizedHeader ?: readChunkHeaderSnapshot(file, allowCached = true) ?: return null
-        val header = diskHeader.header
+        val header = prefetchedFinalizedHeader ?: readChunkHeaderSnapshot(file, allowCached = true) ?: return null
         if (header.id != filenameId) return null
         if (header.sampleRate <= 0 || header.channelCount !in 1..MAX_CHANNEL_COUNT) return null
         val frameBytesLong = header.channelCount.toLong() * header.sampleFormat.bytesPerSample.toLong()
         if (frameBytesLong <= 0L || frameBytesLong > Int.MAX_VALUE.toLong()) return null
         val frameBytes = frameBytesLong.toInt()
 
-        val actualPayload = (diskHeader.length - header.payloadOffsetBytes).coerceAtLeast(0L)
+        val actualPayload = (header.length - header.payloadOffsetBytes).coerceAtLeast(0L)
         val finalized = header.state == ChunkState.FINALIZED
         val alignedActualPayload = CaptureWriter.recover(
             actualPayload, frameBytes, finalized, header.payloadBytes, header.sampleFrames,
@@ -2619,7 +2623,7 @@ internal class PersistentAudioChunkStore internal constructor(
             RandomAccessFile(file, "rw").use { access ->
                 val alignedEnd = header.payloadOffsetBytes + alignedActualPayload
                 if (actualPayload != alignedActualPayload) {
-                    preserveTornFrameLocked(file, access, alignedEnd, diskHeader.length, frameBytes, "partial-frame")
+                    preserveTornFrameLocked(file, access, alignedEnd, header.length, frameBytes, "partial-frame")
                 }
                 access.setLength(alignedEnd)
             }
@@ -3743,8 +3747,6 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private data class ChunkHeaderSnapshot(val header: ParsedHeader, val length: Long)
-
     private data class ChunkHeaderStamp(
         val device: Long,
         val inode: Long,
@@ -3760,8 +3762,6 @@ internal class PersistentAudioChunkStore internal constructor(
             size == stat.st_size && changedSeconds == stat.st_ctim.tv_sec && changedNanos == stat.st_ctim.tv_nsec
     }
 
-    private data class CachedChunkHeader(val stamp: ChunkHeaderStamp, val snapshot: ChunkHeaderSnapshot)
-
     /** A failed mutation may lose a cache hit, never storage or retirement authority. */
     private fun invalidateChunkHeaderCache(file: File) {
         val key = file.absolutePath
@@ -3769,8 +3769,8 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     // Destructive verification deliberately bypasses the startup cache.
-    private fun readChunkHeader(file: File): ParsedHeader? =
-        readChunkHeaderSnapshot(file, allowCached = false)?.header
+    private fun readChunkHeader(file: File): ChunkHeaderSnapshot? =
+        readChunkHeaderSnapshot(file, allowCached = false)
 
     private fun readChunkHeaderSnapshot(
         file: File,
@@ -3785,7 +3785,7 @@ internal class PersistentAudioChunkStore internal constructor(
                 val key = if (allowCached) file.absolutePath else null
                 val cacheEpoch = if (key != null) synchronized(chunkHeaderCacheLock) {
                     val cached = chunkHeaderCache[key]
-                    if (cached?.stamp?.matches(before) == true) return cached.snapshot
+                    if (cached?.stamp?.matches(before) == true) return cached
                     chunkHeaderCacheEpoch
                 } else 0L
                 val stamp = ChunkHeaderStamp(before)
@@ -3800,12 +3800,12 @@ internal class PersistentAudioChunkStore internal constructor(
                     }
                     if (!stamp.matches(Os.fstat(opened)) || !stamp.matches(Os.lstat(file.path))
                     ) throw IOException("Chunk changed during header read")
-                    parseChunkHeader(bytes)?.let { ChunkHeaderSnapshot(it, stamp.size) }
+                    parseChunkHeader(bytes, stamp.size, stamp)
                 }
-                if (key != null && snapshot?.header?.state == ChunkState.FINALIZED) {
+                if (key != null && snapshot?.state == ChunkState.FINALIZED) {
                     synchronized(chunkHeaderCacheLock) {
                         if (chunkHeaderCacheEpoch == cacheEpoch) {
-                            chunkHeaderCache[key] = CachedChunkHeader(stamp, snapshot)
+                            chunkHeaderCache[key] = snapshot
                             if (chunkHeaderCache.size > MAX_CACHED_CHUNK_HEADERS) {
                                 val oldest = chunkHeaderCache.entries.iterator()
                                 oldest.next(); oldest.remove()
@@ -3824,15 +3824,19 @@ internal class PersistentAudioChunkStore internal constructor(
             val length = access.length()
             if (length < bytes.size) return@use null
             access.readFully(bytes)
-            parseChunkHeader(bytes)?.let { ChunkHeaderSnapshot(it, length) }
+            parseChunkHeader(bytes, length, null)
         }
     }
 
-    private fun parseChunkHeader(bytes: ByteArray): ParsedHeader? {
+    private fun parseChunkHeader(
+        bytes: ByteArray, length: Long, stamp: ChunkHeaderStamp?,
+    ): ChunkHeaderSnapshot? {
         val slot = CaptureWriter.checkpoint(bytes)
         if (slot < 0) throw IOException("Unable to access chunk checkpoint")
         if (slot == 0) return null
-        return ParsedHeader(
+        return ChunkHeaderSnapshot(
+            length = length,
+            stamp = stamp,
             id = readIntLE(bytes, 8).toUInt(),
             state = ChunkState.fromCode(readIntLE(bytes, slot + 8)) ?: return null,
             generation = readLongLE(bytes, slot),
@@ -3843,7 +3847,6 @@ internal class PersistentAudioChunkStore internal constructor(
             channelCount = readIntLE(bytes, 28),
             sampleFormat = sampleFormatFromCode(readIntLE(bytes, 32)) ?: return null,
             payloadChecksum = readIntLE(bytes, slot + 12),
-            payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
             continuesPreviousChunk = readIntLE(bytes, 36) == CHUNK_CONTINUES_PREVIOUS,
         )
     }
@@ -4075,7 +4078,7 @@ internal class PersistentAudioChunkStore internal constructor(
         private var chunkHeaderCacheEpoch = 0L
         private var chunkHeaderCache = emptyChunkHeaderCache()
 
-        private fun emptyChunkHeaderCache() = LinkedHashMap<String, CachedChunkHeader>(256, 0.75f, true)
+        private fun emptyChunkHeaderCache() = LinkedHashMap<String, ChunkHeaderSnapshot>(256, 0.75f, true)
 
         // Derived startup cache only. Actual chunk owners, retained ranges and
         // retirement proofs do not depend on this map. Drop the table in one

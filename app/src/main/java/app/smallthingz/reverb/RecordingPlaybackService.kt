@@ -453,8 +453,7 @@ class RecordingPlaybackService : Service() {
         if (recording?.let { samePlaybackRecording(it, expected) } == true) pauseCurrent()
     }
     internal fun pauseCurrent() = guarded {
-        ownership.discontinuity()
-        ownership.pause()
+        ownership.pauseCurrent()
         RecordingPlayback.revokeScrub(this)
         pauseTransport(releaseFocus = true)
     }
@@ -490,11 +489,8 @@ class RecordingPlaybackService : Service() {
         if (resume) {
             main.removeCallbacks(idleRelease)
             ensureForeground()
-            ownership.resume()
-        } else {
-            ownership.pause()
         }
-        ownership.seekTo(target)
+        ownership.seekWithIntent(target, resume)
         if (prepared) {
             if (playing) player?.pause()
             ownership.paused()

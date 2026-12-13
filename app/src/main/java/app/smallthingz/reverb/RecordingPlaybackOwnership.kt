@@ -68,7 +68,6 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun started(observed: Boolean = false) = PlaybackWire.step(state, 20, resume = observed)
     fun handoff(hasPlayer: Boolean, resume: Boolean) = PlaybackWire.step(state, 21, if (hasPlayer) 1 else 0, resume)
     fun paused(position: Int = 0, sampled: Boolean = false) = PlaybackWire.step(state, 22, position.toLong(), sampled)
-    fun seekTo(position: Int) = PlaybackWire.step(state, 23, position.toLong())
     fun observed(position: Int) = PlaybackWire.step(state, 24, position.toLong())
     fun detached() = PlaybackWire.step(state, 25)
     fun finished() = PlaybackWire.step(state, 26)
@@ -82,6 +81,8 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun beginTick(observed: Boolean) = PlaybackWire.step(state, 33, resume = observed)
     fun endTick(observed: Boolean) = PlaybackWire.step(state, 34, resume = observed)
     fun tickRejected() = PlaybackWire.step(state, 35)
+    fun pauseCurrent() { PlaybackWire.step(state, 36) }
+    fun seekWithIntent(target: Int, resume: Boolean) { PlaybackWire.step(state, 37, target.toLong(), resume) }
 
     fun replace(): Long {
         PlaybackWire.step(state, PlaybackWire.REPLACE, nextGeneration?.invoke() ?: (generation + 1))
@@ -90,11 +91,9 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun current(token: Long): Boolean = active && generation == token
     fun currentGesture(token: Long, intentToken: Long): Boolean = current(token) && transportIntentRevision == intentToken
     fun resume() { PlaybackWire.step(state, PlaybackWire.PLAY) }
-    fun suspendForGesture() { PlaybackWire.step(state, PlaybackWire.SUSPEND) }
     fun beginExternalCommand(): Long {
         PlaybackWire.step(state, PlaybackWire.EXTERNAL)
         return transportIntentRevision
     }
-    fun pause() { PlaybackWire.step(state, PlaybackWire.PAUSE) }
     fun retire() { PlaybackWire.step(state, PlaybackWire.RETIRE) }
 }

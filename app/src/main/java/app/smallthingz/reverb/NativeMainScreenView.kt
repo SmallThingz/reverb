@@ -328,7 +328,7 @@ internal class NativeMainScreenView private constructor(
                 library?.bind(libraryInput(), environment)
                 home.bindShell(homeNavigation, hasIncidentAlert, homeInsets)
                 bindCaptureBranch()
-                feedback.bind(layerPlan().deliveryAllowed, environment)
+                feedback.bind(navigation.deliveryAllowed, environment)
                 bindAbout()
                 applyMotion(bindToolbar = true)
             } while (renderAgain && !closed)
@@ -369,12 +369,13 @@ internal class NativeMainScreenView private constructor(
         }
     }
 
-    private fun surfaces() = navigation.surfaces(settingsMotion.panelProgress, libraryMotion.panelProgress,
-        library?.inlineModalActive == true)
+    private fun shell(retain: Boolean = true) = navigation.shell(settingsMotion.panelProgress,
+        libraryMotion.panelProgress, libraryMotion.backPreviewActive, settings != null, libraryLayer != null,
+        library?.inlineModalActive == true, library?.inlineBackdropVisible == true, retain)
 
     private fun ensurePanels() {
-        if (settings == null && surfaces().mountSettings) createSettings()
-        if (library == null && surfaces().mountLibrary) createLibrary()
+        if (settings == null && shell().mountSettings) createSettings()
+        if (library == null && shell().mountLibrary) createLibrary()
     }
 
     /** Root background publication targets only the retained Settings branch. */
@@ -595,7 +596,7 @@ internal class NativeMainScreenView private constructor(
         invalidate()
     }
 
-    private fun saveFeedbackVisible() = surfaces().saveFeedback
+    private fun saveFeedbackVisible() = shell().saveFeedback
 
     private fun bindAbout() {
         if (navigation.showAboutDialog) {
@@ -609,15 +610,11 @@ internal class NativeMainScreenView private constructor(
         } else { about?.dismiss(); about = null }
     }
 
-    private fun layerPlan() = navigation.layers(libraryMotion.panelProgress, libraryMotion.backPreviewActive,
-        settings != null, libraryLayer != null, library?.inlineModalActive == true,
-        library?.inlineBackdropVisible == true)
-
     private fun applyMotion(bindToolbar: Boolean) {
         val backIncidentProgress = libraryTopBarCloseMotion.progress(libraryMotion.panelProgress,
             navigation.showLibrary, libraryMotion.backPreviewActive)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)
-        val plan = layerPlan()
+        val plan = shell(retain = false)
         home.topBar.setIncidentsSuppressed(plan.aboveHome)
         libraryLayer?.bind(environment, visualInsets.top, libraryMotion.panelProgress, navigation.showLibrary)
         // Keep the preview's terminal glyph until the navigation owner accepts Home.
@@ -648,9 +645,9 @@ internal class NativeMainScreenView private constructor(
         invalidate()
     }
 
-    private fun updateDrawOrder(plan: MainLayerPlan) {
+    private fun updateDrawOrder(plan: MainShellPlan) {
         orderedLibraryBackdrop = library?.inlineBackdropVisible == true
-        val tokens = plan.bits ushr 18
+        val tokens = plan.order
         if (orderedTokens == tokens && orderedSettings === settings && orderedLibrary === libraryLayer &&
             orderedLibraryToolbar === libraryToolbar) return
         drawOrder = decodeOrder(plan.paint)
@@ -748,7 +745,7 @@ internal class NativeMainScreenView private constructor(
         incidents.measure(fullW, fullH)
         libraryToolbar?.measure(fullW, atMost(height))
         feedbackLayout.frame(width, height, environment.textDensity.density, bottom = navigationBottom)
-        feedbackLayout.measure(ReverbSlotLayout.MAIN_FEEDBACK, feedback, layerPlan().feedbackGeometry)
+        feedbackLayout.measure(ReverbSlotLayout.MAIN_FEEDBACK, feedback, shell(retain = false).feedbackGeometry)
         setMeasuredDimension(width, height)
     }
 
@@ -761,17 +758,17 @@ internal class NativeMainScreenView private constructor(
         incidents.layout(0, 0, width, height)
         libraryToolbar?.let { it.layout(0, 0, width, it.measuredHeight) }
         feedbackLayout.frame(width, height, environment.textDensity.density, bottom = navigationBottom)
-        feedbackLayout.place(ReverbSlotLayout.MAIN_FEEDBACK, feedback, layerPlan().feedbackGeometry)
+        feedbackLayout.place(ReverbSlotLayout.MAIN_FEEDBACK, feedback, shell(retain = false).feedbackGeometry)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)
     }
 
     // A reveal remains owned by the current surface until its navigation commit. Cancelling a
     // reveal therefore never admits its retained destination to keyboard or accessibility input.
     private fun inactiveSurface(view: View) = when (view) {
-        home -> !surfaces().home
-        settings -> !surfaces().settings
-        libraryLayer -> !surfaces().library
-        libraryToolbar -> !surfaces().toolbar
+        home -> !shell().home
+        settings -> !shell().settings
+        libraryLayer -> !shell().library
+        libraryToolbar -> !shell().toolbarInput
         else -> library?.inlineInputExcluded(view) == true
     }
 
@@ -781,7 +778,7 @@ internal class NativeMainScreenView private constructor(
 
     private fun updateSurfaceAdmission() {
         val state = library?.currentState()
-        val plan = surfaces()
+        val plan = shell()
         val flags = plan.admission
         if (admissionFlags == flags && admittedSettings === settings &&
             admittedLibrary === libraryLayer && admittedLibraryToolbar === libraryToolbar &&
@@ -817,9 +814,9 @@ internal class NativeMainScreenView private constructor(
     }
 
     private fun ownNodeHidden(view: View) = when (view) {
-        home -> !surfaces().home
-        settings -> !surfaces().settingsShown
-        libraryLayer -> !surfaces().libraryShown
+        home -> !shell().home
+        settings -> !shell().settingsShown
+        libraryLayer -> !shell().libraryShown
         else -> false
     }
 

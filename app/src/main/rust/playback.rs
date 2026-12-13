@@ -189,6 +189,7 @@ fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: 
     IGNORE
 }
 
+#[inline(always)]
 fn transition(words: &mut [i64; 7], event: i32, value: i64, resume: bool) -> i64 {
     let [flags, generation, revision, queued, ..] = words;
     match event {
@@ -264,6 +265,19 @@ unsafe extern "system" fn step(
     if (j.exception_check)(env) != 0 {
         return NO_SEEK;
     }
+    // No platform operation may interleave either command pair. Cancellation,
+    // foreground promotion, and the actual asynchronous seek keep their own boundaries.
+    let event = match event {
+        36 => { // controls pause: advance the display epoch before revoking intent
+            words[4] = words[4].wrapping_add(1);
+            4
+        }
+        37 => { // seek: commit playback intent before clamping the cursor
+            transition(&mut words, if resume != 0 { 1 } else { 4 }, 0, false);
+            23
+        }
+        _ => event,
+    };
     let target = if event < 10 {
         transition(&mut words, event, value, resume != 0)
     } else {

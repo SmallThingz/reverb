@@ -11,28 +11,25 @@ internal data class NativeMainSavedNavigation(
 
 internal enum class NativeMainPanel { SETTINGS, LIBRARY }
 
-/** No Android references cross the boundary. See reverb_ui::layers. */
-@JvmInline internal value class MainLayerPlan(val bits: Long) {
+/** Rust projects paint and admission together; visual reveal does not transfer input. */
+@JvmInline internal value class MainShellPlan(val bits: Long) {
     val toolbar get() = bits and 1L != 0L
     val aboveHome get() = bits and 2L != 0L
-    val paint get() = (bits ushr 18).toInt() and 0x3ffff
-    val input get() = (bits ushr 36).toInt()
-    val deliveryAllowed get() = bits and 16L != 0L
+    val saveFeedback get() = bits and 16L != 0L
     val feedbackGeometry get() = bits.toInt() and 0x3ffe0
-}
-
-/** A visual reveal does not admit keyboard, pointer or accessibility input. */
-@JvmInline internal value class MainSurfacePlan(val bits: Int) {
-    val admission get() = bits and 255
-    val home get() = bits and 1 != 0
-    val settings get() = bits and 2 != 0
-    val library get() = bits and 4 != 0
-    val toolbar get() = bits and 8 != 0
-    val settingsShown get() = bits and 16 != 0
-    val libraryShown get() = bits and 32 != 0
-    val mountSettings get() = bits and 256 != 0
-    val mountLibrary get() = bits and 512 != 0
-    val saveFeedback get() = bits and 1024 != 0
+    val order get() = (bits ushr 18) and 0xfffffffffL
+    val paint get() = order.toInt() and 0x3ffff
+    val input get() = (order ushr 18).toInt()
+    val surfaces get() = (bits ushr 54).toInt()
+    val admission get() = surfaces and 255
+    val home get() = surfaces and 1 != 0
+    val settings get() = surfaces and 2 != 0
+    val library get() = surfaces and 4 != 0
+    val toolbarInput get() = surfaces and 8 != 0
+    val settingsShown get() = surfaces and 16 != 0
+    val libraryShown get() = surfaces and 32 != 0
+    val mountSettings get() = surfaces and 256 != 0
+    val mountLibrary get() = surfaces and 512 != 0
 }
 
 // Wire flags and events in reverb_ui::main_screen. Never saved as a packed word.
@@ -106,6 +103,7 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     val libraryBackEnabled get() = has(LIBRARY_BACK)
     val homeGesturesEnabled get() = has(HOME)
     val homeVisualizerVisible get() = has(HOME)
+    val deliveryAllowed get() = has(DELIVERY)
     val libraryActive get() = has(LIBRARY_ACTIVE)
     val settingsPanelActive get() = has(SETTINGS_ACTIVE)
 
@@ -142,39 +140,26 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
 
     fun libraryTarget() = if (dragTarget == NativeMainPanel.LIBRARY) libraryDragProgress else if (showLibrary) 1f else 0f
 
-    private var surfaceKey = -1
-    private var current = MainSurfacePlan(0)
+    // Cache only discrete facts. Measurement can read the plan but must not
+    // claim either mount lease before a surface pass accepts the projection.
+    private var shellKey = -1
+    private var current = MainShellPlan(0L)
+    private var mounts = 0
 
-    fun surfaces(settingsProgress: Float, libraryProgress: Float, modal: Boolean = false): MainSurfacePlan {
+    fun shell(settingsProgress: Float, libraryProgress: Float, preview: Boolean = false,
+        hasSettings: Boolean = false, hasLibrary: Boolean = false, modal: Boolean = false,
+        backdrop: Boolean = false, retain: Boolean = true): MainShellPlan {
         val facts = (if (modal) 1 else 0) or (if (settingsProgress > 0f) 2 else 0) or
-            (if (libraryProgress > 0f) 4 else 0) or (if (settingsProgress == 0f && libraryProgress == 0f) 8 else 0)
-        val key = (state.toInt() shl 4) or facts
-        if (key != surfaceKey) {
-            // Only the two mount leases survive a projection. Never serialize them.
-            val input = facts or (current.bits and 768)
-            current = MainSurfacePlan(LibraryRouter.navigate(state, 0x4c590001, input, 0f, 0f).toInt())
-            surfaceKey = key
+            (if (libraryProgress > 0f) 4 else 0) or (if (settingsProgress == 0f && libraryProgress == 0f) 8 else 0) or
+            (if (preview) 16 else 0) or (if (hasSettings) 32 else 0) or
+            (if (hasLibrary) 64 else 0) or (if (backdrop) 128 else 0)
+        val key = (state.toInt() shl 8) or facts
+        if (key != shellKey) {
+            current = MainShellPlan(LibraryRouter.navigate(state, 0x4c590002, facts or mounts, 0f, 0f))
+            shellKey = key
         }
+        if (retain) mounts = current.surfaces and 768
         return current
-    }
-
-    // A normal motion frame changes neither membership nor placement. Cache
-    // the discrete projection, never the fractional progress or View handles.
-    private var layerFacts = -1
-    private var layerPlan = MainLayerPlan(0L)
-
-    fun layers(libraryProgress: Float, preview: Boolean = false, hasSettings: Boolean = false,
-        hasLibrary: Boolean = false, modal: Boolean = false, backdrop: Boolean = false): MainLayerPlan {
-        val facts = (state.toInt() and (SETTINGS or LIBRARY)) or
-            (if (incidentsOverlayVisible) 4 else 0) or (if (has(DELIVERY)) 8 else 0) or
-            (if (librarySelectionActive) 16 else 0) or (if (libraryProgress > 0f) 32 else 0) or
-            (if (preview) 64 else 0) or (if (hasSettings) 128 else 0) or
-            (if (hasLibrary) 256 else 0) or (if (modal) 512 else 0) or (if (backdrop) 1024 else 0)
-        if (facts != layerFacts) {
-            layerPlan = MainLayerPlan(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
-            layerFacts = facts
-        }
-        return layerPlan
     }
 
     // Compare rounded physical padding, not the layer: changing screens
@@ -183,7 +168,7 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     private var density = 0f
     private var inset = 0
     private var padding = 0L
-    fun feedbackPadding(plan: MainLayerPlan, navigationBottom: Int, scale: Float): Long {
+    fun feedbackPadding(plan: MainShellPlan, navigationBottom: Int, scale: Float): Long {
         val key = plan.feedbackGeometry
         if (key != geometry || inset != navigationBottom || density != scale) {
             padding = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, 0, 0, scale,
