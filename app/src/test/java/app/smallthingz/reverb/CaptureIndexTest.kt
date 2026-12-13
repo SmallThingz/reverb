@@ -10,6 +10,38 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CaptureIndexTest {
+    @Test fun recoveryOrderingMatchesUnsignedGapAndOrphanHalfRingRules() {
+        val random = kotlin.random.Random(9131)
+        fun verify(ids: List<UInt>) {
+            val sorted = ids.sorted()
+            var largest = -1L
+            var start = 0
+            for (i in sorted.indices) {
+                val next = (i + 1) % sorted.size
+                val gap = (sorted[next] - sorted[i]).toLong()
+                if (gap > largest) {
+                    largest = gap
+                    start = next
+                }
+            }
+            for (origin in listOf(null, 0u, UInt.MAX_VALUE, random.nextInt().toUInt())) {
+                val expected = if (origin == null) sorted.drop(start) + sorted.take(start)
+                    else ids.filter { it - origin < 0x80000000u }.sortedBy { it - origin }
+                val packet = IntArray(ids.size) { ids[it].toInt() }
+                val live = CaptureWriter.orderRecovered(packet, origin?.toLong() ?: -1L)
+                assertEquals(expected.size, live)
+                assertArrayEquals(IntArray(live) { expected[it].toInt() }, packet.copyOf(live))
+            }
+        }
+        verify(emptyList())
+        verify(listOf(1u))
+        verify(listOf(0x80000000u, 0u))
+        verify(listOf(0xC0000000u, 0u, 0x80000000u, 0x40000000u))
+        verify(listOf(UInt.MAX_VALUE, 0u, 0x7FFFFFFFu, 1u))
+        repeat(300) { verify(List(random.nextInt(500)) { random.nextInt().toUInt() }.distinct()) }
+        verify(List(16384) { (it - 8192).toUInt() }.shuffled(random))
+    }
+
     @Test fun encodeInPlacePreservesEveryWireFieldAndLeavesTheTrailerForCrc() {
         val actual = ByteBuffer.allocate(28 + 48 * 6).order(ByteOrder.LITTLE_ENDIAN)
         val wire = ByteBuffer.allocate(actual.capacity()).order(ByteOrder.LITTLE_ENDIAN)

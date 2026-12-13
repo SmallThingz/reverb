@@ -48,7 +48,7 @@ sha256sum "$NATIVE_SOURCE" "$RUST/visualization.rs" "$RUST/visualization_ffi.rs"
     "$RUST/silence.rs" \
     "$RUST/capture_writer.rs" \
     "$RUST/wav.rs" \
-    "$RUST/pcm.rs" \
+    "$RUST/pcm.rs" "$RUST/phase.rs" \
     "$RUST/library.rs" "$REPO_ROOT/ui/reverb-ui/src/lib.rs" "$REPO_ROOT/ui/reverb-ui/Cargo.toml" \
     "$RUST/shuttle.rs" "$RUST/Cargo.toml" "$RUST/Cargo.lock" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_shuttle_host.sh" > "$OUTPUT_DIR/source-bindings.sha256"
 "$CC_BIN" --version > "$OUTPUT_DIR/compiler-version.txt" 2>&1

@@ -50,6 +50,7 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/capture_writer.rs"
         "${src}/wav.rs"
         "${src}/pcm.rs"
+        "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)

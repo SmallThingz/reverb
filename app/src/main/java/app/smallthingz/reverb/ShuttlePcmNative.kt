@@ -27,6 +27,11 @@ internal object ShuttlePcmNative {
         pcm: ByteArray, previous: ByteArray?, channels: Int, edge: Int, mode: Int,
     ): Boolean
 
+    external fun candidate(
+        window: ByteArray, tail: ByteArray, channels: Int, nominal: Int, first: Int, last: Int,
+        grain: Int, outputs: Int, overlap: Int, reverse: Boolean, stride: Int,
+    ): Int
+
     private val workerScratch = ThreadLocal<Scratch>()
 
     /** Both phase alignment and full-grain rendering run synchronously on this worker. */

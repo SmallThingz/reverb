@@ -118,3 +118,17 @@ JNIEXPORT jlong JNICALL WRITER(loopCut)(JNIEnv *env, jobject self, jint mode, jl
     (void)env; (void)self;
     return reverb_writer_loop_cut(mode, limit, used, seconds, frames, rate, frame, active, exact);
 }
+
+extern int32_t reverb_writer_order(uint32_t *, int32_t, int64_t);
+JNIEXPORT jint JNICALL WRITER(orderRecovered)(JNIEnv *env, jobject self, jintArray ids, jlong next) {
+    (void)self;
+    if (!ids) return -1;
+    jsize count = (*env)->GetArrayLength(env, ids);
+    if (!count) return 0;
+    // A full sort is not a bounded critical section. Permit the VM to copy.
+    jint *data = (*env)->GetIntArrayElements(env, ids, NULL);
+    if (!data) return -1;
+    jint live = reverb_writer_order((uint32_t *)data, count, next);
+    (*env)->ReleaseIntArrayElements(env, ids, data, 0);
+    return live;
+}

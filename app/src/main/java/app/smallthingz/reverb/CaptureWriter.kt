@@ -27,6 +27,7 @@ internal object CaptureWriter {
     ): Boolean
     external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
+    external fun orderRecovered(ids: IntArray, next: Long): Int
     external fun checkpoint(header: ByteArray): Int
     external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long
     external fun prefix(start: Long, observed: Long, requested: Int, frame: Int): Int

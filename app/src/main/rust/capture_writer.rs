@@ -642,3 +642,62 @@ pub extern "C" fn reverb_writer_loop_cut(
         drop
     }
 }
+
+/// Recovery only. The JVM lends a private array of unique scanned chunk IDs.
+/// Sort in place, returning the length of its live prefix. With an index only
+/// the unambiguous forward half-ring is live. Otherwise the first largest
+/// unsigned gap determines the cut, including ties across the zero boundary.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_writer_order(ids: *mut u32, count: i32, next: i64) -> i32 {
+    if count <= 0 || ids.is_null() || count as usize > isize::MAX as usize / 4 {
+        return -1;
+    }
+    let ids = unsafe { core::slice::from_raw_parts_mut(ids, count as usize) };
+    let origin = next.max(0) as u32;
+    sort_ids(ids, origin);
+    if next >= 0 {
+        return ids.partition_point(|id| id.wrapping_sub(origin) < 0x8000_0000) as i32;
+    }
+    let mut largest = 0;
+    let mut start = 0;
+    for i in 1..ids.len() {
+        let gap = ids[i] - ids[i - 1];
+        if gap > largest {
+            largest = gap;
+            start = i;
+        }
+    }
+    if ids[0].wrapping_sub(ids[ids.len() - 1]) <= largest {
+        ids.rotate_left(start);
+    }
+    count
+}
+
+// Bounded stack and no extra allocation even for a directory full of stale
+// files. Avoid instantiating a general-purpose sort for this one cold path.
+fn sort_ids(ids: &mut [u32], origin: u32) {
+    let key = |id: u32| id.wrapping_sub(origin);
+    if ids.windows(2).all(|pair| key(pair[0]) < key(pair[1])) {
+        return;
+    }
+    let sift = |heap: &mut [u32], mut root: usize| {
+        while root < heap.len() / 2 {
+            let mut child = root * 2 + 1;
+            if child + 1 < heap.len() && key(heap[child]) < key(heap[child + 1]) {
+                child += 1;
+            }
+            if key(heap[root]) >= key(heap[child]) {
+                break;
+            }
+            heap.swap(root, child);
+            root = child;
+        }
+    };
+    for root in (0..ids.len() / 2).rev() {
+        sift(ids, root);
+    }
+    for end in (1..ids.len()).rev() {
+        ids.swap(0, end);
+        sift(&mut ids[..end], 0);
+    }
+}

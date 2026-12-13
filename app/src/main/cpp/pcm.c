@@ -76,3 +76,23 @@ JNIEXPORT jboolean JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_edges(
     (*env)->ReleasePrimitiveArrayCritical(env, pcm, out, 0);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
+
+extern int32_t reverb_phase_candidate(const uint8_t *, int32_t, const uint8_t *, int32_t,
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+
+JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_ShuttlePcmNative_candidate(
+        JNIEnv *env, jobject self, jbyteArray window, jbyteArray tail, jint channels, jint nominal,
+        jint first, jint last, jint grain, jint outputs, jint overlap, jboolean reverse, jint stride) {
+    (void)self;
+    if (!window || !tail) return -1;
+    jint bytes = (*env)->GetArrayLength(env, window);
+    jint prior = (*env)->GetArrayLength(env, tail);
+    const uint8_t *src = (*env)->GetPrimitiveArrayCritical(env, window, NULL);
+    if (!src) return -1;
+    const uint8_t *prev = (*env)->GetPrimitiveArrayCritical(env, tail, NULL);
+    int32_t best = prev ? reverb_phase_candidate(src, bytes, prev, prior, channels, nominal,
+            first, last, grain, outputs, overlap, reverse, stride) : -1;
+    if (prev) (*env)->ReleasePrimitiveArrayCritical(env, tail, (void *)prev, JNI_ABORT);
+    (*env)->ReleasePrimitiveArrayCritical(env, window, (void *)src, JNI_ABORT);
+    return best;
+}

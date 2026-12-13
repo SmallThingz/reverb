@@ -1718,7 +1718,7 @@ internal class PersistentAudioChunkStore internal constructor(
         if (restoredIndex != null) {
             restoreFromIndexLocked(restoredIndex, scanned, explainedMissingIds)
         } else {
-            restoreWithoutIndexLocked(scanned.values.toList())
+            restoreWithoutIndexLocked(scanned)
         }
 
         // Deferred recovery still owns these IDs even though they are not live audio.
@@ -2532,7 +2532,7 @@ internal class PersistentAudioChunkStore internal constructor(
                 record.channelCount != readIntLE(bytes, offset + 36) ||
                 sampleFormatCode(record.sampleFormat) != readIntLE(bytes, offset + 40)
             ) {
-                restoreWithoutIndexLocked(scanned.values.toList())
+                restoreWithoutIndexLocked(scanned)
                 return
             }
         }
@@ -2555,19 +2555,11 @@ internal class PersistentAudioChunkStore internal constructor(
             restored += record
         }
 
-        val orphanTail = scanned.values
-            .mapNotNull { record ->
-                val distance = unsignedDistance(restoredNextChunkId, record.id)
-                if (distance < UINT32_HALF_RANGE) distance to record else null
+        if (scanned.isNotEmpty()) {
+            forEachRecoveredId(scanned, index.nextChunkId.toLong()) { id ->
+                restored += checkNotNull(scanned.remove(id))
+                restoredNextChunkId = id + 1u
             }
-            .sortedBy { it.first }
-        if (orphanTail.isNotEmpty()) {
-            for ((_, orphan) in orphanTail) {
-                scanned.remove(orphan.id)
-                restored += orphan
-            }
-            val furthestDistance = orphanTail.last().first
-            restoredNextChunkId += (furthestDistance + 1L).toUInt()
         }
 
         // The index says these chunks are no longer in the live timeline, but a crash can
@@ -2588,32 +2580,23 @@ internal class PersistentAudioChunkStore internal constructor(
         restored.forEach(::addChunkLastLocked)
     }
 
-    private fun restoreWithoutIndexLocked(records: List<ChunkRecord>) {
+    private fun restoreWithoutIndexLocked(scanned: Map<UInt, ChunkRecord>) {
         indexGeneration = 0L
-        if (records.isEmpty()) {
-            nextChunkId = 0u
-            return
+        nextChunkId = 0u
+        forEachRecoveredId(scanned, -1L) { id ->
+            addChunkLastLocked(scanned.getValue(id))
+            nextChunkId = id + 1u
         }
-        val ordered = orderModuloUInt32(records)
-        for (record in ordered) addChunkLastLocked(record)
-        nextChunkId = ordered.last().id + 1u
     }
 
-    private fun orderModuloUInt32(records: List<ChunkRecord>): List<ChunkRecord> {
-        if (records.size <= 1) return records
-        val sorted = records.sortedBy { it.id.toLong() }
-        var largestGap = -1L
-        var startIndex = 0
-        for (index in sorted.indices) {
-            val current = sorted[index].id
-            val next = sorted[(index + 1) % sorted.size].id
-            val gap = unsignedDistance(current, next)
-            if (gap > largestGap) {
-                largestGap = gap
-                startIndex = (index + 1) % sorted.size
-            }
-        }
-        return List(sorted.size) { offset -> sorted[(startIndex + offset) % sorted.size] }
+    private inline fun forEachRecoveredId(scanned: Map<UInt, ChunkRecord>, next: Long, visit: (UInt) -> Unit) {
+        if (scanned.isEmpty()) return
+        val ids = IntArray(scanned.size)
+        var i = 0
+        for (id in scanned.keys) ids[i++] = id.toInt()
+        val live = CaptureWriter.orderRecovered(ids, next)
+        if (live !in 0..ids.size) throw IOException("Unable to order recovered chunks")
+        for (row in 0 until live) visit(ids[row].toUInt())
     }
 
     private fun readChunkRecord(
