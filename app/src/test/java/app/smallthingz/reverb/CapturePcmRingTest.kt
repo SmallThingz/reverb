@@ -26,7 +26,8 @@ class CapturePcmRingTest {
         assertTrue(q.complete(lease, source, 4, 4, null, 5))
         assertEquals(4, q.status().occupiedBytes)
         val next = requireNotNull(q.reserve(identity(1), 8))
-        source.clear().put(ByteArray(8) { 2 })
+        source.clear()
+        source.put(ByteArray(8) { 2 })
         assertTrue(q.complete(next, source, 8, 6, null, 7))
         val first = requireNotNull(q.poll(fence.afterSequence))
         val backing = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }

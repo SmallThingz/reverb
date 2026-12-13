@@ -2686,8 +2686,14 @@ internal fun sha256Exact(input: InputStream, expectedByteCount: Long): CopyDiges
     require(expectedByteCount >= 0L)
     val digest = MessageDigest.getInstance("SHA-256")
     val source = DigestInputStream(input, digest)
-    if (!source.discardFully(expectedByteCount, ByteArray(FILE_COPY_BUFFER_BYTES))) {
-        throw IOException("Recording copy ended before $expectedByteCount bytes")
+    val buffer = ByteArray(minOf(expectedByteCount, FILE_COPY_BUFFER_BYTES.toLong()).toInt())
+    var remaining = expectedByteCount
+    while (remaining > 0L) {
+        val count = source.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+        if (count < 0 || (count == 0 && source.read() < 0)) {
+            throw IOException("Recording copy ended before $expectedByteCount bytes")
+        }
+        remaining -= maxOf(count, 1).toLong()
     }
     if (source.read() >= 0) throw IOException("Recording copy exceeds $expectedByteCount bytes")
     return CopyDigest(expectedByteCount, digest.digest())
