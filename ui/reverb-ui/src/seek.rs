@@ -140,6 +140,19 @@ pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i3
             f32::from_bits(value as u32),
             f32::from_bits(aux as u32),
         ),
+        52 if target == 0 => crate::range::restore(
+            f32::from_bits(duration as u32),
+            pair(start, end),
+            pair(value, aux),
+        ),
+        52 if target == 1 || target == 2 => crate::range::rebind(
+            target == 1,
+            f32::from_bits(duration as u32),
+            f32::from_bits(start as u32),
+            f32::from_bits(end as u32),
+            f32::from_bits(value as u32),
+            f32::from_bits(aux as u32),
+        ),
         _ => -1,
     }
 }

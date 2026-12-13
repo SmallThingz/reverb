@@ -61,6 +61,37 @@ fn positive(start: f32, end: f32, duration: f32, gap: f32, move_start: bool) -> 
     }
 }
 
+/// Restore seconds from the two exact signed millisecond preferences.
+/// Compute the offset in f64 before rounding each visible endpoint once.
+pub(crate) fn restore(seconds: f32, length_ms: i64, offset_ms: i64) -> i64 {
+    let d = if seconds.is_finite() {
+        nonnegative(seconds)
+    } else {
+        0.
+    };
+    let length = length_ms as f64 / 1000.;
+    if d <= 0. || length_ms <= 0 || offset_ms < 0 || length >= d as f64 {
+        return pair(0., d);
+    }
+    let offset = (offset_ms as f64 / 1000.).min(d as f64 - length);
+    let end = d as f64 - offset;
+    let start = (end - length).max(0.);
+    positive(start as f32, end as f32, d, length as f32, true)
+}
+
+/// No active drag here. Sample the old edge before binding the snapshot,
+/// then read the actual start again after its synchronous UI notification.
+pub(crate) fn rebind(start_handle: bool, d: f32, start: f32, end: f32, old: f32, edge: f32) -> i64 {
+    let handle = if start_handle {
+        bound(start, 0., nonnegative(d - 0.05))
+    } else if (edge - old).abs() <= 0.15 {
+        d
+    } else {
+        bound(end, at_most(start + 0.05, d), d)
+    };
+    i64::from(handle.to_bits())
+}
+
 pub(crate) fn project(
     op: i32,
     seconds: f32,
@@ -137,6 +168,19 @@ pub(crate) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_keeps_full_width_and_rebinding_keeps_the_old_live_edge() {
+        assert_eq!(restore(10., 1000, 1 << 32), pair(0., 1.));
+        assert_eq!(restore(10., (1 << 32) + 1, 0), pair(0., 10.));
+        assert_eq!(restore(10., 1000, -1), pair(0., 10.));
+        assert_eq!(restore(-0., 20, 0), pair(0., -0.));
+        assert_eq!(restore(16777216., 1, 0), pair(16777215., 16777216.));
+        let end = |edge| f32::from_bits(rebind(false, 8., 1., 2., 4., edge) as u32);
+        assert_eq!(end(3.85_f32.next_up()), 8.);
+        assert_eq!(end(3.85_f32.next_down()), 2.);
+        assert_eq!(rebind(true, 0.02, 1., 2., 4., 2.), 0);
+    }
 
     #[test]
     fn moving_can_push_but_resizing_holds_the_other_endpoint() {

@@ -192,7 +192,7 @@ allprojects {
                     // Never substitute a detached historical file. Require the exact current
                     // compiler input, then undo its reviewed byte spans before both older checks.
                     byte[] migrationBytes = migrationFile.bytes
-                    if (splitSha256(migrationBytes) != '895f615d76dcc8631fb3cdc7a2d84956e3d40c3f5d47eb1219873a7e6d6e9091') {
+                    if (splitSha256(migrationBytes) != 'c11ee2ddb65565d4d1bbea658b8457dde9c077d692caba70919f8ef4a186b40e') {
                         throw new GradleException('Native migration source manifest changed')
                     }
                     def migration = new groovy.json.JsonSlurper().parse(migrationBytes, 'UTF-8').sources

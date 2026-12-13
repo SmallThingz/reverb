@@ -39,6 +39,28 @@ import smallthingz.ui.text.view.PlainTextAccessibilityWindowScope
 class NativeRangeEndpointActionsTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun firstSnapshotReprojectsMemoryOnceAndRetiresTheOldWheelCommit() = withEndpoint {
+        val editor = RangeExportEditorState(9f, RememberedRangeExport(1_000L, 500L))
+        try {
+            assertEquals(7.5f, editor.startSeconds, 0f)
+            assertEquals(8.5f, editor.endSeconds, 0f)
+            editor.beginSelectionDurationEdit()
+            editor.attachSnapshot(snapshot)
+            editor.setSelectionDuration(2f)
+            assertEquals(2.5f, editor.startSeconds, 0f)
+            assertEquals(3.5f, editor.endSeconds, 0f)
+            editor.endSelectionDurationEdit()
+            editor.setTarget(RangeEditTarget.START, .75f)
+            editor.setTarget(RangeEditTarget.END, 3.9f)
+            editor.detachSnapshotPresentation()
+            editor.attachSnapshot(snapshot)
+            assertEquals(.75f, editor.startSeconds, 0f)
+            assertEquals(4f, editor.endSeconds, 0f)
+            assertFalse(editor.durationActionAvailable || editor.isPlaying)
+            assertNull(editor.playbackAnchor)
+        } finally { editor.close() }
+    }
+
     @Test fun visibleCustomActionsWorkWhileWindowInputFocusIsReturning() = withEndpoint {
         assertFalse(root.hasWindowFocus())
         val info = checkNotNull(endpoint.createAccessibilityNodeInfo())

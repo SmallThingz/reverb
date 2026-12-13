@@ -108,34 +108,16 @@ internal data class RememberedRangeExport(
     val endOffsetMillis: Long,
 )
 
-internal data class RestoredRangeExport(
-    val startSeconds: Float,
-    val endSeconds: Float,
-)
+internal typealias RestoredRangeExport = RangeHandles
 
 internal fun restoreRememberedRangeExport(
     availableSeconds: Float,
     remembered: RememberedRangeExport?,
 ): RestoredRangeExport {
-    val available = availableSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
-    if (available <= 0f || remembered == null ||
-        remembered.selectionLengthMillis <= 0L || remembered.endOffsetMillis < 0L
-    ) {
-        return RestoredRangeExport(0f, available)
-    }
-    val selectionSeconds = remembered.selectionLengthMillis.toDouble() / 1_000.0
-    if (selectionSeconds >= available.toDouble()) {
-        return RestoredRangeExport(0f, available)
-    }
-    val maxEndOffsetSeconds = available.toDouble() - selectionSeconds
-    val endOffsetSeconds = (remembered.endOffsetMillis.toDouble() / 1_000.0)
-        .coerceIn(0.0, maxEndOffsetSeconds)
-    val end = available.toDouble() - endOffsetSeconds
-    val start = (end - selectionSeconds).coerceAtLeast(0.0)
-    // Keep the remembered end when Float conversion collapses a valid short selection.
-    val handles = rangeHandles(RESTORE, RangeEditTarget.START, available, start.toFloat(),
-        end.toFloat(), minimum = selectionSeconds.toFloat())
-    return RestoredRangeExport(handles.start, handles.end)
+    val length = remembered?.selectionLengthMillis ?: 0L
+    val offset = remembered?.endOffsetMillis ?: 0L
+    return RangeHandles(LibraryRouter.seek(RESTORE_MEMORY, availableSeconds.toRawBits(),
+        (length shr 32).toInt(), length.toInt(), (offset shr 32).toInt(), offset.toInt()))
 }
 
 internal fun rememberedRangeExportFromSavedRange(
@@ -186,11 +168,17 @@ internal fun rangeBlobMorphTranslation(progress: Float, sourceCenterPx: Float, t
 // Stable seek operations. These are f32 seconds, not the inline player's milliseconds.
 private const val MOVE_HANDLE = 36
 private const val RESIZE = 40
-private const val RESTORE = 44
 private const val LIMITS = 48
+private const val RESTORE_MEMORY = 52
+private const val REBIND_START = 53
+private const val REBIND_END = 54
 
 @JvmInline
 internal value class RangeHandles(private val bits: Long) {
+    constructor(startSeconds: Float, endSeconds: Float) : this(
+        (startSeconds.toRawBits().toLong() shl 32) or (endSeconds.toRawBits().toLong() and 0xffffffffL))
+    val startSeconds get() = start
+    val endSeconds get() = end
     val valid get() = bits != -1L
     val start get() = Float.fromBits((bits ushr 32).toInt())
     val end get() = Float.fromBits(bits.toInt())
@@ -354,7 +342,7 @@ internal suspend fun constructRangeWaveform(
 
 internal class RangeExportEditorState(
     initialDurationSeconds: Float,
-    private val rememberedRangeExport: RememberedRangeExport? = null,
+    rememberedRangeExport: RememberedRangeExport? = null,
     onPreviewReleaseFailure: (Throwable) -> Unit = {},
     private val onPreviewFailure: (Throwable) -> Unit = {},
     notifyNativeUiChanged: (() -> Unit)? = null,
@@ -369,7 +357,7 @@ internal class RangeExportEditorState(
     var durationSeconds by rangeUiState(mutableFloatStateOf(rangeTimelineDurationSeconds(initialDurationSeconds)), notifyNativeUiChanged)
         private set
     private val initialRestoredRange = restoreRememberedRangeExport(durationSeconds, rememberedRangeExport)
-    private var restoreRememberedRangeOnFirstSnapshot = rememberedRangeExport != null
+    private var pendingRange = rememberedRangeExport
 
     var startSeconds by rangeUiState(mutableFloatStateOf(initialRestoredRange.startSeconds), notifyNativeUiChanged)
         private set
@@ -444,21 +432,21 @@ internal class RangeExportEditorState(
         invalidateSelectionDurationCommit()
         val previousDuration = durationSeconds
         val nextDuration = rangeTimelineDurationSeconds(value.durationSeconds.toFloat())
-        val endWasAtLiveEdge = kotlin.math.abs(endSeconds - previousDuration) <= 0.15f
+        val previousEnd = endSeconds
         snapshot = value
         durationSeconds = nextDuration
-        if (restoreRememberedRangeOnFirstSnapshot) {
-            val restored = restoreRememberedRangeExport(nextDuration, rememberedRangeExport)
-            restoreRememberedRangeOnFirstSnapshot = false
-            startSeconds = restored.startSeconds
-            endSeconds = restored.endSeconds
+        val remembered = pendingRange
+        if (remembered != null) {
+            val restored = restoreRememberedRangeExport(nextDuration, remembered)
+            pendingRange = null
+            startSeconds = restored.start
+            endSeconds = restored.end
         } else {
-            startSeconds = startSeconds.coerceIn(0f, (nextDuration - 0.05f).coerceAtLeast(0f))
-            endSeconds = if (endWasAtLiveEdge) {
-                nextDuration
-            } else {
-                endSeconds.coerceIn((startSeconds + 0.05f).coerceAtMost(nextDuration), nextDuration)
-            }
+            // Keep the released two synchronous writes. The end reads the committed start.
+            val duration = nextDuration.toRawBits()
+            startSeconds = Float.fromBits(LibraryRouter.seek(REBIND_START, duration, startSeconds.toRawBits(), 0, 0, 0).toInt())
+            endSeconds = Float.fromBits(LibraryRouter.seek(REBIND_END, duration, startSeconds.toRawBits(),
+                endSeconds.toRawBits(), previousDuration.toRawBits(), previousEnd.toRawBits()).toInt())
         }
     }
 
