@@ -52,6 +52,7 @@ internal class NativeCaptureContentView(
     private var rangeText: AutoCloseable? = null
     private var bodyText: NativePageTextAccessibilityOwner? = null
     private var renderedRangeConfig: ExportUiConfig? = null
+    private var windowPresented = false
     private var lastHomeRoot: Rect? = null
     private var lastHomeBlob: Rect? = null
     private var sourceGeometry: RangeMorphSourceGeometry? = null
@@ -104,7 +105,7 @@ internal class NativeCaptureContentView(
             }
             if (changedEnvironment) body.setEnvironment(environment)
             body.bind(state.body, state.selectedBuffer, owner.actions)
-            owner.setHomeBlobMounted(body.view.isAttachedToWindow)
+            updateMount()
         } else {
             if (plan and 4 != 0) {
                 // Sample before detaching Home. The async snapshot belongs to this same morph.
@@ -220,13 +221,32 @@ internal class NativeCaptureContentView(
         captureLayout.place(ReverbSlotLayout.SAVE_CUE, transient.statusCard)
     }
 
+    private fun updateMount() {
+        owner.setHomeBlobMounted(!closed && normal != null && windowPresented && isAttachedToWindow && isShown)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        owner.setHomeBlobMounted(!closed && normal != null)
+        // Attach runs before the window callback, which is skipped entirely for GONE.
+        windowPresented = windowVisibility == VISIBLE
+        updateMount()
+    }
+
+    // Focus and lifecycle alone do not track an invisible ancestor.
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (isAttachedToWindow) updateMount()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        windowPresented = visibility == VISIBLE
+        if (isAttachedToWindow) updateMount()
     }
 
     override fun onDetachedFromWindow() {
         owner.setHomeBlobMounted(false)
+        windowPresented = false
         super.onDetachedFromWindow()
     }
 

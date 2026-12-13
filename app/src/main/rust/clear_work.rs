@@ -112,9 +112,7 @@ pub unsafe extern "system" fn run_clear(env: Env, _: Object, callback: Object) -
     predicate(env, callback).and_then(clear).unwrap_or(0)
 }
 
-const MORE: i32 = 1;
-const BLOCKED: i32 = 2;
-const LEASE_ONLY: i32 = 4;
+use crate::retention_scheduler::{LEASE_ONLY, MORE, STORE_BLOCKED};
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionSummary"]
 pub extern "system" fn summary(
@@ -140,20 +138,9 @@ pub extern "system" fn summary(
         }
     }
     if ab != 0 || bb != 0 {
-        flags |= BLOCKED;
+        flags |= STORE_BLOCKED;
     }
     flags
-}
-
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionWake"]
-pub extern "system" fn wake(_: Env, _: Object, completion: i32, summary: i32, active: u8) -> i32 {
-    match completion {
-        0 => 0,                                       // Stale: release only our own lifetime.
-        3 => 1,                                       // Park on release, no timer.
-        _ if summary & MORE == 0 || active == 0 => 2, // Re-observe after a completed pass.
-        _ if summary & BLOCKED != 0 => 3,             // Blocked retry.
-        _ => 4,                                       // Immediate continuation.
-    }
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionAdmission"]

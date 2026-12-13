@@ -257,7 +257,10 @@ by enabled, active recording, one-shot and full in bits 0–3 respectively.
 `home_surface(facts)` takes range, saving range, visible, changed slot, mounted
 Home, same state, same environment, alive, attached, blob mounted, connected.
 It returns range Back, entering, freeze source bounds, unchanged Home and
-visualization eligibility in bits 0–4. Use mock data only; no capture APIs.
+visualization eligibility in bits 0–4. The mounted observer supplies effective
+visibility at bit 2, connected at bit 10, then resumed, focused and registered
+at bits 11–13. Result bits 5 and 6 request register or release on edges only.
+Use mock data only; no capture APIs.
 
 `library_delta(changes)` takes change bits 0–12: first publication, catalog,
 selection IDs, blocked IDs, selection mode, active, info, rename, expansion,

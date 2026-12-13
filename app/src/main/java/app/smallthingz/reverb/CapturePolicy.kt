@@ -150,7 +150,6 @@ internal object CapturePolicy {
     external fun retentionSummary(a: Boolean, ab: Boolean, ap: Boolean, al: Boolean,
         b: Boolean, bb: Boolean, bp: Boolean, bl: Boolean): Int
     enum class Wake { STALE, PARK, INSPECT, DELAY, IMMEDIATE }
-    external fun retentionWake(completion: Int, summary: Int, active: Boolean): Int
     external fun retentionAdmission(effect: java.util.function.IntPredicate): Int
     enum class ScanSave { SKIP, RETIRE, RECOVER, QUEUE, FAIL }
     external fun scanSave(stage: Int, owned: Boolean, active: Boolean, error: Boolean): Int

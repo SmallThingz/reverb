@@ -16,6 +16,8 @@ const EXTERNAL: i64 = 128;
 const QUIET: i64 = 256;
 const READY: i64 = 512;
 const ADVANCING: i64 = 1024;
+const TICK_QUEUED: i64 = 2048;
+const TICK_RUNNING: i64 = 4096;
 
 // Only actionable effects cross back to the platform. All transitions are
 // synchronous: no clock, callback, descriptor or delayed closure lives here.
@@ -32,6 +34,29 @@ const RETAIN: i64 = 9;
 const REARM: i64 = 10;
 const FAIL: i64 = 11;
 const STOP: i64 = 12;
+const POST_TICK: i64 = 13;
+const REMOVE_TICK: i64 = 14;
+
+// The main looper owns one progress callback. A synchronous StateFlow collector
+// can change observation while publication is running. Only its final demand
+// matters; never fork an immediate tick beside the callback's delayed successor.
+fn observe(flags: &mut i64, visible: bool, already_publishing: bool) -> i64 {
+    if *flags & TICK_RUNNING != 0 {
+        return IGNORE;
+    }
+    let needed = visible && *flags & (ACTIVE | PLAYING) == ACTIVE | PLAYING;
+    match (needed, *flags & TICK_QUEUED != 0) {
+        (true, false) => {
+            *flags |= TICK_QUEUED;
+            if already_publishing { REARM } else { POST_TICK }
+        }
+        (false, true) => {
+            *flags &= !TICK_QUEUED;
+            REMOVE_TICK
+        }
+        _ => IGNORE,
+    }
+}
 
 fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: i32) -> i64 {
     let [flags, _, _, _, epoch, position, duration] = words;
@@ -95,7 +120,11 @@ fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: 
         17 => *flags |= QUIET, // waiting for previous preview to go quiet
         18 if *flags & (PLAY | EXTERNAL | PREPARED | PENDING) == PLAY | PREPARED => return START,
         19 => *flags &= !QUIET,
-        20 => *flags |= PLAYING, // player.start() succeeded
+        20 => {
+            *flags |= PLAYING;
+            // The successful start publishes a fresh anchor synchronously.
+            return observe(flags, option, true);
+        }
         21 => {
             // gesture handoff, before cancelling the pending seek's resume
             let suppresses = *flags & PLAYING != 0
@@ -142,6 +171,19 @@ fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: 
             return if *flags & PLAY != 0 { START } else { PAUSE }
         }
         31 => return PUBLISH,
+        32 => return observe(flags, option, false),
+        33 if *flags & TICK_QUEUED != 0 => {
+            *flags &= !TICK_QUEUED;
+            if option && *flags & (ACTIVE | PLAYING) == ACTIVE | PLAYING {
+                *flags |= TICK_RUNNING;
+                return PUBLISH;
+            }
+        }
+        34 if *flags & TICK_RUNNING != 0 => {
+            *flags &= !TICK_RUNNING;
+            return observe(flags, option, true);
+        }
+        35 => *flags &= !TICK_QUEUED, // main Handler rejected the post
         _ => (),
     }
     IGNORE
@@ -229,6 +271,11 @@ unsafe extern "system" fn step(
     };
     let flags = &mut words[0];
     *flags &= !(READY | ADVANCING);
+    // Pause, EOF and retirement also remove the service Runnable. A late end
+    // from an interrupted publication must not touch a replacement's timer.
+    if *flags & (ACTIVE | PLAYING) != ACTIVE | PLAYING {
+        *flags &= !(TICK_QUEUED | TICK_RUNNING);
+    }
     if *flags & (PREPARED | EXTERNAL | QUIET) == PREPARED {
         *flags |= READY;
         if *flags & (PLAYING | PENDING) == PLAYING {

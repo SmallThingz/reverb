@@ -21,7 +21,7 @@ class RetentionLeaseParkingTest {
             assertTrue(blocked.blockedOnLease)
 
             lease.close()
-            fixture.deliverReleaseNotifications() // Main -> audio arrives before worker settlement.
+            fixture.deliverReleaseNotifications() // Audio observation arrives before worker settlement.
             assertTrue(fixture.passes.isEmpty())
             assertEquals(RetentionPassCompletion.RETRY, fixture.settle(pass, blocked))
             fixture.retry()
@@ -189,7 +189,7 @@ class RetentionLeaseParkingTest {
     private class Fixture(val store: PersistentAudioChunkStore) {
         val state = RetentionMaintenanceSchedulerState()
         val passes = ArrayDeque<Long>()
-        val releases = ArrayDeque<() -> Unit>()
+        val releases = ArrayDeque<Runnable>()
 
         fun configure(limit: Long) {
             store.configure(RetentionMode.SIZE, limit, 8_000, 1, deferRetentionCleanup = true)
@@ -204,7 +204,7 @@ class RetentionLeaseParkingTest {
 
         fun retry() { state.claimActiveRetry()?.let { passes.add(it) } }
         fun nextPass(): Long = passes.removeFirst()
-        fun deliverReleaseNotifications() { while (releases.isNotEmpty()) releases.removeFirst().invoke() }
+        fun deliverReleaseNotifications() { while (releases.isNotEmpty()) releases.removeFirst().run() }
 
         fun settle(pass: Long, step: PersistentAudioChunkStore.RetentionMaintenanceStep) =
             state.settlePass(pass, step.needsMore) {
@@ -243,10 +243,11 @@ class RetentionLeaseParkingTest {
         var fixture: Fixture? = null
         try {
             PersistentAudioChunkStore(root, overwriteOldest = looping, directorySync = {},
-                onMaintenanceNeeded = {
-                    val owner = requireNotNull(fixture)
-                    owner.releases.add { owner.schedule() }
-                }).use { store ->
+                onMaintenanceNeeded = RetentionReleaseHint(
+                    post = { requireNotNull(fixture).releases.add(it) },
+                    inspect = { requireNotNull(fixture).schedule() },
+                    retry = { error("unexpected rejection") },
+                )).use { store ->
                 store.configure(RetentionMode.SIZE, 65_536, 8_000, 1, deferRetentionCleanup = true)
                 repeat(parts) { part ->
                     val pcm = ByteArray(2_048) { (part * 37 + it).toByte() }

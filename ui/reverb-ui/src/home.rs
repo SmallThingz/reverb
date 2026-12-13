@@ -89,11 +89,17 @@ pub fn surface(facts: i32) -> i32 {
     let entering = range && facts & 8 != 0;
     let redundant_home = !range && facts & 0x70 == 0x70;
     let lease = visible && facts & 0x780 == 0x780;
+    // The mounted owner supplies effective visibility to its window observer.
+    // Only edges may change registration: each change invalidates an analyzer epoch.
+    let display = visible && facts & 0x1c00 == 0x1c00;
+    let registered = facts & 0x2000 != 0;
     i32::from(range && visible && !pending)
         | (i32::from(entering) << 1)
         | (i32::from(entering && !pending) << 2)
         | (i32::from(redundant_home) << 3)
         | (i32::from(lease) << 4)
+        | (i32::from(display && !registered) << 5)
+        | (i32::from(!display && registered) << 6)
 }
 
 #[cfg(test)]
@@ -172,9 +178,14 @@ mod tests {
 
     #[test]
     fn no_visualization_without_the_complete_mount() {
-        for flags in 0..2048 {
+        for flags in 0..16384 {
             let plan = surface(flags);
             assert_eq!(plan & 16 != 0, flags & 0x784 == 0x784);
+            let display =
+                flags & 4 != 0 && flags & 1024 != 0 && flags & 2048 != 0 && flags & 4096 != 0;
+            let registered = flags & 8192 != 0;
+            assert_eq!(plan & 32 != 0, display && !registered);
+            assert_eq!(plan & 64 != 0, !display && registered);
             assert!(plan & 8 == 0 || flags & 1 == 0);
             assert!(plan & 4 == 0 || plan & 2 != 0);
             assert!(flags & 2 == 0 || plan & 5 == 0);

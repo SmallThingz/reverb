@@ -44,6 +44,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -110,6 +113,53 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
         assertFalse(finalState.playing)
         assertFalse(finalState.wantsPlayback)
         assertFalse("Delayed preparation must not resurrect a paused owner", media.isReallyPlaying)
+    }
+
+    @Test fun progressRebindDuringPublicationCannotForkTwoTickChains() = withPlaybackService { media, _, callback, main ->
+        val app = RuntimeEnvironment.getApplication()
+        val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
+        Shadows.shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
+        val tick = readField(service, "progress") as Runnable
+        fun pending() = queuedMessages().filter { it.target === main && it.callback === tick }
+        val row = Any()
+        val other = Any()
+        var rebound = 0
+        media.invokePreparedListener()
+        assertTrue(RecordingPlayback.state.value.playing)
+        assertTrue(pending().isEmpty())
+        RecordingPlayback.observePosition(row, true)
+        val observer = CoroutineScope(Dispatchers.Unconfined).launch {
+            RecordingPlayback.state.drop(1).collect {
+                if (rebound++ == 0) {
+                    RecordingPlayback.observePosition(row, false)
+                    RecordingPlayback.observePosition(row, true)
+                }
+            }
+        }
+        try {
+            ShadowLooper.idleMainLooper()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS)
+            assertTrue(rebound > 0)
+            val scheduled = pending().single()
+            assertEquals(SystemClock.uptimeMillis() + 250L, scheduled.`when`)
+            repeat(20) {
+                RecordingPlayback.observePosition(other, true)
+                RecordingPlayback.observePosition(other, false)
+            }
+            assertSame(scheduled, pending().single())
+            assertEquals(SystemClock.uptimeMillis() + 250L, scheduled.`when`)
+            RecordingPlayback.observePosition(row, false)
+            assertTrue(pending().isEmpty())
+            RecordingPlayback.observePosition(row, true)
+            assertEquals(SystemClock.uptimeMillis(), pending().single().`when`)
+            callback.onPause()
+            assertTrue(pending().isEmpty())
+        } finally {
+            observer.cancel()
+            RecordingPlayback.observePosition(row, false)
+            RecordingPlayback.observePosition(other, false)
+        }
     }
 
     @Test fun consentLaunchStopsMatchingPendingStartAndPinnedTransportOnly() = withPlaybackService { media, _, _, _ ->

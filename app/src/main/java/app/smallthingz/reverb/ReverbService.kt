@@ -468,12 +468,13 @@ open class ReverbService : Service() {
     private var settingsAdmissionClosed = false
     private val captureControlFence = CaptureControlFence()
     private val retentionMaintenanceState = RetentionMaintenanceSchedulerState()
-    private val retentionObservationPosted = AtomicBoolean()
-    private val retentionObservation = Runnable {
-        // A wake during the observation must be able to request another pass.
-        retentionObservationPosted.set(false)
-        scheduleRetentionMaintenanceIfNeeded()
-    }
+    // Store callbacks can run under a lease lock, even on the audio thread. Always
+    // queue, never inspect or enter capture dispatch failure handling on that stack.
+    private val retentionObservation = RetentionReleaseHint(
+        post = { !serviceDestroying && ::audioHandler.isInitialized && audioHandler.post(it) },
+        inspect = ::scheduleRetentionMaintenanceIfNeeded,
+        retry = { !serviceDestroying && mainHandler.post(it) },
+    )
     @Volatile private var lastDurabilitySyncRequestNanos = 0L
     private lateinit var loopingAudioChunkStore: PersistentAudioChunkStore
     private lateinit var oneShotAudioChunkStore: PersistentAudioChunkStore
@@ -500,13 +501,10 @@ open class ReverbService : Service() {
                 IllegalStateException(detail),
             )
         }
-        // A pin/lease release carries no pass ID or store decision. The backlog
-        // is inspected afresh on the audio owner after this main-thread signal.
-        val releaseHint = RetentionReleaseHint(mainHandler::post, ::scheduleRetentionMaintenanceIfNeeded)
         loopingAudioChunkStore = PersistentAudioChunkStore(
             this,
             onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = releaseHint,
+            onMaintenanceNeeded = retentionObservation,
         )
         oneShotAudioChunkStore = PersistentAudioChunkStore(
             this,
@@ -514,7 +512,7 @@ open class ReverbService : Service() {
             legacyCacheFolderName = null,
             overwriteOldest = false,
             onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = releaseHint,
+            onMaintenanceNeeded = retentionObservation,
         )
         createNotificationChannel()
         BootResumeNotification.discoverExistingNotice(this)
@@ -5104,8 +5102,7 @@ open class ReverbService : Service() {
         if (Looper.myLooper() != audioHandler.looper) {
             // This is a hint to inspect current stores on their owner. It has no PCM
             // prefix to fence and must remain deliverable when all control tickets are in use.
-            if (retentionObservationPosted.compareAndSet(false, true) && !audioHandler.post(retentionObservation)) {
-                retentionObservationPosted.set(false)
+            if (!retentionObservation.enqueue()) {
                 // Preserve the capture coordinator's writer-dispatch failure handling.
                 if (!serviceDestroying) postCaptureWork { scheduleRetentionMaintenanceIfNeeded() }
             }
@@ -5218,12 +5215,8 @@ open class ReverbService : Service() {
             retentionMaintenanceState.cancelPass(passId)
             return
         }
-        val completion = retentionMaintenanceState.settlePass(passId, summary and CapturePolicy.MORE != 0) {
-            // Observe the live recorder at settlement, never before the durable step.
-            summary and CapturePolicy.LEASE_ONLY != 0 && state != STATE_LISTENING
-        }
-        val next = CapturePolicy.retentionWake(completion.ordinal, summary, retentionMaintenanceState.isActive())
-        when (CapturePolicy.Wake.entries[next]) {
+        val wake = retentionMaintenanceState.settleWake(passId, summary) { state != STATE_LISTENING }
+        when (wake) {
             CapturePolicy.Wake.STALE -> {
                 mainHandler.post { if (!serviceDestroying) requestServiceStopWhenExportIdle() }
                 return

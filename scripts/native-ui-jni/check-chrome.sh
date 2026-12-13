@@ -108,7 +108,7 @@ for (let flags = 0; flags < 32; flags++) for (const rate of [0, 48000]) for (con
     for (const bytes of [-1n, 0n, 1n, 4097n, 9223372036854775807n])
         console.log(exports.retention_form(flags, rate, 4, time, 0, bytes, 0n));
 console.log(exports.home_poses());
-for (let flags = 0; flags < 2048; flags++) console.log(exports.home_surface(flags));
+for (let flags = 0; flags < 16384; flags++) console.log(exports.home_surface(flags));
 for (let flags = 0; flags < 32; flags++) console.log(exports.home_clock(flags));
 for (let flags = 0; flags < 16384; flags++) for (const sequence of [-1n, 0n, 1n])
     console.log(exports.home_snapshot(1n, 1n, sequence, 0n, flags));

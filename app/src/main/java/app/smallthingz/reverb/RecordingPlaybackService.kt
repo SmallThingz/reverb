@@ -87,11 +87,14 @@ class RecordingPlaybackService : Service() {
     private var noisyRegistered = false
     private val progress = object : Runnable {
         override fun run() {
-            if (destroyed || !playing || !RecordingPlayback.positionObserved()) return
-            guarded {
-                publish(updateNotification = false)
+            if (ownership.beginTick(observed()) != PlaybackEffect.PUBLISH) return
+            var published = false
+            try {
+                guarded { publish(updateNotification = false) }
+                published = true
+            } finally {
+                applyProgress(ownership.endTick(published && observed()))
             }
-            if (playing && RecordingPlayback.positionObserved()) main.postDelayed(this, 250L)
         }
     }
 
@@ -347,9 +350,16 @@ class RecordingPlaybackService : Service() {
         return player?.audioSessionId?.takeIf { it > 0 }
     }
 
-    internal fun positionObservationChanged() {
-        main.removeCallbacks(progress)
-        if (playing && RecordingPlayback.positionObserved()) main.post(progress)
+    private fun observed() = !destroyed && RecordingPlayback.positionObserved()
+
+    internal fun positionObservationChanged() = applyProgress(ownership.observationChanged(observed()))
+
+    private fun applyProgress(effect: Long) {
+        when (effect) {
+            PlaybackEffect.POST_TICK -> if (!main.post(progress)) ownership.tickRejected()
+            PlaybackEffect.REARM -> if (!main.postDelayed(progress, 250L)) ownership.tickRejected()
+            PlaybackEffect.REMOVE_TICK -> main.removeCallbacks(progress)
+        }
     }
 
     private fun queueExternalSeek(target: Int, resume: Boolean) = queueExternalTransport {
@@ -405,8 +415,7 @@ class RecordingPlaybackService : Service() {
                 }
                 ownership.clearQuiet()
                 selectedPlayer.start()
-                ownership.started()
-                positionObservationChanged()
+                applyProgress(ownership.started(observed()))
                 publish()
             } catch (cancelled: CancellationException) {
                 throw cancelled

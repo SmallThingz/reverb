@@ -70,7 +70,23 @@ class RecorderClearPlanTest {
             assertEquals(work.isNotEmpty(), summary and CapturePolicy.MORE != 0)
             assertEquals(work.isNotEmpty() && work.all { it.blocked && it.blockedOnLease && !it.progressed },
                 retentionPassWaitsOnlyForLeases(looping, one))
-            for (completion in RetentionPassCompletion.entries) for (active in listOf(false, true)) {
+            for (scenario in 0..4) for (idle in listOf(false, true)) {
+                val old = RetentionMaintenanceSchedulerState()
+                val current = RetentionMaintenanceSchedulerState()
+                fun setup(state: RetentionMaintenanceSchedulerState): Long {
+                    val pass = requireNotNull(state.claimObservedNeed(true))
+                    when (scenario) {
+                        1 -> state.cancelPass(pass)
+                        2 -> state.claimObservedNeed(false)
+                        3 -> state.rearmAfterConfiguration()
+                        4 -> state.failObservation(requireNotNull(state.observationGeneration()))
+                    }
+                    return pass
+                }
+                val completion = old.settlePass(setup(old), work.isNotEmpty()) {
+                    summary and CapturePolicy.LEASE_ONLY != 0 && idle
+                }
+                val active = old.isActive()
                 val expected = when {
                     completion == RetentionPassCompletion.STALE -> CapturePolicy.Wake.STALE
                     completion == RetentionPassCompletion.WAIT_FOR_LEASE -> CapturePolicy.Wake.PARK
@@ -78,8 +94,33 @@ class RecorderClearPlanTest {
                     looping.blocked || one.blocked -> CapturePolicy.Wake.DELAY
                     else -> CapturePolicy.Wake.IMMEDIATE
                 }
-                assertEquals(expected, CapturePolicy.Wake.entries[CapturePolicy.retentionWake(completion.ordinal, summary, active)])
+                assertEquals(expected, current.settleWake(setup(current), summary) { idle })
+                assertEquals(active, current.isActive())
             }
+        }
+    }
+
+    @Test fun publishedRetirementPrecedesLeaseReadAndReentrantOwnerSurvives() {
+        val summary = CapturePolicy.MORE or CapturePolicy.LEASE_ONLY or 2
+        for (idle in listOf(false, true)) for (replace in listOf(false, true)) {
+            val state = RetentionMaintenanceSchedulerState()
+            val ticket = requireNotNull(state.claimObservedNeed(true))
+            var successor: Long? = null
+            val wake = state.settleWake(ticket, summary) {
+                assertFalse(state.ownsPass(ticket))
+                assertTrue(state.isActive())
+                state.clear()
+                if (replace) successor = requireNotNull(state.claimObservedNeed(true))
+                idle
+            }
+            assertEquals(when {
+                idle -> CapturePolicy.Wake.PARK
+                replace -> CapturePolicy.Wake.DELAY
+                else -> CapturePolicy.Wake.INSPECT
+            }, wake)
+            assertEquals(replace, state.isActive())
+            successor?.let { assertTrue(state.ownsPass(it)) }
+            assertEquals(CapturePolicy.Wake.STALE, state.settleWake(ticket, summary) { error("stale read") })
         }
     }
 }

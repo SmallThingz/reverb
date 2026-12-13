@@ -86,6 +86,34 @@ impl Scheduler {
     }
 }
 
+pub(crate) const MORE: i32 = 1;
+pub(crate) const STORE_BLOCKED: i32 = 2;
+pub(crate) const LEASE_ONLY: i32 = 4;
+
+// Encode both answers, not a pre-sampled active bit. The live recorder may
+// reenter after state publication and the service rechecks activity afterwards.
+// Nibbles: inactive, active, optional idle-lease override. Wake ordinal + 1
+// reserves zero for "no override" and rejects a mismatched transition ABI.
+fn wake_plan(completion: i32, summary: i32) -> i32 {
+    const STALE: i32 = 1;
+    const PARK: i32 = 2;
+    const INSPECT: i32 = 3;
+    const DELAY: i32 = 4;
+    const IMMEDIATE: i32 = 5;
+    if completion == 0 {
+        return STALE | (STALE << 4);
+    }
+    let active = if summary & MORE == 0 {
+        INSPECT
+    } else if summary & STORE_BLOCKED != 0 {
+        DELAY
+    } else {
+        IMMEDIATE
+    };
+    let idle = if completion == 3 && summary & LEASE_ONLY != 0 { PARK | (PARK << 4) } else { 0 };
+    INSPECT | (active << 4) | (idle << 8)
+}
+
 // IDs mirror the event constants in RetentionMaintenanceScheduler.kt.
 fn reverb_retention_transition(state: &mut Scheduler, event: i32, id: i64, flag: u8) -> i32 {
     let owns = state.flags & QUEUED != 0 && state.pass == id;
@@ -116,6 +144,10 @@ fn reverb_retention_transition(state: &mut Scheduler, event: i32, id: i64, flag:
         7 if owns => state.retire(),
         8 => return state.fail(owns),
         9 if state.flags & ACTIVE != 0 && id == state.generation => state.retire(),
+        16..=23 => {
+            let summary = event - 16;
+            return wake_plan(state.settle(owns, summary & MORE != 0), summary);
+        }
         _ => return 0,
     }
     1

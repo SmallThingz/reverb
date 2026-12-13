@@ -10,6 +10,37 @@ class PlaybackClockRuntimeTest {
         discontinuity()
     }
 
+    @Test fun progressSingleFlightSurvivesChurnRejectedPostAndGenerationReplacement() {
+        val p = selected()
+        p.prepared(1000)
+        assertEquals(PlaybackEffect.IGNORE, p.observationChanged(true))
+        assertEquals(PlaybackEffect.REARM, p.started(observed = true))
+        assertEquals(PlaybackEffect.IGNORE, p.observationChanged(true))
+        assertEquals(PlaybackEffect.REMOVE_TICK, p.observationChanged(false))
+        assertEquals(PlaybackEffect.IGNORE, p.beginTick(false))
+        assertEquals(PlaybackEffect.POST_TICK, p.observationChanged(true))
+        p.tickRejected()
+        assertEquals(PlaybackEffect.POST_TICK, p.observationChanged(true))
+        assertEquals(PlaybackEffect.PUBLISH, p.beginTick(true))
+        assertEquals(PlaybackEffect.IGNORE, p.beginTick(true))
+        assertEquals(PlaybackEffect.IGNORE, p.observationChanged(false))
+        assertEquals(PlaybackEffect.IGNORE, p.observationChanged(true))
+        assertEquals(PlaybackEffect.REARM, p.endTick(true))
+        assertEquals(PlaybackEffect.PUBLISH, p.beginTick(true))
+        p.paused()
+        assertEquals(PlaybackEffect.IGNORE, p.endTick(true))
+        p.started(true)
+        assertEquals(PlaybackEffect.PUBLISH, p.beginTick(true))
+        p.retire()
+        p.replace()
+        p.prepared(2000)
+        assertEquals(PlaybackEffect.REARM, p.started(true))
+        assertEquals(PlaybackEffect.IGNORE, p.endTick(false))
+        assertEquals(PlaybackEffect.PUBLISH, p.beginTick(true))
+        assertEquals(PlaybackEffect.IGNORE, p.endTick(false))
+        assertEquals(PlaybackEffect.IGNORE, p.beginTick(true))
+    }
+
     @Test fun onlyPreparedUnblockedPlayingTimeAdvances() {
         val p = selected(-50)
         assertEquals(Int.MAX_VALUE, p.duration)

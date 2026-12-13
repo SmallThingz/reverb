@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedDispatcher
@@ -98,6 +99,36 @@ class NativeCaptureRangeHandoffTest {
             assertTrue("Main looper still has due work after 64 messages", looper.isIdle)
         }
         assertTrue("$description after eight frame steps", reached())
+    }
+
+    @Test fun detachedLeaseUnregistersOnItsOriginalLiveTree() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            val parent = FrameLayout(activity.get())
+            activity.get().setContentView(parent)
+            val child = View(activity.get())
+            parent.addView(child)
+            val tree = child.viewTreeObserver
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            var clears = 0
+            val lease = CaptureServiceUiOwner().visualizationLease(
+                null, lifecycle, child, { fail("no recorder") }, true,
+            ) { clears++ }
+            fun listeners() = read<List<*>?>(tree, "mOnWindowFocusListeners").orEmpty()
+            assertTrue(lease in listeners())
+            parent.removeView(child)
+            assertTrue(tree.isAlive)
+            assertNotSame(tree, child.viewTreeObserver)
+            lease.close()
+            lease.close()
+            assertTrue(lease !in listeners())
+            assertEquals(0, lifecycle.lifecycle.observerCount)
+            assertEquals(1, clears)
+        } finally {
+            activity.pause().stop().destroy()
+        }
     }
 
     @Test fun heldVisualizationResetsDoNotRetainRetiredCallbacksAndOnlyApplyToCurrentEpoch() {
@@ -256,6 +287,11 @@ class NativeCaptureRangeHandoffTest {
             val mailbox = read<IdentityFrameMailbox<ReverbService.VisualizationCallback,
                 ReverbService.VisualizationFrame>>(recorder, "visualizationCallbacks")
             val foreground = read<UiForegroundOwnerTracker>(recorder, "appUiForegroundOwners")
+            // This Robolectric window may be focused before it has a visible traversal.
+            if (root.windowVisibility != View.VISIBLE) {
+                assertNull(mailbox.currentRegistration())
+                root.dispatchWindowVisibilityChanged(View.VISIBLE)
+            }
             val homeRegistration = checkNotNull(mailbox.currentRegistration())
             val initialPosts = audioPosts
             val normal = read<ReverbHomeBodyOwner>(content, "normal")
@@ -300,6 +336,104 @@ class NativeCaptureRangeHandoffTest {
             assertSame(returnedRegistration, mailbox.currentRegistration())
             assertEquals(initialPosts + 2, audioPosts)
             assertEquals(1, foreground.size())
+            // The window can still be RESUMED and focused when an ancestor hides the
+            // renderer. Neither a new state bind nor a restored child may leak a lease.
+            assertTrue(mailbox.publish(returnedRegistration, pending))
+            root.visibility = View.INVISIBLE
+            assertTrue(root.hasWindowFocus())
+            assertNull(mailbox.currentRegistration())
+            assertEquals(1, foreground.size())
+            assertEquals(initialPosts + 3, audioPosts)
+            mailbox.dispatchPending { _, _ -> fail("Hidden renderer received a queued frame") }
+            assertFalse(mailbox.publish(returnedRegistration, pending))
+            content.bind(home.copy(body = home.body.copy()), environment)
+            content.visibility = View.GONE
+            content.visibility = View.VISIBLE
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 3, audioPosts)
+            root.visibility = View.VISIBLE
+            val shown = checkNotNull(mailbox.currentRegistration())
+            assertNotSame(returnedRegistration, shown)
+            assertEquals(initialPosts + 4, audioPosts)
+            lifecycle.currentState = Lifecycle.State.STARTED
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 5, audioPosts)
+            root.visibility = View.GONE
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            assertNull(mailbox.currentRegistration())
+            assertEquals(1, foreground.size())
+            // Foregrounding still enqueues its independent suspended-listening check.
+            assertEquals(initialPosts + 6, audioPosts)
+            root.visibility = View.VISIBLE
+            val resumed = checkNotNull(mailbox.currentRegistration())
+            assertNotSame(shown, resumed)
+            assertEquals(initialPosts + 7, audioPosts)
+            root.dispatchWindowVisibilityChanged(View.GONE)
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 8, audioPosts)
+            content.bind(home, environment)
+            root.visibility = View.INVISIBLE
+            root.visibility = View.VISIBLE
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 8, audioPosts)
+            root.dispatchWindowVisibilityChanged(View.VISIBLE)
+            val restored = checkNotNull(mailbox.currentRegistration())
+            assertNotSame(resumed, restored)
+            root.dispatchWindowVisibilityChanged(View.VISIBLE)
+            assertSame(restored, mailbox.currentRegistration())
+            assertEquals(initialPosts + 9, audioPosts)
+            assertEquals(1, foreground.size())
+
+            fun listeners(tree: ViewTreeObserver) =
+                read<List<*>?>(tree, "mOnWindowFocusListeners").orEmpty()
+            val tree = root.viewTreeObserver
+            val firstObserver = read<ViewTreeObserver.OnWindowFocusChangeListener>(owner, "visualization")
+            assertTrue(firstObserver in listeners(tree))
+            root.removeView(content)
+            assertTrue(firstObserver !in listeners(tree))
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 10, audioPosts)
+            // Model both window states at the actual dispatchAttachedToWindow boundary.
+            // GONE skips onWindowVisibilityChanged; INVISIBLE delivers it after attach.
+            val attach = View::class.java.getDeclaredField("mAttachInfo").run {
+                isAccessible = true
+                checkNotNull(get(root))
+            }
+            val prior = read<Int>(attach, "mWindowVisibility")
+            try {
+                for (hidden in listOf(View.GONE, View.INVISIBLE)) {
+                    write(attach, "mWindowVisibility", hidden)
+                    root.addView(content)
+                    assertTrue(root.hasWindowFocus())
+                    assertNull(mailbox.currentRegistration())
+                    firstObserver.onWindowFocusChanged(false)
+                    firstObserver.onWindowFocusChanged(true)
+                    assertNull(mailbox.currentRegistration())
+                    content.bind(home.copy(body = home.body.copy()), environment)
+                    assertNull(mailbox.currentRegistration())
+                    root.removeView(content)
+                    assertEquals("No transient lease while hidden", initialPosts + 10, audioPosts)
+                }
+                write(attach, "mWindowVisibility", View.VISIBLE)
+                root.addView(content)
+                assertNotSame(restored, checkNotNull(mailbox.currentRegistration()))
+                assertEquals(initialPosts + 11, audioPosts)
+            } finally {
+                write(attach, "mWindowVisibility", prior)
+            }
+
+            val lastObserver = read<ViewTreeObserver.OnWindowFocusChangeListener>(owner, "visualization")
+            assertNotSame(firstObserver, lastObserver)
+            assertTrue(lastObserver in listeners(tree))
+            write(recorder, "serviceDestroying", true)
+            owner.close()
+            assertTrue(lastObserver !in listeners(tree))
+            assertNull(mailbox.currentRegistration())
+            assertEquals(0, foreground.size())
+            lastObserver.onWindowFocusChanged(false)
+            lastObserver.onWindowFocusChanged(true)
+            assertNull(mailbox.currentRegistration())
+            assertEquals(initialPosts + 11, audioPosts)
             assertEquals(ReverbService.STATE_LISTENING, read<Int>(recorder, "state"))
             assertTrue(read<Boolean>(recorder, "durableListeningIntentEnabled"))
         }

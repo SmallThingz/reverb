@@ -33,6 +33,8 @@ internal object PlaybackEffect {
     const val REARM = 10L
     const val FAIL = 11L
     const val STOP = 12L
+    const val POST_TICK = 13L
+    const val REMOVE_TICK = 14L
 }
 
 /** One Rust transport per service. Only Android allocates the process-unique generation. */
@@ -63,7 +65,7 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun awaitQuiet() = PlaybackWire.step(state, 17)
     fun afterQuiet() = PlaybackWire.step(state, 18)
     fun clearQuiet() = PlaybackWire.step(state, 19)
-    fun started() = PlaybackWire.step(state, 20)
+    fun started(observed: Boolean = false) = PlaybackWire.step(state, 20, resume = observed)
     fun handoff(hasPlayer: Boolean, resume: Boolean) = PlaybackWire.step(state, 21, if (hasPlayer) 1 else 0, resume)
     fun paused(position: Int = 0, sampled: Boolean = false) = PlaybackWire.step(state, 22, position.toLong(), sampled)
     fun seekTo(position: Int) = PlaybackWire.step(state, 23, position.toLong())
@@ -76,6 +78,10 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
 
     fun superseded(pending: Boolean) = PlaybackWire.step(state, 30, resume = pending)
     fun rename(pinned: Boolean) = PlaybackWire.step(state, 31, resume = pinned)
+    fun observationChanged(observed: Boolean) = PlaybackWire.step(state, 32, resume = observed)
+    fun beginTick(observed: Boolean) = PlaybackWire.step(state, 33, resume = observed)
+    fun endTick(observed: Boolean) = PlaybackWire.step(state, 34, resume = observed)
+    fun tickRejected() = PlaybackWire.step(state, 35)
 
     fun replace(): Long {
         PlaybackWire.step(state, PlaybackWire.REPLACE, nextGeneration?.invoke() ?: (generation + 1))

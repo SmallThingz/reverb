@@ -75,7 +75,7 @@ fun main() {
         for (bytes in listOf(-1L, 0L, 1L, 4097L, Long.MAX_VALUE))
             println(LibraryRouter.retentionForm(facts, rate, 4, time, 0, bytes, 0))
     println(LibraryRouter.route(0x484f0000, 0))
-    for (facts in 0..2047) println(LibraryRouter.route(0x484f0001, facts))
+    for (facts in 0..16383) println(LibraryRouter.route(0x484f0001, facts))
     for (facts in 0..31) println(LibraryRouter.route(0x484f0002, facts))
     for (facts in 0..16383) for (sequence in -1L..1L)
         println(LibraryRouter.homeSnapshot(1, 1, sequence, 0, facts))

@@ -21,6 +21,7 @@ internal class RetentionMaintenanceSchedulerState {
         const val CANCEL = 7
         const val FAIL = 8
         const val CLEAR_GENERATION = 9
+        const val SETTLE_WAKE = 16
     }
 
     private fun transition(event: Int, id: Long = 0, flag: Boolean = false): Int =
@@ -67,6 +68,18 @@ internal class RetentionMaintenanceSchedulerState {
         // callback can install a new owner; never write stale state on its return.
         if (outcome == RetentionPassCompletion.WAIT_FOR_LEASE && !mayWaitForLease())
             RetentionPassCompletion.RETRY else outcome
+    }
+
+    fun settleWake(passId: Long, summary: Int, idle: () -> Boolean): CapturePolicy.Wake {
+        val plan = synchronized(state) {
+            val choices = transition(SETTLE_WAKE + summary, passId)
+            // Read live capture only after publishing retirement. A reentrant
+            // observation can own a new ticket: never commit state after idle().
+            if (choices ushr 8 != 0 && idle()) choices ushr 8 else choices
+        }
+        // Match the original second critical section. Rust supplied both choices.
+        val selected = if (isActive()) plan ushr 4 else plan
+        return CapturePolicy.Wake.entries[(selected and 15) - 1]
     }
 
     fun ownsPass(passId: Long): Boolean = synchronized(state) {
@@ -171,21 +184,27 @@ internal fun settleIdleServiceLifetime(
     if (!settingsActive()) stopService()
 }
 
-/** One pending main wake per service, never a cached store observation. */
+/** One pending audio wake per service, never a cached store observation. */
 internal class RetentionReleaseHint(
     private val post: (Runnable) -> Boolean,
     private val inspect: () -> Unit,
+    private val retry: (Runnable) -> Boolean,
 ) : Runnable, () -> Unit {
     private var queued = false
 
+    // Only a refused release wake retries via main. The non-store observation
+    // path calls enqueue() directly so rejection there cannot loop back to main.
+    override fun invoke() { enqueue(release = true) }
+
     // Serialize enqueue success with concurrent releases. Handler.post only
     // queues work; no store I/O, lifetime admission or cleanup runs here.
-    @Synchronized override fun invoke() {
-        if (queued) return
+    @Synchronized fun enqueue(release: Boolean = false): Boolean {
+        if (queued) return true
         queued = true
         var accepted = false
         try {
-            accepted = post(this)
+            accepted = post(this) || (release && retry(this))
+            return accepted
         } finally {
             if (!accepted) queued = false
         }
