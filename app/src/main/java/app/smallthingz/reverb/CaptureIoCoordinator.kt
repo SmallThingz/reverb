@@ -8,7 +8,6 @@ import android.os.Process
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.Executors
 
 /** One service-lifetime command FIFO; input epochs may change while accepted commands retain ownership. */
@@ -50,9 +49,7 @@ internal class CaptureIoCoordinator(
     }
     private val commands = CaptureControlMailbox<Boundary>()
     @Volatile private var input: Input? = null
-    private val writerPosted = AtomicBoolean()
     private val writerExecutionLock = Any()
-    private val dispatchCleanupStarted = AtomicBoolean()
     private var executingBoundary: Boundary? = null
 
     fun install(
@@ -269,9 +266,8 @@ internal class CaptureIoCoordinator(
     private val drain = Runnable { synchronized(writerExecutionLock) { drainOnce() } }
 
     private fun drainOnce() {
-        writerPosted.set(false)
         check(Looper.myLooper() == writer.looper)
-        if (commands.hasFailed()) return
+        if (!commands.enterWriter()) return
         input?.let { current ->
             val failure = current.failure
             if (failure != null && current.storage.ring.claimFailure()) {
@@ -362,10 +358,11 @@ internal class CaptureIoCoordinator(
     }
 
     private fun wakeWriter(): Boolean {
-        if (commands.hasFailed()) return false
-        if (!writerPosted.compareAndSet(false, true)) return true
-        if (dispatchWriter(drain)) return true
-        writerPosted.set(false)
+        when (commands.requestWriter()) {
+            CaptureControlMailbox.Wake.FAILED -> return false
+            CaptureControlMailbox.Wake.PENDING -> return true
+            CaptureControlMailbox.Wake.POST -> if (dispatchWriter(drain)) return true
+        }
         input?.storage?.ring?.writerFailed()
         if (commands.failDispatch()) {
             writer.looper.quitSafely()
@@ -385,7 +382,7 @@ internal class CaptureIoCoordinator(
         // A rejected post can race the callback which is already appending. Its disk
         // ownership must end before off-thread terminal cleanup may touch the stores.
         synchronized(writerExecutionLock) {
-            if (!dispatchCleanupStarted.compareAndSet(false, true)) return
+            if (!commands.claimCleanup()) return
             var callbackError: Throwable? = null
             try { onDispatchFailure(IOException("Capture writer rejected admitted PCM/control")) }
             catch (error: Throwable) { callbackError = error }

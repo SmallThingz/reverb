@@ -42,7 +42,9 @@ Stop, drain, emergency or terminal reservation. On a dispatch failure only
 waiting and claimed slots become rejectable; rejection follows the same FIFO
 without constructing a list. The VM binds callback references to slots under
 the existing mailbox monitor. Its fence factory may acquire the ring monitor;
-neither Rust owner invokes a callback. An empty PCM wake crosses no mailbox JNI.
+neither Rust owner invokes a callback. A single writer
+post covers all wakes until entry; failure revokes that post and grants only
+one cleanup owner. An empty mailbox skips the ticket search.
 
 ## Reproduce
 

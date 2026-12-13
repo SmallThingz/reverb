@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 /** The monitor binds VM callbacks to Rust slots. No callback is run by native code. */
 internal class CaptureControlMailbox<B> {
     enum class Admission { ACCEPTED, CLOSED, FULL, DISPATCH_FAILED, BUSY }
+    enum class Wake { FAILED, PENDING, POST }
     enum class Kind { NORMAL, STOP_COMMAND, STOP_DRAIN, EMERGENCY, TERMINAL }
     companion object {
         const val NORMAL_CAPACITY = 64
@@ -20,6 +21,9 @@ internal class CaptureControlMailbox<B> {
         private const val FINISH = 9
         private const val FAIL = 10
         private const val REJECT = 11
+        private const val REQUEST_WRITER = 12
+        private const val ENTER_WRITER = 13
+        private const val CLAIM_CLEANUP = 14
         init { System.loadLibrary("reverb_file_move") }
     }
     internal enum class Phase { WAITING, CLAIMED, RUNNING, REJECT_READY, REJECT_RUNNING, FINISHED }
@@ -83,6 +87,9 @@ internal class CaptureControlMailbox<B> {
         ticket.release()
     }
 
+    @Synchronized fun requestWriter() = Wake.entries[step(REQUEST_WRITER)]
+    @Synchronized fun enterWriter() = step(ENTER_WRITER) == 1
+    @Synchronized fun claimCleanup() = step(CLAIM_CLEANUP) == 1
     @Synchronized fun failDispatch() = step(FAIL) == 1
     @Synchronized fun claimRejection() = ticket(step(REJECT))
 

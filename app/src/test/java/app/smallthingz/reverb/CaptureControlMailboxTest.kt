@@ -9,6 +9,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureControlMailboxTest {
+    @Test fun racingWakesPostOnceAndDispatchFailureOwnsOneCleanup() {
+        val mailbox = CaptureControlMailbox<Int>()
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            repeat(100) {
+                val grant = CountDownLatch(1)
+                val posts = List(4) {
+                    pool.submit<CaptureControlMailbox.Wake> {
+                        check(grant.await(5, TimeUnit.SECONDS))
+                        mailbox.requestWriter()
+                    }
+                }
+                grant.countDown()
+                val wakes = posts.map { it.get(5, TimeUnit.SECONDS) }
+                assertEquals(1, wakes.count { it == CaptureControlMailbox.Wake.POST })
+                assertEquals(3, wakes.count { it == CaptureControlMailbox.Wake.PENDING })
+                assertTrue(mailbox.enterWriter())
+                assertFalse(mailbox.enterWriter())
+            }
+            assertFalse(mailbox.claimCleanup())
+            assertEquals(CaptureControlMailbox.Wake.POST, mailbox.requestWriter())
+            assertTrue(mailbox.failDispatch())
+            assertFalse(mailbox.enterWriter())
+            assertEquals(CaptureControlMailbox.Wake.FAILED, mailbox.requestWriter())
+            val owners = List(4) { pool.submit<Boolean> { mailbox.claimCleanup() } }
+            assertEquals(1, owners.count { it.get(5, TimeUnit.SECONDS) })
+            assertFalse(mailbox.claimCleanup())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun staleTicketsCannotBeginOrRetireAReusedSlot() {
         val mailbox = CaptureControlMailbox<Int>()
         offer(mailbox, 1, Receiver())

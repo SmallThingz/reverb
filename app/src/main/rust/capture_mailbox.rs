@@ -19,6 +19,9 @@ const START_WAITING: i32 = 8;
 const FINISH: i32 = 9;
 const FAIL: i32 = 10;
 const REJECT: i32 = 11;
+const REQUEST_WRITER: i32 = 12;
+const ENTER_WRITER: i32 = 13;
+const CLAIM_CLEANUP: i32 = 14;
 
 const FREE: u8 = 0;
 const WAITING: u8 = 1;
@@ -43,6 +46,8 @@ struct Mailbox {
     active: u8, // slot + 1, or 0
     closed: u8,
     terminal: u8,
+    writer_posted: u8,
+    cleanup_started: u8,
     counts: [u8; 5],
     kind: [u8; SLOTS],
     order: [u8; SLOTS],
@@ -154,6 +159,7 @@ impl Mailbox {
             return 0;
         }
         self.failed = 1;
+        self.writer_posted = 0;
         self.closed = 1;
         for (slot, phase) in self.phase.iter_mut().enumerate() {
             if matches!(*phase, WAITING | CLAIMED) {
@@ -169,6 +175,26 @@ impl Mailbox {
     fn apply(&mut self, op: i32, a: i32, b: i32) -> i32 {
         let slot = a as usize;
         let result = match op {
+            // A writer post covers all wakes until the runnable starts.
+            // Clear the claim before callbacks so reentrant posts survive.
+            REQUEST_WRITER => {
+                if self.failed != 0 {
+                    return 0;
+                }
+                if self.writer_posted != 0 {
+                    return 1;
+                }
+                self.writer_posted = 1;
+                return 2;
+            }
+            ENTER_WRITER => return core::mem::take(&mut self.writer_posted) as i32,
+            CLAIM_CLEANUP => {
+                if self.failed == 0 || self.cleanup_started != 0 {
+                    return 0;
+                }
+                self.cleanup_started = 1;
+                return 1;
+            }
             PROBE => return self.probe(slot),
             COMMIT => self.commit(slot),
             CLOSE => {
