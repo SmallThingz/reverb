@@ -543,19 +543,11 @@ private fun playbackChannelMask(channelCount: Int): Int = when (channelCount) {
     else -> throw IllegalArgumentException("Unsupported playback channel count: $channelCount")
 }
 
-internal fun sliceShuttlePcm16(
-    input: ByteArray,
-    windowStartSeconds: Double,
-    rangeStartSeconds: Double,
-    rangeEndSeconds: Double,
-    sampleRate: Int,
-    channelCount: Int = 1,
-    previousTail: ByteArray? = null,
-    signedRate: Float = 1f,
-    selectedStartSeconds: Double = rangeStartSeconds,
-    selectedEndSeconds: Double = rangeEndSeconds,
-    onSourceSlice: ((Int, Int) -> Unit)? = null,
-    maximumContinuousShiftFrames: Int? = null,
+private inline fun selectShuttlePcm16(
+    input: ByteArray, windowStartSeconds: Double, rangeStartSeconds: Double, rangeEndSeconds: Double,
+    sampleRate: Int, channelCount: Int, previousTail: ByteArray?, signedRate: Float,
+    selectedStartSeconds: Double, selectedEndSeconds: Double, noinline onSourceSlice: ((Int, Int) -> Unit)?,
+    maximumContinuousShiftFrames: Int?, emit: (Int, Int, Int) -> ByteArray,
 ): ByteArray {
     val frameBytes = pcm16FrameBytes(channelCount)
     val frameCount = input.size / frameBytes
@@ -592,10 +584,30 @@ internal fun sliceShuttlePcm16(
     } else startFrame
     val alignedEnd = alignedStart + endFrame - startFrame
     onSourceSlice?.invoke(alignedStart, alignedEnd)
-    return input.copyOfRange(alignedStart * frameBytes, alignedEnd * frameBytes)
+    return emit(alignedStart, alignedEnd, frameBytes)
 }
 
-/** The existing slice/transform pipeline, named for opt-in worker-stage diagnostics. */
+internal fun sliceShuttlePcm16(
+    input: ByteArray,
+    windowStartSeconds: Double,
+    rangeStartSeconds: Double,
+    rangeEndSeconds: Double,
+    sampleRate: Int,
+    channelCount: Int = 1,
+    previousTail: ByteArray? = null,
+    signedRate: Float = 1f,
+    selectedStartSeconds: Double = rangeStartSeconds,
+    selectedEndSeconds: Double = rangeEndSeconds,
+    onSourceSlice: ((Int, Int) -> Unit)? = null,
+    maximumContinuousShiftFrames: Int? = null,
+): ByteArray = selectShuttlePcm16(
+    input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds, sampleRate, channelCount,
+    previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice, maximumContinuousShiftFrames,
+) { first, end, stride ->
+    input.copyOfRange(first * stride, end * stride)
+}
+
+/** Render directly from the immutable, phase-aligned source window. */
 internal fun renderShuttlePcm16(
     input: ByteArray,
     windowStartSeconds: Double,
@@ -609,12 +621,15 @@ internal fun renderShuttlePcm16(
     selectedEndSeconds: Double = rangeEndSeconds,
     onSourceSlice: ((Int, Int) -> Unit)? = null,
     maximumContinuousShiftFrames: Int? = null,
-): ByteArray = transformShuttlePcm16(
-    sliceShuttlePcm16(input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds,
-        sampleRate, channelCount, previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice,
-        maximumContinuousShiftFrames),
-    signedRate, channelCount,
-)
+): ByteArray = selectShuttlePcm16(
+    input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds, sampleRate, channelCount,
+    previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice, maximumContinuousShiftFrames,
+) { first, end, stride ->
+    // Rust copies only the admitted region into worker-owned FIR scratch.
+    // Forward passthrough must still detach its output from the source cache.
+    filteredShuttlePcm16(input, first, end - first, signedRate, channelCount)
+        ?: input.copyOfRange(first * stride, end * stride)
+}
 
 private fun copyShuttleEdges(input: ByteArray, channels: Int, edge: Int, mode: Int): ByteArray {
     val stride = pcm16FrameBytes(channels)
@@ -630,18 +645,23 @@ internal fun fadeOutShuttlePcm16(input: ByteArray, channelCount: Int = 1, edgeFr
     copyShuttleEdges(input, channelCount, edgeFrames, ShuttlePcmNative.RELEASE)
 
 internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelCount: Int = 1): ByteArray {
-    val frameBytes = pcm16FrameBytes(channelCount)
-    val inputFrames = input.size / frameBytes
+    val frames = input.size / pcm16FrameBytes(channelCount)
+    return filteredShuttlePcm16(input, 0, frames, signedRate, channelCount) ?: input
+}
+
+private fun filteredShuttlePcm16(
+    input: ByteArray, firstFrame: Int, inputFrames: Int, signedRate: Float, channelCount: Int,
+): ByteArray? {
     if (inputFrames <= 0 || !signedRate.isFinite()) return ByteArray(0)
     val speed = shuttleAudibleSpeed(signedRate)
     val reverse = signedRate < 0f
-    if (!reverse && speed <= 1.0001f) return input
+    if (!reverse && speed <= 1.0001f) return null
 
     val outputFrames = (inputFrames.toFloat() / speed).roundToInt()
         .coerceIn(1, inputFrames)
     val sourceStep = if (outputFrames == 1) speed.toDouble() else
         (inputFrames - 1).toDouble() / (outputFrames - 1)
-    return ShuttlePcmNative.render(input, inputFrames, channelCount, reverse, outputFrames, sourceStep)
+    return ShuttlePcmNative.render(input, firstFrame, inputFrames, channelCount, reverse, outputFrames, sourceStep)
 }
 
 /** The input is signed source seconds per wall second. The direction never affects pitch. */

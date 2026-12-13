@@ -1,5 +1,5 @@
 //! Saved-file playback intent and the shared, latest-only MediaPlayer seek queue.
-//! Four words per owner: flags, lifetime generation, intent revision, queued ms.
+//! Per owner: flags, generation, intent revision, queued ms, epoch, position, duration.
 //! The main looper owns transport transitions. No VM object or FD is retained.
 use crate::jni::{Env, Object};
 
@@ -10,8 +10,145 @@ const RESUME: i64 = 8;
 const QUEUED: i64 = 16;
 const NO_SEEK: i64 = i64::MAX; // all signed Int positions are representable
 
-fn transition(words: &mut [i64; 4], event: i32, value: i64, resume: bool) -> i64 {
-    let [flags, generation, revision, queued] = words;
+const PREPARED: i64 = 32;
+const PLAYING: i64 = 64;
+const EXTERNAL: i64 = 128;
+const QUIET: i64 = 256;
+const READY: i64 = 512;
+const ADVANCING: i64 = 1024;
+
+// Only actionable effects cross back to the platform. All transitions are
+// synchronous: no clock, callback, descriptor or delayed closure lives here.
+const IGNORE: i64 = 0;
+const PUBLISH: i64 = 1;
+const RESTORE: i64 = 2;
+const SEEK: i64 = 3;
+const RESUME_NOW: i64 = 4;
+const PAUSE: i64 = 5;
+const HOLD: i64 = 6;
+const REWIND: i64 = 7;
+const START: i64 = 8;
+const RETAIN: i64 = 9;
+const REARM: i64 = 10;
+const FAIL: i64 = 11;
+const STOP: i64 = 12;
+
+fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: i32) -> i64 {
+    let [flags, _, _, _, epoch, position, duration] = words;
+    match event {
+        10 => {
+            // A catalog position may exceed the estimate. Clamp only after preparation.
+            *position = requested.max(0) as i64;
+            *duration = value.clamp(1, i32::MAX as i64);
+        }
+        11 => *epoch = epoch.wrapping_add(1), // change the clock before revoking a delayed start
+        12 => {
+            // MediaPlayer prepared
+            *flags |= PREPARED;
+            *duration = value.clamp(1, i32::MAX as i64);
+            *position = (*position).clamp(0, *duration);
+            return match (*flags & EXTERNAL != 0, *position > 0) {
+                (true, true) => RESTORE, // preserve position but not the superseded resume intent
+                (false, true) => SEEK,
+                (false, false) if *flags & PLAY != 0 => RESUME_NOW,
+                _ => PUBLISH,
+            };
+        }
+        13 => {
+            // last seek completed
+            *position = value.clamp(0, (*duration).max(0));
+            let restart = *flags & (RESUME | PLAY) == RESUME | PLAY;
+            *flags &= !RESUME;
+            return if restart { RESUME_NOW } else { PUBLISH };
+        }
+        14 => {
+            // natural EOF; an in-flight scrub keeps its key and focus
+            *position = *duration;
+            *flags &= !PLAYING;
+            if *flags & EXTERNAL != 0 {
+                return PUBLISH;
+            }
+            if !option {
+                return PAUSE;
+            }
+            *epoch = epoch.wrapping_add(1);
+            *flags &= !(PLAY | RESUME);
+            return HOLD;
+        }
+        15 => *flags &= !EXTERNAL, // exact posted command was revalidated by the looper
+        16 if *flags & EXTERNAL == 0 => {
+            // resume
+            if *flags & ACTIVE != 0 {
+                *flags |= PLAY;
+            }
+            if *flags & PENDING != 0 {
+                *flags |= RESUME;
+            }
+            return if *flags & (PREPARED | PENDING) != PREPARED {
+                PUBLISH
+            } else if *position >= *duration {
+                REWIND
+            } else {
+                START
+            };
+        }
+        17 => *flags |= QUIET, // waiting for previous preview to go quiet
+        18 if *flags & (PLAY | EXTERNAL | PREPARED | PENDING) == PLAY | PREPARED => return START,
+        19 => *flags &= !QUIET,
+        20 => *flags |= PLAYING, // player.start() succeeded
+        21 => {
+            // gesture handoff, before cancelling the pending seek's resume
+            let suppresses = *flags & PLAYING != 0
+                || *flags & (PENDING | RESUME | PLAY) == PENDING | RESUME | PLAY
+                || (option && *position == *duration);
+            *flags &= !(PLAY | RESUME);
+            if value != 0 && *flags & PREPARED != 0 && suppresses {
+                return HOLD;
+            }
+        }
+        22 => {
+            // pause acknowledgement; never replace a pending target with stale player time
+            if option {
+                *position = value;
+            }
+            *flags &= !PLAYING;
+        }
+        23 => *position = value.clamp(0, (*duration).max(1)), // requested seek
+        24 => *position = value.clamp(0, (*duration).max(0)), // observed advancing player
+        25 => *flags &= !(PREPARED | PLAYING),                // detached before hardware release
+        26 => {
+            *position = 0;
+            *duration = 0;
+        }
+        27 if *flags & (ACTIVE | PLAY | PLAYING) == ACTIVE => {
+            return if option { REARM } else { RETAIN }
+        }
+        28 => {
+            return if *flags & PLAY == 0 {
+                RETAIN
+            } else if option {
+                STOP
+            } else {
+                FAIL
+            }
+        }
+        29 => *flags &= !(EXTERNAL | QUIET), // cancel jobs ahead of retirement
+        // Superseded Android foreground start still needs timely promotion.
+        30 if *flags & ACTIVE == 0 && !option => return STOP,
+        30 if *flags & (ACTIVE | PLAY) == ACTIVE => return PAUSE,
+        30 => return START,
+        // A rename may keep a pinned stream, but cannot finish opening an old location.
+        31 if *flags & PREPARED == 0 && !option => {
+            return if *flags & PLAY != 0 { START } else { PAUSE }
+        }
+        31 => return PUBLISH,
+        _ => (),
+    }
+    IGNORE
+}
+
+fn transition(words: &mut [i64; 7], event: i32, value: i64, resume: bool) -> i64 {
+    let [flags, generation, revision, queued, ..] = words;
     match event {
         0 => {
             // replace
@@ -29,8 +166,14 @@ fn transition(words: &mut [i64; 4], event: i32, value: i64, resume: bool) -> i64
             if event != 3 {
                 *flags &= !(PLAY | RESUME);
             }
+            if event == 3 {
+                *flags |= EXTERNAL;
+            }
+            if event == 4 {
+                *flags &= !EXTERNAL;
+            }
             if event == 5 {
-                *flags = 0;
+                *flags &= PREPARED | PLAYING;
                 *queued = 0;
             }
         }
@@ -68,18 +211,31 @@ unsafe extern "system" fn step(
     event: i32,
     value: i64,
     resume: u8,
+    requested: i32,
 ) -> i64 {
     let j = &**env;
-    if state.is_null() || (j.get_array_length)(env, state) != 4 {
+    if state.is_null() || (j.get_array_length)(env, state) != 7 {
         return NO_SEEK;
     }
-    let mut words = [0; 4];
-    (j.get_long_region)(env, state, 0, 4, words.as_mut_ptr());
+    let mut words = [0; 7];
+    (j.get_long_region)(env, state, 0, 7, words.as_mut_ptr());
     if (j.exception_check)(env) != 0 {
         return NO_SEEK;
     }
-    let target = transition(&mut words, event, value, resume != 0);
-    (j.set_long_region)(env, state, 0, 4, words.as_ptr());
+    let target = if event < 10 {
+        transition(&mut words, event, value, resume != 0)
+    } else {
+        media(&mut words, event, value, resume != 0, requested)
+    };
+    let flags = &mut words[0];
+    *flags &= !(READY | ADVANCING);
+    if *flags & (PREPARED | EXTERNAL | QUIET) == PREPARED {
+        *flags |= READY;
+        if *flags & (PLAYING | PENDING) == PLAYING {
+            *flags |= ADVANCING;
+        }
+    }
+    (j.set_long_region)(env, state, 0, 7, words.as_ptr());
     target
 }
 
@@ -96,5 +252,57 @@ extern "system" fn route(_: Env, _: Object, state: i32, event: i32, matches: u8)
         3 if state == 2 && matches != 0 => ACCEPT | ADVANCE, // foreground delivery
         4 => ACCEPT | ADVANCE,                     // clear
         _ => state,
+    }
+}
+
+// Android keeps a single immutable pending Start (including its recording
+// object). Reduce against that exact slot, never a duplicate token or a
+// process-global native reference. A rename preserves its delivery token
+// but changes object identity: a late rejection cannot cancel that rebind.
+#[export_name = "Java_app_smallthingz_reverb_PlaybackWire_transfer"]
+extern "system" fn transfer(
+    _: Env,
+    _: Object,
+    event: i32,
+    current: i64,
+    offered: i64,
+    matches: u8,
+    owner: u8,
+) -> i64 {
+    const REMOVE: i64 = 1;
+    const REBIND: i64 = 2;
+    match event {
+        // A supplied position wins, even if zero. Never restore a live player's stale time.
+        0 if offered != NO_SEEK => offered,
+        0 if matches != 0 && owner == 0 => current,
+        0 => NO_SEEK,
+        1 if current == offered => REMOVE, // service delivery
+        2 if current == offered && matches != 0 => REMOVE, // rejected Android start
+        3 if matches != 0 && owner != 0 => REMOVE, // environmental pause or matching stop
+        4 if matches != 0 => REBIND,       // verified rename
+        _ => IGNORE,
+    }
+}
+
+// No cursor key needs allocating for canScrub, a retained pause/seek, or
+// each check of a lease already held by the UI.
+#[export_name = "Java_app_smallthingz_reverb_PlaybackWire_scrub"]
+extern "system" fn scrub(
+    _: Env,
+    _: Object,
+    duration: i32,
+    matches: u8,
+    owner: u8,
+    pending: u8,
+    prepared: u8,
+    playing: u8,
+    wants: u8,
+) -> i32 {
+    match (prepared != 0, owner != 0, playing != 0 || wants != 0) {
+        _ if matches == 0 || pending != 0 || duration <= 0 => 0,
+        (true, true, false) => 1,
+        (true, true, true) => 2,
+        (false, false, false) => 3,
+        _ => 0,
     }
 }

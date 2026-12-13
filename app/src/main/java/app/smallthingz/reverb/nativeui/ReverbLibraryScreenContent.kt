@@ -22,7 +22,7 @@ import androidx.activity.OnBackPressedDispatcher
 import smallthingz.ui.runtime.MonotonicFrameClock
 import smallthingz.ui.platform.AccessibilityManager
 import androidx.lifecycle.LifecycleOwner
-import app.smallthingz.reverb.NativeLibraryCallbacks
+import app.smallthingz.reverb.LibraryRouter
 import app.smallthingz.reverb.NativeLibraryController
 import app.smallthingz.reverb.NativeLibraryInput
 import app.smallthingz.reverb.NativeLibraryPresentation
@@ -112,15 +112,14 @@ internal class ReverbLibraryScreenContent(
     private class PointerMenuOrigin(val id: String, val anchor: View, val point: NativeMenuOrigin)
     private var pointerMenuOrigin: PointerMenuOrigin? = null
     private var menuModel = RecordingMenu.Initial
-    private var selectionBackActive = false
-    private var selectionBackProgress = 0f
-    private var selectionBackDirection = 1f
 
     val owner = NativeLibraryController(context, this, lifecycleOwner, scope, frames,
         accessibilityManager, initial.owner, publish = ::publish)
 
+    private val refresh = { owner.refresh(showSpinner = true, userInitiated = true) }
+    private var actions = toolbarActions(initial)
     private val pull = NativeLibraryPullRefreshOwner(animationScope, environment.textDensity,
-        initialRefreshing = false, ancestor = nested, onRefresh = { owner.refresh(showSpinner = true, userInitiated = true) })
+        initialRefreshing = false, ancestor = nested, onRefresh = refresh)
     private val refreshIndicator = ReverbLibraryPullRefreshIndicator(context, environment, pull,
         frames, animationScope, durationScale)
     val nestedScroll: NativeVerticalNestedHost get() = pull.nested
@@ -191,18 +190,28 @@ internal class ReverbLibraryScreenContent(
 
     fun bind(next: NativeLibraryScreenInput, nextEnvironment: ReverbViewEnvironment = environment) {
         if (closed) return
-        val environmentChanged = environment !== nextEnvironment
-        val insetsChanged = input.scaffoldInsets != next.scaffoldInsets
-        val opening = !input.owner.active && next.owner.active
-        if (!next.owner.active) list.cancelPendingRecordingReveal()
-        if (opening) {
+        val state = presentation
+        val work = LibraryRouter.route(0x4c530003,
+            (if (input.owner.active) 1 else 0) or (if (next.owner.active) 2 else 0) or
+            (if (input !== next) 4 else 0) or (if (environment !== nextEnvironment) 8 else 0) or
+            (if (input.scaffoldInsets != next.scaffoldInsets) 16 else 0) or
+            (if (state == null || nodeInput !== input) 32 else 0) or
+            (if (state?.menuRecording != null || state?.renameRecording != null ||
+                state?.infoRecording != null || state?.list?.expandedOwner != null) 64 else 0) or
+            (if (pendingRevealNeedsReconciliation || playbackReveal.pendingRecordingId != null ||
+                list.pendingRecordingRevealId != null) 128 else 0))
+        if (work == 0) return
+        if (work and 1 != 0) list.cancelPendingRecordingReveal()
+        if (work and 2 != 0) {
             scrollRestoration.openedFromHome()
             list.openAtTop()
             status?.openAtTop()
         }
+        if (input.dismiss !== next.dismiss || input.brand !== next.brand ||
+            input.incidents !== next.incidents || input.settings !== next.settings) actions = toolbarActions(next)
         input = next
         environment = nextEnvironment
-        if (environmentChanged) {
+        if (work and 8 != 0) {
             menus.bindTheme(nextEnvironment.theme)
             renameHeader?.presentation?.bindEnvironment(nextEnvironment)
             spotlight?.bindEnvironment(nextEnvironment)
@@ -214,7 +223,7 @@ internal class ReverbLibraryScreenContent(
         }
         owner.bind(next.owner)
         presentation?.let(::publish)
-        if (insetsChanged) { revealEditorAfterLayout = renameHeader != null; requestLayout() }
+        if (work and 16 != 0) { revealEditorAfterLayout = renameHeader != null; requestLayout() }
     }
 
     fun saveScrollPosition(): NativeLibrarySavedScrollPosition = scrollRestoration.save(
@@ -246,9 +255,7 @@ internal class ReverbLibraryScreenContent(
     private fun currentRecording(id: String): RecordingEntity? =
         presentation?.recordings?.firstOrNull { it.id == id }
 
-    private fun toolbarState(model: LibraryChrome) = LibraryToolbarState(
-        model, selectionBackActive, selectionBackProgress, selectionBackDirection)
-    private fun toolbarActions() = LibraryToolbarActions(
+    private fun toolbarActions(input: NativeLibraryScreenInput) = LibraryToolbarActions(
         input.dismiss, input.brand, input.incidents, input.settings,
         owner::clearSelection, owner::shareSelection, owner::deleteSelected)
 
@@ -284,15 +291,15 @@ internal class ReverbLibraryScreenContent(
             if (value.recordings.none { it.id == playbackReveal.pendingRecordingId }) playbackReveal.clearPending()
             pendingRevealNeedsReconciliation = false
         }
-        pull.bind(value.isRefreshing) { owner.refresh(showSpinner = true, userInitiated = true) }
+        pull.bind(value.isRefreshing)
         renderInline(value)
         fallbackBack.isEnabled = model.inlineBack
-        selectionBack.bind(model.selectionBack, owner::clearSelection)
+        selectionBack.bind(model.selectionBack, actions.clearSelection)
         // Progress does not change toolbar state/actions. Predictive frames bind membership
         // immediately in selectionBackFrame; input/environment changes retain their own bind.
         val toolbarNodesChanged = if (progressOnly) false else {
             toolbar.setActionInsets(input.scaffoldInsets.left, input.scaffoldInsets.right)
-            toolbar.bind(toolbarState(model), toolbarActions())
+            toolbar.bind(model, actions)
         }
         val mode = when (model.body) {
             1 -> LibraryBodyMode.LOADING
@@ -333,7 +340,7 @@ internal class ReverbLibraryScreenContent(
                 scrollRestoration.consumeEmpty() else null
             bodyMode = mode
             current.setPresentationActive(value.list.screenActive)
-            current.bind(mode, restoredEmpty) { owner.refresh(showSpinner = true, userInitiated = true) }
+            current.bind(mode, restoredEmpty, refresh)
         }
         if (!model.undo) {
             undo?.let(body::removeView)
@@ -554,13 +561,7 @@ internal class ReverbLibraryScreenContent(
 
     /** Parent source selection predictive owner is registered before lazily created row owners. */
     fun selectionBackFrame(active: Boolean, progress: Float, direction: Float) {
-        selectionBackActive = active
-        selectionBackProgress = progress
-        selectionBackDirection = direction
-        chrome?.let {
-            // Preview/cancel can add or retire the normal toolbar without an owner publication.
-            if (toolbar.bind(toolbarState(it), toolbarActions())) changedNodes()
-        }
+        if (toolbar.preview(active, progress, direction)) changedNodes()
     }
     fun activePlayerLeases(): List<NativeLibraryPlayerLease> = leases.toList()
     fun currentState(): NativeLibraryPresentation? = presentation

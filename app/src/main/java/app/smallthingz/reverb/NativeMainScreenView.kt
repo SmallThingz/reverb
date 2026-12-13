@@ -166,8 +166,15 @@ internal class NativeMainScreenView private constructor(
         admitChildren = source::retainPresentSemanticChildren)
     private val libraryMotion = NativeMainPanelMotion(navigation.showLibrary, scope, dispatcher,
         lifecycleOwner, ::motionChanged, animateBackCancellation = true)
-    private val home = ReverbHomeScaffoldView(context, environment, homeNavigation(), hasIncidentAlert,
-        homeInsets(), this)
+    private var homeInsets = ReverbHomeInsets(0, 0, 0, 0)
+    private val homeNavigation = ReverbAppTopBarActions(
+        { navigate { openAbout() } }, { navigate { openIncidents() } }, { navigate { openSettings() } })
+    private val libraryNavigation = ReverbAppTopBarActions(
+        { navigate { openAbout() } }, { navigate { openIncidentsFromLibrary() } },
+        { navigate { openSettingsFromLibrary() } }, { navigate { closeLibrary() } })
+
+    private val home = ReverbHomeScaffoldView(context, environment, homeNavigation, hasIncidentAlert,
+        homeInsets, this)
     private val feedback = NativeAppFeedbackHostView(context, environment, windowRoot, lifecycleOwner,
         scope, accessibilityManager, windowText, source)
     private val vertical = NativeHomeVerticalDrag(
@@ -242,6 +249,7 @@ internal class NativeMainScreenView private constructor(
         if (closed || windowInsets == insets) return
         windowInsets = insets
         visualInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        homeInsets = ReverbHomeInsets(visualInsets.top, visualInsets.left, visualInsets.right, visualInsets.bottom)
         statusInsets = insets.getInsets(WindowInsetsCompat.Type.statusBars())
         navigationBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
         incidents.setWindowInsets(insets)
@@ -297,6 +305,9 @@ internal class NativeMainScreenView private constructor(
             ?.hideSoftInputFromWindow(token, 0)
     }
 
+    private val dismissSettings = { navigate { closeSettings() } }
+    private val dismissLibrary = { navigate { closeLibrary() } }
+
     private fun requestRender() {
         if (!started || closed) return
         if (rendering) { renderAgain = true; return }
@@ -306,16 +317,16 @@ internal class NativeMainScreenView private constructor(
                 renderAgain = false
                 settingsMotion.bind(navigation.showSettings,
                     navigation.dragTarget == NativeMainPanel.SETTINGS, navigation.settingsDragProgress,
-                    navigation.settingsBackEnabled) { navigate { closeSettings() } }
+                    navigation.settingsBackEnabled, dismissSettings)
                 incidentsOwner.bindNavigation(navigation.showIncidents, navigation.incidentsBackEnabled)
                 libraryMotion.bind(navigation.showLibrary,
                     navigation.dragTarget == NativeMainPanel.LIBRARY, navigation.libraryDragProgress,
-                    navigation.libraryBackEnabled) { navigate { closeLibrary() } }
+                    navigation.libraryBackEnabled, dismissLibrary)
                 ensurePanels()
                 updateSurfaceAdmission()
                 settings?.bind(settingsInput(), environment)
                 library?.bind(libraryInput(), environment)
-                home.bindShell(homeNavigation(), hasIncidentAlert, homeInsets())
+                home.bindShell(homeNavigation, hasIncidentAlert, homeInsets)
                 bindCaptureBranch()
                 feedback.bind(navigation.feedbackPlacement(layerPlan()).deliveryAllowed, environment)
                 bindAbout()
@@ -334,9 +345,9 @@ internal class NativeMainScreenView private constructor(
         try {
             when (navigation.dragTarget) {
                 NativeMainPanel.SETTINGS -> settingsMotion.bind(navigation.showSettings, true,
-                    navigation.settingsDragProgress, navigation.settingsBackEnabled) { navigate { closeSettings() } }
+                    navigation.settingsDragProgress, navigation.settingsBackEnabled, dismissSettings)
                 NativeMainPanel.LIBRARY -> libraryMotion.bind(navigation.showLibrary, true,
-                    navigation.libraryDragProgress, navigation.libraryBackEnabled) { navigate { closeLibrary() } }
+                    navigation.libraryDragProgress, navigation.libraryBackEnabled, dismissLibrary)
                 null -> Unit
             }
         } finally { rendering = false }
@@ -475,30 +486,39 @@ internal class NativeMainScreenView private constructor(
         invalidate()
     }
 
-    private fun libraryInput() = NativeLibraryScreenInput(
-        NativeLibraryInput(navigation.libraryActive, librarySnapshot,
-            NativeLibraryCallbacks(
-                onSelectionActiveChange = { if (navigation.librarySelectionActive != it) {
-                    navigation.librarySelectionActive = it; requestRender()
-                } },
-                onExpandedRecordingActiveChange = { if (navigation.libraryExpandedRecordingActive != it) {
-                    navigation.libraryExpandedRecordingActive = it; requestRender()
-                } },
-                onVisibleRecordingsChanged = { visible ->
-                    val metadata = librarySnapshotWithoutWaveformTrust(visible)
-                    if (librarySnapshot != metadata) {
-                        ++libraryRefreshGeneration
-                        librarySnapshot = metadata
-                    }
-                },
-                onParentRefreshRequested = ::refreshLibrarySnapshot,
-                onUndoVisibleChange = { if (navigation.libraryUndoVisible != it) {
-                    navigation.libraryUndoVisible = it; requestRender()
-                } },
-            )),
-        hasIncidentAlert, false, LibraryScaffoldInsets(visualInsets.left, visualInsets.right, settingsBottomInset),
-        { navigate { openAbout() } }, { navigate { openIncidentsFromLibrary() } },
-        { navigate { openSettingsFromLibrary() } }, { navigate { closeLibrary() } })
+    private val libraryCallbacks = NativeLibraryCallbacks(
+        onSelectionActiveChange = { if (navigation.librarySelectionActive != it) {
+            navigation.librarySelectionActive = it; requestRender()
+        } },
+        onExpandedRecordingActiveChange = { if (navigation.libraryExpandedRecordingActive != it) {
+            navigation.libraryExpandedRecordingActive = it; requestRender()
+        } },
+        onVisibleRecordingsChanged = { visible ->
+            val metadata = librarySnapshotWithoutWaveformTrust(visible)
+            if (librarySnapshot != metadata) {
+                ++libraryRefreshGeneration
+                librarySnapshot = metadata
+            }
+        },
+        onParentRefreshRequested = ::refreshLibrarySnapshot,
+        onUndoVisibleChange = { if (navigation.libraryUndoVisible != it) {
+            navigation.libraryUndoVisible = it; requestRender()
+        } },
+    )
+    private var boundLibrary: NativeLibraryScreenInput? = null
+    private fun libraryInput(): NativeLibraryScreenInput {
+        val active = navigation.libraryActive
+        val cached = boundLibrary
+        // An equal metadata list can carry a new catalog snapshot. Do not suppress its handoff.
+        if (cached != null && cached.owner.active == active && cached.owner.initialRecordings === librarySnapshot &&
+            cached.hasIncidents == hasIncidentAlert && cached.scaffoldInsets.left == visualInsets.left &&
+            cached.scaffoldInsets.right == visualInsets.right && cached.scaffoldInsets.bottom == settingsBottomInset)
+            return cached
+        return NativeLibraryScreenInput(NativeLibraryInput(active, librarySnapshot, libraryCallbacks),
+            hasIncidentAlert, false, LibraryScaffoldInsets(visualInsets.left, visualInsets.right, settingsBottomInset),
+            libraryNavigation.brand, libraryNavigation.incidents, libraryNavigation.settings,
+            checkNotNull(libraryNavigation.back)).also { boundLibrary = it }
+    }
 
     private fun refreshLibrarySnapshot() {
         val generation = ++libraryRefreshGeneration
@@ -609,7 +629,7 @@ internal class NativeMainScreenView private constructor(
             // All toolbar inputs change through requestRender; motion only changes its membership.
             if (created || bindToolbar) {
                 toolbar.setActionInsets(visualInsets.left, visualInsets.right)
-                toolbar.bind(environment, hasIncidentAlert, libraryNavigation(), visualInsets.top)
+                toolbar.bind(environment, hasIncidentAlert, libraryNavigation, visualInsets.top)
             }
             toolbar.setBackIncidentProgress(backIncidentProgress)
             if (libraryToolbarText == null) libraryToolbarText = toolbar.bindAccessibility(
@@ -747,13 +767,6 @@ internal class NativeMainScreenView private constructor(
             environment.textDensity.density)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)
     }
-
-    private fun homeInsets() = ReverbHomeInsets(visualInsets.top, visualInsets.left, visualInsets.right, visualInsets.bottom)
-    private fun homeNavigation() = ReverbAppTopBarActions(
-        { navigate { openAbout() } }, { navigate { openIncidents() } }, { navigate { openSettings() } })
-    private fun libraryNavigation() = ReverbAppTopBarActions(
-        { navigate { openAbout() } }, { navigate { openIncidentsFromLibrary() } },
-        { navigate { openSettingsFromLibrary() } }, { navigate { closeLibrary() } })
 
     // A reveal remains owned by the current surface until its navigation commit. Cancelling a
     // reveal therefore never admits its retained destination to keyboard or accessibility input.

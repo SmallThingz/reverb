@@ -70,6 +70,7 @@ fun main() {
             }
         }
     }
+    for (facts in 0..255) println(LibraryRouter.route(0x4c530003, facts))
     for (facts in 0..8191) {
         println(LibraryRouter.route(0x4c530001, facts))
         println(LibraryRouter.route(0x4c530002, facts))

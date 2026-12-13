@@ -89,6 +89,13 @@ internal class RecordingScrubAuthorities {
         if (current?.key != key) revoke()
     }
 
+    /** The service publishes only live player keys, never retained-idle authority. */
+    fun published(generation: Long, revision: Long, prepared: Boolean) {
+        val key = current?.key ?: return
+        if (!prepared || key.retainedIdle || key.generation != generation ||
+            key.transportIntentRevision != revision) revoke()
+    }
+
     fun owns(authority: RecordingScrubAuthority): Boolean = current === authority && authority.active
 
     fun ownsKey(key: RecordingScrubKey): Boolean = current?.let { it.key === key && it.active } == true

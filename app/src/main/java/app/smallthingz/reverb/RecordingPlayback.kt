@@ -44,9 +44,12 @@ internal object RecordingPlayback {
     fun play(context: Context, recording: RecordingEntity, positionMillis: Int? = null): Boolean {
         if (RecordingDeletionConsent.holdsPlayback(recording)) return false
         val app = context.applicationContext
-        val retained = state.value.takeIf { it.matches(recording) }
-        val request = Start(++nextRequest, recording,
-            positionMillis ?: retained?.positionMillis?.takeIf { service?.ownsRecording(recording) != true })
+        val retained = state.value
+        val matching = retained.matches(recording)
+        val cursor = PlaybackWire.transfer(0, retained.positionMillis.toLong(),
+            positionMillis?.toLong() ?: Long.MAX_VALUE, matching,
+            positionMillis == null && matching && service?.ownsRecording(recording) == true)
+        val request = Start(++nextRequest, recording, if (cursor == Long.MAX_VALUE) null else cursor.toInt())
         pending = request
         // Incoming intent revokes a primed/playing scrub before service delivery can be delayed.
         scrubAuthorities.revoke()
@@ -56,17 +59,27 @@ internal object RecordingPlayback {
             checkNotNull(started) { "Playback service start was rejected" }
             true
         } catch (error: Exception) {
-            if (pending === request) pending = null
+            releaseStart(2, request.token, pending === request)
             reportPlaybackFailure(app, error)
             false
         }
     }
 
-    internal fun takeStart(token: Long): Start? = pending?.takeIf { it.token == token }?.also { pending = null }
+    private fun releaseStart(event: Int, token: Long, matches: Boolean, attached: Boolean = true): Start? {
+        val slot = pending ?: return null
+        if (PlaybackWire.transfer(event, slot.token, token, matches, attached) != 1L) return null
+        pending = null
+        return slot
+    }
+    private fun cancelMatching(recording: RecordingEntity) {
+        val slot = pending ?: return
+        releaseStart(3, slot.token, samePlaybackRecording(slot.recording, recording))
+    }
+    internal fun takeStart(token: Long): Start? = releaseStart(1, token, true)
     internal fun hasPendingStart(): Boolean = pending != null
     internal fun cancelPendingStartFor(owner: RecordingPlaybackService) {
-        val request = pending ?: return
-        if (service === owner && owner.ownsRecording(request.recording)) pending = null
+        val slot = pending ?: return
+        releaseStart(3, slot.token, owner.ownsRecording(slot.recording), service === owner)
     }
     internal fun nextGeneration(): Long = ++nextOwner
     internal fun positionObserved(): Boolean = positionObservers.observed
@@ -89,30 +102,31 @@ internal object RecordingPlayback {
     internal fun publish(owner: RecordingPlaybackService, value: RecordingPlaybackState) {
         if (service !== owner) return
         // StateFlow delivery can queue behind the worker's Main acknowledgement. Revoke now.
-        scrubAuthorities.published(value.takeIf { it.prepared && it.recording != null }
-            ?.let { RecordingScrubKey(it.generation, it.transportIntentRevision) })
+        scrubAuthorities.published(value.generation, value.transportIntentRevision, value.prepared && value.recording != null)
         mutableState.value = value
     }
-    private fun currentScrubKey(recording: RecordingEntity): RecordingScrubKey? {
-        val value = mutableState.value
-        return recordingScrubAdmission(value, value.matches(recording),
-            service?.ownsRecording(recording) == true, pending != null)
-    }
-    fun canScrub(recording: RecordingEntity): Boolean = currentScrubKey(recording) != null
+    private fun RecordingPlaybackState.admit(recording: RecordingEntity) =
+        scrubMode(matches(recording), service?.ownsRecording(recording) == true, pending != null)
+
+    fun canScrub(recording: RecordingEntity): Boolean = mutableState.value.admit(recording) != 0
     fun acquireScrub(recording: RecordingEntity): RecordingScrubAuthority? {
-        val key = currentScrubKey(recording) ?: return null
         val value = mutableState.value
-        return scrubAuthorities.acquire(
-            key,
-            resumePlayback = !key.retainedIdle && (value.playing || value.wantsPlayback),
-            playbackAudioSessionId = service?.scrubAudioSessionId(recording, key),
-        )
+        val mode = value.admit(recording)
+        val key = value.scrubKey(mode) ?: return null
+        return scrubAuthorities.acquire(key, resumePlayback = mode == SCRUB_RESUME,
+            playbackAudioSessionId = service?.scrubAudioSessionId(recording, key))
     }
-    fun isScrubCurrent(recording: RecordingEntity, authority: RecordingScrubAuthority): Boolean =
-        scrubAuthorities.owns(authority) && currentScrubKey(recording) == authority.key
+    fun isScrubCurrent(recording: RecordingEntity, authority: RecordingScrubAuthority): Boolean {
+        if (!scrubAuthorities.owns(authority)) return false
+        val key = authority.key
+        val value = mutableState.value
+        val mode = value.admit(recording)
+        return mode != 0 && key.retainedIdle == (mode == SCRUB_RETAINED) &&
+            key.generation == value.generation && key.transportIntentRevision == value.transportIntentRevision
+    }
     fun finishScrub(authority: RecordingScrubAuthority) = scrubAuthorities.finish(authority)
     fun pause(recording: RecordingEntity) {
-        if (pending?.recording?.let { samePlaybackRecording(it, recording) } == true) pending = null
+        cancelMatching(recording)
         if (!pauseRetained(recording)) service?.pauseMatching(recording)
     }
     fun pauseCurrent() {
@@ -122,7 +136,7 @@ internal object RecordingPlayback {
         if (recording == null || !pauseRetained(recording)) service?.pauseCurrent()
     }
     private fun pauseRetained(recording: RecordingEntity): Boolean {
-        if (currentScrubKey(recording)?.retainedIdle != true) return false
+        if (mutableState.value.admit(recording) != SCRUB_RETAINED) return false
         updateRetainedPosition(mutableState.value.positionMillis)
         return true
     }
@@ -139,12 +153,12 @@ internal object RecordingPlayback {
         if (scrubAuthorities.owns(authority)) service?.suspendForGestureMatching(recording, authority)
     }
     fun seek(recording: RecordingEntity, positionMillis: Int, resume: Boolean) {
-        if (!resume && currentScrubKey(recording)?.retainedIdle == true) {
+        if (!resume && mutableState.value.admit(recording) == SCRUB_RETAINED) {
             updateRetainedPosition(positionMillis)
         } else service?.seekMatching(recording, positionMillis, resume)
     }
     fun stop(recording: RecordingEntity) {
-        if (pending?.recording?.let { samePlaybackRecording(it, recording) } == true) pending = null
+        cancelMatching(recording)
         service?.stopMatching(recording)
         if (service?.ownsRecording(recording) != true && mutableState.value.matches(recording)) {
             scrubAuthorities.revoke()
@@ -164,7 +178,8 @@ internal fun retargetPlaybackStartAfterRename(
     start: RecordingPlayback.Start,
     original: RecordingEntity,
     renamed: RecordingEntity,
-): RecordingPlayback.Start = if (samePlaybackRecording(start.recording, original)) {
+): RecordingPlayback.Start = if (PlaybackWire.transfer(4, start.token, start.token,
+    samePlaybackRecording(start.recording, original), false) == 2L) {
     start.copy(recording = renamed)
 } else start
 
@@ -174,17 +189,19 @@ internal fun reportPlaybackFailure(context: Context, error: Throwable) {
         context.getString(R.string.recording_playback_failed), error), FeedbackTone.ERROR)
 }
 
+private const val SCRUB_RESUME = 2
+private const val SCRUB_RETAINED = 3
+
+private fun RecordingPlaybackState.scrubMode(matching: Boolean, owner: Boolean, pending: Boolean) =
+    PlaybackWire.scrub(durationMillis, matching, owner, pending, prepared, playing, wantsPlayback)
+
+private fun RecordingPlaybackState.scrubKey(mode: Int) =
+    if (mode == 0) null else RecordingScrubKey(generation, transportIntentRevision, retainedIdle = mode == SCRUB_RETAINED)
+
 /** A retained cursor can use the independent preview reader without starting MediaPlayer. */
 internal fun recordingScrubAdmission(
     state: RecordingPlaybackState,
     matchingRecording: Boolean,
     serviceOwnsRecording: Boolean,
     pendingStart: Boolean,
-): RecordingScrubKey? {
-    if (!matchingRecording || pendingStart || state.durationMillis <= 0) return null
-    if (state.prepared) {
-        return if (serviceOwnsRecording) RecordingScrubKey(state.generation, state.transportIntentRevision) else null
-    }
-    if (serviceOwnsRecording || state.playing || state.wantsPlayback) return null
-    return RecordingScrubKey(state.generation, state.transportIntentRevision, retainedIdle = true)
-}
+): RecordingScrubKey? = state.scrubKey(state.scrubMode(matchingRecording, serviceOwnsRecording, pendingStart))

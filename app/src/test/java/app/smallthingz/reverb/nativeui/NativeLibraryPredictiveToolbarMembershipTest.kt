@@ -54,8 +54,19 @@ class NativeLibraryPredictiveToolbarMembershipTest {
         assertTrue("Reproduce the progress-only fast path", libraryOnlySaveProgressChanged(before, checkNotNull(f.screen.currentState())))
         assertEquals(initial + 1, f.refreshes)
         assertTrue(f.ownedToolbars().contains(first))
-        f.screen.selectionBackFrame(true, .6f, 1f)
-        assertTrue("Real predictive frames still bind the toolbar", f.toolbar.isLayoutRequested)
+        val selection = f.toolbar.getChildAt(1)
+        assertTrue(selection.width > 0)
+        val initialAlpha = selection.alpha
+        val initialScale = selection.scaleX
+        repeat(100) { frame ->
+            val direction = if (frame % 2 == 0) -1f else 1f
+            val fraction = .5f + frame / 200f
+            f.screen.selectionBackFrame(true, fraction, direction)
+            assertSame(selection, f.toolbar.getChildAt(1))
+            assertEquals(direction * selection.width * fraction, selection.translationX, .001f)
+            assertTrue(selection.alpha < initialAlpha && selection.scaleX < initialScale)
+            assertFalse("Stable predictive frames only change the transform", f.toolbar.isLayoutRequested)
+        }
         assertEquals("Animation-only frame must not rescan membership", initial + 1, f.refreshes)
         f.screen.selectionBackFrame(true, 0f, 1f)
         assertEquals(initial + 2, f.refreshes)
@@ -84,6 +95,9 @@ class NativeLibraryPredictiveToolbarMembershipTest {
         val normal = checkNotNull(f.normal())
         val refreshes = f.refreshes
         f.settleToolbar()
+        f.rebind()
+        assertEquals("No duplicate publication on a retained shell bind", refreshes, f.refreshes)
+        assertFalse(f.toolbar.isLayoutRequested)
         repeat(3) { index ->
             val before = checkNotNull(f.screen.currentState())
             val progress = (index + 1) / 4f
@@ -174,6 +188,10 @@ class NativeLibraryPredictiveToolbarMembershipTest {
             screen.owner.clearSelection()
             shadowOf(Looper.getMainLooper()).idle()
             input = input.copy(showNormalTopBar = true)
+            screen.bind(input)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        fun rebind() {
             screen.bind(input)
             shadowOf(Looper.getMainLooper()).idle()
         }

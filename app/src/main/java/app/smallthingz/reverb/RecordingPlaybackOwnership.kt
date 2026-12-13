@@ -12,8 +12,27 @@ internal object PlaybackWire {
     const val COMPLETE = 7
     const val CANCEL = 8
     const val SET_RESUME = 9
-    external fun step(state: LongArray, event: Int, value: Long = 0, resume: Boolean = false): Long
+    external fun step(state: LongArray, event: Int, value: Long = 0, resume: Boolean = false, requested: Int = 0): Long
+    external fun transfer(event: Int, current: Long, offered: Long, matches: Boolean, owner: Boolean): Long
+    external fun scrub(duration: Int, matches: Boolean, owner: Boolean, pending: Boolean,
+        prepared: Boolean, playing: Boolean, wants: Boolean): Int
     external fun route(state: Int, event: Int, matches: Boolean): Int
+}
+
+internal object PlaybackEffect {
+    const val IGNORE = 0L
+    const val PUBLISH = 1L
+    const val RESTORE = 2L
+    const val SEEK = 3L
+    const val RESUME = 4L
+    const val PAUSE = 5L
+    const val HOLD = 6L
+    const val REWIND = 7L
+    const val START = 8L
+    const val RETAIN = 9L
+    const val REARM = 10L
+    const val FAIL = 11L
+    const val STOP = 12L
 }
 
 /** One Rust transport per service. Only Android allocates the process-unique generation. */
@@ -25,6 +44,38 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     val active get() = state[0] and 1L != 0L
     val wantsPlayback get() = state[0] and 2L != 0L
     val idleRetirementAllowed get() = state[0] and 3L == 1L
+
+    val prepared get() = state[0] and 32L != 0L
+    val playing get() = state[0] and 64L != 0L
+    val ready get() = state[0] and 512L != 0L
+    val advancing get() = state[0] and 1024L != 0L
+    val clockEpoch get() = state[4]
+    val position get() = state[5].toInt()
+    val duration get() = state[6].toInt()
+
+    fun select(position: Int, duration: Long) = PlaybackWire.step(state, 10, duration, requested = position)
+    fun discontinuity() = PlaybackWire.step(state, 11)
+    fun prepared(duration: Int) = PlaybackWire.step(state, 12, duration.toLong())
+    fun settled(position: Int) = PlaybackWire.step(state, 13, position.toLong())
+    fun completed(scrub: Boolean) = PlaybackWire.step(state, 14, resume = scrub)
+    fun delivered() = PlaybackWire.step(state, 15)
+    fun requestPlay() = PlaybackWire.step(state, 16)
+    fun awaitQuiet() = PlaybackWire.step(state, 17)
+    fun afterQuiet() = PlaybackWire.step(state, 18)
+    fun clearQuiet() = PlaybackWire.step(state, 19)
+    fun started() = PlaybackWire.step(state, 20)
+    fun handoff(hasPlayer: Boolean, resume: Boolean) = PlaybackWire.step(state, 21, if (hasPlayer) 1 else 0, resume)
+    fun paused(position: Int = 0, sampled: Boolean = false) = PlaybackWire.step(state, 22, position.toLong(), sampled)
+    fun seekTo(position: Int) = PlaybackWire.step(state, 23, position.toLong())
+    fun observed(position: Int) = PlaybackWire.step(state, 24, position.toLong())
+    fun detached() = PlaybackWire.step(state, 25)
+    fun finished() = PlaybackWire.step(state, 26)
+    fun idle(scrub: Boolean) = PlaybackWire.step(state, 27, resume = scrub)
+    fun expired(pendingStart: Boolean) = PlaybackWire.step(state, 28, resume = pendingStart)
+    fun cancelStarts() = PlaybackWire.step(state, 29)
+
+    fun superseded(pending: Boolean) = PlaybackWire.step(state, 30, resume = pending)
+    fun rename(pinned: Boolean) = PlaybackWire.step(state, 31, resume = pinned)
 
     fun replace(): Long {
         PlaybackWire.step(state, PlaybackWire.REPLACE, nextGeneration?.invoke() ?: (generation + 1))

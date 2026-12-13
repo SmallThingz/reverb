@@ -55,9 +55,37 @@ pub fn reopen(facts: i32) -> i32 {
     }
 }
 
+/// Plan retained Library work after a Main shell update. An unchanged shell
+/// must not synthesize a second publication or interfere with a queued one.
+/// A transient editor/player or outstanding reveal still needs reconciliation.
+pub fn host(facts: i32) -> i32 {
+    let was_active = facts & 1 != 0;
+    let active = facts & 2 != 0;
+    if was_active == active && facts & 0xfc == 0 {
+        return 0;
+    }
+    let cancel_reveal = !active;
+    let reset_scroll = active && !was_active;
+    4 | i32::from(cancel_reveal) | (i32::from(reset_scroll) << 1) | (facts & 24)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_library_only_republishes_when_needed() {
+        assert_eq!(host(0), 0);
+        assert_eq!(host(3), 0);
+        assert_eq!(host(1), 5);
+        assert_eq!(host(2), 6);
+        for reason in [4, 8, 16, 32, 64, 128] {
+            let work = 4 | (reason & 24);
+            assert_eq!(host(3 | reason), work);
+            assert_eq!(host(reason), work | 1);
+            assert_eq!(host(2 | reason), work | 2);
+        }
+    }
 
     #[test]
     fn first_bind_and_metadata_do_not_scan_rows() {

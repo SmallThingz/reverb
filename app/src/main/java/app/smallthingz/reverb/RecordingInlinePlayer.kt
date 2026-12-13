@@ -124,7 +124,7 @@ internal inline fun handleInlinePlaybackError(
 // MediaPlayer seeks are asynchronous. Serialize them so an older completion cannot
 // start playback or expose its stale position to the trim-end monitor.
 internal class InlinePlaybackSeekQueue {
-    internal val transport = LongArray(4)
+    internal val transport = LongArray(7)
     val pending get() = transport[0] and 4L != 0L
     var resume: Boolean
         get() = transport[0] and 8L != 0L

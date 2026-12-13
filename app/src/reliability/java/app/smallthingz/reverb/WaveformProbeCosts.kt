@@ -191,3 +191,48 @@ internal fun verifyPcmRefillCosts(context: android.content.Context, report: Stri
         check(root.deleteRecursively())
     }
 }
+
+/** Synthetic cached PCM only. Compare full packed bytes and prefix float bits across builds. */
+internal fun verifyShuttleGrainCosts(report: StringBuilder) {
+    check(Looper.myLooper() != Looper.getMainLooper())
+    val hz = 96_000
+    val first = 28_800
+    val start = first.toDouble() / hz
+    val packed = java.util.zip.CRC32()
+    val bits = java.util.zip.CRC32()
+    var samples = 0
+    ShuttlePcmNative.openRun().use {
+        for (channels in 1..2) {
+            val stride = channels * 2
+            val window = ByteArray(hz * stride) { (it * 37 + 9).toByte() }
+            for (rate in floatArrayOf(-1f, 2f, -8f, 4096f)) {
+                val end = start + shuttleSourceGrainSeconds(rate)
+                val isolated = sliceShuttlePcm16(window, 0.0, start, end, hz, channels, signedRate = rate)
+                val expected = transformShuttlePcm16(isolated, rate, channels)
+                val frames = isolated.size / stride
+                val outputs = expected.size / stride
+                check(outputs == 2_304 && frames >= outputs)
+                val step = (frames - 1).toDouble() / (outputs - 1)
+                fun floats(input: ByteArray, offset: Int) = ShuttlePcmNative.filter(
+                    input, offset, frames, channels, rate < 0f, outputs, outputs, step,
+                )
+                val reference = floats(isolated, 0)
+                val actual = floats(window, first)
+                check(actual.size == outputs * channels && actual.size == reference.size)
+                for (i in actual.indices) {
+                    val word = actual[i].toRawBits()
+                    check(word == reference[i].toRawBits())
+                    for (shift in 0..24 step 8) bits.update(word ushr shift)
+                }
+                samples += actual.size
+                packed.update(expected)
+                probeCpu(report, "grain_${channels}_${rate.toInt()}", 8, "shuttle_grain_costs") {
+                    val bytes = renderShuttlePcm16(window, 0.0, start, end, hz, channels, signedRate = rate)
+                    check(bytes.contentEquals(expected))
+                }
+            }
+        }
+    }
+    report.appendLine("PASS shuttle_grain_costs rows=8 samples=$samples " +
+        "packed_crc32=${packed.value} float_bits_crc32=${bits.value}")
+}

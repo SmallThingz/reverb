@@ -47,10 +47,9 @@ fun main() {
                     val actual = ShuttlePcmNative.filter(input, first, frames, channels, reverse, outputs, n, step)
                     check(actual.size == n * channels)
                     val packed = if (n != outputs) null else {
-                        val src = input.copyOfRange(first * channels * 2, (first + frames) * channels * 2)
                         var checks = 0
                         val bytes = withPcmConversionAdmission({ checks++ }) {
-                            ShuttlePcmNative.render(src, frames, channels, reverse, outputs, step)
+                            ShuttlePcmNative.render(input, first, frames, channels, reverse, outputs, step)
                         }
                         // Warm scratch: outer pair, Kotlin pair, JNI pair, two tile passes and publication.
                         check(checks == 7 + 2 * ((outputs + 127) / 128))

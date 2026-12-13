@@ -85,11 +85,11 @@ internal object ShuttlePcmNative {
         outputFrames, sampleFrames, sourceStep, null))
 
     fun render(
-        input: ByteArray, sourceFrames: Int, channelCount: Int, reverse: Boolean,
+        input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int, reverse: Boolean,
         outputFrames: Int, sourceStep: Double,
     ): ByteArray {
         val output = ByteArray(outputFrames * channelCount * 2)
-        runFilter(input, 0, sourceFrames, channelCount, reverse, outputFrames, outputFrames, sourceStep, output)
+        runFilter(input, firstSourceFrame, sourceFrames, channelCount, reverse, outputFrames, outputFrames, sourceStep, output)
         // Packing is fused into each tile. Preserve the separate publication checks after
         // releasing scratch, including reentrant admission and the terminal cancellation gate.
         for (frame in 0 until outputFrames step 128) checkPcmConversionNotInterrupted()

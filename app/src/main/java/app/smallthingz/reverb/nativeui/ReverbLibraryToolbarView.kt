@@ -9,26 +9,17 @@ import android.view.View
 import android.view.ViewGroup
 import app.smallthingz.reverb.R
 
-internal data class LibraryToolbarState(
-    val chrome: LibraryChrome,
-    val predictiveGestureActive: Boolean = false,
-    val predictiveProgress: Float = 0f,
-    val predictiveDirection: Float = 1f,
-) {
-    // Isolated Android parity probes use the same projection without mounting the list.
-    constructor(selectedCount: Int, selectionHasBusyMutation: Boolean, acceptsDeletions: Boolean,
-        hasIncidents: Boolean, showNormalTopBar: Boolean = true) : this(LibraryChrome.project(
-        null, selectedCount, selectionHasBusyMutation, acceptsDeletions, hasIncidents, showNormalTopBar))
-}
-internal data class LibraryToolbarActions(
-    val back: () -> Unit,
-    val brand: () -> Unit,
-    val incidents: () -> Unit,
-    val settings: () -> Unit,
+internal class LibraryToolbarActions(
+    back: () -> Unit,
+    brand: () -> Unit,
+    incidents: () -> Unit,
+    settings: () -> Unit,
     val clearSelection: () -> Unit,
     val shareSelection: () -> Unit,
     val deleteSelection: () -> Unit,
-)
+) {
+    val normal = ReverbAppTopBarActions(brand, incidents, settings, back)
+}
 
 /**
  * FilesScreen's compact top bar only. No status-bar padding, route ownership, selection state,
@@ -40,7 +31,9 @@ internal class ReverbLibraryToolbarView(
     private val nativeInputRoot: View,
 ) : ViewGroup(context) {
     private var environment = initialEnvironment
-    private lateinit var state: LibraryToolbarState
+    private lateinit var model: LibraryChrome
+    private var progress = 0f
+    private var direction = 1f
     private var actions: LibraryToolbarActions? = null
     private var normal: ReverbAppTopBarView? = null
     private var selection: ReverbSelectionToolbar? = null
@@ -57,14 +50,13 @@ internal class ReverbLibraryToolbarView(
     }
 
     /** Report actual child identity changes, including predictive-Back-only updates. */
-    fun bind(value: LibraryToolbarState, callbacks: LibraryToolbarActions): Boolean {
+    fun bind(value: LibraryChrome, callbacks: LibraryToolbarActions): Boolean {
         val previousNormal = normal
         val previousSelection = selection
-        state = value
+        model = value
         actions = callbacks
-        val selected = value.chrome.selected
-        val progress = if (value.predictiveGestureActive) value.predictiveProgress.coerceIn(0f, 1f) else 0f
-        val showNormal = value.chrome.normal(progress > 0f)
+        val selected = value.selected
+        val showNormal = value.normal(progress > 0f)
         if (showNormal && normal == null) {
             normal = ReverbAppTopBarView(context, environment, nativeInputRoot).also { addView(it, 0) }
         } else if (!showNormal) {
@@ -72,7 +64,7 @@ internal class ReverbLibraryToolbarView(
             normal = null
         }
         if (selected && selection == null) {
-            val slots = Array(3) { createButton(value.chrome.slot(it)) }
+            val slots = Array(3) { createButton(value.slot(it)) }
             buttons = slots
             selection = ReverbSelectionToolbar(context, environment.theme, slots[0],
                 listOf(slots[1], slots[2])).also(::addView)
@@ -82,11 +74,9 @@ internal class ReverbLibraryToolbarView(
             buttons = null
         }
         normal?.setActionInsets(leftInset, rightInset)
-        normal?.bind(environment, value.chrome.incidents,
-            ReverbAppTopBarActions(callbacks.brand, callbacks.incidents, callbacks.settings, callbacks.back),
-            applyStatusBarPadding = false)
+        normal?.bind(environment, value.incidents, callbacks.normal, applyStatusBarPadding = false)
         selection?.setActionInsets(leftInset, rightInset)
-        selection?.let { bindSelection(it, value.chrome, callbacks) }
+        selection?.let { bindSelection(it, value, callbacks) }
         applyMotion()
         requestLayout()
         return normal !== previousNormal || selection !== previousSelection
@@ -101,15 +91,21 @@ internal class ReverbLibraryToolbarView(
 
     fun setEnvironment(value: ReverbViewEnvironment) {
         environment = value
-        actions?.let { bind(state, it) }
+        actions?.let { bind(model, it) }
         requestLayout()
     }
 
-    private fun applyMotion() {
-        val child = selection ?: return
-        val progress = if (state.predictiveGestureActive) state.predictiveProgress.coerceIn(0f, 1f) else 0f
-        child.previewSelectionBack(progress, state.predictiveDirection)
+    /** Only crossing Rust's visibility boundary changes leases or needs a new layout. */
+    fun preview(active: Boolean, fraction: Float, edge: Float): Boolean {
+        progress = if (active) fraction.coerceIn(0f, 1f) else 0f
+        direction = edge
+        val callbacks = actions ?: return false
+        if (model.normal(progress > 0f) != (normal != null)) return bind(model, callbacks)
+        applyMotion()
+        return false
     }
+
+    private fun applyMotion() { selection?.previewSelectionBack(progress, direction) }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)

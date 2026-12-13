@@ -172,3 +172,8 @@ pub extern "C" fn library_delta(changes: i32) -> i32 {
 pub extern "C" fn library_reopen(facts: i32) -> i32 {
     reverb_ui::library_rows::reopen(facts)
 }
+
+#[no_mangle]
+pub extern "C" fn library_host(facts: i32) -> i32 {
+    reverb_ui::library_rows::host(facts)
+}

@@ -214,3 +214,8 @@ generation and intent, existing expansion, rename, info, menu, selection,
 trim, same catalog and completed refresh bits, in that order. Returns wait
 (0), cancel (1), inspect provisional rows (2), inspect final rows (3).
 This can only restore a row, never initiate playback.
+
+`library_host(facts)` takes previous active, active, replaced host input,
+changed environment, changed insets, unpublished input, transient presentation
+and pending reveal bits. Zero retains the tree untouched; result bits 0–4
+cancel a reveal, reset scroll on open, reconcile, retheme and remeasure.
