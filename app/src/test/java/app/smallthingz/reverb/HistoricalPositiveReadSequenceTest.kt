@@ -24,8 +24,7 @@ class HistoricalPositiveReadSequenceTest {
         val actual = mutableListOf<Int>()
         repeat(2) {
             val packet = requireNotNull(ring.poll())
-            val bytes = ByteArray(packet.byteCount)
-            ring.transferToWriter(packet, bytes)
+            val bytes = ring.transferToWriter(packet).copyOf(packet.byteCount)
             ring.completePacket(packet)
             val pcm = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             while (pcm.hasRemaining()) actual += pcm.short.toInt()

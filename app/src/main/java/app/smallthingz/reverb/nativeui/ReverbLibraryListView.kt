@@ -153,7 +153,6 @@ internal class ReverbLibraryListView(
     }
     private val currentActions = actions
     private val rowUpdates = NativeLibraryListUpdates<InlinePlaybackRowOwner>()
-    private var blockedRecordingIds = emptySet<String>()
     private var pendingPosition = NativePendingListPosition(NativeListSavedPosition(0, 0))
     private val expansionReveal = LibraryExpansionReveal()
     private var expansionRevealPosted = false
@@ -281,7 +280,8 @@ internal class ReverbLibraryListView(
         val update = rowUpdates.submit(snapshot?.finishedIdentity ?: value.items, NativeLibraryRowState(
             selectedIds = value.selectedIds,
             selectionActive = value.selectionActive,
-            blockedIds = value.activeMutationIds + value.localOperationBusyIds,
+            blockedIds = if (value.localOperationBusyIds.isEmpty()) value.activeMutationIds
+                else value.activeMutationIds + value.localOperationBusyIds,
             expandedRecordingId = value.expandedOwner?.recordingId,
             expandedOwner = value.expandedOwner,
             trimRequestRecordingId = value.trimRequestRecordingId,
@@ -295,7 +295,6 @@ internal class ReverbLibraryListView(
         val preserveTop = structureChanged && !pendingPosition.hasKeyedRequest &&
             !list.hasPendingScrollIndicatorPlacement &&
             savePosition() == NativeListSavedPosition(0, 0)
-        blockedRecordingIds = checkNotNull(rowUpdates.current).blockedIds
         rowAdapter.submit(value.items, snapshot, update)
         // DiffUtil otherwise preserves the old first row as its stable-ID anchor when a fresh
         // save/header arrives after Home's open-at-top request was already laid out.
@@ -354,8 +353,8 @@ internal class ReverbLibraryListView(
     /** Source DropdownMenu remains separately owned; this supplies its current attached row anchor. */
     fun attachedRecordingAnchor(recordingId: String): View? {
         var result: View? = null
-        forEachRecordingHolder { holder ->
-            if (holder.binding?.recording?.id == recordingId) result = holder.row
+        forEachHolder { holder ->
+            if (holder is RecordingHolder && holder.binding?.recording?.id == recordingId) result = holder.row
         }
         return result
     }
@@ -393,7 +392,6 @@ internal class ReverbLibraryListView(
             holders.filterIsInstance<PendingSaveHolder>().forEach { failure = closePreservingPrimaryFailure(failure, it.presentation::close) }
             failure = closePreservingPrimaryFailure(failure, rowAdapter::clear)
             rowUpdates.clear()
-            blockedRecordingIds = emptySet()
             // Old detached holders can survive until the next RV layout. A new source branch must save
             // its fresh zero state instead of reading those stale positions during that interval.
             pendingPosition = NativePendingListPosition(NativeListSavedPosition(0, 0))
@@ -448,21 +446,13 @@ internal class ReverbLibraryListView(
         super.onDetachedFromWindow()
     }
 
-    private fun admit(id: String) = rowAdapter.containsRecording(id) && id !in blockedRecordingIds
+    private fun admit(id: String) = rowAdapter.containsRecording(id) && rowUpdates.current?.blockedIds?.contains(id) == false
     private fun updateInsets() {
         // The thumb uses the full safe viewport; the rows retain the source horizontal inset.
         ReverbLibraryLayout.applyListInsets(list, environment.textDensity.density)
     }
-    private inline fun forEachRecordingHolder(block: (RecordingHolder) -> Unit) {
-        for (index in 0 until list.childCount) {
-            (list.getChildViewHolder(list.getChildAt(index)) as? RecordingHolder)?.let(block)
-        }
-    }
-
-    private inline fun forEachPendingHolder(block: (PendingSaveHolder) -> Unit) {
-        for (index in 0 until list.childCount) {
-            (list.getChildViewHolder(list.getChildAt(index)) as? PendingSaveHolder)?.let(block)
-        }
+    private inline fun forEachHolder(block: (RecyclerView.ViewHolder) -> Unit) {
+        for (index in 0 until list.childCount) list.getChildViewHolder(list.getChildAt(index))?.let(block)
     }
 
     private data class Entry(
@@ -484,6 +474,8 @@ internal class ReverbLibraryListView(
         val modalHidden: Boolean = false,
         val footer: Boolean = false,
     ) {
+        // Set once while building the ID index. Position is not content for DiffUtil or copies.
+        var finishedOffset = -1
         fun isCompactHeader(position: Int) = alwaysCompactHeader || (header != null && position == 0)
     }
 
@@ -504,7 +496,7 @@ internal class ReverbLibraryListView(
         init { setHasStableIds(true) }
 
         fun containsRecording(id: String): Boolean = id in recordingsById
-        fun recordingIndex(id: String): Int = entries.indexOfFirst { it.recording?.id == id }
+        fun recordingIndex(id: String): Int = recordingsById[id]?.let { entries.pending.size + it.finishedOffset } ?: -1
 
         fun pendingStructureChanged(next: LibraryListSnapshot?): Boolean =
             next != null && snapshot?.structure !== next.structure
@@ -523,12 +515,12 @@ internal class ReverbLibraryListView(
             }
             snapshot = next
             if (update == null) return
-            forEachPendingHolder { it.presentation.setPresentationActive(rowUpdates.current?.screenActive == true) }
             // Only bound visible rows need a transient update. Cached/prefetched holders sample the
             // latest state when attached, so selection-mode changes never invalidate the full catalog.
-            forEachRecordingHolder { holder ->
-                holder.binding?.recording?.id?.let { id ->
-                    if (update.affects(id)) refresh(holder)
+            forEachHolder { holder ->
+                when (holder) {
+                    is PendingSaveHolder -> holder.presentation.setPresentationActive(rowUpdates.current?.screenActive == true)
+                    is RecordingHolder -> if (holder.binding?.recording?.id?.let(update::affects) == true) refresh(holder)
                 }
             }
         }
@@ -560,7 +552,8 @@ internal class ReverbLibraryListView(
                 val entry = makeEntry(items, index, item, previousByKey)
                 if (index < pendingSize) pending.add(entry) else finished.add(entry)
                 entry.recording?.let {
-                    nextRecordings[it.id] = entry
+                    // Reveal the first match as before; refresh still uses the latest entry.
+                    entry.finishedOffset = nextRecordings.put(it.id, entry)?.finishedOffset ?: (index - pendingSize)
                     workObserver?.finishedEntryCreated()
                 }
             }

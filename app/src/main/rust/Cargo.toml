@@ -1,0 +1,18 @@
+[package]
+name = "reverb-shuttle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "shuttle.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+panic = "abort"
+
+[dependencies]
+reverb-ui = { path = "../../../../ui/reverb-ui" }

@@ -175,6 +175,22 @@ class NativeLibraryListUpdatesTest {
         assertEquals(setOf("A", "B", "C"), change.recordingIds)
     }
 
+    @Test fun frozenSelectionIsSharedWithoutRetainingItsMutableSource() {
+        val ids = linkedSetOf("a", "b")
+        val frozen = RecordingIdSnapshot(ids)
+        val updates = NativeLibraryListUpdates<Owner>()
+        val catalog = Any()
+        val row = state(selected = frozen, selecting = true)
+        updates.submit(catalog, row)
+        ids.clear()
+        assertSame(frozen, updates.current!!.selectedIds)
+        assertEquals(setOf("a", "b"), frozen)
+        assertNull(updates.submit(catalog, row))
+        val next = RecordingIdSnapshot(setOf("b", "c"))
+        assertEquals(setOf("a", "c"), updates.submit(catalog, row.copy(selectedIds = next))!!.recordingIds)
+        assertSame(next, updates.current!!.selectedIds)
+    }
+
     @Test fun callerSetMutationCannotRewriteThePreviousSnapshot() {
         val updates = NativeLibraryListUpdates<Owner>()
         val catalog = listOf("A", "B")

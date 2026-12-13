@@ -1,0 +1,23 @@
+package app.smallthingz.reverb
+
+/** Wire values match app/src/main/rust/library.rs. No persisted identifiers cross JNI. */
+internal object LibraryRouter {
+    const val TAP = 0
+    const val LEADING_HOLD = 1
+    const val HOLD = 2
+    const val SELECT_FROM_MENU = 3
+
+    const val IGNORE = 0
+    const val DISMISS_INFO = 1
+    const val OPEN_MENU = 2
+    const val CLOSE_EXPAND = 3
+    const val CLOSE_COLLAPSE = 4
+    const val CLOSE_TOGGLE = 5
+    const val TOGGLE = 6
+    const val CLOSE_COLLAPSE_TOGGLE = 7
+    const val CLOSE_COLLAPSE_SELECT = 8
+
+    init { System.loadLibrary("reverb_file_move") }
+
+    external fun route(gesture: Int, flags: Int): Int
+}

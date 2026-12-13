@@ -20,8 +20,7 @@ class VisualizationFrameOwnershipTest {
         fun completeRead(lease: CapturePcmRing.Lease, pcm: ByteArray) {
             assertTrue(ring.complete(lease, ByteBuffer.wrap(pcm), pcm.size, 4, null, 5))
             val packet = requireNotNull(ring.poll())
-            val writerBytes = ByteArray(packet.byteCount)
-            ring.transferToWriter(packet, writerBytes)
+            val writerBytes = ring.transferToWriter(packet).copyOf(packet.byteCount)
             assertArrayEquals(pcm, writerBytes)
             val registration = requireNotNull(mailbox.currentRegistration())
             if (packet.lease.identity.belongsToVisualizationEpoch(registration.epoch)) {

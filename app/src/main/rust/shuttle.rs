@@ -1,0 +1,70 @@
+#![no_std]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    extern "C" { fn abort() -> !; }
+    unsafe { abort() }
+}
+
+/// Safety: called synchronously by shuttle_pcm.c with disjoint, aligned scratch regions.
+/// PCM contains frames × channels initialized i16 values, table has 32769 initialized
+/// floats; PCM has space for radius extra frames on each side. Output can hold (end - first) × channels floats, initially uninitialized.
+/// JNI bounds: 1..=6913 frames, 1/2 channels, 0 <= first < end <= outputs <= frames,
+/// radius = 0 at unity, otherwise ceil(32 * step / 0.9) <= 214.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_shuttle_tile(
+    pcm: *mut i16, table: &[f32; 32769], out: *mut f32,
+    frames: i32, channels: i32, reverse: i32, outputs: i32,
+    step: f64, radius: i32, first: i32, end: i32,
+) {
+    let stride = if reverse == 0 { channels } else { -channels };
+    let origin = if reverse == 0 { 0 } else { frames - 1 };
+    if first == 0 {
+        // Once per grain, extend each endpoint so the hot loop needs no per-tap clamp.
+        for k in 1..=radius {
+            pcm.copy_to_nonoverlapping(pcm.sub((k * channels) as usize), channels as usize);
+            pcm.add(((frames-1)*channels) as usize).copy_to_nonoverlapping(
+                pcm.add(((frames-1+k)*channels) as usize), channels as usize);
+        }
+    }
+    let cutoff = 0.9 / step;
+    let mut weights = [0.0; 429];
+    let mut previous = f64::NAN;
+    let mut norm = 1.0;
+    for frame in first..end {
+        // Prefix requests keep full-grain geometry. One output means integer midpoint.
+        let position = if outputs == 1 { (frames / 2) as f64 }
+            else { (frame * (frames - 1)) as f64 / (outputs - 1) as f64 };
+        let center = position as i32;
+        let src = pcm.offset((origin * channels + center * stride) as isize);
+        let dst = out.add(((frame - first) * channels) as usize);
+        if radius == 0 {
+            for c in 0..channels as usize { dst.add(c).write(i16::from_le(*src.add(c)) as f32); }
+            continue;
+        }
+        let phase = position - center as f64;
+        let taps = &mut weights[..(2 * radius + 1) as usize];
+        if phase != previous {
+            norm = 0.0;
+            for (k, weight) in taps.iter_mut().enumerate() {
+                let x = ((k as i32 - radius) as f64 - phase).abs() * cutoff * 1024.0;
+                *weight = if x >= 32768.0 { 0.0 } else {
+                    let i = x as u32 as usize;
+                    // Subtract at f32 precision to match PcmRateConverter.
+                    table[i] as f64 + (table[i+1] - table[i]) as f64 * (x - i as f64)
+                };
+                norm += *weight;
+            }
+            previous = phase;
+        }
+        let mut sum = [0.0, 0.0];
+        for (k, &weight) in taps.iter().enumerate() {
+            let sample = src.offset(((k as i32 - radius) * stride) as isize);
+            sum[0] += i16::from_le(*sample) as f64 * weight;
+            if channels == 2 { sum[1] += i16::from_le(*sample.add(1)) as f64 * weight; }
+        }
+        dst.write((sum[0] / norm) as f32);
+        if channels == 2 { dst.add(1).write((sum[1] / norm) as f32); }
+    }
+}
+
+mod library;

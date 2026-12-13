@@ -2,6 +2,14 @@ package app.smallthingz.reverb.nativeui
 
 import app.smallthingz.reverb.RecordingEntity
 
+/** Only this frozen copy may be shared directly between controller publications and row bindings. */
+internal class RecordingIdSnapshot(ids: Set<String>) : AbstractSet<String>() {
+    private val members = buildSet(ids.size) { addAll(ids) }
+    override val size get() = members.size
+    override fun contains(element: String) = element in members
+    override fun iterator() = members.iterator()
+}
+
 /** Presentation-only state. The owner token is compared by identity, including same-recording renewals. */
 internal data class NativeLibraryRowState<Owner : Any>(
     val selectedIds: Set<String>,
@@ -47,59 +55,44 @@ internal class NativeLibraryListUpdates<Owner : Any> {
         val selectedChanged = previous == null || previous.selectedIds != state.selectedIds
         val blockedChanged = previous == null || previous.blockedIds != state.blockedIds
         val waveformProofChanged = previous?.waveformReadAllowed != state.waveformReadAllowed
-        val sameBinding = !catalogChanged && previous != null &&
-            !selectedChanged &&
-            previous.selectionActive == state.selectionActive &&
-            !blockedChanged &&
+        val allVisible = previous == null || previous.selectionActive != state.selectionActive ||
+            previous.screenActive != state.screenActive || previous.infoRecordingId != state.infoRecordingId ||
+            previous.renameRecordingId != state.renameRecordingId
+        val sameBinding = !catalogChanged && !allVisible && !selectedChanged && !blockedChanged &&
             previous.expandedRecordingId == state.expandedRecordingId &&
-            previous.expandedOwner === state.expandedOwner &&
-            previous.trimRequestRecordingId == state.trimRequestRecordingId &&
-            previous.screenActive == state.screenActive &&
-            previous.infoRecordingId == state.infoRecordingId &&
-            previous.renameRecordingId == state.renameRecordingId
-        if (sameBinding && !waveformProofChanged && previous?.playingRecording == state.playingRecording) return null
+            previous.expandedOwner === state.expandedOwner && previous.trimRequestRecordingId == state.trimRequestRecordingId
+        if (sameBinding && !waveformProofChanged && previous.playingRecording == state.playingRecording) return null
 
         val next = state.copy(
-            selectedIds = if (previous != null && !selectedChanged) previous.selectedIds else state.selectedIds.toSet(),
+            selectedIds = when {
+                previous != null && !selectedChanged -> previous.selectedIds
+                state.selectedIds is RecordingIdSnapshot -> state.selectedIds
+                else -> state.selectedIds.toSet()
+            },
             blockedIds = if (previous != null && !blockedChanged) previous.blockedIds else state.blockedIds.toSet(),
         )
         val affected = mutableSetOf<String>()
+        fun mark(before: String?, after: String?, force: Boolean = false) {
+            if (force || before != after) {
+                before?.let(affected::add)
+                after?.let(affected::add)
+            }
+        }
         if (previous != null) {
             if (selectedChanged) changedMembers(previous.selectedIds, next.selectedIds, affected)
             if (blockedChanged) changedMembers(previous.blockedIds, next.blockedIds, affected)
-            if (previous.expandedRecordingId != next.expandedRecordingId ||
-                previous.expandedOwner !== next.expandedOwner ||
-                waveformProofChanged) {
-                previous.expandedRecordingId?.let(affected::add)
-                next.expandedRecordingId?.let(affected::add)
-            }
-            if (previous.trimRequestRecordingId != next.trimRequestRecordingId) {
-                previous.trimRequestRecordingId?.let(affected::add)
-                next.trimRequestRecordingId?.let(affected::add)
-            }
+            mark(previous.expandedRecordingId, next.expandedRecordingId,
+                previous.expandedOwner !== next.expandedOwner || waveformProofChanged)
+            mark(previous.trimRequestRecordingId, next.trimRequestRecordingId)
         }
-        if (previous?.infoRecordingId != next.infoRecordingId) {
-            previous?.infoRecordingId?.let(affected::add)
-            next.infoRecordingId?.let(affected::add)
-        }
-        if (previous?.renameRecordingId != next.renameRecordingId) {
-            previous?.renameRecordingId?.let(affected::add)
-            next.renameRecordingId?.let(affected::add)
-        }
-        if (previous?.playingRecording != next.playingRecording) {
-            previous?.playingRecording?.id?.let(affected::add)
-            next.playingRecording?.id?.let(affected::add)
-        }
+        mark(previous?.infoRecordingId, next.infoRecordingId)
+        mark(previous?.renameRecordingId, next.renameRecordingId)
+        mark(previous?.playingRecording?.id, next.playingRecording?.id, previous?.playingRecording != next.playingRecording)
         this.catalog = catalog
         current = next
         revision++
         if (!sameBinding) bindingRevision++
-        return NativeLibraryListUpdate(catalogChanged,
-            previous == null || previous.selectionActive != next.selectionActive ||
-                previous.screenActive != next.screenActive ||
-                previous.infoRecordingId != next.infoRecordingId ||
-                previous.renameRecordingId != next.renameRecordingId,
-            affected)
+        return NativeLibraryListUpdate(catalogChanged, allVisible, affected)
     }
 
     fun clear() {

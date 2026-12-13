@@ -757,19 +757,11 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
         checkPcmConversionNotInterrupted()
         return output
     }
-    if (outputFrames == 1) {
-        val converter = PcmRateConverter(inputFrames, speed.toDouble(), ::readOriented)
-        for (channel in 0 until channelCount) {
-            write(0, channel, converter.sample((inputFrames / 2).toDouble(), channel))
-        }
-        return output
-    }
-    val sourceSpan = (inputFrames - 1).toDouble()
-    val outputSpan = (outputFrames - 1).toDouble()
-    // Pitch compression, not source-head transport speed, owns the decimation ratio.
-    val converter = PcmRateConverter(inputFrames, sourceSpan / outputSpan, ::readOriented)
+    // Preserve the integer midpoint and full-grain phase used by the native filter.
+    val converter = PcmRateConverter(inputFrames, sourceStep, ::readOriented)
     for (frame in 0 until outputFrames) {
-        val sourcePosition = frame.toDouble() * sourceSpan / outputSpan
+        val sourcePosition = if (outputFrames == 1) (inputFrames / 2).toDouble()
+            else frame.toDouble() * (inputFrames - 1) / (outputFrames - 1)
         for (channel in 0 until channelCount) {
             write(frame, channel, converter.sample(sourcePosition, channel))
         }

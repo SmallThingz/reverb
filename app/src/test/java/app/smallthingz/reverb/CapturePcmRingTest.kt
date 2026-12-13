@@ -14,7 +14,48 @@ class CapturePcmRingTest {
     }
     private fun consume(q: CapturePcmRing): ByteArray {
         val packet = requireNotNull(q.poll())
-        return ByteArray(packet.byteCount).also { q.transferToWriter(packet, it); q.completePacket(packet) }
+        return q.transferToWriter(packet).copyOf(packet.byteCount).also { q.completePacket(packet) }
+    }
+
+    @Test fun directReadStagesOnlyIdlePacketsAndKeepsSequenceAndCapacityAcrossSwitch() {
+        val q = ring()
+        val source = ByteBuffer.allocateDirect(8)
+        val lease = requireNotNull(q.reserve(identity(0), 8))
+        val fence = q.reserveFence(false)
+        source.put(byteArrayOf(4, 5, 6, 7)).limit(4)
+        assertTrue(q.complete(lease, source, 4, 4, null, 5))
+        assertEquals(4, q.status().occupiedBytes)
+        val next = requireNotNull(q.reserve(identity(1), 8))
+        source.clear().put(ByteArray(8) { 2 })
+        assertTrue(q.complete(next, source, 8, 6, null, 7))
+        val first = requireNotNull(q.poll(fence.afterSequence))
+        val backing = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }
+            .get(q) as ByteArray
+        assertArrayEquals(ByteArray(4), backing.copyOf(4)) // No idle packet copy into the FIFO.
+        assertArrayEquals(ByteArray(8) { 2 }, backing.copyOfRange(4, 12))
+        assertSame(lease, first.lease)
+        assertEquals(12, q.status().occupiedBytes)
+        val scratch = q.transferToWriter(first)
+        assertEquals(12, q.status().occupiedBytes)
+        assertFalse(q.prefixDrained(fence))
+        assertArrayEquals(byteArrayOf(4, 5, 6, 7), scratch.copyOf(4))
+        q.completePacket(first)
+        assertTrue(q.prefixDrained(fence))
+        assertNull(q.poll(fence.afterSequence))
+        q.completeFence(fence)
+        val busy = requireNotNull(q.poll())
+        assertSame(next, busy.lease)
+        assertSame(scratch, q.transferToWriter(busy))
+        assertArrayEquals(ByteArray(8) { 2 }, scratch)
+        q.completePacket(busy)
+        append(q, ByteArray(8) { 3 })
+        q.stop(preserveInFlight = false)
+        val final = requireNotNull(q.poll())
+        assertArrayEquals(ByteArray(4), backing.copyOf(4))
+        assertSame(scratch, q.transferToWriter(final))
+        assertArrayEquals(ByteArray(8) { 3 }, scratch)
+        q.completePacket(final)
+        assertTrue(q.isDrained())
     }
 
     @Test fun fullBacklogUsesPreparedBackingThroughExhaustionAndDrain() {
@@ -42,7 +83,7 @@ class CapturePcmRingTest {
         append(q, ByteArray(8) { 2 })
         val first = requireNotNull(q.poll())
         append(q, ByteArray(8) { 3 }); append(q, ByteArray(8) { 4 })
-        val firstBytes = ByteArray(8); q.transferToWriter(first, firstBytes)
+        val firstBytes = q.transferToWriter(first)
         append(q, ByteArray(8) { 5 }) // Reuse offset zero while the writer still owns packet one.
         assertArrayEquals(ByteArray(8) { 1 }, firstBytes)
         assertFalse(q.prefixDrained(fence))
@@ -271,7 +312,7 @@ class CapturePcmRingTest {
         val q = ring()
         append(q, byteArrayOf(1, 2))
         val writer = requireNotNull(q.poll())
-        q.transferToWriter(writer, ByteArray(2))
+        q.transferToWriter(writer)
         val settings = q.reserveFence(true, deferPauseUntilPrefixDrained = true)
         append(q, byteArrayOf(3, 4))
         val native = requireNotNull(q.reserve(identity(), 8))

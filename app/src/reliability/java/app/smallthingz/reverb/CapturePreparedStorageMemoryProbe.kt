@@ -155,13 +155,13 @@ private class PreparedStorageFixture {
         check(budget.totalPcmBytes == 4_608_000L && budget.packetCount == 502)
         check(ringBytes.size == budget.ringBytes && storage.ring.budget == budget)
         check(storage.native.isDirect && storage.native.capacity() == budget.maxReadBytes)
-        check(storage.writerScratch.size == budget.maxReadBytes)
+        check(storage.ring.writerScratchBytes == budget.maxReadBytes)
         val status = storage.ring.status()
         check(status.occupiedBytes == 0 && status.occupiedPackets == 0 && !status.reading && !status.fence)
         return ownership().put("storage_identity", System.identityHashCode(storage))
             .put("frame_bytes", budget.frameBytes).put("ring_bytes", ringBytes.size)
             .put("native_direct_capacity_bytes", storage.native.capacity())
-            .put("writer_scratch_bytes", storage.writerScratch.size).put("packet_count", budget.packetCount)
+            .put("writer_scratch_bytes", storage.ring.writerScratchBytes).put("packet_count", budget.packetCount)
             .put("total_pcm_bytes", budget.totalPcmBytes)
     }
     fun retire(): JSONObject {

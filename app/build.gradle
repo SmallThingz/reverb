@@ -27,6 +27,7 @@ def releaseSigningReady =
         releaseKeyAlias &&
         releaseKeyPassword
 
+def reverbRust = providers.gradleProperty('reverbRust').orNull == 'true'
 android {
     namespace = 'app.smallthingz.reverb'
     compileSdk = 37
@@ -46,9 +47,15 @@ android {
 
     defaultConfig{
         applicationId "app.smallthingz.reverb"
+        buildConfigField "boolean", "RUST_UI", reverbRust.toString()
         minSdk = 28
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64', 'riscv64' }
         targetSdk = 37
+        externalNativeBuild {
+            cmake {
+                arguments "-DREVERB_RUST_SHUTTLE=" + (reverbRust ? 'ON' : 'OFF')
+            }
+        }
         versionCode 11
         versionName "0.1.4"
     }

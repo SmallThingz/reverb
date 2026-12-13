@@ -1,0 +1,14 @@
+flags Tap LeadingHold Hold SelectFromMenu
+0 CloseMenuExpand CloseMenuCollapseToggle OpenMenu CloseMenuCollapseSelect
+1 Ignore Ignore OpenMenu Ignore
+2 Ignore Ignore Ignore CloseMenuCollapseSelect
+4 DismissInfo Ignore Ignore CloseMenuCollapseSelect
+8 Ignore Ignore Ignore Ignore
+12 DismissInfo Ignore Ignore Ignore
+16 CloseMenuExpand CloseMenuCollapseToggle Ignore CloseMenuCollapseSelect
+32 CloseMenuToggle CloseMenuCollapseToggle Toggle CloseMenuCollapseSelect
+33 Ignore Ignore Ignore Ignore
+48 CloseMenuToggle CloseMenuCollapseToggle Ignore CloseMenuCollapseSelect
+64 CloseMenuCollapse CloseMenuCollapseToggle OpenMenu CloseMenuCollapseSelect
+96 CloseMenuToggle CloseMenuCollapseToggle Toggle CloseMenuCollapseSelect
+127 Ignore Ignore Ignore Ignore

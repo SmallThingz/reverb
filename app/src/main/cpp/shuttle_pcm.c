@@ -20,9 +20,13 @@ _Static_assert(sizeof(intptr_t) <= sizeof(jlong), "Shuttle FIR handle must fit i
 #define SHUTTLE_TILE_FRAMES 128
 
 typedef struct {
+#ifdef REVERB_RUST_SHUTTLE
+    int16_t pcm[(SHUTTLE_MAX_SOURCE_FRAMES + 2 * SHUTTLE_MAX_RADIUS) * SHUTTLE_MAX_CHANNELS];
+#else
     uint8_t pcm[SHUTTLE_MAX_SOURCE_FRAMES * SHUTTLE_MAX_CHANNELS * 2];
-    float table[SHUTTLE_TABLE_COUNT];
     double weights[SHUTTLE_MAX_RADIUS * 2 + 1];
+#endif
+    float table[SHUTTLE_TABLE_COUNT];
     float output[SHUTTLE_OUTPUT_BLOCK_FRAMES * SHUTTLE_MAX_CHANNELS];
 } ShuttleScratch;
 
@@ -41,24 +45,15 @@ static int admitted(JNIEnv *env, jobject checkpoint, jmethodID run) {
     return !(*env)->ExceptionCheck(env);
 }
 
-static float read_pcm(const ShuttleScratch *scratch, int frame, int channel,
-                      int source_frames, int channels, jboolean reverse) {
-    int oriented = reverse ? source_frames - 1 - frame : frame;
-    int index = (oriented * channels + channel) * 2;
-    unsigned int bits = scratch->pcm[index] | ((unsigned int)scratch->pcm[index + 1] << 8);
-    int value = bits >= 32768 ? (int)bits - 65536 : (int)bits;
-    return (float)value;
-}
+#ifdef REVERB_RUST_SHUTTLE
+/* Geometry was checked at JNI admission. Rust owns the entire DSP tile, not JNI lifetimes. */
+extern void reverb_shuttle_tile(int16_t *pcm, const float *table, float *output,
+        int source_frames, int channels, int reverse, int output_frames, double step,
+        int radius, int first, int end);
 
-static double kernel(const float *table, double distance) {
-    double position = fabs(distance) * 1024.0;
-    if (position >= 32768.0) return 0.0;
-    int first = (int)position;
-    double fraction = position - first;
-    /* The Kotlin table subtraction happens in Float BEFORE promotion to Double. */
-    float difference = table[first + 1] - table[first];
-    return (double)table[first] + (double)difference * fraction;
-}
+#else
+#include "shuttle_compat.h"
+#endif
 
 JNIEXPORT jlong JNICALL
 Java_app_smallthingz_reverb_ShuttlePcmNative_createScratchNative(
@@ -119,76 +114,38 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
 
     /* The Kotlin worker owns scratch exclusively. No array stays pinned across a callback. */
     ShuttleScratch *scratch = (ShuttleScratch *)(intptr_t)handle;
-    (*env)->GetByteArrayRegion(env, input, (jsize)first_byte, byte_count, (jbyte *)scratch->pcm);
-    if ((*env)->ExceptionCheck(env)) return NULL;
-
     int radius = source_step > 1.0 ? (int)ceil(32.0 * source_step / 0.9) : 0;
-    double cutoff = radius > 0 ? 0.9 / source_step : 1.0;
-    double previous_fraction = NAN;
-    double weight_sum = 1.0;
+#ifdef REVERB_RUST_SHUTTLE
+    int16_t *pcm = scratch->pcm + radius * channels;
+#else
+    uint8_t *pcm = scratch->pcm;
+#endif
+    (*env)->GetByteArrayRegion(env, input, (jsize)first_byte, byte_count, (jbyte *)pcm);
+    if ((*env)->ExceptionCheck(env)) return NULL;
     jfloatArray result = NULL;
-    int block_start = 0;
-    for (int frame = 0; frame < sample_frames; ++frame) {
-        if (frame % SHUTTLE_TILE_FRAMES == 0 && !admitted(env, checkpoint, run)) return NULL;
-        if (frame - block_start == SHUTTLE_OUTPUT_BLOCK_FRAMES) {
-            if (result == NULL) {
-                result = (*env)->NewFloatArray(env, sample_frames * channels);
-                if (result == NULL) return NULL;
-            }
-            (*env)->SetFloatArrayRegion(env, result, block_start * channels,
-                    SHUTTLE_OUTPUT_BLOCK_FRAMES * channels, scratch->output);
-            if ((*env)->ExceptionCheck(env)) return NULL;
-            block_start = frame;
+    int block = 0;
+    for (int first = 0; first < sample_frames;) {
+        if (first % SHUTTLE_TILE_FRAMES == 0 && !admitted(env, checkpoint, run)) return NULL;
+        int end = first + SHUTTLE_TILE_FRAMES - first % SHUTTLE_TILE_FRAMES;
+        if (end > block + SHUTTLE_OUTPUT_BLOCK_FRAMES) end = block + SHUTTLE_OUTPUT_BLOCK_FRAMES;
+        if (end > sample_frames) end = sample_frames;
+#ifdef REVERB_RUST_SHUTTLE
+        reverb_shuttle_tile(pcm, scratch->table, scratch->output + (first - block) * channels,
+                source_frames, channels, reverse, output_frames, source_step, radius, first, end);
+#else
+        compatibility_tile(scratch, source_frames, channels, reverse, output_frames,
+                           source_step, radius, first, end, block);
+#endif
+        first = end;
+        if (end == sample_frames && !admitted(env, checkpoint, run)) return NULL;
+        if (end < sample_frames && end - block < SHUTTLE_OUTPUT_BLOCK_FRAMES) continue;
+        if (result == NULL) {
+            result = (*env)->NewFloatArray(env, sample_frames * channels);
+            if (result == NULL) return NULL;
         }
-        /* Prefix length never changes full-grain output geometry or source endpoint support. */
-        double position = output_frames == 1 ? (double)(source_frames / 2) :
-                (double)frame * (double)(source_frames - 1) / (double)(output_frames - 1);
-        int base = (int)floor(position);
-        if (base < 0) base = 0;
-        if (base >= source_frames) base = source_frames - 1;
-        double fraction = position - base;
-        if (fraction < 0.0) fraction = 0.0;
-        if (fraction > 1.0) fraction = 1.0;
-        if (radius == 0) {
-            int second = base + 1 < source_frames ? base + 1 : source_frames - 1;
-            for (int channel = 0; channel < channels; ++channel) {
-                float first = read_pcm(scratch, base, channel, source_frames, channels, reverse);
-                float next = read_pcm(scratch, second, channel, source_frames, channels, reverse);
-                scratch->output[(frame - block_start) * channels + channel] =
-                        first + (next - first) * (float)fraction;
-            }
-            continue;
-        }
-        int count = radius * 2 + 1;
-        if (fraction != previous_fraction) {
-            weight_sum = 0.0;
-            for (int tap = 0; tap < count; ++tap) {
-                double value = kernel(scratch->table, (tap - radius - fraction) * cutoff);
-                scratch->weights[tap] = value;
-                weight_sum += value;
-            }
-            previous_fraction = fraction;
-        }
-        double sums[SHUTTLE_MAX_CHANNELS] = {0.0, 0.0};
-        for (int tap = 0; tap < count; ++tap) {
-            int source = base + tap - radius;
-            if (source < 0) source = 0;
-            if (source >= source_frames) source = source_frames - 1;
-            double weight = scratch->weights[tap];
-            for (int channel = 0; channel < channels; ++channel) {
-                sums[channel] += read_pcm(scratch, source, channel, source_frames, channels, reverse) * weight;
-            }
-        }
-        for (int channel = 0; channel < channels; ++channel) {
-            scratch->output[(frame - block_start) * channels + channel] = (float)(sums[channel] / weight_sum);
-        }
+        (*env)->SetFloatArrayRegion(env, result, block * channels, (end - block) * channels, scratch->output);
+        if ((*env)->ExceptionCheck(env)) return NULL;
+        block = end;
     }
-    if (!admitted(env, checkpoint, run)) return NULL;
-    if (result == NULL) {
-        result = (*env)->NewFloatArray(env, sample_frames * channels);
-        if (result == NULL) return NULL;
-    }
-    (*env)->SetFloatArrayRegion(env, result, block_start * channels,
-            (sample_frames - block_start) * channels, scratch->output);
-    return (*env)->ExceptionCheck(env) ? NULL : result;
+    return result;
 }

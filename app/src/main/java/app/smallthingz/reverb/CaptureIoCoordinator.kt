@@ -23,7 +23,6 @@ internal class CaptureIoCoordinator(
     class Storage(val budget: CapturePcmBudget) {
         val ring = CapturePcmRing(budget)
         val native = ByteBuffer.allocateDirect(budget.maxReadBytes).order(ByteOrder.nativeOrder())
-        val writerScratch = ByteArray(budget.maxReadBytes)
     }
     class Input internal constructor(
         val record: CaptureAudioInput,
@@ -328,8 +327,7 @@ internal class CaptureIoCoordinator(
         val packet = ring.poll(boundary?.fence?.afterSequence ?: Long.MAX_VALUE)
         if (packet != null) {
             try {
-                ring.transferToWriter(packet, current.storage.writerScratch)
-                onPacket(current, packet, current.storage.writerScratch)
+                onPacket(current, packet, ring.transferToWriter(packet))
                 current.processedFrames += packet.byteCount / packet.lease.identity.frameBytes
             } catch (error: Throwable) {
                 ring.writerFailed()

@@ -57,6 +57,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         val occupiedPackets: Int, val highWaterPackets: Int, val reading: Boolean, val fence: Boolean)
 
     private val bytes = ByteArray(budget.ringBytes)
+    private val writerScratch = ByteArray(budget.maxReadBytes)
+    val writerScratchBytes: Int get() = writerScratch.size
     private val events = arrayOfNulls<Packet>(budget.packetCount)
     private var eventHead = 0
     private var eventCount = 0
@@ -65,6 +67,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     private var reading: Lease? = null
     private var consecutiveEmptyReads = 0
     private var writing: Packet? = null
+    private var headInScratch = false
     private var writerTransferred = false
     private var fenceCount = 0
     private var pausedFences = 0
@@ -119,11 +122,19 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         tail = lease.start + used
         reading = null
         if (keep) {
-            val offset = (lease.start % bytes.size).toInt()
-            val first = minOf(count, bytes.size - offset)
+            // An empty FIFO and no active sink give this packet exclusive scratch access.
+            // Still charge the full ring reservation until transfer: admission, sequence
+            // fences and exhaustion must not depend on when the writer gets scheduled.
             source.position(0)
-            source.get(bytes, offset, first)
-            if (first < count) source.get(bytes, 0, count - first)
+            if (writing == null && eventCount == 0) {
+                source.get(writerScratch, 0, count)
+                headInScratch = true
+            } else {
+                val offset = (lease.start % bytes.size).toInt()
+                val first = minOf(count, bytes.size - offset)
+                source.get(bytes, offset, first)
+                if (first < count) source.get(bytes, 0, count - first)
+            }
             enqueue(Packet(lease, count, endedAtNanos, captureStartedAtNanos, endedAtMillis))
         }
         return keep
@@ -203,19 +214,23 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         writing = packet
         return packet
     }
-    /** Transfer storage to the writer scratch; its sequence stays outstanding until the sink returns. */
-    @Synchronized fun transferToWriter(packet: Packet, target: ByteArray) {
-        require(writing === packet && target.size >= packet.byteCount)
+    /** Borrow the first byteCount bytes until completePacket, even if the sink throws. */
+    @Synchronized fun transferToWriter(packet: Packet): ByteArray {
+        require(writing === packet)
         check(!writerTransferred)
-        val offset = (packet.lease.start % bytes.size).toInt()
-        val first = minOf(packet.byteCount, bytes.size - offset)
-        bytes.copyInto(target, 0, offset, offset + first)
-        if (first < packet.byteCount) bytes.copyInto(target, first, 0, packet.byteCount - first)
+        if (!headInScratch) {
+            val offset = (packet.lease.start % bytes.size).toInt()
+            val first = minOf(packet.byteCount, bytes.size - offset)
+            bytes.copyInto(writerScratch, 0, offset, offset + first)
+            if (first < packet.byteCount) bytes.copyInto(writerScratch, first, 0, packet.byteCount - first)
+        }
         writerTransferred = true
+        return writerScratch
     }
     @Synchronized fun completePacket(packet: Packet) {
         require(writing === packet)
         writing = null
+        headInScratch = false
         writerTransferred = false
     }
     @Synchronized fun fenceMayExecute(token: Fence): Boolean {

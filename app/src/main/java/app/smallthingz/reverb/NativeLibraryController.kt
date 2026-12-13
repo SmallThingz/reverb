@@ -13,6 +13,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import app.smallthingz.reverb.nativeui.LibraryNativeListState
+import app.smallthingz.reverb.nativeui.RecordingIdSnapshot
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 import kotlinx.coroutines.CancellationException
@@ -94,7 +95,8 @@ internal class NativeLibraryController(
     private var hasLoaded by observed(false)
     private var loadFailed by observed(false, ::pendingSaveSectionChanged)
     private val refreshGeneration = LibraryRefreshGeneration { isRefreshing = it }
-    private val selectedIds = ObservedRecordingMap(::invalidate)
+    private var selectionSnapshot: RecordingIdSnapshot? = null
+    private val selectedIds = ObservedRecordingMap { selectionSnapshot = null; invalidate() }
     private val pendingDeletions = ObservedRecordingMap(::visibleChanged)
     private val localTrimBusyOwners = mutableMapOf<Any, String>()
     private val deletionState = LibraryDeletionState()
@@ -423,7 +425,8 @@ internal class NativeLibraryController(
             lastListItems = LibraryListSnapshot.publish(lastListItems, pendingItems, finishedListItems)
             DurableSaveJobs.acknowledgePublished(visibleRecordingIdentities)
         }
-        val selected = selectedIds.isNotEmpty()
+        val selection = selectionSnapshot ?: RecordingIdSnapshot(selectedIds.keys).also { selectionSnapshot = it }
+        val selected = selection.isNotEmpty()
         if (lastSelectionActive != selected) {
             lastSelectionActive = selected
             selectionEffect?.cancel()
@@ -439,7 +442,7 @@ internal class NativeLibraryController(
             expandedEffect = scope.launch { callback(expandedId != null) }
         }
         publish(NativeLibraryPresentation(
-            list = LibraryNativeListState(lastListItems, selectedIds.keys.toSet(), selected,
+            list = LibraryNativeListState(lastListItems, selection, selected,
                 activeMutationRecordingIds, localTrimBusyOwners.values.toSet(), expandedRecordingOwner,
                 trimRequestRecordingId, input.active, infoRecording?.id, renameRecording?.id, playingRecording,
                 waveformReadAllowed = automaticPlaybackOwner == null ||
@@ -448,8 +451,9 @@ internal class NativeLibraryController(
             hasLoaded = hasLoaded && saveJobsReadiness.loaded,
             loadFailed = loadFailed || saveJobsReadiness.recoveryFailure != null,
             isRefreshing = isRefreshing,
-            selectedCount = selectedIds.size,
-            selectionHasBusyMutation = selectedIds.keys.any { it in activeMutationRecordingIds },
+            selectedCount = selection.size,
+            selectionHasBusyMutation = if (selection.size < activeMutationRecordingIds.size)
+                selection.any { it in activeMutationRecordingIds } else activeMutationRecordingIds.any { it in selection },
             acceptsDeletions = deletionState.acceptsDeletions && !checkingDeletionConsent && !awaitingDeletionPrompt,
             undo = undoNotice,
             menuRecording = contextMenuRecordingId?.let { id -> visible.firstOrNull { it.id == id } },
@@ -479,7 +483,38 @@ internal class NativeLibraryController(
         { input.active && selectedIds.isEmpty() && expandedRecordingOwner === it },
         { isLocallyBusy(it) || recordingMutations.isActive(it) }, { setExpandedRecording(null) })
 
+    // Only Rust builds enter this path. Row ownership stays on the UI thread; toggleSelection
+    // rechecks save ownership after callbacks just as it does in the compatibility build.
+    private fun routeGesture(recording: RecordingEntity, gesture: Int) {
+        var flags = 0
+        if (expandedTrimSaveInFlight()) flags = flags or 1
+        if (renameRecording != null) flags = flags or 2
+        if (infoRecording != null) flags = flags or 4
+        if (pendingSaveOwns(recording)) flags = flags or 8
+        if (isLocallyBusy(recording.id)) flags = flags or 16
+        if (selectedIds.isNotEmpty()) flags = flags or 32
+        if (expandedRecordingOwner?.recordingId == recording.id) flags = flags or 64
+        when (val action = LibraryRouter.route(gesture, flags)) {
+            LibraryRouter.IGNORE -> return
+            LibraryRouter.DISMISS_INFO -> dismissInfo()
+            LibraryRouter.OPEN_MENU -> contextMenuRecordingId = recording.id
+            LibraryRouter.TOGGLE -> toggleSelection(recording)
+            LibraryRouter.CLOSE_EXPAND -> { dismissMenu(); setExpandedRecording(recording.id) }
+            LibraryRouter.CLOSE_COLLAPSE -> { dismissMenu(); setExpandedRecording(null) }
+            LibraryRouter.CLOSE_TOGGLE -> { dismissMenu(); toggleSelection(recording) }
+            LibraryRouter.CLOSE_COLLAPSE_TOGGLE -> { dismissMenu(); setExpandedRecording(null); toggleSelection(recording) }
+            LibraryRouter.CLOSE_COLLAPSE_SELECT -> {
+                dismissMenu()
+                setExpandedRecording(null)
+                selectedIds[recording.id] = recording
+                syncSelectionActive()
+            }
+            else -> error("Unknown Library action $action")
+        }
+    }
+
     fun activate(recording: RecordingEntity) {
+        if (BuildConfig.RUST_UI) return routeGesture(recording, LibraryRouter.TAP)
         if (expandedTrimSaveInFlight() || renameRecording != null) return
         if (infoRecording != null) { dismissInfo(); return }
         if (pendingSaveOwns(recording)) return
@@ -488,6 +523,7 @@ internal class NativeLibraryController(
         else setExpandedRecording(if (expandedRecordingOwner?.recordingId == recording.id) null else recording.id)
     }
     fun leadingLongClick(recording: RecordingEntity) {
+        if (BuildConfig.RUST_UI) return routeGesture(recording, LibraryRouter.LEADING_HOLD)
         if (expandedTrimSaveInFlight() || renameRecording != null || infoRecording != null) return
         if (pendingSaveOwns(recording)) return
         contextMenuRecordingId = null
@@ -495,6 +531,7 @@ internal class NativeLibraryController(
         toggleSelection(recording)
     }
     fun longClick(recording: RecordingEntity) {
+        if (BuildConfig.RUST_UI) return routeGesture(recording, LibraryRouter.HOLD)
         if (renameRecording != null || infoRecording != null || isLocallyBusy(recording.id)) return
         if (pendingSaveOwns(recording)) return
         if (selectedIds.isNotEmpty()) toggleSelection(recording) else contextMenuRecordingId = recording.id
@@ -530,6 +567,7 @@ internal class NativeLibraryController(
         }
     }
     fun multiSelect(recording: RecordingEntity) {
+        if (BuildConfig.RUST_UI) return routeGesture(recording, LibraryRouter.SELECT_FROM_MENU)
         if (expandedTrimSaveInFlight() || pendingSaveOwns(recording)) return
         contextMenuRecordingId = null; setExpandedRecording(null)
         selectedIds[recording.id] = recording; syncSelectionActive()

@@ -30,6 +30,51 @@ import kotlin.coroutines.CoroutineContext
 @Config(sdk = [35], application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeLibraryProgressWorkTest {
+    @Test fun pendingProgressReusesSelectionButMembershipChangesPublishNewSnapshots() = Fixture(100, true).use { f ->
+        f.deliver(listOf(f.job))
+        val initial = f.presentation.list.selectedIds
+        f.deliver(listOf(f.job.copy(progress = .5f)))
+        assertSame(initial, f.presentation.list.selectedIds)
+        f.select(f.recordings[1])
+        f.deliver(listOf(f.job))
+        assertEquals(setOf(f.recordings[0].id), initial)
+        val both = f.presentation.list.selectedIds
+        assertEquals(f.recordings.take(2).map { it.id }.toSet(), both)
+        f.set("activeMutationRecordingIds", setOf(f.recordings[1].id))
+        f.deliver(emptyList())
+        assertTrue(f.presentation.selectionHasBusyMutation)
+        f.select(f.recordings[1])
+        f.deliver(emptyList())
+        assertFalse(f.presentation.selectionHasBusyMutation)
+        assertEquals(2, both.size)
+        f.clearSelection()
+        f.deliver(emptyList())
+        assertTrue(f.presentation.list.selectedIds.isEmpty())
+    }
+
+    @Test fun pendingRevealResolvesAgainstTheCurrentPrefixAndRejectsRemovedRows() = Fixture(100, true).use { f ->
+        f.deliver(emptyList())
+        f.place()
+        val target = f.recordings[50]
+        val stableId = f.adapter.getItemId(51)
+        assertTrue(f.view.revealRecording(target.id))
+        f.deliver(listOf(f.job))
+        f.place()
+        assertEquals(52, f.view.savePosition().firstVisibleItemIndex)
+        assertEquals(stableId, f.adapter.getItemId(52))
+        assertTrue(f.view.revealRecording(target.id))
+        f.deliver(emptyList())
+        f.place()
+        assertEquals(51, f.view.savePosition().firstVisibleItemIndex)
+        assertEquals(stableId, f.adapter.getItemId(51))
+        assertTrue(f.view.revealRecording(target.id))
+        f.catalog(f.recordings - target)
+        f.deliver(emptyList())
+        f.place()
+        assertNull(f.view.pendingRecordingRevealId)
+        assertFalse(f.view.revealRecording(target.id))
+    }
+
     @Test fun progressTopologyGuardRejectsOtherStateAndCatalogChanges() = Fixture(100, true).use { f ->
         f.deliver(listOf(f.job))
         val before = f.presentation
@@ -532,6 +577,8 @@ class NativeLibraryProgressWorkTest {
             }
             NativeLibraryController::class.java.getDeclaredMethod("deliver").apply { isAccessible = true }.invoke(owner)
         }
+        fun select(recording: RecordingEntity) = owner.toggleSelection(recording)
+        fun clearSelection() = owner.clearSelection()
         fun catalog(rows: List<RecordingEntity>) {
             NativeLibraryController::class.java.getDeclaredMethod("setRecordings", List::class.java)
                 .apply { isAccessible = true }.invoke(owner, rows)
