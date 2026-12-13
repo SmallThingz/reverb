@@ -183,3 +183,69 @@ extern "system" fn incident(_: Env, _: Object, state: i32, retire: u8, report: u
     };
     next | if first { 4 } else { 0 }
 }
+
+// Pending cleanup v1..3 and verified staging v1..4 share the payload, not
+// their authority. A hint can only hide a target or block job retirement.
+// Never split a corrupt tail into an arbitrary number of JVM strings.
+pub(crate) fn cleanup_row(text: &[u16], staging: bool, hint: bool) -> Option<[i32; 12]> {
+    let [118, version @ 49..=52, 124, ..] = text else {
+        return None;
+    };
+    let (columns, legacy) = match (staging, *version - 48) {
+        (false, 1) => (6, true),
+        (false, 2) | (true, 1) => (7, true),
+        (false, 3) | (true, 2) => (7, false),
+        (true, 3) => (8, false),
+        (true, 4) => (9, false),
+        _ => return None,
+    };
+    let count = match (hint, staging) {
+        (false, _) => columns,
+        (true, false) => 3,
+        (true, true) if columns == 9 => 9,
+        _ => return None,
+    };
+    // Field end offsets [0,9); absent slots stay zero. Storage, size high/low
+    // are populated only for full records. number() operates on UTF-16 units.
+    envelope(text, count, hint, |i, field, out| {
+        if hint {
+            return Some(());
+        }
+        match i {
+            1 if legacy => {
+                out[9] = match field {
+                    f if equal_ascii(f, b"FILE") => 1,
+                    f if equal_ascii(f, b"DOCUMENT") => 2,
+                    f if equal_ascii(f, b"MEDIASTORE") => 3,
+                    _ => return None,
+                }
+            }
+            1 => out[9] = number(field).filter(|n| (1..=3).contains(n))? as i32,
+            3 => {
+                let n = number(field).filter(|&n| n >= i64::from(staging))?;
+                out[10] = (n >> 32) as i32;
+                out[11] = n as i32;
+            }
+            4 if field.len() != 64
+                || !field
+                    .iter()
+                    .all(|c| matches!(c, 48..=57 | 65..=70 | 97..=102)) =>
+            {
+                return None
+            }
+            _ => (),
+        }
+        Some(())
+    })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_OutputCleanupReplay_scan"]
+unsafe extern "system" fn inspect_cleanup(
+    env: Env,
+    _: Object,
+    raw: Object,
+    staging: u8,
+    hint: u8,
+) -> Object {
+    read(env, raw, |text| cleanup_row(text, staging != 0, hint != 0))
+}

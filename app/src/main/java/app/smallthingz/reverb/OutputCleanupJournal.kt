@@ -18,8 +18,6 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 import java.util.UUID
 
-private const val OUTPUT_CLEANUP_RECORD_VERSION_V1 = "v1"
-private const val OUTPUT_CLEANUP_RECORD_VERSION_V2 = "v2"
 private const val OUTPUT_CLEANUP_RECORD_VERSION = "v3"
 private const val VERIFIED_EXPORT_STAGING_VERSION_V1 = "v1"
 private const val VERIFIED_EXPORT_STAGING_VERSION_V2 = "v2"
@@ -112,61 +110,22 @@ internal fun encodePendingOutputCleanupRecord(record: PendingOutputCleanupRecord
         record.providerIdentity,
     )
 
-private data class DecodedCleanupRecord(
-    val storageType: RecordingStorageType,
-    val id: String,
-    val byteCount: Long,
-    val sha256Hex: String,
-    val fileKey: String?,
-    val providerIdentity: String?,
-)
+private fun IntArray.field(raw: String, i: Int): String = raw.substring(this[i - 1] + 1, this[i])
 
-private fun decodeCleanupRecordFields(
-    parts: List<String>,
-    storageType: RecordingStorageType,
-    allowZeroBytes: Boolean,
-): DecodedCleanupRecord? {
-    val id = decodeCleanupField(parts[2])?.takeIf { it.isNotBlank() } ?: return null
-    if (!recordingStorageIdIsValid(storageType, id)) return null
-    val byteCount = parts[3].toLongOrNull()?.takeIf { if (allowZeroBytes) it >= 0L else it > 0L } ?: return null
-    val sha256Hex = parts[4].lowercase()
-    if (sha256Hex.length != 64 || sha256Hex.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
-    return DecodedCleanupRecord(
-        storageType = storageType,
-        id = id,
-        byteCount = byteCount,
-        sha256Hex = sha256Hex,
-        fileKey = decodeCleanupField(parts[5])?.takeIf { it.isNotBlank() },
-        providerIdentity = parts.getOrNull(6)?.let(::decodeCleanupField)?.takeIf { it.isNotBlank() },
-    )
-}
-
-internal fun decodePendingOutputCleanupRecord(raw: String): PendingOutputCleanupRecord? {
-    val parts = raw.split('|')
-    val version = parts.firstOrNull()
-    val expectedSize = when (version) {
-        OUTPUT_CLEANUP_RECORD_VERSION_V1 -> 6
-        OUTPUT_CLEANUP_RECORD_VERSION_V2, OUTPUT_CLEANUP_RECORD_VERSION -> 7
-        else -> return null
-    }
-    if (parts.size != expectedSize) return null
-    val storageType = when (version) {
-        OUTPUT_CLEANUP_RECORD_VERSION_V1, OUTPUT_CLEANUP_RECORD_VERSION_V2 ->
-            RecordingStorageType.fromLegacyName(parts[1])
-        OUTPUT_CLEANUP_RECORD_VERSION ->
-            parts[1].toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
-        else -> null
-    } ?: return null
-    val fields = decodeCleanupRecordFields(parts, storageType, allowZeroBytes = true) ?: return null
+private fun IntArray.cleanupFields(raw: String): PendingOutputCleanupRecord? {
+    val storage = RecordingStorageType.fromStorageCode(this[9]) ?: return null
+    val id = decodeCleanupField(field(raw, 2)) ?: return null
+    if (!recordingStorageIdIsValid(storage, id)) return null
+    val size = (this[10].toLong() shl 32) or (this[11].toLong() and 0xffffffffL)
     return PendingOutputCleanupRecord(
-        fields.storageType,
-        fields.id,
-        fields.byteCount,
-        fields.sha256Hex,
-        fields.fileKey,
-        fields.providerIdentity,
+        storage, id, size, field(raw, 4).lowercase(),
+        decodeCleanupField(field(raw, 5))?.takeIf { it.isNotBlank() },
+        if (this[6] == 0) null else decodeCleanupField(field(raw, 6))?.takeIf { it.isNotBlank() },
     )
 }
+
+internal fun decodePendingOutputCleanupRecord(raw: String): PendingOutputCleanupRecord? =
+    OutputCleanupReplay.scan(raw, staging = false, hint = false)?.cleanupFields(raw)
 
 internal fun encodeVerifiedExportStagingRecord(record: VerifiedExportStagingRecord): String =
     encodeCleanupRecord(
@@ -182,30 +141,14 @@ internal fun encodeVerifiedExportStagingRecord(record: VerifiedExportStagingReco
         record.jobId?.let { "|" + encodeCleanupField(it) }.orEmpty()
 
 internal fun decodeVerifiedExportStagingRecord(raw: String): VerifiedExportStagingRecord? {
-    val parts = raw.split('|')
-    val version = parts.firstOrNull()
-    val expectedSize = when (version) {
-        VERIFIED_EXPORT_STAGING_VERSION_V1, VERIFIED_EXPORT_STAGING_VERSION_V2 -> 7
-        VERIFIED_EXPORT_STAGING_VERSION -> 8
-        VERIFIED_EXPORT_STAGING_JOB_VERSION -> 9
-        else -> return null
-    }
-    if (parts.size != expectedSize) return null
-    val storageType = when (parts[0]) {
-        VERIFIED_EXPORT_STAGING_VERSION_V1 -> RecordingStorageType.fromLegacyName(parts[1])
-        VERIFIED_EXPORT_STAGING_VERSION_V2, VERIFIED_EXPORT_STAGING_VERSION, VERIFIED_EXPORT_STAGING_JOB_VERSION ->
-            parts[1].toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
-        else -> null
-    } ?: return null
-    val finalDisplayName = if (version == VERIFIED_EXPORT_STAGING_VERSION || version == VERIFIED_EXPORT_STAGING_JOB_VERSION) {
-        decodeRecordingBasename(parts[7]) ?: return null
-    } else null
-    val fields = decodeCleanupRecordFields(parts, storageType, allowZeroBytes = false) ?: return null
-    val jobId = if (version == VERIFIED_EXPORT_STAGING_JOB_VERSION) {
-        val decoded = decodeCleanupField(parts[8]) ?: return null
+    val row = OutputCleanupReplay.scan(raw, staging = true, hint = false) ?: return null
+    val finalDisplayName = if (row[7] == 0) null else decodeRecordingBasename(row.field(raw, 7)) ?: return null
+    val fields = row.cleanupFields(raw) ?: return null
+    val jobId = if (row[8] == 0) null else {
+        val decoded = decodeCleanupField(row.field(raw, 8)) ?: return null
         if (runCatching { java.util.UUID.fromString(decoded).toString() }.getOrNull() != decoded) return null
         decoded
-    } else null
+    }
     return VerifiedExportStagingRecord(
         fields.storageType,
         fields.id,
@@ -275,19 +218,9 @@ internal fun pendingFileOutputCleanupHasDeleteAuthority(record: PendingOutputCle
         record.fileKey?.let(::deletionClaimIdentityHasPinnedDescriptorAuthority) == true
 
 internal fun pendingOutputCleanupSuppressedId(raw: String): String? {
-    decodePendingOutputCleanupRecord(raw)?.let { return it.id }
-    val parts = raw.split('|')
-    if (parts.size < 3) return null
-    if (parts[0] != OUTPUT_CLEANUP_RECORD_VERSION_V1 &&
-        parts[0] != OUTPUT_CLEANUP_RECORD_VERSION_V2 &&
-        parts[0] != OUTPUT_CLEANUP_RECORD_VERSION
-    ) {
-        return null
-    }
-    // Suppression needs only the target ID, not deletion authority. Recover it even when
-    // another field was torn/corrupted so uncertain output never becomes visible merely
-    // because the cleanup journal can no longer authorize a physical delete.
-    return decodeCleanupField(parts[2])?.takeIf { it.isNotBlank() }
+    // A torn record may still hide its target. This result never authorizes deletion.
+    val row = OutputCleanupReplay.scan(raw, staging = false, hint = true) ?: return null
+    return decodeCleanupField(row.field(raw, 2))?.takeIf { it.isNotBlank() }
 }
 
 internal fun pendingOutputCleanupIds(context: Context): Set<String> = synchronized(outputCleanupJournalLock) {
@@ -643,11 +576,10 @@ internal fun verifiedExportStagingEntriesAfterJobCompletion(
     for (raw in entries) {
         val record = decodeVerifiedExportStagingRecord(raw)
         if (record == null) {
-            val parts = raw.split('|')
-            val recoveredJob = if (parts.firstOrNull() == VERIFIED_EXPORT_STAGING_JOB_VERSION)
-                parts.getOrNull(8)?.let(::decodeCleanupField)?.let { candidate ->
-                    runCatching { java.util.UUID.fromString(candidate).toString() }.getOrNull()
-                } else null
+            val hint = OutputCleanupReplay.scan(raw, staging = true, hint = true)
+            val recoveredJob = hint?.field(raw, 8)?.let(::decodeCleanupField)?.let { candidate ->
+                runCatching { java.util.UUID.fromString(candidate).toString() }.getOrNull()
+            }
             if (recoveredJob == jobId) return null
             remaining += raw
         } else if (record.jobId != jobId) {

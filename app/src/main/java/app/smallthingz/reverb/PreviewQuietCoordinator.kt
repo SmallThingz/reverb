@@ -1,56 +1,66 @@
 package app.smallthingz.reverb
 
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.suspendCancellableCoroutine
 
-/** Tracks retirement proof only. No track, player, Activity, or View enters this registry. */
+private const val QUIET = 0
+private const val PENDING = 1
+private const val UNSAFE = 2
+
+/** Rust owns proof counts and waiter admission. Tickets need no coordinator-side registry. */
 internal class PreviewQuietCoordinator {
-    internal class Ticket internal constructor(internal val id: Long) {
-        internal var status = Status.PENDING
+    internal class Ticket(private val issuer: Any) {
+        private var phase = -1
+
+        // Only the issuing monitor can advance this proof.
+        fun advance(key: Any, ledger: Long, proof: Int): Long {
+            if (key !== issuer) return ledger
+            val next = ShuttlePcmNative.retirement(ledger, phase, proof)
+            if (next != ledger) phase = proof
+            return next
+        }
     }
-    internal enum class Status { PENDING, UNSAFE, QUIET }
-    private class Waiter(val complete: (Boolean) -> Unit)
+
     private val lock = Any()
-    private var nextId = 0L
-    private val retiring = LinkedHashMap<Long, Ticket>()
-    private val waiters = LinkedHashSet<Waiter>()
+    private var ledger = 0L
+    private val waiters = LinkedHashSet<CancellableContinuation<Boolean>>()
+    private val verdict get() = ledger.toInt() and 3
 
     fun register(): Ticket = synchronized(lock) {
-        Ticket(++nextId).also { retiring[it.id] = it }
+        val ticket = Ticket(lock)
+        val next = ticket.advance(lock, ledger, PENDING)
+        check(next != ledger)
+        ledger = next
+        ticket
     }
 
-    fun quiet(ticket: Ticket) = transition(ticket, Status.QUIET)
-    fun failed(ticket: Ticket) = transition(ticket, Status.UNSAFE)
+    fun quiet(ticket: Ticket) = transition(ticket, QUIET)
+    fun failed(ticket: Ticket) = transition(ticket, UNSAFE)
 
-    private fun transition(ticket: Ticket, status: Status) {
-        val delivery: Pair<List<Waiter>, Boolean>? = synchronized(lock) {
-            if (retiring[ticket.id] !== ticket || ticket.status == Status.QUIET) return
-            ticket.status = status
-            if (status == Status.QUIET) retiring.remove(ticket.id)
-            resultLocked()?.let { result ->
-                waiters.toList().also { waiters.clear() } to result
-            }
+    private fun transition(ticket: Ticket, proof: Int) {
+        val quiet: Boolean
+        val delivery = synchronized(lock) {
+            val next = ticket.advance(lock, ledger, proof)
+            if (next == ledger) return
+            ledger = next
+            if (verdict == PENDING || waiters.isEmpty()) return
+            quiet = verdict == QUIET
+            waiters.toList().also { waiters.clear() }
         }
-        delivery?.let { (waiting, result) -> waiting.forEach { it.complete(result) } }
+        delivery.forEach { it.resume(quiet) }
     }
 
-    private fun resultLocked(): Boolean? = when {
-        retiring.values.any { it.status == Status.UNSAFE } -> false
-        retiring.isEmpty() -> true
-        else -> null
-    }
-
-    /** False is a terminal fail-closed result for this waiter, never absence of an unsafe owner. */
-    suspend fun awaitQuiet(): Boolean = suspendCancellableCoroutine { continuation ->
-        val waiter = Waiter { continuation.resume(it) }
-        val immediate = synchronized(lock) {
-            resultLocked().also { if (it == null) waiters.add(waiter) }
+    /** False is terminal for this waiter. A later proof only admits future waiters. */
+    suspend fun awaitQuiet(): Boolean = suspendCancellableCoroutine { waiter ->
+        val result = synchronized(lock) {
+            verdict.also { if (it == PENDING) waiters.add(waiter) }
         }
-        continuation.invokeOnCancellation { synchronized(lock) { waiters.remove(waiter) } }
-        if (immediate != null) continuation.resume(immediate)
+        if (result == PENDING) waiter.invokeOnCancellation { synchronized(lock) { waiters.remove(waiter) } }
+        else waiter.resume(result == QUIET)
     }
 
-    internal fun retiringCount(): Int = synchronized(lock) { retiring.size }
+    internal fun retiringCount(): Int = synchronized(lock) { (ledger ushr 33).toInt() }
 }
 
 internal val previewQuietCoordinator = PreviewQuietCoordinator()

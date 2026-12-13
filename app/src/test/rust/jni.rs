@@ -44,3 +44,60 @@ fn inner_failure_releases_outer_and_readers_never_commit() {
     assert_eq!(outer.releases, [0, 0]);
     assert_eq!(inner.releases, [2]);
 }
+
+#[path = "../../main/rust/utf16.rs"]
+mod utf16;
+#[path = "../../main/rust/journal_wire.rs"]
+mod journal_wire;
+
+#[test]
+fn cleanup_and_staging_keep_distinct_versions_and_weak_hints() {
+    let sha = "aB".repeat(32);
+    let row = |raw: &str, staging, hint| {
+        journal_wire::cleanup_row(&raw.encode_utf16().collect::<Vec<_>>(), staging, hint)
+    };
+    for (staging, version, kind, tail) in [
+        (false, 1, "FILE", ""),
+        (false, 2, "FILE", "|"),
+        (false, 3, "1", "|"),
+        (true, 1, "FILE", "|"),
+        (true, 2, "1", "|"),
+        (true, 3, "1", "||bmFtZQ"),
+        (true, 4, "1", "||bmFtZQ|am9i"),
+    ] {
+        let raw = format!("v{version}|{kind}|L2E|+9223372036854775807|{sha}|aw{tail}");
+        let full = row(&raw, staging, false).unwrap();
+        assert_eq!(&full[9..], &[1, i32::MAX, -1]);
+        let torn = format!("{raw}{}", "|".repeat(4096));
+        assert!(row(&torn, staging, false).is_none());
+        let hint = row(&torn, staging, true);
+        assert_eq!(hint.is_some(), !staging || version == 4);
+        if let Some(hint) = hint {
+            assert_eq!(&hint[9..], &[0, 0, 0]); // never has storage authority
+            let col = if staging { 8 } else { 2 };
+            assert_eq!(hint[col], full[col]);
+        }
+    }
+    assert!(row("v4|1|L2E", false, true).is_none());
+    assert!(row("v3|1", false, true).is_none());
+}
+
+#[test]
+fn cleanup_size_has_no_platform_fallback_or_signed_narrowing() {
+    let sha = "0".repeat(64);
+    let parse = |storage: &str, size: &str, sha: &str, staging| {
+        let v = if staging { 2 } else { 3 };
+        let raw = format!("v{v}|{storage}|L2E|{size}|{sha}||");
+        journal_wire::cleanup_row(&raw.encode_utf16().collect::<Vec<_>>(), staging, false)
+    };
+    for staging in [false, true] {
+        assert_eq!(parse("1", "-0", &sha, staging).is_some(), !staging);
+        assert_eq!(&parse("٣", "４２９４９６７２９６", &sha, staging).unwrap()[9..], &[3, 1, 0]);
+        for invalid in ["-1", "9223372036854775808", "00x", "+", ""] {
+            assert!(parse("1", invalid, &sha, staging).is_none());
+        }
+        assert!(parse("4294967297", "1", &sha, staging).is_none());
+        assert!(parse("1", "1", &sha[1..], staging).is_none());
+        assert!(parse("1", "1", &sha.replace('0', "g"), staging).is_none());
+    }
+}

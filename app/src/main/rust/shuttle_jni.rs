@@ -266,3 +266,35 @@ extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_trackPlan(
 ) -> i64 {
     crate::grain::track_plan(preferred_min, source_rate, ordinary != 0, session != 0)
 }
+
+// The coordinator monitor serializes this ledger and the matching ticket.
+// [31 retiring | 31 unsafe | 2 current verdict]. Registration adds one
+// pending proof; a rejection remains unsafe until *that* ticket proves quiet.
+// Returning the unchanged word rejects the transition without advancing its ticket.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_retirement(
+    _: Env, _: Object, ledger: i64, phase: i32, proof: i32,
+) -> i64 {
+    const QUIET: i32 = 0;
+    const PENDING: i32 = 1;
+    const UNSAFE: i32 = 2;
+    let mut live = (ledger as u64 >> 33) as i32;
+    let mut failed = (ledger >> 2) as i32 & i32::MAX;
+    let verdict = |live: i32, failed: i32| {
+        if failed > 0 { UNSAFE } else if live > 0 { PENDING } else { QUIET }
+    };
+    if failed > live || ledger as i32 & 3 != verdict(live, failed) {
+        return ledger;
+    }
+    match (phase, proof) {
+        (-1, PENDING) if live < i32::MAX => live += 1,
+        (PENDING, UNSAFE) if live > failed => failed += 1,
+        (PENDING, QUIET) if live > failed => live -= 1,
+        (UNSAFE, QUIET) if failed > 0 => {
+            live -= 1;
+            failed -= 1;
+        }
+        _ => return ledger,
+    }
+    (i64::from(live) << 33) | (i64::from(failed) << 2) | i64::from(verdict(live, failed))
+}

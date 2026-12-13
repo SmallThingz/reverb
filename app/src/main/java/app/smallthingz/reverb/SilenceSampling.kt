@@ -49,6 +49,9 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private var tail = ByteArray(0)
     private val peaks = FloatArray(SILENCE_GRAPH_BINS) { -120f }
 
+    // Last rows of the same immutable sampleControls table; not on the PCM path.
+    internal fun bindingPlan(event: Int, phase: Int) = policy[200 + event * 4 + phase].toInt()
+
     private fun SilenceSampleState.permits(right: Int): Boolean {
         val key = (if (complete) 1 else 0) or (if (awaitingRecorderCleanup) 2 else 0) or
             (if (cancelled || error != null || this@SilenceSampleRequest.cancelled.get()) 4 else 0)

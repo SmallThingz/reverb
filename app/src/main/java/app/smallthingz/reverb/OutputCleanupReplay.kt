@@ -5,6 +5,7 @@ import java.util.function.IntUnaryOperator
 /** Native replay decides when an exact journal entry may be retired. */
 internal object OutputCleanupReplay {
     init { System.loadLibrary("reverb_file_move") }
+    external fun scan(raw: String, staging: Boolean, hint: Boolean): IntArray?
     enum class Step {
         CLAIM, OBSERVE, VERIFY, CONFIRM_MISSING, CONFIRM_PARENT, DELETE,
         MATCH_EXPECTED, INSTALL, REVOKE_STAGING, RETIRE_SNAPSHOT, RETIRE_EXACT,

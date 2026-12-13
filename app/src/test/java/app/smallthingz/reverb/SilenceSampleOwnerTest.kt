@@ -750,6 +750,66 @@ class SilenceSampleOwnerTest {
         }
     }
 
+    @Test fun bindingCanRetireBeforeAnAcceptedBindReturns() {
+        for (callback in listOf(Callback.NULL_BINDING, Callback.BINDING_DIED, null)) {
+            val context = BindingContext()
+            val owner = SilenceSampleOwner(context)
+            context.bindResult = {
+                if (callback == null) owner.release() else callback.deliver(context)
+                assertEquals(0, context.unbinds) // No lease until bindService returns true.
+                true
+            }
+            owner.start()
+            assertEquals(1, context.unbinds)
+            assertEquals(callback == null, owner.request.running())
+            val retired = owner.request.state.value
+            for (late in Callback.entries) late.deliver(context)
+            assertSame(retired, owner.request.state.value)
+            assertThrows(IllegalStateException::class.java) { owner.start() }
+            owner.close()
+            assertEquals(1, context.binds)
+            assertEquals(1, context.unbinds)
+        }
+    }
+
+    @Test fun onlyALiveBindingHandsOffToTheRealRecorderBinder() {
+        // Immediate admission rejection distinguishes service handoff from a binding error.
+        // No capture queue, input or recorder worker is started.
+        val service = Robolectric.buildService(ReverbService::class.java).get()
+        setServiceField(service, "serviceDestroying", true)
+        val binder = service.BackgroundRecorderBinder()
+        for (retire in listOf(false, true)) {
+            val context = BindingContext()
+            // A hold does not queue the timed-sample control wakeup on attach.
+            val owner = SilenceSampleOwner(context, request = SilenceSampleRequest(held = true))
+            owner.start()
+            assertThrows(IllegalStateException::class.java) { owner.start() }
+            if (retire) owner.release()
+            context.connection.onServiceConnected(context.component, binder)
+            if (retire) assertTrue(owner.request.running())
+            else assertEquals(context.getString(R.string.silence_sample_failed), owner.request.state.value.error)
+            owner.close()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, context.unbinds)
+        }
+    }
+
+    @Test fun rejectedOrThrowingBindDoesNotCreateUnbindDebt() {
+        val failure = SecurityException("bind denied")
+        for (throws in listOf(false, true)) {
+            val context = BindingContext()
+            val owner = SilenceSampleOwner(context)
+            context.bindResult = { if (throws) throw failure else false }
+            owner.start()
+            val result = owner.request.state.value
+            assertEquals(context.getString(if (throws) R.string.silence_sample_failed
+                else R.string.failure_sampling_connection), result.error)
+            assertSame(if (throws) failure else null, result.errorCause)
+            owner.close()
+            assertEquals(0, context.unbinds)
+        }
+    }
+
     @Test fun bindingFailuresStillRejectRunningSamplesAndReleaseDeadBindings() {
         for (callback in Callback.entries) {
             val context = BindingContext()
@@ -892,6 +952,7 @@ class SilenceSampleOwnerTest {
     }
 
     private class BindingContext : ContextWrapper(RuntimeEnvironment.getApplication()) {
+        var bindResult: () -> Boolean = { true }
         lateinit var connection: ServiceConnection
         var binds = 0
         var unbinds = 0
@@ -900,7 +961,7 @@ class SilenceSampleOwnerTest {
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
             connection = conn
             binds++
-            return true
+            return bindResult()
         }
         override fun unbindService(conn: ServiceConnection) {
             assertSame(connection, conn)

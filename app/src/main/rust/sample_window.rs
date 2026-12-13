@@ -7,11 +7,38 @@ const SEC: i64 = 1000 * MS;
 const TIMED: i64 = 4;
 const HOLD: i64 = 60;
 
+// The main-thread binding and the audio request have different lifetimes.
+// Retire before publishing a terminal failure (a collector can close inline).
+// An accepted bind owes exactly one unbind, even if retired during bindService.
+const BINDING: [u8; 28] = {
+    const IDLE: u8 = 0;
+    const PENDING: u8 = 1;
+    const BOUND: u8 = 2;
+    const RETIRED: u8 = 3;
+    const ADMIT: u8 = 4;
+    const FAIL_RUNNING: u8 = 8;
+    const UNBIND: u8 = 16;
+    const DEAD: u8 = RETIRED | FAIL_RUNNING;
+    #[rustfmt::skip]
+    let plans = [
+        // Idle,         Pending,                Bound,                Retired
+        PENDING | ADMIT, PENDING,                BOUND,                RETIRED,          // start
+        IDLE,            BOUND,                  BOUND,                RETIRED | UNBIND, // accepted
+        IDLE,            IDLE,                   BOUND,                RETIRED,          // rejected
+        IDLE,            PENDING | ADMIT,        BOUND | ADMIT,        RETIRED,          // connected
+        IDLE,            PENDING | FAIL_RUNNING, BOUND | FAIL_RUNNING, RETIRED,          // disconnected
+        IDLE,            DEAD,                   DEAD | UNBIND,        RETIRED,          // died / null
+        RETIRED,         RETIRED,                RETIRED | UNBIND,     RETIRED,          // release
+    ];
+    plans
+};
+const CONTROL_BYTES: usize = 200 + BINDING.len();
+
 // One transport word under the UI/audio admission lock. Only release writes
 // the timestamp, before publishing this word. A clocked read supersedes
 // unclocked backlog even if the entire read predates pointer down; only actual
 // admitted audio extends the deadline. Ownership of recorder cleanup is sticky.
-const fn controls() -> [u8; 200] {
+const fn controls() -> [u8; CONTROL_BYTES] {
     const HELD: u8 = 1;
     const RELEASED: u8 = 2;
     const TIMING: u8 = 12; // unseen / unclocked / clocked / admitted
@@ -19,7 +46,7 @@ const fn controls() -> [u8; 200] {
     const APPLY: u8 = 32;
     const SHORT: u8 = 64;
     const DEADLINE: u8 = 128;
-    let mut table = [0; 200];
+    let mut table = [0; CONTROL_BYTES];
     let mut i = 0;
     while i < 192 {
         let word = (i % 32) as u8;
@@ -49,12 +76,17 @@ const fn controls() -> [u8; 200] {
         }
         i += 1;
     }
+    i = 0;
+    while i < BINDING.len() {
+        table[200 + i] = BINDING[i];
+        i += 1;
+    }
     table
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_sampleControls"]
 pub unsafe extern "system" fn sample_controls(env: Env, _: Object) -> Object {
-    static CONTROLS: [u8; 200] = controls();
+    static CONTROLS: [u8; CONTROL_BYTES] = controls();
     super::copy_policy(env, &CONTROLS)
 }
 
