@@ -77,12 +77,17 @@ internal class NativeSettingsOwner(
     var restartAccessMissing = !BootResumeActivity.overlayAvailable(context)
         private set
     val autoStartPermissionPending get() = autoStartPermissionRequest != null
+    private var previousChoice = AutoStartChoice()
     val autoStartChoice get(): AutoStartChoice {
         val current = state
-        return AutoStartChoice(loaded = current.hydrated && current.interactionReady,
-            enabled = current.displayed.snapshot.autoStartAfterRestart, saving = current.persisting,
-            permissionPending = autoStartPermissionPending,
-            unavailable = AutoStartAfterRestart.policy.state.value.unavailable)
+        val loaded = current.hydrated && current.interactionReady
+        val enabled = current.displayed.snapshot.autoStartAfterRestart
+        val pending = autoStartPermissionPending
+        val unavailable = AutoStartAfterRestart.policy.state.value.unavailable
+        val previous = previousChoice
+        if (previous.loaded == loaded && previous.enabled == enabled && previous.saving == current.persisting &&
+            previous.permissionPending == pending && previous.unavailable == unavailable) return previous
+        return AutoStartChoice(loaded, enabled, current.persisting, pending, unavailable).also { previousChoice = it }
     }
     private var autoStartPermissionRequest: Any? = null
     var allFilesAllowed = hasAllFilesAccess()

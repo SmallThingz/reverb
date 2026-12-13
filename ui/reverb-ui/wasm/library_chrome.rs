@@ -30,11 +30,21 @@ pub extern "C" fn recording_menu(facts: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn settings_sections(facts: i32) -> i32 {
+    reverb_ui::settings::sections(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn settings_chrome(facts: i32) -> i32 {
     reverb_ui::settings_chrome(facts)
 }
 
 /// Synthetic presentation facts only. No permission requests or event dispatch.
+#[no_mangle]
+pub extern "C" fn onboarding_page(facts: i32) -> i32 {
+    reverb_ui::onboarding::page(facts)
+}
+
 #[no_mangle]
 pub extern "C" fn onboarding_chrome(facts: i32) -> i32 {
     reverb_ui::onboarding::chrome(facts)

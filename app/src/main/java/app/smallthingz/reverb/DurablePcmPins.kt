@@ -14,14 +14,12 @@ import java.lang.ref.WeakReference
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.UUID
 import java.util.zip.CRC32
 
 /** Reference publication/removal and raw-store mutations share this lock. */
 internal object DurablePcmPins {
     val mutationLock = Any()
     const val MAX_OBJECTS = 16_384
-    private val pinName = Regex("pcm-[0-9]{1,5}")
     private val sourcePaths = BoundedSourcePathSyntaxCache(MAX_OBJECTS, 4L * 1024 * 1024, ::validateSourcePath)
 
     data class ObjectProof(
@@ -66,7 +64,7 @@ internal object DurablePcmPins {
         beforeLinks: (Snapshot) -> Unit,
     ): Snapshot {
         val originals = sourceRecords(source)
-        requireJobId(directory.name)
+        SaveSegmentWire.requireOwner(directory.name)
         val directoryIdentities = HashMap<File, String>()
         fun directoryIdentity(file: File) = directoryIdentities.getOrPut(file) { resolveDirectoryIdentity(file) }
         val proofs = java.util.Collections.unmodifiableList(originals.mapIndexed { index, record ->
@@ -673,7 +671,7 @@ internal object DurablePcmPins {
                         tornBatches += known
                         ++batchEntries > DurableSaveJournal.MAX_JOBS
                     } else true
-                } else name.toUIntOrNull()?.toString() != name || resolveDirectoryIdentity(entry.toFile()).isBlank()
+                } else !SaveSegmentWire.validName(name, SaveSegmentWire.CHUNK) || resolveDirectoryIdentity(entry.toFile()).isBlank()
             }
         }
         if (!fileIdentityMatches(identity, resolveDirectoryIdentity(root)) ||
@@ -691,7 +689,7 @@ internal object DurablePcmPins {
     }.getOrNull()
 
     internal fun referenceFile(directory: File, proof: ObjectProof): File = synchronized(mutationLock) {
-        requireJobId(directory.name)
+        SaveSegmentWire.requireOwner(directory.name)
         val source = checkedSourcePath(proof.sourcePath)
         val batch = DurablePcmBatchReferences.file(referenceRoot(source), directory.name)
         if (storagePathState(batch) != StoragePathState.MISSING ||
@@ -727,11 +725,8 @@ internal object DurablePcmPins {
     internal fun checkedSourcePath(path: String): File = sourcePaths.resolve(path)
 
     private fun validateSourcePath(path: String): File {
-        val file = File(path)
-        if (!file.isAbsolute || file.normalize().path != path || path.length > 8192 || '\n' in path || '\r' in path ||
-            file.parentFile?.parentFile == null || file.parentFile.name != BUFFER_CHUNKS_FOLDER_NAME ||
-            file.name.toUIntOrNull()?.toString() != file.name) throw IOException("Invalid PCM source path")
-        return file
+        if (!SaveSegmentWire.validName(path, SaveSegmentWire.SOURCE)) throw IOException("Invalid PCM source path")
+        return File(path)
     }
     internal fun validateSourceAuthority(directory: File, proof: ObjectProof) {
         val source = checkedSourcePath(proof.sourcePath)
@@ -762,9 +757,6 @@ internal object DurablePcmPins {
     private fun descriptorMatches(identity: String, fd: FileDescriptor): Boolean =
         fileDescriptorIdentityMatches(identity, resolveFileDescriptorIdentity(fd))
 
-    private fun requireJobId(id: String) {
-        if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) throw IOException("Invalid PCM reference owner")
-    }
     private fun requireDirectory(directory: File) {
         if (resolveDirectoryIdentity(directory).isBlank()) throw IOException("PCM reference directory unavailable")
     }
@@ -780,7 +772,7 @@ internal object DurablePcmPins {
     }
 
     internal fun pinnedFilePath(directory: File, name: String): File {
-        if (!name.matches(pinName)) throw IOException("Invalid save pin name")
+        if (!SaveSegmentWire.validName(name, SaveSegmentWire.PIN)) throw IOException("Invalid save pin name")
         return File(directory, name)
     }
 }

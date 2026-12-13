@@ -1,14 +1,12 @@
 package app.smallthingz.reverb
 
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.util.UUID
 import java.util.zip.CRC32
 
 /** One small durable authority per save/store, independent of the number of PCM objects. */
@@ -17,7 +15,6 @@ internal object DurablePcmBatchReferences {
     private const val VERSION = 1
     private const val MAX_BYTES = 8 * 1024 * 1024
     private const val MAX_CACHED_OBJECTS = DurablePcmPins.MAX_OBJECTS * 2
-    private val pinName = Regex("pcm-[0-9]{1,5}")
     private data class Cached(val identity: String, val size: Long, val proofs: Map<String, DurablePcmPins.ObjectProof>)
     // Access is serialized by DurablePcmPins.mutationLock. Cache entries never grant deletion authority.
     private val cache = LinkedHashMap<String, Cached>(16, 0.75f, true)
@@ -29,38 +26,16 @@ internal object DurablePcmBatchReferences {
     }
 
     fun file(root: File, jobId: String): File {
-        requireJobId(jobId)
+        SaveSegmentWire.requireOwner(jobId)
         return File(root, "batch-$jobId")
     }
 
-    fun isBatchName(name: String): Boolean = name.startsWith("batch-") &&
-        runCatching { requireJobId(name.removePrefix("batch-")) }.isSuccess
-
-    /** Existing wire format, with CRC over the backing bytes and one final copy. */
-    private class BatchBuffer : ByteArrayOutputStream() {
-        override fun write(value: Int) {
-            if (size() >= MAX_BYTES - 8) throw IOException("PCM reference batch exceeds limit")
-            super.write(value)
-        }
-
-        override fun write(bytes: ByteArray, offset: Int, length: Int) {
-            if (length > MAX_BYTES - 8 - size()) throw IOException("PCM reference batch exceeds limit")
-            super.write(bytes, offset, length)
-        }
-
-        fun finishWithChecksum(): ByteArray {
-            val checksum = CRC32().apply { update(buf, 0, count) }.value
-            return ByteArray(count + 8).also { result ->
-                System.arraycopy(buf, 0, result, 0, count)
-                for (index in 0 until 8) result[count + index] = (checksum ushr ((7 - index) * 8)).toByte()
-            }
-        }
-    }
+    fun isBatchName(name: String): Boolean = SaveSegmentWire.validName(name, SaveSegmentWire.BATCH)
 
     fun encode(jobId: String, proofs: List<DurablePcmPins.ObjectProof>): ByteArray {
-        requireJobId(jobId)
+        SaveSegmentWire.requireOwner(jobId)
         if (proofs.isEmpty() || proofs.size > DurablePcmPins.MAX_OBJECTS) throw IOException("Invalid PCM reference count")
-        val bytes = BatchBuffer()
+        val bytes = DurableSaveManifestBuffer(MAX_BYTES, "PCM reference batch exceeds limit")
         DataOutputStream(bytes).use { output ->
             output.writeInt(MAGIC)
             output.writeInt(VERSION)
@@ -85,7 +60,7 @@ internal object DurablePcmBatchReferences {
     }
 
     internal fun decode(bytes: ByteArray, jobId: String): Map<String, DurablePcmPins.ObjectProof> {
-        requireJobId(jobId)
+        SaveSegmentWire.requireOwner(jobId)
         if (bytes.size !in 24..MAX_BYTES) throw IOException("Invalid PCM reference batch size")
         val payloadSize = bytes.size - 8
         val checksum = DataInputStream(ByteArrayInputStream(bytes, payloadSize, 8)).readLong()
@@ -150,14 +125,10 @@ internal object DurablePcmBatchReferences {
 
     private fun validate(proof: DurablePcmPins.ObjectProof) {
         DurablePcmPins.checkedSourcePath(proof.sourcePath)
-        if (!proof.name.matches(pinName) || !proof.identity.startsWith("stat:") ||
-            proof.identity.length > 512 || proof.sourceDirectoryIdentity.isBlank() ||
-            proof.storeDirectoryIdentity.isBlank() || proof.sourceDirectoryIdentity.length > 512 ||
-            proof.storeDirectoryIdentity.length > 512 || proof.payloadOffset < 0 || proof.payloadBytes <= 0 ||
-            proof.payloadOffset > Long.MAX_VALUE - proof.payloadBytes) throw IOException("Invalid PCM batch proof")
-    }
-
-    private fun requireJobId(id: String) {
-        if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) throw IOException("Invalid PCM reference owner")
+        // Use the platform Unicode whitespace definition; no extra JNI string copies.
+        fun String.nonblankLength() = if (isBlank()) 0 else length
+        if (!SaveSegmentWire.validProof(proof.name, proof.identity, proof.payloadOffset, proof.payloadBytes,
+                proof.sourceDirectoryIdentity.nonblankLength(), proof.storeDirectoryIdentity.nonblankLength()))
+            throw IOException("Invalid PCM batch proof")
     }
 }

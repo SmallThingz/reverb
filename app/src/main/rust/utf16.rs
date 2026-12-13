@@ -53,12 +53,21 @@ pub(crate) unsafe fn utf16<T>(
     string: Object,
     run: impl FnOnce(&[u16]) -> T,
 ) -> Option<T> {
+    utf16_bounded(env, string, usize::MAX, run)
+}
+
+pub(crate) unsafe fn utf16_bounded<T>(
+    env: Env,
+    string: Object,
+    max: usize,
+    run: impl FnOnce(&[u16]) -> T,
+) -> Option<T> {
     if string.is_null() {
         return None;
     }
     let j = &**env;
     let len = (j.get_string_length)(env, string);
-    if len < 0 || len as usize > isize::MAX as usize / 2 {
+    if len < 0 || len as usize > max || len as usize > isize::MAX as usize / 2 {
         return None;
     }
     if len == 0 {

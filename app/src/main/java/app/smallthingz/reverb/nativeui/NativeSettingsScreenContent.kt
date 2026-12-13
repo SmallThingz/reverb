@@ -59,6 +59,7 @@ internal class NativeSettingsScreenContent(
     private var publishing=false
     private var republish=false
     private var lastSections:SectionValues?=null
+    private var insets = NativeTopBarInsets(0, 0, 0)
     private var lastTopBar:TopBarValues?=null
     private val tileEditorPublication=SettingsTileEditorPublication()
     private var list:SettingsSectionListView?=null
@@ -164,7 +165,9 @@ internal class NativeSettingsScreenContent(
         if(rebind||last?.chrome!==chrome) lastTopBar=TopBarValues(activation,chrome,hint,environment)
         if(rebind||last?.chrome?.toolbarKey!=chrome.toolbarKey)
             topBar.bind(environment,chrome,{owner.navigationAction(activation)},{owner.done(activation)},hint)
-        val insets = NativeTopBarInsets(input.insets.left,input.insets.top,input.insets.right)
+        val next = input.insets
+        if (insets.left != next.left || insets.top != next.top || insets.right != next.right)
+            insets = NativeTopBarInsets(next.left, next.top, next.right)
         topBar.setRemainingWindowInsets(insets)
         bindSettingsSurface(environment, insets, input.insets.bottom, inputAllowed = editorsEnabled,
             pending = state.hydrationPending, loadingBackAllowed = loadingBack)
@@ -187,17 +190,18 @@ internal class NativeSettingsScreenContent(
             listGateNodes=listOf(inputGate(it) {inputAllowed})
             list=it;setSettingsList(it);lastSections=null;structureChanged()
         }
-        val sectionValues=SectionValues(state,owner.errors,owner.exportPathText,owner.canMove,
-            owner.settingsCommitBlocked,owner.batteryOptimizationRestricted,owner.resumeNotificationBlocked,owner.restartAccessMissing,
-            owner.allFilesAllowed,owner.audioReadAllowed,owner.autoStartChoice,environment,input.focusRetention)
-        val tileEditorChanged=tileEditorPublication.changed(owner.quickTileEditorState)
-        if(lastSections!=sectionValues) {
-            val environmentChanged = lastSections?.environment !== environment
-            lastSections=sectionValues
+        val controls = sections.controls()
+        val previous = lastSections
+        val tileEditorChanged = tileEditorPublication.changed(owner.quickTileEditorState)
+        if (previous == null || previous.state != state || previous.errors != owner.errors ||
+            previous.path != owner.exportPathText || previous.controls != controls ||
+            previous.allFilesAllowed != owner.allFilesAllowed || previous.audioReadAllowed != owner.audioReadAllowed ||
+            previous.environment != environment || previous.focus != input.focusRetention) {
+            lastSections = SectionValues(state, owner.errors, owner.exportPathText, controls, owner.allFilesAllowed,
+                owner.audioReadAllowed, environment, input.focusRetention)
             // Cached switches must receive the palette before they can animate it on attach.
-            if (environmentChanged) sections.bindDetachedRecordingSections()
-            currentList.bind(owner.batteryOptimizationRestricted || owner.resumeNotificationBlocked ||
-                owner.restartAccessMissing,environment)
+            if (previous?.environment !== environment) sections.bindDetachedRecordingSections()
+            currentList.bind(controls.showBackground, environment)
         } else {
             // Back can close the child without changing the parent draft or firing the tile owner.
             if(tileEditorChanged)currentList.bindSection(SettingsSectionKey.QUICK_TILES)
@@ -242,10 +246,8 @@ internal class NativeSettingsScreenContent(
         retire(owner::close)
         failure?.let {throw it}
     }
-    private data class SectionValues(val state:SettingsDraftPresentation,val errors:NativeSettingsRetentionErrors,
-        val path:String,val canMove:Boolean,val commitBlocked:Boolean,val batteryRestricted:Boolean,
-        val notificationBlocked:Boolean,val restartAccessMissing:Boolean,
-        val allFilesAllowed:Boolean,val audioReadAllowed:Boolean,val autoStartChoice:AutoStartChoice,
+    private class SectionValues(val state:SettingsDraftPresentation,val errors:NativeSettingsRetentionErrors,
+        val path:String,val controls:SectionChrome,val allFilesAllowed:Boolean,val audioReadAllowed:Boolean,
         val environment:ReverbViewEnvironment,
         val focus:ReverbService.BufferSlot?)
     private class TopBarValues(val activation:Any,val chrome:SettingsChrome,

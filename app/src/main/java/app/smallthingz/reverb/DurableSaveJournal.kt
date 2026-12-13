@@ -10,6 +10,17 @@ internal class InvalidDurableSaveManifest(message: String, cause: Throwable? = n
 
 internal object SaveSegmentWire {
     init { System.loadLibrary("reverb_file_move") }
+    const val OWNER = 0
+    const val BATCH = 1
+    const val PIN = 2
+    const val CHUNK = 3
+    const val SOURCE = 4
+    external fun validName(name: String, kind: Int): Boolean
+    external fun validProof(name: String, identity: String, offset: Long, bytes: Long,
+        directoryLength: Int, storeLength: Int): Boolean
+    fun requireOwner(id: String, message: String = "Invalid PCM reference owner") {
+        if (!validName(id, OWNER)) throw IOException(message)
+    }
     const val BYTES = 114
     const val FIELDS = 18
     external fun encodeTail(bytes: ByteArray, fields: LongArray): Boolean
@@ -43,19 +54,23 @@ internal data class DurableSaveRecord(
 }
 
 /** Bounded wire body with one final copy, including the existing big-endian CRC trailer. */
-internal class DurableSaveManifestBuffer : ByteArrayOutputStream() {
+internal class DurableSaveManifestBuffer(
+    maxBytes: Int = DurableSaveJournal.MAX_MANIFEST_BYTES,
+    private val message: String = "Save manifest too large",
+) : ByteArrayOutputStream() {
+    private val bodyLimit = maxBytes - 8
     override fun write(value: Int) {
-        if (size() >= DurableSaveJournal.MAX_MANIFEST_BYTES - 8) throw IOException("Save manifest too large")
+        if (size() >= bodyLimit) throw IOException(message)
         super.write(value)
     }
 
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
-        if (length > DurableSaveJournal.MAX_MANIFEST_BYTES - 8 - size()) throw IOException("Save manifest too large")
+        if (length > bodyLimit - size()) throw IOException(message)
         super.write(bytes, offset, length)
     }
 
     fun finishWithChecksum(): ByteArray {
-        if (count > DurableSaveJournal.MAX_MANIFEST_BYTES - 8) throw IOException("Save manifest too large")
+        if (count > bodyLimit) throw IOException(message)
         val checksum = CRC32().apply { update(buf, 0, count) }.value
         return ByteArray(count + 8).also { result ->
             System.arraycopy(buf, 0, result, 0, count)
@@ -80,7 +95,7 @@ internal class DurableSaveJournal(
     }
 
     fun directory(id: String): File {
-        if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) throw IOException("Invalid save identity")
+        SaveSegmentWire.requireOwner(id, "Invalid save identity")
         return File(root, id)
     }
 

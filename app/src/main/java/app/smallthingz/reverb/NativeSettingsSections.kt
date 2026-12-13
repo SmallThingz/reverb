@@ -20,6 +20,23 @@ import smallthingz.ui.reverb.settings.ReverbSettingsBackgroundWarningView
 import smallthingz.ui.reverb.settings.ReverbThemeSelector
 import kotlinx.coroutines.CoroutineScope
 
+/** High bits retain the individual warning inputs, even when they share a row. */
+@JvmInline
+internal value class SectionChrome(val word: Int) {
+    val editable get() = word and 1 != 0
+    val warnFlac get() = word and 2 != 0
+    val restartEnabled get() = word and 4 != 0
+    val restartChecked get() = word and 8 != 0
+    val restartDescription get() = when ((word ushr 4) and 3) {
+        1 -> R.string.auto_start_unavailable
+        2 -> R.string.auto_start_permission_pending
+        3 -> R.string.auto_start_permission_missing
+        else -> R.string.auto_start_summary
+    }
+    val showBackground get() = word and 64 != 0
+    val allowMove get() = word and 128 != 0
+}
+
 /** Direct released section bindings; the list owns each keyed section's actual lifetime. */
 internal class NativeSettingsSections(
     private val context: Context,
@@ -33,14 +50,36 @@ internal class NativeSettingsSections(
     private val deleteTargetChanged: (NativeQuickSettingsTilesOwner, QuickSettingsTileDeleteTarget?) -> Unit,
     private val structureChanged: () -> Unit,
 ) : SettingsSectionFactory {
-    private val recordings = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Recording, Boolean>())
+    private var chrome = SectionChrome(-1)
+    fun controls(): SectionChrome {
+        val state = owner.state
+        val choice = owner.autoStartChoice
+        val value = state.displayed.snapshot
+        val flags = (if (state.interactionReady) 1 else 0) or (if (state.persisting) 2 else 0) or
+            (if (choice.loaded) 4 else 0) or (if (choice.enabled) 8 else 0) or
+            (if (choice.permissionPending) 16 else 0) or (if (choice.unavailable) 32 else 0) or
+            (if (owner.restartAccessMissing) 64 else 0) or (if (value.format == ExportFormat.FLAC) 128 else 0) or
+            (if (value.sampleFormat == PcmSampleFormat.PCM_16) 256 else 0) or
+            (if (owner.batteryOptimizationRestricted) 512 else 0) or (if (owner.resumeNotificationBlocked) 1024 else 0) or
+            (if (owner.canMove) 2048 else 0) or (if (owner.settingsCommitBlocked) 4096 else 0)
+        if (flags != chrome.word ushr 8) {
+            chrome = SectionChrome((flags shl 8) or LibraryRouter.route(0x53540001, flags))
+        }
+        return chrome
+    }
+
+    private val recordings = ArrayList<Recording>(1)
     fun dismissAudioChoices() = recordings.forEach { it.dismissAudioChoice() }
 
     fun bindDetachedRecordingSections() {
         recordings.forEach { if (!it.view.isAttachedToWindow) it.bind() }
     }
 
-    fun refreshCalibration() { recordings.filter { it.view.isAttachedToWindow }.forEach { it.refreshCalibration() } }
+    fun refreshCalibration() {
+        // No list allocation in the common case. During replacement take a snapshot as before.
+        if (recordings.size <= 1) recordings.firstOrNull()?.takeIf { it.view.isAttachedToWindow }?.refreshCalibration()
+        else recordings.filter { it.view.isAttachedToWindow }.forEach { it.refreshCalibration() }
+    }
     fun pointerNodes(view: View): List<NativeViewPhasePointerNode> {
         for (recording in recordings) {
             val nodes = recording.pointerNodes(view)
@@ -153,6 +192,10 @@ internal class NativeSettingsSections(
         private var histogramRaw: String? = null
         private var silence = decodeSilenceGate(owner.snapshot.silenceGate)
         private var histogram: SilenceCalibrationHistogram? = null
+        private var silenceDraft: SettingsDraftPresentation? = null
+        private var silenceLocales: LocaleList? = null
+        private var silenceFrame: SettingsSilenceState? = null
+        private var silenceCallbacks: SettingsSilenceActions? = null
         private val choices = ReverbAudioChoices(
             context,
             environment().theme, audioState(),
@@ -230,9 +273,8 @@ internal class NativeSettingsSections(
             )
         }
         private fun recordingPresentation(): ReverbRecordingPresentation {
-            val value = owner.snapshot
             return ReverbRecordingPresentation(context.getString(R.string.recording_settings_title),
-                if (value.format == ExportFormat.FLAC && value.sampleFormat != PcmSampleFormat.PCM_16)
+                if (controls().warnFlac)
                     context.getString(R.string.flac_pcm_required) else null)
         }
         private fun compressionState(): SettingsOutputCompressionState {
@@ -240,11 +282,22 @@ internal class NativeSettingsSections(
             val value = state.displayed.snapshot
             return SettingsOutputCompressionState(
                 value.format == ExportFormat.FLAC, value.flacCompression,
-                state.interactionReady && !state.persisting,
+                controls().editable,
             )
         }
         private fun silenceState(): SettingsSilenceState {
             val state = owner.state
+            val locales = context.resources.configuration.locales
+            val previous = silenceFrame
+            val calibration = owner.calibration
+            if (state === silenceDraft && locales == silenceLocales && previous != null) {
+                if (previous.calibrating == calibration.running && previous.holdingCalibration == calibration.holding &&
+                    previous.calibrationProgress == calibration.progress && previous.calibrationError == calibration.error)
+                    return previous
+                return previous.copy(calibrating = calibration.running, holdingCalibration = calibration.holding,
+                    calibrationProgress = calibration.progress, calibrationError = calibration.error)
+                    .also { silenceFrame = it }
+            }
             val value = state.displayed.snapshot
             if (silenceRaw != value.silenceGate) { silenceRaw = value.silenceGate; silence = decodeSilenceGate(value.silenceGate) }
             if (histogramRaw != value.silenceHistogram) {
@@ -252,22 +305,29 @@ internal class NativeSettingsSections(
                 histogram = decodeSilenceCalibrationHistogram(value.silenceHistogram)
             }
             val input = value.silenceCalibrationInput()
+            val measured = histogram?.takeIf { it.input == input }
             return SettingsSilenceState(
                 config = silence,
-                enabled = state.interactionReady && !state.persisting,
+                enabled = controls().editable,
                 maximumHz = minOf(SILENCE_MAX_HZ,
-                    (histogram?.takeIf { it.peaksFor(input) != null }?.measuredSampleRate ?: value.sampleRate) / 2),
-                sampledPeaks = histogram?.peaksFor(input),
+                    (measured?.measuredSampleRate ?: value.sampleRate) / 2),
+                sampledPeaks = measured?.peaks,
                 calibrationAllowed = state.baseline.silenceCalibrationInput() == input,
                 calibrating = owner.calibration.running,
                 holdingCalibration = owner.calibration.holding,
                 calibrationProgress = owner.calibration.progress,
                 calibrationError = owner.calibration.error,
                 calibrationUnavailableReason = context.getString(R.string.silence_apply_input_first),
-            )
+            ).also {
+                silenceDraft = state
+                silenceLocales = locales
+                silenceFrame = it
+                silenceCallbacks = null
+            }
         }
         private fun silenceActions(): SettingsSilenceActions {
-            val state = owner.state
+            silenceCallbacks?.let { return it }
+            val state = checkNotNull(silenceDraft)
             val token = state.activation
             val revision = state.editRevision
             val rendered = silence
@@ -278,7 +338,7 @@ internal class NativeSettingsSections(
                 override fun completeTap() = owner.calibration.completeTap()
                 override fun finishHeld() = owner.calibration.finishHeld()
                 override fun cancel() = owner.calibration.cancel()
-            }
+            }.also { silenceCallbacks = it }
         }
         private fun notificationState(): SettingsNotificationSaveState {
             val state = owner.state
@@ -288,7 +348,7 @@ internal class NativeSettingsSections(
                 exportDurationLimitExactSeconds(requireNotNull(value.format), ExportCodec.PCM_16,
                     value.sampleRate, requireNotNull(value.channelMode).channelCount, value.sampleFormat)
                     .toInt().coerceIn(1, 86_400),
-                state.interactionReady && !state.persisting, state.editRevision,
+                controls().editable, state.editRevision,
             )
         }
         override fun close() {
@@ -304,7 +364,7 @@ internal class NativeSettingsSections(
         fun inputs(): NativeQuickTilesInputs {
             val state = owner.state
             return NativeQuickTilesInputs(state.active,
-                state.interactionReady && !state.persisting,
+                controls().editable,
                 owner.tileCapacityDraftReady(), state.editRevision)
         }
         val controller = NativeQuickSettingsTilesOwner(context, lifecycle, animationScope, owner.quickTileEditorState,
@@ -323,7 +383,7 @@ internal class NativeSettingsSections(
         var activation = initial.activation
         fun state(current: SettingsDraftPresentation) = SettingsStorageState(
             owner.exportPathText, current.displayed.snapshot.exportDirectoryUri != null,
-            owner.canMove && !owner.settingsCommitBlocked, current.persisting,
+            controls().allowMove, current.persisting,
             supportsAllFilesAccess(), owner.allFilesAllowed,
             recordingAudioReadPermission() != null && !owner.allFilesAllowed, owner.audioReadAllowed)
         val body = SettingsStorageSection(context, state(initial), environment(), inputRoot,
@@ -343,15 +403,8 @@ internal class NativeSettingsSections(
     }
 
     private fun autoStartState(): ToggleState {
-        val choice = owner.autoStartChoice
-        val description = when {
-            choice.unavailable -> R.string.auto_start_unavailable
-            choice.permissionPending -> R.string.auto_start_permission_pending
-            choice.enabled && owner.restartAccessMissing -> R.string.auto_start_permission_missing
-            else -> R.string.auto_start_summary
-        }
-        return ToggleState(context.getString(R.string.auto_start_title), choice.permissionPending || choice.enabled,
-            choice.loaded && !choice.saving, context.getString(description))
+        val chrome = controls()
+        return ToggleState(context.getString(R.string.auto_start_title), chrome.restartChecked,
+            chrome.restartEnabled, context.getString(chrome.restartDescription))
     }
-
 }

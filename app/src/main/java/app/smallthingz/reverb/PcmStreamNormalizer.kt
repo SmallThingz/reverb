@@ -122,7 +122,12 @@ internal object PcmStreamNormalizer {
         val cursor = VerifiedFrames(readSegments, segmentScratch)
         val kernel = if (radius == 0) null else pcmKernelTable
         val framesPerBatch = maximumOutputBatchBytes / outputFrameBytes
-        val output = ByteArray(framesPerBatch * outputFrameBytes)
+        // Rust writes a private refill straight into its final backing array.
+        // Streaming consumers instead borrow at most one batch across all runs.
+        val window = consumer as? PcmOutputWindow
+        val remainingFrames = targetFrameCount - firstTargetFrame
+        val output = window?.reserve(Math.multiplyExact(Math.toIntExact(remainingFrames), outputFrameBytes))
+            ?: segmentScratch.outputFor(minOf(framesPerBatch.toLong(), remainingFrames).toInt() * outputFrameBytes)
         val gridStart = outputGrid?.firstSourcePosition ?: Double.NaN
         require(outputGrid == null || gridStart.isFinite())
         fun center(frame: Long): Long = floor(before + if (outputGrid == null) {
@@ -134,6 +139,7 @@ internal object PcmStreamNormalizer {
         var end = 0L
         while (targetIndex < targetFrameCount) {
             val batch = minOf(framesPerBatch.toLong(), targetFrameCount - targetIndex).toInt()
+            val base = window?.position ?: 0
             var offset = 0
             while (offset < batch) {
                 checkPcmConversionNotInterrupted()
@@ -153,7 +159,7 @@ internal object PcmStreamNormalizer {
                 cursor.read(scratch, (size - kept) * frameBytes)
                 start = low
                 end = high
-                val written = PcmTile.convert(scratch, kept, size, kernel, output, offset * outputFrameBytes,
+                val written = PcmTile.convert(scratch, kept, size, kernel, output, base + offset * outputFrameBytes,
                     format.bytesPerSample, channels, targetSampleFormat.bytesPerSample, targetChannelCount,
                     low, targetIndex, sourceFrames, targetFrameCount, before.toInt(), step, gridStart, radius, count)
                 if (written != count * outputFrameBytes) throw IOException("Invalid normalized PCM tile")
@@ -162,7 +168,7 @@ internal object PcmStreamNormalizer {
             }
             checkPcmConversionNotInterrupted()
             val bytes = batch * outputFrameBytes
-            if (consumer.consume(output, 0, bytes) != bytes) throw IOException("PCM consumer rejected normalized output")
+            if (consumer.consume(output, base, bytes) != bytes) throw IOException("PCM consumer rejected normalized output")
         }
         return (targetFrameCount - firstTargetFrame) * outputFrameBytes
     }

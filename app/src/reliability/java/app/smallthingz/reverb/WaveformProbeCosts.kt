@@ -137,3 +137,57 @@ internal fun verifyTimelineProbeCosts(context: android.content.Context, report: 
     }
     report.appendLine("PASS timeline_probe_costs rows=4 reopened_pcm_bytes=288000")
 }
+
+/** Sealed synthetic PCM only. No AudioTrack, microphone or shared media. */
+internal fun verifyPcmRefillCosts(context: android.content.Context, report: StringBuilder) {
+    check(context.packageName == "app.smallthingz.reverb.reliability")
+    check(Looper.myLooper() != Looper.getMainLooper())
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "pcm-refills-").toFile()
+    val format = PcmSampleFormat.PCM_16
+    val pcm = ByteArray(96_000) { ((it * 37) xor (it ushr 7)).toByte() }
+    try {
+        PersistentAudioChunkStore(root).use { store ->
+            store.configure(RetentionMode.SIZE, 2_000_000L, 96_000, 2, format)
+            check(store.append(pcm, 0, pcm.size) == pcm.size)
+            store.sealActiveChunk()
+        }
+        PersistentAudioChunkStore(root).use { store ->
+            val lease = checkNotNull(store.acquireRange(0.0, .250))
+            ReverbService.TimelineSnapshot(lease).use { snapshot ->
+                var cursor = 0
+                lease.readNormalized(96_000, 2, format) { data, offset, length ->
+                    repeat(length) { check(pcm[cursor++] == data[offset + it]) }
+                    length
+                }
+                check(cursor == pcm.size)
+                for (rate in intArrayOf(96_000, 48_000)) for (ms in intArrayOf(40, 120)) {
+                    val end = ms / 1000.0
+                    // Independent streaming consumer with the same exact 1:1 or 2:1 phase.
+                    val expected = ByteArray(rate * ms / 1000 * 4)
+                    var at = 0
+                    checkNotNull(store.acquireRange(0.0, end)).use { range ->
+                        range.readNormalized(rate, 2, format, Long.MAX_VALUE, allowOutsideRangeContext = false) {
+                            bytes, offset, length ->
+                            bytes.copyInto(expected, at, offset, offset + length)
+                            at += length
+                            length
+                        }
+                    }
+                    check(at == expected.size)
+                    for (unity in booleanArrayOf(true, false)) {
+                        val path = if (unity) "unity" else "shuttle"
+                        fun read() = if (unity) readTimelineUnityPcm16(snapshot, 0.0, end, 0.0, end, rate, 2, {})
+                            else readTimelineShuttlePcm16(snapshot, 0.0, end, rate, 2, {})
+                        check(expected.contentEquals(read()))
+                        probeCpu(report, "${path}_${rate}_$ms", 4, "pcm_refill_costs") {
+                            check(expected.contentEquals(read()))
+                        }
+                    }
+                }
+            }
+        }
+        report.appendLine("PASS pcm_refill_costs rows=8 reopened_pcm_bytes=96000")
+    } finally {
+        check(root.deleteRecursively())
+    }
+}

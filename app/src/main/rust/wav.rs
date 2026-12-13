@@ -50,6 +50,36 @@ pub(crate) fn reverb_wav_header(
     size as i32
 }
 
+// Interrupted provider writes: preflight before opening a descriptor, then
+// prove every header byte against the same writer. A short physical write
+// is retryable (0); an unprovable prefix (-1) must preserve the old object.
+// -2 retains the writer's invalid-configuration/RIFF-overflow failure.
+pub(crate) fn interrupted_prefix(
+    rate: i32, channels: i32, format: i32, observed: i64, header: Option<&[u8]>,
+) -> i64 {
+    let mut expected = [0; 58];
+    let size = reverb_wav_header(rate, channels, format, 0, &mut expected);
+    if size == 0 { return -2; }
+    let frame = i64::from(u16::from_le_bytes([expected[32], expected[33]]));
+    let body = observed.wrapping_sub(i64::from(size));
+    if body <= 0 || body % frame != 0 { return 0; }
+    if body > i64::from(u32::MAX) { return -1; }
+    let Some(header) = header else { return i64::from(size) };
+    let n = size as usize;
+    if header.len() != n { return -1; }
+    let declared = i64::from(u32::from_le_bytes([
+        header[n - 4], header[n - 3], header[n - 2], header[n - 1],
+    ]));
+    // Open writers still have a zero data length. Closed writers carry a
+    // final length excluding the RIFF pad; that pad participates in SHA-256.
+    if declared != 0 {
+        if declared % frame != 0 || body != declared + (declared & 1) { return -1; }
+        if reverb_wav_header(rate, channels, format, declared, &mut expected) == 0 { return -2; }
+    }
+    if header != &expected[..n] { return -1; }
+    if declared == 0 { body } else { declared }
+}
+
 // One scanner for random access and digesting provider streams. Seekable
 // scans touch only headers; stream scans consume every byte and prove EOF.
 const READ: i32 = 0;

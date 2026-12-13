@@ -157,6 +157,7 @@ internal object CapturePolicy {
     enum class SaveDelivery { QUEUED, DIRECT, CLAIM }
     external fun saveDelivery(before: Boolean, destroying: Boolean, timeout: Boolean,
         generation: Long, current: Long, receipt: Boolean): Int
+    external fun savePercent(value: Float): Int
     external fun saveProgressDue(forced: Boolean, now: Long, previous: Long): Boolean
     external fun orderSaves(scratch: LongArray, count: Int): Boolean
     enum class SaveStep {
@@ -236,4 +237,12 @@ internal object SavePolicy {
     }
     fun cancellation(closed: Boolean, timeout: Boolean): Int =
         table[296 + (if (closed) 1 else 0) + (if (timeout) 2 else 0)].toInt()
+
+    const val HANDOFF = 1
+    const val RETRYABLE = 2
+    const val ALERT = 4
+    fun presentation(phase: Int, retired: Boolean, startup: Boolean): Int =
+        table[300 + phase + (if (retired) 4 else 0) + (if (startup) 8 else 0)].toInt()
+    fun refresh(loaded: Boolean, failure: Boolean, explicit: Boolean): Int =
+        table[316 + (if (loaded) 1 else 0) + (if (failure) 2 else 0) + (if (explicit) 4 else 0)].toInt()
 }

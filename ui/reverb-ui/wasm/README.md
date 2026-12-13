@@ -38,6 +38,13 @@ slot are a label/glyph/action token: 1 rename, 2 info, 3 share, 4 trim,
 5 delete, 6 multi-select. The other two bits are enabled and destructive.
 Use synthetic demo rows only. Neither function can invoke recording actions.
 
+`settings_sections(facts)` uses bits 0–12: interaction ready, saving, auto-start
+loaded/enabled/pending/unavailable, restart access missing, FLAC, 16-bit PCM,
+battery restricted, notifications blocked, movable files, commit blocked.
+Output bits 0–3 enable editors, warn about FLAC, enable and check auto-start.
+Bits 4–5 select summary, unavailable, pending or missing access. Bits 6–7
+show background warnings and enable Move. No platform actions run.
+
 `settings_chrome(facts)` accepts synthetic dirty, saving, calibrating, tile open,
 pending duration, pending permission, editors enabled, loading toolbar Back,
 active, hydration blocked (bits 0–9). Result bits 0–3: Undo instead of Back,
@@ -52,6 +59,13 @@ ready, Back motion, scrolling. The result gives the page and footer page in
 bits 0–1 and 2–3, Continue highlight and Back enabled in bits 4 and 5, and
 the interactive page + 1 in bits 6–7 (0 means no page). No permission events,
 Android callbacks, microphone or device access are exposed.
+
+`onboarding_page(facts)` uses bits 0–1 for the page and 2–11 for reset,
+controls enabled, interactive, compression available, compression selected,
+silence editor enabled, appearance changed, compression changed, silence
+changed and progress-only. Output bits 0–7: bind appearance, compression,
+silence, refresh audio accessibility, cancel input, enable compression,
+enable silence and accept input on the settled page.
 
 `tile_section(count, limit, facts)` and `tile_editor(seconds, maximum, facts)`
 share bits 0–3: interaction ready, resumed, idle, duration editing allowed.

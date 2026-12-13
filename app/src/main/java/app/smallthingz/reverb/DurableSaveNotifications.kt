@@ -39,14 +39,16 @@ internal object DurableSaveNotifications {
             val manager = app.getSystemService(NotificationManager::class.java) ?: return@launch
             val rendered = mutableMapOf<String, RenderedSaveNotification>()
             val retirements = SaveNotificationRetirements()
+            val desired = LinkedHashMap<String, PendingSave>()
+            val explicitlyFinished = LinkedHashSet<String>()
             combine(DurableSaveJobs.state, DurableSaveJobs.readiness) { jobs, readiness -> jobs to readiness }
                 .collect { (jobs, readiness) ->
                     try {
                         ReverbNotificationChannels.ensure(app, ReverbNotificationChannel.SAVE_RESULTS)
-                        val desired = jobs.filter(::durableSaveNeedsProgressNotification)
-                            .associateBy(PendingSave::id)
-                        val explicitlyFinished = jobs.filterNot(::durableSaveNeedsProgressNotification)
-                            .map(PendingSave::id).toSet()
+                        for (job in jobs) {
+                            if (durableSaveNeedsProgressNotification(job)) desired[job.id] = job
+                            else explicitlyFinished.add(job.id)
+                        }
                         retirements.cancelMissing(explicitlyFinished, desired.keys, rendered.keys) { id ->
                             manager.cancel(durableSaveNotificationTag(id), DURABLE_SAVE_NOTIFICATION_ID)
                         }
@@ -79,6 +81,10 @@ internal object DurableSaveNotifications {
                         if (error is CancellationException) throw error
                         // Progress delivery is optional; the durable job and terminal feedback retain ownership.
                         Log.w("DurableSaveNotifications", "Unable to update save progress notification", error)
+                    } finally {
+                        // Keep only the capacity across ticks, even after permission denial or failure.
+                        desired.clear()
+                        explicitlyFinished.clear()
                     }
                 }
         }
@@ -91,7 +97,7 @@ internal object DurableSaveNotifications {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
 
     private fun buildNotification(context: Context, job: PendingSave, view: RenderedSaveNotification): Notification {
-        val failed = job.phase == SavePhase.FAILED
+        val failed = job.presentation and SavePolicy.ALERT != 0
         val intent = Intent(context, MainActivity::class.java).apply {
             action = "${context.packageName}.SAVE_JOB.${job.id}"
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -155,8 +161,8 @@ internal class SaveNotificationRetirements {
 internal data class RenderedSaveNotification(val name: String, val phase: SavePhase, val percent: Int?, val error: String?)
 
 internal fun durableSaveNeedsProgressNotification(job: PendingSave): Boolean =
-    !job.terminallyRetired || job.phase == SavePhase.FAILED
+    !job.catalogHandoff
 
 internal fun renderedSaveNotification(job: PendingSave): RenderedSaveNotification = RenderedSaveNotification(
-    job.displayName, job.phase, job.progress?.takeIf { it.isFinite() }?.coerceIn(0f, .99f)?.let { (it * 100).toInt() }, job.error,
+    job.displayName, job.phase, job.progress?.let(CapturePolicy::savePercent)?.takeIf { it >= 0 }, job.error,
 )

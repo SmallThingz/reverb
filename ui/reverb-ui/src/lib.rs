@@ -395,6 +395,35 @@ pub mod duration {
 /// Retained Settings screen. Android keeps the actual draft, owner identities
 /// and durable transaction. Actions project gates once, never on frame reads.
 pub mod settings {
+    /// Recording, storage and warning rows share a discrete projection.
+    /// The owner still checks all real input and permission requests.
+    pub fn sections(facts: i32) -> i32 {
+        let has = |flag| facts & flag != 0;
+        let editable = has(1) && !has(2);
+        let enabled = has(8);
+        let pending = has(16);
+        let missing = has(64);
+        let description = if has(32) { 1 } else if pending { 2 }
+            else if enabled && missing { 3 } else { 0 };
+        i32::from(editable)
+            | (i32::from(has(128) && !has(256)) << 1)
+            | (i32::from(has(4) && !has(2)) << 2)
+            | (i32::from(pending || enabled) << 3)
+            | (description << 4)
+            | (i32::from(missing || has(512 | 1024)) << 6)
+            | (i32::from(has(2048) && !has(4096)) << 7)
+    }
+
+    #[test]
+    fn restart_explanation_priority_and_saving_do_not_hide_background_warning() {
+        let warning = 1 | 4 | 8 | 64;
+        assert_eq!(sections(warning), 1 | 4 | 8 | 48 | 64);
+        assert_eq!(sections(warning | 16 | 2), 8 | 32 | 64);
+        assert_eq!(sections(warning | 16 | 32 | 2), 8 | 16 | 64);
+        assert_eq!(sections(128 | 512 | 2048), 2 | 64 | 128);
+        assert_eq!(sections(128 | 256 | 2048 | 4096), 0);
+    }
+
     const ACTIVE: i32 = 1;
     const HYDRATED: i32 = 2;
     const READY: i32 = 4;

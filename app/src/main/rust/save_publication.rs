@@ -198,3 +198,12 @@ pub extern "system" fn save_progress(
         _ => -1.,
     }
 }
+
+// Until the journal is retired, no foreground row may imply 100% completion.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_savePercent"]
+pub extern "system" fn percent(_: Env, _: Object, value: f32) -> i32 {
+    if !value.is_finite() {
+        return -1;
+    }
+    (value.clamp(0., 0.99) * 100.) as i32
+}

@@ -110,6 +110,7 @@ mod utf16;
 mod quick_tiles;
 mod capture_writer_jni;
 mod save_manifest;
+mod pcm_reference;
 mod incident_marker;
 mod incident_history;
 mod cleanup_replay;

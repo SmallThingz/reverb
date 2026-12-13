@@ -145,6 +145,32 @@ pub fn chrome(facts: i32) -> i32 {
     page | (footer << 2) | ((highlight as i32) << 4) | ((back as i32) << 5) | (visible << 6)
 }
 
+/// Per-page presentation delta. A preview keeps the checked values and colors,
+/// but cannot receive input. Progress updates retain the text/geometry leases:
+/// Android's progress view updates the live state description itself.
+pub fn page(facts: i32) -> i32 {
+    let audio = facts & 3 == 2;
+    let reset = facts & 4 != 0;
+    let enabled = facts & 8 != 0;
+    let interactive = facts & 16 != 0;
+    let codec_available_or_selected = facts & (32 | 64) != 0;
+    let silence_available = facts & 128 != 0;
+    let appearance = reset || facts & 256 != 0;
+    let codec = audio && (reset || facts & 512 != 0);
+    let silence = audio && (reset || facts & 1024 != 0);
+    let progress_only = facts & 2048 != 0;
+    let refresh = audio && (appearance || codec || (silence && !progress_only));
+    let cancel = !interactive && (appearance || codec || silence);
+    (appearance as i32)
+        | ((codec as i32) << 1)
+        | ((silence as i32) << 2)
+        | ((refresh as i32) << 3)
+        | ((cancel as i32) << 4)
+        | (((enabled && codec_available_or_selected) as i32) << 5)
+        | (((enabled && silence_available) as i32) << 6)
+        | (((enabled && interactive) as i32) << 7)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +205,30 @@ mod tests {
         let review = advance(REVIEW_FILES, claimed);
         assert_eq!(advance(RETURN, review), review & !ACCEPTED);
         assert_eq!(advance(RETURN, advance(LEAVE, review)), 1 << ALL_FILES);
+    }
+
+    #[test]
+    fn preview_and_finish_keep_distinct_audio_controls() {
+        let preview = 2 | 4 | 8 | 64 | 128;
+        assert_eq!(page(preview), 127);
+        assert_eq!(page(preview & !8), 31);
+        assert_eq!(page(preview | 16), 239);
+        // A selected codec can be switched off even when no longer available.
+        assert_eq!(page(preview & !64) & 32, 0);
+        assert_ne!(page(preview) & 32, 0);
+    }
+
+    #[test]
+    fn only_progress_reuses_audio_accessibility_leases() {
+        let tick = 2 | 8 | 16 | 1024 | 2048;
+        assert_eq!(page(tick) & 31, 4);
+        assert_eq!(page(tick & !2048) & 31, 12);
+        assert_eq!(page(tick | 256) & 31, 13);
+        assert_eq!(page(tick | 512) & 31, 14);
+        assert_eq!(page(tick | 4) & 31, 15);
+        for other in [0, 1] {
+            assert_eq!(page(tick - 2 + other) & 31, 0);
+        }
     }
 
     #[test]

@@ -13,7 +13,16 @@ import java.security.MessageDigest
 private object WavHeader {
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun prefix(rate: Int, channels: Int, format: Int, observed: Long, header: ByteArray?): Long
     external fun encode(rate: Int, channels: Int, format: Int, bytes: Long): ByteArray?
+}
+
+/** Without a header returns the required read size; with one returns the PCM prefix length.
+ * Zero is a short write; negative means the bytes cannot be attributed to this writer. */
+internal fun interruptedWavPrefix(
+    rate: Int, channels: Int, format: PcmSampleFormat, observed: Long, header: ByteArray? = null,
+): Long = WavHeader.prefix(rate, channels, format.storageCode.toInt(), observed, header).also {
+    require(it != -2L) { "Required value was null." } // Same invalid header failure as buildWavHeaderBytes.
 }
 
 internal fun buildWavHeaderBytes(

@@ -22,10 +22,13 @@ internal data class PendingSave(
     val startupDiscovered: Boolean = false,
 )
 
-internal fun PendingSave.matchesPublishedRecording(recordings: Map<String, String>): Boolean {
-    if (!terminallyRetired || phase == SavePhase.FAILED) return false
-    return matchesPublishedIdentity(recordings)
-}
+internal val PendingSave.presentation: Int
+    get() = SavePolicy.presentation(phase.ordinal, terminallyRetired, startupDiscovered)
+
+internal val PendingSave.catalogHandoff: Boolean get() = presentation and SavePolicy.HANDOFF != 0
+
+internal fun PendingSave.matchesPublishedRecording(recordings: Map<String, String>): Boolean =
+    catalogHandoff && matchesPublishedIdentity(recordings)
 
 internal fun PendingSave.matchesPublishedIdentity(recordings: Map<String, String>): Boolean {
     val id = publishedRecordingId ?: return false
@@ -38,26 +41,33 @@ internal fun retryDurableSavesForLibraryRefresh(
     readiness: DurableSaveJobs.Readiness,
     pending: List<PendingSave>,
     userInitiated: Boolean,
-): Boolean = !readiness.loaded || readiness.recoveryFailure != null ||
-    (userInitiated && pending.any {
-        it.phase == SavePhase.FAILED || (it.phase == SavePhase.QUEUED && it.startupDiscovered)
-    })
+): Boolean = when (SavePolicy.refresh(readiness.loaded, readiness.recoveryFailure != null, userInitiated)) {
+    1 -> true
+    2 -> pending.any { it.presentation and SavePolicy.RETRYABLE != 0 }
+    else -> false
+}
 
 internal fun durableSaveCompletionNeedsCatalogRefresh(
     previous: List<PendingSave>,
     current: List<PendingSave>,
     visibleRecordings: Map<String, String>,
 ): Boolean {
-    val newlyPublished = current.any { job ->
-        job.terminallyRetired && job.phase != SavePhase.FAILED && !job.publishedRecordingId.isNullOrBlank() &&
-            !job.publishedRecordingIdentity.isNullOrBlank() && !job.matchesPublishedRecording(visibleRecordings) &&
-            previous.none { old -> old.id == job.id && old.terminallyRetired && old.phase != SavePhase.FAILED &&
+    // Stable progress ticks reuse all unchanged rows. Test aligned IDs first
+    // so a tick needs no temporary maps or quadratic membership scan.
+    for (i in current.indices) {
+        val job = current[i]
+        if (previous.getOrNull(i) === job || !job.catalogHandoff || job.publishedRecordingId.isNullOrBlank() ||
+            job.publishedRecordingIdentity.isNullOrBlank() || job.matchesPublishedIdentity(visibleRecordings)) continue
+        if (previous.none { old -> old.id == job.id && old.catalogHandoff &&
                 old.publishedRecordingId == job.publishedRecordingId &&
-                old.publishedRecordingIdentity == job.publishedRecordingIdentity }
+                old.publishedRecordingIdentity == job.publishedRecordingIdentity }) return true
     }
-    return newlyPublished || previous.any { old ->
-        current.none { it.id == old.id } && !old.matchesPublishedRecording(visibleRecordings)
+    for (i in previous.indices) {
+        val old = previous[i]
+        if (current.getOrNull(i)?.id != old.id && current.none { it.id == old.id } &&
+            !old.matchesPublishedRecording(visibleRecordings)) return true
     }
+    return false
 }
 
 /** Process-local publication ownership; never grants disk or recording authority. */

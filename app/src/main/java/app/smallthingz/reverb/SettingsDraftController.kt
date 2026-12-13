@@ -56,12 +56,24 @@ internal class SettingsDraftController(
 
     val snapshot: SettingsSnapshot get() = displayed.snapshot
 
+    // Reads can be reentrant between a state transition and publish(). Compare
+    // every source field here rather than invalidating only when we notify.
+    private var presentation: SettingsDraftPresentation? = null
     val state: SettingsDraftPresentation
-        get() = SettingsDraftPresentation(
-            activation, active, hydrated, interactionReady, persistence != null,
-            baseline, displayed, unsaved, editRevision, outputRevision,
-            calibrationResetRevision, silenceRaw,
-        )
+        get() {
+            val previous = presentation
+            val saving = persistence != null
+            if (previous != null && previous.activation === activation && previous.active == active &&
+                previous.hydrated == hydrated && previous.interactionReady == interactionReady &&
+                previous.persisting == saving && previous.baseline === baseline && previous.displayed === displayed &&
+                previous.hasUnsavedChanges == unsaved && previous.editRevision == editRevision &&
+                previous.outputSelectionRevision == outputRevision && previous.calibrationResetRevision == calibrationResetRevision &&
+                previous.originalSilenceRaw === silenceRaw) return previous
+            return SettingsDraftPresentation(
+                activation, active, hydrated, interactionReady, saving, baseline, displayed, unsaved,
+                editRevision, outputRevision, calibrationResetRevision, silenceRaw,
+            ).also { presentation = it }
+        }
 
     val needsHydration: Boolean
         get() = has(32)
@@ -248,6 +260,7 @@ internal class SettingsDraftController(
     fun dispose() {
         if (!alive) return
         send(Event.DISPOSE)
+        presentation = null
         activation = Any()
     }
 

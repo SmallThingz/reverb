@@ -652,8 +652,8 @@ pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
 // generation counters and FutureTasks; lookup never calls JNI in a copy loop.
 // The low two bits retain the exact refusal reason. Timeout recovery is a
 // separate effect: after clearing it, Android re-samples before admission.
-const fn save_states() -> [u8; 300] {
-    let mut table = [0; 300];
+const fn save_states() -> [u8; 324] {
+    let mut table = [0; 324];
     let mut i = 0;
     while i < 256 {
         let closed = i & 1 != 0;
@@ -704,11 +704,31 @@ const fn save_states() -> [u8; 300] {
     table[296] = 3;
     table[298] = 4;
     table[299] = 4;
+
+    // The presentation gate can hide a retired row only after an exact
+    // catalog observation. Failed cleanup always keeps a visible owner.
+    i = 0;
+    while i < 16 {
+        let phase = i & 3; // queued, saving, recovering, failed
+        let retired = i & 4 != 0;
+        let discovered = i & 8 != 0;
+        let handoff = retired && phase != 3;
+        let retry = phase == 3 || (phase == 0 && discovered);
+        table[300 + i] = handoff as u8 | ((retry as u8) << 1) | (((phase == 3) as u8) << 2);
+        i += 1;
+    }
+    // A failed or incomplete scan needs a new recovery pass. Once loaded,
+    // only an explicit refresh can act on a retryable row.
+    i = 0;
+    while i < 8 {
+        table[316 + i] = if i & 3 != 1 { 1 } else if i & 4 != 0 { 2 } else { 0 };
+        i += 1;
+    }
     table
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStates"]
 pub unsafe extern "system" fn save_policy(env: Env, _: Object) -> Object {
-    static STATES: [u8; 300] = save_states();
+    static STATES: [u8; 324] = save_states();
     copy_policy(env, &STATES)
 }

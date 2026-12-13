@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,player_chrome,player_controls,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -32,7 +32,9 @@ for (let flags = 0; flags < 32; flags++) for (const sample of [-1, 0, .3, .7, 1,
     console.log(exports.library_progress(.5, sample, flags).toString());
 for (let flags = 0; flags < 64; flags++) console.log(exports.recording_menu(flags));
 for (let flags = 0; flags < 1024; flags++) console.log(exports.settings_chrome(flags));
+for (let flags = 0; flags < 8192; flags++) console.log(exports.settings_sections(flags));
 for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_chrome(flags));
+for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_page(flags));
 for (let pager = 0; pager < 2048; pager++) console.log(exports.onboarding_chrome((pager << 12) | 5));
 for (const count of [-1, 0, 7, 8]) for (let flags = 0; flags < 256; flags++)
     console.log(exports.tile_section(count, 8, flags));

@@ -12,7 +12,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.util.WeakHashMap
@@ -427,12 +426,14 @@ internal fun readTimelineShuttlePcm16(
     checkAdmission: () -> Unit,
 ): ByteArray? {
     val lease = snapshot.acquireRange(startSeconds, endSeconds) ?: return null
-    val expectedBytes = ((endSeconds - startSeconds).coerceAtLeast(0.0) *
-        targetSampleRate.toDouble() * pcm16FrameBytes(channelCount))
-        .roundToInt()
-        .coerceAtLeast(0)
-    val raw = ByteArrayOutputStream(expectedBytes)
-    try {
+    return try {
+        // The admitted frame window, not the requested wall interval, bounds
+        // the expected allocation. Mixed sample rates can round at run edges.
+        val bytes = Math.multiplyExact(
+            Math.toIntExact((lease.durationSeconds * targetSampleRate).roundToLong()),
+            pcm16FrameBytes(channelCount),
+        )
+        val output = PcmOutputWindow(bytes)
         withPcmConversionAdmission(checkAdmission) {
             lease.readNormalized(
                 targetSampleRate = targetSampleRate,
@@ -440,15 +441,13 @@ internal fun readTimelineShuttlePcm16(
                 targetSampleFormat = PcmSampleFormat.PCM_16,
                 maximumOutputFrames = Long.MAX_VALUE,
                 allowOutsideRangeContext = false,
-            ) { array, offset, count ->
-                raw.write(array, offset, count)
-                count
-            }
+                consumer = output,
+            )
         }
+        output.finish().takeIf { it.isNotEmpty() }
     } finally {
         snapshot.releaseChildRangeBestEffort(lease)
     }
-    return raw.toByteArray().takeIf { it.isNotEmpty() }
 }
 
 /** Normalizes admitted native frames at their actual positions on the captured timeline. */
@@ -466,8 +465,7 @@ internal fun readTimelineUnityPcm16(
     val endOutput = (endSeconds * targetSampleRate).roundToLong()
     if (endOutput <= firstOutput) return@withPcmConversionAdmission null
     val frameBytes = pcm16FrameBytes(channelCount)
-    val output = ByteArray(Math.multiplyExact(Math.toIntExact(endOutput - firstOutput), frameBytes))
-    var outputOffset = 0
+    val output = PcmOutputWindow(Math.multiplyExact(Math.toIntExact(endOutput - firstOutput), frameBytes), fixed = true)
     val scratch = PcmNormalizer.SegmentScratch()
     snapshot.readShuttleSegments(startSeconds - SHUTTLE_UNITY_EDGE_SECONDS,
         endSeconds + SHUTTLE_UNITY_EDGE_SECONDS) { segments ->
@@ -511,24 +509,13 @@ internal fun readTimelineUnityPcm16(
             val batchBytes = minOf(runFrames, maximumBatchFrames.toLong()).toInt() * frameBytes
             PcmStreamNormalizer.normalize(
                 support, runFrames, 0L, channelCount, PcmSampleFormat.PCM_16,
-                batchBytes, { bytes, offset, count ->
-                    check(offset >= 0 && count >= 0 && offset <= bytes.size - count) {
-                        "Invalid captured shuttle PCM slice"
-                    }
-                    check(count <= output.size - outputOffset) {
-                        "Captured shuttle PCM exceeds the admitted output"
-                    }
-                    bytes.copyInto(output, outputOffset, offset, offset + count)
-                    outputOffset += count
-                    count
-                }, allowOutsideRangeContext = false, segmentScratch = scratch,
+                batchBytes, output, allowOutsideRangeContext = false, segmentScratch = scratch,
                 outputGrid = PcmStreamNormalizer.OutputGrid(step, firstPosition),
             )
             emittedUntil = runEnd
         }
         check(emittedUntil == endOutput) { "Captured shuttle source does not cover the admitted output" }
-        check(outputOffset == output.size) { "Captured shuttle PCM did not fill the admitted output" }
-        output
+        output.finish()
     }
 }
 

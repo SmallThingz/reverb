@@ -137,7 +137,7 @@ internal class NativeOnboardingScreenOwner(
             val current = draft
             if (!closed && showingOnboarding && visiblePage == 2 &&
                 finishState == OnboardingFinishState.IDLE && current != null &&
-                config.enabled && current.silenceConfig.copy(enabled = current.skipSilence) == config &&
+                config.enabled && current.displayedSilence == config &&
                 configuration?.input == input) editRevision to 0 else null
         },
         onCalibrated = { config, measured ->
@@ -431,13 +431,26 @@ internal class NativeOnboardingScreenOwner(
         } else outState.remove(STATE_DRAFT)
     }
 
-    private fun permissionStatus(enabled: Boolean = finishState == OnboardingFinishState.IDLE) =
-        OnboardingPermissionStatus(
+    private var lastPermissions: OnboardingPermissionStatus? = null
+
+    private fun permissionStatus(enabled: Boolean = finishState == OnboardingFinishState.IDLE): OnboardingPermissionStatus {
+        // SDK capability bits are fixed for the Activity. Read the live grants even during calibration.
+        lastPermissions?.let {
+            if (it.microphoneAllowed == microphoneAllowed && it.storageAllowed == storageAllowed &&
+                it.recoveryAllowed == recoveryAllowed && it.notificationsAllowed == notificationAllowed &&
+                it.batteryOptimizationAllowed == batteryAllowed && it.interactionEnabled == enabled &&
+                it.allFilesAllowed == allFilesAllowed && it.overlayAllowed == overlayAllowed) return it
+        }
+        return OnboardingPermissionStatus(
             microphoneAllowed, requiresLegacyPublicStoragePermission(), storageAllowed,
             recordingAudioReadPermission() != null, recoveryAllowed,
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU, notificationAllowed, batteryAllowed, enabled,
             supportsAllFilesAccess(), allFilesAllowed, overlayAllowed,
-        )
+        ).also { lastPermissions = it }
+    }
+
+    private val NativeOnboardingDraft.displayedSilence: SilenceGateConfig
+        get() = silenceConfig.let { if (it.enabled == skipSilence) it else it.copy(enabled = skipSilence) }
 
     private fun requestPermission(permission: OnboardingPermission) {
         if (closed || !showingOnboarding || visiblePage != 0 || configuration == null) return
@@ -542,7 +555,7 @@ internal class NativeOnboardingScreenOwner(
     private fun beginCalibration(held: Boolean) {
         val current = draft ?: return
         val input = configuration?.input ?: return
-        val config = current.silenceConfig.copy(enabled = current.skipSilence)
+        val config = current.displayedSilence
         if (held) calibration.beginHeld(config, input) else calibration.beginTimed(config, input)
     }
 
@@ -554,7 +567,7 @@ internal class NativeOnboardingScreenOwner(
         }
         val input = loaded.input
         return SettingsSilenceState(
-            config = current.silenceConfig.copy(enabled = current.skipSilence),
+            config = current.displayedSilence,
             enabled = enabled,
             maximumHz = minOf(SILENCE_MAX_HZ, input?.sampleRate?.div(2) ?: SILENCE_MAX_HZ),
             sampledPeaks = input?.let { histogram?.peaksFor(it) },

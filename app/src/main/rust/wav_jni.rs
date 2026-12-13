@@ -1,7 +1,7 @@
 //! WAV JNI using the typed shared VM table.
 use core::ptr;
 use crate::jni::{Env, Object, Value};
-use crate::wav::{reverb_wav_header, scan};
+use crate::wav::{interrupted_prefix, reverb_wav_header, scan};
 
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
@@ -18,6 +18,20 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
         (table.set_byte_region)(env, output, 0, len, header.as_ptr().cast());
     }
     output
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_prefix(
+    env: Env, _this: Object, rate: i32, channels: i32, format: i32, observed: i64, header: Object,
+) -> i64 {
+    if header.is_null() { return interrupted_prefix(rate, channels, format, observed, None); }
+    let table = &**env;
+    let len = (table.get_array_length)(env, header);
+    if !matches!(len, 44 | 58) { return -1; }
+    let mut bytes = [0; 58];
+    (table.get_byte_region)(env, header, 0, len, bytes.as_mut_ptr().cast());
+    if (table.exception_check)(env) != 0 { return -1; }
+    interrupted_prefix(rate, channels, format, observed, Some(&bytes[..len as usize]))
 }
 
 #[no_mangle]

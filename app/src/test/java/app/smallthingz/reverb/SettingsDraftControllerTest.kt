@@ -51,6 +51,30 @@ class SettingsDraftControllerTest {
     )
 
     @Test
+    fun presentationReusesOnlyUnchangedLifetimeAndReadiness() = runBlocking {
+        val controller = Host().controller()
+        val initial = controller.state
+        assertSame(initial, controller.state)
+        controller.read()
+        val ready = controller.state
+        assertNotSame(initial, ready)
+        repeat(1000) { assertSame(ready, controller.state) }
+        val attempt = checkNotNull(controller.beginPersistence())
+        val saving = controller.state
+        assertTrue(saving.persisting)
+        assertNotSame(ready, saving)
+        controller.finishPersistence(attempt)
+        assertFalse(controller.state.persisting)
+        assertNotSame(saving, controller.state)
+        controller.setActive(false)
+        controller.setActive(true)
+        assertNotSame(ready.activation, controller.state.activation)
+        val reopened = controller.state
+        controller.dispose()
+        assertNotSame(reopened.activation, controller.state.activation)
+    }
+
+    @Test
     fun retainedReopenShowsPendingThroughSuspendedReadFailureAndRetry() = runBlocking {
         val host = Host()
         val controller = host.controller()

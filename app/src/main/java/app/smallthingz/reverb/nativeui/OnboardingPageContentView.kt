@@ -15,6 +15,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import app.smallthingz.reverb.DEFAULT_FLAC_COMPRESSION
+import app.smallthingz.reverb.LibraryRouter
 import smallthingz.ui.input.phase.NativeDragPointerChange
 import smallthingz.ui.input.phase.NativeViewPhasePointerNode
 import app.smallthingz.reverb.SilenceGateConfig
@@ -80,13 +81,14 @@ internal class OnboardingPageContentView(
     private var textAccessibility: NativePageTextAccessibilityOwner? = null
     private var environment = ReverbViewEnvironment(density, resolver, initialPalette)
     private val silenceCallbacks = createSilenceCallbacks()
+    private var pagePlan = -1
     private val compression = if (page == 2)
-        SettingsOutputCompressionView(context, compressionState(initialState), environment, inputRoot,
+        SettingsOutputCompressionView(context, compressionState(initialState, project(initialState, true)), environment, inputRoot,
             scrollScope, parentInterested,
             { checked -> activate { it.compressionChanged(checked) } },
             { level -> activate { it.compressionLevelChanged(level) } }) else null
     private val silence = if (page == 2)
-        SettingsSilenceView(context, silenceState(initialState), environment, inputRoot,
+        SettingsSilenceView(context, silenceState(initialState, pagePlan), environment, inputRoot,
             scrollScope, silenceCallbacks) else null
     init {
         onToggleOneShot = { activate { it.oneShotChanged(!state.oneShotEnabled) } }
@@ -110,34 +112,64 @@ internal class OnboardingPageContentView(
         return AutoCloseable { releaseOwner(connected) }
     }
 
+    // Cache the last discrete projection, including its delta. A stream of progress
+    // samples updates the progress view without JNI or walking the accessibility tree.
+    private fun project(next: OnboardingPageContentState, reset: Boolean): Int {
+        val old = state
+        var flags = page or (if (reset || old.controlsEnabled != next.controlsEnabled ||
+            old.interactionEnabled != next.interactionEnabled) 4 else 0) or
+            (if (next.controlsEnabled) 8 else 0) or (if (next.interactionEnabled) 16 else 0)
+        when (page) {
+            0 -> if (old.permissions != next.permissions) flags = flags or 256
+            1 -> if (old.oneShotEnabled != next.oneShotEnabled || old.loopingEnabled != next.loopingEnabled)
+                flags = flags or 256
+            2 -> {
+                if (next.compressionAvailable) flags = flags or 32
+                if (next.outputCompression) flags = flags or 64
+                if (next.silenceState?.enabled != false) flags = flags or 128
+                if (old.compressionAvailable != next.compressionAvailable || old.silenceValid != next.silenceValid)
+                    flags = flags or 256
+                if (old.compressionAvailable != next.compressionAvailable || old.outputCompression != next.outputCompression ||
+                    old.compressionLevel != next.compressionLevel) flags = flags or 512
+                if (old.skipSilence != next.skipSilence || old.silenceState != next.silenceState) {
+                    flags = flags or 1024
+                    if (old.skipSilence == next.skipSilence && old.silenceState?.calibrationProgress != null &&
+                        next.silenceState?.calibrationProgress != null && old.silenceState.sameEditor(next.silenceState))
+                        flags = flags or 2048
+                }
+            }
+        }
+        if (pagePlan ushr 8 != flags) pagePlan = (flags shl 8) or LibraryRouter.route(0x4f430001, flags)
+        return pagePlan
+    }
+
+    private fun SettingsSilenceState.sameEditor(other: SettingsSilenceState) =
+        config == other.config && enabled == other.enabled && maximumHz == other.maximumHz &&
+            sampledPeaks == other.sampledPeaks && calibrationAllowed == other.calibrationAllowed &&
+            calibrating == other.calibrating && holdingCalibration == other.holdingCalibration &&
+            calibrationError == other.calibrationError && calibrationUnavailableReason == other.calibrationUnavailableReason
+
     fun bind(next: OnboardingPageContentState, palette: ReverbPalette) {
-        val previous = state
         val paletteChanged = boundPalette !== palette
         if (paletteChanged) {
             boundPalette = palette
             environment = environment.withPalette(palette)
         }
+        val plan = project(next, !bindingInitialized || paletteChanged)
+        val expose = !bindingInitialized || state.interactionEnabled != next.interactionEnabled
         state = next
-        updateAudioExposure()
-        viewport.interactionEnabled = next.interactionEnabled
-        if (bindingInitialized && !paletteChanged && previous.controlsEnabled == next.controlsEnabled &&
-            previous.interactionEnabled == next.interactionEnabled) {
-            when (page) {
-                0 -> if (previous.permissions == next.permissions) return
-                1 -> if (previous.oneShotEnabled == next.oneShotEnabled && previous.loopingEnabled == next.loopingEnabled) return
-                2 -> if (previous.outputCompression == next.outputCompression && previous.skipSilence == next.skipSilence &&
-                    previous.compressionAvailable == next.compressionAvailable && previous.silenceValid == next.silenceValid &&
-                    previous.compressionLevel == next.compressionLevel && previous.silenceState == next.silenceState) return
-            }
-        }
         bindingInitialized = true
-        val permissionMembershipChanged = bindPageAppearance(palette, next.permissions,
+        if (expose) {
+            updateAudioExposure()
+            viewport.interactionEnabled = next.interactionEnabled
+        }
+        val permissionMembershipChanged = plan and 1 != 0 && bindPageAppearance(palette, next.permissions,
             next.oneShotEnabled, next.loopingEnabled, next.controlsEnabled, next.interactionEnabled,
             next.compressionAvailable, next.silenceValid)
-        compression?.bind(compressionState(next), environment)
-        silence?.bind(silenceState(next), environment, silenceCallbacks)
-        if (!next.interactionEnabled) cancelInputs()
-        if (permissionMembershipChanged || page == 2) textAccessibility?.refresh()
+        if (plan and 2 != 0) compression?.bind(compressionState(next, plan), environment)
+        if (plan and 4 != 0) silence?.bind(silenceState(next, plan), environment, silenceCallbacks)
+        if (plan and 16 != 0) cancelInputs()
+        if (permissionMembershipChanged || plan and 8 != 0) textAccessibility?.refresh()
     }
 
     /** Window-owned cursor/float geometry; retained across page detach and refreshed only as needed. */
@@ -159,8 +191,7 @@ internal class OnboardingPageContentView(
 
     fun verticalScrollPosition(): Int = viewport.saveScrollPosition()
     fun maximumVerticalScrollPosition(): Int = viewport.state.maxValue
-    val acceptsPointerInput: Boolean get() = state.controlsEnabled && state.interactionEnabled &&
-        pageInteractionAllowed
+    val acceptsPointerInput: Boolean get() = pagePlan and 128 != 0 && pageInteractionAllowed
 
     fun pageInteractionAllowed(allowed: Boolean) {
         if (pageInteractionAllowed == allowed) return
@@ -185,15 +216,14 @@ internal class OnboardingPageContentView(
         return emptyList()
     }
 
-    private fun compressionState(value: OnboardingPageContentState) = SettingsOutputCompressionState(
-        value.outputCompression, value.compressionLevel,
-        value.controlsEnabled && (value.compressionAvailable || value.outputCompression),
-    )
+    private fun compressionState(value: OnboardingPageContentState, plan: Int) =
+        SettingsOutputCompressionState(value.outputCompression, value.compressionLevel, plan and 32 != 0)
 
-    private fun silenceState(value: OnboardingPageContentState): SettingsSilenceState =
-        (value.silenceState ?: SettingsSilenceState(SilenceGateConfig(enabled = value.skipSilence))).copy(
-            enabled = value.controlsEnabled && value.silenceState?.enabled != false,
-        )
+    private fun silenceState(value: OnboardingPageContentState, plan: Int): SettingsSilenceState {
+        val enabled = plan and 64 != 0
+        val source = value.silenceState ?: return SettingsSilenceState(SilenceGateConfig(enabled = value.skipSilence), enabled)
+        return if (source.enabled == enabled) source else source.copy(enabled = enabled)
+    }
 
     private fun createSilenceCallbacks() = object : SettingsSilenceActions {
         override fun configChanged(config: SilenceGateConfig) {

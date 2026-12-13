@@ -8,8 +8,6 @@ import android.os.ParcelFileDescriptor
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -525,37 +523,25 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             return proof
         }
         val request = record.request
-        val headerSize = buildWavHeaderBytes(request.sampleRate, request.channelCount, request.sampleFormat, 0L).size
-        val bodySize = proof.digest.byteCount - headerSize
-        if (bodySize <= 0 || bodySize % (request.channelCount * request.sampleFormat.bytesPerSample) != 0L) {
-            return null // A partial header or a short physical write can end before a complete frame.
-        }
-        if (!matchesPinnedWavPrefix(record, target, proof.digest, checkActive)) {
+        val size = interruptedWavPrefix(request.sampleRate, request.channelCount, request.sampleFormat, proof.digest.byteCount)
+        if (size == 0L) return null
+        if (size < 0 || !matchesPinnedWavPrefix(record, target, proof.digest, size.toInt(), checkActive)) {
             throw IOException("Interrupted output does not match a provable partial write")
         }
         return proof
     }
 
     private fun matchesPinnedWavPrefix(record: DurableSaveRecord, target: RecordingOutputTarget,
-                                       observed: CopyDigest, checkActive: () -> Unit): Boolean {
+                                       observed: CopyDigest, headerSize: Int, checkActive: () -> Unit): Boolean {
         val request = record.request
         if (request.format != ExportFormat.WAV) return false
         val format = request.sampleFormat
-        val emptyHeader = buildWavHeaderBytes(request.sampleRate, request.channelCount, format, 0L)
-        val bodySize = observed.byteCount - emptyHeader.size
-        if (bodySize <= 0 || bodySize > 0xffff_ffffL) return false
-        val header = ByteArray(emptyHeader.size)
+        val header = ByteArray(headerSize)
         val uri = target.uri ?: return false
         val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return false
         ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { DataInputStream(it).readFully(header) }
-        val declared = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getInt(header.size - 4).toLong() and 0xffff_ffffL
-        // The writer initially emits a zero-length header. A completed close adds RIFF
-        // padding and writes the final frame count. Preserve torn or unfamiliar encodings.
-        val dataSize = if (declared == 0L) bodySize else declared
-        val frameBytes = request.channelCount * format.bytesPerSample
-        if (dataSize % frameBytes != 0L || (declared != 0L && bodySize != declared + (declared and 1L)) ||
-            !header.contentEquals(buildWavHeaderBytes(request.sampleRate, request.channelCount, format, declared))
-        ) return false
+        val dataSize = interruptedWavPrefix(request.sampleRate, request.channelCount, format, observed.byteCount, header)
+        if (dataSize <= 0) return false
 
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(header)
@@ -578,7 +564,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             if (error !== prefixComplete) throw error
         }
         if (remaining != 0L) return false
-        if (bodySize > dataSize) digest.update(0.toByte())
+        if (observed.byteCount - headerSize > dataSize) digest.update(0.toByte())
         return digest.digest().contentEquals(observed.sha256)
     }
 
