@@ -49,3 +49,8 @@ pub extern "C" fn layout(
     reverb_ui::layout::Frame { width, height, density, left, top, right, bottom }
         .slot(slot, reserved, child_width, child_height)
 }
+
+#[no_mangle]
+pub extern "C" fn drag(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
+    reverb_ui::gesture::step(event, state, flags, a, b)
+}

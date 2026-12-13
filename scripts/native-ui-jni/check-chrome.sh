@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "layout,library_chrome,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "drag,layout,library_chrome,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -38,6 +38,22 @@ for (const limit of [-1, 0, 59, 60, 120]) for (let flags = 0; flags < 512; flags
 for (let slot = 0; slot <= 10; slot++) for (const width of [0, 199, 1081]) for (const height of [0, 421, 2321])
     for (const density of [1, 1.5, 2.625, 3.5]) for (const child of [-1, 0, 100, 201])
         console.log(exports.layout(slot, width, height, density, 3, 91, 4, 89, 128, child, 95).toString());
+for (const x of [0, 13, 50, 87, 100]) {
+    const start = exports.drag(0, 0n, 0, x, 100);
+    console.log(start.toString());
+    const first = exports.drag(1, start, 0, 0, 10);
+    for (const delta of [-15, 3, 10, 74]) {
+        const moved = exports.drag(1, first, 0, delta, 10);
+        console.log(moved.toString());
+        for (let flags = 0; flags <= 8; flags++) console.log(exports.drag(1, moved, flags, 1, 64).toString());
+    }
+}
+for (let delta = -200; delta <= 600; delta++) console.log(exports.drag(2, 0n, 80, 120, delta).toString());
+const rawBits = new DataView(new ArrayBuffer(4));
+for (let raw = 0; raw <= 100; raw++) {
+    rawBits.setFloat32(0, raw / 100);
+    console.log(exports.drag(3, 0n, rawBits.getInt32(0), 0.25, 0.4).toString());
+}
 JS
 cmp "$d/android.txt" "$d/wasm.txt"
 printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"

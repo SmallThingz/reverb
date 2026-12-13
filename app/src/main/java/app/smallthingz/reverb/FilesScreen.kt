@@ -4,11 +4,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
-internal fun isLibraryDismissEdge(x: Float, width: Float): Boolean {
-    if (!x.isFinite() || !width.isFinite() || width <= 0f) return false
-    val edgeWidth = width * 0.13f
-    return x <= edgeWidth || x >= width - edgeWidth
-}
+internal fun isLibraryDismissEdge(x: Float, width: Float): Boolean =
+    LibraryRouter.drag(0, 0L, 0, x, width) and 7L == 2L
 
 internal fun finishLibraryExpandedBack(
     owner: InlinePlaybackRowOwner?,

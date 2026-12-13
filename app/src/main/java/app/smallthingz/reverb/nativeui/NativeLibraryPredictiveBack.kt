@@ -14,6 +14,7 @@ import smallthingz.ui.animation.core.FastOutSlowInEasing
 import smallthingz.ui.animation.core.tween
 import smallthingz.ui.runtime.MonotonicFrameClock
 import androidx.lifecycle.LifecycleOwner
+import app.smallthingz.reverb.LibraryRouter
 import app.smallthingz.reverb.predictiveBackHorizontalDirection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -196,15 +197,9 @@ internal class NativeLibraryPredictiveBack(
         activeJob = settle
         settle.start()
     }
-    private fun restartedGestureProgress(held: Float, anchor: Float, raw: Float): Float {
-        // The new stream starts at its own raw anchor, not at the interrupted visual fraction.
-        return when {
-            raw == anchor -> held
-            raw == 1f -> 1f
-            raw < anchor -> held * raw / anchor
-            else -> held + (1f - held) * (raw - anchor) / (1f - anchor)
-        }
-    }
+    private fun restartedGestureProgress(held: Float, anchor: Float, raw: Float): Float =
+        Float.fromBits(LibraryRouter.drag(3, 0L, raw.toRawBits(), held, anchor).toInt())
+
     private fun cancelGesture() {
         val job = activeJob
         val channel = activeChannel

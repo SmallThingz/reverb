@@ -62,3 +62,14 @@ onboarding page, footer, library header, library body, refresh and undo.
 Use the measured footer height as reserved for page and footer placement;
 use the header height for library body measurement and placement. Pass zero
 for other reservations. Native text and paint stay with the rendering host.
+
+`drag(event, state, flags, a, b)` is a pure calculation, not an event listener.
+For an edge stream, start with event 0 (x, viewport width); supply that i64
+to event 1 for the initial Main pass and subsequent Y deltas. Flags 0–3:
+already consumed, lifted, replacement, missing. Use slop as b, or dismissal
+distance on release. Low three state bits are idle, outside, slop, dragging,
+waiting for all contacts; bits 4–7 request a final consumption check,
+consumption, pointer transfer or dismissal. Event 2 takes the threshold in
+flags and the held distance and delta in a/b; high/low words give raw float
+bits for total distance and visible offset. Event 3 re-anchors predictive
+Back with the raw float bits of progress in flags and held/anchor in a/b.

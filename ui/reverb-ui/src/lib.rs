@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod gesture;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;

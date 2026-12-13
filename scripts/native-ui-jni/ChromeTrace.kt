@@ -13,4 +13,16 @@ fun main() {
     for (slot in 0..10) for (width in intArrayOf(0, 199, 1081)) for (height in intArrayOf(0, 421, 2321))
         for (density in floatArrayOf(1f, 1.5f, 2.625f, 3.5f)) for (child in intArrayOf(-1, 0, 100, 201))
             println(LibraryRouter.layout(slot, width, height, density, 3, 91, 4, 89, 128, child, 95))
+    for (x in floatArrayOf(0f, 13f, 50f, 87f, 100f)) {
+        val start = LibraryRouter.drag(0, 0L, 0, x, 100f)
+        println(start)
+        val first = LibraryRouter.drag(1, start, 0, 0f, 10f)
+        for (delta in floatArrayOf(-15f, 3f, 10f, 74f)) {
+            val moved = LibraryRouter.drag(1, first, 0, delta, 10f)
+            println(moved)
+            for (flags in 0..8) println(LibraryRouter.drag(1, moved, flags, 1f, 64f))
+        }
+    }
+    for (delta in -200..600) println(LibraryRouter.drag(2, 0L, 80, 120f, delta.toFloat()))
+    for (raw in 0..100) println(LibraryRouter.drag(3, 0L, (raw / 100f).toRawBits(), .25f, .4f))
 }

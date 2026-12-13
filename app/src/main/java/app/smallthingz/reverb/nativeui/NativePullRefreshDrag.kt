@@ -4,8 +4,7 @@
  */
 package app.smallthingz.reverb.nativeui
 
-import kotlin.math.abs
-import kotlin.math.pow
+import app.smallthingz.reverb.LibraryRouter
 
 /** Physical Y drag accumulator. No View, dispatcher, refresh work or additional input policy. */
 internal class NativePullRefreshDrag(val thresholdPx: Int) {
@@ -23,11 +22,11 @@ internal class NativePullRefreshDrag(val thresholdPx: Int) {
 
     fun consume(availableY: Float, refreshing: Boolean): Float {
         if (refreshing) return 0f
-        val next = (distancePulled + availableY).coerceAtLeast(0f)
-        val consumed = next - distancePulled
-        distancePulled = next
-        verticalOffset = nativePullRefreshOffset(adjustedDistance, thresholdPx)
-        return consumed
+        val previous = distancePulled
+        val result = LibraryRouter.drag(2, 0L, thresholdPx, previous, availableY)
+        distancePulled = Float.fromBits((result shr 32).toInt())
+        verticalOffset = Float.fromBits(result.toInt())
+        return distancePulled - previous
     }
 
     fun consumedReleaseVelocity(availableY: Float): Float = when {
@@ -38,12 +37,4 @@ internal class NativePullRefreshDrag(val thresholdPx: Int) {
 
     fun hidden() { distancePulled = 0f; verticalOffset = 0f }
     fun atThreshold() { distancePulled = thresholdPx.toFloat(); verticalOffset = thresholdPx.toFloat() }
-}
-
-internal fun nativePullRefreshOffset(adjustedDistance: Float, thresholdPx: Int): Float {
-    if (adjustedDistance <= thresholdPx) return adjustedDistance
-    val overshootPercent = abs(adjustedDistance / thresholdPx) - 1f
-    val linearTension = overshootPercent.coerceIn(0f, 2f)
-    val tensionPercent = linearTension - linearTension.pow(2) / 4
-    return thresholdPx + thresholdPx * tensionPercent
 }

@@ -26,3 +26,5 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_layout(slot: i32, width: i32, h
     left: i32, top: i32, right: i32, bottom: i32, reserved: i32, child_width: i32, child_height: i32) -> i64,
     reverb_ui::layout::Frame { width, height, density, left, top, right, bottom }
         .slot(slot, reserved, child_width, child_height));
+route!(Java_app_smallthingz_reverb_LibraryRouter_drag(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64,
+    reverb_ui::gesture::step(event, state, flags, a, b));
