@@ -32,6 +32,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     companion object {
         const val MAX_CONSECUTIVE_EMPTY_READS = 250
         // Same wire operations as native/capture/ring.rs.
+        private const val STATUS = 0
         private const val RESERVE = 1
         private const val ACK = 2
         private const val POLL = 3
@@ -61,7 +62,6 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     // A lease is published to the writer once, only after ACK. Do not allocate a
     // second packet for each 8 ms foreground read or retain mutable reader state.
     class Lease internal constructor(
-        internal val owner: CapturePcmRing, internal val start: Long,
         val sequence: Long, val identity: CaptureReadIdentity, val requestedBytes: Int,
     ) : Packet() {
         override val lease: Lease get() = this
@@ -76,15 +76,12 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
             private set
         var endedAtMillis: Long = 0
             private set
-        internal var staged: Boolean = false
-            private set
 
-        internal fun publish(count: Int, end: Long, start: Long?, millis: Long, scratch: Boolean) {
+        internal fun publish(count: Int, end: Long, start: Long?, millis: Long) {
             byteCount = count
             endedAtNanos = end
             captureStartedAtNanos = start
             endedAtMillis = millis
-            staged = scratch
         }
     }
     class Fence internal constructor(
@@ -134,7 +131,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
             }
             return null
         }
-        return Lease(this, word(2), sequence, identity, word(1).toInt()).also { reading = it }
+        return Lease(sequence, identity, word(1).toInt()).also { reading = it }
     }
 
     @Synchronized fun complete(
@@ -150,17 +147,16 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         require(result >= 0)
         reading = null
         if (result == 0L) return false
-        val staged = flag(1)
+        val offset = word(1).toInt()
         source.position(0)
-        if (staged) {
+        if (offset < 0) {
             source.get(writerScratch, 0, count)
         } else {
-            val offset = word(2).toInt()
-            val first = minOf(count, bytes.size - offset)
+            val first = word(2).toInt()
             source.get(bytes, offset, first)
             if (first < count) source.get(bytes, 0, count - first)
         }
-        lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis, staged)
+        lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis)
         events[word(13).toInt()] = lease
         return true
     }
@@ -220,9 +216,9 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         return packet
     }
     private fun copyToScratch(packet: Packet) {
-        if (packet.staged) return
-        val offset = (packet.lease.start % bytes.size).toInt()
-        val first = minOf(packet.byteCount, bytes.size - offset)
+        val offset = word(1).toInt()
+        if (offset < 0) return // Already in scratch.
+        val first = word(2).toInt()
         bytes.copyInto(writerScratch, 0, offset, offset + first)
         if (first < packet.byteCount) bytes.copyInto(writerScratch, first, 0, packet.byteCount - first)
     }
@@ -254,8 +250,12 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         check(step(WRITER_FAILED) == 1L)
         events.fill(null)
     }
-    @Synchronized fun status() = Status(terminal(), word(4).toInt(), word(5).toInt(),
-        word(6).toInt(), word(7).toInt(), flag(8), flag(9))
+    @Synchronized fun isReading() = reading != null
+    @Synchronized fun status(): Status {
+        check(step(STATUS) == 1L)
+        return Status(terminal(), word(4).toInt(), word(5).toInt(),
+            word(6).toInt(), word(7).toInt(), flag(8), flag(9))
+    }
     @Synchronized fun exhaustionFailure() = if (terminal() == Terminal.EXHAUSTED) exhaustion else null
     @Synchronized fun canScheduleRead(): Boolean = flag(10)
     @Synchronized fun shouldRescheduleRead(): Boolean {

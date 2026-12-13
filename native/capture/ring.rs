@@ -3,7 +3,7 @@
 
 // The C ABI accepts arbitrary integers. Reject unknown opcodes without casting to enum.
 const STATUS: i32 = 0;
-pub const RESERVE: i32 = 1;
+const RESERVE: i32 = 1;
 const ACK: i32 = 2;
 const POLL: i32 = 3;
 const TRANSFER: i32 = 4;
@@ -81,6 +81,7 @@ pub struct Ring {
     reading: Option<Packet>,
     writing: Option<Packet>,
     transferred: bool,
+    scratch_sequence: i64,
     empty: u16,
     high_bytes: i64,
     high_packets: usize,
@@ -127,6 +128,7 @@ impl Ring {
             reading: None,
             writing: None,
             transferred: false,
+            scratch_sequence: 0,
             empty: 0,
             high_bytes: 0,
             high_packets: 0,
@@ -150,19 +152,27 @@ impl Ring {
 
     // A transferred packet still owns a sequence, but no longer occupies FIFO bytes.
     fn used(&self) -> i64 {
-        let writer = self.writing.filter(|_| !self.transferred);
-        writer
-            .or_else(|| self.front())
-            .or(self.reading)
-            .map_or(0, |first| self.tail - first.start)
+        if let Some(packet) = self.writing.as_ref().filter(|_| !self.transferred) {
+            return self.tail - packet.start;
+        }
+        if self.queued != 0 {
+            return self.tail - self.first_start;
+        }
+        self.reading.as_ref().map_or(0, |p| i64::from(p.bytes))
     }
 
-    fn occupied(&self) -> i64 {
-        self.used()
-            + self
-                .writing
-                .filter(|_| self.transferred)
-                .map_or(0, |p| p.bytes as i64)
+    fn scratch_bytes(&self) -> i64 {
+        self.writing.as_ref().filter(|_| self.transferred).map_or(0, |p| i64::from(p.bytes))
+    }
+
+    fn tail_slot(&self) -> usize {
+        let raw = self.head + self.queued;
+        if raw >= self.slots { raw - self.slots } else { raw }
+    }
+
+    fn offset(&self, start: i64) -> i64 {
+        let capacity = i64::from(self.capacity);
+        if start < capacity { start } else { start % capacity }
     }
 
     fn packets(&self) -> usize {
@@ -190,7 +200,8 @@ impl Ring {
             return INVALID;
         }
         let packets = self.queued + (self.writing.is_some() && !self.transferred) as usize;
-        let bytes = request.min(self.capacity as i64 - self.used());
+        let used = self.used();
+        let bytes = request.min(self.capacity as i64 - used);
         if packets == self.slots || bytes == 0 {
             self.terminal = Terminal::Exhausted;
             return 0;
@@ -209,7 +220,7 @@ impl Ring {
             start,
             bytes: bytes as i32,
         });
-        self.high_bytes = self.high_bytes.max(self.occupied());
+        self.high_bytes = self.high_bytes.max(used + bytes + self.scratch_bytes());
         self.high_packets = self.high_packets.max(self.packets());
         output[1] = bytes;
         output[2] = start;
@@ -247,14 +258,19 @@ impl Ring {
         {
             return 0;
         }
-        output[1] = (self.queued == 0 && self.writing.is_none()) as i64;
-        output[2] = p.start % self.capacity as i64;
+        // At most one lease can already occupy scratch. Sequences are unique
+        // for the epoch, so a retired marker can never match a later packet.
+        if self.queued == 0 && self.writing.is_none() {
+            self.scratch_sequence = p.sequence;
+            output[1] = 1;
+        }
+        output[2] = self.offset(p.start);
         self.tail += count;
         if self.queued == 0 {
             self.first_sequence = p.sequence;
             self.first_start = p.start;
         }
-        self.queue[(self.head + self.queued) % self.slots] = (gap << LENGTH_BITS) | count as u32;
+        self.queue[self.tail_slot()] = (gap << LENGTH_BITS) | count as u32;
         self.queued += 1;
         1
     }
@@ -266,7 +282,8 @@ impl Ring {
         let Some(p) = self.front().filter(|p| p.sequence <= through) else {
             return 0;
         };
-        self.head = (self.head + 1) % self.slots;
+        self.head += 1;
+        if self.head == self.slots { self.head = 0; }
         self.queued -= 1;
         if self.queued != 0 {
             self.first_sequence += i64::from(self.queue[self.head] >> LENGTH_BITS);
@@ -471,33 +488,57 @@ impl Ring {
         }
     }
 
-    #[allow(dead_code)] // The Android and standalone entry points use different helpers.
-    pub fn exhaustion(&self) -> Option<(i64, i64)> {
-        (self.terminal == Terminal::Exhausted).then(|| (
-            self.used(), self.queued as i64 + i64::from(self.writing.is_some() && !self.transferred),
-        ))
-    }
-
-    // Reference slots are managed by the VM; only this owner changes FIFO order.
-    #[allow(dead_code)] // The Android and standalone entry points use different helpers.
-    pub fn event_slot(&self, op: i32) -> usize {
-        if op == ACK { (self.head + self.queued) % self.slots } else { self.head }
+    // The Android adapter only needs a VM reference slot and a scatter plan.
+    // A negative offset means direct scratch; otherwise copy first bytes at
+    // offset and any remainder at zero. No positions live on the Java lease.
+    #[allow(dead_code)] // The standalone C replay uses the full logical positions.
+    pub fn vm_step(&mut self, op: i32, a: i64, b: i64, reply: &mut [i64; 13]) -> i64 {
+        let slot = if op == ACK { self.tail_slot() } else { self.head };
+        self.step_into(op, a, b, reply, op == STATUS);
+        if op == RESERVE && reply[0] == 0 && self.terminal == Terminal::Exhausted {
+            reply[1] = self.used();
+            reply[2] = self.queued as i64 + i64::from(self.writing.is_some() && !self.transferred);
+        }
+        if reply[0] > 0 {
+            let plan = match op {
+                ACK => Some((a, reply[2], b)),
+                TAKE | TRANSFER => self.writing.map(|p| {
+                    (p.sequence, self.offset(p.start), i64::from(p.bytes))
+                }),
+                _ => None,
+            };
+            if let Some((sequence, offset, length)) = plan {
+                reply[1] = if sequence == self.scratch_sequence { -1 } else { offset };
+                reply[2] = length.min(i64::from(self.capacity) - offset);
+            }
+        }
+        slot as i64
     }
 
     pub fn step(&mut self, op: i32, a: i64, b: i64) -> [i64; 13] {
         let mut reply = [0; 13];
-        reply[0] = self.apply(op, a, b, &mut reply);
+        self.step_into(op, a, b, &mut reply, true);
+        reply
+    }
+
+    fn step_into(&mut self, op: i32, a: i64, b: i64, reply: &mut [i64; 13], snapshot: bool) {
+        reply[1] = 0;
+        reply[2] = 0;
+        reply[0] = self.apply(op, a, b, reply);
         reply[3] = self.terminal as i64;
-        reply[4] = self.occupied();
-        reply[5] = self.high_bytes;
-        reply[6] = self.packets() as i64;
-        reply[7] = self.high_packets as i64;
-        reply[8] = self.reading.is_some() as i64;
-        reply[9] = (self.controls > 0) as i64;
+        // Only diagnostics and the C replay need the full accounting snapshot.
+        // Real-time admission and writing read just terminal and wake flags.
+        if snapshot {
+            reply[4] = self.used() + self.scratch_bytes();
+            reply[5] = self.high_bytes;
+            reply[6] = self.packets() as i64;
+            reply[7] = self.high_packets as i64;
+            reply[8] = self.reading.is_some() as i64;
+            reply[9] = (self.controls > 0) as i64;
+        }
         reply[10] =
             (self.terminal == Terminal::Open && self.paused == 0 && self.reading.is_none()) as i64;
         reply[11] = self.drained() as i64;
         reply[12] = (self.queued > 0) as i64;
-        reply
     }
 }

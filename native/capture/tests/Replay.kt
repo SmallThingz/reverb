@@ -23,6 +23,13 @@ private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
     private var read: CapturePcmRing.Lease? = null
     private var writer: CapturePcmRing.Packet? = null
     private var staged = false
+    // Current VM leases deliberately retain no ring positions. Independently
+    // reconstruct those for the C oracle; old revisions have the real member.
+    private val starts = mutableMapOf<Long, Long>()
+    private var tail = 0L
+    private var transferred = false
+    @Suppress("EXTENSION_SHADOWED_BY_MEMBER")
+    private val CapturePcmRing.Lease.start: Long get() = starts.getValue(sequence)
     private val actual = LongArray(13)
 
     init {
@@ -47,7 +54,11 @@ private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
 
     fun reserve(n: Int = budget.maxReadBytes): Int {
         val lease = q.reserve(identity, n)
-        if (lease != null) read = lease
+        if (lease != null) {
+            if (q.status().occupiedPackets == (if (transferred) 2 else 1)) tail = 0L
+            starts[lease.sequence] = tail
+            read = lease
+        }
         step(1, n.toLong(), budget.frameBytes.toLong(), lease?.sequence ?: 0,
             lease?.requestedBytes?.toLong() ?: 0, lease?.start ?: 0)
         return lease?.requestedBytes ?: 0
@@ -71,6 +82,7 @@ private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
         step(2, lease.sequence, n.toLong(), kept.bit(), (kept && idle).bit(),
             if (kept) lease.start % budget.ringBytes else 0)
         if (kept) {
+            tail += n
             if (actual[1] != 0L) staged = true
             repeat(n) { i ->
                 if (actual[1] != 0L) scratch[i] = source[i]
@@ -90,6 +102,7 @@ private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
     fun transfer() {
         val p = checkNotNull(writer)
         val bytes = q.transferToWriter(p)
+        transferred = true
         step(4, p.lease.sequence)
         repeat(p.byteCount) { i ->
             if (!staged) scratch[i] = fifo[((p.lease.start + i) % fifo.size).toInt()]
@@ -101,6 +114,8 @@ private class Replay(val epoch: Long, val budget: CapturePcmBudget) {
         val p = checkNotNull(writer)
         q.completePacket(p)
         writer = null
+        starts.remove(p.lease.sequence)
+        transferred = false
         staged = false
         step(5, p.lease.sequence)
     }

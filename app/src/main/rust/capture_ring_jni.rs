@@ -66,14 +66,7 @@ unsafe extern "system" fn step(
         return -1;
     }
     let owner = &mut *ptr;
-    owner.slot = owner.state.event_slot(op) as i64;
-    owner.reply = owner.state.step(op, a, b);
-    if op == ring::RESERVE && owner.reply[0] == 0 {
-        if let Some((bytes, packets)) = owner.state.exhaustion() {
-            owner.reply[1] = bytes;
-            owner.reply[2] = packets;
-        }
-    }
+    owner.slot = owner.state.vm_step(op, a, b, &mut owner.reply);
     owner.reply[0]
 }
 

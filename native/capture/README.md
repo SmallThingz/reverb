@@ -6,9 +6,9 @@ The app links `ring.rs` into the Rust shuttle. The standalone C API in
 ## Ownership contract
 
 - Each input has a private direct buffer containing the Rust state and a
-  native-endian reply. The VM keeps it live through outstanding leases and
-  fences, even after retirement. No native address, JNI reference or PCM
-  pointer is retained. The ring monitor serializes every operation, including
+  native-endian reply. The active reader and fences keep it live through a
+  late return. A lease alone cannot retain a retired ring or its PCM. No
+  native address, JNI reference or PCM pointer is retained. The ring monitor serializes every operation, including
   copies and reference-slot updates, but never a blocking microphone read,
   writer callback or Android lifecycle transition.
 - Rust owns FIFO admission, sequence ordering, byte and descriptor accounting,
@@ -20,7 +20,8 @@ The app links `ring.rs` into the Rust shuttle. The standalone C API in
 - The VM retains capture identity and timestamps on the original lease. ACK
   stages idle reads directly into the existing writer scratch, otherwise
   into the wrapping byte FIFO. TAKE combines POLL + TRANSFER and copies
-  unstaged bytes into scratch. Only DONE releases scratch, including when
+  unstaged bytes into scratch. Rust supplies a scratch sentinel or both
+  the offset and contiguous length; VM bulk copies follow that plan. Only DONE releases scratch, including when
   the sink throws. Split operations remain for ownership-boundary tests.
 - Failed reads still require ACK(0). On the 250th consecutive zero read,
   publish the input failure before the final ACK(0). Forced release holds

@@ -172,7 +172,7 @@ internal class CaptureIoCoordinator(
         }
     }
 
-    fun inputIsReading(): Boolean = input?.storage?.ring?.status()?.reading == true
+    fun inputIsReading(): Boolean = input?.storage?.ring?.isReading() == true
     fun currentInput(): Input? = input
 
     /** Only a drained/pause-fenced owner can release native input; main timeout keeps its explicit exception. */
@@ -181,7 +181,7 @@ internal class CaptureIoCoordinator(
         if (current.record !== record && !(record == null && current.externallyReleased.get())) return false
         synchronized(current.lifecycleLock) {
             check(current.externallyReleased.get() ||
-                (!current.storage.ring.status().reading && current.storage.ring.status().occupiedPackets == 0)) {
+                current.storage.ring.status().occupiedPackets == 0) {
                 "Input release overtook accepted PCM/native return"
             }
             input = null
@@ -271,7 +271,7 @@ internal class CaptureIoCoordinator(
             ring.inputFailed()
             current.failure = error
             // Every reserved lease reaches native-return acknowledgement, even malformed/error returns.
-            if (ring.status().reading) {
+            if (ring.isReading()) {
                 ring.complete(lease, buffer.apply { clear() }, 0, System.nanoTime(), null, System.currentTimeMillis())
             }
         }
