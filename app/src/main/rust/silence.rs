@@ -901,6 +901,8 @@ fn reverb_silence_calibrate(
 
 // JNI uses the caller's fixed direct scratch, never a pinned Java array for FFT work.
 use crate::jni::{Env, Object};
+#[path = "gate_packet.rs"]
+mod gate_packet;
 use core::ptr::{null, null_mut};
 
 #[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_scratchBytes"]

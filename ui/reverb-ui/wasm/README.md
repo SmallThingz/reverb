@@ -130,3 +130,15 @@ loop size. If result bit 4 is set, a real platform must check codec support
 first. The low nibble is silent rejection (0), FLAC format warning (1),
 invalid first/loop time (2/3), invalid first/loop size (4/5), both disabled
 in time/size mode (6/7), or valid input (8). No settings are saved.
+
+`home_snapshot(connection, current, generation, latest, facts)` takes four
+synthetic i64 sequence numbers and flags (bits 0–9): resolved, once enabled,
+full, loop enabled, established baseline, page chosen, previously listening,
+listening, active, changed buffer. Returns -1 for a stale sample; otherwise
+bits 1–3 are normalized flags, 4 means follow active, 5 means initial default.
+`home_poses()` packs two-bit poses (ready, recording, filled, disabled) indexed
+by enabled, active recording, one-shot and full in bits 0–3 respectively.
+`home_surface(facts)` takes range, saving range, visible, changed slot, mounted
+Home, same state, same environment, alive, attached, blob mounted, connected.
+It returns range Back, entering, freeze source bounds, unchanged Home and
+visualization eligibility in bits 0–4. Use mock data only; no capture APIs.

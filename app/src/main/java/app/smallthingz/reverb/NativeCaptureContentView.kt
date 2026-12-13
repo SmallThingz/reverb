@@ -80,11 +80,18 @@ internal class NativeCaptureContentView(
     fun bind(state: NativeCaptureUiState, nextEnvironment: ReverbViewEnvironment) {
         if (closed) return
         val changedEnvironment = environment !== nextEnvironment
+        val slot = state.rangeSnapshotBuffer
+        val plan = LibraryRouter.route(0x484f0001, (if (slot != null) 1 else 0) or
+            (if (state.rangeSavePending) 2 else 0) or (if (state.body.visualizerVisible) 4 else 0) or
+            (if (rangeOwner?.selectedBuffer != slot) 8 else 0) or (if (normal != null) 16 else 0) or
+            (if (current === state) 32 else 0) or (if (!changedEnvironment) 64 else 0))
+        if (plan and 8 != 0) {
+            transient.bind(state, environment)
+            return
+        }
         current = state
         environment = nextEnvironment
-        rangeBack.bind(state.rangeSnapshotBuffer != null && state.body.visualizerVisible && !state.rangeSavePending,
-            owner::dismissRangeExport)
-        val slot = state.rangeSnapshotBuffer
+        rangeBack.bind(plan and 1 != 0, owner::dismissRangeExport)
         if (slot == null) {
             if (rangeView != null) disposeRange()
             sourceGeometry = null
@@ -99,8 +106,7 @@ internal class NativeCaptureContentView(
             body.bind(state.body, state.selectedBuffer, owner.actions)
             owner.setHomeBlobMounted(body.view.isAttachedToWindow)
         } else {
-            val enteringRange = rangeOwner?.selectedBuffer != slot
-            if (enteringRange && !state.rangeSavePending) {
+            if (plan and 4 != 0) {
                 // Sample before detaching Home. The async snapshot belongs to this same morph.
                 val controller = if (slot == BufferSlot.ONE_SHOT) state.body.oneShotController else state.body.loopingController
                 sourceGeometry = rangeMorphSourceGeometry(lastHomeRoot, lastHomeBlob,
@@ -111,7 +117,7 @@ internal class NativeCaptureContentView(
             // Lease retirement clears the live frame, so the morph origin must already be frozen.
             owner.setHomeBlobMounted(false)
             normal?.let { bodyText?.close(); bodyText = null; removeView(it.view); it.close(); normal = null }
-            if (enteringRange) {
+            if (plan and 2 != 0) {
                 disposeRange()
                 val metrics = if (slot == BufferSlot.ONE_SHOT) state.body.oneShotMetrics else state.body.loopingMetrics
                 val created = NativeRangeExportOwner(context, lifecycleOwner, slot,

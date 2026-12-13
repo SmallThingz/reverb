@@ -99,6 +99,9 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     companion object {
         init { System.loadLibrary("reverb_file_move") }
 
+        @JvmStatic external fun timestampNative(start: Long, source: Long, rate: Int, hop: Int,
+            overflow: Int, offset: Int): Long
+
         @JvmStatic external fun calibrateNative(
             peaks: FloatArray, knots: IntArray, maxHz: Int, clearanceDb: Float,
         ): IntArray
@@ -108,6 +111,10 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
     private external fun analyzeNative(
         scratch: ByteBuffer, bytes: ByteArray, frames: Int, size: Int,
         channels: Int, width: Int, rate: Int, observe: Int, count: Int,
+    ): Int
+    private external fun packetNative(
+        scratch: ByteBuffer, carry: ByteArray, held: Int, bytes: ByteArray, offset: Int, count: Int,
+        size: Int, channels: Int, width: Int, rate: Int, start: Boolean, plans: LongArray,
     ): Int
     private external fun configureNative(
         scratch: ByteBuffer, size: Int, channels: Int, rate: Int, enabled: Boolean, points: IntArray,
@@ -162,14 +169,25 @@ internal class SilenceSpectrum(val sampleRate: Int, val channels: Int, val forma
         analyzeHop(bytes, frames, if (observeBoundaries) 3 else 0, 0)
     }
 
+    private fun prepareWindow(width: Int) {
+        if (width == span) return
+        for (i in 0 until width) window.put(i, 0.5 - 0.5 * cos(2 * PI * i / (width - 1)))
+        span = width
+    }
+
+    /** Only full analysis windows with no per-spectrum observer may be grouped. */
+    fun packet(carry: ByteArray, held: Int, bytes: ByteArray, offset: Int, count: Int,
+        start: Boolean, plans: LongArray): Int {
+        prepareWindow(size)
+        return packetNative(scratch, carry, held, bytes, offset, count, size, channels,
+            format.bytesPerSample, sampleRate, start, plans).also { check(it > 0) }
+    }
+
     // count 0: standalone probe. Positive: original hop. -1/-2: pending start/end.
     fun analyzeHop(bytes: ByteArray, frames: Int, edges: Int, count: Int): Int {
         require(frames in 1..size && bytes.size >= frames * frameBytes)
         val width = if (count >= 0 && frames in hop until size) frames else size
-        if (width != span) {
-            for (i in 0 until width) window.put(i, 0.5 - 0.5 * cos(2 * PI * i / (width - 1)))
-            span = width
-        }
+        prepareWindow(width)
         val result = analyzeNative(scratch, bytes, frames, size, channels, format.bytesPerSample,
             sampleRate, edges, count)
         check(result >= 0) { "Invalid silence analysis geometry" }
@@ -246,30 +264,23 @@ internal enum class SilenceGateDecision { QUIET, CONTINUATION, BASELINE }
 /** Preserve the rounding at the original hop and at a partial hop's One-shot overflow. */
 internal class KeptHopTimestamps(
     private val streamStartedAtMillis: Long,
-    private val sourceFrame: Long,
+    private var sourceFrame: Long,
     private val sampleRate: Int,
-    private val hopFrames: Int,
-) {
-    fun atFrame(frameOffset: Int): Long {
-        val withinHop = frameOffset % hopFrames
-        val hopOffset = (frameOffset - withinHop).toLong()
-        val hopSourceFrame = sourceFrame.coerceAtMost(Long.MAX_VALUE - hopOffset) + hopOffset
-        val hopMillis = recordingTimestampWithOffset(streamStartedAtMillis, frameMillis(hopSourceFrame))
-        return recordingTimestampWithOffset(hopMillis, frameMillis(withinHop.toLong()))
+    private var hopFrames: Int,
+) : (Int) -> Long {
+    // One audio owner. appendCapturedAt uses this mapper synchronously and never stores it.
+    fun beginRun(sourceFrame: Long, hopFrames: Int) {
+        this.sourceFrame = sourceFrame
+        this.hopFrames = hopFrames
     }
 
-    fun atOverflowFrame(firstOverflowFrame: Int, frameOffset: Int): Long {
-        val framesUntilNextHop = hopFrames - firstOverflowFrame % hopFrames
-        return if (frameOffset < framesUntilNextHop) {
-            recordingTimestampWithOffset(atFrame(firstOverflowFrame), frameMillis(frameOffset.toLong()))
-        } else atFrame(firstOverflowFrame + frameOffset)
-    }
+    override fun invoke(frameOffset: Int): Long = atFrame(frameOffset)
 
-    private fun frameMillis(frames: Long): Long {
-        val wholeSeconds = frames / sampleRate
-        if (wholeSeconds > Long.MAX_VALUE / 1000) return Long.MAX_VALUE
-        return recordingTimestampWithOffset(wholeSeconds * 1000, frames % sampleRate * 1000 / sampleRate)
-    }
+    fun atFrame(frameOffset: Int): Long = atOverflowFrame(0, frameOffset)
+
+    fun atOverflowFrame(firstOverflowFrame: Int, frameOffset: Int): Long =
+        SilenceSpectrum.timestampNative(streamStartedAtMillis, sourceFrame, sampleRate, hopFrames,
+            firstOverflowFrame, frameOffset).also { require(it >= 0L) }
 }
 
 /** One overlapping analysis window of latency, bounded memory, and byte-exact retained PCM. */
@@ -289,6 +300,7 @@ internal class SilenceGateStream(
     private val keptRunCapacity by lazy {
         CapturePcmBudget.forFormat(sampleRate, channels, format.bytesPerSample).maxReadBytes + hopBytes
     }
+    private var packetSpans: LongArray? = null
     private var keptRunScratch: ByteArray? = null
     private var keptRunBytes = 0
     private var keptRunSourceFrame = 0L
@@ -317,6 +329,10 @@ internal class SilenceGateStream(
         var cursor = offset
         val end = offset + count
         try {
+            if (runLimit != 0 && onSpectrum == null && count <= keptRunCapacity - hopBytes) {
+                deliverPacket(bytes, offset, count)
+                return
+            }
             while (cursor < end) {
                 val copied = minOf(end - cursor, (spectrum.size - frames) * spectrum.frameBytes)
                 bytes.copyInto(buffer, frames * spectrum.frameBytes, cursor, cursor + copied)
@@ -330,6 +346,51 @@ internal class SilenceGateStream(
             failed = true
             throw error
         }
+    }
+
+    // Source positions refer to the virtual concatenation of the held window
+    // and this packet. Only a retained run straddling both arrays needs scratch.
+    private fun deliverPacket(bytes: ByteArray, offset: Int, count: Int) {
+        val plans = packetSpans ?: LongArray(64).also { packetSpans = it }
+        val spans = spectrum.packet(buffer, frames, bytes, offset, count, config.enabled && atAnalysisStart, plans)
+        val stride = spectrum.frameBytes
+        val carried = frames * stride
+        var cursor = 0
+        for (i in 0 until spans) {
+            val plan = plans[i]
+            val consumed = (plan ushr 32).toInt()
+            val kept = plan.toInt() and Int.MAX_VALUE
+            if (kept > 0) {
+                val size = kept * stride
+                val from = (carried - cursor).coerceIn(0, size)
+                val source: ByteArray
+                val first: Int
+                when (from) {
+                    0 -> { source = bytes; first = offset + (cursor - carried) }
+                    size -> { source = buffer; first = cursor }
+                    else -> {
+                        source = scratchFor(size, keptRunCapacity)
+                        first = 0
+                        buffer.copyInto(source, 0, cursor, cursor + from)
+                        bytes.copyInto(source, from, offset, offset + (size - from))
+                    }
+                }
+                if (kept <= spectrum.hop) output.audio(source, first, size, sourceFrame)
+                else output.audioRun(source, first, size, sourceFrame, spectrum.hop)
+                retainedFrames += kept
+            }
+            if (plan.toInt() < 0) output.gap()
+            skippedFrames += consumed - kept
+            lastKept = consumed == kept
+            sourceFrame += consumed
+            cursor += consumed * stride
+        }
+        // Two or more hops consume the entire carry. The microphone's packet
+        // can be reused as soon as accept returns, unlike the held suffix.
+        val pending = count - (cursor - carried)
+        bytes.copyInto(buffer, 0, offset + count - pending, offset + count)
+        frames = pending / stride
+        atAnalysisStart = false
     }
 
     private fun emit(count: Int, runLimit: Int = 0, atAnalysisEnd: Boolean = false) {
@@ -373,14 +434,18 @@ internal class SilenceGateStream(
     private fun stageKeptHop(byteCount: Int, runLimit: Int) {
         if (keptRunBytes + byteCount > runLimit) flushKeptRun()
         val required = keptRunBytes + byteCount
-        val currentScratch = keptRunScratch
-        val scratch = if (currentScratch != null && currentScratch.size >= required) currentScratch else {
-            val capacity = maxOf(required, minOf((currentScratch?.size ?: 0) * 2, runLimit))
-            (currentScratch?.copyOf(capacity) ?: ByteArray(capacity)).also { keptRunScratch = it }
-        }
+        val scratch = scratchFor(required, runLimit)
         if (keptRunBytes == 0) keptRunSourceFrame = sourceFrame
         buffer.copyInto(scratch, keptRunBytes, 0, byteCount)
         keptRunBytes = required
+    }
+
+    private fun scratchFor(required: Int, limit: Int): ByteArray {
+        val old = keptRunScratch
+        if (old != null && old.size >= required) return old
+        val capacity = maxOf(required, minOf((old?.size ?: 0) * 2, limit))
+        return (if (old == null || keptRunBytes == 0) ByteArray(capacity) else old.copyOf(capacity))
+            .also { keptRunScratch = it }
     }
 
     private fun flushKeptRun() {

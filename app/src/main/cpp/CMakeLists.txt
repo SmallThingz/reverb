@@ -42,6 +42,7 @@ add_custom_command(OUTPUT "${lib}"
     DEPENDS "${src}/visualization.rs" "${src}/visualization_ffi.rs" "${src}/Cargo.toml" "${src}/Cargo.lock" "${src}/shuttle.rs" "${src}/library.rs"
         "${src}/recorder.rs"
         "${src}/silence.rs"
+        "${src}/gate_packet.rs"
         "${src}/retention_scheduler.rs"
         "${src}/retention_recovery.rs"
         "${src}/sample_window.rs"
@@ -64,7 +65,7 @@ add_custom_command(OUTPUT "${lib}"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs"
         "${ui}/src/quick_tiles.rs" "${ui}/src/layout.rs"
         "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs"
-        "${ui}/src/curve.rs" "${ui}/src/retention.rs" VERBATIM)
+        "${ui}/src/curve.rs" "${ui}/src/retention.rs" "${ui}/src/home.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")

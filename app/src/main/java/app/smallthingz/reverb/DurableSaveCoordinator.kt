@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.CapturePolicy.SaveProgress as Progress
+import app.smallthingz.reverb.CapturePolicy.SaveStep as Step
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -197,9 +199,10 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             persist(updated)
         }
         var lastProgressAt = 0L
-        fun publishProgress(progress: Float, force: Boolean = false) {
+        fun progress(phase: Progress, done: Long = 0L, total: Double = 1.0) {
             val now = android.os.SystemClock.elapsedRealtime()
-            if (CapturePolicy.saveProgressDue(force, now, lastProgressAt)) {
+            val progress = CapturePolicy.saveProgress(phase.ordinal, now, lastProgressAt, done, total)
+            if (progress >= 0f) {
                 lastProgressAt = now
                 DurableSaveJobs.publish(record.pending(SavePhase.SAVING, progress))
             }
@@ -210,7 +213,10 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             DurableSaveJobs.publish(record.pending(
                 if (record.stage == DurableSaveStage.QUEUED && record.error.isEmpty()) SavePhase.SAVING else SavePhase.RECOVERING,
             ))
-            if (record.stage == DurableSaveStage.WRITING) {
+            // The route is revalidated against the persisted stage after every effect.
+            // A provider or journal exception never advances it.
+            var step = Step.BEGIN.next(record.stage.code)
+            if (step == Step.RESET) {
                 val partial = record.output
                 if (partial == null && record.creationName.isNotEmpty()) {
                     if (!durableSaveCreationAttemptIsAbsent(context, record.request.directoryId, record.creationName)) {
@@ -268,17 +274,24 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                     }
                 }
                 commit(record.copy(stage = DurableSaveStage.QUEUED, output = null, fingerprint = null, creationName = "", error = ""))
+                step = step.next(record.stage.code)
             }
-            if (record.stage == DurableSaveStage.QUEUED) {
+            if (step == Step.WRITE) {
                 // One invocation owns this scratch across both complete verification passes.
                 val verificationScratch = ByteArray(64 * 1024)
                 val directory = journal.directory(id)
-                record.source.objects.forEachIndexed { index, proof ->
-                    checkActive()
-                    DurablePcmPins.verify(directory, proof, scratch = verificationScratch)
-                    publishProgress(0.10f * (index + 1) / record.source.objects.size)
+                fun verifySources(phase: Progress) {
+                    val objects = record.source.objects
+                    objects.forEachIndexed { index, proof ->
+                        checkActive()
+                        DurablePcmPins.verify(directory, proof, scratch = verificationScratch)
+                        progress(phase, index + 1L, objects.size.toDouble())
+                    }
                 }
+                verifySources(Progress.SOURCE)
                 val request = record.request
+                val bytesPerSecond = request.sampleRate.toLong() * request.channelCount * request.sampleFormat.bytesPerSample
+                val totalBytes = record.source.range.durationSeconds * bytesPerSecond
                 val tree = canonicalDocumentTreeId(request.directoryId)?.let(Uri::parse)
                 if (tree == null && request.directoryId != getOutputDirectoryId(context, null)) {
                     throw IOException("Saved destination is no longer available")
@@ -302,43 +315,36 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                         checkActive()
                         writer.write(bytes, offset, count)
                         DurableSaveFaultHooks.reached(id, "PCM_BATCH")
-                        val total = record.source.range.durationSeconds * request.sampleRate * request.channelCount * request.sampleFormat.bytesPerSample
-                        // PCM submission is only one phase: codec drain, complete output/source
-                        // verification, publication and pin retirement still own real work.
-                        publishProgress(0.10f + 0.55f * (writer.totalSampleBytesWritten / total).toFloat().coerceIn(0f, 1f))
+                        progress(Progress.PCM, writer.totalSampleBytesWritten, totalBytes)
                         count
                     }
                     checkActive()
                     if (writer.totalSampleBytesWritten <= 0) throw IOException("Save produced no PCM")
                 }
                 checkActive()
-                publishProgress(0.70f, force = true)
+                progress(Progress.DRAIN)
                 val fingerprint = writer.verify(context, checkActive)
-                publishProgress(0.80f, force = true)
-                record.source.objects.forEachIndexed { index, proof ->
-                    checkActive()
-                    DurablePcmPins.verify(directory, proof, scratch = verificationScratch)
-                    publishProgress(0.80f + 0.10f * (index + 1) / record.source.objects.size)
-                }
-                val duration = (writer.totalSampleBytesWritten * 1000.0 /
-                    (request.sampleRate.toLong() * request.channelCount * request.sampleFormat.bytesPerSample)).toLong()
+                progress(Progress.VERIFIED)
+                verifySources(Progress.RECHECK)
+                val duration = (writer.totalSampleBytesWritten * 1000.0 / bytesPerSecond).toLong()
                 commit(record.copy(stage = DurableSaveStage.VERIFIED, fingerprint = fingerprint,
                     materializedDurationMillis = duration))
                 DurableSaveFaultHooks.reached(id, "VERIFIED_DURABLE")
+                step = step.next(record.stage.code)
             }
-            if (record.stage == DurableSaveStage.VERIFIED || record.stage == DurableSaveStage.PUBLISHING) {
-                publishProgress(0.90f, force = true)
+            if (step == Step.PUBLISH || step == Step.REPLAY) {
+                progress(Progress.PUBLISH)
                 val target = record.output ?: throw IOException("Save output manifest is incomplete")
                 val fingerprint = record.fingerprint ?: throw IOException("Save verification manifest is incomplete")
                 if (!putVerifiedExportStaging(context, target, fingerprint, id)) {
                     throw IOException("Unable to persist verified save recovery")
                 }
                 checkActive()
-                val recovered = if (record.stage == DurableSaveStage.PUBLISHING)
+                val recovered = if (step == Step.REPLAY)
                     recoverDurableSavePublication(context, target, fingerprint) else null
                 val published = recovered ?: finalizeOutputTarget(context, target, fingerprint,
                     publicationProgress = { copied, total ->
-                        publishProgress(0.90f + 0.03f * (copied.toDouble() / total).toFloat().coerceIn(0f, 1f))
+                        progress(Progress.COPY, copied, total.toDouble())
                     },
                 ) { exactTarget ->
                     checkActive()
@@ -350,10 +356,11 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                 reservePublishedOutput(published)
                 DurableSaveFaultHooks.reached(id, "AFTER_RENAME_BEFORE_MANIFEST")
                 commit(record)
-                publishProgress(0.94f, force = true)
+                progress(Progress.PUBLISHED)
                 DurableSaveFaultHooks.reached(id, "PUBLISHED_DURABLE")
+                step = step.next(record.stage.code)
             }
-            if (record.stage != DurableSaveStage.PUBLISHED && record.stage != DurableSaveStage.COMPLETE) {
+            if (step != Step.CATALOG) {
                 throw IOException("Save cannot materialize from ${record.stage}")
             }
             var target = record.output ?: throw IOException("Published save identity is missing")
@@ -414,24 +421,42 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                 registerPublishedOutput()
             }
             DurableSaveFaultHooks.reached(id, "AFTER_CATALOG")
-            publishProgress(0.96f, force = true)
-            commit(record.copy(stage = DurableSaveStage.COMPLETE, error = ""))
-            DurableSaveFaultHooks.reached(id, "COMPLETE_DURABLE")
-            val completion = readPublishedSaveCompletionProof(context, target, fingerprint)
-                ?: throw IOException("Published save proof or suppression cleanup is pending")
-            if (adoptVerifiedRevision(completion.fingerprint)) registered = registerPublishedOutput()
-            if (!completion.retireSuppression(context, target)) {
-                throw IOException("Published save suppression cleanup is pending")
+            progress(Progress.CATALOG)
+            lateinit var completion: PublishedSaveCompletionProof
+            step = step.next(record.stage.code)
+            while (step != Step.DONE) {
+                var signal = Step.OK
+                when (step) {
+                    Step.COMMIT -> {
+                        commit(record.copy(stage = DurableSaveStage.COMPLETE, error = ""))
+                        DurableSaveFaultHooks.reached(id, "COMPLETE_DURABLE")
+                    }
+                    Step.PROVE -> {
+                        completion = readPublishedSaveCompletionProof(context, target, fingerprint)
+                            ?: throw IOException("Published save proof or suppression cleanup is pending")
+                        if (adoptVerifiedRevision(completion.fingerprint)) signal = Step.REVISED
+                    }
+                    Step.REBIND -> registered = registerPublishedOutput()
+                    Step.UNSUPPRESS -> if (!completion.retireSuppression(context, target)) signal = Step.FAILED
+                    Step.UNMARK -> {
+                        progress(Progress.CLEANUP)
+                        DurableSaveFaultHooks.reached(id, "BEFORE_STAGING_MARKER_RETIREMENT")
+                        if (!removeVerifiedExportStagingForJob(context, id, target.storageType, fingerprint)) signal = Step.FAILED
+                    }
+                    Step.UNPIN -> {
+                        DurableSaveFaultHooks.reached(id, "BEFORE_PIN_RELEASE")
+                        journal.releasePins(record)
+                    }
+                    Step.RETIRE -> {
+                        synchronized(journalLock) { journal.retireMetadata(record); pendingIds -= id }
+                        retired = true
+                    }
+                    Step.SUPPRESSION_PENDING -> throw IOException("Published save suppression cleanup is pending")
+                    Step.MARKER_PENDING -> throw IOException("Verified save recovery-marker cleanup is pending")
+                    else -> throw IOException("Save cannot retire from ${record.stage}")
+                }
+                step = step.next(record.stage.code, signal)
             }
-            publishProgress(0.98f, force = true)
-            DurableSaveFaultHooks.reached(id, "BEFORE_STAGING_MARKER_RETIREMENT")
-            if (!removeVerifiedExportStagingForJob(context, id, target.storageType, fingerprint)) {
-                throw IOException("Verified save recovery-marker cleanup is pending")
-            }
-            DurableSaveFaultHooks.reached(id, "BEFORE_PIN_RELEASE")
-            journal.releasePins(record)
-            synchronized(journalLock) { journal.retireMetadata(record); pendingIds -= id }
-            retired = true
             // This hook retains its post-retirement crash boundary. A hook failure cannot
             // recreate a retryable job after its journal and pending identity are gone.
             DurableSaveFaultHooks.reached(id, "AFTER_PIN_RELEASE")

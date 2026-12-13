@@ -329,3 +329,54 @@ unsafe extern "system" fn step(
     };
     (*ptr).apply(op, a, b)
 }
+
+// Started-service command lifetime is independent of the bounded writer
+// mailbox: an admitted command can post a completion behind the Stop tail.
+// A service stores count and close bit; each VM completion carries just its
+// own phase. A worker can claim its ticket without acquiring the service lock.
+// No queue pointers or callbacks are retained in native memory.
+#[export_name = "Java_app_smallthingz_reverb_CaptureCommandAdmission_nativeLifetime"]
+extern "system" fn lifetime(_: Env, _: Object, state: i64, event: i32) -> i64 {
+    const RESERVE: i32 = 1;
+    const CLAIM_WORK: i32 = 2;
+    const SETTLE: i32 = 3;
+    const CANCEL: i32 = 4;
+    const SEAL: i32 = 5;
+    const QUEUED: i64 = 1;
+    const EXECUTING: i64 = 2;
+    const ACTION: i64 = 4;
+    const CLOSED: i64 = 8;
+    const TICKET: i64 = 16;
+
+    let phase = state & 3;
+    let ledger = state & !7;
+    match event {
+        RESERVE if ledger & CLOSED == 0 => ledger
+            .checked_add(TICKET + QUEUED + ACTION)
+            .unwrap_or(ledger),
+        CLAIM_WORK if phase == QUEUED => EXECUTING | ACTION,
+        SETTLE | CANCEL if matches!(phase, QUEUED | EXECUTING) && ledger >= TICKET => {
+            let remaining = ledger - TICKET;
+            if event == SETTLE && remaining < TICKET { remaining | ACTION } else { remaining }
+        }
+        SEAL => ledger | CLOSED,
+        _ => ledger | phase,
+    }
+}
+
+// Retirement suppresses UI callbacks without consuming the eventual fallback.
+// Claim terminal delivery before entering either receiver (they may reenter).
+#[export_name = "Java_app_smallthingz_reverb_CaptureCommandFeedback_nativeFeedback"]
+extern "system" fn feedback(_: Env, _: Object, phase: i32, event: i32) -> i32 {
+    const LIVE: i32 = 0;
+    const RETIRED: i32 = 1;
+    const IGNORE: i32 = 2;
+    const SEND: i32 = 3;
+    const UNDELIVERED: i32 = 4;
+    match (phase, event) {
+        (LIVE | RETIRED, 0) => RETIRED,
+        (LIVE, 1) => SEND,
+        (RETIRED, 1) | (LIVE | RETIRED, 2) => UNDELIVERED,
+        _ => IGNORE,
+    }
+}

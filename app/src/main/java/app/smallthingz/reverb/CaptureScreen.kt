@@ -282,27 +282,6 @@ internal fun captureServiceInteractionReady(
 
 internal typealias CaptureBufferReadout = smallthingz.ui.reverb.home.ReverbHomeReadout
 
-internal data class CaptureResolvedBufferState(
-    val oneShotEnabled: Boolean,
-    val oneShotFull: Boolean,
-    val loopingEnabled: Boolean,
-)
-
-internal fun captureResolvedBufferState(
-    retentionMode: RetentionMode?,
-    oneShotEnabled: Boolean,
-    oneShotFull: Boolean,
-    loopingEnabled: Boolean,
-): CaptureResolvedBufferState {
-    val resolved = retentionMode != null
-    val resolvedOneShotEnabled = resolved && oneShotEnabled
-    return CaptureResolvedBufferState(
-        oneShotEnabled = resolvedOneShotEnabled,
-        oneShotFull = resolvedOneShotEnabled && oneShotFull,
-        loopingEnabled = resolved && loopingEnabled,
-    )
-}
-
 internal fun captureBufferReadout(
     retentionMode: RetentionMode?,
     disabled: Boolean,

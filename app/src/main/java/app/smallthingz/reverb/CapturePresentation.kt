@@ -1,23 +1,13 @@
 package app.smallthingz.reverb
 
-internal fun shouldApplyRecorderStateSnapshot(
-    snapshotConnectionGeneration: Long,
-    currentConnectionGeneration: Long,
-    snapshotGeneration: Long,
-    latestCommandGeneration: Long,
-): Boolean = snapshotConnectionGeneration == currentConnectionGeneration &&
-    snapshotGeneration >= latestCommandGeneration
+internal fun homeBufferFlags(mode: RetentionMode?, oneShot: Boolean, full: Boolean, looping: Boolean) =
+    (if (mode != null) 1 else 0) or (if (oneShot) 2 else 0) or (if (full) 4 else 0) or (if (looping) 8 else 0)
 
-internal fun captureSelectedBufferAfterRecorderState(
-    currentSelection: ReverbService.BufferSlot,
-    wasListening: Boolean,
-    previousActiveBuffer: ReverbService.BufferSlot?,
-    listening: Boolean,
-    activeBuffer: ReverbService.BufferSlot?,
-): ReverbService.BufferSlot {
-    if (!listening || activeBuffer == null) return currentSelection
-    return if (!wasListening || previousActiveBuffer != activeBuffer) activeBuffer else currentSelection
-}
+internal fun homeSelectionFlags(baseline: Boolean, selected: Boolean, wasListening: Boolean,
+    listening: Boolean, active: ReverbService.BufferSlot?, previous: ReverbService.BufferSlot?) =
+    (if (baseline) 16 else 0) or (if (selected) 32 else 0) or
+        (if (wasListening) 64 else 0) or (if (listening) 128 else 0) or
+        (if (active != null) 256 else 0) or (if (active != previous) 512 else 0)
 
 internal fun timelineSnapshotRequestIsCurrent(
     requestGeneration: Long,
@@ -49,12 +39,14 @@ internal fun captureBufferUiState(
     isListening: Boolean,
     activeBuffer: ReverbService.BufferSlot?,
 ): CaptureBufferUiState {
-    return when {
-        !enabled -> CaptureBufferUiState.DISABLED
-        isBufferActivelyRecording(bufferSlot, isListening, activeBuffer) -> CaptureBufferUiState.RECORDING
-        bufferSlot == ReverbService.BufferSlot.ONE_SHOT && oneShotFull -> CaptureBufferUiState.FILLED
-        else -> CaptureBufferUiState.READY
-    }
+    val index = (if (enabled) 1 else 0) or (if (isBufferActivelyRecording(bufferSlot, isListening, activeBuffer)) 2 else 0) or
+        (if (bufferSlot == ReverbService.BufferSlot.ONE_SHOT) 4 else 0) or (if (oneShotFull) 8 else 0)
+    return CaptureBufferUiState.entries[(HomePoses.table ushr (2 * index)) and 3]
+}
+
+// The native renderer calls captureBufferUiState while flipping. Resolve all poses once.
+private object HomePoses {
+    val table = LibraryRouter.route(0x484f0000, 0)
 }
 
 internal fun isCaptureBlockedByOtherBuffer(

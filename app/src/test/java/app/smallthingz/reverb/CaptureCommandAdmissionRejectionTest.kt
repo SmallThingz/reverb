@@ -151,4 +151,60 @@ class CaptureCommandAdmissionRejectionTest {
         assertFalse(admission.isActive())
         assertEquals(1, idle)
     }
+
+    @Test fun manyOutOfOrderTicketsCannotSettleOtherOwnersAfterClose() {
+        val admission = CaptureCommandAdmission()
+        val work = ArrayDeque<Runnable>()
+        val tails = ArrayDeque<Runnable>()
+        var commands = 0
+        var rejected = 0
+        var idle = 0
+        repeat(1024) {
+            assertTrue(admission.submit(
+                { true }, { tails.add(it) }, { idle++ }, { rejected++ }, { work.add(it) },
+            ) { commands++ })
+        }
+        admission.closeAdmission()
+        assertFalse(admission.submit({ error("closed") }, { error("closed") }, {}) {})
+        while (work.isNotEmpty()) {
+            val next = work.removeLast()
+            if (work.size % 2 == 0) next.run() else rejectCaptureCommandWork(next)
+            next.run()
+            rejectCaptureCommandWork(next)
+            assertTrue(admission.isActive())
+        }
+        assertEquals(512, commands)
+        assertEquals(512, rejected)
+        assertEquals(512, tails.size)
+        while (tails.isNotEmpty()) {
+            val tail = tails.removeLast()
+            if (tails.size % 2 == 0) tail.run() else rejectCaptureCommandWork(tail)
+            tail.run()
+            rejectCaptureCommandWork(tail)
+            assertEquals(tails.isNotEmpty(), admission.isActive())
+            assertEquals(if (tails.isEmpty()) 1 else 0, idle)
+        }
+    }
+
+    @Test fun synchronousCompletionAndRefusalCannotDebitTheNextLifetime() {
+        val admission = CaptureCommandAdmission()
+        var idle = 0
+        var stale: Runnable? = null
+        assertFalse(admission.submit({ true }, {
+            stale = it
+            it.run()
+            false
+        }, { idle++ }, enqueueCommand = { it.run(); false }) {})
+        assertEquals(1, idle)
+        val next = ArrayDeque<Runnable>()
+        assertTrue(admission.submit({ true }, { next.add(it) }, { idle++ }) {})
+        requireNotNull(stale).run()
+        rejectCaptureCommandWork(requireNotNull(stale))
+        assertTrue(admission.isActive())
+        assertEquals(1, idle)
+        next.removeFirst().run()
+        next.removeFirst().run()
+        assertEquals(2, idle)
+        assertFalse(admission.isActive())
+    }
 }

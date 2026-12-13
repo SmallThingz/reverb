@@ -139,6 +139,16 @@ internal object CapturePolicy {
         generation: Long, current: Long, receipt: Boolean): Int
     external fun saveProgressDue(forced: Boolean, now: Long, previous: Long): Boolean
     external fun orderSaves(scratch: LongArray, count: Int): Boolean
+    enum class SaveStep {
+        BEGIN, RESET, WRITE, PUBLISH, REPLAY, CATALOG, COMMIT, PROVE, REBIND, UNSUPPRESS,
+        UNMARK, UNPIN, RETIRE, DONE, SUPPRESSION_PENDING, MARKER_PENDING, INVALID;
+
+        fun next(stage: Int, signal: Int = OK): SaveStep = entries[saveStep(ordinal, stage, signal)]
+        companion object { const val FAILED = 0; const val OK = 1; const val REVISED = 2 }
+    }
+    enum class SaveProgress { SOURCE, PCM, DRAIN, VERIFIED, RECHECK, PUBLISH, COPY, PUBLISHED, CATALOG, CLEANUP }
+    external fun saveStep(previous: Int, stage: Int, signal: Int): Int
+    external fun saveProgress(step: Int, now: Long, previous: Long, done: Long, total: Double): Float
     external fun order(rates: IntArray, preference: Int): Int
 }
 

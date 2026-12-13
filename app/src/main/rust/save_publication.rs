@@ -75,7 +75,11 @@ pub extern "system" fn delivery(
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgressDue"]
 pub extern "system" fn progress(_: Env, _: Object, forced: u8, now: i64, previous: i64) -> u8 {
-    (forced != 0 || now.wrapping_sub(previous) >= 150) as u8
+    due(forced != 0, now, previous) as u8
+}
+
+fn due(forced: bool, now: i64, previous: i64) -> bool {
+    forced || now.wrapping_sub(previous) >= 150
 }
 
 // Old survivors precede incoming rows; ties preserve that order. The scratch
@@ -113,4 +117,84 @@ pub unsafe extern "system" fn order(env: Env, _: Object, array: Object, count: i
         }
     })
     .is_some() as u8
+}
+
+// Materialization is resumable only from a persisted stage. An interrupted
+// writer must return to QUEUED and verify again. A PUBLISHING receipt is
+// probed before any rename. Even COMPLETE replay must prove the current
+// revision before suppressions, staging metadata or source pins are released.
+const BEGIN: i32 = 0;
+const RESET: i32 = 1;
+const WRITE: i32 = 2;
+const PUBLISH: i32 = 3;
+const REPLAY: i32 = 4;
+const CATALOG: i32 = 5;
+const COMMIT: i32 = 6;
+const PROVE: i32 = 7;
+const REBIND: i32 = 8;
+const UNSUPPRESS: i32 = 9;
+const UNMARK: i32 = 10;
+const UNPIN: i32 = 11;
+const RETIRE: i32 = 12;
+const DONE: i32 = 13;
+const SUPPRESSION_PENDING: i32 = 14;
+const MARKER_PENDING: i32 = 15;
+const INVALID: i32 = 16;
+const FAILED: i32 = 0;
+const OK: i32 = 1;
+const REVISED: i32 = 2;
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStep"]
+pub extern "system" fn next(_: Env, _: Object, previous: i32, stage: i32, signal: i32) -> i32 {
+    match (previous, stage, signal) {
+        (BEGIN, 3, OK) => RESET,
+        (BEGIN | RESET, 2, OK) => WRITE,
+        (BEGIN | WRITE, 4, OK) => PUBLISH,
+        (BEGIN, 5, OK) => REPLAY,
+        (BEGIN, 6 | 7, OK) | (PUBLISH | REPLAY, 6, OK) => CATALOG,
+        (CATALOG, 6 | 7, OK) => COMMIT,
+        (COMMIT, 7, OK) => PROVE,
+        // A fresh identity must reach the catalog before releasing anything.
+        (PROVE, 7, REVISED) => REBIND,
+        (PROVE, 7, OK) | (REBIND, 7, OK) => UNSUPPRESS,
+        (UNSUPPRESS, 7, OK) => UNMARK,
+        (UNSUPPRESS, 7, FAILED) => SUPPRESSION_PENDING,
+        (UNMARK, 7, OK) => UNPIN,
+        (UNMARK, 7, FAILED) => MARKER_PENDING,
+        (UNPIN, 7, OK) => RETIRE,
+        (RETIRE, 7, OK) => DONE,
+        _ => INVALID,
+    }
+}
+
+// Sampled counters keep the original f32 rounding. Forced milestones must
+// remain visible even when an adjacent counter update just consumed its tick.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgress"]
+pub extern "system" fn save_progress(
+    _: Env,
+    _: Object,
+    step: i32,
+    now: i64,
+    previous: i64,
+    done: i64,
+    total: f64,
+) -> f32 {
+    let sampled = matches!(step, 0 | 1 | 4 | 6);
+    if sampled && !due(false, now, previous) {
+        return -1.;
+    }
+    let fraction = || ((done as f64 / total) as f32).clamp(0., 1.);
+    match step {
+        0 => 0.10 * done as f32 / total as f32,
+        1 => 0.10 + 0.55 * fraction(),
+        2 => 0.70,
+        3 => 0.80,
+        4 => 0.80 + 0.10 * done as f32 / total as f32,
+        5 => 0.90,
+        6 => 0.90 + 0.03 * fraction(),
+        7 => 0.94,
+        8 => 0.96,
+        9 => 0.98,
+        _ => -1.,
+    }
 }

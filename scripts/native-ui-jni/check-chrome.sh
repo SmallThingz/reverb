@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,layout,library_chrome,library_pending,library_progress,main_layers,onboarding_chrome,player_chrome,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_pending,library_progress,main_layers,onboarding_chrome,player_chrome,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -72,6 +72,10 @@ for (const size of [0, 1]) for (const value of [-1, 0, 1.5, 35791395, Number.MAX
 for (let flags = 0; flags < 32; flags++) for (const rate of [0, 48000]) for (const time of [-1, 0, 3])
     for (const bytes of [-1n, 0n, 1n, 4097n, 9223372036854775807n])
         console.log(exports.retention_form(flags, rate, 4, time, 0, bytes, 0n));
+console.log(exports.home_poses());
+for (let flags = 0; flags < 2048; flags++) console.log(exports.home_surface(flags));
+for (let flags = 0; flags < 1024; flags++) for (const sequence of [-1n, 0n, 1n])
+    console.log(exports.home_snapshot(1n, 1n, sequence, 0n, flags));
 JS
 cmp "$d/android.txt" "$d/wasm.txt"
 printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"

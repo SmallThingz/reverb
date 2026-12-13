@@ -1,7 +1,6 @@
 package app.smallthingz.reverb
 
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** A settled storage failure can be retried only by a new, explicitly owned command. */
 internal fun captureConfigurationRetryMayRun(
@@ -39,13 +38,26 @@ internal inline fun retryCaptureConfiguration(
 }
 
 /**
- * Short admission bookkeeping only. The supplied queue owns accepted work independently of the
- * screen; storage work must run on that queue, never while this admission monitor is held.
+ * Rust owns the shared live count, close gate and both claims of each ticket.
+ * Only the queue holds the two runnable references. The settlement tail never
+ * retains the command, its UI receiver or the admission-time callback.
  */
 internal class CaptureCommandAdmission {
+    private companion object {
+        const val RESERVE = 1
+        const val CLAIM = 2
+        const val SETTLE = 3
+        const val CANCEL = 4
+        const val CLOSE = 5
+        const val ACTION = 4L
+        const val PHASE = 3L
+        const val LEDGER = -8L
+        init { System.loadLibrary("reverb_file_move") }
+    }
+
+    private external fun nativeLifetime(state: Long, event: Int): Long
     private val lock = Any()
-    private val pending = HashSet<Any>()
-    private var closed = false
+    private var ledger = 0L
 
     fun submit(
         retainLifetime: () -> Boolean,
@@ -55,83 +67,88 @@ internal class CaptureCommandAdmission {
         enqueueCommand: (Runnable) -> Boolean = enqueue,
         command: () -> Unit,
     ): Boolean = synchronized(lock) {
-        if (closed) return@synchronized false
-        val ticket = Any()
-        pending += ticket
+        val grant = nativeLifetime(ledger, RESERVE)
+        if (grant and ACTION == 0L) return@synchronized false
+        val tail = Tail(grant and PHASE, onIdle)
+        ledger = grant and LEDGER
         var queued = false
         var retained = false
         try {
             retained = retainLifetime()
             if (!retained) return@synchronized false
-            val completion = CaptureCommandWork(
-                work = { if (finish(ticket)) onIdle() },
-                rejected = { if (finish(ticket)) onIdle() },
-            )
-            queued = enqueueCommand(CaptureCommandWork(work = {
-                try {
-                    command()
-                } finally {
-                    // Work may have posted a Stop seal/release tail to the same FIFO.
-                    // Keep lifetime ownership until that tail has passed, without waiting here.
-                    val completionQueued = try {
-                        enqueue(completion)
-                    } catch (_: RuntimeException) {
-                        false
-                    }
-                    if (!completionQueued) completion.run()
-                }
-            }, rejected = {
-                var rejectionFailure: Throwable? = null
-                try {
-                    onRejected()
-                } catch (error: Throwable) {
-                    rejectionFailure = error
-                    throw error
-                } finally {
-                    try {
-                        completion.run()
-                    } catch (error: Throwable) {
-                        val primary = rejectionFailure
-                        if (primary == null) throw error
-                        if (primary !== error) primary.addSuppressed(error)
-                    }
-                }
-            }))
+            queued = enqueueCommand(Command(tail, enqueue, command, onRejected))
             queued
         } finally {
-            if (!queued && finish(ticket) && retained) onIdle()
+            if (!queued) tail.finish(retained)
         }
     }
 
-    /** Rejects new submissions without cancelling work already transferred to the service. */
-    fun closeAdmission() = synchronized(lock) { closed = true }
+    fun closeAdmission() = synchronized(lock) { ledger = nativeLifetime(ledger, CLOSE) }
 
-    fun isActive(): Boolean = synchronized(lock) { pending.isNotEmpty() }
+    fun isActive(): Boolean = synchronized(lock) { ledger >= 16L }
 
-    private fun finish(ticket: Any): Boolean = synchronized(lock) {
-        pending.remove(ticket) && pending.isEmpty()
+    private inner class Tail(private var phase: Long, private val onIdle: () -> Unit) : CaptureCommandWork {
+        // Do not block the worker's initial claim on submission. No callback
+        // runs while this ticket monitor is held. Cancellation locks ledger first.
+        @Synchronized fun claim(): Boolean {
+            val grant = nativeLifetime(phase, CLAIM)
+            phase = grant and PHASE
+            return grant and ACTION != 0L
+        }
+
+        fun finish(retained: Boolean) {
+            val idle = synchronized(lock) {
+                synchronized(this) {
+                    val grant = nativeLifetime(ledger or phase, if (retained) SETTLE else CANCEL)
+                    ledger = grant and LEDGER
+                    phase = grant and PHASE
+                    grant and ACTION != 0L
+                }
+            }
+            if (idle) onIdle()
+        }
+
+        override fun run() = finish(true)
+        override fun reject() = finish(true)
+    }
+
+    private class Command(
+        val tail: Tail, val enqueue: (Runnable) -> Boolean, val command: () -> Unit, val onRejected: () -> Unit,
+    ) : CaptureCommandWork {
+        override fun run() {
+            if (!tail.claim()) return
+            try {
+                command()
+            } finally {
+                // A Stop can enqueue a seal/release tail. Hold the started
+                // lifetime until the following FIFO item, even on failure.
+                val posted = try { enqueue(tail) } catch (_: RuntimeException) { false }
+                if (!posted) tail.run()
+            }
+        }
+
+        override fun reject() {
+            if (!tail.claim()) return
+            try {
+                onRejected()
+            } catch (error: Throwable) {
+                try { tail.run() } catch (cleanup: Throwable) {
+                    if (cleanup !== error) error.addSuppressed(cleanup)
+                }
+                throw error
+            }
+            tail.run()
+        }
     }
 }
 
-/** Async dispatch rejection settles accepted work without executing its capture command. */
 internal fun rejectCaptureCommandWork(work: Runnable) {
     require(work is CaptureCommandWork)
     work.reject()
 }
 
-private class CaptureCommandWork(
-    private val work: () -> Unit,
-    private val rejected: () -> Unit,
-) : Runnable {
-    private val claimed = AtomicBoolean()
-
-    override fun run() {
-        if (claimed.compareAndSet(false, true)) work()
-    }
-
-    fun reject() {
-        if (claimed.compareAndSet(false, true)) rejected()
-    }
+private interface CaptureCommandWork : Runnable {
+    fun reject()
 }
 
 internal data class CaptureCommandOutcome<T>(val result: T, val errorMessage: String?)
@@ -177,9 +194,25 @@ internal class RecorderErrorState {
 }
 
 /** Only the UI feedback is retired on disposal; an accepted recorder command remains owned. */
-internal class CaptureCommandFeedback<T>(callback: (T) -> Boolean) {
+internal class CaptureCommandFeedback<T>(
+    private var owner: CaptureCommandUiOwner<T>?,
+    callback: (T) -> Boolean,
+) {
+    constructor(callback: (T) -> Boolean) : this(null, callback)
+
     private var callback: ((T) -> Boolean)? = callback
-    private var terminal = false
+
+    private companion object {
+        const val RETIRE = 0
+        const val CURRENT = 1
+        const val STALE = 2
+        const val IGNORE = 2
+        const val SEND = 3
+        init { System.loadLibrary("reverb_file_move") }
+    }
+
+    private var phase = 0
+    private external fun nativeFeedback(phase: Int, event: Int): Int
 
     /** A dead UI or failed post transfers the bound result to its non-UI terminal owner. */
     fun postIfCurrent(
@@ -203,12 +236,12 @@ internal class CaptureCommandFeedback<T>(callback: (T) -> Boolean) {
 
     @Synchronized
     private fun complete(value: T, ownerCurrent: Boolean, onUndelivered: (T) -> Unit): Boolean {
-        if (terminal) return false
-        terminal = true
+        phase = nativeFeedback(phase, if (ownerCurrent) CURRENT else STALE)
+        if (phase == IGNORE) return false
         val current = callback
-        callback = null
+        unlink()
         val delivered = try {
-            ownerCurrent && current?.invoke(value) == true
+            phase == SEND && current?.invoke(value) == true
         } catch (error: Throwable) {
             try {
                 onUndelivered(value)
@@ -223,6 +256,15 @@ internal class CaptureCommandFeedback<T>(callback: (T) -> Boolean) {
 
     @Synchronized
     fun retire() {
+        phase = nativeFeedback(phase, RETIRE)
+        unlink()
+    }
+
+    // Stale service callbacks and rejected main posts never enter the UI
+    // receiver. They must still unlink the same ticket before any fallback.
+    private fun unlink() {
+        owner?.forget(this)
+        owner = null
         callback = null
     }
 }
@@ -230,48 +272,35 @@ internal class CaptureCommandFeedback<T>(callback: (T) -> Boolean) {
 /** The production click adapter transfers work immediately and owns only terminal UI feedback. */
 internal class CaptureCommandUiOwner<T> {
     private val lock = Any()
-    private val pending = HashSet<CaptureCommandFeedback<T>>()
-    private var retired = false
+    private var pending: ArrayList<CaptureCommandFeedback<T>>? = ArrayList(1)
 
     fun submit(
         transfer: (CaptureCommandFeedback<T>) -> Boolean,
         onResult: (T) -> Boolean,
     ): Boolean {
-        lateinit var feedback: CaptureCommandFeedback<T>
-        feedback = CaptureCommandFeedback(
-            callback = { value ->
-                forget(feedback)
-                onResult(value)
-            },
-        )
-        synchronized(lock) {
-            if (retired) return false
-            pending += feedback
+        val feedback = synchronized(lock) {
+            val current = pending ?: return false
+            CaptureCommandFeedback(this, onResult).also { current.add(it) }
         }
         var accepted = false
         try {
             accepted = transfer(feedback)
             return accepted
         } finally {
-            if (!accepted) {
-                forget(feedback)
-                feedback.retire()
-            }
+            if (!accepted) feedback.retire()
         }
     }
 
-    private fun forget(feedback: CaptureCommandFeedback<T>) = synchronized(lock) {
-        pending.remove(feedback)
+    internal fun forget(feedback: CaptureCommandFeedback<T>) {
+        synchronized(lock) { pending?.remove(feedback) }
     }
 
     fun retire() {
-        val callbacks = synchronized(lock) {
-            retired = true
-            pending.toList().also { pending.clear() }
-        }
-        callbacks.forEach { it.retire() }
+        val callbacks = synchronized(lock) { pending.also { pending = null } }
+        callbacks?.forEach { it.retire() }
     }
 }
+
 /** A refused old start ID must not remove foreground protection from newer started work. */
 internal fun releaseStartedServiceIfCurrent(
     startId: Int,

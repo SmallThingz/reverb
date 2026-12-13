@@ -53,6 +53,33 @@ internal fun verifyCaptureIngestCosts(context: Context, report: StringBuilder) {
             })
             check(sequence == ROUNDS.toLong() * batch && q.isDrained())
             check(checkNotNull(last).copyOf(size).contentEquals(expected))
+
+            // A stable depth of two exposes the second move that an idle
+            // queue avoids. Exercise repeated slot and byte wrap. Count backing
+            // changes separately; never inspect bytes after releasing a packet.
+            var submitted = 0
+            var drained = 0
+            var swaps = 0
+            fun append() {
+                val stamp = (++submitted).toByte()
+                source.put(0, stamp).put(size - 1, stamp.toInt().inv().toByte())
+                check(q.complete(checkNotNull(q.reserve(id, size)), source, size, 4, null, 5))
+            }
+            fun consume() {
+                val packet = checkNotNull(q.poll())
+                check(packet.lease.sequence == ++sequence)
+                val bytes = q.transferToWriter(packet)
+                val stamp = (++drained).toByte()
+                check(bytes[0] == stamp && bytes[size - 1] == stamp.toInt().inv().toByte())
+                if (bytes !== last) swaps++
+                last = bytes
+                q.completePacket(packet)
+            }
+            append(); append()
+            val backlog = ingestCost("split_queue_backlog", size, batch) { append(); consume() }
+            rows.put(backlog.put("scratch_changes", swaps).put("measured_and_warmup_packets", drained))
+            consume(); consume()
+            check(q.isDrained() && submitted == drained && drained == ROUNDS * batch + 2)
         }
         result.put("passed", true)
     } catch (failure: Throwable) {

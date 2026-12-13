@@ -95,10 +95,8 @@ internal class NativeCaptureUiOwner(
     private var isListening = false
     private var activeBuffer: BufferSlot? = null
     private var isSaving = false
-    private var oneShotDurationSeconds = 0f
-    private var oneShotPayloadBytes = 0L
-    private var loopingDurationSeconds = 0f
-    private var loopingPayloadBytes = 0L
+    private var oneShotMetrics = BufferMetrics(0f, 0L)
+    private var loopingMetrics = BufferMetrics(0f, 0L)
     private var oneShotEnabled = true
     private var oneShotFull = false
     private var loopingEnabled = true
@@ -250,8 +248,7 @@ internal class NativeCaptureUiOwner(
     fun sampledBlobActivity(slot: BufferSlot): Float = latestBlobActivity[if (slot == BufferSlot.ONE_SHOT) 0 else 1]
 
     private fun snapshot() = NativeCaptureUiState(
-        ReverbHomeBodyState(activeBuffer, BufferMetrics(oneShotDurationSeconds, oneShotPayloadBytes),
-            BufferMetrics(loopingDurationSeconds, loopingPayloadBytes), oneShotEnabled, oneShotFull,
+        ReverbHomeBodyState(activeBuffer, oneShotMetrics, loopingMetrics, oneShotEnabled, oneShotFull,
             loopingEnabled, resolvedRetentionMode, isListening, isSaving, service != null,
             serviceStateHydrated, isPreparingRange, oneShotBlobController, loopingBlobController,
             visualizerVisible, skipSilenceEnabled, serviceBindingRejected),
@@ -260,6 +257,28 @@ internal class NativeCaptureUiOwner(
         showExportClampDialog, clampWarningSeconds, rangeSnapshot, rangeSnapshotBuffer, saveStatus, errorMessage,
         rangeSavePending,
     )
+
+    // StateFlow suppresses equivalent emissions, but would still allocate both
+    // snapshots on every idle poll. Controllers are immutable for this owner.
+    private fun matchesOwner(last: NativeCaptureUiState): Boolean =
+        last.body.activeBuffer == activeBuffer && last.body.listening == isListening &&
+        last.body.oneShotMetrics === oneShotMetrics &&
+        last.body.loopingMetrics === loopingMetrics &&
+        last.body.oneShotEnabled == oneShotEnabled && last.body.oneShotFull == oneShotFull &&
+        last.body.loopingEnabled == loopingEnabled && last.body.retentionMode == resolvedRetentionMode &&
+        last.body.saving == isSaving && last.body.serviceConnected == (service != null) &&
+        last.body.serviceStateHydrated == serviceStateHydrated && last.body.preparingRange == isPreparingRange &&
+        last.body.visualizerVisible == visualizerVisible && last.body.skipSilenceEnabled == skipSilenceEnabled &&
+        last.body.serviceBindingRejected == serviceBindingRejected &&
+        last.selectedBuffer == selectedBuffer &&
+        last.pendingClearBuffer == pendingClearBuffer &&
+        last.clearStatus == bufferClearStatus?.takeIf { activeClearOperationId == it.operationId } &&
+        last.showExportClamp == showExportClampDialog &&
+        last.clampWarningSeconds.toBits() == clampWarningSeconds.toBits() &&
+        last.rangeSnapshot === rangeSnapshot &&
+        last.rangeSnapshotBuffer == rangeSnapshotBuffer &&
+        last.saveStatus == saveStatus && last.errorMessage == errorMessage &&
+        last.rangeSavePending == rangeSavePending
 
     private fun publish() {
         val previous = mutableState.value
@@ -274,7 +293,7 @@ internal class NativeCaptureUiOwner(
                 null -> { latestBlobActivity.fill(0f); oneShotBlobController.clear(); loopingBlobController.clear() }
             }
         }
-        mutableState.value = snapshot()
+        if (!matchesOwner(previous)) mutableState.value = snapshot()
         restartClearPoll()
         restartFeedbackDeadline()
     }
@@ -296,7 +315,10 @@ internal class NativeCaptureUiOwner(
     }
     private fun reconcileVisualizationLease() {
         val recorder = service
-        if (!screenAlive.get() || !attached || !visualizerVisible || !homeBlobMounted || recorder == null) {
+        val plan = LibraryRouter.route(0x484f0001, (if (visualizerVisible) 4 else 0) or
+            (if (screenAlive.get()) 128 else 0) or (if (attached) 256 else 0) or
+            (if (homeBlobMounted) 512 else 0) or (if (recorder != null) 1024 else 0))
+        if (plan and 16 == 0 || recorder == null) {
             closeVisualizationLease()
         } else if (visualization == null) {
             visualization = serviceUiOwner.visualizationLease(recorder, lifecycleOwner, view,
@@ -368,33 +390,32 @@ internal class NativeCaptureUiOwner(
                 oneShotIsEnabled: Boolean, oneShotIsFull: Boolean, loopingIsEnabled: Boolean,
                 retentionMode: RetentionMode?, exporting: Boolean) {
                 if (pendingStatePoll === this) pendingStatePoll = null
-                if (!shouldApplyRecorderStateSnapshot(requestConnectionGeneration,
-                        serviceUiOwner.connectionGeneration, commandGeneration,
-                        bookkeeping.latestListeningCommandGeneration)) return
+                val plan = LibraryRouter.homeSnapshot(requestConnectionGeneration, serviceUiOwner.connectionGeneration,
+                    commandGeneration, bookkeeping.latestListeningCommandGeneration,
+                    homeBufferFlags(retentionMode, oneShotIsEnabled, oneShotIsFull, loopingIsEnabled) or
+                        homeSelectionFlags(bookkeeping.hasRecorderSelectionBaseline, bufferSelection != null,
+                            isListening, listeningEnabled, activeBufferSlot, activeBuffer))
+                if (plan < 0) return
                 bookkeeping.latestListeningCommandGeneration = commandGeneration
-                val previousListening = isListening
-                val previousActiveBuffer = activeBuffer
                 isListening = listeningEnabled
                 activeBuffer = activeBufferSlot
-                oneShotDurationSeconds = oneShotSeconds; oneShotPayloadBytes = oneShotBytes
-                loopingDurationSeconds = loopingSeconds; loopingPayloadBytes = loopingBytes
-                val resolved = captureResolvedBufferState(retentionMode, oneShotIsEnabled, oneShotIsFull, loopingIsEnabled)
-                oneShotEnabled = resolved.oneShotEnabled; oneShotFull = resolved.oneShotFull
-                loopingEnabled = resolved.loopingEnabled; resolvedRetentionMode = retentionMode
+                oneShotMetrics = oneShotMetrics.updated(oneShotSeconds, oneShotBytes)
+                loopingMetrics = loopingMetrics.updated(loopingSeconds, loopingBytes)
+                oneShotEnabled = plan and 2 != 0
+                oneShotFull = plan and 4 != 0
+                loopingEnabled = plan and 8 != 0
+                resolvedRetentionMode = retentionMode
                 val receiverAttached = bookkeeping.activeSaveReceiver != null
                 saveStatus = reconcileCaptureExportStatus(exporting, receiverAttached, saveStatus,
                     cancellable = recorder.currentExportCancellable())
                 isSaving = captureExportUiBusy(exporting, receiverAttached, saveStatus)
                 serviceStateHydrated = true
-                if (bookkeeping.hasRecorderSelectionBaseline) {
-                    bufferSelection = captureSelectedBufferAfterRecorderState(selectedBuffer,
-                        previousListening, previousActiveBuffer, listeningEnabled, activeBufferSlot)
-                } else {
-                    // The first snapshot establishes recorder history for later start/switch detection.
-                    bufferSelection = bufferSelection ?: activeBufferSlot ?: defaultStartupBufferSlot(
-                        resolved.oneShotEnabled, resolved.oneShotFull, resolved.loopingEnabled)
-                    bookkeeping.hasRecorderSelectionBaseline = true
+                bufferSelection = when (plan and 48) {
+                    16 -> checkNotNull(activeBufferSlot)
+                    32 -> defaultStartupBufferSlot(oneShotEnabled, oneShotFull, loopingEnabled)
+                    else -> selectedBuffer
                 }
+                bookkeeping.hasRecorderSelectionBaseline = true
                 publish()
             }
         }
@@ -404,6 +425,9 @@ internal class NativeCaptureUiOwner(
         }
         recorder.getState(callback)
     }
+
+    private fun BufferMetrics.updated(seconds: Float, bytes: Long) =
+        if (this.bytes == bytes && this.seconds.toBits() == seconds.toBits()) this else BufferMetrics(seconds, bytes)
 
     private fun restartClearPoll() {
         val recorder = service
@@ -621,7 +645,7 @@ internal class NativeCaptureUiOwner(
     private fun exportCustom(slot: BufferSlot) {
         if (!serviceStateHydrated || isSaving || isPreparingRange) return
         val recorder = service ?: return
-        val seconds = (if (slot == BufferSlot.ONE_SHOT) oneShotDurationSeconds else loopingDurationSeconds).coerceAtLeast(0f)
+        val seconds = (if (slot == BufferSlot.ONE_SHOT) oneShotMetrics.seconds else loopingMetrics.seconds).coerceAtLeast(0f)
         if (seconds <= 0f) {
             AppFeedbackCenter.post(resources.getString(R.string.nothing_to_export), FeedbackTone.INFO); return
         }

@@ -4,6 +4,7 @@
 
 pub mod curve;
 pub mod gesture;
+pub mod home;
 pub mod layers;
 pub mod layout;
 pub mod onboarding;

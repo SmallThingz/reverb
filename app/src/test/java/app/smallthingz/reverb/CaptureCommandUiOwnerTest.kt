@@ -473,4 +473,26 @@ class CaptureCommandUiOwnerTest {
         assertFalse(feedback.deliver(outcome) { fallbackCalls++ })
         assertEquals(1, fallbackCalls)
     }
+
+    @Test
+    fun staleOwnerAndRefusedPostsUnlinkEveryTerminalReceiverWithoutWaitingForDisposal() {
+        val ui = CaptureCommandUiOwner<Int>()
+        val pending = ui.javaClass.getDeclaredField("pending").apply { isAccessible = true }
+        val queue = ArrayDeque<Runnable>()
+        var fallbacks = 0
+        repeat(512) { i ->
+            assertTrue(ui.submit(
+                transfer = { result ->
+                    val posted = result.postIfCurrent(
+                        i, { i % 2 == 0 && queue.add(it) }, { false }, { fallbacks++ },
+                    )
+                    if (posted) queue.removeFirst().run()
+                    assertFalse(result.deliver(i) { error("duplicate fallback") })
+                    true
+                }, onResult = { error("retired receiver") },
+            ))
+        }
+        assertEquals(512, fallbacks)
+        assertEquals(0, (pending.get(ui) as Collection<*>).size)
+    }
 }

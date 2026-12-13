@@ -105,3 +105,19 @@ pub extern "C" fn retention_form(
 ) -> i32 {
     reverb_ui::retention::form(facts, rate, frame, [first, looping], [a, b])
 }
+
+/// Synthetic screens only. These exports do not access a recorder.
+#[no_mangle]
+pub extern "C" fn home_snapshot(connection: i64, current: i64, generation: i64, latest: i64, facts: i32) -> i32 {
+    reverb_ui::home::snapshot(connection, current, generation, latest, facts)
+}
+
+#[no_mangle]
+pub extern "C" fn home_poses() -> i32 {
+    reverb_ui::home::poses()
+}
+
+#[no_mangle]
+pub extern "C" fn home_surface(facts: i32) -> i32 {
+    reverb_ui::home::surface(facts)
+}

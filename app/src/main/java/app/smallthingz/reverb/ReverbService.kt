@@ -3435,6 +3435,7 @@ open class ReverbService : Service() {
             silenceGateSlot = slot
             silenceGateEpoch = epoch
             silenceGateStream = SilenceGateStream(rate, channels, format, silenceGateConfig, object : SilenceGateOutput {
+                private val timestamps = KeptHopTimestamps(batchStartedAtMillis, 0L, rate, 1)
                 override fun audio(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long) {
                     if (!captureGateOutputMayCommit(epoch, persistenceInterruptedCaptureEpoch)) return
                     appendCapturedAudio(bytes, offset, count, slot,
@@ -3442,7 +3443,7 @@ open class ReverbService : Service() {
                 }
                 override fun audioRun(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long, hopFrames: Int) {
                     if (!captureGateOutputMayCommit(epoch, persistenceInterruptedCaptureEpoch)) return
-                    val timestamps = KeptHopTimestamps(batchStartedAtMillis, sourceFrame, rate, hopFrames)
+                    timestamps.beginRun(sourceFrame, hopFrames)
                     appendCapturedAudio(bytes, offset, count, slot, timestamps.atFrame(0), silenceGateDrainOwner, timestamps)
                 }
                 override fun gap() {
@@ -3608,7 +3609,7 @@ open class ReverbService : Service() {
         drainOwner: AcceptedCaptureReadOwner? = null,
         keptHopTimestamps: KeptHopTimestamps? = null,
     ) {
-        val chunkStartMillisAtFrame = keptHopTimestamps?.let { it::atFrame }
+        val chunkStartMillisAtFrame = keptHopTimestamps
         when (captureBufferSlot) {
             BufferSlot.LOOPING -> {
                 if (loopingBufferEnabled) {

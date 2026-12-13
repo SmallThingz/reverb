@@ -46,6 +46,20 @@ neither Rust owner invokes a callback. A single writer
 post covers all wakes until entry; failure revokes that post and grants only
 one cleanup owner. An empty mailbox skips the ticket search.
 
+A normal positive read has four Rust transitions: reserve, publish with
+writer/read post grants, enter writer with TAKE, and settle. The paired steps
+take the mailbox monitor before the ring monitor. A pending control or a
+missing packet leaves the writer grant intact for regular fence dispatch.
+The split queue entry points still support recovery and boundary tests.
+
+A started-service lifetime can span both a command and a later completion.
+Rust tracks the live count and close gate separately from the mailbox slots.
+Each completion carries its own phase. A worker can claim initial execution
+or rejection under the ticket monitor alone; settlement takes the ledger
+lock before the ticket monitor. A stale command cannot release a later one.
+UI delivery is independent: retiring a receiver preserves one eventual
+fallback. Both accepted and undelivered terminals unlink the receiver.
+
 ## Reproduce
 
 Linux with a JDK 21 JAVA_HOME, Kotlin/JVM (tested 2.4), C compiler and
@@ -64,3 +78,12 @@ compares full packet handoffs, not Android recorder throughput, RAM or power.
 Run CaptureRingOwnershipTest for concurrent producer/consumer wrap, forced
 release and late callback coverage. Device qualification still requires
 the capture reliability selectors and screen-off tests.
+
+
+In the isolated Android reliability APK, `capture_ingest_benchmark` exercises
+the real Handler pump at four fixed payload sizes, with read/writer thread
+CPU, copy identity and clock calibration. `capture_ingest_costs` separately
+times empty polls, drained flags, direct-to-array copies and the *split* queue
+API. Both selectors use synthetic PCM and write app-private JSON. Neither
+selector opens a microphone. Do not sum/subtract microkernel medians to infer
+the cost of a concurrent handoff or treat saturated runs as battery tests.

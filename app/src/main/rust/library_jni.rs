@@ -18,6 +18,9 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_save(keyed: u8, index: i32, off
     reverb_library_save(i32::from(keyed), index, offset, actual_index, actual_offset));
 route!(Java_app_smallthingz_reverb_LibraryRouter_reveal(begin: u8, hits: u8, current: u8, suppressed: u8) -> i32,
     reverb_library_reveal(begin, hits, current, suppressed));
+route!(Java_app_smallthingz_reverb_LibraryRouter_homeSnapshot(connection: i64, current: i64,
+    generation: i64, latest: i64, facts: i32) -> i32,
+    reverb_ui::home::snapshot(connection, current, generation, latest, facts));
 route!(Java_app_smallthingz_reverb_LibraryRouter_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64,
     reverb_main_navigate(state, event, target, a, b));
 route!(Java_app_smallthingz_reverb_LibraryRouter_duration(event: i32, value: i32, maximum: i32, flags: i32) -> i32,
