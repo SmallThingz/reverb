@@ -18,7 +18,9 @@ and use Back to review your choices. Get started opens **Home**. Or append
 `#home`, `#library` or `#settings` to the file URL to jump to a settled screen.
 
 - **Home**: switch buffers, tap the centre for a simulated listening pose,
-  or move the start marker in the range preview. Save and clear are disabled.
+  or move the start marker in the range preview. A buffer turned off in setup
+  stays viewable. Its Off control links back to setup instead of simulating
+  recording. Save and clear are disabled.
 - **Library**: select a sample to expand its waveform. Drag the marker or
   use the arrow keys. Selecting another row collapses the first.
 - **Settings**: switch the theme, retention display and sample audio choices.

@@ -117,8 +117,9 @@ fn render() -> String {
     }
     write!(
         html,
-        ".primary{{{PRIMARY}}}.quiet{{{QUIET}}}{}</style><body><main>",
-        app::STYLE
+        ".primary{{{PRIMARY}}}.quiet{{{QUIET}}}{}{}</style><body><main>",
+        app::STYLE,
+        app::buffer_styles()
     )
     .unwrap();
     let pages = [

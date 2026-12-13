@@ -32,28 +32,66 @@ fn bar(library: bool) -> String {
     format!("<header>{left}<span class='brand' aria-hidden='true'>R</span>{settings}</header>")
 }
 
+// Compile the same pose facts as CapturePresentation.captureBufferUiState.
+// The simulated switch may remain checked while a different page is visible;
+// a disabled page must still show Off and offer setup, not a capture control.
+pub fn buffer_styles() -> String {
+    let mut css = String::new();
+    for (slot, radio, slot_bits) in [("shot", "single", 4), ("loop", "repeating", 0)] {
+        for enabled in [false, true] {
+            let condition = if enabled {
+                ":checked"
+            } else {
+                ":not(:checked)"
+            };
+            let page = format!("main:has(#{slot}{condition}) #home");
+            if !enabled {
+                writeln!(css, "{page} label:has(#{radio}){{opacity:.6}}").unwrap();
+            }
+            for listening in [false, true] {
+                let facts = slot_bits | i32::from(enabled) | (i32::from(listening) << 1);
+                let pose = (home::poses() >> (facts * 2)) & 3;
+                let condition = if listening {
+                    ":checked"
+                } else {
+                    ":not(:checked)"
+                };
+                let show = match pose {
+                    0 => ".blob, .blob>.ready",
+                    1 => ".blob, .blob>.listening",
+                    3 => ".off",
+                    _ => unreachable!("no full buffer in the preview"),
+                };
+                writeln!(css,
+                    "{page}:has(#{radio}:checked):has(#simulate{condition}) :is({show}){{display:flex}}"
+                ).unwrap();
+            }
+        }
+    }
+    css
+}
+
 fn home_view() -> String {
-    let poses = home::poses();
-    let readout = |facts: usize, once: &str, looping: &str| {
-        let icon = match (poses >> (facts * 2)) & 3 {
-            0 => EQ,
-            1 => "<svg aria-hidden='true' viewBox='0 0 24 24'><path d='M9 5V19M15 5V19' style='stroke-width:4'/></svg>",
-            _ => unreachable!("only ready and listening samples"),
-        };
-        format!("<span>{icon}<span>{once} MiB</span><span>{looping} MiB</span></span>")
+    let readout = |class: &str, icon: &str, once: &str, looping: &str| {
+        format!(
+            "<span class='{class}'>{icon}<span>{once} MiB</span><span>{looping} MiB</span></span>"
+        )
     };
+    let pause = "<svg aria-hidden='true' viewBox='0 0 24 24'><path d='M9 5V19M15 5V19' style='stroke-width:4'/></svg>";
+    let off = text("buffer_disabled");
     let once = text("buffer_one_shot");
     let looping = text("buffer_loop");
     format!(
         "<section id='home' tabindex='-1' aria-label='Reverb home'>{}
         <article>
-          <label class='blob'><input type='checkbox' role='switch' aria-label='Simulate recording'>
+          <label class='blob'><input id='simulate' type='checkbox' role='switch' aria-label='Simulate recording'>
             {}{}
           </label>
+          <a class='off' href='#buffers' aria-label='{off} · Review buffers'>{off}</a>
           <div class='dock'>
             <div class='segments' role='radiogroup' aria-label='Buffer'>
               <label><input type='radio' name='slot' id='single'>{ONE_SHOT}{once}</label>
-              <label><input type='radio' name='slot' checked>{LOOP}{looping}</label>
+              <label><input type='radio' name='slot' id='repeating' checked>{LOOP}{looping}</label>
             </div>
             <div class='actions'>
               <button disabled aria-label='{}'>{}</button>
@@ -68,8 +106,8 @@ fn home_view() -> String {
           <button popovertarget='preview-range' popovertargetaction='hide'>{}</button>
         </div></section>",
         bar(false),
-        readout(1, "9.3", "18.7"),
-        readout(3, "9.4", "18.8"),
+        readout("ready", EQ, "9.3", "18.7"),
+        readout("listening", pause, "9.4", "18.8"),
         text("record_all_memory"),
         icon(SAVE),
         text("export_range_title"),
@@ -328,11 +366,11 @@ button:focus-visible,summary:focus-visible,select:focus-visible,
 #home article{display:grid;grid-template-rows:1fr auto;justify-items:center;align-items:center;padding-bottom:10px}
 .blob,.segments label{position:relative}
 .blob input,.segments input{position:absolute;inset:0;width:100%;height:100%;opacity:0}
-.blob{border-radius:50%;padding:0;background:var(--field);width:min(132px,70cqw);aspect-ratio:1;margin:16px 0}
-.blob>span{display:grid;text-align:center;justify-items:center;gap:8px;width:100%;font:1rem ui-monospace,monospace;color:var(--muted)}
+.off{align-items:center;justify-content:center;text-decoration:none;font:1rem ui-monospace,monospace;color:var(--muted)}
+.blob,.off{display:none;border-radius:50%;padding:0;background:var(--field);width:min(132px,70cqw);aspect-ratio:1;margin:16px 0}
+.blob>span{display:none;flex-direction:column;text-align:center;align-items:center;gap:8px;width:100%;font:1rem ui-monospace,monospace;color:var(--muted)}
 .blob:has(:checked){background:var(--marker)}
 .blob svg{color:inherit;width:35px}
-.blob:has(:checked)>span:first-of-type,.blob:not(:has(:checked))>span:last-of-type,
 #home:has(#single:checked) .blob span span:last-child,#home:not(:has(#single:checked)) .blob span span:first-of-type{display:none}
 .dock{width:min(100%,252px);padding:5px;border-radius:26px}
 .segments{padding:3px;gap:2px;flex-wrap:wrap}
@@ -407,6 +445,25 @@ select{display:block;font:400 .935rem/1.4rem system-ui;color:var(--ink);width:10
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_slot_only_exposes_setup_even_with_the_simulated_switch_checked() {
+        let css = buffer_styles();
+        assert_eq!(css.matches("{display:flex}").count(), 8);
+        for (slot, radio) in [("shot", "single"), ("loop", "repeating")] {
+            for (switch, pose) in [(":checked", ".listening"), (":not(:checked)", ".ready")] {
+                for (when, control) in [
+                    (":checked", format!(".blob, .blob>{pose}")),
+                    (":not(:checked)", ".off".into()),
+                ] {
+                    assert!(css.contains(&format!(
+                        "main:has(#{slot}{when}) #home:has(#{radio}:checked):has(#simulate{switch}) :is({control})"
+                    )));
+                }
+            }
+        }
+        assert!(home_view().contains("href='#buffers' aria-label='Off · Review buffers'"));
+    }
 
     #[test]
     fn waveform_axes_match_playback_and_range_clocks() {
