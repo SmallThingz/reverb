@@ -70,7 +70,6 @@ internal class NativeLibraryScrollOwner(
     private var scope: CoroutineScope? = null
     private var channel: Channel<Event>? = null
     private var router: NativeDragPointerRouter? = null
-    private var listener: Job? = null
     private var mutating = false
     private var countingConsumption = false
     private var consumedY = 0
@@ -92,10 +91,10 @@ internal class NativeLibraryScrollOwner(
         }
     }
     private sealed interface Event {
-        data object Start : Event
-        data class Delta(val value: Offset) : Event
-        data class Stop(val velocity: Velocity) : Event
-        data object Cancel : Event
+        object Start : Event
+        class Delta(val y: Float) : Event
+        open class Stop(val velocityY: Float) : Event
+        object Cancel : Stop(0f)
     }
     private val scrollListener = object : RecyclerView.OnScrollListener() {
         override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
@@ -108,8 +107,8 @@ internal class NativeLibraryScrollOwner(
             ensureListener()
             channel?.trySend(Event.Start)
         }
-        override fun delta(physicalDelta: Offset) { channel?.trySend(Event.Delta(physicalDelta)) }
-        override fun stop(physicalVelocity: Velocity) { channel?.trySend(Event.Stop(physicalVelocity)) }
+        override fun delta(physicalDelta: Offset) { channel?.trySend(Event.Delta(physicalDelta.y)) }
+        override fun stop(physicalVelocity: Velocity) { channel?.trySend(Event.Stop(physicalVelocity.y)) }
         override fun cancel() { channel?.trySend(Event.Cancel) }
     }
 
@@ -155,7 +154,6 @@ internal class NativeLibraryScrollOwner(
     override fun onViewAttachedToWindow(view: View) {
         if (closed || scope != null) return
         scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
-        channel = Channel(Channel.UNLIMITED)
         val configuration = ViewConfiguration.get(view.context)
         router = NativeDragPointerRouter(NativeDragAxis.VERTICAL,
             { configuration.scaledTouchSlop.toFloat() }, { configuration.scaledMaximumFlingVelocity.toFloat() },
@@ -167,27 +165,27 @@ internal class NativeLibraryScrollOwner(
         fraction = NativeLibraryScrollAccumulator()
         channel?.close()
         channel = null
-        listener = null
         router?.reset()
         router = null
         overscroll.dispose()
     }
     private fun ensureListener() {
-        if (listener != null) return
+        if (channel != null) return
         val scope = scope ?: return
-        val events = channel ?: return
-        listener = scope.launch {
+        val events = Channel<Event>(Channel.UNLIMITED)
+        channel = events
+        scope.launch {
             while (isActive) {
-                var event = events.receive()
-                if (event !is Event.Start) continue
+                if (events.receive() !is Event.Start) continue
                 try {
-                    mutate(MutatePriority.UserInput) {
-                        while (event !is Event.Stop && event !is Event.Cancel) {
-                            (event as? Event.Delta)?.let { scroll(it.value.y, NativeVerticalScrollSource.USER_INPUT) }
+                    val velocity = mutate(MutatePriority.UserInput) {
+                        var event = events.receive()
+                        while (event !is Event.Stop) {
+                            if (event is Event.Delta) scroll(event.y, NativeVerticalScrollSource.USER_INPUT)
                             event = events.receive()
                         }
-                    }
-                    val velocity = (event as? Event.Stop)?.velocity?.y ?: 0f
+                        event
+                    }.velocityY
                     scope.launch { stopped(velocity) }
                 } catch (_: CancellationException) {
                     scope.launch { stopped(0f) }

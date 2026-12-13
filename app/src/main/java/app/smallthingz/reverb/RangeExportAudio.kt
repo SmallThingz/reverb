@@ -48,7 +48,6 @@ private class PreviewTrackScrubHandle(
 
 private const val PREVIEW_SAMPLE_RATE = 24_000
 private const val SHUTTLE_PREFERRED_SAMPLE_RATE = 96_000
-private const val SHUTTLE_FALLBACK_SAMPLE_RATE = 48_000
 private const val PREVIEW_FRAMES_PER_BATCH = 1_200
 private const val SCRUB_AUDITION_SECONDS = 0.14
 private const val SCRUB_AUDITION_LEAD_SECONDS = 0.02
@@ -588,52 +587,31 @@ internal fun sanitizedShuttlePositionSeconds(positionSeconds: Double): Double =
 internal fun sanitizedShuttleSourceRate(sourceRate: Float): Float =
     ShuttleMotion.standalone(sourceRate, bounded = true).rate
 
-internal fun shuttleSampleRateCandidates(preferredMinBufferBytes: Int): List<Int> =
-    if (preferredMinBufferBytes > 0) {
-        listOf(SHUTTLE_PREFERRED_SAMPLE_RATE, SHUTTLE_FALLBACK_SAMPLE_RATE)
-    } else {
-        listOf(SHUTTLE_FALLBACK_SAMPLE_RATE)
-    }
-
-private data class ShuttleTrackRequest(
-    val sampleRate: Int,
-    val useLibraryOutput: Boolean = false,
-    val audioSessionId: Int? = null,
-)
-
-internal fun <T> createShuttleWithSampleRateFallback(
-    preferredMinBufferBytes: Int,
-    onConfigurationReleaseFailure: (Throwable) -> Unit,
-    create: (Int, (Throwable) -> Unit) -> T,
-): Pair<T, Int> = createShuttleTrackWithFallback(preferredMinBufferBytes, onConfigurationReleaseFailure) { request, report ->
-    create(request.sampleRate, report)
-}
-
-private inline fun <T> createShuttleTrackWithFallback(
+internal inline fun <T> createShuttleWithSampleRateFallback(
     preferredMinBufferBytes: Int,
     noinline onConfigurationReleaseFailure: (Throwable) -> Unit,
-    libraryPlaybackRate: Int? = null,
-    libraryPlaybackAudioSessionId: Int? = null,
-    create: (ShuttleTrackRequest, (Throwable) -> Unit) -> T,
+    sourceRate: Int? = null,
+    ordinary: Boolean = false,
+    playbackSession: Int? = null,
+    create: (rate: Int, music: Boolean, session: Int?, report: (Throwable) -> Unit) -> T,
 ): Pair<T, Int> {
-    val requests = buildList {
-        libraryPlaybackRate?.let { rate ->
-            // Try the ordinary session on the matching output before the existing independent path.
-            libraryPlaybackAudioSessionId?.let { add(ShuttleTrackRequest(rate, useLibraryOutput = true, audioSessionId = it)) }
-            add(ShuttleTrackRequest(rate, useLibraryOutput = true))
-        }
-        shuttleSampleRateCandidates(preferredMinBufferBytes).forEach { add(ShuttleTrackRequest(it)) }
-    }
+    // Pop a request only after its predecessor failed. The session itself stays on Android.
+    var plan = ShuttlePcmNative.trackPlan(preferredMinBufferBytes, sourceRate ?: 0, ordinary, playbackSession != null)
     var earlierFailure: Exception? = null
-    for (request in requests) {
+    while (plan != 0L) {
+        val request = plan.toInt()
+        val rate = (request and 0x3fff) * 10
+        val music = request and 0x4000 != 0
+        val session = if (request and 0x8000 != 0) playbackSession else null
         try {
             // Configuration rejection may fall back, but its owner's actual release failure
             // must be reported before a later success discards that primary exception.
-            return create(request, onConfigurationReleaseFailure) to request.sampleRate
+            return create(rate, music, session, onConfigurationReleaseFailure) to rate
         } catch (error: Exception) {
             val previous = earlierFailure
             if (previous != null) error.addSuppressed(previous)
             earlierFailure = error
+            plan = plan ushr 16
         }
     }
     throw earlierFailure ?: IOException("No shuttle sample rate is available")
@@ -1389,11 +1367,7 @@ internal class TimelineAudioPreviewController(
             checkShuttleCurrent()
             val channelCount = source.channelCount
             val frameBytes = pcm16FrameBytes(channelCount)
-            // Match Library playback attributes and the source rate for common PCM formats.
-            // A 96 kHz FAST request can select a mixer that cannot grant FAST at that rate.
-            val libraryPlaybackRate = source.nativeSampleRate?.takeIf {
-                ordinaryAuthority != null && (it == 44_100 || it == SHUTTLE_FALLBACK_SAMPLE_RATE)
-            }
+            val nativeRate = source.nativeSampleRate
             val (owned, shuttleSampleRate) = timeShuttleStage(token, { PreviewShuttleStage.CREATE_TRACK }) {
                 val preferredMinBufferBytes = runCatching {
                     AudioTrack.getMinBufferSize(
@@ -1402,12 +1376,13 @@ internal class TimelineAudioPreviewController(
                         AudioFormat.ENCODING_PCM_16BIT,
                     )
                 }.getOrDefault(0)
-                createShuttleTrackWithFallback(
+                createShuttleWithSampleRateFallback(
                     preferredMinBufferBytes = preferredMinBufferBytes,
                     onConfigurationReleaseFailure = ::reportTrackReleaseFailure,
-                    libraryPlaybackRate = libraryPlaybackRate,
-                    libraryPlaybackAudioSessionId = ordinaryAuthority?.playbackAudioSessionId,
-                ) { (sampleRate, useLibraryOutput, audioSessionId), onConfigurationReleaseFailure ->
+                    sourceRate = nativeRate,
+                    ordinary = ordinaryAuthority != null,
+                    playbackSession = ordinaryAuthority?.playbackAudioSessionId,
+                ) { sampleRate, useLibraryOutput, audioSessionId, onConfigurationReleaseFailure ->
                     val grainBufferBytes = (SHUTTLE_GRAIN_OUTPUT_SECONDS * sampleRate).roundToInt() * frameBytes
                     createTrack(
                         token = token,

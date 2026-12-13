@@ -36,6 +36,11 @@ import org.robolectric.util.ReflectionHelpers
     shadows = [ServiceStateOsShadow::class, ShuttleEndpointAudioTrackShadow::class, LibraryScrubTrackBuilderShadow::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class ShuttleLibraryOutputPolicyTest {
+    @Test fun savedSessionUsesExactSharedIdBeforeSameRateFreshMusicFallback() {
+        verifyPolicy(48_000, ordinary = true, rejectFirstConfiguration = true,
+            sessionId = 92734, expected = listOf(ordinaryRequest(48_000).copy(session = 92734), ordinaryRequest(48_000)))
+    }
+
     @Test fun ordinary44100WavRequestsNativeMediaMusicAndDefaultMode() = verifyOrdinaryNativeRate(44_100)
 
     @Test fun ordinary48000WavRequestsNativeMediaMusicAndDefaultMode() = verifyOrdinaryNativeRate(48_000)
@@ -58,6 +63,7 @@ class ShuttleLibraryOutputPolicyTest {
         ordinary: Boolean,
         expected: List<LibraryScrubTrackBuilderShadow.Request>,
         rejectFirstConfiguration: Boolean = false,
+        sessionId: Int? = null,
     ) {
         val root = Files.createTempDirectory("library-shuttle-output-")
         val previousRoot = ServiceStateOsShadow.fixtureRoot
@@ -68,7 +74,7 @@ class ShuttleLibraryOutputPolicyTest {
         val errors = ConcurrentLinkedQueue<Throwable>()
         val clock = AtomicLong(1_000_000_000L)
         val handoffs = AtomicInteger()
-        val authority = if (ordinary) RecordingScrubAuthority(RecordingScrubKey(1L, 1L)) else null
+        val authority = if (ordinary) RecordingScrubAuthority(RecordingScrubKey(1L, 1L), playbackAudioSessionId = sessionId) else null
         try {
             val recording = makeRecording(root.toFile(), sourceRate)
             if (rejectFirstConfiguration) {
@@ -179,13 +185,13 @@ class ShuttleLibraryOutputPolicyTest {
 class LibraryScrubTrackBuilderShadow {
     @RealObject lateinit var builder: AudioTrack.Builder
 
-    data class Request(val sampleRate: Int, val usage: Int, val contentType: Int, val performanceMode: Int)
+    data class Request(val sampleRate: Int, val usage: Int, val contentType: Int, val performanceMode: Int, val session: Int = 0)
 
     @Implementation fun build(): AudioTrack {
         val format = ReflectionHelpers.getField<AudioFormat>(builder, "mFormat")
         val attributes = ReflectionHelpers.getField<AudioAttributes>(builder, "mAttributes")
         val mode = ReflectionHelpers.getField<Int>(builder, "mPerformanceMode")
-        requests.add(Request(format.sampleRate, attributes.usage, attributes.contentType, mode))
+        requests.add(Request(format.sampleRate, attributes.usage, attributes.contentType, mode, ReflectionHelpers.getField<Int>(builder, "mSessionId")))
         return Shadow.directlyOn<AudioTrack, AudioTrack.Builder>(builder, AudioTrack.Builder::class.java, "build")
     }
 

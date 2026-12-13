@@ -52,10 +52,43 @@ class RangeExportAudioOwnershipTest {
     }
 
     @Test
-    fun shuttlePrefers96kAndFallsBackWhenUnsupported() {
-        assertEquals(listOf(96_000, 48_000), shuttleSampleRateCandidates(4_096))
-        assertEquals(listOf(48_000), shuttleSampleRateCandidates(0))
-        assertEquals(listOf(48_000), shuttleSampleRateCandidates(-2))
+    fun shuttleTriesExactOutputPolicyInOrderThroughEveryFailedPrefix() {
+        data class Request(val rate: Int, val music: Boolean, val session: Int?)
+        for (source in listOf(null, 32_000, 44_100, 48_000, 96_000))
+        for (ordinary in listOf(false, true))
+        for (session in listOf(null, 0, 9157, Int.MIN_VALUE, Int.MAX_VALUE))
+        for (minimum in listOf(-2, 0, 4096)) {
+            val expected = buildList {
+                if (ordinary && (source == 44_100 || source == 48_000)) {
+                    if (session != null) add(Request(source, true, session))
+                    add(Request(source, true, null))
+                }
+                if (minimum > 0) add(Request(96_000, false, null))
+                add(Request(48_000, false, null))
+            }
+            for (rejections in 0..expected.size) {
+                val failures = List(rejections) { IOException("rejected $it") }
+                val attempts = mutableListOf<Request>()
+                val report: (Throwable) -> Unit = { throw AssertionError(it) }
+                try {
+                    val (selected, rate) = createShuttleWithSampleRateFallback(minimum, report,
+                        source, ordinary, session) { hz, music, id, cleanup ->
+                        assertSame(report, cleanup)
+                        val request = Request(hz, music, id)
+                        attempts += request
+                        if (attempts.size <= rejections) throw failures[attempts.lastIndex]
+                        request
+                    }
+                    assertEquals(expected[rejections], selected)
+                    assertEquals(selected.rate, rate)
+                } catch (failure: IOException) {
+                    assertEquals(expected.size, rejections)
+                    assertSame(failures.last(), failure)
+                }
+                assertEquals(expected.take(rejections + 1), attempts)
+                failures.zipWithNext { earlier, later -> assertSame(earlier, later.suppressed.single()) }
+            }
+        }
     }
 
     @Test
@@ -64,7 +97,7 @@ class RangeExportAudioOwnershipTest {
         val cleanupFailures = mutableListOf<Throwable>()
         val (created, sampleRate) = createShuttleWithSampleRateFallback(
             4_096, { cleanupFailures += it },
-        ) { rate, _ ->
+        ) { rate, _, _, _ ->
             attempts += rate
             if (rate == 96_000) throw IOException("96 kHz track rejected")
             "track"
@@ -80,7 +113,7 @@ class RangeExportAudioOwnershipTest {
     fun shuttleFallbackFailureRetainsPreferredFailure() {
         val cleanupFailures = mutableListOf<Throwable>()
         val failure = org.junit.Assert.assertThrows(IOException::class.java) {
-            createShuttleWithSampleRateFallback<Unit>(4_096, { cleanupFailures += it }) { rate, _ ->
+            createShuttleWithSampleRateFallback<Unit>(4_096, { cleanupFailures += it }) { rate, _, _, _ ->
                 throw IOException("$rate rejected")
             }
         }

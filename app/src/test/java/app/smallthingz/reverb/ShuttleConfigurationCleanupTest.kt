@@ -44,7 +44,7 @@ class ShuttleConfigurationCleanupTest {
                 events += "cleanup"
                 reports += it
             },
-        ) { sampleRate, reportCleanup ->
+        ) { sampleRate, _, _, reportCleanup ->
             events += "create-$sampleRate"
             (if (sampleRate == 96_000) preferred else fallback).configured(reportCleanup)
         }
@@ -72,7 +72,7 @@ class ShuttleConfigurationCleanupTest {
             createShuttleWithSampleRateFallback(
                 preferredMinBufferBytes = 4_096,
                 onConfigurationReleaseFailure = { reports += it },
-            ) { rate, reportCleanup ->
+            ) { rate, _, _, reportCleanup ->
                 (if (rate == 96_000) preferred else fallback).configured(reportCleanup)
             }
         }
@@ -97,7 +97,7 @@ class ShuttleConfigurationCleanupTest {
                 createShuttleWithSampleRateFallback(
                     preferredMinBufferBytes = 0,
                     onConfigurationReleaseFailure = { reports += it },
-                ) { rate, reportCleanup ->
+                ) { rate, _, _, reportCleanup ->
                     attemptedRates += rate
                     owner.configured(reportCleanup)
                 }
@@ -122,7 +122,7 @@ class ShuttleConfigurationCleanupTest {
         val (owner, _) = createShuttleWithSampleRateFallback(
             preferredMinBufferBytes = 4_096,
             onConfigurationReleaseFailure = { reports += it },
-        ) { rate, reportCleanup ->
+        ) { rate, _, _, reportCleanup ->
             (if (rate == 96_000) preferred else fallback).configured(reportCleanup)
         }
 
@@ -146,7 +146,7 @@ class ShuttleConfigurationCleanupTest {
                 reports += it
                 throw IllegalStateException("cleanup reporter failed")
             },
-        ) { rate, reportCleanup ->
+        ) { rate, _, _, reportCleanup ->
             (if (rate == 96_000) preferred else fallback).configured(reportCleanup)
         }
 

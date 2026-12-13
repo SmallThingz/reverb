@@ -88,3 +88,12 @@ fn nominal_phase_rounds_exact_halves_up_in_both_directions() {
         assert_eq!(shift(half, rate), 3);
     }
 }
+
+#[test]
+fn ordinary_and_fast_48k_requests_remain_distinct() {
+    let requests = grain::track_plan(1, 48_000, true, true);
+    let lanes = [0, 16, 32, 48].map(|shift| (requests >> shift) as u16);
+    assert_eq!(lanes, [0xc000 | 4800, 0x4000 | 4800, 9600, 4800]);
+    assert_eq!(grain::track_plan(0, 44_100, true, false), (4800 << 16) | 0x4000 | 4410);
+    assert_eq!(grain::track_plan(-1, 44_100, false, true), 4800);
+}

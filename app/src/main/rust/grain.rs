@@ -219,3 +219,23 @@ pub fn command(
     let offset = pitch.to_bits() - 1.0_f32.to_bits();
     (i64::from(flags) << 56) | (i64::from(offset) << 32) | i64::from(rate.to_bits())
 }
+
+/// Build from last resort to first choice. Each 16-bit lane is the exact
+/// rate in tens of Hz plus output flags. Music at 48 kHz is not a duplicate
+/// of the 48 kHz low-latency speech fallback, even without a shared session.
+pub fn track_plan(preferred_min: i32, source_rate: i32, ordinary: bool, session: bool) -> i64 {
+    const MUSIC: i64 = 1 << 14;
+    const SHARE: i64 = 1 << 15;
+    let mut plan = 48_000 / 10;
+    if preferred_min > 0 {
+        plan = (plan << 16) | (96_000 / 10);
+    }
+    if ordinary && matches!(source_rate, 44_100 | 48_000) {
+        let native = MUSIC | i64::from(source_rate / 10);
+        plan = (plan << 16) | native;
+        if session {
+            plan = (plan << 16) | native | SHARE;
+        }
+    }
+    plan
+}

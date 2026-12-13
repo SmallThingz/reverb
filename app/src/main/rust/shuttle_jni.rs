@@ -259,3 +259,10 @@ extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_commandStep(
 ) -> i64 {
     crate::grain::command(rate, bounded != 0, start, end, old_start, old_end, direction)
 }
+
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_trackPlan(
+    _: Env, _: Object, preferred_min: i32, source_rate: i32, ordinary: u8, session: u8,
+) -> i64 {
+    crate::grain::track_plan(preferred_min, source_rate, ordinary != 0, session != 0)
+}

@@ -64,6 +64,9 @@ internal object ShuttlePcmNative {
         state: LongArray, sampleRate: Int, event: Int, now: Long, age: Long, queued: Long, sample: Long,
     ): Boolean
 
+    // Four 16-bit requests, low first. Bits 0..13 carry Hz / 10; 14 = music, 15 = share session.
+    external fun trackPlan(preferredMin: Int, sourceRate: Int, ordinary: Boolean, session: Boolean): Long
+
     external fun commandStep(
         rate: Float, bounded: Boolean, start: Double, end: Double, oldStart: Double, oldEnd: Double, direction: Int,
     ): Long
