@@ -52,5 +52,6 @@ internal class ReverbSlotLayout {
         const val LIBRARY = 8
         const val REFRESH = 9
         const val UNDO = 10
+        const val MAIN_FEEDBACK = 11
     }
 }

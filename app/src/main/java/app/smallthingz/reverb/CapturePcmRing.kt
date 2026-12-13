@@ -193,7 +193,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         }
         require(result >= 0)
         reading = null
-        if (result == 0L) return 0
+        // A zero-byte ACK can grant just a delayed reader retry, never a PCM slot.
+        if (result == 0L || count == 0) return result.toInt()
         val plan = result.toInt() and 8191
         source.position(0)
         if (plan and SCATTER == 0) {

@@ -223,6 +223,10 @@ impl Mailbox {
         1
     }
 
+    pub(crate) fn idle_for_empty_read(&self) -> bool {
+        self.occupied == 0 && self.closed == 0 && self.failed == 0
+    }
+
     pub(crate) fn request_writer(&mut self) -> i32 {
         self.apply(REQUEST_WRITER, 0, 0)
     }

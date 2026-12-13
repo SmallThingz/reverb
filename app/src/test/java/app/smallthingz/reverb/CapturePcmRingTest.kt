@@ -21,6 +21,68 @@ class CapturePcmRingTest {
         return q.transferToWriter(packet).copyOf(packet.byteCount).also { q.completePacket(packet) }
     }
 
+    @Test fun idleEmptyPumpKeepsRetryPacingWithoutWriterGrantsUntilActualFailure() {
+        val q = ring()
+        val commands = CaptureControlMailbox<Unit>()
+        val source = ByteBuffer.allocateDirect(8)
+        fun ack(lease: CapturePcmRing.Lease, bytes: Int = 0) =
+            commands.withPump { q.publish(it, lease, source, bytes, 2, null, 0) }
+        assertTrue(q.claimReadKick(false))
+        repeat(2) { round ->
+            repeat(CapturePcmRing.MAX_CONSECUTIVE_EMPTY_READS - 1) {
+                val plan = ack(requireNotNull(q.reserve(identity(), 8)))
+                assertEquals(CapturePcmRing.POST_READER or (20 shl 13), plan)
+                assertFalse(commands.enterWriter())
+                assertFalse(q.claimReadKick(false))
+                assertEquals(-1L, q.claimReadRetryMillis())
+                assertTrue(q.isDrained())
+            }
+            val last = requireNotNull(q.reserve(identity(), 8))
+            if (round == 0) {
+                val plan = ack(last, 8)
+                assertTrue(plan and CapturePcmRing.POST_WRITER != 0)
+                assertTrue(plan and CapturePcmRing.POST_READER != 0)
+                assertEquals(0, plan ushr 13)
+                val pcm = requireNotNull(commands.withPump { q.takeDispatched(it) })
+                assertSame(last, pcm.lease)
+                assertFalse(q.completePacket(pcm))
+            } else {
+                assertThrows(java.io.IOException::class.java) { ack(last) }
+                assertTrue(q.isReading())
+                q.inputFailed()
+                assertFalse(q.complete(last, source, 0, 0, null, 0))
+                assertFalse(q.readPosted())
+                assertTrue(q.claimFailure())
+                assertFalse(q.claimFailure())
+            }
+        }
+    }
+
+    @Test fun zeroAckLeavesBlockedFenceBacklogCloseAndRetirementOnOriginalDispatchPath() {
+        for (case in 0..6) {
+            val q = ring()
+            val commands = CaptureControlMailbox<Unit>()
+            assertTrue(q.claimReadKick(false))
+            if (case == 0 || case == 1) append(q, byteArrayOf(1, 2))
+            if (case == 1) assertNotNull(q.takeForWriter(Long.MAX_VALUE))
+            if (case == 0 || case == 1) assertTrue(q.claimReadKick(false))
+            val lease = requireNotNull(q.reserve(identity(), 8))
+            when (case) {
+                2 -> q.reserveFence(false)
+                3 -> assertEquals(CaptureControlMailbox.Admission.ACCEPTED,
+                    commands.offer(CaptureControlMailbox.Kind.NORMAL, {}, {}, {}))
+                4 -> commands.closeAdmission()
+                5 -> q.stop(false)
+                6 -> { q.revokeInput(); assertTrue(q.retireInput(false)) }
+            }
+            val plan = commands.withPump { q.publish(it, lease, ByteBuffer.allocate(0), 0, 0, null, 0) }
+            assertEquals("case=$case", 0, plan)
+            assertFalse(q.isReading())
+            assertFalse(q.readPosted())
+            assertEquals(CaptureControlMailbox.Wake.POST, commands.requestWriter())
+        }
+    }
+
     @Test fun dispatchedPumpKeepsExactlyOnePostAndWrapsSlotsAndPcmTogether() {
         val q = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
         val commands = CaptureControlMailbox<Unit>()

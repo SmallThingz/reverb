@@ -466,6 +466,11 @@ impl Ring {
     }
 
     #[allow(dead_code)]
+    pub fn claim_idle_retry(&mut self) -> i64 {
+        if self.can_close() && self.empty > 0 { self.claim_read(true, false) - 1 } else { -1 }
+    }
+
+    #[allow(dead_code)]
     pub fn claim_after_audio(&mut self) -> bool {
         self.claim_read(true, false) == 1
     }

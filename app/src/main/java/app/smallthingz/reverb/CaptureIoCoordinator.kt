@@ -233,11 +233,9 @@ internal class CaptureIoCoordinator(
             val captureStart = if (count > 0 && current.captureClockRequested())
                 current.record.lastReadStartedAtNanos(endedNanos) else null
             if (!current.mayComplete(lease)) ring.stop(preserveInFlight = false)
-            if (count > 0) {
-                grants = commands.withPump {
-                    ring.publish(it, lease, buffer, count, endedNanos, captureStart, endedMillis)
-                }
-            } else ring.complete(lease, buffer, count, endedNanos, captureStart, endedMillis)
+            grants = commands.withPump {
+                ring.publish(it, lease, buffer, count, endedNanos, captureStart, endedMillis)
+            }
         } catch (error: Throwable) {
             ring.inputFailed()
             current.failure = error
@@ -251,7 +249,7 @@ internal class CaptureIoCoordinator(
         val delay = if (grants != 0) {
             if (grants and CapturePcmRing.POST_WRITER != 0 && !dispatchClaimedWriter()) return
             if (grants and CapturePcmRing.POST_READER == 0 || input !== current) return
-            0L
+            (grants ushr 13).toLong() // zero for PCM; native retry delay for empty reads
         } else {
             if (input !== current) return
             wakeWriter()

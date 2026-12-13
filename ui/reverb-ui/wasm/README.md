@@ -105,11 +105,13 @@ is the same two-pass physical-pixel geometry Android uses. Supply safe insets
 and use a negative child width to measure. Split the returned i64 into high
 (width) and low (height) words; their top two bits indicate fixed (01) or
 maximum (10) extent. Supply the measured size to get signed x and y instead.
-Slot numbers 0–10: full, range editor, save cue, spinner, first-run feedback,
-onboarding page, footer, library header, library body, refresh and undo.
+Slot numbers 0–11: full, range editor, save cue, spinner, first-run feedback,
+onboarding page, footer, library header, library body, refresh, undo and Main feedback.
 Use the measured footer height as reserved for page and footer placement;
-use the header height for library body measurement and placement. Pass zero
-for other reservations. Native text and paint stay with the rendering host.
+use the header height for library body measurement and placement. For Main
+feedback pass `main_layers(facts) & 0x3ffe0` as reserved and the navigation
+inset as bottom; child width -2 queries side/bottom padding instead, -1
+measures. Pass zero for other reservations. Native text and paint stay with the rendering host.
 
 `drag(event, state, flags, a, b)` is a pure calculation, not an event listener.
 For an edge stream, start with event 0 (x, viewport width); supply that i64

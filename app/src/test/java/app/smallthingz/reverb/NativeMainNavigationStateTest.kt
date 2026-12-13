@@ -2,11 +2,49 @@ package app.smallthingz.reverb
 
 import smallthingz.ui.reverb.ReverbMainFeedbackLayer
 import smallthingz.ui.reverb.ReverbMainLayout
+import smallthingz.ui.reverb.ReverbMainFeedbackPlacement
+import kotlin.math.roundToInt
 
 import org.junit.Assert.*
 import org.junit.Test
 
 class NativeMainNavigationStateTest {
+    // The legacy placement object is now a test oracle, never a frame dependency.
+    private fun NativeMainNavigationState.feedbackPlacement(progress: Float): ReverbMainFeedbackPlacement {
+        val plan = layers(progress)
+        val geometry = plan.feedbackGeometry
+        return ReverbMainFeedbackPlacement(plan.deliveryAllowed,
+            ReverbMainFeedbackLayer.entries[(plan.bits.toInt() ushr 2) and 3],
+            geometry ushr 13, (geometry ushr 6) and 127, geometry and 32 != 0)
+    }
+
+    @Test fun mainFeedbackMatchesPlatformInsetsAndRoundingAcrossLayerChanges() {
+        val state = NativeMainNavigationState()
+        for (facts in 0..2047) {
+            val plan = MainLayerPlan(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
+            val expected = ReverbMainLayout.feedbackPlacement(facts and 34 != 0, facts and 4 != 0,
+                facts and 1 != 0, facts and 8 != 0)
+            assertEquals(expected.deliveryAllowed, plan.deliveryAllowed)
+            for (scale in floatArrayOf(.75f, 1.25f, 2.625f, 3.5f)) for (inset in intArrayOf(0, 89)) {
+                val padding = ReverbMainLayout.feedbackBottomPx(expected, inset, scale)
+                assertEquals(padding, state.feedbackBottom(plan, inset, scale))
+                // Side insets must not shift this centered physical overlay (including RTL).
+                val w = if (facts and 16 != 0) 17 else 1081
+                val h = if (facts and 128 != 0) 30 else 2321
+                val child = if (facts and 256 != 0) 1084 else 400
+                val side = (expected.horizontalPaddingDp * scale).roundToInt()
+                val specs = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, w, h, scale,
+                    3, 91, 4, inset, plan.feedbackGeometry, -1, 0)
+                assertEquals(Int.MIN_VALUE or (w - 2 * side).coerceAtLeast(0), (specs shr 32).toInt())
+                assertEquals(Int.MIN_VALUE or (h - padding).coerceAtLeast(0), specs.toInt())
+                val origin = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, w, h, scale,
+                    4, 91, 3, inset, plan.feedbackGeometry, child, 103)
+                assertEquals(((w - child) * .5f).roundToInt(), (origin shr 32).toInt())
+                assertEquals(h - padding - 103, origin.toInt())
+            }
+        }
+    }
+
     @Test fun restorationKeepsOnlyReleasedSaveableFields() {
         val saved = NativeMainSavedNavigation(true, 1, true, true, true)
         val state = NativeMainNavigationState(saved)
@@ -98,9 +136,9 @@ class NativeMainNavigationStateTest {
     @Test fun feedbackReturnsToHomePaddingImmediatelyOnSettingsClose() {
         val state = NativeMainNavigationState()
         state.openSettings()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 20, false), state.feedbackPlacement(0f))
+        assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 20, false), state.feedbackPlacement(0f))
         state.closeSettings()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
+        assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
         assertFalse(state.surfaces(.5f, 0f).saveFeedback)
         assertTrue(state.homeVisualizerVisible)
     }
@@ -111,8 +149,8 @@ class NativeMainNavigationStateTest {
         state.libraryUndoVisible = true
         assertFalse(state.feedbackPlacement(1f).deliveryAllowed)
         state.closeLibrary()
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.LIBRARY, 18, 20, true), state.feedbackPlacement(.5f))
-        assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
+        assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.LIBRARY, 18, 20, true), state.feedbackPlacement(.5f))
+        assertEquals(ReverbMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
     }
 
     @Test fun shellLayerOrderRetainsEveryPresentLayerAcrossOverlayStates() {

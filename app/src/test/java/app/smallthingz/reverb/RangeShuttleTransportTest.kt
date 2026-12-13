@@ -68,6 +68,17 @@ class RangeShuttleTransportTest {
             assertEquals(empty.transportEpoch, resumed.transportEpoch)
             assertTrue(resumed.acceptedWriteFrames >= resumed.playbackHeadFrames)
             assertEquals(1, RangeTransportTrackShadow.tracks.size)
+            // A reversal, unlike the reset above, must publish a distinct quiet owner
+            // and generation. Retiring the old worker must not clear the replacement.
+            preview.updateShuttle(.75, -1f, .5, 1.0)
+            assertTrue(RangeTransportTrackShadow.played.tryAcquire(5, TimeUnit.SECONDS))
+            val reversed = observeWhen { it.playbackHeadFrames > 0L }
+            assertNotSame(before.identity, reversed.identity)
+            assertTrue(reversed.epoch > resumed.epoch)
+            assertEquals(0L, reversed.transportEpoch)
+            assertEquals(2, RangeTransportTrackShadow.tracks.size)
+            preview.stopShuttle()
+            assertNull(preview.observeTrack())
             state.endFineAdjust()
         }
 

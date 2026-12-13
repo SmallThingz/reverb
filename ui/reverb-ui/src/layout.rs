@@ -25,7 +25,9 @@ fn center(space: i32) -> i32 {
 
 impl Frame {
     /// A negative child width requests constraints. Otherwise return the
-    /// placed origin. Reserved space is the measured sibling (footer/header).
+    /// placed origin. Reserved space is the measured sibling (footer/header),
+    /// except for Main feedback, which takes the layer plan's geometry bits.
+    /// On that slot only, -2 returns physical side and bottom padding.
     pub fn slot(self, slot: i32, reserved: i32, child_w: i32, child_h: i32) -> i64 {
         // Clamp untrusted demo values, leaving ample headroom for arithmetic.
         let px = |v: i32| v.clamp(0, 0x00ff_ffff);
@@ -109,6 +111,18 @@ impl Frame {
                     LIMIT,
                 )
             }
+            11 => {
+                // Main feedback: physical center in both layout directions.
+                // Only Library/Incidents add the navigation inset, after rounding.
+                let side = dp(((reserved >> 13) & 31) as f32);
+                let inset = if reserved & 32 != 0 { b } else { 0 };
+                let pad = dp(((reserved >> 6) & 127) as f32) + inset;
+                if child_w == -2 {
+                    return packed(side, pad);
+                }
+                let bottom = h - pad;
+                bounds(center(w - cw), bottom - ch, w - 2 * side, bottom, LIMIT, LIMIT)
+            }
             _ => 0,
         }
     }
@@ -185,6 +199,19 @@ mod tests {
         );
         assert_eq!(PHONE.slot(10, 0, 997, 128), packed(42, 2161));
         assert_eq!(PHONE.slot(9, 0, 1084, 40), packed(-1, 0));
+    }
+
+    #[test]
+    fn main_feedback_follows_the_overlay_not_the_delivery_gate() {
+        let plan = |facts| crate::layers::project(facts) as i32 & 0x3ffe0;
+        assert_eq!(PHONE.slot(11, plan(0), -2, 0), packed(47, 273));
+        assert_eq!(PHONE.slot(11, plan(1), -2, 0), packed(47, 53));
+        for facts in [2, 4, 32, 32 | 8] {
+            let key = plan(facts);
+            assert_eq!(PHONE.slot(11, key, -2, 0), packed(47, 142));
+            assert_eq!(PHONE.slot(11, key, -1, 0), packed(LIMIT | 987, LIMIT | 2179));
+            assert_eq!(PHONE.slot(11, key, 1084, 100), packed(-1, 2079));
+        }
     }
 
     #[test]

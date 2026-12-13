@@ -77,6 +77,12 @@ for (let flags = 0n; flags < 16n; flags++) for (let event = 0; event <= 8; event
         console.log(exports.drag(7, 0x3f40000000000000n | flags, event, pose, .3).toString());
 for (let facts = 0; facts < 1024; facts++) console.log(exports.activity(facts));
 for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
+for (let facts = 0; facts < 2048; facts++) {
+    const geometry = Number(exports.main_layers(facts) & 0x3ffe0n);
+    for (const density of [1, 1.25, 2.625, 3.5])
+        for (const inset of [0, 89]) for (const child of [-2, -1, 1084])
+            console.log(exports.layout(11, 1081, 2321, density, 3, 91, 4, inset, geometry, child, 100).toString());
+}
 for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target++)
     for (const duration of [0, 41, 50, 1000, 2147483647])
         for (const value of [-2147483648, -1, 0, 17, 80, 0x3f000000, 2147483647])

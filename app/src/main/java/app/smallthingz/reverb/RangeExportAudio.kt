@@ -14,7 +14,6 @@ import android.os.SystemClock
 import android.util.Log
 import java.io.Closeable
 import java.io.IOException
-import java.util.WeakHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingDeque
@@ -830,10 +829,11 @@ internal class TimelineAudioPreviewController(
         val failedTrackReleases = java.util.concurrent.atomic.AtomicInteger()
     }
     private val trackLock = Any()
-    private val trackQuietOwners = WeakHashMap<AudioTrack, PreviewTrackQuietOwner>()
 
-    private fun quietOwner(track: AudioTrack): PreviewTrackQuietOwner = synchronized(trackQuietOwners) {
-        trackQuietOwners.getOrPut(track) { PreviewTrackQuietOwner(previewQuietCoordinator) }
+    // Published and detached under trackLock. A reset changes the owner's transport
+    // epoch, never the physical track, lifetime gates or controller generation.
+    private class PhysicalTrack(val audio: AudioTrack, val epoch: Long) {
+        val owner = PreviewTrackQuietOwner(previewQuietCoordinator)
     }
 
     private interface ShuttlePcmSource : Closeable {
@@ -1051,18 +1051,17 @@ internal class TimelineAudioPreviewController(
 
     private val activeShuttleToken = AtomicLong(0L)
 
-    @Volatile
-    private var activeTrack: AudioTrack? = null
-    private var activeTrackEpoch = 0L
+    private var activeTrack: PhysicalTrack? = null
 
     @Volatile
     private var closed = false
 
     /** Read on an observation worker: native reads share the terminal-release lifetime fence. */
     fun observeTrack(): PreviewTrackObservation? {
-        val owned = synchronized(trackLock) { activeTrack?.let { it to activeTrackEpoch } } ?: return null
-        val (track, epoch) = owned
-        val owner = quietOwner(track)
+        val owned = synchronized(trackLock) { activeTrack } ?: return null
+        val track = owned.audio
+        val epoch = owned.epoch
+        val owner = owned.owner
         val sample = owner.observeTransport { transportEpoch ->
             PreviewTrackObservation(epoch, owner.observationIdentity,
                 track.playbackHeadPosition.toLong() and 0xffff_ffffL, track.underrunCount, track.playState,
@@ -1073,7 +1072,7 @@ internal class TimelineAudioPreviewController(
                 transportEpoch = transportEpoch)
         } ?: return null
         return sample.takeIf { isCurrent(epoch) && synchronized(trackLock) {
-            activeTrack === track && activeTrackEpoch == epoch && owner.transportReady(sample.transportEpoch)
+            activeTrack === owned && owner.transportReady(sample.transportEpoch)
         } }
     }
 
@@ -1295,20 +1294,25 @@ internal class TimelineAudioPreviewController(
         shuttleCommand.set(null)
         restartShuttle = null
         executor.queue.clear()
-        val track = synchronized(trackLock) {
-            activeTrack.also { track ->
-                track?.let { quietOwner(it).retire() }
+        val owned = synchronized(trackLock) {
+            activeTrack.also {
+                it?.owner?.retire()
                 activeTrack = null
-                activeTrackEpoch = 0L
             }
         }
-        if (track != null) {
-            retireTrack(track)
-        }
+        if (owned != null) retireTrack(owned)
     }
 
-    private fun retireTrack(track: AudioTrack) {
-        val owner = quietOwner(track)
+    private fun detachTrack(owned: PhysicalTrack) {
+        synchronized(trackLock) {
+            if (activeTrack === owned) activeTrack = null
+        }
+        retireTrack(owned)
+    }
+
+    private fun retireTrack(owned: PhysicalTrack) {
+        val track = owned.audio
+        val owner = owned.owner
         owner.retire()
         if (!owner.claimCleanupDispatch()) return
         fun dispatch(executor: Executor, name: String, action: () -> Unit) {
@@ -1320,12 +1324,13 @@ internal class TimelineAudioPreviewController(
         }
         dispatch(controlExecutor, "Reverb-range-preview-control-fallback") {
             owner.silence({ track.pause() }, { track.flush() })
-            dispatch(releaseExecutor, "Reverb-range-preview-release-fallback") { releaseTrackOnce(track) }
+            dispatch(releaseExecutor, "Reverb-range-preview-release-fallback") { releaseTrackOnce(owned) }
         }
     }
 
-    private fun requestShuttleTransportReset(track: AudioTrack, epoch: Long) {
-        val owner = quietOwner(track)
+    private fun requestShuttleTransportReset(owned: PhysicalTrack, epoch: Long) {
+        val track = owned.audio
+        val owner = owned.owner
         if (!owner.revokeTransport(epoch)) return
         val reset = Runnable {
             try {
@@ -1334,7 +1339,7 @@ internal class TimelineAudioPreviewController(
                 // A failed reusable reset cannot admit more PCM. Keep terminal release
                 // on its existing owner, including its quiet-proof and failure reporting.
                 owner.failTransport(error)
-                retireTrack(track)
+                retireTrack(owned)
                 reportTrackReleaseFailure(error)
             } finally {
                 shuttleCommand.wakeups.signal()
@@ -1360,7 +1365,7 @@ internal class TimelineAudioPreviewController(
         onSourceCloseFailure: (Throwable) -> Unit,
         ordinaryAuthority: RecordingScrubAuthority?,
     ) {
-        var track: AudioTrack? = null
+        var physical: PhysicalTrack? = null
         var authorityHandle: PreviewTrackScrubHandle? = null
         var nativeScratchRun: Closeable? = null
         fun checkShuttleCurrent() {
@@ -1379,7 +1384,7 @@ internal class TimelineAudioPreviewController(
             val libraryPlaybackRate = source.nativeSampleRate?.takeIf {
                 ordinaryAuthority != null && (it == 44_100 || it == SHUTTLE_FALLBACK_SAMPLE_RATE)
             }
-            val (shuttleTrack, shuttleSampleRate) = timeShuttleStage(token, { PreviewShuttleStage.CREATE_TRACK }) {
+            val (owned, shuttleSampleRate) = timeShuttleStage(token, { PreviewShuttleStage.CREATE_TRACK }) {
                 val preferredMinBufferBytes = runCatching {
                     AudioTrack.getMinBufferSize(
                         SHUTTLE_PREFERRED_SAMPLE_RATE,
@@ -1409,9 +1414,11 @@ internal class TimelineAudioPreviewController(
                     )
                 }
             }
-            track = shuttleTrack
+            physical = owned
+            val shuttleTrack = owned.audio
+            val shuttleOwner = owned.owner
             if (ordinaryAuthority != null) {
-                val handle = PreviewTrackScrubHandle(quietOwner(shuttleTrack), shuttleTrack, controlExecutor, shuttleCommand.wakeups)
+                val handle = PreviewTrackScrubHandle(shuttleOwner, shuttleTrack, controlExecutor, shuttleCommand.wakeups)
                 authorityHandle = handle
                 if (!ordinaryAuthority.attach(handle)) throw PreviewCancelled()
             }
@@ -1421,13 +1428,11 @@ internal class TimelineAudioPreviewController(
             }) { "Previous audio preview could not be silenced" }
             synchronized(trackLock) {
                 checkShuttleCurrent()
-                activeTrack = shuttleTrack
-                activeTrackEpoch = token
+                activeTrack = owned
                 // Bounds may have changed while source/track creation was in flight.
-                shuttleCommand.get()?.let { requestShuttleTransportReset(shuttleTrack, it.transportEpoch) }
+                shuttleCommand.get()?.let { requestShuttleTransportReset(owned, it.transportEpoch) }
             }
             nativeScratchRun = ShuttlePcmNative.openRun()
-            val shuttleOwner = quietOwner(shuttleTrack)
             val budget = ShuttleRenderBudget(shuttleSampleRate)
             // A transport reset must not restart a physical owner's no-progress deadline.
             val writeProgress = PreviewWriteProgress(shuttleNowNanos)
@@ -1475,11 +1480,10 @@ internal class TimelineAudioPreviewController(
             var admittedUnityBounds: Pair<Double, Double>? = null
 
             fun observeNativeQueue(action: (queuedFrames: Long, underruns: Int, playedFrames: Long) -> Unit) {
-                val owner = quietOwner(shuttleTrack)
-                owner.read {
+                shuttleOwner.read {
                     checkTransportCurrent()
                     val head = nativePlaybackHead.update(shuttleTrack.playbackHeadPosition)
-                    action((owner.acceptedWriteBytes / frameBytes - head).coerceAtLeast(0L), shuttleTrack.underrunCount, head)
+                    action((shuttleOwner.acceptedWriteBytes / frameBytes - head).coerceAtLeast(0L), shuttleTrack.underrunCount, head)
                 }
             }
 
@@ -1489,7 +1493,7 @@ internal class TimelineAudioPreviewController(
                 while (offset < count) {
                     checkTransportCurrent()
                     val written = timeShuttleStage(if (startedCallbackSent) 0L else token, { PreviewShuttleStage.FIRST_WRITE }) {
-                        quietOwner(shuttleTrack).write(transportEpoch) {
+                        shuttleOwner.write(transportEpoch) {
                             checkTransportCurrent()
                             shuttleTrack.write(bytes, offset, count - offset,
                                 if (transportPrimed) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
@@ -1522,7 +1526,7 @@ internal class TimelineAudioPreviewController(
                             },
                         )
                         checkTransportCurrent()
-                        if (!quietOwner(shuttleTrack).play(transportEpoch) {
+                        if (!shuttleOwner.play(transportEpoch) {
                                 playPrimedPreviewTrack(
                                     Build.VERSION.SDK_INT, written / frameBytes, shuttleTrack::setBufferSizeInFrames,
                                 ) {
@@ -1871,7 +1875,7 @@ internal class TimelineAudioPreviewController(
             } finally {
                 // Register quiet proof before detaching: ordinary resume must never see a
                 // ticketless retiring track after its authority registration disappears.
-                track?.let { quietOwner(it).retire() }
+                physical?.owner?.retire()
                 authorityHandle?.let {
                     ordinaryAuthority?.detach(it)
                     shuttleCommand.wakeups.signal()
@@ -1879,16 +1883,11 @@ internal class TimelineAudioPreviewController(
                 // Register proof ownership before a fallback can request normal playback.
                 failure?.let { error ->
                     postShuttleFailureRecovery(token, ordinaryAuthority, onFailureAfterStart, error, startedCallbackSent,
-                        failureAlreadyReported = track?.let { quietOwner(it).transportFailure === error } == true)
+                        failureAlreadyReported = physical?.owner?.transportFailure === error)
                 }
                 // A retiring worker must not clear a newer gesture published by the UI thread.
                 activeShuttleToken.compareAndSet(token, 0L)
-                if (track != null) {
-                    synchronized(trackLock) {
-                        if (activeTrack === track) { activeTrack = null; activeTrackEpoch = 0L }
-                    }
-                    retireTrack(track)
-                }
+                if (physical != null) detachTrack(physical)
                 runCleanupReportingThrowable(
                     cleanup = source::close,
                     onFailure = onSourceCloseFailure,
@@ -1933,7 +1932,7 @@ internal class TimelineAudioPreviewController(
         onClockSample: ((PreviewPlaybackSample) -> Unit)? = null,
     ) {
         var source: PreviewPcmStream? = null
-        var track: AudioTrack? = null
+        var physical: PhysicalTrack? = null
         var playbackFailure: Throwable? = null
         var trackReleaseFailure: Throwable? = null
         var startedCallbackSent = false
@@ -1949,7 +1948,7 @@ internal class TimelineAudioPreviewController(
             val endSeconds = opened.endSeconds
             val frameBytes = pcm16FrameBytes(channelCount)
             val batchBytes = (sampleRate / 20).coerceAtLeast(1) * frameBytes
-            track = createTrack(
+            physical = createTrack(
                 token, volume,
                 channelCount = channelCount,
                 sampleRate = sampleRate,
@@ -1960,9 +1959,10 @@ internal class TimelineAudioPreviewController(
             check(runBlocking { previewQuietCoordinator.awaitQuiet() }) { "Previous audio preview could not be silenced" }
             synchronized(trackLock) {
                 checkCurrent(token)
-                activeTrack = track
-                activeTrackEpoch = token
+                activeTrack = physical
             }
+            val track = physical.audio
+            val owner = physical.owner
             val playbackHead = PlaybackHeadFrameCounter()
 
             var lastProgressAt = 0L
@@ -1994,7 +1994,7 @@ internal class TimelineAudioPreviewController(
                 while (position < limit) {
                     checkCurrent(token)
                     val requested = minOf(batchBytes, limit - position)
-                    val written = quietOwner(track).write {
+                    val written = owner.write {
                         checkCurrent(token)
                         track.write(array, position, requested,
                             if (startedCallbackSent) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
@@ -2006,7 +2006,7 @@ internal class TimelineAudioPreviewController(
                     position += written
                     submittedFrames += written / frameBytes
                     if (!startedCallbackSent) {
-                        if (!quietOwner(track).play {
+                        if (!owner.play {
                                 playPrimedPreviewTrack(
                                     Build.VERSION.SDK_INT, written / frameBytes, track::setBufferSizeInFrames,
                                 ) {
@@ -2022,7 +2022,7 @@ internal class TimelineAudioPreviewController(
                         if (now - lastProgressAt >= PREVIEW_PROGRESS_INTERVAL_MILLIS) {
                             lastProgressAt = now
                             // Long playback must unwrap the head even without a progress observer.
-                            val played = playbackHead.update(quietOwner(track).read { track.playbackHeadPosition } ?: throw PreviewCancelled())
+                            val played = playbackHead.update(owner.read { track.playbackHeadPosition } ?: throw PreviewCancelled())
                             publishPosition(played)
                         }
                     }
@@ -2034,7 +2034,7 @@ internal class TimelineAudioPreviewController(
             var lastPlaybackAdvanceAt = SystemClock.elapsedRealtime()
             while (true) {
                 checkCurrent(token)
-                val played = playbackHead.update(quietOwner(track).read { track.playbackHeadPosition } ?: throw PreviewCancelled())
+                val played = playbackHead.update(owner.read { track.playbackHeadPosition } ?: throw PreviewCancelled())
                 if (played >= targetFrames) {
                     if (samplePlaybackHead) publishPosition(played)
                     break
@@ -2068,12 +2068,9 @@ internal class TimelineAudioPreviewController(
                 }
                 throw error
             } finally {
-                if (track != null) {
-                    quietOwner(track).retire()
-                    synchronized(trackLock) {
-                        if (activeTrack === track) { activeTrack = null; activeTrackEpoch = 0L }
-                    }
-                    retireTrack(track)
+                if (physical != null) {
+                    physical.owner.retire()
+                    detachTrack(physical)
                 }
                 // Configuration cleanup has completed and stays attached to its failure.
                 // Terminal track cleanup runs independently and reports process feedback.
@@ -2100,7 +2097,7 @@ internal class TimelineAudioPreviewController(
         onConfigurationReleaseFailure: (Throwable) -> Unit,
         audioSessionId: Int? = null,
         checkAdmission: () -> Unit = {},
-    ): AudioTrack {
+    ): PhysicalTrack {
         while (!trackSlots.tryAcquire(16L, TimeUnit.MILLISECONDS)) {
             checkCurrent(token)
             checkAdmission()
@@ -2111,7 +2108,7 @@ internal class TimelineAudioPreviewController(
             checkCurrent(token)
             checkAdmission()
             return createConfiguredTrack(
-                volume, channelCount, minimumBufferBytes, lowLatency, sampleRate, contentType, audioSessionId,
+                token, volume, channelCount, minimumBufferBytes, lowLatency, sampleRate, contentType, audioSessionId,
             ) { error ->
                 releaseFailed = true
                 failedTrackReleases.incrementAndGet()
@@ -2124,6 +2121,7 @@ internal class TimelineAudioPreviewController(
     }
 
     private fun createConfiguredTrack(
+        token: Long,
         volume: Float,
         channelCount: Int,
         minimumBufferBytes: Int,
@@ -2132,7 +2130,7 @@ internal class TimelineAudioPreviewController(
         contentType: Int,
         audioSessionId: Int?,
         onConfigurationReleaseFailure: (Throwable) -> Unit,
-    ): AudioTrack {
+    ): PhysicalTrack {
         val channelMask = playbackChannelMask(channelCount)
         val minBuffer = resolvePreviewAudioTrackBufferBytes(
             reportedMinBufferBytes = AudioTrack.getMinBufferSize(
@@ -2163,7 +2161,8 @@ internal class TimelineAudioPreviewController(
                 if (audioSessionId != null) setSessionId(audioSessionId)
             }
             .build()
-        return configureRangePreviewTrackOrRelease(
+        lateinit var physical: PhysicalTrack
+        configureRangePreviewTrackOrRelease(
             owner = track,
             release = { it.release() },
             onReleaseFailure = onConfigurationReleaseFailure,
@@ -2181,14 +2180,18 @@ internal class TimelineAudioPreviewController(
             if (result != AudioTrack.SUCCESS) {
                 throw IOException("Unable to configure audio preview volume: $result")
             }
+            // Keep binding allocation inside the same release-on-failure boundary.
+            physical = PhysicalTrack(configured, token)
         }
+        return physical
     }
 
     private fun releaseTrackOnce(
-        track: AudioTrack,
+        owned: PhysicalTrack,
         onFailure: (Throwable) -> Unit = ::reportTrackReleaseFailure,
     ) {
-        val owner = quietOwner(track)
+        val track = owned.audio
+        val owner = owned.owner
         val released = owner.release(
             pause = { track.pause() },
             flush = { track.flush() },

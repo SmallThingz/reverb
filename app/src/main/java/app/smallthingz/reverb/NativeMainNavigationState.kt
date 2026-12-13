@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.reverb.ReverbMainFeedbackLayer
-
 /** Exactly the five released rememberSaveable fields; motion/selection/retention stay transient. */
 internal data class NativeMainSavedNavigation(
     val showSettings: Boolean = false,
@@ -13,23 +11,14 @@ internal data class NativeMainSavedNavigation(
 
 internal enum class NativeMainPanel { SETTINGS, LIBRARY }
 
-internal typealias NativeMainFeedbackPlacement = smallthingz.ui.reverb.ReverbMainFeedbackPlacement
-
 /** No Android references cross the boundary. See reverb_ui::layers. */
 @JvmInline internal value class MainLayerPlan(val bits: Long) {
     val toolbar get() = bits and 1L != 0L
     val aboveHome get() = bits and 2L != 0L
     val paint get() = (bits ushr 18).toInt() and 0x3ffff
     val input get() = (bits ushr 36).toInt()
-    fun placement() = NativeMainFeedbackPlacement(
-        bits and 16L != 0L,
-        when ((bits.toInt() ushr 2) and 3) {
-            1 -> ReverbMainFeedbackLayer.LIBRARY
-            2 -> ReverbMainFeedbackLayer.INCIDENTS
-            else -> ReverbMainFeedbackLayer.SCREEN
-        },
-        (bits.toInt() ushr 13) and 31, (bits.toInt() ushr 6) and 127, bits and 32L != 0L,
-    )
+    val deliveryAllowed get() = bits and 16L != 0L
+    val feedbackGeometry get() = bits.toInt() and 0x3ffe0
 }
 
 /** A visual reveal does not admit keyboard, pointer or accessibility input. */
@@ -173,8 +162,6 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     // the discrete projection, never the fractional progress or View handles.
     private var layerFacts = -1
     private var layerPlan = MainLayerPlan(0L)
-    private var placementKey = -1
-    private lateinit var placement: NativeMainFeedbackPlacement
 
     fun layers(libraryProgress: Float, preview: Boolean = false, hasSettings: Boolean = false,
         hasLibrary: Boolean = false, modal: Boolean = false, backdrop: Boolean = false): MainLayerPlan {
@@ -190,14 +177,21 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
         return layerPlan
     }
 
-    fun feedbackPlacement(plan: MainLayerPlan): NativeMainFeedbackPlacement {
-        val key = plan.bits.toInt() and 0x3fffc
-        if (placementKey != key) {
-            placement = plan.placement()
-            placementKey = key
+    // Compare the rounded physical bottom, not the layer: changing screens
+    // with equal padding must not request layout. Never sample on animation ticks.
+    private var geometry = -1
+    private var density = 0f
+    private var inset = 0
+    private var bottom = 0
+    fun feedbackBottom(plan: MainLayerPlan, navigationBottom: Int, scale: Float): Int {
+        val key = plan.feedbackGeometry
+        if (key != geometry || inset != navigationBottom || density != scale) {
+            bottom = LibraryRouter.layout(ReverbSlotLayout.MAIN_FEEDBACK, 0, 0, scale,
+                0, 0, 0, navigationBottom, key, -2, 0).toInt()
+            geometry = key
+            density = scale
+            inset = navigationBottom
         }
-        return placement
+        return bottom
     }
-
-    fun feedbackPlacement(libraryPanelProgress: Float) = feedbackPlacement(layers(libraryPanelProgress))
 }

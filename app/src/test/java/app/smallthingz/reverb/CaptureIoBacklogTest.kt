@@ -1082,6 +1082,43 @@ class CaptureIoBacklogTest {
         }
     }
 
+    @Test fun emptyBlockingReadDoesNotDispatchWriterUnlessItUnblocksAControl() {
+        for (fenced in listOf(false, true)) {
+            withFixture(CapturePcmBudget(2, 8, 32, 8), emptyList(), holdNextRead = true) { f ->
+                f.start()
+                f.await(f.source.extraReadEntered)
+                if (fenced) {
+                    val settled = CountDownLatch(1)
+                    assertEquals(CaptureControlMailbox.Admission.ACCEPTED, f.coordinator.post(
+                        pauseInput = true, rejected = { error("fence rejected") },
+                        work = { f.coordinator.stopInput(false); settled.countDown() }))
+                    f.onWriter { Unit }
+                    assertEquals(1L, settled.count)
+                    f.source.releaseExtraRead.countDown()
+                    f.await(settled)
+                } else {
+                    // Enqueue before the ACK can post a delayed retry. The reader itself
+                    // stops the input before returning to the queue, even on assertion failure.
+                    val checkIdle = FutureTask(Callable {
+                        try {
+                            assertEquals(0, f.writerDispatches.get())
+                            assertTrue(f.storage.ring.readPosted())
+                        } finally {
+                            f.coordinator.stopInput(false)
+                        }
+                    })
+                    assertTrue(f.installed.handler.post(checkIdle))
+                    f.source.releaseExtraRead.countDown()
+                    checkIdle.get(5, TimeUnit.SECONDS)
+                }
+                f.awaitDrained()
+                assertTrue(f.delivered.isEmpty())
+                assertNull(f.unexpected.get())
+                f.detach()
+            }
+        }
+    }
+
     @Test fun drainedPacketDoesNotPostAnEmptyWriterTurnWhileNextReadBlocks() {
         val packet = byteArrayOf(1, 2)
         withFixture(CapturePcmBudget(2, 8, 32, 8), listOf(packet), holdNextRead = true) { f ->

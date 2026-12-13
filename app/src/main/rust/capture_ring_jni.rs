@@ -93,10 +93,11 @@ fn transfer(owner: &mut Owner, op: i32, a: i64, b: i64) -> i64 {
     }
 }
 
-// With both monitors held in mailbox -> ring order, settle a positive read
+// With both monitors held in mailbox -> ring order, settle a native read
 // and grant posts as a unit. In the other direction, enter a writer only for
 // a ready, unfenced packet. Otherwise leave its grant for control dispatch.
-// Return a nonzero 10-bit slot + 1, scatter bit, then ACK post grants or the
+// An idle zero-byte ACK returns no slot, only POST_READER and its delay.
+// Other grants carry a 10-bit slot + 1, scatter bit, then ACK post grants or the
 // TAKE sequence. Very large sequences use the full-width reply word instead.
 #[export_name = "Java_app_smallthingz_reverb_CapturePcmRing_nativePump"]
 unsafe extern "system" fn pump(
@@ -112,7 +113,7 @@ unsafe extern "system" fn pump(
     let owner = &mut *ptr;
     let commands = &mut *commands;
     match op {
-        ring::ACK if b > 0 => {}
+        ring::ACK => {}
         ring::TAKE => {
             if !owner.state.ready_packet() || !commands.enter_idle_writer() {
                 return 0;
@@ -121,6 +122,15 @@ unsafe extern "system" fn pump(
         _ => return -1,
     }
     let plan = transfer(owner, op, a, b);
+    // A zero can unblock a control even though no PCM was queued. Only skip
+    // writer dispatch if both owners are empty at the ACK; later admissions
+    // dispatch independently. Preserve the original slow path in all other cases.
+    if b == 0 && op == ring::ACK && plan == 0 && commands.idle_for_empty_read() {
+        let delay = owner.state.claim_idle_retry();
+        if delay >= 0 {
+            return (1 << 12) | (delay << 13);
+        }
+    }
     if op == ring::TAKE || plan <= 0 {
         return plan;
     }

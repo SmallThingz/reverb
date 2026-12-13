@@ -42,7 +42,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 internal data class NativeMainScreenInput(val permissionsGranted: Boolean, val showPermissionDenied: Boolean)
 
@@ -137,6 +136,7 @@ internal class NativeMainScreenView private constructor(
     private var orderedLibraryBackdrop = false
     private var libraryInlineModal = false
     private var lastSaveFeedbackVisible: Boolean? = null
+    private val feedbackLayout = ReverbSlotLayout()
     private var measuredFeedbackBottom = Int.MIN_VALUE
     private var captureRestorationAvailable = true
     private var pendingAboutScrollPosition = restored?.aboutScrollPosition
@@ -328,7 +328,7 @@ internal class NativeMainScreenView private constructor(
                 library?.bind(libraryInput(), environment)
                 home.bindShell(homeNavigation, hasIncidentAlert, homeInsets)
                 bindCaptureBranch()
-                feedback.bind(navigation.feedbackPlacement(layerPlan()).deliveryAllowed, environment)
+                feedback.bind(layerPlan().deliveryAllowed, environment)
                 bindAbout()
                 applyMotion(bindToolbar = true)
             } while (renderAgain && !closed)
@@ -641,10 +641,9 @@ internal class NativeMainScreenView private constructor(
             removeView(old)
             retireShellLayouts(old)
         }
-        val placement = navigation.feedbackPlacement(plan)
         updateDrawOrder(plan)
         updateSurfaceAdmission()
-        val bottom = ReverbMainLayout.feedbackBottomPx(placement, navigationBottom, environment.textDensity.density)
+        val bottom = navigation.feedbackBottom(plan, navigationBottom, environment.textDensity.density)
         if (bottom != measuredFeedbackBottom) { measuredFeedbackBottom = bottom; requestLayout() }
         invalidate()
     }
@@ -748,9 +747,8 @@ internal class NativeMainScreenView private constructor(
         libraryPanel?.measure(fullW, fullH)
         incidents.measure(fullW, fullH)
         libraryToolbar?.measure(fullW, atMost(height))
-        val placement = navigation.feedbackPlacement(layerPlan())
-        ReverbMainLayout.measureFeedback(feedback, width, height, placement, navigationBottom,
-            environment.textDensity.density)
+        feedbackLayout.frame(width, height, environment.textDensity.density, bottom = navigationBottom)
+        feedbackLayout.measure(ReverbSlotLayout.MAIN_FEEDBACK, feedback, layerPlan().feedbackGeometry)
         setMeasuredDimension(width, height)
     }
 
@@ -762,9 +760,8 @@ internal class NativeMainScreenView private constructor(
         libraryPanel?.layout(0, 0, width, height)
         incidents.layout(0, 0, width, height)
         libraryToolbar?.let { it.layout(0, 0, width, it.measuredHeight) }
-        val placement = navigation.feedbackPlacement(layerPlan())
-        ReverbMainLayout.layoutFeedback(feedback, width, height, placement, navigationBottom,
-            environment.textDensity.density)
+        feedbackLayout.frame(width, height, environment.textDensity.density, bottom = navigationBottom)
+        feedbackLayout.place(ReverbSlotLayout.MAIN_FEEDBACK, feedback, layerPlan().feedbackGeometry)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)
     }
 

@@ -44,6 +44,12 @@ fun main() {
         println(LibraryRouter.drag(7, 0x3f40000000000000L or flags.toLong(), event, pose, .3f))
     for (facts in 0..1023) println(LibraryRouter.route(0x41430000, facts))
     for (facts in 0..2047) println(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
+    for (facts in 0..2047) {
+        val geometry = LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f).toInt() and 0x3ffe0
+        for (density in floatArrayOf(1f, 1.25f, 2.625f, 3.5f))
+            for (inset in intArrayOf(0, 89)) for (child in intArrayOf(-2, -1, 1084))
+                println(LibraryRouter.layout(11, 1081, 2321, density, 3, 91, 4, inset, geometry, child, 100))
+    }
     for (event in 0..8) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))
         for (value in intArrayOf(Int.MIN_VALUE, -1, 0, 17, 80, .5f.toRawBits(), Int.MAX_VALUE))
             println(LibraryRouter.seek(event * 4 + target, duration, 10, 75, value, 1f.toRawBits()))
