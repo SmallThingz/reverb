@@ -23,4 +23,4 @@ internal fun bufferClearProgressPhase(
     sampledPhase: BufferClearPhase,
     cancelRequested: Boolean,
 ): BufferClearPhase =
-    if (cancelRequested && sampledPhase.isActive) BufferClearPhase.CANCELLING else sampledPhase
+    BufferClearPhase.entries[CapturePolicy.clearStatus(sampledPhase.ordinal, cancelRequested, false, false)]

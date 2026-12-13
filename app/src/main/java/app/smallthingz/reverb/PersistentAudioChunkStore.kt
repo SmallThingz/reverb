@@ -165,9 +165,15 @@ private fun moveAudioChunkForPreservation(source: File, target: File) {
 internal fun retentionPassWaitsOnlyForLeases(
     looping: PersistentAudioChunkStore.RetentionMaintenanceStep,
     oneShot: PersistentAudioChunkStore.RetentionMaintenanceStep,
-): Boolean = (looping.needsMore || oneShot.needsMore) &&
-    (!looping.needsMore || (looping.blocked && !looping.progressed && looping.blockedOnLease)) &&
-    (!oneShot.needsMore || (oneShot.blocked && !oneShot.progressed && oneShot.blockedOnLease))
+): Boolean = retentionPassSummary(looping, oneShot) and CapturePolicy.LEASE_ONLY != 0
+
+internal fun retentionPassSummary(
+    looping: PersistentAudioChunkStore.RetentionMaintenanceStep,
+    oneShot: PersistentAudioChunkStore.RetentionMaintenanceStep,
+): Int = CapturePolicy.retentionSummary(
+    looping.needsMore, looping.blocked, looping.progressed, looping.blockedOnLease,
+    oneShot.needsMore, oneShot.blocked, oneShot.progressed, oneShot.blockedOnLease,
+)
 
 /** Exact half-frame accounting when all nonempty runs share one source rate.
  * Mixed source rates retain a bounded Double fractional carry, not exact rational arithmetic. */

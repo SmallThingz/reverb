@@ -360,6 +360,9 @@ class NativeSettingsRenderedRecoveryTest {
             assertFalse(f.done.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             retry.release()
             f.await { !f.owner.state.persisting && f.navigations == 1 }
+            // This fixture counts Back but leaves Settings active. A clean save triggers
+            // a durable reread; the Done node is intentionally absent until it finishes.
+            f.await { f.owner.state.interactionReady }
             f.render()
             assertEquals(AppThemeMode.DARK, getConfiguredThemeMode(f.context))
             assertTrue(File(f.root, "retention-config.v1").isFile)

@@ -38,6 +38,7 @@ enum CaptureOp {
     CLAIM_FAILURE=27, READ_POSTED=28, PROCESSED_FRAMES=29,
     SETTLE_FENCE=30, /* id, require prefix -> 0 blocked, 1 open, 2 terminal; reply[1] final boundary */
     TAKE_FENCED=31, /* fence id -> TAKE through its current prefix */
-    SETTLE_PACKET=32 /* sequence, flags: delivered 1, control 2, failure 4 -> 1 idle, 2 wake writer */
+    SETTLE_PACKET=32, /* sequence, flags: delivered 1, control 2, failure 4 -> 1 idle, 2 wake writer */
+    COMMAND_FENCE=33 /* mode 2,3,7 normal; 8 optional; 9 exact Stop; 10 conditional Stop. reply[2] waits for read. */
 };
 #endif

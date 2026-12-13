@@ -136,13 +136,18 @@ internal fun admitRetentionPassOnMain(
 ) {
     fun retire() { if (state.cancelPass(passId)) rejected() }
     val task = Runnable {
-        if (!state.ownsPass(passId)) return@Runnable
-        if (!mayRun()) { retire(); return@Runnable }
-        if (!protect()) { retire(); return@Runnable }
-        // Platform promotion may invoke controlled callbacks; ownership must still be exact.
-        if (!state.ownsPass(passId)) return@Runnable
-        if (!mayRun()) { retire(); return@Runnable }
-        submit(passId)
+        val decision = CapturePolicy.retentionAdmission { effect ->
+            when (effect) {
+                0 -> state.ownsPass(passId)
+                1 -> mayRun()
+                2 -> protect()
+                else -> error("Unknown retention admission effect")
+            }
+        }
+        when (decision) {
+            -1 -> retire()
+            1 -> submit(passId)
+        }
     }
     if (!post(task)) retire()
 }

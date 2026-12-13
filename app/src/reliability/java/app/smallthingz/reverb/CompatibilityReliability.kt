@@ -15,7 +15,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Normal platform behavior, not only adversarial providers. All bytes belong to the QA package. */
 internal fun verifyCompatibilityMatrix(
@@ -290,7 +289,7 @@ private fun ReverbService.compatSet(name: String, value: Any?) {
 
 private fun fixtureExportToken(): Any {
     val type = ReverbService::class.java.declaredClasses.single { it.simpleName == "ExportCancellationToken" }
-    val constructor = type.getDeclaredConstructor(java.lang.Long.TYPE, *Array(6) { AtomicBoolean::class.java })
+    val constructor = type.getDeclaredConstructor(java.lang.Long.TYPE)
         .apply { isAccessible = true }
-    return constructor.newInstance(1L, *Array(6) { AtomicBoolean(false) })
+    return constructor.newInstance(1L)
 }

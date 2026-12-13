@@ -62,6 +62,13 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val SETTLE_FENCE = 30
         private const val TAKE_FENCED = 31
         private const val SETTLE_PACKET = 32
+        private const val COMMAND_FENCE = 33
+
+        // Packed nativePump result; zero never owns a packet.
+        private const val SLOT_MASK = 1023
+        private const val SCATTER = 1024
+        const val POST_WRITER = 2048
+        const val POST_READER = 4096
 
         init { System.loadLibrary("reverb_file_move") }
     }
@@ -106,6 +113,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     private external fun nativeInit(storage: ByteBuffer, frame: Int, max: Int, capacity: Int, slots: Int): Int
     private external fun nativeStep(storage: ByteBuffer, op: Int, a: Long, b: Long): Long
 
+    private external fun nativePump(storage: ByteBuffer, commands: ByteBuffer, op: Int, a: Long, b: Long): Long
+
     // One allocation per input epoch, not a native handle. A late callback keeps
     // this owner live; retiring an input cannot free or repurpose the storage.
     private val state = ByteBuffer.allocateDirect(nativeBytes()).order(java.nio.ByteOrder.nativeOrder())
@@ -142,20 +151,27 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         return Lease(sequence, identity, word(1).toInt()).also { reading = it }
     }
 
-    @Synchronized fun complete(
+    fun complete(
         lease: Lease, source: ByteBuffer, count: Int, endedAtNanos: Long,
         captureStartedAtNanos: Long?, endedAtMillis: Long,
-    ): Boolean {
+    ) = publish(null, lease, source, count, endedAtNanos, captureStartedAtNanos, endedAtMillis) > 0
+
+    @Synchronized fun publish(
+        commands: ByteBuffer?, lease: Lease, source: ByteBuffer, count: Int, endedAtNanos: Long,
+        captureStartedAtNanos: Long?, endedAtMillis: Long,
+    ): Int {
         require(reading === lease && source.limit() >= count)
-        val result = step(ACK, lease.sequence, count.toLong())
+        val result = if (commands == null) step(ACK, lease.sequence, count.toLong())
+            else nativePump(state, commands, ACK, lease.sequence, count.toLong())
         if (result == -2L) {
             // The final lease stays live until the input owner has published the error.
             throw IOException("AudioRecord returned zero bytes on $MAX_CONSECUTIVE_EMPTY_READS consecutive blocking reads")
         }
         require(result >= 0)
         reading = null
-        if (result == 0L) return false
-        val offset = word(1).toInt()
+        if (result == 0L) return 0
+        val plan = result.toInt()
+        val offset = if (commands != null && plan and SCATTER == 0) -1 else word(1).toInt()
         source.position(0)
         if (offset < 0) {
             source.get(writerScratch, 0, count)
@@ -165,8 +181,15 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
             if (first < count) source.get(bytes, 0, count - first)
         }
         lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis)
-        events[word(13).toInt()] = lease
-        return true
+        val index = if (commands == null) word(13).toInt() else (plan and SLOT_MASK) - 1
+        events[index] = lease
+        return plan
+    }
+
+    @Synchronized fun reserveCommandFence(mode: Int): Fence? {
+        val id = step(COMMAND_FENCE, mode.toLong())
+        check(id >= 0)
+        return if (id == 0L) null else Fence(this, id, flag(2))
     }
 
     @Synchronized fun reserveFence(
@@ -219,7 +242,20 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         val sequence = step(op, through)
         check(sequence >= 0)
         if (sequence == 0L) return null
-        val index = word(13).toInt()
+        return claimSlot(word(13).toInt(), sequence)
+    }
+
+    @Synchronized fun takeDispatched(commands: ByteBuffer): Packet? {
+        val plan = nativePump(state, commands, TAKE, Long.MAX_VALUE, 0)
+        check(plan >= 0)
+        if (plan == 0L) return null
+        val sequence = plan ushr 11
+        val packet = claimSlot((plan.toInt() and SLOT_MASK) - 1, if (sequence == 0L) word(0) else sequence)
+        if (plan.toInt() and SCATTER != 0) copyToScratch(packet)
+        return packet
+    }
+
+    private fun claimSlot(index: Int, sequence: Long): Packet {
         val packet = checkNotNull(events[index])
         check(packet.lease.sequence == sequence)
         events[index] = null

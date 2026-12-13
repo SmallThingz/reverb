@@ -2483,9 +2483,14 @@ open class ReverbService : Service() {
             mainHandler.post {
                 // A newer recovery/progress/completion supersedes this attempt's failure.
                 // The claim is the delivery ordering point; receiver code runs outside the lock.
-                if (beforeAdmission || (!serviceDestroying && !foregroundServiceTimedOut &&
-                        owner.generation == durableWorkGeneration.get() && publication != null &&
-                        DurableSaveJobs.claimFailureDelivery(publication))) {
+                val plan = CapturePolicy.saveDelivery(beforeAdmission, serviceDestroying, foregroundServiceTimedOut,
+                    owner.generation, durableWorkGeneration.get(), publication != null)
+                val deliver = when (CapturePolicy.SaveDelivery.entries[plan]) {
+                    CapturePolicy.SaveDelivery.DIRECT -> true
+                    CapturePolicy.SaveDelivery.CLAIM -> DurableSaveJobs.claimFailureDelivery(checkNotNull(publication))
+                    CapturePolicy.SaveDelivery.QUEUED -> false
+                }
+                if (deliver) {
                     owner.receiver.fileFailed(message, error)
                 } else {
                     // Even if a lease-close error preceded the original queued callback,
@@ -2601,17 +2606,18 @@ open class ReverbService : Service() {
                     // Admission and recovery share this executor, so no new job ID from
                     // this Service can appear between the snapshot and the journal scan.
                     val ownedJobIds = synchronized(exportStateLock) {
-                        durableSaveOwners.values.mapNotNull { it.jobId }.toSet()
+                        durableSaveOwners.values.mapNotNullTo(LinkedHashSet()) { it.jobId }
                     }
                     val scan = durableSaveCoordinator.scanForRecovery(ownedJobIds)
                     mainHandler.post {
                         try {
-                            if (serviceDestroying || foregroundServiceTimedOut || generation != durableWorkGeneration.get()) {
+                            if (SavePolicy.rejection(serviceDestroying, foregroundServiceTimedOut,
+                                    generation != durableWorkGeneration.get()) != 0) {
                                 DurableSaveJobs.recoveryHandoffDropped(scan)
                                 return@post
                             }
                             val owners = synchronized(exportStateLock) {
-                                val currentIds = durableSaveOwners.values.mapNotNull { it.jobId }.toSet()
+                                val currentIds = durableSaveOwners.values.mapNotNullTo(LinkedHashSet()) { it.jobId }
                                 DurableSaveJobs.adoptRecovery(scan, currentIds).map { handle ->
                                     DurableSaveOwner(nextExportTokenId.getAndIncrement(), NotifyFileReceiver(applicationContext), generation, handle.id, handle.publication)
                                         .also { durableSaveOwners[it.id] = it }
@@ -4946,16 +4952,11 @@ open class ReverbService : Service() {
     fun startClearBuffer(bufferSlot: BufferSlot = BufferSlot.LOOPING): Long? {
         val control = captureControlFence.snapshot()
         val operation = synchronized(bufferClearLock) {
-            if (bufferClearAdmissionClosed || !captureStoresReady || serviceDestroying ||
-                !::bufferClearExecutor.isInitialized || activeBufferClearOperation != null
-            ) {
-                return@synchronized null
-            }
-            // Published state can conservatively reject the currently recording target. The
-            // ordered audio preparation below owns authoritative eligibility and generation.
-            if (durableListeningIntentEnabled && activeBufferSlot == bufferSlot) {
-                return@synchronized null
-            }
+            // Published state can conservatively reject the recording target. Ordered
+            // preparation below owns authoritative eligibility and generation.
+            if (!CapturePolicy.clearStart(bufferClearAdmissionClosed, captureStoresReady, serviceDestroying,
+                    ::bufferClearExecutor.isInitialized, activeBufferClearOperation != null,
+                    durableListeningIntentEnabled, activeBufferSlot == bufferSlot)) return@synchronized null
             BufferClearOperation(
                 id = nextBufferClearOperationId.getAndIncrement(),
                 bufferSlot = bufferSlot,
@@ -5118,116 +5119,58 @@ open class ReverbService : Service() {
         val store = chunkStore(operation.bufferSlot)
         var totalBytes = 0L
         var totalChunks = 0
+        var generation: Long? = null
+        lateinit var step: PersistentAudioChunkStore.ClearStep
+        // Rust owns the worker loop. Only Android effects run under the existing locks;
+        // no JNI array or store lock is held across the preparation wait.
         try {
-            if (operation.cancelRequested.get() || serviceDestroying) {
-                finishBufferClearOperation(
-                    operation = operation,
-                    phase = bufferClearCancellationPhase(operation),
-                    totalBytes = 0L,
-                    remainingBytes = 0L,
-                    totalChunks = 0,
-                    remainingChunks = 0,
-                )
-                return
-            }
-            val acceptedGeneration = try {
-                preparation.get()
-            } catch (_: java.util.concurrent.CancellationException) {
-                // The rejecting admission owns FAILED publication and releases this waiter.
-                return
-            }
-            if (acceptedGeneration == null) {
-                finishCancelledBufferClear(operation, totalBytes, totalChunks)
-                return
-            }
-            val initial = synchronized(store) {
-                store.peekSnapshot().also {
-                    if (it == null) RecordingQuickTileStateCache.recordBufferCleared(this, operation.tileClearToken)
-                }
-            }
-            totalBytes = initial?.filledBytes ?: 0L
-            totalChunks = initial?.chunkCount ?: 0
-            updateBufferClearStatus(
-                operation = operation,
-                phase = if (operation.cancelRequested.get()) {
-                    BufferClearPhase.CANCELLING
-                } else {
-                    BufferClearPhase.RUNNING
-                },
-                totalBytes = totalBytes,
-                remainingBytes = totalBytes,
-                totalChunks = totalChunks,
-                remainingChunks = totalChunks,
-            )
-            if (initial == null) {
-                finishBufferClearOperation(
-                    operation = operation,
-                    phase = BufferClearPhase.COMPLETED,
-                    totalBytes = 0L,
-                    remainingBytes = 0L,
-                    totalChunks = 0,
-                    remainingChunks = 0,
-                )
-                return
-            }
-
-            while (true) {
-                if (operation.cancelRequested.get() || serviceDestroying) {
-                    finishCancelledBufferClear(operation, totalBytes, totalChunks)
-                    return
-                }
-
-                val step = synchronized(listeningIntentLock) {
-                    if (!bufferClearCanContinue(
-                            cancelRequested = operation.cancelRequested.get(),
-                            serviceDestroying = serviceDestroying,
-                            requestedBuffer = operation.bufferSlot,
-                            activeBuffer = activeBufferSlot,
-                            listeningIntentEnabled = isListeningEnabled(),
-                            acceptedGeneration = acceptedGeneration,
-                            currentGeneration = listeningCommandGeneration.get(),
-                        )
-                    ) {
-                        null
-                    } else {
-                        // Keep physical completion and its cache fence ahead of store close/handoff.
-                        synchronized(store) {
+            val outcome = CapturePolicy.runClear { code ->
+                when (CapturePolicy.ClearEffect.entries[code]) {
+                    CapturePolicy.ClearEffect.CURRENT -> !operation.cancelRequested.get() && !serviceDestroying
+                    CapturePolicy.ClearEffect.AWAIT -> try {
+                        generation = preparation.get()
+                        true
+                    } catch (_: java.util.concurrent.CancellationException) {
+                        false // Rejecting admission owns FAILED publication.
+                    }
+                    CapturePolicy.ClearEffect.ADMITTED -> generation != null
+                    CapturePolicy.ClearEffect.SNAPSHOT -> {
+                        val initial = synchronized(store) {
+                            store.peekSnapshot().also {
+                                if (it == null) RecordingQuickTileStateCache.recordBufferCleared(this, operation.tileClearToken)
+                            }
+                        }
+                        totalBytes = initial?.filledBytes ?: 0L
+                        totalChunks = initial?.chunkCount ?: 0
+                        updateBufferClearStatus(operation, BufferClearPhase.RUNNING,
+                            totalBytes, totalBytes, totalChunks, totalChunks)
+                        initial != null
+                    }
+                    CapturePolicy.ClearEffect.RETIRE -> synchronized(listeningIntentLock) {
+                        if (!bufferClearCanContinue(operation.cancelRequested.get(), serviceDestroying,
+                                operation.bufferSlot, activeBufferSlot, isListeningEnabled(),
+                                checkNotNull(generation), listeningCommandGeneration.get())) return@synchronized false
+                        // Physical completion and its cache fence precede store close/handoff.
+                        step = synchronized(store) {
                             store.clearOneChunk().also {
                                 if (it.complete) RecordingQuickTileStateCache.recordBufferCleared(this, operation.tileClearToken)
                             }
                         }
+                        true
+                    }
+                    CapturePolicy.ClearEffect.PUBLISH -> {
+                        updateBufferClearStatus(operation, BufferClearPhase.RUNNING,
+                            totalBytes, step.remainingPayloadBytes, totalChunks, step.remainingChunkCount)
+                        step.complete
                     }
                 }
-
-                if (step == null) {
-                    finishCancelledBufferClear(operation, totalBytes, totalChunks)
-                    return
-                }
-
-                val phase = if (operation.cancelRequested.get()) {
-                    BufferClearPhase.CANCELLING
-                } else {
-                    BufferClearPhase.RUNNING
-                }
-                updateBufferClearStatus(
-                    operation = operation,
-                    phase = phase,
-                    totalBytes = totalBytes,
-                    remainingBytes = step.remainingPayloadBytes,
-                    totalChunks = totalChunks,
-                    remainingChunks = step.remainingChunkCount,
-                )
-                if (step.complete) {
-                    finishBufferClearOperation(
-                        operation = operation,
-                        phase = BufferClearPhase.COMPLETED,
-                        totalBytes = totalBytes,
-                        remainingBytes = 0L,
-                        totalChunks = totalChunks,
-                        remainingChunks = 0,
-                    )
-                    return
-                }
+            }
+            when (outcome) {
+                CapturePolicy.CLEAR_REJECTED -> return
+                CapturePolicy.CLEAR_CANCELLED -> finishCancelledBufferClear(operation, totalBytes, totalChunks)
+                CapturePolicy.CLEAR_COMPLETED ->
+                    finishBufferClearOperation(operation, BufferClearPhase.COMPLETED, totalBytes, 0L, totalChunks, 0)
+                else -> error("Clear worker unavailable")
             }
         } catch (error: Exception) {
             // Cancel/teardown flags are observed between retirement steps. Once a step has
@@ -5355,15 +5298,9 @@ open class ReverbService : Service() {
             retentionMaintenanceState.cancelPass(passId)
             return
         }
-        var needsMore = false
-        var blocked = false
-        var waitsOnlyForLeases = false
-        try {
-            val loopingStep = loopingAudioChunkStore.performRetentionMaintenanceStep()
-            val oneShotStep = oneShotAudioChunkStore.performRetentionMaintenanceStep()
-            needsMore = loopingStep.needsMore || oneShotStep.needsMore
-            blocked = loopingStep.blocked || oneShotStep.blocked
-            waitsOnlyForLeases = retentionPassWaitsOnlyForLeases(loopingStep, oneShotStep)
+        val summary = try {
+            retentionPassSummary(loopingAudioChunkStore.performRetentionMaintenanceStep(),
+                oneShotAudioChunkStore.performRetentionMaintenanceStep())
         } catch (error: Exception) {
             failRetentionMaintenancePass(passId, "apply retention maintenance", error)
             return
@@ -5373,27 +5310,23 @@ open class ReverbService : Service() {
             retentionMaintenanceState.cancelPass(passId)
             return
         }
-        val completion = retentionMaintenanceState.settlePass(passId, needsMore) {
-            // Read capture state at settlement. Start configures and wakes maintenance before
-            // opening the microphone; ongoing capture retains its existing retry cadence.
-            waitsOnlyForLeases && state != STATE_LISTENING
+        val completion = retentionMaintenanceState.settlePass(passId, summary and CapturePolicy.MORE != 0) {
+            // Observe the live recorder at settlement, never before the durable step.
+            summary and CapturePolicy.LEASE_ONLY != 0 && state != STATE_LISTENING
         }
-        if (completion == RetentionPassCompletion.STALE) {
-            // Terminal clear or a newer claim superseded this worker while its durability step
-            // was in flight. Never let this stale result reschedule work or revoke newer ownership.
-            mainHandler.post {
-                if (!serviceDestroying) requestServiceStopWhenExportIdle()
+        val next = CapturePolicy.retentionWake(completion.ordinal, summary, retentionMaintenanceState.isActive())
+        when (CapturePolicy.Wake.entries[next]) {
+            CapturePolicy.Wake.STALE -> {
+                mainHandler.post { if (!serviceDestroying) requestServiceStopWhenExportIdle() }
+                return
             }
-            return
-        }
-        if (completion == RetentionPassCompletion.WAIT_FOR_LEASE) return
-        if (needsMore && retentionMaintenanceState.isActive()) {
-            if (blocked) {
+            CapturePolicy.Wake.PARK -> return
+            CapturePolicy.Wake.DELAY -> {
                 mainHandler.postDelayed(retryRetentionMaintenance, RETENTION_MAINTENANCE_BLOCKED_RETRY_MILLIS)
-            } else {
-                enqueueRetentionMaintenancePass()
+                return
             }
-            return
+            CapturePolicy.Wake.IMMEDIATE -> return enqueueRetentionMaintenancePass()
+            CapturePolicy.Wake.INSPECT -> Unit
         }
 
         if (serviceDestroying) return
@@ -6708,8 +6641,8 @@ internal fun clearBufferCommandMayExecute(
     listeningIntentEnabled: Boolean,
     acceptedGeneration: Long,
     currentGeneration: Long,
-): Boolean = acceptedGeneration == currentGeneration &&
-    !(listeningIntentEnabled && activeBuffer == requestedBuffer)
+): Boolean = CapturePolicy.clearEligible(false, false, requestedBuffer == activeBuffer,
+    listeningIntentEnabled, acceptedGeneration, currentGeneration)
 
 internal fun serviceRuntimeReadMayExecute(serviceDestroying: Boolean): Boolean = !serviceDestroying
 

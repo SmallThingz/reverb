@@ -336,6 +336,9 @@ class ReliabilityInstrumentation : Instrumentation() {
             } else if (requestedTest == "native_motion_spline") {
                 executed++
                 verifyNativeMotionSplineParity(report)
+            } else if (requestedTest == "capture_ingest_costs") {
+                executed++
+                verifyCaptureIngestCosts(targetContext, report)
             } else if (requestedTest == "capture_ingest_benchmark") {
                 executed++
                 verifyCaptureIngestBenchmark(targetContext, report)

@@ -8,6 +8,7 @@ import android.view.View
 import smallthingz.ui.animation.smoothProgressSpring
 import smallthingz.ui.animation.view.ViewSpringDriver
 import smallthingz.ui.animation.core.AnimationVector1D
+import app.smallthingz.reverb.LibraryRouter
 import app.smallthingz.reverb.PendingSave
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.SavePhase
@@ -31,7 +32,9 @@ internal class LibraryPendingSaveRowPresentation(
     private val noActions = LibraryRecordingRowActions(null, null, null)
     private val fill = smoothProgressSpring()
     private var driver: ViewSpringDriver<Float, AnimationVector1D>? = null
-    private var identity: String? = null
+    private var boundSave: PendingSave? = null
+    private var boundEdges: NativeGroupEdges? = null
+    private var boundFormatting = -1L
     private var target = 0f
     private var active = false
     private var overlayColor = progressStyle.overlayColor(environment.palette)
@@ -62,23 +65,45 @@ internal class LibraryPendingSaveRowPresentation(
     }
 
     fun bind(save: PendingSave, environment: ReverbViewEnvironment, edges: NativeGroupEdges? = null) {
-        row.setEnvironment(environment)
-        progress.setColor(progressStyle.spinnerColor(environment.palette))
-        row.setSummarySlots(if (save.phase == SavePhase.FAILED) null else progress, null)
-        row.bind(pendingSaveRecordingRow(context, save, edges), noActions)
-        overlayColor = progressStyle.overlayColor(environment.palette)
-        if (identity != save.id) {
+        // A standalone row has no formatting observer; always refresh its text.
+        bindRow(save, environment, edges, -1L)
+    }
+
+    /** Returns true when native text, slots or geometry were rebound. */
+    fun bindRow(save: PendingSave, environment: ReverbViewEnvironment, edges: NativeGroupEdges?,
+        formattingRevision: Long): Boolean {
+        val previous = boundSave
+        val plan = LibraryRouter.pendingProgress(target, save.progress ?: 0f,
+            (if (save.phase == SavePhase.FAILED) 1 else 0) or
+            (if (previous?.id != save.id) 2 else 0) or
+            (if (previous != null && pendingSaveOnlyProgressChanged(previous, save)) 4 else 0) or
+            (if (formattingRevision >= 0 && boundFormatting == formattingRevision) 8 else 0) or
+            (if (boundEdges == edges) 16 else 0))
+        val rebind = plan and 1L != 0L
+        if (rebind) {
+            row.setEnvironment(environment)
+            progress.setColor(progressStyle.spinnerColor(environment.palette))
+            row.setSummarySlots(if (plan and 8L != 0L) progress else null, null)
+            row.bind(pendingSaveRecordingRow(context, save, edges), noActions)
+            overlayColor = progressStyle.overlayColor(environment.palette)
+            boundEdges = edges
+            boundFormatting = formattingRevision
+        }
+        boundSave = save
+        if (plan and 2L != 0L) {
             stopMotion()
-            identity = save.id
-            target = 0f
             fill.snapTo(0f)
         }
-        target = pendingSaveProgressTarget(target, save.progress, save.phase == SavePhase.FAILED)
-        updateMotion()
-        paint()
+        if (plan and 4L != 0L) {
+            target = Float.fromBits((plan ushr 32).toInt())
+            updateMotion()
+            paint()
+        }
+        return rebind
     }
 
     fun setPresentationActive(active: Boolean) {
+        if (this.active == active && boundSave != null) return
         this.active = active
         progress.setPresentationActive(active)
         updateMotion()
@@ -87,7 +112,8 @@ internal class LibraryPendingSaveRowPresentation(
     override fun close() {
         active = false
         stopMotion()
-        identity = null
+        boundSave = null
+        boundEdges = null
         target = 0f
         fill.snapTo(0f)
         paint()

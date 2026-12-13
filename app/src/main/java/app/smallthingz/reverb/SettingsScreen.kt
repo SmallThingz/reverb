@@ -5,7 +5,6 @@ import kotlinx.coroutines.withContext
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
 import java.util.Locale
-import kotlin.math.roundToLong
 
 private val BYTES_IN_MEGABYTE = 1024L * 1024L
 private val retentionSizeFormatter =
@@ -153,10 +152,7 @@ internal fun parseRetentionTimeSeconds(value: String): Int? {
     if (trimmed.isEmpty()) return null
     if (':' in trimmed) return parseDurationInput(trimmed)
     val minutes = trimmed.replace(',', '.').toDoubleOrNull() ?: return null
-    if (!minutes.isFinite() || minutes < 0.0) return null
-    val seconds = minutes * 60.0
-    if (seconds > Int.MAX_VALUE.toDouble()) return null
-    return seconds.roundToLong().toInt()
+    return LibraryRouter.retentionAmount(false, minutes).toInt().takeIf { it >= 0 }
 }
 
 internal fun formatRetentionTimeInput(seconds: Long): String {
@@ -181,9 +177,8 @@ internal fun bytesToMegabytes(bytes: Long): Double =
     bytes.coerceAtLeast(0L) / BYTES_IN_MEGABYTE.toDouble()
 
 internal fun rawMegabytesToBytes(memoryInMegabytes: Double): Long {
-    if (memoryInMegabytes <= 0.0) return 0L
-    if (memoryInMegabytes >= Long.MAX_VALUE / BYTES_IN_MEGABYTE.toDouble()) return Long.MAX_VALUE
-    return (memoryInMegabytes * BYTES_IN_MEGABYTE.toDouble()).roundToLong()
+    require(!memoryInMegabytes.isNaN())
+    return LibraryRouter.retentionAmount(true, memoryInMegabytes)
 }
 
 internal fun parseRetentionSizeMib(value: String): Double? =

@@ -23,11 +23,13 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,layout,library_chrome,library_pending,main_layers,onboarding_chrome,player_chrome,recording_menu,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "curve_controls,curve_drag,drag,layout,library_chrome,library_pending,library_progress,main_layers,onboarding_chrome,player_chrome,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
 for (let flags = 0; flags < 128; flags++) console.log(exports.library_pending(flags));
+for (let flags = 0; flags < 32; flags++) for (const sample of [-1, 0, .3, .7, 1, 3, NaN, Infinity])
+    console.log(exports.library_progress(.5, sample, flags).toString());
 for (let flags = 0; flags < 64; flags++) console.log(exports.recording_menu(flags));
 for (let flags = 0; flags < 1024; flags++) console.log(exports.settings_chrome(flags));
 for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_chrome(flags));
@@ -65,6 +67,11 @@ for (const hz of [20, 21, 999, 19999, 20000]) for (let db = -96; db <= 0; db++)
     console.log(exports.curve_controls(hz === 20 ? 0 : 20, hz, hz === 20000 ? 0 : 20000, db).toString());
 for (let dx = -190; dx <= 190; dx++) for (const dy of [-111, -4, 0, 81])
     console.log(exports.curve_drag(217, 132, dx, dy, 8, 37, 31, 360, 192).toString());
+for (const size of [0, 1]) for (const value of [-1, 0, 1.5, 35791395, Number.MAX_VALUE])
+    console.log(exports.retention_amount(size, value).toString());
+for (let flags = 0; flags < 32; flags++) for (const rate of [0, 48000]) for (const time of [-1, 0, 3])
+    for (const bytes of [-1n, 0n, 1n, 4097n, 9223372036854775807n])
+        console.log(exports.retention_form(flags, rate, 4, time, 0, bytes, 0n));
 JS
 cmp "$d/android.txt" "$d/wasm.txt"
 printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"

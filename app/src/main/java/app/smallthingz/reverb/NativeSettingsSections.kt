@@ -119,10 +119,7 @@ internal class NativeSettingsSections(
                         val current = owner.state.displayed
                         if (current.snapshot.retentionMode == RetentionMode.TIME) current.oneShotTimeText else current.oneShotSizeText
                     },
-                    onRawChanged = {
-                        if (mode == RetentionMode.TIME) owner.oneShotTimeChanged(activation, it)
-                        else owner.oneShotSizeChanged(activation, it)
-                    },
+                    onRawChanged = { owner.retentionChanged(activation, mode, true, it) },
                 )
                 secondEditor.bind(
                     if (mode == RetentionMode.TIME) values.loopingTimeText else values.loopingSizeText,
@@ -131,10 +128,7 @@ internal class NativeSettingsSections(
                         val current = owner.state.displayed
                         if (current.snapshot.retentionMode == RetentionMode.TIME) current.loopingTimeText else current.loopingSizeText
                     },
-                    onRawChanged = {
-                        if (mode == RetentionMode.TIME) owner.loopingTimeChanged(activation, it)
-                        else owner.loopingSizeChanged(activation, it)
-                    },
+                    onRawChanged = { owner.retentionChanged(activation, mode, false, it) },
                 )
                 val estimates = owner.estimates
                 first.bind(mode, estimates.oneShotSizeMb, estimates.oneShotSeconds, env)

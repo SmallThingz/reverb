@@ -108,9 +108,11 @@ internal class DurableSaveCoordinator private constructor(private val context: C
         try {
             val presentedFailures = LinkedHashMap<String, String>()
             val result = journal.recoverEach(onRecord = { record ->
-                if (record.id in ownedJobIds) return@recoverEach
-                when (record.stage) {
-                    DurableSaveStage.PINNING, DurableSaveStage.CANCELLED -> {
+                val plan = CapturePolicy.ScanSave.entries[CapturePolicy.scanSave(record.stage.code,
+                    record.id in ownedJobIds, scan != null, record.error.isNotEmpty())]
+                when (plan) {
+                    CapturePolicy.ScanSave.SKIP -> return@recoverEach
+                    CapturePolicy.ScanSave.RETIRE -> {
                         val cancelled = record.copy(stage = DurableSaveStage.CANCELLED)
                         journal.write(cancelled)
                         journal.retire(cancelled)
@@ -119,10 +121,10 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                     }
                     else -> {
                         pendingIds += record.id
-                        if (scan != null) {
-                            scan.rows.add(record.pending(SavePhase.RECOVERING))
+                        if (plan == CapturePolicy.ScanSave.RECOVER) {
+                            checkNotNull(scan).rows.add(record.pending(SavePhase.RECOVERING))
                         } else {
-                            val phase = if (record.error.isEmpty()) SavePhase.QUEUED else SavePhase.FAILED
+                            val phase = if (plan == CapturePolicy.ScanSave.QUEUE) SavePhase.QUEUED else SavePhase.FAILED
                             DurableSaveJobs.hydrateIfAbsent(
                                 record.pending(phase).copy(startupDiscovered = phase == SavePhase.QUEUED),
                             )
@@ -197,7 +199,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
         var lastProgressAt = 0L
         fun publishProgress(progress: Float, force: Boolean = false) {
             val now = android.os.SystemClock.elapsedRealtime()
-            if (force || now - lastProgressAt >= 150L) {
+            if (CapturePolicy.saveProgressDue(force, now, lastProgressAt)) {
                 lastProgressAt = now
                 DurableSaveJobs.publish(record.pending(SavePhase.SAVING, progress))
             }

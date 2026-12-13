@@ -680,10 +680,7 @@ internal class ReverbLibraryListView(
         }
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val entry = entries[position]
-            val pending = holder as? PendingSaveHolder
-            val progressOnly = pending?.boundSave?.let { before ->
-                entry.pendingSave?.let { after -> pendingSaveOnlyProgressChanged(before, after) }
-            } == true
+            var nodesChanged = true
             if (holder !is RecordingHolder) workObserver?.rowBound(entry.key)
             if (entry.footer) {
                 holder.itemView.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT,
@@ -695,7 +692,7 @@ internal class ReverbLibraryListView(
             } else if (entry.pendingSave != null) {
                 (holder as PendingSaveHolder).presentation.apply {
                     setPresentationActive(rowUpdates.current?.screenActive == true)
-                    bind(entry.pendingSave, environment, entry.edges)
+                    nodesChanged = bindRow(entry.pendingSave, environment, entry.edges, formattingRevision)
                 }
             } else if (holder is RecordingHolder) holder.bind(presentation(entry)) else {
                 (holder.itemView as ReverbLibraryHeaderView).apply {
@@ -703,8 +700,7 @@ internal class ReverbLibraryListView(
                     bind(checkNotNull(entry.header), entry.isCompactHeader(position))
                 }
             }
-            pending?.boundSave = entry.pendingSave
-            if (!progressOnly) rowNodesChanged()
+            if (nodesChanged) rowNodesChanged()
         }
         override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
             (holder as? PendingSaveHolder)?.presentation?.setPresentationActive(rowUpdates.current?.screenActive == true)
@@ -723,18 +719,13 @@ internal class ReverbLibraryListView(
         }
         override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
             (holder as? RecordingHolder)?.retire()
-            (holder as? PendingSaveHolder)?.let {
-                it.boundSave = null
-                it.presentation.close()
-            }
+            (holder as? PendingSaveHolder)?.presentation?.close()
             super.onViewRecycled(holder)
         }
     }
 
     private class PendingSaveHolder(val presentation: LibraryPendingSaveRowPresentation) :
-        RecyclerView.ViewHolder(presentation.row) {
-        var boundSave: PendingSave? = null
-    }
+        RecyclerView.ViewHolder(presentation.row)
 
     private inner class RecordingHolder(val row: ReverbLibraryRecordingRow) : RecyclerView.ViewHolder(row) {
         var binding: Entry? = null

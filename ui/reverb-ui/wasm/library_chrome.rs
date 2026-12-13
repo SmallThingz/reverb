@@ -18,6 +18,11 @@ pub extern "C" fn library_pending(facts: i32) -> i32 {
     reverb_ui::library_chrome::pending(facts)
 }
 
+#[no_mangle]
+pub extern "C" fn library_progress(previous: f32, sample: f32, facts: i32) -> i64 {
+    reverb_ui::library_chrome::progress(previous, sample, facts)
+}
+
 /// Presentation only. No pointer, recording identity or callback is supplied.
 #[no_mangle]
 pub extern "C" fn recording_menu(facts: i32) -> i32 {
@@ -87,4 +92,16 @@ pub extern "C" fn curve_drag(
     left: f32, top: f32, width: f32, height: f32,
 ) -> i64 {
     reverb_ui::curve::Plot { left, top, width, height }.drag(x, y, dx, dy, slop)
+}
+
+#[no_mangle]
+pub extern "C" fn retention_amount(size: i32, value: f64) -> i64 {
+    reverb_ui::retention::amount(size != 0, value)
+}
+
+#[no_mangle]
+pub extern "C" fn retention_form(
+    facts: i32, rate: i32, frame: i32, first: i32, looping: i32, a: i64, b: i64,
+) -> i32 {
+    reverb_ui::retention::form(facts, rate, frame, [first, looping], [a, b])
 }

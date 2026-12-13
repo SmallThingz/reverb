@@ -25,6 +25,12 @@ catalog failed, failed job, interactive. Result bits 0–4: inline Retry,
 inline catalog error, recovering, recovery error, current Retry allowed.
 Use only synthetic status values. This is not recovery or retry execution.
 
+`library_progress(previous, sample, facts)` selects the pending fill and
+row work. Bits 0–4: failed, new owner, unchanged metadata, same formatting,
+same group edges. Use zero for an unknown sample. The result's high word
+is a raw f32 target; low bits 0–3 mean rebind, reset, retarget, show spinner.
+The browser supplies mock values, not real file or recording state.
+
 `recording_menu(facts)` accepts the flags in `recording_menu`. The low two
 bits give hide, await layout, show/rebind, or replace, respectively. For the
 last two, read six 5-bit slots starting at bit 2. The low three bits of each
@@ -113,3 +119,14 @@ point centre and travel since DOWN. Use negative slop once crossed. A result
 of -1 means below threshold; otherwise read a normalized log-axis position
 (raw f32 high word) and signed dB cutoff (low word). Use synthetic points,
 not microphone data.
+
+`retention_amount(size, value)` converts already parsed numeric MiB or
+decimal minutes to bytes or seconds. Invalid minutes return -1. Reject
+invalid or negative MiB in the host before conversion.
+`retention_form(facts, rate, frameBytes, firstTime, loopTime, firstBytes, loopBytes)`
+presents validation for synthetic fields. A negative time is invalid.
+Flags 0–4: size mode, newly selected FLAC, PCM16, invalid first size, invalid
+loop size. If result bit 4 is set, a real platform must check codec support
+first. The low nibble is silent rejection (0), FLAC format warning (1),
+invalid first/loop time (2/3), invalid first/loop size (4/5), both disabled
+in time/size mode (6/7), or valid input (8). No settings are saved.

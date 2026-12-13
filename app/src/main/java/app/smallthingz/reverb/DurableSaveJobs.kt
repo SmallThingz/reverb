@@ -64,7 +64,10 @@ internal fun durableSaveCompletionNeedsCatalogRefresh(
 internal class DurableSavePublicationReceipt internal constructor(
     internal val id: String,
     internal val fromHydration: Boolean = false,
-)
+) {
+    // Read and written only by the issuing presentation monitor.
+    internal var failureClaimed = false
+}
 
 internal class DurableSaveRecoveryScan(val observed: Map<String, DurableSavePublicationReceipt>) {
     val rows = ArrayList<PendingSave>()
@@ -129,16 +132,33 @@ internal class DurableSavePresentationState {
     private val mutableState = MutableStateFlow<List<PendingSave>>(emptyList())
     val state: StateFlow<List<PendingSave>> = mutableState.asStateFlow()
     private val currentPublications = HashMap<String, DurableSavePublicationReceipt>()
-    private val claimedFailureDeliveries = HashSet<DurableSavePublicationReceipt>()
+    private var ordering = LongArray(0)
+    private val staging = ArrayList<PendingSave>()
     private val retiredPublishedIds = LinkedHashSet<String>()
 
     @Synchronized
     fun publish(job: PendingSave, fromHydration: Boolean = false): DurableSavePublicationReceipt? {
         val receipt = replacePublication(job.id, fromHydration)
         // Only remove(), called after durable source/journal retirement, may grant terminal status.
-        mutableState.value = (mutableState.value.filterNot { it.id == job.id } + job.copy(terminallyRetired = false))
-            .sortedByDescending { it.startedAtMillis }
+        mutableState.value.filterNotTo(staging) { it.id == job.id }
+        staging.add(if (job.terminallyRetired) job.copy(terminallyRetired = false) else job)
+        publishStaged()
         return receipt
+    }
+
+    // Reuse scratch, never the published list. Release all staged references before
+    // StateFlow observers can synchronously publish a newer generation.
+    private fun publishStaged() {
+        val count = staging.size
+        val rows = try {
+            if (count == 1) listOf(staging.single()) else {
+                if (ordering.size / 2 < count) ordering = LongArray(count * 2)
+                for (i in staging.indices) ordering[i] = staging[i].startedAtMillis
+                check(CapturePolicy.orderSaves(ordering, count))
+                List(count) { staging[ordering[count + it].toInt()] }
+            }
+        } finally { staging.clear() }
+        mutableState.value = rows
     }
 
     @Synchronized
@@ -152,8 +172,13 @@ internal class DurableSavePresentationState {
     /** Apply observations only after the Service accepts the generation on main. */
     @Synchronized
     fun adoptRecovery(scan: DurableSaveRecoveryScan, ownedIds: Set<String>): List<DurableSaveHandle> {
-        fun unchanged(id: String): Boolean = id !in ownedIds &&
-            currentPublications[id] === scan.observed[id]
+        fun decision(id: String, recovering: Boolean = false): Int {
+            val current = currentPublications[id]
+            val observed = scan.observed[id]
+            return CapturePolicy.saveReceipt(id in ownedIds, id in retiredPublishedIds, current === observed,
+                observed == null, current?.fromHydration == true, recovering)
+        }
+        fun unchanged(id: String): Boolean = decision(id) and CapturePolicy.CAN_RETIRE != 0
 
         for (id in scan.retiredIds) {
             if (unchanged(id)) remove(id)
@@ -162,18 +187,16 @@ internal class DurableSavePresentationState {
         val handles = ArrayList<DurableSaveHandle>()
         val updates = LinkedHashMap<String, PendingSave>()
         for (job in scan.rows) {
-            if (job.id in ownedIds || job.id in retiredPublishedIds) continue
-            val current = currentPublications[job.id]
-            val observed = scan.observed[job.id]
-            // Application may have hydrated an initially absent row while main was queued.
-            if (current !== observed && !(observed == null && current?.fromHydration == true)) continue
+            val plan = decision(job.id, job.phase == SavePhase.RECOVERING)
+            if (plan and CapturePolicy.ADOPT == 0) continue
             val receipt = replacePublication(job.id, fromHydration = false)
             updates[job.id] = job
-            if (job.phase == SavePhase.RECOVERING) handles.add(DurableSaveHandle(job.id, receipt))
+            if (plan and CapturePolicy.MATERIALIZE != 0) handles.add(DurableSaveHandle(job.id, receipt))
         }
         if (updates.isNotEmpty()) {
-            mutableState.value = (mutableState.value.filterNot { it.id in updates } + updates.values)
-                .sortedByDescending { it.startedAtMillis }
+            mutableState.value.filterNotTo(staging) { it.id in updates }
+            staging.addAll(updates.values)
+            publishStaged()
         }
         return handles
     }
@@ -187,20 +210,19 @@ internal class DurableSavePresentationState {
 
     /** Linearizes delivery without invoking arbitrary receiver code under this monitor. */
     @Synchronized
-    fun claimFailureDelivery(receipt: DurableSavePublicationReceipt): Boolean =
-        currentPublications[receipt.id] === receipt &&
-            mutableState.value.any { it.id == receipt.id && it.phase == SavePhase.FAILED } &&
-            claimedFailureDeliveries.add(receipt)
+    fun claimFailureDelivery(receipt: DurableSavePublicationReceipt): Boolean {
+        if (currentPublications[receipt.id] !== receipt || receipt.failureClaimed ||
+            mutableState.value.none { it.id == receipt.id && it.phase == SavePhase.FAILED }) return false
+        receipt.failureClaimed = true
+        return true
+    }
 
     private fun replacePublication(id: String, fromHydration: Boolean): DurableSavePublicationReceipt {
         retiredPublishedIds.remove(id)
-        invalidatePublication(id)
         return DurableSavePublicationReceipt(id, fromHydration).also { currentPublications[id] = it }
     }
 
-    private fun invalidatePublication(id: String) {
-        currentPublications.remove(id)?.let(claimedFailureDeliveries::remove)
-    }
+    private fun invalidatePublication(id: String) { currentPublications.remove(id) }
 
     @Synchronized
     fun remove(id: String) {

@@ -5,6 +5,10 @@ mod retention_recovery;
 mod sample_window;
 #[path = "input_observation.rs"]
 mod input_observation;
+#[path = "clear_work.rs"]
+mod clear_work;
+#[path = "save_publication.rs"]
+mod save_publication;
 
 // No hardware queries here. Keep Android's integer arithmetic, including wrapping on
 // an implausibly large reported minimum, and apply the same floor for probe and open.

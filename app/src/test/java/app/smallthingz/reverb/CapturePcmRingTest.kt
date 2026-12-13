@@ -17,6 +17,76 @@ class CapturePcmRingTest {
         return q.transferToWriter(packet).copyOf(packet.byteCount).also { q.completePacket(packet) }
     }
 
+    @Test fun dispatchedPumpKeepsExactlyOnePostAndWrapsSlotsAndPcmTogether() {
+        val q = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
+        val commands = CaptureControlMailbox<Unit>()
+        val source = ByteBuffer.allocateDirect(8)
+        val identity = identity()
+        assertTrue(q.claimReadKick(false))
+        fun consume(sequence: Long, more: Boolean) {
+            val packet = requireNotNull(commands.withPump { q.takeDispatched(it) })
+            assertEquals(sequence, packet.lease.sequence)
+            assertEquals(sequence, ByteBuffer.wrap(q.writerBytes(packet)).long)
+            assertFalse(commands.enterWriter())
+            assertEquals(more, q.completePacket(packet, delivered = true))
+            if (more) assertEquals(CaptureControlMailbox.Wake.POST, commands.requestWriter())
+        }
+        for (n in 1L..512L) {
+            val lease = requireNotNull(q.reserve(identity, 8))
+            source.putLong(0, n)
+            val plan = commands.withPump { q.publish(it, lease, source, 8, n, null, 0) }
+            assertEquals(n == 1L, plan and CapturePcmRing.POST_WRITER != 0)
+            assertTrue(plan and CapturePcmRing.POST_READER != 0)
+            assertFalse(q.claimReadKick(false))
+            if (n >= 3) consume(n - 2, true)
+        }
+        consume(511, true)
+        consume(512, false)
+        assertTrue(q.isDrained())
+        assertEquals(2048L, q.processedFrames())
+    }
+
+    @Test fun dispatchedPumpPreservesPendingControlAndWriterGrantAcrossFastMiss() {
+        val q = ring()
+        val commands = CaptureControlMailbox<CapturePcmRing.Fence>()
+        assertTrue(q.claimReadKick(false))
+        val lease = requireNotNull(q.reserve(identity(), 8))
+        assertEquals(CaptureControlMailbox.Admission.ACCEPTED, commands.offer(
+            CaptureControlMailbox.Kind.NORMAL, { q.reserveFence(true) }, {}, {}))
+        assertEquals(CaptureControlMailbox.Wake.POST, commands.requestWriter())
+        val plan = commands.withPump { q.publish(it, lease, ByteBuffer.allocate(8), 8, 2, null, 0) }
+        assertEquals(0, plan and (CapturePcmRing.POST_READER or CapturePcmRing.POST_WRITER))
+        assertNull(commands.withPump { q.takeDispatched(it) })
+        assertTrue(commands.enterWriter())
+        assertFalse(commands.enterWriter())
+        val ticket = requireNotNull(commands.claim())
+        val packet = requireNotNull(q.takeForWriter(ticket.boundary))
+        assertSame(lease, packet.lease)
+        assertTrue(q.completePacket(packet, control = true))
+        assertTrue(commands.begin(ticket))
+        q.completeFence(ticket.boundary)
+        commands.finish(ticket)
+        assertTrue(q.claimReadKick(false))
+        assertEquals(CaptureControlMailbox.Wake.POST, commands.requestWriter())
+        assertNull(commands.withPump { q.takeDispatched(it) })
+        assertTrue(commands.enterWriter())
+    }
+
+    @Test fun failedPostRevokesFusedRetryAndClearsQueuedAudio() {
+        val q = ring()
+        val commands = CaptureControlMailbox<Unit>()
+        assertTrue(q.claimReadKick(false))
+        val lease = requireNotNull(q.reserve(identity(), 8))
+        val plan = commands.withPump { q.publish(it, lease, ByteBuffer.allocate(8), 8, 2, null, 0) }
+        assertTrue(plan and CapturePcmRing.POST_READER != 0 && q.readPosted())
+        q.writerFailed()
+        assertTrue(commands.failDispatch())
+        assertFalse(q.readPosted())
+        assertNull(commands.withPump { q.takeDispatched(it) })
+        assertFalse(commands.enterWriter())
+        assertTrue(q.isDrained())
+    }
+
     @Test fun directReadStagesOnlyIdlePacketsAndKeepsSequenceAndCapacityAcrossSwitch() {
         val q = ring()
         val source = ByteBuffer.allocateDirect(8)

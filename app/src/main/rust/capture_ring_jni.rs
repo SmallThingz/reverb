@@ -70,6 +70,48 @@ unsafe extern "system" fn step(
     owner.reply[0]
 }
 
+// With both monitors held in mailbox -> ring order, settle a positive read
+// and grant posts as a unit. In the other direction, enter a writer only for
+// a ready, unfenced packet. Otherwise leave its grant for control dispatch.
+// Return a nonzero 10-bit slot + 1, scatter bit, then ACK post grants or the
+// TAKE sequence. Very large sequences use the full-width reply word instead.
+#[export_name = "Java_app_smallthingz_reverb_CapturePcmRing_nativePump"]
+unsafe extern "system" fn pump(
+    env: Env, _: Object, storage: Object, mailbox: Object, op: i32, a: i64, b: i64,
+) -> i64 {
+    let Some((ptr, _)) = owner(env, storage) else { return -1 };
+    let Some(commands) = crate::capture_mailbox::storage_ptr(env, mailbox) else { return -1 };
+    if core::ptr::addr_of!((*ptr).state.epoch).read() != MAGIC {
+        return -1;
+    }
+    // Separate VM allocations of different sizes, owned by the input and
+    // service respectively. No JNI calls or callbacks inside either borrow.
+    let owner = &mut *ptr;
+    let commands = &mut *commands;
+    match op {
+        ring::ACK if b > 0 => {}
+        ring::TAKE => {
+            if !owner.state.ready_packet() || !commands.enter_idle_writer() {
+                return 0;
+            }
+        }
+        _ => return -1,
+    }
+    let slot = owner.state.vm_step(op, a, b, &mut owner.reply);
+    let result = owner.reply[0];
+    if result <= 0 {
+        return result;
+    }
+    let plan = (slot + 1) | (i64::from(owner.reply[1] >= 0) << 10);
+    if op == ring::TAKE {
+        let sequence = if result <= i64::MAX >> 11 { result << 11 } else { 0 };
+        return plan | sequence;
+    }
+    let wake = commands.request_writer();
+    let retry = wake != 0 && owner.state.claim_after_audio();
+    plan | (i64::from(wake == 2) << 11) | (i64::from(retry) << 12)
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePcmBudget_nativeTotal"]
 extern "system" fn total(
     _: Env, _: Object, frame: i32, max: i32, capacity: i32, slots: i32,

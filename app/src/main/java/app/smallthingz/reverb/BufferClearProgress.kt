@@ -26,39 +26,23 @@ internal data class BufferClearStatus(
     val remainingChunks: Int = totalChunks,
 )
 
-internal fun bufferClearProgressFraction(status: BufferClearStatus): Float? {
-    if (status.phase == BufferClearPhase.COMPLETED) return 1f
-    if (status.totalBytes > 0L) {
-        val remaining = status.remainingBytes.coerceIn(0L, status.totalBytes)
-        return ((status.totalBytes - remaining).toDouble() / status.totalBytes.toDouble())
-            .toFloat()
-            .coerceIn(0f, 1f)
-    }
-    if (status.totalChunks > 0) {
-        val remaining = status.remainingChunks.coerceIn(0, status.totalChunks)
-        return ((status.totalChunks - remaining).toFloat() / status.totalChunks.toFloat())
-            .coerceIn(0f, 1f)
-    }
-    return null
-}
+internal fun bufferClearProgressFraction(status: BufferClearStatus): Float? =
+    CapturePolicy.clearProgress(status.phase == BufferClearPhase.COMPLETED, status.totalBytes,
+        status.remainingBytes, status.totalChunks, status.remainingChunks).takeIf { it >= 0f }
 
 internal fun bufferClearCancellationTerminal(
     reportFailure: Boolean,
     cancelRequested: Boolean = false,
     serviceDestroying: Boolean = false,
 ): BufferClearPhase =
-    if (reportFailure || (serviceDestroying && !cancelRequested)) {
-        BufferClearPhase.FAILED
-    } else {
-        BufferClearPhase.CANCELLED
-    }
+    BufferClearPhase.entries[CapturePolicy.clearStatus(-1, cancelRequested, serviceDestroying, reportFailure)]
 
 internal fun bufferClearTerminalAfterStepFailure(): BufferClearPhase = BufferClearPhase.FAILED
 
 internal fun bufferClearTeardownBeginsFailure(
     cancelRequested: Boolean,
     failureAlreadyRequested: Boolean,
-): Boolean = !cancelRequested && !failureAlreadyRequested
+): Boolean = CapturePolicy.clearStatus(-2, cancelRequested, false, failureAlreadyRequested) != 0
 
 internal fun bufferClearCanContinue(
     cancelRequested: Boolean,
@@ -68,12 +52,5 @@ internal fun bufferClearCanContinue(
     listeningIntentEnabled: Boolean,
     acceptedGeneration: Long,
     currentGeneration: Long,
-): Boolean = !cancelRequested &&
-    !serviceDestroying &&
-    clearBufferCommandMayExecute(
-        requestedBuffer = requestedBuffer,
-        activeBuffer = activeBuffer,
-        listeningIntentEnabled = listeningIntentEnabled,
-        acceptedGeneration = acceptedGeneration,
-        currentGeneration = currentGeneration,
-    )
+): Boolean = CapturePolicy.clearEligible(cancelRequested, serviceDestroying, requestedBuffer == activeBuffer,
+    listeningIntentEnabled, acceptedGeneration, currentGeneration)

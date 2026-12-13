@@ -107,32 +107,21 @@ internal class CaptureIoCoordinator(
         deferPauseUntilPrefixDrained: Boolean = false,
         rejectIfDeferredPause: Boolean = false,
         rejected: () -> Unit, work: () -> Unit): CaptureControlMailbox.Admission {
-        val specialOwners = (if (terminalClose) 1 else 0) + (if (emergency) 1 else 0) +
-            (if (stopCommand) 1 else 0) + (if (stopDrainOwner != null) 1 else 0)
-        require(specialOwners <= 1)
-        require(!deferPauseUntilPrefixDrained || (pauseInput && stop == null && !terminalClose && !emergency))
-        require(!rejectIfDeferredPause || (!pauseInput && stop == null && !terminalClose && !emergency))
-        val kind = when {
-            terminalClose -> CaptureControlMailbox.Kind.TERMINAL
-            emergency -> CaptureControlMailbox.Kind.EMERGENCY
-            stopCommand -> CaptureControlMailbox.Kind.STOP_COMMAND
-            stopDrainOwner != null -> CaptureControlMailbox.Kind.STOP_DRAIN
-            else -> CaptureControlMailbox.Kind.NORMAL
-        }
-        val admission = commands.offer(kind, boundary = {
-            val current = input
-            if (stop != null && !stop.onlyIfReading && current !== stop.input) {
-                // The stale intent still settles in FIFO order, without owning replacement PCM.
-                return@offer Boundary(null, null, allowTerminal, stopDrainOwner, onFinished)
-            }
-            val ring = current?.storage?.ring
-            val fence = if (stop != null && current === stop.input && ring != null) {
-                ring.reserveStopFence(stop.onlyIfReading).also { stop.usesStopBoundary = !it.waitForNativeReturn }
-            } else if (rejectIfDeferredPause && ring != null) {
-                ring.tryReserveOptionalFence() ?: return@offer null
-            } else ring?.reserveFence(pauseInput, deferPauseUntilPrefixDrained = deferPauseUntilPrefixDrained)
-            Boundary(current, fence, allowTerminal, stopDrainOwner, onFinished)
-        }, work = work, rejected = rejected)
+        val admission = commands.offerControl(
+            pauseInput, deferPauseUntilPrefixDrained, rejectIfDeferredPause, stop?.onlyIfReading,
+            stopCommand, stopDrainOwner != null, emergency, terminalClose,
+            boundary = { matching, stale ->
+                val current = input
+                val exact = stop != null && current === stop.input
+                val mode = if (exact) matching else stale
+                val owner = if (mode == 0) null else current
+                val fence = owner?.storage?.ring?.let {
+                    it.reserveCommandFence(mode) ?: return@offerControl null
+                }
+                if (exact) checkNotNull(stop).usesStopBoundary = !checkNotNull(fence).waitForNativeReturn
+                Boundary(owner, fence, allowTerminal, stopDrainOwner, onFinished)
+            }, work = work, rejected = rejected,
+        )
         if (admission == CaptureControlMailbox.Admission.ACCEPTED) wakeWriter()
         return admission
     }
@@ -231,6 +220,7 @@ internal class CaptureIoCoordinator(
             return // A fence completion, not a poll/spin, owns resumption.
         }
         val buffer = current.storage.native
+        var grants = 0
         try {
             buffer.clear()
             val count = current.record.read(buffer, lease.requestedBytes, AudioRecord.READ_BLOCKING)
@@ -243,7 +233,11 @@ internal class CaptureIoCoordinator(
             val captureStart = if (count > 0 && current.captureClockRequested())
                 current.record.lastReadStartedAtNanos(endedNanos) else null
             if (!current.mayComplete(lease)) ring.stop(preserveInFlight = false)
-            ring.complete(lease, buffer, count, endedNanos, captureStart, endedMillis)
+            if (count > 0) {
+                grants = commands.withPump {
+                    ring.publish(it, lease, buffer, count, endedNanos, captureStart, endedMillis)
+                }
+            } else ring.complete(lease, buffer, count, endedNanos, captureStart, endedMillis)
         } catch (error: Throwable) {
             ring.inputFailed()
             current.failure = error
@@ -254,9 +248,15 @@ internal class CaptureIoCoordinator(
         }
         // A forced release may retire this input while native code is returning. Acknowledging
         // its lease is still required; waking the already-closed writer is not a new failure.
-        if (input !== current) return
-        wakeWriter()
-        val delay = ring.claimReadRetryMillis()
+        val delay = if (grants != 0) {
+            if (grants and CapturePcmRing.POST_WRITER != 0 && !dispatchClaimedWriter()) return
+            if (grants and CapturePcmRing.POST_READER == 0 || input !== current) return
+            0L
+        } else {
+            if (input !== current) return
+            wakeWriter()
+            ring.claimReadRetryMillis()
+        }
         if (delay >= 0 && !current.handler.postDelayed(current.read, delay)) {
             ring.inputFailed()
             current.failure = IOException("Native input reschedule rejected")
@@ -268,6 +268,11 @@ internal class CaptureIoCoordinator(
 
     private fun drainOnce() {
         check(Looper.myLooper() == writer.looper)
+        val ready = input
+        if (ready != null && ready.failure == null) {
+            val packet = commands.withPump { ready.storage.ring.takeDispatched(it) }
+            if (packet != null) return consumePacket(ready, packet, false)
+        }
         if (!commands.enterWriter()) return
         input?.let { current ->
             val failure = current.failure
@@ -296,25 +301,25 @@ internal class CaptureIoCoordinator(
         val current = boundary?.input ?: input ?: return
         val ring = current.storage.ring
         val packet = ring.takeForWriter(boundary?.fence)
-        if (packet != null) {
-            val wake: Boolean
-            var delivered = false
-            try {
-                onPacket(current, packet, ring.writerBytes(packet))
-                delivered = true
-            } catch (error: Throwable) {
-                ring.writerFailed()
-                onWriterFailure(error)
-            } finally {
-                wake = ring.completePacket(packet, delivered, control != null, current.failure != null)
-            }
-            if (wake) wakeWriter()
-        } else {
-            val failure = current.failure
-            if (failure != null && ring.claimFailure()) {
-                onInputFailure(current, failure)
-            }
+        if (packet != null) return consumePacket(current, packet, control != null)
+        val failure = current.failure
+        if (failure != null && ring.claimFailure()) onInputFailure(current, failure)
+    }
+
+    private fun consumePacket(current: Input, packet: CapturePcmRing.Packet, control: Boolean) {
+        val ring = current.storage.ring
+        val wake: Boolean
+        var delivered = false
+        try {
+            onPacket(current, packet, ring.writerBytes(packet))
+            delivered = true
+        } catch (error: Throwable) {
+            ring.writerFailed()
+            onWriterFailure(error)
+        } finally {
+            wake = ring.completePacket(packet, delivered, control, current.failure != null)
         }
+        if (wake) wakeWriter()
     }
 
     private fun runControl(control: CaptureControlMailbox.Ticket<Boundary>) {
@@ -358,8 +363,12 @@ internal class CaptureIoCoordinator(
         when (commands.requestWriter()) {
             CaptureControlMailbox.Wake.FAILED -> return false
             CaptureControlMailbox.Wake.PENDING -> return true
-            CaptureControlMailbox.Wake.POST -> if (dispatchWriter(drain)) return true
+            CaptureControlMailbox.Wake.POST -> return dispatchClaimedWriter()
         }
+    }
+
+    private fun dispatchClaimedWriter(): Boolean {
+        if (dispatchWriter(drain)) return true
         input?.storage?.ring?.writerFailed()
         if (commands.failDispatch()) {
             writer.looper.quitSafely()

@@ -8,6 +8,7 @@ pub mod layers;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;
+pub mod retention;
 pub mod seek;
 
 #[derive(Clone, Copy, Debug)]
@@ -461,6 +462,66 @@ pub mod library_chrome {
             assert_eq!(plan & 1 != 0, failed && !empty_error);
             assert_eq!(plan & 16 != 0, failed && facts & 64 != 0);
             assert_ne!(plan & 12, 12);
+        }
+    }
+
+    /// A pending row is never terminal. Predict the visible fill and exactly
+    /// which work to perform at bind, never on the animation clock.
+    pub fn progress(previous: f32, sample: f32, facts: i32) -> i64 {
+        let failed = facts & 1 != 0;
+        let reset = facts & 2 != 0;
+        // Stable data, formatting revision and group boundaries are all
+        // required to leave the existing native text and spinner untouched.
+        let rebind = reset || facts & 28 != 28;
+        let held = if reset { 0.0 } else { previous };
+        let target = if failed { 0.0 }
+            else if sample.is_finite() { held.max(sample.clamp(0.0, 0.99)) }
+            else { held };
+        let retarget = rebind || target != previous;
+        (i64::from(target.to_bits()) << 32) | i64::from(rebind) |
+            (i64::from(reset) << 1) | (i64::from(retarget) << 2) | (i64::from(!failed) << 3)
+    }
+
+    #[cfg(test)]
+    mod progress_tests {
+        use super::progress;
+        fn fill(previous: f32, sample: f32, failed: bool) -> f32 {
+            f32::from_bits((progress(previous, sample, 28 | i32::from(failed)) >> 32) as u32)
+        }
+
+        #[test]
+        fn stale_unknown_and_invalid_samples_do_not_regress_progress() {
+            for sample in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.2, 0.1] {
+                assert_eq!(fill(0.7, sample, false), 0.7);
+            }
+        }
+
+        #[test]
+        fn pending_work_cannot_claim_completion() {
+            for sample in [0.99, 1.0, 3.0] {
+                assert_eq!(fill(0.7, sample, false), 0.99);
+            }
+        }
+
+        #[test]
+        fn failure_clears_fill_and_retry_can_begin_again() {
+            let failed = fill(0.9, 0.95, true);
+            assert_eq!(failed, 0.0);
+            assert_eq!(fill(failed, 0.05, false), 0.05);
+        }
+
+        #[test]
+        fn only_continuous_progress_can_reuse_a_native_row() {
+            for facts in 0..32 {
+                let frame = progress(0.75, 0.25, facts);
+                assert_eq!(frame & 1 == 0, matches!(facts, 28 | 29));
+                assert_eq!(frame & 8 == 0, facts & 1 != 0);
+                assert_eq!(frame & 4 == 0, facts == 28);
+                if facts & 3 == 2 {
+                    assert_eq!(f32::from_bits((frame >> 32) as u32), 0.25);
+                }
+            }
+            assert_eq!(progress(0.1, 0.2, 28) & 15, 12);
         }
     }
 

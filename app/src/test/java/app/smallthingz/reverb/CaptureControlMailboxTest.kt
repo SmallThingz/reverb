@@ -9,6 +9,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureControlMailboxTest {
+    @Test fun commandOwnershipMatrixAndStaleStopBoundaries() {
+        for (bits in 0 until 128) for (stop in listOf(null, false, true)) {
+            fun bit(n: Int) = bits and (1 shl n) != 0
+            val mailbox = CaptureControlMailbox<Int>()
+            var reserved = false
+            val valid = (bits ushr 3).countOneBits() <= 1 &&
+                (!bit(1) || (bit(0) && stop == null && !bit(5) && !bit(6))) &&
+                (!bit(2) || (!bit(0) && stop == null && !bit(5) && !bit(6)))
+            fun offer() = mailbox.offerControl(bit(0), bit(1), bit(2), stop, bit(3), bit(4), bit(5), bit(6),
+                boundary = { matching, stale ->
+                    reserved = true
+                    val ordinary = when { bit(1) -> 7; bit(2) -> 8; bit(0) -> 3; else -> 2 }
+                    assertEquals(when (stop) { true -> 10; false -> 9; null -> ordinary }, matching)
+                    assertEquals(if (stop == false) 0 else ordinary, stale)
+                    1
+                }, work = {}, rejected = {})
+            if (valid) {
+                assertEquals(CaptureControlMailbox.Admission.ACCEPTED, offer())
+                assertEquals((bits ushr 3).countTrailingZeroBits().let { if (it == 32) 0 else it + 1 },
+                    mailbox.claim()!!.kind.ordinal)
+            } else {
+                assertThrows(IllegalArgumentException::class.java) { offer() }
+                assertFalse(reserved)
+                assertEquals(0, mailbox.occupied())
+            }
+        }
+    }
+
     @Test fun racingWakesPostOnceAndDispatchFailureOwnsOneCleanup() {
         val mailbox = CaptureControlMailbox<Int>()
         val pool = Executors.newFixedThreadPool(4)

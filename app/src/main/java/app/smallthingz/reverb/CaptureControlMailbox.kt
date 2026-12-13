@@ -24,6 +24,7 @@ internal class CaptureControlMailbox<B> {
         private const val REQUEST_WRITER = 12
         private const val ENTER_WRITER = 13
         private const val CLAIM_CLEANUP = 14
+        private const val PROBE_CONTROL = 15
         init { System.loadLibrary("reverb_file_move") }
     }
     internal enum class Phase { WAITING, CLAIMED, RUNNING, REJECT_READY, REJECT_RUNNING, FINISHED }
@@ -44,6 +45,11 @@ internal class CaptureControlMailbox<B> {
         nativeStep(state, op, a, b).also { check(it >= -1) }
     private fun ticket(slot: Int) = if (slot < 0) null else checkNotNull(tickets[slot])
 
+    // Keep both native owners locked for exactly one packet transfer. Inline
+    // to avoid allocating a closure and boxing the per-read post grants.
+    internal inline fun <T> withPump(transfer: (ByteBuffer) -> T): T =
+        synchronized(this) { transfer(state) }
+
     @Synchronized fun closeAdmission() { step(CLOSE) }
     @Synchronized fun claimTerminalAfterDispatchFailure() = step(FALLBACK) == 1
 
@@ -51,10 +57,32 @@ internal class CaptureControlMailbox<B> {
     @Synchronized fun offer(kind: Kind, boundary: () -> B?, work: () -> Unit, rejected: () -> Unit): Admission {
         val admission = Admission.entries[step(PROBE, kind.ordinal)]
         if (admission != Admission.ACCEPTED) return admission
-        val reserved = boundary() ?: return Admission.BUSY
+        return commit(kind, boundary(), work, rejected)
+    }
+
+    private fun Boolean.flag(mask: Int) = if (this) mask else 0
+
+    @Synchronized fun offerControl(
+        pause: Boolean, deferred: Boolean, optional: Boolean, stopOnlyIfReading: Boolean?,
+        stopCommand: Boolean, drain: Boolean, emergency: Boolean, terminal: Boolean,
+        boundary: (matching: Int, stale: Int) -> B?, work: () -> Unit, rejected: () -> Unit,
+    ): Admission {
+        val flags = pause.flag(1) or deferred.flag(2) or optional.flag(4) or
+            (stopOnlyIfReading != null).flag(8) or (stopOnlyIfReading == true).flag(16) or
+            stopCommand.flag(32) or drain.flag(64) or emergency.flag(128) or terminal.flag(256)
+        val plan = step(PROBE_CONTROL, flags)
+        require(plan >= 0) { "Conflicting capture command owners or pause mode" }
+        val admission = Admission.entries[plan and 255]
+        if (admission != Admission.ACCEPTED) return admission
+        val kind = Kind.entries[(plan ushr 8) and 255]
+        return commit(kind, boundary((plan ushr 16) and 255, plan ushr 24), work, rejected)
+    }
+
+    private fun commit(kind: Kind, reserved: B?, work: () -> Unit, rejected: () -> Unit): Admission {
+        if (reserved == null) return Admission.BUSY
         val slot = step(COMMIT, kind.ordinal)
         tickets[slot] = Ticket(reserved, kind, work, rejected, slot, state)
-        return admission
+        return Admission.ACCEPTED
     }
 
     // No JNI crossing on an ordinary PCM wake with an empty command mailbox.

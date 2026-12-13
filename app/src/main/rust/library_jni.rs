@@ -10,6 +10,8 @@ macro_rules! route {
 
 route!(Java_app_smallthingz_reverb_LibraryRouter_route(gesture: i32, flags: i32) -> i32,
     reverb_library_route(gesture, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_pendingProgress(previous: f32, sample: f32, facts: i32) -> i64,
+    reverb_ui::library_chrome::progress(previous, sample, facts));
 route!(Java_app_smallthingz_reverb_LibraryRouter_placement(count: i32, keyed: u8, index: i32) -> i32,
     reverb_library_placement(count, i32::from(keyed), index));
 route!(Java_app_smallthingz_reverb_LibraryRouter_save(keyed: u8, index: i32, offset: i32, actual_index: i32, actual_offset: i32) -> i64,
@@ -20,6 +22,11 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_navigate(state: i64, event: i32
     reverb_main_navigate(state, event, target, a, b));
 route!(Java_app_smallthingz_reverb_LibraryRouter_duration(event: i32, value: i32, maximum: i32, flags: i32) -> i32,
     reverb_settings_duration(event, value, maximum, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_retentionAmount(size: u8, value: f64) -> i64,
+    reverb_ui::retention::amount(size != 0, value));
+route!(Java_app_smallthingz_reverb_LibraryRouter_retentionForm(facts: i32, rate: i32, frame: i32,
+    first: i32, looping: i32, first_bytes: i64, loop_bytes: i64) -> i32,
+    reverb_ui::retention::form(facts, rate, frame, [first, looping], [first_bytes, loop_bytes]));
 route!(Java_app_smallthingz_reverb_LibraryRouter_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32,
     reverb_settings_draft(state, event, dirty, edited, output_changed));
 route!(Java_app_smallthingz_reverb_LibraryRouter_layout(slot: i32, width: i32, height: i32, density: f32,

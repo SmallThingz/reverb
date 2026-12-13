@@ -4,7 +4,7 @@
 // The C ABI accepts arbitrary integers. Reject unknown opcodes without casting to enum.
 const STATUS: i32 = 0;
 const RESERVE: i32 = 1;
-const ACK: i32 = 2;
+pub const ACK: i32 = 2;
 const POLL: i32 = 3;
 const TRANSFER: i32 = 4;
 const DONE: i32 = 5;
@@ -24,7 +24,7 @@ const STOP: i32 = 18;
 const INPUT_FAILED: i32 = 19;
 const WRITER_FAILED: i32 = 20;
 // Production writer claims its scratch and packet in one transition.
-const TAKE: i32 = 21;
+pub const TAKE: i32 = 21;
 const KICK_READ: i32 = 22;
 const RETRY_READ: i32 = 24;
 const REVOKE: i32 = 25;
@@ -35,6 +35,7 @@ const PROCESSED_FRAMES: i32 = 29;
 const SETTLE_FENCE: i32 = 30;
 const TAKE_FENCED: i32 = 31;
 const SETTLE_PACKET: i32 = 32;
+const COMMAND_FENCE: i32 = 33;
 const EMPTY_RETRY_MS: i64 = 20;
 
 const MAX_PACKETS: usize = 514;
@@ -459,6 +460,16 @@ impl Ring {
         if retry && self.empty > 0 { 1 + EMPTY_RETRY_MS } else { 1 }
     }
 
+    #[allow(dead_code)] // Android fast path only.
+    pub fn ready_packet(&self) -> bool {
+        self.queued != 0 && self.writing.is_none() && !self.retired
+    }
+
+    #[allow(dead_code)]
+    pub fn claim_after_audio(&mut self) -> bool {
+        self.claim_read(true, false) == 1
+    }
+
     fn apply(&mut self, op: i32, a: i64, b: i64, output: &mut [i64; 13]) -> i64 {
         match op {
             STATUS => 1,
@@ -503,6 +514,18 @@ impl Ring {
                     }
                 }
                 1
+            }
+            COMMAND_FENCE => {
+                let flags = match a {
+                    2 | 3 | 7 => a,
+                    8 if self.deferred.is_some() => return 0,
+                    8 => 2,
+                    10 if self.reading.is_none() => 3,
+                    9 | 10 => 1,
+                    _ => return INVALID,
+                };
+                output[2] = (flags & 2 != 0) as i64;
+                self.fence(flags, output)
             }
             FENCE => self.fence(a, output),
             OPTIONAL => {
@@ -578,6 +601,7 @@ impl Ring {
                 1
             }
             WRITER_FAILED => {
+                self.read_posted = false;
                 self.terminal = Terminal::WriterFailure;
                 self.queued = 0;
                 self.head = 0;

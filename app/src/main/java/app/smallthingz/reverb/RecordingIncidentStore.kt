@@ -958,12 +958,7 @@ internal object RecordingIncidentStore {
 
     private const val SESSION_MAGIC = 0x52495331 // RIS1
     private const val PROCESS_MAGIC = 0x52495032 // RIP2
-    private const val HISTORY_MAGIC = 0x52494831 // RIH1
     private const val SESSION_FORMAT_VERSION = 3
-    private const val LEGACY_HISTORY_FORMAT_VERSION = 1
-    private const val PREVIOUS_HISTORY_FORMAT_VERSION = 2
-    private const val HISTORY_FORMAT_VERSION = 4
-    private const val MAX_INCIDENTS = MAX_VISIBLE_RECORDING_INCIDENTS
     private const val MAX_DESCRIPTION_CHARS = 384
     private const val SESSION_FILE_NAME = "recording-session.bin"
     private const val PROCESS_FILE_NAME = "app-process.bin"
@@ -2012,7 +2007,7 @@ internal object RecordingIncidentStore {
                 this[index] = mergeRecordingIncidentEvidence(this[index], incident, incomingExitObserved)
             }.sortedBy { it.occurredAtMillis }
         } else {
-            appendRecordingIncidentPreservingDeletions(existing, incident, MAX_INCIDENTS)
+            appendRecordingIncidentPreservingDeletions(existing, incident, MAX_VISIBLE_RECORDING_INCIDENTS)
         }
         if (updated == previous) {
             // A retried append may find bytes published before a failed directory barrier,
@@ -2335,13 +2330,37 @@ internal object RecordingIncidentStore {
     }
 
     internal fun readHistoryPayload(input: DataInputStream): List<RecordingIncident> {
-        if (input.readInt() != HISTORY_MAGIC) throw IOException("Invalid recording incident history magic")
-        val incidents = when (val version = input.readUnsignedByte()) {
-            LEGACY_HISTORY_FORMAT_VERSION -> readLegacyHistory(input)
-            PREVIOUS_HISTORY_FORMAT_VERSION -> readCurrentHistory(input, MAX_INCIDENTS)
-            3 -> readCurrentHistory(input, MAX_RECORDING_INCIDENT_HISTORY_RECORDS)
-            HISTORY_FORMAT_VERSION -> readCurrentHistory(input, MAX_RECORDING_INCIDENT_HISTORY_RECORDS, hasObservationIds = true)
-            else -> throw IOException("Unsupported recording incident history version $version")
+        val wire = ByteArray(IncidentHistoryWire.PREFIX)
+        input.readFully(wire, 0, IncidentHistoryWire.HEADER)
+        val layout = IncidentHistoryWire.header(wire, MAX_VISIBLE_RECORDING_INCIDENTS, MAX_RECORDING_INCIDENT_HISTORY_RECORDS)
+        if (layout < 0) throw IOException(when (layout) {
+            -2 -> "Unsupported recording incident history version ${wire[4].toInt() and 255}"
+            -3 -> "Incident count exceeds its versioned recording history capacity"
+            else -> "Invalid recording incident history magic"
+        })
+        val version = layout ushr 16
+        val count = layout and 0xffff
+        val legacy = version == 1
+        val size = if (legacy) IncidentHistoryWire.LEGACY_PREFIX else IncidentHistoryWire.PREFIX
+        val fields = LongArray(IncidentHistoryWire.FIELDS)
+        val incidents = buildList(count) {
+            repeat(count) {
+                input.readFully(wire, 0, size)
+                // Keep the native JVM implementation of the format's modified UTF.
+                val text = if (legacy) null else input.readUTF().takeIf { it.isNotBlank() }?.take(MAX_DESCRIPTION_CHARS)
+                val observation = if (version >= 4) input.readLong() else 0L
+                if (!IncidentHistoryWire.decode(wire, version, observation, fields)) {
+                    throw IOException("Invalid recording incident row")
+                }
+                add(RecordingIncident(
+                    occurredAtMillis = fields[1], resumedAtMillis = fields[2], acknowledgedAtMillis = fields[3],
+                    kind = checkNotNull(RecordingIncidentKind.fromStorageCode(fields[0].toByte())),
+                    exitReason = fields[4].toInt(), exitStatus = fields[5].toInt(),
+                    pid = fields[6].toInt(), importance = fields[7].toInt(), pssKb = fields[8], rssKb = fields[9],
+                    processStartedAtMillis = fields[10], captureArmedAtMillis = fields[11],
+                    description = text, observationId = fields[12],
+                ))
+            }
         }
         validateRecordingIncidentHistorySize(incidents)
         return incidents
@@ -2359,64 +2378,6 @@ internal object RecordingIncidentStore {
             repeat(count) {
                 add(readRecord(input))
             }
-        }
-    }
-
-    private fun readLegacyHistory(input: DataInputStream): List<RecordingIncident> {
-        return readBoundedRecords(input, MAX_INCIDENTS, "Incident") { records ->
-            val kindCode = records.readByte()
-            val timestamp = records.readLong()
-            val kind = RecordingIncidentKind.fromStorageCode(kindCode)
-                ?: throw IOException("Unknown recording incident kind $kindCode")
-            if (kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION) {
-                throw IOException("Capture observations require history version 4")
-            }
-            if (timestamp <= 0L) throw IOException("Invalid recording incident timestamp $timestamp")
-            RecordingIncident(occurredAtMillis = timestamp, kind = kind)
-        }
-    }
-
-    private fun readCurrentHistory(input: DataInputStream, maximumRecords: Int, hasObservationIds: Boolean = false): List<RecordingIncident> {
-        return readBoundedRecords(input, maximumRecords, "Incident") { records ->
-            val kindCode = records.readByte()
-            val occurredAtMillis = records.readLong()
-            val resumedAtMillis = records.readLong()
-            val acknowledgedAtMillis = records.readLong()
-            val exitReason = records.readInt()
-            val exitStatus = records.readInt()
-            val pid = records.readInt()
-            val importance = records.readInt()
-            val pssKb = records.readLong()
-            val rssKb = records.readLong()
-            val processStartedAtMillis = records.readLong()
-            val captureArmedAtMillis = records.readLong()
-            val description = records.readUTF().takeIf { it.isNotBlank() }?.take(MAX_DESCRIPTION_CHARS)
-            val observationId = if (hasObservationIds) records.readLong() else 0L
-            val kind = RecordingIncidentKind.fromStorageCode(kindCode)
-                ?: throw IOException("Unknown recording incident kind $kindCode")
-            if (observationId < 0L || (kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION &&
-                (!hasObservationIds || observationId == 0L || pid <= 0 || processStartedAtMillis <= 0L))) {
-                throw IOException("Invalid capture observation identity $observationId")
-            }
-            if (occurredAtMillis <= 0L) {
-                throw IOException("Invalid recording incident timestamp $occurredAtMillis")
-            }
-            RecordingIncident(
-                occurredAtMillis = occurredAtMillis,
-                resumedAtMillis = resumedAtMillis,
-                acknowledgedAtMillis = acknowledgedAtMillis,
-                kind = kind,
-                exitReason = exitReason,
-                exitStatus = exitStatus,
-                pid = pid,
-                importance = importance,
-                pssKb = pssKb,
-                rssKb = rssKb,
-                processStartedAtMillis = processStartedAtMillis,
-                captureArmedAtMillis = captureArmedAtMillis,
-                description = description,
-                observationId = observationId,
-            )
         }
     }
 
@@ -2441,26 +2402,30 @@ internal object RecordingIncidentStore {
 
     internal fun writeHistoryPayload(output: DataOutputStream, incidents: List<RecordingIncident>) {
         validateRecordingIncidentHistorySize(incidents)
-        output.writeInt(HISTORY_MAGIC)
-        output.writeByte(HISTORY_FORMAT_VERSION)
-        output.writeShort(incidents.size)
-        incidents.forEach { incident ->
-            if (incident.observationId < 0L || (incident.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION &&
-                (incident.observationId == 0L || incident.pid <= 0 || incident.processStartedAtMillis <= 0L))) throw IOException("Invalid capture observation identity")
-            output.writeByte(incident.kind.storageCode.toInt())
-            output.writeLong(incident.occurredAtMillis)
-            output.writeLong(incident.resumedAtMillis)
-            output.writeLong(incident.acknowledgedAtMillis)
-            output.writeInt(incident.exitReason)
-            output.writeInt(incident.exitStatus)
-            output.writeInt(incident.pid)
-            output.writeInt(incident.importance)
-            output.writeLong(incident.pssKb)
-            output.writeLong(incident.rssKb)
-            output.writeLong(incident.processStartedAtMillis)
-            output.writeLong(incident.captureArmedAtMillis)
-            output.writeUTF(incident.description.orEmpty().take(MAX_DESCRIPTION_CHARS))
-            output.writeLong(incident.observationId)
+        val wire = ByteArray(IncidentHistoryWire.PREFIX)
+        if (!IncidentHistoryWire.writeHeader(wire, incidents.size, MAX_RECORDING_INCIDENT_HISTORY_RECORDS)) {
+            throw IOException("Unable to encode recording incident history header")
+        }
+        output.write(wire, 0, IncidentHistoryWire.HEADER)
+        val fields = LongArray(IncidentHistoryWire.FIELDS)
+        incidents.forEach { row ->
+            fields[0] = row.kind.storageCode.toLong()
+            fields[1] = row.occurredAtMillis
+            fields[2] = row.resumedAtMillis
+            fields[3] = row.acknowledgedAtMillis
+            fields[4] = row.exitReason.toLong()
+            fields[5] = row.exitStatus.toLong()
+            fields[6] = row.pid.toLong()
+            fields[7] = row.importance.toLong()
+            fields[8] = row.pssKb
+            fields[9] = row.rssKb
+            fields[10] = row.processStartedAtMillis
+            fields[11] = row.captureArmedAtMillis
+            fields[12] = row.observationId
+            if (!IncidentHistoryWire.encode(wire, fields)) throw IOException("Invalid capture observation identity")
+            output.write(wire)
+            output.writeUTF(row.description.orEmpty().take(MAX_DESCRIPTION_CHARS))
+            output.writeLong(row.observationId)
         }
     }
 

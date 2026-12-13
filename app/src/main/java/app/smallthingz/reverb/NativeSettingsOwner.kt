@@ -391,38 +391,30 @@ internal class NativeSettingsOwner(
         return true
     }
 
-    fun oneShotTimeChanged(owner: Any, raw: String) {
+    fun retentionChanged(owner: Any, mode: RetentionMode, first: Boolean, raw: String) {
         if (!acceptsInput(owner)) return
-        errors = errors.copy(oneShotTime = null)
-        val values = state.displayed
-        draft.edited(values.copy(oneShotTimeText = raw, snapshot = values.snapshot.copy(
-            oneShotRetentionTime = parseRetentionTimeSeconds(raw) ?: values.snapshot.oneShotRetentionTime)))
-    }
-
-    fun loopingTimeChanged(owner: Any, raw: String) {
-        if (!acceptsInput(owner)) return
-        errors = errors.copy(loopingTime = null)
-        val values = state.displayed
-        draft.edited(values.copy(loopingTimeText = raw, snapshot = values.snapshot.copy(
-            loopingRetentionTime = parseRetentionTimeSeconds(raw) ?: values.snapshot.loopingRetentionTime)))
-    }
-
-    fun oneShotSizeChanged(owner: Any, raw: String) {
-        if (!acceptsInput(owner)) return
-        errors = errors.copy(oneShotSize = null)
-        val values = state.displayed
-        val bytes = parseRetentionSizeMib(raw)?.takeIf { it >= 0.0 }?.let(::rawMegabytesToBytes)
-        draft.edited(values.copy(oneShotSizeText = raw, snapshot = values.snapshot.copy(
-            oneShotRetentionSizeBytes = bytes ?: values.snapshot.oneShotRetentionSizeBytes)))
-    }
-
-    fun loopingSizeChanged(owner: Any, raw: String) {
-        if (!acceptsInput(owner)) return
-        errors = errors.copy(loopingSize = null)
-        val values = state.displayed
-        val bytes = parseRetentionSizeMib(raw)?.takeIf { it >= 0.0 }?.let(::rawMegabytesToBytes)
-        draft.edited(values.copy(loopingSizeText = raw, snapshot = values.snapshot.copy(
-            loopingRetentionSizeBytes = bytes ?: values.snapshot.loopingRetentionSizeBytes)))
+        val fields = state.displayed
+        val old = fields.snapshot
+        val next = if (mode == RetentionMode.TIME) {
+            val time = parseRetentionTimeSeconds(raw)
+            if (first) {
+                errors = errors.copy(oneShotTime = null)
+                fields.copy(oneShotTimeText = raw, snapshot = time?.let { old.copy(oneShotRetentionTime = it) } ?: old)
+            } else {
+                errors = errors.copy(loopingTime = null)
+                fields.copy(loopingTimeText = raw, snapshot = time?.let { old.copy(loopingRetentionTime = it) } ?: old)
+            }
+        } else {
+            val bytes = parseRetentionSizeMib(raw)?.takeIf { it >= 0.0 }?.let(::rawMegabytesToBytes)
+            if (first) {
+                errors = errors.copy(oneShotSize = null)
+                fields.copy(oneShotSizeText = raw, snapshot = bytes?.let { old.copy(oneShotRetentionSizeBytes = it) } ?: old)
+            } else {
+                errors = errors.copy(loopingSize = null)
+                fields.copy(loopingSizeText = raw, snapshot = bytes?.let { old.copy(loopingRetentionSizeBytes = it) } ?: old)
+            }
+        }
+        draft.edited(next)
     }
 
     fun channelChanged(owner: Any, value: ChannelMode) {

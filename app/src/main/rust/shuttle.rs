@@ -107,3 +107,4 @@ mod provider_identity;
 mod capture_writer_jni;
 mod save_manifest;
 mod incident_marker;
+mod incident_history;

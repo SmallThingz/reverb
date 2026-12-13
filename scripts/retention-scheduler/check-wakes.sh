@@ -22,7 +22,11 @@ git show "430e6f86b2026627936740f749a69d9a57fd76ab:$j/ReverbService.kt" >"$d/bef
     sed -n '/val releaseHint = RetentionReleaseHint/p' "$src"
     sed -n 's/.*onMaintenanceNeeded = \(.*\),$/    override val hint: () -> Unit = \1/p' "$src" | head -1
     echo 'override fun retry() {'
-    sed -n '/if (completion == RetentionPassCompletion.WAIT_FOR_LEASE)/,/^            } else {/p' "$src" | sed '1,3d;$d'
+    if [ "$kind" = Before ]; then
+      sed -n '/if (completion == RetentionPassCompletion.WAIT_FOR_LEASE)/,/^            } else {/p' "$src" | sed '1,3d;$d'
+    else
+      sed -n '/mainHandler.postDelayed(retryRetentionMaintenance,/p' "$src"
+    fi
     echo '}'
     echo '}'
   done

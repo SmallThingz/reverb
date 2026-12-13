@@ -22,6 +22,7 @@ const REJECT: i32 = 11;
 const REQUEST_WRITER: i32 = 12;
 const ENTER_WRITER: i32 = 13;
 const CLAIM_CLEANUP: i32 = 14;
+const PROBE_CONTROL: i32 = 15;
 
 const FREE: u8 = 0;
 const WAITING: u8 = 1;
@@ -38,7 +39,7 @@ const INVALID: i32 = -2;
 // *including* claimed and running commands, until settlement. Failure drains
 // this same order without scanning sequence numbers or allocating a second list.
 #[repr(C)]
-struct Mailbox {
+pub(crate) struct Mailbox {
     failed: u8,
     pending: u8,
     occupied: u8,
@@ -84,6 +85,56 @@ impl Mailbox {
         } else {
             0
         }
+    }
+
+    // One probe reserves no resources. Return admission, kind and both fence
+    // plans in successive bytes. The VM samples Input identity only after the
+    // probe, still under this mailbox monitor, before reserving a ring fence.
+    fn probe_control(&self, flags: i32) -> i32 {
+        let pause = flags & 1 != 0;
+        let deferred = flags & 2 != 0;
+        let optional = flags & 4 != 0;
+        let stop = flags & 8 != 0;
+        let conditional = flags & 16 != 0;
+        let kind = match flags >> 5 {
+            0 => NORMAL,
+            1 => 1, // Stop command
+            2 => 2, // Stop drain
+            4 => 3, // Emergency
+            8 => TERMINAL,
+            _ => return NONE, // Multiple mandatory owners.
+        };
+        if (conditional && !stop)
+            || (deferred && !pause)
+            || (optional && pause)
+            || ((deferred || optional) && (stop || kind >= 3))
+        {
+            return NONE;
+        }
+        let result = self.probe(kind);
+        if result != 0 {
+            return result;
+        }
+        // Ring command modes are the normal fence bits (2, 3, 7), optional
+        // observation (8), exact Stop (9), conditional Stop (10), or no PCM.
+        let ordinary = if deferred {
+            7
+        } else if optional {
+            8
+        } else if pause {
+            3
+        } else {
+            2
+        };
+        let matching = if conditional {
+            10
+        } else if stop {
+            9
+        } else {
+            ordinary
+        };
+        let stale = if stop && !conditional { 0 } else { ordinary };
+        ((kind as i32) << 8) | (matching << 16) | (stale << 24)
     }
 
     fn commit(&mut self, kind: usize) -> i32 {
@@ -172,6 +223,14 @@ impl Mailbox {
         1
     }
 
+    pub(crate) fn request_writer(&mut self) -> i32 {
+        self.apply(REQUEST_WRITER, 0, 0)
+    }
+
+    pub(crate) fn enter_idle_writer(&mut self) -> bool {
+        self.pending == 0 && self.failed == 0 && self.apply(ENTER_WRITER, 0, 0) == 1
+    }
+
     fn apply(&mut self, op: i32, a: i32, b: i32) -> i32 {
         let slot = a as usize;
         let result = match op {
@@ -195,6 +254,7 @@ impl Mailbox {
                 self.cleanup_started = 1;
                 return 1;
             }
+            PROBE_CONTROL => return self.probe_control(a),
             PROBE => return self.probe(slot),
             COMMIT => self.commit(slot),
             CLOSE => {
@@ -242,6 +302,17 @@ extern "system" fn bytes(_: Env, _: Object) -> i32 {
     mem::size_of::<Mailbox>() as i32
 }
 
+pub(crate) unsafe fn storage_ptr(env: Env, storage: Object) -> Option<*mut Mailbox> {
+    let table = &**env;
+    if storage.is_null()
+        || (table.direct_capacity)(env, storage) != mem::size_of::<Mailbox>() as i64
+    {
+        return None;
+    }
+    let ptr = (table.direct_address)(env, storage).cast::<Mailbox>();
+    (!ptr.is_null()).then_some(ptr)
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CaptureControlMailbox_nativeStep"]
 unsafe extern "system" fn step(
     env: Env,
@@ -251,17 +322,10 @@ unsafe extern "system" fn step(
     a: i32,
     b: i32,
 ) -> i32 {
-    let table = &**env;
-    if storage.is_null()
-        || (table.direct_capacity)(env, storage) != mem::size_of::<Mailbox>() as i64
-    {
-        return INVALID;
-    }
-    let ptr = (table.direct_address)(env, storage).cast::<Mailbox>();
     // Private, zero-initialized VM storage accessed only under this mailbox's
     // monitor. No callbacks or JNI calls while the borrow exists.
-    let Some(mailbox) = ptr.as_mut() else {
+    let Some(ptr) = storage_ptr(env, storage) else {
         return INVALID;
     };
-    mailbox.apply(op, a, b)
+    (*ptr).apply(op, a, b)
 }

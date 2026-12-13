@@ -46,12 +46,15 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/retention_recovery.rs"
         "${src}/sample_window.rs"
         "${src}/input_observation.rs"
+        "${src}/clear_work.rs"
+        "${src}/save_publication.rs"
         "${src}/capture_policy.rs"
         "${src}/capture_mailbox.rs"
         "${src}/capture_ring_jni.rs" "${src}/../../../../native/capture/ring.rs"
         "${src}/capture_writer.rs" "${src}/capture_writer_jni.rs"
         "${src}/save_manifest.rs"
         "${src}/incident_marker.rs"
+        "${src}/incident_history.rs"
         "${src}/provider_identity.rs"
         "${src}/no_replace.rs"
         "${src}/wav.rs" "${src}/wav_jni.rs" "${src}/jni.rs" "${src}/library_jni.rs"
@@ -61,7 +64,7 @@ add_custom_command(OUTPUT "${lib}"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs"
         "${ui}/src/quick_tiles.rs" "${ui}/src/layout.rs"
         "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs"
-        "${ui}/src/curve.rs" VERBATIM)
+        "${ui}/src/curve.rs" "${ui}/src/retention.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")

@@ -3,6 +3,8 @@ fun main() {
     for (count in intArrayOf(-1,0,1,2,Int.MAX_VALUE)) for (flags in 0..2047)
         println(LibraryRouter.route(0x4c430000 or flags,count))
     for (flags in 0..127) println(LibraryRouter.route(0x4c530000, flags))
+    for (facts in 0..31) for (sample in floatArrayOf(-1f, 0f, .3f, .7f, 1f, 3f, Float.NaN, Float.POSITIVE_INFINITY))
+        println(LibraryRouter.pendingProgress(.5f, sample, facts))
     for (flags in 0..63) println(LibraryRouter.route(0x4c4d0000, flags))
     for (flags in 0..1023) println(LibraryRouter.route(0x53540000, flags))
     for (flags in 0..4095) println(LibraryRouter.route(0x4f430000, flags))
@@ -35,4 +37,9 @@ fun main() {
         println(LibraryRouter.curveControls(if (hz == 20) 0 else 20, hz, if (hz == 20000) 0 else 20000, db))
     for (dx in -190..190) for (dy in intArrayOf(-111, -4, 0, 81))
         println(LibraryRouter.curveDrag(217f, 132f, dx.toFloat(), dy.toFloat(), 8f, 37f, 31f, 360f, 192f))
+    for (size in listOf(false, true)) for (value in doubleArrayOf(-1.0, 0.0, 1.5, 35791395.0, Double.MAX_VALUE))
+        println(LibraryRouter.retentionAmount(size, value))
+    for (facts in 0..31) for (rate in listOf(0, 48000)) for (time in listOf(-1, 0, 3))
+        for (bytes in listOf(-1L, 0L, 1L, 4097L, Long.MAX_VALUE))
+            println(LibraryRouter.retentionForm(facts, rate, 4, time, 0, bytes, 0))
 }
