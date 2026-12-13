@@ -37,6 +37,20 @@ internal object CapturePolicy {
     external fun retryAfterFailure(state: Int, foreground: Boolean): Int
     external fun automaticStop(destroying: Boolean, requested: Long, current: Long, listening: Boolean): Boolean
     external fun stopDisposition(intent: Boolean, incident: Boolean): Int
+    external fun probeInputs(routes: Int, route: Int, sources: Int, source: Int, channels: Int, channel: Int,
+        formats: Int, format: Int, probe: java.util.function.IntPredicate): Boolean
+    const val TOGGLE = 1
+    const val EXACT_STOP = 2
+    external fun routeTap(tap: Long, lastStop: Long, exact: Boolean): Int
+    external fun exactStop(ready: Boolean, inputOwned: Boolean, recordOwned: Boolean, release: Long,
+        currentRelease: Long, continuity: Long, currentContinuity: Long, sameSlot: Boolean,
+        listening: Boolean, enabled: Boolean): Boolean
+    const val OPEN_INPUT = 1
+    const val RETRY_INPUT = 2
+    const val PAUSE_INPUT = 3
+    external fun openInput(writable: Boolean, requested: Long, current: Long, destroying: Boolean, listening: Boolean): Int
+    external fun recoveryCurrent(destroying: Boolean, sameInput: Boolean, release: Long, currentRelease: Long,
+        continuity: Long, currentContinuity: Long, listening: Boolean, enabled: Boolean): Boolean
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
     external fun foregroundTable(): ByteArray

@@ -213,10 +213,6 @@ internal fun quickTileStartedLifetimeMayStop(
         captureInitializationPending, listeningIntentEnabled, foregroundStartBlocked,
         foregroundServiceTimedOut, persistenceFailureBlocked,
     ) &&
-    !serviceHasHealthyListeningLifetime(
-        recorderState, listeningIntentEnabled, foregroundStartBlocked,
-        foregroundServiceTimedOut, persistenceFailureBlocked,
-    ) &&
     // A paused retry intent is not foreground work. Still retain any input whose Stop tail
     // has not yet moved it out of LISTENING, even if its durable intent was already disabled.
     recorderState != ReverbService.STATE_LISTENING &&
@@ -892,12 +888,11 @@ open class ReverbService : Service() {
             ) {
                 val outcome = recorderErrors.captureCommand {
                     try {
-                        when {
-                            tap < latestAcceptedStopTap ->
-                                UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE, rejectedListeningCommand())
-                            stop == null || !stop.usesExactStop -> executeCaptureBlobTapOnAudioThread(bufferSlot, control)
-                            else -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.STOP,
-                                executeCaptureStop(stop, bufferSlot, control, tap))
+                        when (CapturePolicy.routeTap(tap, latestAcceptedStopTap, stop?.usesExactStop == true)) {
+                            CapturePolicy.TOGGLE -> executeCaptureBlobTapOnAudioThread(bufferSlot, control)
+                            CapturePolicy.EXACT_STOP -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.STOP,
+                                executeCaptureStop(checkNotNull(stop), bufferSlot, control, tap))
+                            else -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE, rejectedListeningCommand())
                         }
                     } catch (error: Exception) {
                         Log.e(TAG, "Capture command failed", error)
@@ -968,12 +963,12 @@ open class ReverbService : Service() {
         check(audioHandler.looper == Looper.myLooper())
         return synchronized(listeningIntentLock) {
             val input = target.fence.input
-            if (!recorderCommandMayApply(target.generation, control) || !captureStoresReady ||
-                captureIo.currentInput() !== input || input.record !== audioRecord ||
-                input.releaseGeneration != audioRecordReleaseGeneration.get() ||
-                input.continuityGeneration != captureContinuityGeneration.get() || activeBufferSlot != bufferSlot ||
-                !isLogicalListeningState(state, durableListeningIntentEnabled)
-            ) return@synchronized rejectedListeningCommand()
+            if (!recorderCommandMayApply(target.generation, control) || !CapturePolicy.exactStop(
+                    captureStoresReady, captureIo.currentInput() === input, input.record === audioRecord,
+                    input.releaseGeneration, audioRecordReleaseGeneration.get(),
+                    input.continuityGeneration, captureContinuityGeneration.get(), activeBufferSlot == bufferSlot,
+                    state == STATE_LISTENING, durableListeningIntentEnabled,
+                )) return@synchronized rejectedListeningCommand()
             disableListening(target.generation, control).also {
                 // A Stop that overtook a read-blocked toggle supersedes that older tap.
                 // Preserve newer taps and all the older non-toggle tickets.
@@ -1565,57 +1560,31 @@ open class ReverbService : Service() {
         if (!decoded.enabled) BootResumeNotification.dismiss(this)
     }
 
-    private fun loadConfiguredPreferences() {
+    private fun loadConfiguredPreferences() = loadCapturePreferences(probeHardware = false)
+
+    internal open fun loadConfiguration() = loadCapturePreferences(probeHardware = true)
+
+    private fun loadCapturePreferences(probeHardware: Boolean) {
         loadSilenceGatePreferences()
-        val configured = readConfiguredCaptureSnapshot()
-        configuredCaptureSnapshot = configured
-        sourceMode = configured.sourceMode
-        channelMode = configured.channelMode
-        inputRouteMode = configured.routeMode
-        outputFormat = configured.format
-        outputCodec = configured.codec
-        pcmSampleFormat = configured.sampleFormat
-        sampleRate = configured.sampleRate
+        val requested = readConfiguredCaptureSnapshot()
+        // Settings compares the requested configuration, never the hardware fallback.
+        configuredCaptureSnapshot = requested
+        val actual = if (!probeHardware) requested else resolveCaptureInput(
+            requested, supportedInputRouteModes(this), AudioSourceMode.availableModes(),
+        ) { route, source, channels, format ->
+            resolveOperationalSampleRate(this, requested.sampleRate, source, route,
+                ExportFormat.WAV, ExportCodec.PCM_16, channels, format)
+        }
+        sourceMode = actual.sourceMode
+        channelMode = actual.channelMode
+        inputRouteMode = actual.routeMode
+        outputFormat = actual.format
+        outputCodec = actual.codec
+        pcmSampleFormat = actual.sampleFormat
+        sampleRate = actual.sampleRate
         audioSource = sourceMode.sourceValue
         fillRate = sampleRate.toLong() * channelMode.channelCount * pcmSampleFormat.bytesPerSample
-        publishConfigurationSnapshot()
-        refreshCachedBufferSizing()
-    }
-
-    internal open fun loadConfiguration() {
-        loadSilenceGatePreferences()
-        val configured = readConfiguredCaptureSnapshot()
-        configuredCaptureSnapshot = configured
-        var selectedSourceMode = configured.sourceMode
-        var selectedChannelMode = configured.channelMode
-        var selectedRouteMode = configured.routeMode
-        val selectedSampleFormat = configured.sampleFormat
-
-        val requestedRate = configured.sampleRate
-        val resolvedConfig = resolveOperationalConfiguration(
-            preferredSourceMode = selectedSourceMode,
-            preferredChannelMode = selectedChannelMode,
-            preferredRouteMode = selectedRouteMode,
-            preferredRate = requestedRate,
-            preferredSampleFormat = selectedSampleFormat,
-        )
-
-        if (resolvedConfig != null) {
-            selectedSourceMode = resolvedConfig.sourceMode
-            selectedChannelMode = resolvedConfig.channelMode
-            selectedRouteMode = resolvedConfig.routeMode
-        }
-
-        sampleRate = resolvedConfig?.sampleRate ?: 48_000
-        pcmSampleFormat = resolvedConfig?.sampleFormat ?: PcmSampleFormat.PCM_16
-        fillRate = sampleRate.toLong() * selectedChannelMode.channelCount * pcmSampleFormat.bytesPerSample
-        sourceMode = selectedSourceMode
-        channelMode = selectedChannelMode
-        audioSource = selectedSourceMode.sourceValue
-        outputFormat = configured.format
-        outputCodec = configured.codec
-        inputRouteMode = selectedRouteMode
-        publishConfigurationSnapshot()
+        cachedConfigSnapshot = actual
         refreshCachedBufferSizing()
     }
 
@@ -1641,61 +1610,14 @@ open class ReverbService : Service() {
         )
     }
 
-    private fun resolveOperationalConfiguration(
-        preferredSourceMode: AudioSourceMode,
-        preferredChannelMode: ChannelMode,
-        preferredRouteMode: InputRouteMode,
-        preferredRate: Int,
-        preferredSampleFormat: PcmSampleFormat,
-    ): OperationalConfig? {
-        val routeCandidates = listOf(preferredRouteMode) +
-            supportedInputRouteModes(this).filter { it != preferredRouteMode }
-        val sourceCandidates = listOf(preferredSourceMode) +
-            AudioSourceMode.availableModes().filter { it != preferredSourceMode }
-        val channelCandidates = listOf(preferredChannelMode) +
-            ChannelMode.entries.filter { it != preferredChannelMode }
-        val sampleFormatCandidates = listOf(preferredSampleFormat) +
-            PcmSampleFormat.entries.filter { it != preferredSampleFormat }
-
-        routeCandidates.forEach { routeMode ->
-            sourceCandidates.forEach { sourceMode ->
-                channelCandidates.forEach { channelMode ->
-                    sampleFormatCandidates.forEach { sampleFormat ->
-                        val sampleRate = resolveOperationalSampleRate(
-                            this,
-                            preferredRate,
-                            sourceMode,
-                            routeMode,
-                            ExportFormat.WAV,
-                            ExportCodec.PCM_16,
-                            channelMode,
-                            sampleFormat,
-                        )
-                        if (sampleRate > 0) {
-                            return OperationalConfig(
-                                sourceMode = sourceMode,
-                                channelMode = channelMode,
-                                routeMode = routeMode,
-                                sampleFormat = sampleFormat,
-                                sampleRate = sampleRate,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        return null
-    }
+    private fun microphoneStartAllowed(enabled: Boolean) = settingsRuntimeKeepaliveShouldBeSticky(
+        listeningIntentEnabled = enabled, foregroundServiceTimedOut = foregroundServiceTimedOut,
+        foregroundStartBlocked = foregroundStartBlocked, persistenceFailureBlocked = persistenceFailureBlocked,
+    )
 
     private fun innerStartListening(generation: Long = listeningCommandGeneration.get()) {
-        if (
-            serviceDestroying ||
-            generation != listeningCommandGeneration.get() ||
-            !isListeningEnabled() ||
-            foregroundServiceTimedOut ||
-            foregroundStartBlocked ||
-            persistenceFailureBlocked
-        ) return
+        if (serviceDestroying || generation != listeningCommandGeneration.get() ||
+            !microphoneStartAllowed(isListeningEnabled())) return
         state = STATE_LISTENING
         publishCaptureIngress()
         val attempt = newForegroundCaptureAttempt(generation)
@@ -1765,8 +1687,7 @@ open class ReverbService : Service() {
             if (serviceDestroying || !attempt.isCurrent(
                     listeningCommandGeneration.get(), foregroundAdmissionGeneration.get(),
                 ) ||
-                !durableListeningIntentEnabled || foregroundServiceTimedOut ||
-                foregroundStartBlocked || persistenceFailureBlocked
+                !microphoneStartAllowed(durableListeningIntentEnabled)
             ) return
             // A delayed platform start observes intent on main, but cannot overtake a durable
             // Stop or publish LISTENING from the intent value observed before that Stop.
@@ -1821,17 +1742,18 @@ open class ReverbService : Service() {
         // A same-Service foreground retry can recover the initializer's failed configuration.
         // Publish that completed storage transition before a native microphone owner can exist.
         captureStoresReady = true
-        if (!hasActiveTarget || !hasWritableCaptureTarget()) {
-            pauseListeningForNoWritableBufferOnAudioThread(generation)
-            return
-        }
+        val writable = hasActiveTarget && hasWritableCaptureTarget()
         val currentGeneration = listeningCommandGeneration.get()
-        if (serviceDestroying) return
-        if (generation != currentGeneration) {
-            if (!serviceDestroying && state == STATE_LISTENING && isListeningEnabled()) {
-                postCaptureWork(pauseInput = true) post@ { startAudioInputOnAudioThread(currentGeneration) }
+        when (CapturePolicy.openInput(writable, generation, currentGeneration, serviceDestroying, state == STATE_LISTENING)) {
+            CapturePolicy.PAUSE_INPUT -> return pauseListeningForNoWritableBufferOnAudioThread(generation)
+            CapturePolicy.RETRY_INPUT -> {
+                if (!serviceDestroying && state == STATE_LISTENING && isListeningEnabled()) {
+                    postCaptureWork(pauseInput = true) post@ { startAudioInputOnAudioThread(currentGeneration) }
+                }
+                return
             }
-            return
+            CapturePolicy.OPEN_INPUT -> Unit
+            else -> return
         }
         val record = createAudioRecord()
         audioRecord = record
@@ -2085,10 +2007,10 @@ open class ReverbService : Service() {
 
     private fun continuingCaptureGeneration(owner: CaptureInputOperationOwner): Long? =
         synchronized(listeningIntentLock) {
-            if (serviceDestroying || !captureInputOwnerMatches(owner) ||
-                captureContinuityGeneration.get() != owner.continuityGeneration ||
-                state != STATE_LISTENING || !isListeningEnabled()
-            ) null else listeningCommandGeneration.get()
+            if (CapturePolicy.recoveryCurrent(serviceDestroying, audioRecord === owner.input,
+                    owner.releaseGeneration, audioRecordReleaseGeneration.get(),
+                    owner.continuityGeneration, captureContinuityGeneration.get(),
+                    state == STATE_LISTENING, durableListeningIntentEnabled)) listeningCommandGeneration.get() else null
         }
 
     private fun releaseAudioRecordIfOwned(owner: CaptureInputOperationOwner?): Boolean {
@@ -5735,12 +5657,7 @@ open class ReverbService : Service() {
             // This may arrive while the worker owns a durable commit. Read the existing
             // volatile intent cache, never take its storage lock from this main callback.
             // A stale keepalive only preserves this instance's existing restart policy.
-            return retainedCaptureServiceStartMode(
-                durableListeningIntentEnabled,
-                foregroundStartBlocked,
-                foregroundServiceTimedOut,
-                persistenceFailureBlocked,
-            )
+            return retainedCaptureStartMode()
         }
         if (intent?.action == ACTION_APPLY_SETTINGS) {
             if (!queueUpdatedPreferences(startedLifetimeAlreadyOwned = true)) {
@@ -5813,30 +5730,20 @@ open class ReverbService : Service() {
         captureCommandStartId = startId
         val listeningEnabled = durableListeningIntentEnabled
         val generation = listeningCommandGeneration.get()
-        if (listeningEnabled && (foregroundServiceTimedOut || foregroundStartBlocked || persistenceFailureBlocked)) {
+        if (!microphoneStartAllowed(listeningEnabled)) {
             requestServiceStopWhenExportIdle()
             return START_NOT_STICKY
         }
-        if (listeningEnabled) {
-            val attempt = newForegroundCaptureAttempt(generation)
-            try {
-                val exporting = hasActiveExport()
-                promoteForeground(
-                    foregroundServiceTypesForWork(listening = true, exporting = exporting),
-                    exporting = exporting,
-                )
-            } catch (error: RuntimeException) {
-                Log.e(TAG, "Unable to enter microphone foreground state", error)
-                postCaptureWork post@ {
-                    pauseListeningAfterForegroundStartFailure(attempt, error)
-                }
-                return START_NOT_STICKY
-            }
-            if (!postCaptureWork(pauseInput = true) post@ { startCaptureAfterForegroundAdmissionOnAudioThread(attempt) }) {
-                requestServiceStopWhenExportIdle()
-                return START_NOT_STICKY
-            }
-        } else {
+        val attempt = newForegroundCaptureAttempt(generation)
+        try {
+            val exporting = hasActiveExport()
+            promoteForeground(foregroundServiceTypesForWork(listening = true, exporting = exporting), exporting = exporting)
+        } catch (error: RuntimeException) {
+            Log.e(TAG, "Unable to enter microphone foreground state", error)
+            postCaptureWork post@ { pauseListeningAfterForegroundStartFailure(attempt, error) }
+            return START_NOT_STICKY
+        }
+        if (!postCaptureWork(pauseInput = true) post@ { startCaptureAfterForegroundAdmissionOnAudioThread(attempt) }) {
             requestServiceStopWhenExportIdle()
             return START_NOT_STICKY
         }
@@ -6588,14 +6495,6 @@ open class ReverbService : Service() {
         val cancellationReportsFailure: AtomicBoolean = AtomicBoolean(false),
     )
 
-    private data class OperationalConfig(
-        val sourceMode: AudioSourceMode,
-        val channelMode: ChannelMode,
-        val routeMode: InputRouteMode,
-        val sampleFormat: PcmSampleFormat,
-        val sampleRate: Int,
-    )
-
     private class DurableSaveOwner(
         val id: Long,
         val receiver: AudioFileReceiver,
@@ -6676,6 +6575,30 @@ open class ReverbService : Service() {
         const val STATE_PAUSED = 2
     }
 
+}
+
+// Rust chooses the probe order. A 0xff route/source means the preferred choice is
+// absent from the advertised list; it must still receive the first attempt.
+internal fun resolveCaptureInput(
+    requested: ReverbService.RecorderConfigurationSnapshot,
+    routes: List<InputRouteMode>,
+    sources: List<AudioSourceMode>,
+    probe: (InputRouteMode, AudioSourceMode, ChannelMode, PcmSampleFormat) -> Int,
+): ReverbService.RecorderConfigurationSnapshot {
+    var result: ReverbService.RecorderConfigurationSnapshot? = null
+    CapturePolicy.probeInputs(routes.size, routes.indexOf(requested.routeMode),
+        sources.size, sources.indexOf(requested.sourceMode), ChannelMode.entries.size, requested.channelMode.ordinal,
+        PcmSampleFormat.entries.size, requested.sampleFormat.ordinal) { key ->
+        val route = routes.getOrElse(key and 255) { requested.routeMode }
+        val source = sources.getOrElse(key ushr 8 and 255) { requested.sourceMode }
+        val channels = ChannelMode.entries[key ushr 16 and 255]
+        val format = PcmSampleFormat.entries[key ushr 24]
+        val rate = probe(route, source, channels, format)
+        if (rate > 0) result = requested.copy(sourceMode = source, channelMode = channels,
+            routeMode = route, sampleFormat = format, sampleRate = rate)
+        rate > 0
+    }
+    return result ?: requested.copy(sampleRate = 48_000, sampleFormat = PcmSampleFormat.PCM_16)
 }
 
 /** Native release failure remains observable even after the sampling UI cancels its result. */

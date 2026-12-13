@@ -184,3 +184,160 @@ pub extern "system" fn stop_disposition(_: Env, _: Object, intent: u8, incident:
         (true, true) => 0,
     }
 }
+
+// Android supplies capability lists in platform preference order. The configured
+// choice is always first, even when no longer advertised (-1 / packed 0xff).
+// Only the probe callback touches Android. No materialized cross product, array
+// pins, or retained JVM references; an exception must end probing immediately.
+fn choices(count: i32, preferred: i32) -> impl Iterator<Item = i32> {
+    core::iter::once(preferred).chain((0..count).filter(move |&index| index != preferred))
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_probeInputs"]
+pub unsafe extern "system" fn probe_inputs(
+    env: Env,
+    _: Object,
+    routes: i32,
+    route: i32,
+    sources: i32,
+    source: i32,
+    channels: i32,
+    channel: i32,
+    formats: i32,
+    format: i32,
+    probe: Object,
+) -> u8 {
+    let valid = |n: i32, pref: i32| (0..=255).contains(&n) && (-1..n).contains(&pref);
+    if probe.is_null()
+        || !valid(routes, route)
+        || !valid(sources, source)
+        || !valid(channels, channel)
+        || !valid(formats, format)
+        || channel < 0
+        || format < 0
+    {
+        return 0;
+    }
+    let jni = &**env;
+    let class = (jni.get_object_class)(env, probe);
+    if class.is_null() {
+        return 0;
+    }
+    // java.util.function.IntPredicate is a platform ABI (API 24+), not an
+    // application callback name requiring a ProGuard exception.
+    let test = (jni.get_method_id)(env, class, c"test".as_ptr(), c"(I)Z".as_ptr());
+    if test.is_null() {
+        return 0;
+    }
+    for r in choices(routes, route) {
+        for s in choices(sources, source) {
+            for c in choices(channels, channel) {
+                for f in choices(formats, format) {
+                    let key = i32::from_le_bytes([r as u8, s as u8, c as u8, f as u8]);
+                    let arg = crate::jni::Value { int: key };
+                    let accepted = (jni.call_boolean_a)(env, probe, test, &arg);
+                    if (jni.exception_check)(env) != 0 {
+                        return 0;
+                    }
+                    if accepted != 0 {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+// One accepted exact Stop supersedes older blocked toggles, not later taps.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_routeTap"]
+pub extern "system" fn route_tap(_: Env, _: Object, tap: i64, last_stop: i64, exact: u8) -> i32 {
+    if tap < last_stop {
+        0
+    } else if exact != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+// A queued exact Stop is never reinterpreted as a toggle after a restart,
+// superseding destination choice or physical input replacement.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exactStop"]
+pub extern "system" fn exact_stop(
+    _: Env,
+    _: Object,
+    ready: u8,
+    input_owned: u8,
+    record_owned: u8,
+    release: i64,
+    current_release: i64,
+    continuity: i64,
+    current_continuity: i64,
+    same_slot: u8,
+    listening: u8,
+    enabled: u8,
+) -> u8 {
+    (ready != 0
+        && input_owned != 0
+        && record_owned != 0
+        && release == current_release
+        && continuity == current_continuity
+        && same_slot != 0
+        && listening != 0
+        && enabled != 0) as u8
+}
+
+// Post-configuration resolution. A failed writable-target check must go through
+// the generation-guarded automatic Stop even when a command overtook the probe.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_openInput"]
+pub extern "system" fn open_input(
+    _: Env,
+    _: Object,
+    writable: u8,
+    requested: i64,
+    current: i64,
+    destroying: u8,
+    listening: u8,
+) -> i32 {
+    if writable == 0 {
+        3
+    }
+    // Automatic Stop (validates the exact generation itself)
+    else if destroying != 0 {
+        0
+    } else if requested == current {
+        1
+    }
+    // Open
+    else if listening != 0 {
+        2
+    }
+    // Retry only after fresh durable intent confirmation
+    else {
+        0
+    }
+}
+
+// Recovery follows continuous capture across destination changes. A vacant
+// input slot still has a release generation, so null alone is not proof.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_recoveryCurrent"]
+pub extern "system" fn recovery_current(
+    _: Env,
+    _: Object,
+    destroying: u8,
+    same_input: u8,
+    release: i64,
+    current_release: i64,
+    continuity: i64,
+    current_continuity: i64,
+    listening: u8,
+    enabled: u8,
+) -> u8 {
+    (destroying == 0
+        && same_input != 0
+        && release == current_release
+        && continuity == current_continuity
+        && listening != 0
+        && enabled != 0) as u8
+}
