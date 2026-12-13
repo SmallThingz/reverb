@@ -214,15 +214,19 @@ internal class NativeRecordingInlinePlayerController(
         private var isPlaying by observed(false)
         private var trimPlaybackStarting by observed(false)
         private var trimStartGeneration = 0L
-        private var currentPosition by observed(0)
+        // Primitive fields avoid boxing every scrub and trim preview position.
+        private var currentPosition = 0
+            set(value) { if (field != value) { field = value; invalidate() } }
         private val trimClockIdentity = Any()
         private var trimClock by observed<PlaybackPositionAnchor?>(null)
         private var duration by observed(recording.durationMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
         private var isScrubbing by observed(false)
         private var ordinaryScrubAuthority: RecordingScrubAuthority? = null
         var trimMode by observed(false)
-        private var trimStartMillis by observed(0)
-        private var trimEndMillis by observed(duration)
+        private var trimStartMillis = 0
+            set(value) { if (field != value) { field = value; invalidate() } }
+        private var trimEndMillis = duration
+            set(value) { if (field != value) { field = value; invalidate() } }
         var trimError by observed<String?>(null)
         private var fineSeekTarget by observed(InlineFineSeekTarget.PLAYHEAD)
         private var coarseWaveform by observed(EmptyInlineWaveform.coarse)
@@ -443,11 +447,11 @@ internal class NativeRecordingInlinePlayerController(
             endMillis = trimEndMillis,
         )
 
-        fun fineSeekTargetMillis(values: InlineFineSeekValues = currentInlineFineSeekValues()): Int =
+        fun fineSeekTargetMillis(cursor: Int = currentPosition): Int =
             when (if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD) {
-                InlineFineSeekTarget.PLAYHEAD -> values.cursorMillis
-                InlineFineSeekTarget.TRIM_START -> values.startMillis
-                InlineFineSeekTarget.TRIM_END -> values.endMillis
+                InlineFineSeekTarget.PLAYHEAD -> cursor
+                InlineFineSeekTarget.TRIM_START -> trimStartMillis
+                InlineFineSeekTarget.TRIM_END -> trimEndMillis
             }
 
         fun trimBoundaryInputReady(): Boolean = inlineTrimBoundaryActionAllowed(
@@ -475,7 +479,7 @@ internal class NativeRecordingInlinePlayerController(
                     trimEndMillis = adjusted.endMillis
                     trimError = null
                     // Discrete edits revoke scrub/seek resume and use the same serialized seek owner.
-                    seekTo(fineSeekTargetMillis(adjusted), resume = false)
+                    seekTo(fineSeekTargetMillis(adjusted.cursorMillis), resume = false)
                 },
             )
 
@@ -542,19 +546,15 @@ internal class NativeRecordingInlinePlayerController(
             if (!isScrubbing || !playbackBookkeeping.fineSeekShuttleActive || !ordinaryScrubStillCurrent()) return
             if (trimMode && !prepared || !deltaSeconds.isFinite() || duration <= 0) return
             val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
-            val adjusted = adjustInlineFineSeekPosition(
-                position = playbackBookkeeping.fineSeekPosition,
-                values = currentInlineFineSeekValues(),
-                durationMillis = duration,
-                target = target,
-                deltaSeconds = deltaSeconds,
-            )
-            currentPosition = adjusted.cursorMillis
-            trimStartMillis = adjusted.startMillis
-            trimEndMillis = adjusted.endMillis
-            if (trimMode && target != InlineFineSeekTarget.PLAYHEAD) {
-                currentPosition = fineSeekTargetMillis(adjusted)
-                trimError = null
+            playbackBookkeeping.fineSeekPosition.advance(target, currentPosition, trimStartMillis,
+                trimEndMillis, duration, deltaSeconds) { cursor, start, end ->
+                trimStartMillis = start
+                trimEndMillis = end
+                if (target == InlineFineSeekTarget.PLAYHEAD) currentPosition = cursor
+                else {
+                    currentPosition = fineSeekTargetMillis()
+                    trimError = null
+                }
             }
         }
 
@@ -562,13 +562,8 @@ internal class NativeRecordingInlinePlayerController(
             if (!isScrubbing || !playbackBookkeeping.fineSeekShuttleActive || !ordinaryScrubStillCurrent() || duration <= 0) return
             val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
             fineSeekPreviewController.updateShuttle(
-                atSeconds = projectInlineFineSeekPosition(
-                    position = playbackBookkeeping.fineSeekPosition,
-                    values = currentInlineFineSeekValues(),
-                    durationMillis = duration,
-                    target = target,
-                    pendingDeltaSeconds = pendingDeltaSeconds,
-                ),
+                atSeconds = playbackBookkeeping.fineSeekPosition.project(target, fineSeekTargetMillis(),
+                    duration, pendingDeltaSeconds, commit = false) / 1_000.0,
                 rate = shuttleRate,
                 fromSeconds = if (trimMode) trimStartMillis / 1_000.0 else 0.0,
                 untilSeconds = if (trimMode) trimEndMillis / 1_000.0 else Double.POSITIVE_INFINITY,

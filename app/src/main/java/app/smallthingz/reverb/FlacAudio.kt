@@ -12,7 +12,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.util.function.IntPredicate
 import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
@@ -59,87 +59,59 @@ internal data class FlacInfo(
 
 internal class InvalidFlacException(message: String) : IOException(message)
 
-private fun InputStream.exact(count: Int): ByteArray {
-    val bytes = ByteArray(count)
-    var position = 0
-    while (position < count) {
-        val n = read(bytes, position, count - position)
-        if (n < 0) throw InvalidFlacException("Truncated FLAC metadata")
-        if (n == 0) {
-            val b = read()
-            if (b < 0) throw InvalidFlacException("Truncated FLAC metadata")
-            bytes[position++] = b.toByte()
-        } else position += n
+/** The reader fills an exact prefix of scratch. No pinned array spans a stream read. */
+internal object FlacWire {
+    init { System.loadLibrary("reverb_file_move") }
+    external fun scan(source: IntPredicate?, bytes: ByteArray, fields: LongArray?): Int
+    external fun header(config: ByteArray, level: Int): ByteArray?
+    external fun finish(header: ByteArray, rate: Int, channels: Int, frames: Long, md5: ByteArray): Boolean
+
+    fun compression(result: Int): Int? = when {
+        result < 0 -> throw InvalidFlacException(errors[-result - 1])
+        result == 0 -> null
+        else -> result - 1
     }
-    return bytes
+
+    private val errors = arrayOf("Truncated FLAC metadata", "Not a FLAC file", "Too many FLAC metadata blocks",
+        "FLAC metadata exceeds limit", "FLAC STREAMINFO missing", "Invalid FLAC STREAMINFO",
+        "Unsupported or incomplete FLAC stream", "Duplicate FLAC comment block", "Truncated FLAC comment",
+        "Invalid FLAC comment size", "Missing FLAC comment count", "Invalid FLAC comment count",
+        "Trailing FLAC comment bytes", "Invalid FLAC metadata type")
+}
+
+private class FlacMetadataInput(private val input: InputStream) : IntPredicate {
+    val scratch = ByteArray(192)
+    private var bulk: ByteArray? = null
+
+    // Negative counts drain uninterpreted bytes in bulk, preserving digest coverage.
+    override fun test(count: Int): Boolean {
+        val bytes = if (count >= 0) scratch else bulk ?: ByteArray(8192).also { bulk = it }
+        val total = kotlin.math.abs(count)
+        var position = 0
+        while (position < total) {
+            val offset = if (count >= 0) position else 0
+            val n = input.read(bytes, offset, minOf(total - position, bytes.size))
+            if (n < 0) return false
+            if (n == 0) {
+                val b = input.read()
+                if (b < 0) return false
+                bytes[offset] = b.toByte()
+                position++
+            } else position += n
+        }
+        return true
+    }
 }
 
 internal fun readFlacInfo(input: InputStream): FlacInfo {
-    if (!input.exact(4).contentEquals(byteArrayOf(102, 76, 97, 67))) throw InvalidFlacException("Not a FLAC file")
-    var info: FlacInfo? = null
-    var total = 4
-    var compression: Int? = null
-    var sawComments = false
-    var blocks = 0
-    do {
-        if (++blocks > 64) throw InvalidFlacException("Too many FLAC metadata blocks")
-        val head = input.exact(4)
-        val type = head[0].toInt() and 127
-        val size = ((head[1].toInt() and 255) shl 16) or ((head[2].toInt() and 255) shl 8) or (head[3].toInt() and 255)
-        if (size > 1_048_576 || total > 4_194_304 - size - 4) throw InvalidFlacException("FLAC metadata exceeds limit")
-        val data = input.exact(size)
-        total += 4 + size
-        if (blocks == 1 && (type != 0 || size != 34)) throw InvalidFlacException("FLAC STREAMINFO missing")
-        if (type == 0) {
-            if (info != null || size != 34) throw InvalidFlacException("Invalid FLAC STREAMINFO")
-            val packed = ByteBuffer.wrap(data, 10, 8).order(ByteOrder.BIG_ENDIAN).long
-            val rate = (packed ushr 44).toInt()
-            val channels = ((packed ushr 41) and 7).toInt() + 1
-            val bits = ((packed ushr 36) and 31).toInt() + 1
-            val frames = packed and 0xF_FFFF_FFFFL
-            val minBlock = ((data[0].toInt() and 255) shl 8) or (data[1].toInt() and 255)
-            val maxBlock = ((data[2].toInt() and 255) shl 8) or (data[3].toInt() and 255)
-            if (rate !in 1..655350 || channels !in 1..2 || bits != 16 || frames <= 0 ||
-                minBlock < 16 || maxBlock < minBlock) throw InvalidFlacException("Unsupported or incomplete FLAC stream")
-            info = FlacInfo(rate, channels, bits, frames, data.copyOfRange(18, 34), total, null)
-        } else if (type == 4) {
-            if (sawComments) throw InvalidFlacException("Duplicate FLAC comment block")
-            sawComments = true
-            compression = readFlacCompressionComment(data)
-        } else if (type == 127) throw InvalidFlacException("Invalid FLAC metadata type")
-    } while ((head[0].toInt() and 128) == 0)
-    return requireNotNull(info).copy(headerBytes = total, compressionLevel = compression)
+    val fields = LongArray(4)
+    val source = FlacMetadataInput(input)
+    val level = FlacWire.compression(FlacWire.scan(source, source.scratch, fields))
+    return FlacInfo(fields[0].toInt(), fields[1].toInt(), 16, fields[2], source.scratch.copyOf(16), fields[3].toInt(), level)
 }
 
-internal fun readFlacCompressionComment(data: ByteArray): Int? {
-    val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-    fun length(): Int {
-        if (buffer.remaining() < 4) throw InvalidFlacException("Truncated FLAC comment")
-        val size = buffer.int
-        if (size < 0 || size > buffer.remaining()) throw InvalidFlacException("Invalid FLAC comment size")
-        return size
-    }
-    val vendorLength = length()
-    buffer.position(buffer.position() + vendorLength)
-    if (buffer.remaining() < 4) throw InvalidFlacException("Missing FLAC comment count")
-    val count = buffer.int
-    if (count < 0 || count > buffer.remaining() / 4) throw InvalidFlacException("Invalid FLAC comment count")
-    var level: Int? = null
-    var matchingFields = 0
-    repeat(count) {
-        val comment = ByteArray(length())
-        buffer.get(comment)
-        val text = String(comment, Charsets.UTF_8)
-        val separator = text.indexOf('=')
-        if (separator >= 0 && text.substring(0, separator).equals("REVERB_COMPRESSION_LEVEL", ignoreCase = true)) {
-            matchingFields++
-            val value = text.substring(separator + 1)
-            level = value.singleOrNull()?.takeIf { it in '0'..'8' }?.digitToInt()
-        }
-    }
-    if (buffer.hasRemaining()) throw InvalidFlacException("Trailing FLAC comment bytes")
-    return level.takeIf { matchingFields == 1 }
-}
+internal fun readFlacCompressionComment(data: ByteArray): Int? =
+    FlacWire.compression(FlacWire.scan(null, data, null))
 
 internal fun channelHasFlac(channel: FileChannel): Boolean {
     if (channel.size() < 4) return false
@@ -154,15 +126,6 @@ internal fun readFlacInfo(channel: FileChannel): FlacInfo {
         channel.position(0)
         readFlacInfo(Channels.newInputStream(channel))
     }
-}
-
-private fun flacComment(level: Int): ByteArray {
-    require(validFlacCompression(level))
-    val vendor = "Reverb".toByteArray()
-    val comment = "REVERB_COMPRESSION_LEVEL=$level".toByteArray()
-    val payload = ByteBuffer.allocate(12 + vendor.size + comment.size).order(ByteOrder.LITTLE_ENDIAN)
-        .putInt(vendor.size).put(vendor).putInt(1).putInt(comment.size).put(comment).array()
-    return byteArrayOf(0x84.toByte(), (payload.size ushr 16).toByte(), (payload.size ushr 8).toByte(), payload.size.toByte()) + payload
 }
 
 /** MediaCodec owns the compression algorithm. PCM and encoded payloads stay bounded and streaming. */
@@ -209,12 +172,7 @@ internal class FlacAudioFileWriter(
 
     private fun config(bytes: ByteArray) {
         if (prefix != null) return
-        val stream = when {
-            bytes.size == 34 -> bytes
-            bytes.size >= 42 && bytes.copyOfRange(0, 4).contentEquals(byteArrayOf(102, 76, 97, 67)) -> bytes.copyOfRange(8, 42)
-            else -> throw IOException("Invalid FLAC encoder configuration")
-        }
-        prefix = byteArrayOf(102, 76, 97, 67, 0, 0, 0, 34) + stream + flacComment(level)
+        prefix = FlacWire.header(bytes, level) ?: throw IOException("Invalid FLAC encoder configuration")
         writeFlacOutputBuffer(output, ByteBuffer.wrap(requireNotNull(prefix)))
     }
 
@@ -296,11 +254,11 @@ internal class FlacAudioFileWriter(
                 drain = { drain(10_000) },
                 finalizeOutput = {
                     val frames = totalSampleBytesWritten / (channels * 2)
-                    if (frames !in 1..0xF_FFFF_FFFFL || encodedBytes <= 0) throw IOException("FLAC output has no complete audio")
-                    val header = requireNotNull(prefix)
-                    val packed = (sampleRate.toLong() shl 44) or ((channels - 1L) shl 41) or (15L shl 36) or frames
-                    ByteBuffer.wrap(header, 18, 8).order(ByteOrder.BIG_ENDIAN).putLong(packed)
-                    pcmMd5.digest().copyInto(header, 26)
+                    val header = prefix
+                    if (encodedBytes <= 0 || header == null ||
+                        !FlacWire.finish(header, sampleRate, channels, frames, pcmMd5.digest())) {
+                        throw IOException("FLAC output has no complete audio")
+                    }
                     checkFlacExportNotInterrupted()
                     output.position(0); writeFlacOutputBuffer(output, ByteBuffer.wrap(header))
                     checkFlacExportNotInterrupted()

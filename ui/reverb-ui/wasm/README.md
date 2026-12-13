@@ -119,6 +119,12 @@ accessible endpoint (value = raw f32 seconds, result = raw f64 milliseconds),
 28 pointer move (value/aux = raw f32 x/width). Read paired bounds high word
 first. A playhead move returns the cursor instead. No playback is available.
 
+Seek operation 32 (plus target) projects a fractional millisecond sample.
+Supply the previous sample as raw f64 high and low words instead of start
+and end, or NaN after a reset/target/duration change. The last two words
+are current milliseconds and f32 delta seconds. Only commit the returned
+f64 bits on input, not when previewing pending movement.
+
 `player_chrome(facts)` uses sample UI state, never actual audio. Bits 0–12:
 prepared, trim mode, saving, released, visible, resumed, scrubbing, shuttle,
 Back preview, trim starting, playing, ordinary preparing, ordinary scrub

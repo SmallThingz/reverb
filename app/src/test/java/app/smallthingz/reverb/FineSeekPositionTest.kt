@@ -186,7 +186,7 @@ class FineSeekPositionTest {
     @Test
     fun ordinarySharedFramesAccumulateSubMillisecondLibraryPlaybackAndTrimMotion() {
         for (target in InlineFineSeekTarget.values()) {
-            val position = FineSeekPosition<InlineFineSeekTarget>()
+            val position = InlineFineSeekPosition()
             var values = InlineFineSeekValues(10_000, 10_000, 20_000)
             fun current() = when (target) {
                 InlineFineSeekTarget.PLAYHEAD -> values.cursorMillis
@@ -218,6 +218,17 @@ class FineSeekPositionTest {
     }
 
     @Test
+    fun inlineCarryFollowsEffectiveBoundsButNeverAnExternalSeek() {
+        val position = InlineFineSeekPosition()
+        val target = InlineFineSeekTarget.PLAYHEAD
+        val sample = position.project(target, 1, 0, -0.0002f, commit = true)
+        assertEquals(sample, position.project(target, 1, 1, Float.NaN, commit = false), 0.0)
+        assertEquals(0.0, position.project(target, 0, 1, 0f, commit = false), 0.0)
+        assertEquals(1.0, position.project(target, 1, 2, 0f, commit = false), 0.0)
+        assertEquals(sample, position.project(target, 1, 1, 0f, commit = false), 0.0)
+    }
+
+    @Test
     fun inlineRoundingReversalBoundsAndProductionPauseRevokeResidual() {
         val bookkeeping = InlinePlayerBookkeeping()
         val position = bookkeeping.fineSeekPosition
@@ -242,7 +253,7 @@ class FineSeekPositionTest {
         assertEquals(1, values.cursorMillis)
 
         for (target in listOf(InlineFineSeekTarget.TRIM_START, InlineFineSeekTarget.TRIM_END)) {
-            val trimPosition = FineSeekPosition<InlineFineSeekTarget>()
+            val trimPosition = InlineFineSeekPosition()
             var trim = InlineFineSeekValues(0, 0, 2000)
             trim = adjustInlineFineSeekPosition(trimPosition, trim, target, 10f, 2000)
             val atBound = if (target == InlineFineSeekTarget.TRIM_START) trim.startMillis else trim.endMillis

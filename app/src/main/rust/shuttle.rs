@@ -90,6 +90,7 @@ mod library;
 mod visualization;
 mod visualization_ffi;
 mod wav;
+mod flac;
 mod waveform;
 mod pcm;
 mod pcm_jni;

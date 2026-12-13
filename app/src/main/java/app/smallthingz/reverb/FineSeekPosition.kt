@@ -77,43 +77,44 @@ internal fun projectRangeFineSeekPosition(
     )
 }
 
-private fun inlineFineSeekPosition(values: InlineFineSeekValues, target: InlineFineSeekTarget): Int = when (target) {
-    InlineFineSeekTarget.PLAYHEAD -> values.cursorMillis
-    InlineFineSeekTarget.TRIM_START -> values.startMillis
-    InlineFineSeekTarget.TRIM_END -> values.endMillis
-}
+/** Only the gesture identity and the raw sample survive between frames. */
+internal class InlineFineSeekPosition {
+    private var lastTarget: InlineFineSeekTarget? = null
+    private var lastDuration = 0
+    private var sample = 0L
 
-private fun inlineFineSeekLimits(durationMillis: Int, target: InlineFineSeekTarget): IntRange =
-    if (target == InlineFineSeekTarget.PLAYHEAD) 0..durationMillis.coerceAtLeast(1)
-    else requireNotNull(inlineTrimBoundaryLimits(durationMillis.coerceAtLeast(1), target))
+    fun reset() { lastTarget = null }
 
-internal fun adjustInlineFineSeekPosition(
-    position: FineSeekPosition<InlineFineSeekTarget>,
-    values: InlineFineSeekValues,
-    target: InlineFineSeekTarget,
-    deltaSeconds: Float,
-    durationMillis: Int,
-): InlineFineSeekValues {
-    val limits = inlineFineSeekLimits(durationMillis, target)
-    val current = inlineFineSeekPosition(values, target)
-    val requested = position.advance(
-        target, current.toDouble(), deltaSeconds.toDouble() * 1_000.0,
-        limits.first.toDouble(), limits.last.toDouble(),
-        quantize = { it.roundToInt().toDouble() },
-    ).toInt()
-    return adjustInlineFineSeekTarget(values, durationMillis, target, requested - current)
-}
+    fun project(target: InlineFineSeekTarget, current: Int, duration: Int, seconds: Float, commit: Boolean): Double {
+        val length = duration.coerceAtLeast(1)
+        val carry = if (lastTarget == target && lastDuration == length) sample else Double.NaN.toRawBits()
+        val next = InlineSeek.project(InlineSeek.FINE, target, duration, (carry ushr 32).toInt(),
+            carry.toInt(), current, seconds.toRawBits())
+        if (commit) {
+            lastTarget = target
+            lastDuration = length
+            sample = next
+        }
+        return Double.fromBits(next)
+    }
 
-internal fun projectInlineFineSeekPosition(
-    position: FineSeekPosition<InlineFineSeekTarget>,
-    values: InlineFineSeekValues,
-    target: InlineFineSeekTarget,
-    pendingDeltaSeconds: Float,
-    durationMillis: Int,
-): Double {
-    val limits = inlineFineSeekLimits(durationMillis, target)
-    return position.project(
-        target, inlineFineSeekPosition(values, target).toDouble(), pendingDeltaSeconds.toDouble() * 1_000.0,
-        limits.first.toDouble(), limits.last.toDouble(),
-    ) / 1_000.0
+    inline fun <R> advance(target: InlineFineSeekTarget, cursor: Int, start: Int, end: Int, duration: Int,
+        seconds: Float, apply: (Int, Int, Int) -> R): R {
+        val current = when (target) {
+            InlineFineSeekTarget.PLAYHEAD -> cursor
+            InlineFineSeekTarget.TRIM_START -> start
+            InlineFineSeekTarget.TRIM_END -> end
+        }
+        val requested = project(target, current, duration, seconds, commit = true).roundToInt()
+        if (target == InlineFineSeekTarget.PLAYHEAD && cursor in 0..duration && start in 0..end && end <= duration) {
+            return apply(requested, start, end)
+        }
+        // Retain the old normalization for malformed or just-shortened revisions.
+        val delta = requested - current
+        val bounds = InlineSeek.project(InlineSeek.STEP, target, duration, start, end, delta)
+        val next = if (target == InlineFineSeekTarget.PLAYHEAD)
+            InlineSeek.project(InlineSeek.CURSOR, target, duration, value = cursor, aux = delta).toInt()
+        else cursor.coerceIn(0, duration.coerceAtLeast(1))
+        return apply(next, (bounds shr 32).toInt(), bounds.toInt())
+    }
 }

@@ -66,7 +66,9 @@ internal fun verifyWaveformProbeCosts(report: StringBuilder) {
     report.appendLine("PASS waveform_probe_costs rows=10 pcm16_checks=3840")
 }
 
-private inline fun probeCpu(report: StringBuilder, operation: String, count: Int, run: () -> Unit) {
+private inline fun probeCpu(
+    report: StringBuilder, operation: String, count: Int, selector: String = "waveform_probe_costs", run: () -> Unit,
+) {
     val cpu = LongArray(8)
     for (i in cpu.indices) {
         val start = Debug.threadCpuTimeNanos()
@@ -75,6 +77,63 @@ private inline fun probeCpu(report: StringBuilder, operation: String, count: Int
         check(cpu[i] > 0)
     }
     val median = cpu.drop(1).sorted()[3] / count
-    report.appendLine("waveform_probe_costs op=$operation batch=$count median_cpu_ns=$median " +
+    report.appendLine("$selector op=$operation batch=$count median_cpu_ns=$median " +
         "warmup_then_batch_ns=${cpu.joinToString(",")}")
+}
+
+/** Real sealed storage and timeline preview; no audio device or external media. */
+internal fun verifyTimelineProbeCosts(context: android.content.Context, report: StringBuilder) {
+    check(context.packageName == "app.smallthingz.reverb.reliability")
+    check(Looper.myLooper() != Looper.getMainLooper())
+    val format = PcmSampleFormat.PCM_16
+    for (channels in 1..2) {
+        val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "timeline-probes-").toFile()
+        try {
+            val pcm = ByteArray(48_000 * channels * 2)
+            val output = java.nio.ByteBuffer.wrap(pcm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            repeat(48_000) { frame ->
+                if (channels == 2) output.putShort(0)
+                output.putShort((-128 * (1 + (frame / 64) % 31)).toShort())
+            }
+            PersistentAudioChunkStore(root).use { store ->
+                store.configure(RetentionMode.SIZE, 4_194_304L, 48_000, channels, format)
+                check(store.append(pcm, 0, pcm.size) == pcm.size)
+                store.sealActiveChunk()
+            }
+            PersistentAudioChunkStore(root).use { reopened ->
+                check(reopened.countFilledBytes() == pcm.size.toLong())
+                val lease = checkNotNull(reopened.acquireRange(0.0, 1.0))
+                ReverbService.TimelineSnapshot(lease).use { snapshot ->
+                    var position = 0
+                    lease.readNormalized(48_000, channels, format) { data, offset, length ->
+                        repeat(length) { check(pcm[position++] == data[offset + it]) }
+                        length
+                    }
+                    check(position == pcm.size)
+                    for (pass in RangeWaveformPass.entries) {
+                        val expected = lease.sampleWaveformEnvelopeProgressive(
+                            pass.bucketCount, pass.probesPerBucket, pass.framesPerProbe,
+                        ) { _, _ -> true }
+                        for (i in expected.indices) {
+                            val raw = expected[i]
+                            check(raw > 0f && raw < 0.125f)
+                            expected[i] = ((raw - 0.00008f) * 3.6f).pow(0.28f)
+                        }
+                        probeCpu(report, "pass_${pass.name}_$channels", 4, "timeline_probe_costs") {
+                            var published = 0
+                            val actual = snapshot.readWaveformEnvelopeProgressive(pass) { index, value ->
+                                check(index == published++ && abs(expected[index] - value) <= 1e-7f)
+                                true
+                            }
+                            check(published == expected.size && actual.size == expected.size)
+                            for (i in actual.indices) check(abs(actual[i] - expected[i]) <= 1e-7f)
+                        }
+                    }
+                }
+            }
+        } finally {
+            check(root.deleteRecursively())
+        }
+    }
+    report.appendLine("PASS timeline_probe_costs rows=4 reopened_pcm_bytes=288000")
 }

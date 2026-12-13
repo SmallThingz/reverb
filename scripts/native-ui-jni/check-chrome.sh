@@ -58,7 +58,7 @@ for (let raw = 0; raw <= 100; raw++) {
     console.log(exports.drag(3, 0n, rawBits.getInt32(0), 0.25, 0.4).toString());
 }
 for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
-for (let event = 0; event < 8; event++) for (let target = 0; target < 3; target++)
+for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target++)
     for (const duration of [0, 41, 50, 1000, 2147483647])
         for (const value of [-2147483648, -1, 0, 17, 80, 0x3f000000, 2147483647])
             console.log(exports.seek(event * 4 + target, duration, 10, 75, value, 0x3f800000).toString());

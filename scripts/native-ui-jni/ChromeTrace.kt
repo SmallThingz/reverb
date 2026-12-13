@@ -29,7 +29,7 @@ fun main() {
     for (delta in -200..600) println(LibraryRouter.drag(2, 0L, 80, 120f, delta.toFloat()))
     for (raw in 0..100) println(LibraryRouter.drag(3, 0L, (raw / 100f).toRawBits(), .25f, .4f))
     for (facts in 0..2047) println(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
-    for (event in 0..7) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))
+    for (event in 0..8) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))
         for (value in intArrayOf(Int.MIN_VALUE, -1, 0, 17, 80, .5f.toRawBits(), Int.MAX_VALUE))
             println(LibraryRouter.seek(event * 4 + target, duration, 10, 75, value, 1f.toRawBits()))
     for (facts in 0..511) println(LibraryRouter.route(0x504c0001,

@@ -27,6 +27,7 @@ internal object InlineSeek {
     const val LIMITS = 20
     const val PROGRESS = 24
     const val MOVE = 28
+    const val FINE = 32
 
     fun project(op: Int, target: InlineFineSeekTarget, duration: Int = 0, start: Int = 0, end: Int = 0,
         value: Int = 0, aux: Int = 0): Long =
@@ -160,7 +161,7 @@ internal fun inlineTrimPlaybackStartMillis(
 
 internal class InlinePlayerBookkeeping {
     val seeks = InlinePlaybackSeekQueue()
-    val fineSeekPosition = FineSeekPosition<InlineFineSeekTarget>()
+    val fineSeekPosition = InlineFineSeekPosition()
     var seekResumeOwner: InlinePlaybackRowOwner? = null
         private set
     var resumeAfterScrub = false

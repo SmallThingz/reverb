@@ -50,6 +50,26 @@ fn hit(pointer: i32, start: i32, end: i32, threshold: i32, active: i32) -> i32 {
     }
 }
 
+/// Keep the exact submillisecond remainder only if playback still reports
+/// our last rounded sample. Advancing past an edge introduces no reverse debt.
+/// The host invalidates the carry when duration, target or gesture changes.
+fn fine(target: i32, duration: i32, previous: f64, current: i32, seconds: f32) -> f64 {
+    let (lo, hi) = bounds(duration, target);
+    // Both half-integer boundaries are exactly representable for all i32s.
+    let rounded_here = (current as f64 - 0.5..current as f64 + 0.5).contains(&previous);
+    let origin = if rounded_here && (lo as f64..=hi as f64).contains(&previous) {
+        previous
+    } else {
+        current as f64
+    };
+    let delta = if seconds.is_finite() {
+        seconds as f64 * 1000.0
+    } else {
+        0.0
+    };
+    (origin + delta).clamp(lo as f64, hi as f64)
+}
+
 /// The low two operation bits select playhead/start/end. Output is usually
 /// a (start, end) pair, high word first. The other return types are noted below.
 pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64 {
@@ -103,6 +123,15 @@ pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i3
                 adjust(d, start, end, target, ms)
             }
         }
+        // The two endpoint words carry an exact f64, not rounded endpoints.
+        32 => fine(
+            target,
+            d,
+            f64::from_bits(pair(start, end) as u64),
+            value,
+            f32::from_bits(aux as u32),
+        )
+        .to_bits() as i64,
         _ => -1,
     }
 }
@@ -110,6 +139,17 @@ pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_seek_drops_residuals_on_external_movement_and_at_the_edge() {
+        let first = fine(START, 1000, f64::NAN, 500, 0.0004);
+        let second = fine(START, 1000, first, 500, 0.0004);
+        assert!(first < 500.5 && second > 500.5);
+        assert_eq!(fine(START, 1000, second, 700, 0.), 700.);
+        assert_eq!(fine(START, 1000, second, 501, 1.), 950.);
+        assert_eq!(fine(END, 1000, 71.2, 71, f32::NAN), 71.2);
+        assert_eq!(fine(END, 1000, 71.2, 71, -1.), 50.);
+    }
 
     #[test]
     fn crossing_a_boundary_pushes_the_other_without_overflow() {
