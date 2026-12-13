@@ -7,6 +7,10 @@ import org.junit.Test
 class CapturePcmRingTest {
     private fun identity(destination: Byte = 0) = CaptureReadIdentity(1, 2, 3, destination, 44_100, 1, 2, 2, 0)
     private fun ring() = CapturePcmRing(CapturePcmBudget(2, 8, 32, 8))
+    @Suppress("UNCHECKED_CAST")
+    private fun pages(q: CapturePcmRing) = CapturePcmRing::class.java
+        .getDeclaredField("pages").apply { isAccessible = true }.get(q) as Array<ByteArray>
+
     private fun append(q: CapturePcmRing, bytes: ByteArray, requested: Int = bytes.size): CapturePcmRing.Lease {
         val lease = requireNotNull(q.reserve(identity(), requested))
         assertTrue(q.complete(lease, ByteBuffer.wrap(bytes), bytes.size, 4, null, 5))
@@ -100,10 +104,10 @@ class CapturePcmRingTest {
         source.put(ByteArray(8) { 2 })
         assertTrue(q.complete(next, source, 8, 6, null, 7))
         val first = requireNotNull(q.poll(fence.afterSequence))
-        val backing = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }
-            .get(q) as ByteArray
-        assertArrayEquals(ByteArray(4), backing.copyOf(4)) // No idle packet copy into the FIFO.
-        assertArrayEquals(ByteArray(8) { 2 }, backing.copyOfRange(4, 12))
+        val pages = pages(q)
+        assertArrayEquals(ByteArray(4), pages[0].copyOf(4)) // No idle packet copy into the FIFO.
+        assertArrayEquals(ByteArray(4) { 2 }, pages[0].copyOfRange(4, 8))
+        assertArrayEquals(ByteArray(4) { 2 }, pages[1].copyOf(4))
         assertSame(lease, first.lease)
         assertEquals(12, q.status().occupiedBytes)
         val scratch = q.transferToWriter(first)
@@ -122,29 +126,56 @@ class CapturePcmRingTest {
         append(q, ByteArray(8) { 3 })
         q.stop(preserveInFlight = false)
         val final = requireNotNull(q.poll())
-        assertArrayEquals(ByteArray(4), backing.copyOf(4))
+        assertArrayEquals(ByteArray(4), pages[0].copyOf(4))
         assertSame(scratch, q.transferToWriter(final))
         assertArrayEquals(ByteArray(8) { 3 }, scratch)
         q.completePacket(final)
         assertTrue(q.isDrained())
     }
 
+    @Test fun alignedBacklogHandsOffTheOriginalPageAndProducerCanReuseItsSlotImmediately() {
+        val q = ring()
+        val original = pages(q).copyOf()
+        assertEquals(4, original.size)
+        fun send(n: Int) { append(q, ByteArray(8) { n.toByte() }) }
+        for (n in 1..4) send(n)
+        val first = checkNotNull(q.takeForWriter(1))
+        val initialScratch = q.writerBytes(first)
+        val pool = (original.toSet() + setOf(initialScratch))
+        assertEquals(5, pool.size)
+        send(5)
+        q.completePacket(first)
+        for (n in 2..1024) {
+            val page = (n - 1) % 4
+            val ready = pages(q)[page]
+            val packet = checkNotNull(q.takeForWriter(n.toLong()))
+            val scratch = q.writerBytes(packet)
+            assertSame(ready, scratch)
+            assertFalse(pages(q).any { it === scratch })
+            assertEquals(pool, pages(q).toSet() + setOf(scratch))
+            send(n + 4) // Reuses the page just handed off, while the writer still owns its bytes.
+            assertArrayEquals(ByteArray(8) { n.toByte() }, scratch)
+            q.completePacket(packet)
+        }
+        for (n in 1025..1028) assertArrayEquals(ByteArray(8) { n.toByte() }, consume(q))
+        assertTrue(q.isDrained())
+    }
+
     @Test fun fullBacklogUsesPreparedBackingThroughExhaustionAndDrain() {
         val q = CapturePcmRing(CapturePcmBudget(2, 8, 26, 8))
-        val field = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }
-        val prepared = field.get(q) as ByteArray
+        val prepared = pages(q).single()
         assertEquals(26, prepared.size)
         val packets = listOf(6, 8, 8, 4).mapIndexed { index, count ->
             ByteArray(count) { (index * 8 + it).toByte() }.also {
                 append(q, it)
-                assertSame(prepared, field.get(q))
+                assertSame(prepared, pages(q).single())
             }
         }
         assertNull(q.reserve(identity(), 8))
         assertEquals(CapturePcmRing.Terminal.EXHAUSTED, q.status().terminal)
         packets.forEach { assertArrayEquals(it, consume(q)) }
         assertTrue(q.isDrained())
-        assertSame(prepared, field.get(q))
+        assertSame(prepared, pages(q).single())
     }
 
     @Test fun writerOwnedPrefixAndWrappedPacketsKeepTheirBytes() {

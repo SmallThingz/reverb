@@ -144,7 +144,16 @@ class CaptureRingOwnershipTest {
     }
 
     @Test fun writerRetainsScratchWhileProducerReusesSlots() {
-        val ring = ring()
+        stress(ring(), false)
+    }
+
+    @Test fun concurrentMixedAndWholePagesNeverAliasTheWriter() {
+        stress(CapturePcmRing(CapturePcmBudget(2, 8, 32, 4)), false)
+        stress(CapturePcmRing(CapturePcmBudget(2, 8, 32, 4)), true)
+    }
+
+    private fun stress(ring: CapturePcmRing, wholePages: Boolean) {
+        fun length(n: Int) = if (wholePages) 8 else 2 + (n % 4) * 2
         val space = Semaphore(3)
         val ready = Semaphore(0)
         val pool = Executors.newFixedThreadPool(2)
@@ -155,7 +164,7 @@ class CaptureRingOwnershipTest {
                 repeat(total) { n ->
                     space.acquire()
                     val lease = ring.reserve(identity, 8)!!
-                    val count = 2 + (n % 4) * 2
+                    val count = length(n)
                     repeat(count) { source.put(it, (n + it).toByte()) }
                     check(ring.complete(lease, source, count, n.toLong(), null, 0))
                     ready.release()
@@ -167,7 +176,7 @@ class CaptureRingOwnershipTest {
                     val packet = ring.takeForWriter(Long.MAX_VALUE)!!
                     space.release()
                     assertEquals(n + 1L, packet.lease.sequence)
-                    assertEquals(2 + (n % 4) * 2, packet.byteCount)
+                    assertEquals(length(n), packet.byteCount)
                     assertEquals(n.toLong(), packet.endedAtNanos)
                     val scratch = ring.writerBytes(packet)
                     repeat(packet.byteCount) { assertEquals((n + it).toByte(), scratch[it]) }

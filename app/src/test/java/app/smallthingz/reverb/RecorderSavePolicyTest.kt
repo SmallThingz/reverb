@@ -46,4 +46,23 @@ class RecorderSavePolicyTest {
             }
         }
     }
+
+    @Test fun detachedOwnersNeverPublishSuccessAndTimeoutCannotBecomeUserCancel() {
+        for (closed in listOf(false, true)) {
+            assertEquals(if (closed) 0 else SavePolicy.CANCEL, SavePolicy.cancellation(closed, false))
+            assertEquals(SavePolicy.FAIL, SavePolicy.cancellation(closed, true))
+        }
+        for (phase in SavePolicy.OPEN..SavePolicy.FAIL) {
+            for (owned in listOf(false, true)) for (ready in listOf(false, true)) {
+                val outcome = when {
+                    phase == SavePolicy.CANCEL -> SavePolicy.Terminal.CANCELLED
+                    phase == SavePolicy.FAIL -> SavePolicy.Terminal.TIMEOUT
+                    !ready -> SavePolicy.Terminal.ERROR
+                    owned && phase == SavePolicy.COMMIT -> SavePolicy.Terminal.READY
+                    else -> null
+                }
+                assertEquals(outcome, SavePolicy.terminal(phase, owned, ready))
+            }
+        }
+    }
 }

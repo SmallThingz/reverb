@@ -66,7 +66,7 @@ add_custom_command(OUTPUT "${lib}"
         "${ui}/src/quick_tiles.rs" "${ui}/src/layout.rs"
         "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs"
         "${ui}/src/curve.rs" "${ui}/src/retention.rs" "${ui}/src/home.rs"
-        "${ui}/src/library_rows.rs" VERBATIM)
+        "${ui}/src/library_rows.rs" "${src}/waveform.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")

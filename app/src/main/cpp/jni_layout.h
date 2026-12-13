@@ -17,6 +17,7 @@ JNI_SLOT(GetObjectClass, 31);
 JNI_SLOT(GetMethodID, 33);
 JNI_SLOT(CallBooleanMethodA, 39);
 JNI_SLOT(CallVoidMethodA, 63);
+JNI_SLOT(NewString, 163);
 JNI_SLOT(GetStringLength, 164);
 JNI_SLOT(GetStringChars, 165);
 JNI_SLOT(ReleaseStringChars, 166);

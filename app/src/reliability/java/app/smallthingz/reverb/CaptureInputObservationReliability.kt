@@ -294,7 +294,8 @@ internal fun verifyBootResumeReminderProof(instrumentation: android.app.Instrume
         fun controller() = BootResumeNoticeController(
             enqueue = { it() }, readEnabled = { true }, deliveryAvailable = { true },
             post = { posted.set(true); true }, cancel = { posted.set(false); cancellations.incrementAndGet() },
-            report = { throw AssertionError(it) }, resume = { allowed, _ -> canLaunch = allowed; null },
+            // A null work handle means the session was rejected and revokes the launch immediately.
+            report = { throw AssertionError(it) }, resume = { allowed, _ -> canLaunch = allowed; java.io.Closeable {} },
         )
         val singleton = BootResumeNotification::class.java.getDeclaredField("controller").apply { isAccessible = true }
         val oldController = singleton.get(BootResumeNotification)

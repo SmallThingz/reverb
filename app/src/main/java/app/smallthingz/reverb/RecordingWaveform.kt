@@ -11,14 +11,12 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.util.Base64
 import kotlin.math.ceil
 import kotlin.math.floor
 
 
 // Version 2 replaces FLAC envelopes produced by the former single-probe sampler.
 private const val RECORDING_WAVEFORM_CACHE_VERSION = 2
-private const val RECORDING_WAVEFORM_ENCODED_LENGTH = (RANGE_WAVEFORM_DETAIL_BUCKETS * 4 + 2) / 3
 
 internal fun recordingWaveformRevision(recording: RecordingEntity): String {
     val identity = recording.fileIdentity.takeIf { it.isNotBlank() } ?: return ""
@@ -61,50 +59,13 @@ internal fun rebindRecordingWaveformCache(
     )
 }
 
-internal fun encodeRecordingWaveform(values: FloatArray): String {
-    if (values.size != RANGE_WAVEFORM_DETAIL_BUCKETS) return ""
-    val bytes = ByteArray(values.size) { index ->
-        (values[index].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
-    }
-    return Base64.getEncoder().withoutPadding().encodeToString(bytes)
-}
+internal fun encodeRecordingWaveform(values: FloatArray): String = LibraryRouter.waveformEncode(values).orEmpty()
 
-private fun decodeRecordingWaveformBytes(data: String): ByteArray? {
-    if (data.length != RECORDING_WAVEFORM_ENCODED_LENGTH) return null
-    val bytes = runCatching { Base64.getDecoder().decode(data) }.getOrNull() ?: return null
-    if (bytes.size != RANGE_WAVEFORM_DETAIL_BUCKETS) return null
-    return bytes
-}
+internal fun isValidRecordingWaveformData(data: String): Boolean = LibraryRouter.waveformValid(data)
 
-internal fun isValidRecordingWaveformData(data: String): Boolean {
-    if (data.length != RECORDING_WAVEFORM_ENCODED_LENGTH) return false
-    // At this exact unpadded length, the basic Base64 alphabet always decodes to the
-    // required bucket count. The decoder also accepts unused bits in the final sextet.
-    for (index in data.indices) {
-        when (data[index]) {
-            in 'A'..'Z', in 'a'..'z', in '0'..'9', '+', '/' -> Unit
-            else -> return false
-        }
-    }
-    return true
-}
+internal fun decodeRecordingWaveform(data: String): FloatArray? = LibraryRouter.waveformDecode(data, null)
 
-internal fun decodeRecordingWaveform(data: String): FloatArray? {
-    val bytes = decodeRecordingWaveformBytes(data) ?: return null
-    return FloatArray(bytes.size) { index -> (bytes[index].toInt() and 0xff) / 255f }
-}
-
-internal fun coarseWaveformFromDetail(detail: FloatArray): FloatArray {
-    if (detail.isEmpty()) return FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
-    return FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS) { bucket ->
-        val start = detail.size * bucket / RANGE_WAVEFORM_COARSE_BUCKETS
-        val end = maxOf(start + 1, detail.size * (bucket + 1) / RANGE_WAVEFORM_COARSE_BUCKETS)
-            .coerceAtMost(detail.size)
-        var peak = 0f
-        for (index in start until end) peak = maxOf(peak, detail[index])
-        peak
-    }
-}
+internal fun coarseWaveformFromDetail(detail: FloatArray): FloatArray = LibraryRouter.waveformCoarse(detail)
 
 internal fun fileReadIdentityRemainsCurrent(
     expectedIdentity: String,

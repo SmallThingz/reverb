@@ -149,17 +149,19 @@ private class PreparedStorageFixture {
         // Return only scalar evidence; no storage/buffer references escape this call.
         val storage = checkNotNull(storageField.get(service) as? CaptureIoCoordinator.Storage)
         val budget = storage.budget
-        val ringBytes = CapturePcmRing::class.java.getDeclaredField("bytes").apply { isAccessible = true }
-            .get(storage.ring) as ByteArray
+        val pages = CapturePcmRing::class.java.getDeclaredField("pages").apply { isAccessible = true }
+            .get(storage.ring) as Array<*>
+        check(pages.size == 4 && pages.toSet().size == 4)
+        val ringBytes = pages.sumOf { (it as ByteArray).size }
         check(budget.frameBytes == 8 && budget.maxReadBytes == 768_000 && budget.ringBytes == 3_072_000)
         check(budget.totalPcmBytes == 4_608_000L && budget.packetCount == 502)
-        check(ringBytes.size == budget.ringBytes && storage.ring.budget == budget)
+        check(ringBytes == budget.ringBytes && storage.ring.budget == budget)
         check(storage.native.isDirect && storage.native.capacity() == budget.maxReadBytes)
         check(storage.ring.writerScratchBytes == budget.maxReadBytes)
         val status = storage.ring.status()
         check(status.occupiedBytes == 0 && status.occupiedPackets == 0 && !status.reading && !status.fence)
         return ownership().put("storage_identity", System.identityHashCode(storage))
-            .put("frame_bytes", budget.frameBytes).put("ring_bytes", ringBytes.size)
+            .put("frame_bytes", budget.frameBytes).put("ring_bytes", ringBytes)
             .put("native_direct_capacity_bytes", storage.native.capacity())
             .put("writer_scratch_bytes", storage.ring.writerScratchBytes).put("packet_count", budget.packetCount)
             .put("total_pcm_bytes", budget.totalPcmBytes)

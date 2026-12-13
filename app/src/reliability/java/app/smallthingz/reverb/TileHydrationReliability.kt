@@ -17,9 +17,9 @@ internal fun verifyTileHydrationConverges(context: Context) {
     val names = listOf("cachedSnapshot", "stateGeneration", "hydrationGeneration", "runtimeAuthoritative",
         "runtimeOwner", "runtimeOwnerStopped")
     @Suppress("UNCHECKED_CAST")
-    val pendingClearedBuffers = field("pendingClearedBuffers").get(cache) as MutableSet<ReverbService.BufferSlot>
+    val pendingClears = field("pendingClears").get(cache) as MutableMap<ReverbService.BufferSlot, RecordingTileClearToken>
     val (original, originalClearedBuffers) = synchronized(lock) {
-        names.associateWith { field(it).get(cache) } to pendingClearedBuffers.toSet()
+        names.associateWith { field(it).get(cache) } to pendingClears.toMap()
     }
     val owner = Any()
     val preferences = getRecorderPreferences(context)
@@ -65,8 +65,8 @@ internal fun verifyTileHydrationConverges(context: Context) {
             } finally {
                 synchronized(lock) {
                     original.forEach { (name, value) -> field(name).set(cache, value) }
-                    pendingClearedBuffers.clear()
-                    pendingClearedBuffers.addAll(originalClearedBuffers)
+                    pendingClears.clear()
+                    pendingClears.putAll(originalClearedBuffers)
                 }
             }
         }

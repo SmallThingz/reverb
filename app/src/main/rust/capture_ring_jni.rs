@@ -12,7 +12,6 @@ struct Owner {
     // The JVM reads only this fixed native-endian prefix. No callback or JNI
     // region copy is needed to expose status or the result of the last step.
     reply: [i64; 13],
-    slot: i64,
     state: ring::Ring,
 }
 
@@ -29,7 +28,7 @@ extern "system" fn storage_bytes(_: Env, _: Object) -> i32 {
     BYTES as i32
 }
 
-// Only the private constructor-created buffer is valid. Its first 14 words
+// Only the private constructor-created buffer is valid. Its first 13 words
 // must be accessible to ByteBuffer.getLong even on a non-aligned VM.
 unsafe fn owner(env: Env, storage: Object) -> Option<(*mut Owner, i32)> {
     let table = &**env;
@@ -50,8 +49,9 @@ unsafe extern "system" fn initialize(
 ) -> i32 {
     let Some((ptr, offset)) = owner(env, storage) else { return -1 };
     let Some(mut state) = ring::Ring::new(MAGIC, frame, max, capacity, slots) else { return -1 };
-    let reply = state.step(0, 0, 0);
-    ptr.write(Owner { reply, slot: 0, state });
+    let mut reply = state.step(0, 0, 0);
+    reply[1] = state.page_bytes();
+    ptr.write(Owner { reply, state });
     offset
 }
 
@@ -65,9 +65,32 @@ unsafe extern "system" fn step(
     if core::ptr::addr_of!((*ptr).state.epoch).read() != MAGIC {
         return -1;
     }
-    let owner = &mut *ptr;
-    owner.slot = owner.state.vm_step(op, a, b, &mut owner.reply);
-    owner.reply[0]
+    transfer(&mut *ptr, op, a, b)
+}
+
+// The pump and individual queue methods return the same compact grants.
+// Include VM slot, copy mode and either the complete 48-bit ACK move or
+// a 52-bit sequence. Oversized sequence numbers retain the full reply word.
+// POLL leaves scratch untouched: its later TRANSFER returns move + 2.
+fn transfer(owner: &mut Owner, op: i32, a: i64, b: i64) -> i64 {
+    let slot = owner.state.vm_step(op, a, b, &mut owner.reply);
+    let result = owner.reply[0];
+    if result <= 0 {
+        return result;
+    }
+    let movement = owner.reply[1];
+    let plan = slot + 1;
+    match op {
+        ring::ACK if movement < 0 => plan,
+        ring::ACK => plan | (1 << 10) | (movement << 13),
+        ring::TRANSFER => movement + 2,
+        ring::POLL | ring::TAKE | ring::TAKE_FENCED => {
+            let copy = op != ring::POLL && movement >= 0;
+            let sequence = if result <= i64::MAX >> 11 { result << 11 } else { 0 };
+            plan | (i64::from(copy) << 10) | sequence
+        }
+        _ => result,
+    }
 }
 
 // With both monitors held in mailbox -> ring order, settle a positive read
@@ -97,15 +120,9 @@ unsafe extern "system" fn pump(
         }
         _ => return -1,
     }
-    let slot = owner.state.vm_step(op, a, b, &mut owner.reply);
-    let result = owner.reply[0];
-    if result <= 0 {
-        return result;
-    }
-    let plan = (slot + 1) | (i64::from(owner.reply[1] >= 0) << 10);
-    if op == ring::TAKE {
-        let sequence = if result <= i64::MAX >> 11 { result << 11 } else { 0 };
-        return plan | sequence;
+    let plan = transfer(owner, op, a, b);
+    if op == ring::TAKE || plan <= 0 {
+        return plan;
     }
     let wake = commands.request_writer();
     let retry = wake != 0 && owner.state.claim_after_audio();

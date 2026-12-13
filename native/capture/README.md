@@ -19,10 +19,14 @@ The app links `ring.rs` into the Rust shuttle. The standalone C API in
   stores the full sequence and logical byte start.
 - The VM retains capture identity and timestamps on the original lease. ACK
   stages idle reads directly into the existing writer scratch, otherwise
-  into the wrapping byte FIFO. TAKE combines POLL + TRANSFER and copies
-  unstaged bytes into scratch. Rust supplies a scratch sentinel or both
-  the offset and contiguous length; VM bulk copies follow that plan. Only DONE releases scratch, including when
-  the sink throws. Split operations remain for ownership-boundary tests.
+  into the wrapping byte FIFO. Every supported Android format preallocates
+  four background-read pages and a separate writer scratch. Rust can grant
+  an aligned, full-page backlog packet exclusively to the writer. TAKE then
+  exchanges that page with free scratch under the ring monitor, without a
+  second PCM copy. Smaller or unaligned reads use up to two slices from the
+  Rust transfer plan; nonstandard budgets use one circular page. Only DONE
+  releases scratch, even if the sink throws. No PCM array may be borrowed
+  beyond the callback. Split operations remain for ownership-boundary tests.
 - Failed reads still require ACK(0). On the 250th consecutive zero read,
   publish the input failure before the final ACK(0). Forced release holds
   full fences until END_RELEASE. STOP drops an outstanding read; generic

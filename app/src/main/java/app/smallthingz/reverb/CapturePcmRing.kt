@@ -131,8 +131,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     private val state = ByteBuffer.allocateDirect(nativeBytes()).order(java.nio.ByteOrder.nativeOrder())
     private val base = nativeInit(state, budget.frameBytes, budget.maxReadBytes, budget.ringBytes, budget.packetCount)
         .also { check(it >= 0) }
-    private val bytes = ByteArray(budget.ringBytes)
-    private val writerScratch = ByteArray(budget.maxReadBytes)
+    private val pages = word(1).toInt().let { size -> Array(budget.ringBytes / size) { ByteArray(size) } }
+    private var writerScratch = ByteArray(budget.maxReadBytes)
     val writerScratchBytes: Int get() = writerScratch.size
     private val events = arrayOfNulls<Packet>(budget.packetCount)
     private var reading: Lease? = null
@@ -168,7 +168,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         }
         if (sequence == 0L) {
             if (exhaustion == null && terminal() == Terminal.EXHAUSTED) {
-                exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${bytes.size} ring bytes, " +
+                exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${budget.ringBytes} ring bytes, " +
                     "${word(2)}/${events.size} packet slots, $requestedBytes bytes requested")
             }
         }
@@ -194,19 +194,25 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         require(result >= 0)
         reading = null
         if (result == 0L) return 0
-        val plan = result.toInt()
-        val offset = if (commands != null && plan and SCATTER == 0) -1 else word(1).toInt()
+        val plan = result.toInt() and 8191
         source.position(0)
-        if (offset < 0) {
+        if (plan and SCATTER == 0) {
             source.get(writerScratch, 0, count)
         } else {
-            val first = word(2).toInt()
-            source.get(bytes, offset, first)
-            if (first < count) source.get(bytes, 0, count - first)
+            // Rust transfer_plan: whole page 0..3 or up to two byte ranges.
+            val move = result ushr 13
+            val page = pages[move.toInt() and 3]
+            if (move < 4L) {
+                source.get(page, 0, count)
+            } else {
+                val first = (move ushr 28).toInt()
+                val offset = (move.toInt() ushr 4) and 0xffffff
+                source.get(page, offset, first)
+                if (first < count) source.get(pages[(move.toInt() ushr 2) and 3], 0, count - first)
+            }
         }
         lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis)
-        val index = if (commands == null) word(13).toInt() else (plan and SLOT_MASK) - 1
-        events[index] = lease
+        events[(plan and SLOT_MASK) - 1] = lease
         return plan
     }
 
@@ -262,57 +268,56 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     @Synchronized fun beginForcedStopRelease() = step(BEGIN_RELEASE) == 1L
     @Synchronized fun finishForcedStopRelease() { check(step(END_RELEASE) == 1L) }
 
-    private fun claim(op: Int, through: Long): Packet? {
-        val sequence = step(op, through)
-        check(sequence >= 0)
-        if (sequence == 0L) return null
-        return claimSlot(word(13).toInt(), sequence)
-    }
+    @Synchronized fun takeDispatched(commands: ByteBuffer): Packet? =
+        claim(nativePump(state, commands, TAKE, Long.MAX_VALUE, 0))
 
-    @Synchronized fun takeDispatched(commands: ByteBuffer): Packet? {
-        val plan = nativePump(state, commands, TAKE, Long.MAX_VALUE, 0)
+    private fun claim(plan: Long): Packet? {
         check(plan >= 0)
         if (plan == 0L) return null
         val sequence = plan ushr 11
-        val packet = claimSlot((plan.toInt() and SLOT_MASK) - 1, if (sequence == 0L) word(0) else sequence)
-        if (plan.toInt() and SCATTER != 0) copyToScratch(packet)
+        val index = (plan.toInt() and SLOT_MASK) - 1
+        val packet = checkNotNull(events[index])
+        check(packet.lease.sequence == if (sequence == 0L) word(0) else sequence)
+        events[index] = null
+        writing = packet
+        if (plan.toInt() and SCATTER != 0) copyToScratch(packet, word(1))
         return packet
     }
 
-    private fun claimSlot(index: Int, sequence: Long): Packet {
-        val packet = checkNotNull(events[index])
-        check(packet.lease.sequence == sequence)
-        events[index] = null
-        writing = packet
-        return packet
+    private fun copyToScratch(packet: Packet, move: Long) {
+        val index = move.toInt() and 3
+        val page = pages[index]
+        if (move < 4L) {
+            pages[index] = writerScratch
+            writerScratch = page
+            return
+        }
+        val offset = (move.toInt() ushr 4) and 0xffffff
+        val first = (move ushr 28).toInt()
+        System.arraycopy(page, offset, writerScratch, 0, first)
+        if (first < packet.byteCount) {
+            System.arraycopy(pages[(move.toInt() ushr 2) and 3], 0, writerScratch, first, packet.byteCount - first)
+        }
     }
-    private fun copyToScratch(packet: Packet) {
-        val offset = word(1).toInt()
-        if (offset < 0) return // Already in scratch.
-        val first = word(2).toInt()
-        bytes.copyInto(writerScratch, 0, offset, offset + first)
-        if (first < packet.byteCount) bytes.copyInto(writerScratch, first, 0, packet.byteCount - first)
-    }
-    // The service always takes the head and scratch together. Keep the split
-    // operations below for tests of the pre-transfer ownership boundary.
+
     @Synchronized fun takeForWriter(throughSequence: Long): Packet? =
-        claim(TAKE, throughSequence)?.also { copyToScratch(it) }
+        claim(step(TAKE, throughSequence))
 
     @Synchronized fun takeForWriter(fence: Fence?): Packet? {
         if (fence != null) require(fence.owner === this && fence.completedAfter < 0)
-        return claim(if (fence == null) TAKE else TAKE_FENCED, fence?.id ?: Long.MAX_VALUE)
-            ?.also { copyToScratch(it) }
+        return claim(step(if (fence == null) TAKE else TAKE_FENCED, fence?.id ?: Long.MAX_VALUE))
     }
 
     fun writerBytes(packet: Packet): ByteArray {
         check(packet === writing)
         return writerScratch
     }
-    @Synchronized fun poll(throughSequence: Long = Long.MAX_VALUE): Packet? = claim(POLL, throughSequence)
+    @Synchronized fun poll(throughSequence: Long = Long.MAX_VALUE): Packet? = claim(step(POLL, throughSequence))
     @Synchronized fun transferToWriter(packet: Packet): ByteArray {
         require(writing === packet)
-        check(step(TRANSFER, packet.lease.sequence) == 1L)
-        copyToScratch(packet)
+        val grant = step(TRANSFER, packet.lease.sequence)
+        check(grant > 0)
+        if (grant != 1L) copyToScratch(packet, grant - 2)
         return writerScratch
     }
     @Synchronized fun completePacket(

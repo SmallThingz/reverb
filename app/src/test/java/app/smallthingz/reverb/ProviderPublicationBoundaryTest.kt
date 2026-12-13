@@ -181,35 +181,11 @@ class ProviderPublicationBoundaryTest {
         }
     }
 
-    @Test
-    @Config(shadows = [JournalHostIoShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.incidentcontextisolated"])
-    fun deniedRenameConsentReachesRepositoryWithoutAnUnexpectedIncident() =
-        renameConsentIncidentBoundary(RenameConsentTerminal.DENIED)
-
-    @Test
-    @Config(shadows = [JournalHostIoShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.incidentcontextisolated"])
-    fun retiredRenameHostReachesRepositoryWithoutAnUnexpectedIncident() =
-        renameConsentIncidentBoundary(RenameConsentTerminal.HOST_RETIRED)
-
-    @Test
-    @Config(shadows = [JournalHostIoShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.incidentcontextisolated"])
-    fun failedRenameConsentLaunchReachesDurableUnexpectedIncidentHistory() =
-        renameConsentIncidentBoundary(RenameConsentTerminal.LAUNCH_FAILED)
-
-    @Test
-    @Config(shadows = [JournalHostIoShadow::class],
-        instrumentedPackages = ["app.smallthingz.reverb.incidentcontextisolated"])
-    fun acceptedRenameLaunchFailureSurvivesLastHostRetirement() =
-        renameConsentIncidentBoundary(RenameConsentTerminal.LAUNCH_FAILED_THEN_HOST_RETIRED)
-
-    private enum class RenameConsentTerminal(val launchFailed: Boolean = false) {
+    internal enum class RenameConsentTerminal(val launchFailed: Boolean = false) {
         DENIED, HOST_RETIRED, LAUNCH_FAILED(true), LAUNCH_FAILED_THEN_HOST_RETIRED(true),
     }
 
-    private fun renameConsentIncidentBoundary(terminal: RenameConsentTerminal) = runBlocking {
+    internal fun renameConsentIncidentBoundary(terminal: RenameConsentTerminal) = runBlocking {
         val loader = IncidentContextSandboxMarker::class.java.classLoader
         assertSame(loader, javaClass.classLoader)
         assertSame(loader, RecordingDeletionConsent::class.java.classLoader)

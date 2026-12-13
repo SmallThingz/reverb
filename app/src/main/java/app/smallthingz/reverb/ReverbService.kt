@@ -360,14 +360,7 @@ open class ReverbService : Service() {
     // Guarded by listeningIntentLock. A focus-return retry is bounded to this capture intent.
     private val foregroundCaptureRetryGate = ForegroundCaptureRetryGate()
 
-    @Volatile
     private var activeExportToken: ExportCancellationToken? = null
-
-    @Volatile
-    private var activeExportFuture: Future<*>? = null
-
-    @Volatile
-    private var activeExportReceiver: AudioFileReceiver? = null
 
     private val exportStateLock = Any()
     private var exportAdmissionClosed = false // Guarded only by the short exportStateLock.
@@ -2227,9 +2220,9 @@ open class ReverbService : Service() {
         }
         // A stale notification PendingIntent can start a stopped foreground Service. Meet its
         // foreground deadline even when the action has since been disabled, then retire this work.
-        if (ensureExportForegroundLifetime(token, receiver)) {
+        if (ensureExportForegroundLifetime(token)) {
             clearExportState(token)
-            finishExportFailure(token, receiver, message)
+            finishExport(token, message)
         }
     }
 
@@ -2240,13 +2233,13 @@ open class ReverbService : Service() {
             notifyReceiverFailure(receiver, getString(R.string.export_in_progress))
             return
         }
-        if (!ensureExportForegroundLifetime(token, receiver)) return
+        if (!ensureExportForegroundLifetime(token)) return
         val operation = if (id.isNotBlank() && identity.isNotBlank() && validFlacCompression(level)) {
             recordingMutations.tryBegin(id)
         } else null
         if (operation == null) {
             clearExportState(token)
-            finishExportFailure(token, receiver, getString(R.string.recording_unavailable))
+            finishExport(token, getString(R.string.recording_unavailable))
             return
         }
         val released = AtomicBoolean(false)
@@ -2254,7 +2247,7 @@ open class ReverbService : Service() {
             if (released.compareAndSet(false, true)) recordingMutations.finish(operation)
         }
         val task = object : FutureTask<Unit>(Callable {
-            token.started.set(true)
+            token.started = true
             try {
                 ensureExportNotCancelled(token)
                 val source = runBlocking { RecordingDatabase.getInstance(this@ReverbService).recordingDao().findById(id) }
@@ -2276,9 +2269,9 @@ open class ReverbService : Service() {
                     Log.w(TAG, "FLAC copy saved; catalog refresh is pending", error)
                     created
                 }
-                deliverExportTerminal(token, receiver) { fileReady(registered) }
+                finishExport(token, ready = registered)
             } catch (error: Exception) {
-                finishExportFailure(token, receiver, userFacingError(getString(R.string.save_failed), error), error)
+                finishExport(token, userFacingError(getString(R.string.save_failed), error), error)
             } finally {
                 releaseOperation()
                 RecompressionEvents.changed()
@@ -2288,10 +2281,10 @@ open class ReverbService : Service() {
             Unit
         }) {
             override fun done() {
-                if (!token.started.get()) releaseOperation()
+                if (!token.started) releaseOperation()
             }
         }
-        queueExportTask(task, token, receiver)
+        queueExportTask(task, token)
     }
 
     fun dumpRecording(
@@ -2811,13 +2804,10 @@ open class ReverbService : Service() {
         return store.acquireRange(start, end)
     }
 
-    private fun ensureExportForegroundLifetime(
-        token: ExportCancellationToken,
-        receiver: AudioFileReceiver,
-    ): Boolean {
+    private fun ensureExportForegroundLifetime(token: ExportCancellationToken): Boolean {
         if (serviceDestroying || !isExportPending(token)) {
             clearExportState(token)
-            finishExportFailure(token, receiver, getString(R.string.save_failed))
+            finishExport(token, getString(R.string.save_failed))
             return false
         }
         foregroundServiceTimedOut = false
@@ -2840,7 +2830,7 @@ open class ReverbService : Service() {
             Log.e(TAG, "Unable to protect export with a foreground service", error)
             clearExportState(token)
             val message = userFacingError(getString(R.string.save_failed), error)
-            finishExportFailure(token, receiver, message, error)
+            finishExport(token, message, error)
             false
         }
     }
@@ -3033,52 +3023,32 @@ open class ReverbService : Service() {
         }
     }
 
-    fun cancelCurrentExport(): Boolean = requestExportCancellation(
-        reportFailure = false,
-        requireOpenAdmission = true,
-    )
+    fun cancelCurrentExport(): Boolean = requestExportCancellation(reportFailure = false)
 
     fun currentExportCancellable(): Boolean = synchronized(exportStateLock) {
-        val token = activeExportToken
-        !exportAdmissionClosed && !serviceDestroying && token != null &&
-            SavePolicy.transition(token.phase, SavePolicy.CANCEL) != 0
+        val token = activeExportToken ?: return@synchronized false
+        token.nextLocked(SavePolicy.cancellation(exportAdmissionClosed || serviceDestroying, false)) != 0
     }
 
-    private fun requestExportCancellation(
-        reportFailure: Boolean,
-        requireOpenAdmission: Boolean = false,
-    ): Boolean {
-        var receiverToNotify: AudioFileReceiver? = null
-        var tokenToNotify: ExportCancellationToken? = null
-        var clearedImmediately = false
-        val cancelled = synchronized(exportStateLock) {
-            // Claim the current token at this call, using the same short boundary as teardown.
-            // Publication still wins atomically; no delayed lookup can cancel a newer export.
-            if (requireOpenAdmission && (exportAdmissionClosed || serviceDestroying)) return@synchronized false
-            val token = activeExportToken ?: return@synchronized false
-            val target = if (reportFailure) SavePolicy.FAIL else SavePolicy.CANCEL
-            if (!token.advanceLocked(target)) return@synchronized false
-            val future = activeExportFuture
-            if (!token.started.get() && (future == null || future.cancel(true))) {
-                receiverToNotify = activeExportReceiver
-                tokenToNotify = token
-                clearedImmediately = clearExportStateLocked(token)
-            } else {
-                future?.cancel(true)
-            }
-            true
+    private fun requestExportCancellation(reportFailure: Boolean): Boolean {
+        val token: ExportCancellationToken
+        synchronized(exportStateLock) {
+            // Claim the exact owner now. A system timeout can still settle during teardown.
+            token = activeExportToken ?: return false
+            val target = SavePolicy.cancellation(exportAdmissionClosed || serviceDestroying, reportFailure)
+            if (!token.advanceLocked(target)) return false
+            val running = token.started
+            val stopped = token.future?.cancel(true) != false
+            if (running || !stopped || !clearExportStateLocked(token)) return true
         }
-        if (clearedImmediately) refreshForegroundAfterWork(exportEnded = true)
-        if (cancelled && receiverToNotify != null) {
-            finishExportCancellation(tokenToNotify ?: return cancelled, receiverToNotify)
-        }
-        return cancelled
+        refreshForegroundAfterWork(exportEnded = true)
+        finishExport(token)
+        return true
     }
 
     private fun queueExportTask(
         exportTask: FutureTask<Unit>,
         exportToken: ExportCancellationToken,
-        receiver: AudioFileReceiver,
     ) {
         var rejection: RejectedExecutionException? = null
         val accepted = synchronized(exportStateLock) {
@@ -3088,7 +3058,7 @@ open class ReverbService : Service() {
                 rejection = RejectedExecutionException("Export admission is closed")
                 false
             } else {
-                activeExportFuture = exportTask
+                exportToken.future = exportTask
                 // No I/O or waits here. Task submission shares teardown's admission boundary.
                 try {
                     exportWorkExecutor.execute(exportTask)
@@ -3111,7 +3081,7 @@ open class ReverbService : Service() {
             rejection?.let { error ->
                 clearExportState(exportToken)
                 Log.w(TAG, "Export rejected because the service is shutting down", error)
-                finishExportFailure(exportToken, receiver, getString(R.string.save_failed), error)
+                finishExport(exportToken, getString(R.string.save_failed), error)
             }
         }
     }
@@ -3124,9 +3094,8 @@ open class ReverbService : Service() {
                 null
             } else {
                 ExportCancellationToken(nextExportTokenId.getAndIncrement()).also { token ->
+                    token.receiver = receiver
                     activeExportToken = token
-                    activeExportFuture = null
-                    activeExportReceiver = receiver
                     exportUiGeneration.incrementAndGet()
                 }
             }
@@ -3153,8 +3122,7 @@ open class ReverbService : Service() {
     private fun clearExportStateLocked(token: ExportCancellationToken): Boolean {
         if (activeExportToken !== token) return false
         activeExportToken = null
-        activeExportFuture = null
-        activeExportReceiver = null
+        token.future = null
         exportUiGeneration.incrementAndGet()
         return true
     }
@@ -3304,41 +3272,30 @@ open class ReverbService : Service() {
         mainHandler.post { receiver.fileFailed(message, error) }
     }
 
-    private inline fun deliverExportTerminal(
+    // Serialize the terminal claim with cancellation and publication, not with the
+    // Android callback. A detached failure still belongs to its original receiver.
+    private fun finishExport(
         token: ExportCancellationToken,
-        receiver: AudioFileReceiver?,
-        onClaim: () -> Unit = {},
-        crossinline delivery: AudioFileReceiver.() -> Unit,
-    ) {
-        if (!token.terminalDelivered.compareAndSet(false, true)) return
-        onClaim()
-        if (receiver != null) mainHandler.post { receiver.delivery() }
-    }
-
-    // The terminal receiver owns user feedback, including detached/throwing-UI fallback.
-    // Do not also put this export failure in the recorder polling error slot.
-    private fun finishExportFailure(
-        token: ExportCancellationToken,
-        receiver: AudioFileReceiver?,
-        message: String,
+        message: String? = null,
         error: Throwable? = null,
+        ready: RecordingEntity? = null,
     ) {
-        if (token.cancelled) {
-            finishExportCancellation(token, receiver)
-        } else {
-            deliverExportTerminal(token, receiver, onClaim = {
-                error?.let { reportUnexpectedRecordingOperationFailure(this@ReverbService, "Export recording", it) }
-            }) { fileFailed(message, error) }
+        val receiver: AudioFileReceiver
+        val terminal: SavePolicy.Terminal
+        synchronized(exportStateLock) {
+            receiver = token.receiver ?: return
+            terminal = SavePolicy.terminal(token.phase, activeExportToken === token, ready != null) ?: return
+            token.receiver = null
         }
-    }
-
-    private fun finishExportCancellation(
-        token: ExportCancellationToken,
-        receiver: AudioFileReceiver?,
-    ) = deliverExportTerminal(token, receiver) {
-        when (exportCancellationTerminal(token.phase == SavePolicy.FAIL)) {
-            ExportCancellationTerminal.FAILED -> fileFailed(getString(R.string.save_failed))
-            ExportCancellationTerminal.CANCELLED -> fileCancelled()
+        if (terminal == SavePolicy.Terminal.ERROR && error != null)
+            reportUnexpectedRecordingOperationFailure(this, "Export recording", error)
+        mainHandler.post {
+            when (terminal) {
+                SavePolicy.Terminal.READY -> receiver.fileReady(checkNotNull(ready))
+                SavePolicy.Terminal.ERROR -> receiver.fileFailed(checkNotNull(message), error)
+                SavePolicy.Terminal.CANCELLED -> receiver.fileCancelled()
+                SavePolicy.Terminal.TIMEOUT -> receiver.fileFailed(getString(R.string.save_failed))
+            }
         }
     }
 
@@ -6339,16 +6296,21 @@ open class ReverbService : Service() {
             private set
         val cancelled get() = phase >= SavePolicy.CANCEL
 
+        // All three fields below belong to this token, not the next export.
+        // Clearing the receiver is the terminal claim under exportStateLock.
+        var receiver: AudioFileReceiver? = null
+        var future: Future<*>? = null
+        @Volatile var started = false
+
+        fun nextLocked(target: Int) =
+            if (receiver == null || target == 0) 0 else SavePolicy.transition(phase, target)
+
         fun advanceLocked(target: Int): Boolean {
-            val next = SavePolicy.transition(phase, target)
+            val next = nextLocked(target)
             if (next == 0) return false
             phase = next
             return true
         }
-
-        // Cleanup and terminal delivery race outside exportStateLock.
-        val started = AtomicBoolean()
-        val terminalDelivered = AtomicBoolean()
     }
 
     companion object {
@@ -6730,7 +6692,8 @@ internal fun exportCancellationAllowed(
 internal enum class ExportCancellationTerminal { CANCELLED, FAILED }
 
 internal fun exportCancellationTerminal(reportFailure: Boolean): ExportCancellationTerminal =
-    if (reportFailure) ExportCancellationTerminal.FAILED else ExportCancellationTerminal.CANCELLED
+    if (SavePolicy.cancellation(false, reportFailure) == SavePolicy.FAIL)
+        ExportCancellationTerminal.FAILED else ExportCancellationTerminal.CANCELLED
 
 internal fun isLogicalListeningState(
     recorderState: Int,

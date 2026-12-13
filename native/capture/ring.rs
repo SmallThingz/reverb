@@ -5,8 +5,8 @@
 const STATUS: i32 = 0;
 const RESERVE: i32 = 1;
 pub const ACK: i32 = 2;
-const POLL: i32 = 3;
-const TRANSFER: i32 = 4;
+pub const POLL: i32 = 3;
+pub const TRANSFER: i32 = 4;
 const DONE: i32 = 5;
 const FENCE: i32 = 6;
 const OPTIONAL: i32 = 7;
@@ -33,7 +33,7 @@ const CLAIM_FAILURE: i32 = 27;
 const READ_POSTED: i32 = 28;
 const PROCESSED_FRAMES: i32 = 29;
 const SETTLE_FENCE: i32 = 30;
-const TAKE_FENCED: i32 = 31;
+pub const TAKE_FENCED: i32 = 31;
 const SETTLE_PACKET: i32 = 32;
 const COMMAND_FENCE: i32 = 33;
 const EMPTY_RETRY_MS: i64 = 20;
@@ -611,9 +611,33 @@ impl Ring {
         }
     }
 
-    // The Android adapter only needs a VM reference slot and a scatter plan.
-    // A negative offset means direct scratch; otherwise copy first bytes at
-    // offset and any remainder at zero. No positions live on the Java lease.
+    // Every supported Android format has four full background reads of FIFO
+    // space. Keep nonstandard stand-alone budgets as a single circular page.
+    pub fn page_bytes(&self) -> i64 {
+        i64::from(if self.capacity == 4 * self.max_read { self.max_read } else { self.capacity })
+    }
+
+    // -1: already in scratch, 0..3: exclusive whole page to exchange,
+    // otherwise pack contiguous length (20 bits), local offset (24 bits)
+    // and two 2-bit page indices. A packet crosses at most one boundary.
+    fn transfer_plan(&self, sequence: i64, offset: i64, length: i64) -> i64 {
+        if sequence == self.scratch_sequence {
+            return -1;
+        }
+        let size = self.page_bytes();
+        let page = i64::from(offset >= size)
+            + i64::from(offset >= size * 2)
+            + i64::from(offset >= size * 3);
+        let local = offset - page * size;
+        if local == 0 && length == size {
+            return page;
+        }
+        let next = if size == i64::from(self.capacity) { 0 } else { (page + 1) & 3 };
+        let first = length.min(size - local);
+        (first << 28) | (local << 4) | (next << 2) | page
+    }
+
+    // The Android adapter only needs a VM reference slot and a transfer plan.
     #[allow(dead_code)] // The standalone C replay uses the full logical positions.
     pub fn vm_step(&mut self, op: i32, a: i64, b: i64, reply: &mut [i64; 13]) -> i64 {
         let slot = if op == ACK { self.tail_slot() } else { self.head };
@@ -631,8 +655,7 @@ impl Ring {
                 _ => None,
             };
             if let Some((sequence, offset, length)) = plan {
-                reply[1] = if sequence == self.scratch_sequence { -1 } else { offset };
-                reply[2] = length.min(i64::from(self.capacity) - offset);
+                reply[1] = self.transfer_plan(sequence, offset, length);
             }
         }
         slot as i64

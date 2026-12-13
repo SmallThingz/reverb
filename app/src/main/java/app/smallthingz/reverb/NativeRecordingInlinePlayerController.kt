@@ -29,6 +29,14 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+// No producer ever mutates these placeholders. ProgressiveWaveformData
+// owns its samples and each real update replaces the source array.
+private object EmptyInlineWaveform {
+    val coarse = FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
+    val detail = FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS)
+    val frame = ProgressiveWaveformData(coarse, 0, detail, 0, false)
+}
+
 internal data class NativeInlinePlayerCallbacks(
     val onTrimRequestConsumed: () -> Unit,
     val onTrimSaved: (RecordingEntity) -> Unit,
@@ -217,16 +225,16 @@ internal class NativeRecordingInlinePlayerController(
         private var trimEndMillis by observed(duration)
         var trimError by observed<String?>(null)
         private var fineSeekTarget by observed(InlineFineSeekTarget.PLAYHEAD)
-        private var coarseWaveform by observed(FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS))
+        private var coarseWaveform by observed(EmptyInlineWaveform.coarse)
         private var coarseBuiltCount by observed(0)
-        private var detailWaveform by observed(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS))
+        private var detailWaveform by observed(EmptyInlineWaveform.detail)
         private var detailBuiltCount by observed(0)
         private var waveformPass by observed(RangeWaveformPass.COARSE)
         private var waveformLoading by observed(!deferredWaveform)
         private var waveformMorphStarted by observed(false)
-        private var lastWaveform: ProgressiveWaveformData? = null
-        private var lastCoarse: FloatArray? = null
-        private var lastDetail: FloatArray? = null
+        private var lastWaveform = EmptyInlineWaveform.frame
+        private var lastCoarse = EmptyInlineWaveform.coarse
+        private var lastDetail = EmptyInlineWaveform.detail
         // The revision key is fixed for this lifetime; position publications compare only live dependencies.
         private var trimEffectInitialized = false
         private var trimEffectRequested = false
@@ -756,25 +764,21 @@ internal class NativeRecordingInlinePlayerController(
         ) {
             waveformMorphStarted = true
             val expectedRevision = recordingWaveformRevision(recording)
-            val cachedDetail = if (
-                expectedRevision.isNotBlank() && recording.waveformRevision == expectedRevision
-            ) {
-                decodeRecordingWaveform(recording.waveformData)
-            } else {
-                null
-            }
-            if (cachedDetail != null) {
-                detailWaveform = cachedDetail
-                detailBuiltCount = cachedDetail.size
-                coarseWaveform = coarseWaveformFromDetail(cachedDetail)
-                coarseBuiltCount = coarseWaveform.size
-                waveformPass = RangeWaveformPass.DETAIL
-                waveformLoading = false
-                return
+            if (expectedRevision.isNotBlank() && recording.waveformRevision == expectedRevision) {
+                val overview = FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
+                LibraryRouter.waveformDecode(recording.waveformData, overview)?.let { cached ->
+                    detailWaveform = cached
+                    detailBuiltCount = cached.size
+                    coarseWaveform = overview
+                    coarseBuiltCount = overview.size
+                    waveformPass = RangeWaveformPass.DETAIL
+                    waveformLoading = false
+                    return
+                }
             }
 
-            coarseWaveform = FloatArray(RANGE_WAVEFORM_COARSE_BUCKETS)
-            detailWaveform = FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS)
+            coarseWaveform = EmptyInlineWaveform.coarse
+            detailWaveform = EmptyInlineWaveform.detail
             coarseBuiltCount = 0
             detailBuiltCount = 0
             waveformPass = RangeWaveformPass.COARSE
@@ -1077,7 +1081,7 @@ internal class NativeRecordingInlinePlayerController(
             val fineSeek = fineSeekBinding()
             val previousWaveform = lastWaveform
             val detailAvailable = waveformPass == RangeWaveformPass.DETAIL
-            if (previousWaveform == null || lastCoarse !== coarseWaveform || lastDetail !== detailWaveform ||
+            if (lastCoarse !== coarseWaveform || lastDetail !== detailWaveform ||
                 previousWaveform.coarse.builtCount != coarseBuiltCount ||
                 previousWaveform.detail.builtCount != detailBuiltCount || previousWaveform.detailAvailable != detailAvailable) {
                 lastWaveform = ProgressiveWaveformData(
@@ -1086,7 +1090,7 @@ internal class NativeRecordingInlinePlayerController(
                 lastCoarse = coarseWaveform
                 lastDetail = detailWaveform
             }
-            return NativeInlinePlayerPresentation(state, presentationActions, fineSeek, checkNotNull(lastWaveform), waveformLoading, waveformMorphStarted)
+            return NativeInlinePlayerPresentation(state, presentationActions, fineSeek, lastWaveform, waveformLoading, waveformMorphStarted)
         }
 
         override fun close() {

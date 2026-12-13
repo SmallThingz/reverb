@@ -35,6 +35,10 @@ internal object LibraryRouter {
     const val REVEAL_ACCEPT = 4
     external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
 
+    external fun waveformValid(data: String): Boolean
+    external fun waveformEncode(values: FloatArray): String?
+    external fun waveformDecode(data: String, overview: FloatArray?): FloatArray?
+    external fun waveformCoarse(values: FloatArray): FloatArray
     external fun homeSnapshot(connection: Long, current: Long, generation: Long, latest: Long, facts: Int): Int
     external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
     external fun duration(event: Int, value: Int, maximum: Int, flags: Int): Int

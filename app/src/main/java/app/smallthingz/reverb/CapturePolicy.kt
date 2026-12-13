@@ -224,4 +224,12 @@ internal object SavePolicy {
     }
 
     fun transition(phase: Int, target: Int): Int = table[256 + phase * 4 + target - 1].toInt()
+
+    enum class Terminal { ERROR, READY, CANCELLED, TIMEOUT }
+    fun terminal(phase: Int, owned: Boolean, ready: Boolean): Terminal? {
+        val key = phase * 4 + (if (owned) 1 else 0) + (if (ready) 2 else 0)
+        return Terminal.entries.getOrNull(table[276 + key].toInt() - 1)
+    }
+    fun cancellation(closed: Boolean, timeout: Boolean): Int =
+        table[296 + (if (closed) 1 else 0) + (if (timeout) 2 else 0)].toInt()
 }

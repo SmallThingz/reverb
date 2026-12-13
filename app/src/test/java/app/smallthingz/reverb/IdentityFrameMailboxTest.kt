@@ -7,6 +7,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IdentityFrameMailboxTest {
+    @Test fun readsShareOneNullableEpochButNeverBorrowAnotherRegistration() {
+        val mailbox = IdentityFrameMailbox<Any, String>()
+        val owner = Any()
+        repeat(255) { mailbox.register(owner); mailbox.unregister(owner) }
+        val before = requireNotNull(mailbox.register(owner))
+        val sampled = mailbox.currentEpoch()
+        assertEquals(256L, before.epoch)
+        repeat(4096) { assertSame(sampled, mailbox.currentEpoch()) }
+        assertTrue(mailbox.unregister(owner))
+        assertNull(mailbox.currentEpoch())
+        mailbox.register(owner)
+        assertEquals(256L, sampled)
+        assertEquals(257L, mailbox.currentEpoch())
+    }
+
     @Test fun replacementAfterProducerAdmissionCannotReceiveTheOldFrame() {
         val mailbox = IdentityFrameMailbox<Any, String>()
         val firstOwner = Any()

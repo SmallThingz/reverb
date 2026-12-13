@@ -591,8 +591,8 @@ pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
 // generation counters and FutureTasks; lookup never calls JNI in a copy loop.
 // The low two bits retain the exact refusal reason. Timeout recovery is a
 // separate effect: after clearing it, Android re-samples before admission.
-const fn save_states() -> [u8; 276] {
-    let mut table = [0; 276];
+const fn save_states() -> [u8; 300] {
+    let mut table = [0; 300];
     let mut i = 0;
     while i < 256 {
         let closed = i & 1 != 0;
@@ -623,11 +623,31 @@ const fn save_states() -> [u8; 276] {
     table[258] = 3; // open -> user Cancel
     table[259] = 4; // open -> failed cancellation
     table[261] = 2; // publishing -> committed
+
+    // SavePolicy.Terminal + 1. Cancellation may detach its token before delivery;
+    // only an exact live owner after commit can deliver a verified recording.
+    i = 0;
+    while i < 20 {
+        let owner = i & 1 != 0;
+        let ready = i & 2 != 0;
+        table[276 + i] = match i / 4 {
+            3 => 3, // user cancellation
+            4 => 4, // timeout
+            2 if ready && owner => 2,
+            _ if !ready => 1, // including catalog failure after commit
+            _ => 0,
+        };
+        i += 1;
+    }
+    // User cancel requires open admission; the system can time out a closing service.
+    table[296] = 3;
+    table[298] = 4;
+    table[299] = 4;
     table
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStates"]
 pub unsafe extern "system" fn save_policy(env: Env, _: Object) -> Object {
-    static STATES: [u8; 276] = save_states();
+    static STATES: [u8; 300] = save_states();
     copy_policy(env, &STATES)
 }
