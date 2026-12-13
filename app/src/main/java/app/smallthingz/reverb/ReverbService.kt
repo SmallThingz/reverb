@@ -2402,34 +2402,33 @@ open class ReverbService : Service() {
 
     private fun beginDurableSave(receiver: AudioFileReceiver): DurableSaveOwner? = synchronized(exportStateLock) {
         allowDurableForegroundRetryLocked()
-        if (exportAdmissionClosed || serviceDestroying || foregroundServiceTimedOut || activeExportToken != null ||
-            durableSaveOwners.size >= DurableSaveJournal.MAX_JOBS ||
-            durableSaveOwners.values.count { it.jobId == null } >= MAX_PENDING_DURABLE_SAVE_ADMISSIONS) {
-            return@synchronized null
-        }
+        val full = durableSaveOwners.size >= DurableSaveJournal.MAX_JOBS ||
+            durableSaveOwners.values.count { it.jobId == null } >= MAX_PENDING_DURABLE_SAVE_ADMISSIONS
+        if (saveAdmissionLocked(full) and SavePolicy.SAVE == 0) return@synchronized null
         DurableSaveOwner(nextExportTokenId.getAndIncrement(), receiver, durableWorkGeneration.get()).also {
             durableSaveOwners[it.id] = it
             exportUiGeneration.incrementAndGet()
         }
     }
 
+    private fun saveAdmissionLocked(full: Boolean = false) = SavePolicy.admission(
+        exportAdmissionClosed || serviceDestroying, foregroundServiceTimedOut, activeExportToken != null,
+        durableSaveOwners.isNotEmpty(), durableRecoveryQueued, appUiForeground, full,
+    )
+
     private fun allowDurableForegroundRetryLocked() {
-        if (foregroundServiceTimedOut && appUiForeground && !serviceDestroying && !exportAdmissionClosed &&
-            durableSaveOwners.isEmpty() && activeExportToken == null && !durableRecoveryQueued) {
-            foregroundServiceTimedOut = false
-        }
+        if (saveAdmissionLocked() and SavePolicy.RETRY != 0) foregroundServiceTimedOut = false
+    }
+
+    private fun saveRejectionLocked(generation: Long, owner: DurableSaveOwner? = null): DurableSaveLifetimeRejection? {
+        val reason = SavePolicy.rejection(exportAdmissionClosed || serviceDestroying, foregroundServiceTimedOut,
+            generation != durableWorkGeneration.get() || (owner != null && durableSaveOwners[owner.id] !== owner))
+        return DurableSaveLifetimeRejection.entries.getOrNull(reason - 1)
     }
 
     private fun protectDurableSaveLifetime(generation: Long): DurableSaveLifetimeAttempt {
         check(Looper.myLooper() == Looper.getMainLooper())
-        val rejection = synchronized(exportStateLock) {
-            when {
-                exportAdmissionClosed || serviceDestroying -> DurableSaveLifetimeRejection.SERVICE_STOPPING
-                foregroundServiceTimedOut -> DurableSaveLifetimeRejection.FOREGROUND_TIMED_OUT
-                generation != durableWorkGeneration.get() -> DurableSaveLifetimeRejection.SUPERSEDED_GENERATION
-                else -> null
-            }
-        }
+        val rejection = synchronized(exportStateLock) { saveRejectionLocked(generation) }
         // Teardown, timeout, and foreground promotion share main-thread ordering. Clear can
         // hold the recorder intent lock across its disk transaction while this handoff runs.
         return attemptDurableSaveLifetimeProtection(rejection,
@@ -2453,13 +2452,7 @@ open class ReverbService : Service() {
 
     private fun ensureDurableSaveActive(owner: DurableSaveOwner) {
         synchronized(exportStateLock) {
-            val rejection = when {
-                exportAdmissionClosed || serviceDestroying -> DurableSaveLifetimeRejection.SERVICE_STOPPING
-                foregroundServiceTimedOut -> DurableSaveLifetimeRejection.FOREGROUND_TIMED_OUT
-                owner.generation != durableWorkGeneration.get() || durableSaveOwners[owner.id] !== owner ->
-                    DurableSaveLifetimeRejection.SUPERSEDED_GENERATION
-                else -> null
-            }
+            val rejection = saveRejectionLocked(owner.generation, owner)
             if (rejection != null) throw DurableSaveLifetimeRejectedException(rejection)
         }
     }
@@ -2593,7 +2586,7 @@ open class ReverbService : Service() {
     private fun scheduleDurableSaveRecovery(allowForegroundRetry: Boolean = false) {
         val accepted = synchronized(exportStateLock) {
             if (allowForegroundRetry) allowDurableForegroundRetryLocked()
-            if (exportAdmissionClosed || serviceDestroying || foregroundServiceTimedOut || durableRecoveryQueued) false
+            if (saveAdmissionLocked() and SavePolicy.RECOVER == 0) false
             else { durableRecoveryQueued = true; true }
         }
         if (!accepted) return
@@ -3036,8 +3029,8 @@ open class ReverbService : Service() {
 
     fun currentExportCancellable(): Boolean = synchronized(exportStateLock) {
         val token = activeExportToken
-        !exportAdmissionClosed && !serviceDestroying && token != null && !token.cancelled.get() &&
-            exportCancellationAllowed(token.publicationStarted.get(), token.committed.get())
+        !exportAdmissionClosed && !serviceDestroying && token != null &&
+            SavePolicy.transition(token.phase, SavePolicy.CANCEL) != 0
     }
 
     private fun requestExportCancellation(
@@ -3052,14 +3045,8 @@ open class ReverbService : Service() {
             // Publication still wins atomically; no delayed lookup can cancel a newer export.
             if (requireOpenAdmission && (exportAdmissionClosed || serviceDestroying)) return@synchronized false
             val token = activeExportToken ?: return@synchronized false
-            if (token.cancelled.get() ||
-                !exportCancellationAllowed(token.publicationStarted.get(), token.committed.get())
-            ) {
-                return@synchronized false
-            }
-
-            if (reportFailure) token.cancellationReportsFailure.set(true)
-            token.cancelled.set(true)
+            val target = if (reportFailure) SavePolicy.FAIL else SavePolicy.CANCEL
+            if (!token.advanceLocked(target)) return@synchronized false
             val future = activeExportFuture
             if (!token.started.get() && (future == null || future.cancel(true))) {
                 receiverToNotify = activeExportReceiver
@@ -3084,7 +3071,7 @@ open class ReverbService : Service() {
     ) {
         var rejection: RejectedExecutionException? = null
         val accepted = synchronized(exportStateLock) {
-            if (activeExportToken !== exportToken || exportToken.cancelled.get()) {
+            if (activeExportToken !== exportToken || exportToken.cancelled) {
                 false
             } else if (exportAdmissionClosed) {
                 rejection = RejectedExecutionException("Export admission is closed")
@@ -3122,8 +3109,7 @@ open class ReverbService : Service() {
         synchronized(exportStateLock) {
             // This is a provisional token; synchronous task submission below is the admission
             // boundary shared with teardown. Clear's durable intent monitor is never taken here.
-            if (exportAdmissionClosed || !serviceCommandMayQueue(serviceDestroying) ||
-                activeExportToken != null || durableSaveOwners.isNotEmpty() || durableRecoveryQueued) {
+            if (saveAdmissionLocked() and SavePolicy.EXCLUSIVE == 0) {
                 null
             } else {
                 ExportCancellationToken(nextExportTokenId.getAndIncrement()).also { token ->
@@ -3137,24 +3123,14 @@ open class ReverbService : Service() {
 
     private fun isExportPending(token: ExportCancellationToken): Boolean =
         synchronized(exportStateLock) {
-            activeExportToken === token && !token.cancelled.get()
+            activeExportToken === token && !token.cancelled
         }
 
     private fun claimExportPublication(token: ExportCancellationToken): Boolean =
-        synchronized(exportStateLock) {
-            activeExportToken === token &&
-                !token.cancelled.get() &&
-                !token.committed.get() &&
-                token.publicationStarted.compareAndSet(false, true)
-        }
+        synchronized(exportStateLock) { activeExportToken === token && token.advanceLocked(SavePolicy.PUBLISH) }
 
     private fun markExportCommitted(token: ExportCancellationToken): Boolean =
-        synchronized(exportStateLock) {
-            activeExportToken === token &&
-                token.publicationStarted.get() &&
-                !token.cancelled.get() &&
-                token.committed.compareAndSet(false, true)
-        }
+        synchronized(exportStateLock) { activeExportToken === token && token.advanceLocked(SavePolicy.COMMIT) }
 
     private fun clearExportState(token: ExportCancellationToken) {
         val cleared = synchronized(exportStateLock) {
@@ -3336,7 +3312,7 @@ open class ReverbService : Service() {
         message: String,
         error: Throwable? = null,
     ) {
-        if (token.cancelled.get()) {
+        if (token.cancelled) {
             finishExportCancellation(token, receiver)
         } else {
             deliverExportTerminal(token, receiver, onClaim = {
@@ -3349,7 +3325,7 @@ open class ReverbService : Service() {
         token: ExportCancellationToken,
         receiver: AudioFileReceiver?,
     ) = deliverExportTerminal(token, receiver) {
-        when (exportCancellationTerminal(token.cancellationReportsFailure.get())) {
+        when (exportCancellationTerminal(token.phase == SavePolicy.FAIL)) {
             ExportCancellationTerminal.FAILED -> fileFailed(getString(R.string.save_failed))
             ExportCancellationTerminal.CANCELLED -> fileCancelled()
         }
@@ -3357,7 +3333,7 @@ open class ReverbService : Service() {
 
     @Throws(InterruptedIOException::class)
     private fun ensureExportNotCancelled(token: ExportCancellationToken) {
-        if (token.cancelled.get()) {
+        if (token.cancelled) {
             throw InterruptedIOException("Export cancelled")
         }
     }
@@ -6436,21 +6412,24 @@ open class ReverbService : Service() {
         val terminalDelivered = AtomicBoolean()
     }
 
-    private data class ExportCancellationToken(
-        val id: Long,
-        val cancelled: AtomicBoolean = AtomicBoolean(false),
-        // `started` flips as the callable begins. Until then, queued cancellation owns
-        // lease cleanup; after that point the callable owns it.
-        val started: AtomicBoolean = AtomicBoolean(false),
-        // Cancellation owns the token only until verified final-name publication begins.
-        // Once this flips, publication/final metadata owns completion and Cancel loses the race.
-        val publicationStarted: AtomicBoolean = AtomicBoolean(false),
-        val committed: AtomicBoolean = AtomicBoolean(false),
-        // User Cancel is a neutral terminal state. Platform/system cancellation is a failed save
-        // and must remain visible through the receiver's UI/notification fallback.
-        val cancellationReportsFailure: AtomicBoolean = AtomicBoolean(false),
-        val terminalDelivered: AtomicBoolean = AtomicBoolean(false),
-    )
+    private class ExportCancellationToken(val id: Long) {
+        // Identity and phase writes share exportStateLock. The copy loop needs
+        // one volatile read, not a monitor, native transition, or callback.
+        @Volatile var phase = SavePolicy.OPEN
+            private set
+        val cancelled get() = phase >= SavePolicy.CANCEL
+
+        fun advanceLocked(target: Int): Boolean {
+            val next = SavePolicy.transition(phase, target)
+            if (next == 0) return false
+            phase = next
+            return true
+        }
+
+        // Cleanup and terminal delivery race outside exportStateLock.
+        val started = AtomicBoolean()
+        val terminalDelivered = AtomicBoolean()
+    }
 
     companion object {
         val TAG: String = ReverbService::class.java.simpleName
@@ -6822,7 +6801,11 @@ internal fun captureReaderTransition(
 internal fun exportCancellationAllowed(
     publicationStarted: Boolean,
     committed: Boolean,
-): Boolean = !publicationStarted && !committed
+): Boolean = SavePolicy.transition(when {
+    committed -> SavePolicy.COMMIT
+    publicationStarted -> SavePolicy.PUBLISH
+    else -> SavePolicy.OPEN
+}, SavePolicy.CANCEL) != 0
 
 internal enum class ExportCancellationTerminal { CANCELLED, FAILED }
 

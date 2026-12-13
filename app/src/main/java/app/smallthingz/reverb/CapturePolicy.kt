@@ -81,6 +81,7 @@ internal object CapturePolicy {
         effect: java.util.function.IntPredicate): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
+    external fun saveStates(): ByteArray
     external fun foregroundTable(): ByteArray
     external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
     external fun order(rates: IntArray, preference: Int): Int
@@ -112,3 +113,34 @@ internal fun captureReadByteCount(
     visualizationActive: Boolean,
     appUiForeground: Boolean,
 ): Int = CapturePolicy.readBytes(sampleRate, frameBytes, capacityBytes, visualizationActive, appUiForeground)
+
+// Stable ABI for the Rust-generated Save admission and export transition table.
+internal object SavePolicy {
+    private val table = CapturePolicy.saveStates()
+    const val RETRY = 4
+    const val SAVE = 8
+    const val RECOVER = 16
+    const val EXCLUSIVE = 32
+    const val OPEN = 0
+    const val PUBLISH = 1
+    const val COMMIT = 2
+    const val CANCEL = 3
+    const val FAIL = 4
+
+    fun rejection(closed: Boolean, timeout: Boolean, superseded: Boolean): Int =
+        table[(if (closed) 1 else 0) or (if (timeout) 2 else 0) or (if (superseded) 4 else 0)].toInt() and 3
+
+    fun admission(closed: Boolean, timeout: Boolean, exclusive: Boolean, durable: Boolean,
+        recovering: Boolean, foreground: Boolean, full: Boolean): Int {
+        var key = if (closed) 1 else 0
+        if (timeout) key = key or 2
+        if (exclusive) key = key or 8
+        if (durable) key = key or 16
+        if (recovering) key = key or 32
+        if (foreground) key = key or 64
+        if (full) key = key or 128
+        return table[key].toInt()
+    }
+
+    fun transition(phase: Int, target: Int): Int = table[256 + phase * 4 + target - 1].toInt()
+}

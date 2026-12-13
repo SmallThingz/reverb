@@ -458,3 +458,48 @@ pub unsafe extern "system" fn foreground(env: Env, _: Object) -> Object {
 pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
     copy_policy(env, &tiles::REVERB_RECORDING_TILES)
 }
+
+// Decisions for the shared Save/Export lock. Java owns live receivers,
+// generation counters and FutureTasks; lookup never calls JNI in a copy loop.
+// The low two bits retain the exact refusal reason. Timeout recovery is a
+// separate effect: after clearing it, Android re-samples before admission.
+const fn save_states() -> [u8; 276] {
+    let mut table = [0; 276];
+    let mut i = 0;
+    while i < 256 {
+        let closed = i & 1 != 0;
+        let timeout = i & 2 != 0;
+        let superseded = i & 4 != 0;
+        let exclusive = i & 8 != 0;
+        let durable = i & 16 != 0;
+        let recovering = i & 32 != 0;
+        let foreground = i & 64 != 0;
+        let full = i & 128 != 0;
+        let busy = exclusive || durable || recovering;
+        let rejection = if closed { 1 } else if timeout { 2 } else if superseded { 3 } else { 0 };
+        let retry = timeout && foreground && !closed && !busy;
+        let save = !closed && !timeout && !exclusive && !full;
+        let recover = !closed && !timeout && !recovering;
+        // Recompression can arrange its own foreground retry, but may not
+        // preempt a journal scan, pending lease, or materialization.
+        let begin_exclusive = !closed && !busy;
+        table[i] = rejection | ((retry as u8) << 2) | ((save as u8) << 3)
+            | ((recover as u8) << 4) | ((begin_exclusive as u8) << 5);
+        i += 1;
+    }
+
+    // One export phase, never independent racing publication/cancellation
+    // flags. Rows: open, publishing, committed, user Cancel, system failure.
+    // Requests are target phases 1..=4. Zero rejects, including repeats.
+    table[256] = 1; // open -> publishing
+    table[258] = 3; // open -> user Cancel
+    table[259] = 4; // open -> failed cancellation
+    table[261] = 2; // publishing -> committed
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStates"]
+pub unsafe extern "system" fn save_policy(env: Env, _: Object) -> Object {
+    static STATES: [u8; 276] = save_states();
+    copy_policy(env, &STATES)
+}
