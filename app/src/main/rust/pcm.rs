@@ -145,16 +145,13 @@ pub(super) unsafe fn reverb_pcm_tile(
     let cutoff = 0.9 / (step / divisor);
     let mut previous = f64::NAN;
     let mut sum = 1.0;
-    for (frame, dst) in output
-        .chunks_exact_mut((out_width * out_channels) as usize)
-        .enumerate()
-    {
+    let phase = |frame: usize| {
         let pos = position(first + frame as i64);
         let center = center_at(pos);
         // Preview historically interpolates directly in source space. Export instead
         // subtracts the integer center, then adds the radius before taking the fraction.
         let offset = center - origin - radius as i64;
-        let (base, part) = if preview {
+        if preview {
             (offset as usize, (pos - center as f64).clamp(0.0, 1.0))
         } else {
             let local = radius as f64 + (pos - center as f64);
@@ -162,11 +159,25 @@ pub(super) unsafe fn reverb_pcm_tile(
                 (offset + local as i64 - radius as i64) as usize,
                 local - local as i64 as f64,
             )
-        };
+        }
+    };
+    // On integer downsampling runs, two adjacent frames can share one
+    // coefficient traversal. Still compare the actual phases: source offsets,
+    // rounding and preview clamping can break the nominal equality.
+    let step_frames = step / divisor;
+    let pairable = step_frames == step_frames as i64 as f64;
+    let mut following = None;
+    for (frame, dst) in output
+        .chunks_exact_mut((out_width * out_channels) as usize)
+        .enumerate()
+    {
+        let (base, part) = phase(frame);
         let (left, right) = if radius == 0 {
             let [a, b] = decoded[base];
             let [c, d] = decoded[base + 1];
             (a + (c - a) * part as f32, b + (d - b) * part as f32)
+        } else if let Some(next) = following.take() {
+            next
         } else {
             if part != previous {
                 let kernel = &*table.cast::<[f32; 32769]>();
@@ -184,9 +195,28 @@ pub(super) unsafe fn reverb_pcm_tile(
                 previous = part;
             }
             let (mut l, mut r) = (0.0, 0.0);
-            for (&[a, b], &w) in decoded[base..].iter().zip(weights.iter()) {
-                l += a as f64 * w;
-                r += b as f64 * w;
+            let pair = if pairable && frame + 1 < count as usize {
+                let (other, fraction) = phase(frame + 1);
+                (part == fraction).then_some(other)
+            } else {
+                None
+            };
+            if let Some(other) = pair {
+                // Independent accumulators, unchanged tap and encoding order.
+                let (mut nl, mut nr) = (0.0, 0.0);
+                let windows = decoded[base..].iter().zip(&decoded[other..]);
+                for ((&[a, b], &[x, y]), &w) in windows.zip(weights.iter()) {
+                    l += a as f64 * w;
+                    r += b as f64 * w;
+                    nl += x as f64 * w;
+                    nr += y as f64 * w;
+                }
+                following = Some(((nl / sum) as f32, (nr / sum) as f32));
+            } else {
+                for (&[a, b], &w) in decoded[base..].iter().zip(weights.iter()) {
+                    l += a as f64 * w;
+                    r += b as f64 * w;
+                }
             }
             ((l / sum) as f32, (r / sum) as f32)
         };

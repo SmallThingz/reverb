@@ -4,6 +4,7 @@ import smallthingz.ui.components.NativeDurationWheelView
 import smallthingz.ui.components.blob.AudioReactiveBlobView
 import smallthingz.ui.input.phase.nativeViewMatrixToWindow
 
+import java.util.IdentityHashMap
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
@@ -128,7 +129,10 @@ internal class NativeSourceFocusPolicy(
             }
         }
         collect(root)
-        val candidates = all.filter(::canFocus)
+        // Snapshot eligibility before any request can synchronously alter the hierarchy.
+        // Membership is by View identity; traversal still uses source placement order.
+        val candidates = IdentityHashMap<View, Boolean>()
+        for (child in all) if (canFocus(child)) candidates[child] = true
         if (oneDimensional) {
             val order = if (direction == View.FOCUS_FORWARD) all else all.asReversed()
             val activeIndex = active?.let(order::indexOf) ?: -1
@@ -171,7 +175,7 @@ internal class NativeSourceFocusPolicy(
         }
     }
 
-    private fun accessibleChildren(group: ViewGroup, candidates: List<View>): List<View> {
+    private fun accessibleChildren(group: ViewGroup, candidates: IdentityHashMap<View, Boolean>): List<View> {
         val result = ArrayList<View>()
         fun visit(parent: ViewGroup) {
             for (index in 0 until parent.childCount) {
@@ -186,8 +190,9 @@ internal class NativeSourceFocusPolicy(
 
     private fun requestBest(candidates: List<View>, origin: FocusRect,
         direction: FocusDirection, androidDirection: Int): Boolean {
-        val candidate = nativeBestDirectionalFocusCandidate(candidates.filter(::eligibleForSearch), origin, direction, ::bounds)
-            ?: return false
+        val candidate = nativeBestDirectionalFocusCandidate(candidates, origin, direction) {
+            if (eligibleForSearch(it)) bounds(it) else null
+        } ?: return false
         return requestTarget(candidate, androidDirection)
     }
 

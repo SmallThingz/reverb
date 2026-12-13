@@ -342,6 +342,9 @@ class ReliabilityInstrumentation : Instrumentation() {
             } else if (requestedTest == "capture_ingest_costs") {
                 executed++
                 verifyCaptureIngestCosts(targetContext, report)
+            } else if (requestedTest == "recording_name_matrix") {
+                executed++
+                verifyRecordingNameMatrix(report)
             } else if (requestedTest == "pcm_refill_costs") {
                 executed++
                 verifyPcmRefillCosts(targetContext, report)

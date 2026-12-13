@@ -3,6 +3,8 @@ package app.smallthingz.reverb
 internal object CapturePolicy {
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun recordingNameAccepted(name: String, mode: Int): Boolean
+    external fun generatedRecordingName(base: String, suffix: String, extension: String, reserve: Boolean): String?
     external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
     external fun bufferBytes(minimum: Int): Int
     external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
@@ -106,6 +108,7 @@ internal object CapturePolicy {
     external fun retentionValue(size: Boolean, seconds: Long, bytes: Long, frame: Int): Long
     external fun retentionCommit(effect: java.util.function.IntPredicate): Boolean
     external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
+    external fun sampleControls(): ByteArray
     external fun sampleDeadline(press: Long, admitted: Boolean, held: Boolean): Long
     external fun sampleRemaining(deadline: Long, now: Long): Long
     external fun samplePrefix(press: Long, clocked: Boolean, start: Long, end: Long, rate: Int, frames: Int): Int

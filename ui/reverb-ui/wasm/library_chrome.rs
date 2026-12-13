@@ -61,6 +61,11 @@ pub extern "C" fn tile_editor(seconds: i32, maximum: i32, facts: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn touch_axis(start: f32, end: f32, extent: f32, minimum: f32, outside: i32) -> i64 {
+    reverb_ui::layout::touch_axis(start, end, extent, minimum, outside != 0)
+}
+
+#[no_mangle]
 pub extern "C" fn layout(
     slot: i32, width: i32, height: i32, density: f32,
     left: i32, top: i32, right: i32, bottom: i32,
@@ -84,6 +89,11 @@ pub extern "C" fn main_layers(facts: i32) -> i64 {
 #[no_mangle]
 pub extern "C" fn seek(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64 {
     reverb_ui::seek::project(op, duration, start, end, value, aux)
+}
+
+#[no_mangle]
+pub extern "C" fn player_source(facts: i32) -> i32 {
+    reverb_ui::seek::source(facts)
 }
 
 #[no_mangle]

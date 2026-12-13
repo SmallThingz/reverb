@@ -55,18 +55,20 @@ import java.util.concurrent.TimeUnit
 import java.util.UUID
 
 private val TAG = "RecordingFiles"
+private const val NAME_DIRECT = 1
+private const val NAME_SUPPORTED = 2
+private const val NAME_DIRECT_RECORDING = 3
+private const val NAME_DISCOVERABLE = 4
 private const val ILLEGAL_FILENAME_CHARS = "\\/*?\"<>|"
 
 internal fun hasIllegalRecordingNameCharacters(name: String): Boolean =
     name.any { it in ILLEGAL_FILENAME_CHARS }
 
-private val SUPPORTED_RECORDING_EXTENSIONS = ExportFormat.entries.map { it.extension }
 internal const val FILE_COPY_BUFFER_BYTES = 128 * 1024
 private const val VERIFIED_FILE_IDENTITY_QUERY = "reverb_identity"
 private const val STAGING_OUTPUT_PREFIX = "reverb-partial-"
 private const val STAGING_SESSION_SEPARATOR = "__"
 private const val MAX_RECORDING_COMPONENT_UTF8_BYTES = 255
-private const val MAX_COLLISION_SUFFIX_UTF8_BYTES = 13 // " (2147483647)"
 private const val STAGING_NAME_DIGEST_PREFIX = "~"
 private val OUTPUT_STAGING_SESSION_ID = UUID.randomUUID().toString()
 
@@ -3838,41 +3840,11 @@ private fun queryContentDisplayName(context: Context, uri: Uri): String? = runCa
 
 internal fun isStagingOutputName(name: String): Boolean = name.startsWith(STAGING_OUTPUT_PREFIX)
 
-internal fun isSupportedRecordingName(name: String): Boolean {
-    if (isStagingOutputName(name)) return false
-    val start = name.lastIndexOf('.') + 1
-    if (start == 0) return "" in SUPPORTED_RECORDING_EXTENSIONS
-    for (index in start until name.length) {
-        if (name[index] > '\u007f') {
-            // Retain the exact Unicode lowercase behavior, including multi-character mappings.
-            return name.substringAfterLast('.', "").lowercase() in SUPPORTED_RECORDING_EXTENSIONS
-        }
-    }
-    val length = name.length - start
-    for (index in SUPPORTED_RECORDING_EXTENSIONS.indices) {
-        val extension = SUPPORTED_RECORDING_EXTENSIONS[index]
-        if (extension.length != length) continue
-        var matches = true
-        for (offset in extension.indices) {
-            val char = name[start + offset]
-            val lower = if (char in 'A'..'Z') char + ('a' - 'A') else char
-            if (lower != extension[offset]) {
-                matches = false
-                break
-            }
-        }
-        if (matches) return true
-    }
-    return false
-}
+internal fun isSupportedRecordingName(name: String): Boolean = CapturePolicy.recordingNameAccepted(name, NAME_SUPPORTED)
 
-internal fun isDirectChildBasename(name: String): Boolean =
-    name.isNotBlank() && name != "." && name != ".." &&
-        name.none { it == '/' || it == '\\' || it == '\u0000' } &&
-        name.toByteArray(Charsets.UTF_8).toString(Charsets.UTF_8) == name
+internal fun isDirectChildBasename(name: String): Boolean = CapturePolicy.recordingNameAccepted(name, NAME_DIRECT)
 
-internal fun isDirectChildRecordingName(name: String): Boolean =
-    isDirectChildBasename(name) && isSupportedRecordingName(name)
+internal fun isDirectChildRecordingName(name: String): Boolean = CapturePolicy.recordingNameAccepted(name, NAME_DIRECT_RECORDING)
 
 private fun isReservedFileRecordingArtifactName(name: String): Boolean =
     name.startsWith(STAGING_OUTPUT_PREFIX, ignoreCase = true) ||
@@ -3881,7 +3853,7 @@ private fun isReservedFileRecordingArtifactName(name: String): Boolean =
 // A user-visible final name may start with a dot. Only app artifact namespaces are
 // excluded here; the scanner still requires current suppression, structure and identity proof.
 internal fun isDiscoverableFileRecordingName(name: String): Boolean =
-    isDirectChildRecordingName(name) && !isReservedFileRecordingArtifactName(name)
+    CapturePolicy.recordingNameAccepted(name, NAME_DISCOVERABLE)
 
 internal fun normalizeFileRecordingDisplayName(name: String): String {
     val sanitized = sanitizeBaseName(name)
@@ -5166,29 +5138,8 @@ internal fun generatedRecordingDisplayName(
     suffix: String,
     extension: String,
     reserveCollisionSuffix: Boolean = false,
-): String {
-    val ending = suffix + extension
-    val reserved = if (reserveCollisionSuffix) MAX_COLLISION_SUFFIX_UTF8_BYTES else 0
-    val baseBudget = MAX_RECORDING_COMPONENT_UTF8_BYTES - reserved - ending.toByteArray(Charsets.UTF_8).size
-    if (baseBudget <= 0) throw IOException("Generated recording suffix exceeds the filename component budget")
-    var end = 0
-    var bytes = 0
-    while (end < baseName.length) {
-        val codePoint = baseName.codePointAt(end)
-        val width = when {
-            codePoint <= 0x7f -> 1
-            codePoint <= 0x7ff -> 2
-            codePoint <= 0xffff -> 3
-            else -> 4
-        }
-        if (bytes + width > baseBudget) break
-        bytes += width
-        end += Character.charCount(codePoint)
-    }
-    // Only automatically generated names enter this helper. Explicit rename/save names
-    // retain their exact spelling until a collision requires an alternate name.
-    return baseName.substring(0, end) + ending
-}
+): String = CapturePolicy.generatedRecordingName(baseName, suffix, extension, reserveCollisionSuffix)
+    ?: throw IOException("Generated recording suffix exceeds the filename component budget")
 
 private fun sanitizeBaseName(name: String): String {
     val sanitized = buildString {

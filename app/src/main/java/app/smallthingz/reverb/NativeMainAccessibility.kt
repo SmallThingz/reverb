@@ -104,20 +104,6 @@ internal class NativeMainAccessibility(
             view.isScreenReaderFocusable || !view.contentDescription.isNullOrEmpty()
     }
 
-    private fun children(view: View, layers: List<View>): List<View> {
-        if (view === root) return layers
-        if (view is NativeMergedRowAccessibilityHost)
-            return view.mergedRowAccessibility.sourceOrderedChildren()
-        val result = ArrayList<View>()
-        fun collect(child: View) {
-            if (child.visibility != View.VISIBLE) return
-            if (semantic(child, layers)) result += child
-            else if (child is ViewGroup) for (index in 0 until child.childCount) collect(child.getChildAt(index))
-        }
-        if (view is ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
-        return result
-    }
-
     private fun bounds(view: View, minimumTouch: Float): ComposeRect {
         val base = if (view is ParagraphView) view.originalAccessibilityBoundsInView()
             else (view as? NativeMergedRowAccessibilityHost)?.accessibilityBoundsInView
@@ -193,8 +179,17 @@ internal class NativeMainAccessibility(
         val rootBounds = rootGeometry.visibleBoundsInRoot.roundToIntRect()
         val uncovered = Region(rootBounds.left, rootBounds.top, rootBounds.right, rootBounds.bottom)
 
-        fun visit(view: View, remaining: Region, retainOffscreen: Boolean) {
-            if (inactiveLayer(view) || !view.isAttachedToWindow || view.visibility != View.VISIBLE || remaining.isEmpty) return
+        // Local to one traversal, so reentrant platform queries never share scratch state.
+        val available = Region()
+        val adjusted = Rect()
+        fun visit(view: View, remaining: Region, retainOffscreen: Boolean, flatten: Boolean) {
+            if (remaining.isEmpty || view.visibility != View.VISIBLE) return
+            if (flatten && !semantic(view, layers)) {
+                if (view is ViewGroup) for (index in view.childCount - 1 downTo 0)
+                    visit(view.getChildAt(index), remaining, retainOffscreen, true)
+                return
+            }
+            if (inactiveLayer(view) || !view.isAttachedToWindow) return
             val minimum = minimumTouch(view)
             val local = bounds(view, minimum)
             val mapped = if (minimum > 0f) touchGeometry(view, local, minimum)
@@ -202,14 +197,16 @@ internal class NativeMainAccessibility(
             if (mapped == null) return
             // effectiveBoundsInRoot(useMinimumTouchTarget=true) uses touchBoundsInRoot for BOTH
             // clipped and unclipped calls. Never substitute a fully unclipped click rectangle.
-            val full = if (minimum > 0f) mapped else unclipped.capture(view, Offset.Zero, local) ?: return
+            // Only a partially merged row or its off-screen child needs the second
+            // walk through Android transforms. These two uses are mutually exclusive.
+            fun fullBounds() = if (minimum > 0f) mapped.visibleBoundsInRoot
+                else unclipped.capture(view, Offset.Zero, local)?.visibleBoundsInRoot
             val touch = if (retainOffscreen && mapped.visibleBoundsInRoot.isEmpty)
-                full.visibleBoundsInRoot else mapped.visibleBoundsInRoot
+                fullBounds() ?: return else mapped.visibleBoundsInRoot
             val rounded = touch.roundToIntRect()
-            val rawBounds = Rect(rounded.left, rounded.top, rounded.right, rounded.bottom)
-            val available = Region(rawBounds)
+            available.set(rounded.left, rounded.top, rounded.right, rounded.bottom)
             if (!available.op(remaining, Region.Op.INTERSECT)) return
-            val adjusted = available.bounds
+            available.getBounds(adjusted)
             val adjustedGeometry = PlainTextAccessibilityGeometry(mapped.paragraphPositionInRoot,
                 ComposeRect(adjusted.left.toFloat(), adjusted.top.toFloat(), adjusted.right.toFloat(),
                     adjusted.bottom.toFloat()), mapped.rootToScreen)
@@ -217,34 +214,49 @@ internal class NativeMainAccessibility(
             result[view] = NativeSourceAccessibilityNode(true, ownHidden,
                 !ownHidden && !mapped.visibleBoundsInRoot.isEmpty,
                 nativeMergedRoleBoundsInScreen(adjustedGeometry, true))
-            val descendants = children(view, layers)
-            val partialMerge = ((view is NativeMergedRowAccessibilityHost && view.mergesAccessibilityDescendants) ||
-                (view is NativeClickPhaseHost && view !is NativeMergedRowAccessibilityHost)) &&
+            val merged = view as? NativeMergedRowAccessibilityHost
+            val partial = !retainOffscreen && (merged?.mergesAccessibilityDescendants ?: (view is NativeClickPhaseHost)) &&
                 partiallyOutsideScrollParent(view)
-            if (!retainOffscreen && partialMerge) {
-                val fullBounds = full.visibleBoundsInRoot.roundToIntRect()
-                val childSpace = Region(fullBounds.left, fullBounds.top, fullBounds.right, fullBounds.bottom)
-                for (index in descendants.indices.reversed()) visit(descendants[index], childSpace, true)
-            } else {
-                for (index in descendants.indices.reversed()) visit(descendants[index], remaining, retainOffscreen)
+            val childSpace = if (partial) {
+                val full = fullBounds()?.roundToIntRect() ?: return
+                Region(full.left, full.top, full.right, full.bottom)
+            } else remaining
+            val ordered = when {
+                view === root -> layers
+                merged != null -> merged.mergedRowAccessibility.sourceOrderedChildren()
+                else -> null
             }
-            if (!ownHidden && important(view)) remaining.op(rawBounds, Region.Op.DIFFERENCE)
+            if (ordered != null) {
+                for (index in ordered.indices.reversed()) visit(ordered[index], childSpace, retainOffscreen || partial, false)
+            } else if (view is ViewGroup) {
+                for (index in view.childCount - 1 downTo 0)
+                    visit(view.getChildAt(index), childSpace, retainOffscreen || partial, true)
+            }
+            if (!ownHidden && important(view))
+                remaining.op(rounded.left, rounded.top, rounded.right, rounded.bottom, Region.Op.DIFFERENCE)
         }
-        for (layer in layers.asReversed()) visit(layer, uncovered, false)
+        for (index in layers.indices.reversed()) visit(layers[index], uncovered, false, false)
         return result
     }
 }
 
 /** Exact pinned calculateMinimumTouchTargetOffset + rectInParent intersection, in layer coordinates. */
 internal fun nativeMinimumTouchClip(bounds: ComposeRect, layer: ComposeRect, minimum: Float): ComposeRect {
-    val child = bounds.translate(Offset(-layer.left, -layer.top))
-    val outside = child.right < 0f || child.left > layer.width || child.bottom < 0f || child.top > layer.height
-    val underWidth = (minimum - child.width) / 2f
-    val underHeight = (minimum - child.height) / 2f
-    val left = if (outside) 0f else if (underWidth > 0f) child.left - underWidth else child.left.coerceAtLeast(-minimum / 2f)
-    val top = if (outside) 0f else if (underHeight > 0f) child.top - underHeight else child.top.coerceAtLeast(-minimum / 2f)
-    val right = minOf(layer.width + minimum, maxOf(layer.width, left + minimum))
-    val bottom = minOf(layer.height + minimum, maxOf(layer.height, top + minimum))
-    val clipped = child.intersect(ComposeRect(left, top, right, bottom))
-    return if (clipped.isEmpty) ComposeRect.Zero else clipped.translate(Offset(layer.left, layer.top))
+    // No clipping or origin translation on an ordinary fully contained child.
+    if (layer.left == 0f && layer.top == 0f && bounds.left.toRawBits() >= 0 && bounds.top.toRawBits() >= 0 &&
+        bounds.right <= layer.right && bounds.bottom <= layer.bottom && minimum > 0f && minimum.isFinite() &&
+        !bounds.isEmpty && bounds.isFinite) return bounds
+    val left = bounds.left - layer.left
+    val top = bounds.top - layer.top
+    val right = bounds.right - layer.left
+    val bottom = bounds.bottom - layer.top
+    val outside = right < 0f || left > layer.width || bottom < 0f || top > layer.height
+    val x = LibraryRouter.touchAxis(left, right, layer.width, minimum, outside)
+    val y = LibraryRouter.touchAxis(top, bottom, layer.height, minimum, outside)
+    val l = Float.fromBits((x shr 32).toInt())
+    val t = Float.fromBits((y shr 32).toInt())
+    val r = Float.fromBits(x.toInt())
+    val b = Float.fromBits(y.toInt())
+    return if (l >= r || t >= b) ComposeRect.Zero
+        else ComposeRect(l + layer.left, t + layer.top, r + layer.left, b + layer.top)
 }

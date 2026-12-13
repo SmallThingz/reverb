@@ -111,6 +111,7 @@ mod quick_tiles;
 mod capture_writer_jni;
 mod save_manifest;
 mod pcm_reference;
+mod recording_name;
 mod incident_marker;
 mod incident_history;
 mod cleanup_replay;

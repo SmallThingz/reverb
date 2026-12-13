@@ -114,9 +114,48 @@ impl Frame {
     }
 }
 
+/// Minimum-aware semantic clipping, in the current layer's coordinates.
+/// `outside` is shared across axes: an offscreen child may not use the
+/// half-target overhang. Preserve JVM min/max for signed zero and NaN.
+/// Adapted from AndroidX UI 1.11.2 NodeCoordinator, Apache-2.0.
+pub fn touch_axis(start: f32, end: f32, extent: f32, minimum: f32, outside: bool) -> i64 {
+    fn max(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() || (a == 0. && b == 0.) {
+            a + b
+        } else {
+            a.max(b)
+        }
+    }
+    let min = |a: f32, b: f32| -max(-a, -b);
+    let under = (minimum - (end - start)) * 0.5;
+    let limit = -minimum * 0.5;
+    let lower = if outside {
+        0.
+    } else if under > 0. {
+        start - under
+    } else if start < limit {
+        limit
+    } else {
+        start
+    };
+    let upper = min(extent + minimum, max(extent, lower + minimum));
+    packed(
+        max(start, lower).to_bits() as i32,
+        min(end, upper).to_bits() as i32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn touch_clip_preserves_half_target_only_for_overlapping_controls() {
+        let edges = |start: f32, end: f32| packed(start.to_bits() as i32, end.to_bits() as i32);
+        assert_eq!(touch_axis(-25., 25., 100., 48., false), edges(-24., 25.));
+        assert_eq!(touch_axis(-25., 25., 100., 48., true), edges(0., 25.));
+        assert_eq!(touch_axis(-1., 47., 46., 48., false), edges(-1., 47.));
+    }
+
     const PHONE: Frame = Frame {
         width: 1081,
         height: 2321,

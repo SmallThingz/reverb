@@ -9,6 +9,36 @@ pub(crate) fn layout(format: i32) -> Option<(u16, u16, usize)> {
     }
 }
 
+struct Geometry {
+    width: u16,
+    tag: u16,
+    size: usize,
+    align: u16,
+    byte_rate: u32,
+}
+
+fn geometry(rate: i32, channels: i32, format: i32) -> Result<Geometry, i64> {
+    if rate <= 0 { return Err(-1); }
+    if !(1..=2).contains(&channels) { return Err(-2); }
+    let (width, tag, size) = layout(format).ok_or(-3)?;
+    let align = channels as u16 * width;
+    let byte_rate = (rate as u32).checked_mul(align.into()).ok_or(-4)?;
+    Ok(Geometry { width, tag, size, align, byte_rate })
+}
+
+pub(crate) fn payload_limit(file: i64, width: u16, header: usize) -> i64 {
+    file - header as i64 - i64::from(width == 1)
+}
+
+// Preflight before descriptor acquisition, then one immutable budget for
+// every payload write. Allow an odd PCM8 payload's final RIFF padding byte.
+pub(crate) fn capacity(rate: i32, channels: i32, format: i32) -> i64 {
+    match geometry(rate, channels, format) {
+        Ok(g) => payload_limit(i64::from(u32::MAX) + 8, g.width, g.size) / i64::from(g.align),
+        Err(error) => error,
+    }
+}
+
 pub(crate) fn reverb_wav_header(
     rate: i32,
     channels: i32,
@@ -16,12 +46,7 @@ pub(crate) fn reverb_wav_header(
     bytes: i64,
     out: &mut [u8; 58],
 ) -> i32 {
-    let Some((width, tag, size)) = layout(format) else { return 0; };
-    if rate <= 0 || !(1..=2).contains(&channels) {
-        return 0;
-    }
-    let align = channels as u16 * width;
-    let Some(byte_rate) = (rate as u32).checked_mul(align.into()) else {
+    let Ok(Geometry { width, tag, size, align, byte_rate }) = geometry(rate, channels, format) else {
         return 0;
     };
     let Ok(data) = u32::try_from(bytes) else {
@@ -57,25 +82,22 @@ pub(crate) fn reverb_wav_header(
 pub(crate) fn interrupted_prefix(
     rate: i32, channels: i32, format: i32, observed: i64, header: Option<&[u8]>,
 ) -> i64 {
-    let mut expected = [0; 58];
-    let size = reverb_wav_header(rate, channels, format, 0, &mut expected);
-    if size == 0 { return -2; }
-    let frame = i64::from(u16::from_le_bytes([expected[32], expected[33]]));
-    let body = observed.wrapping_sub(i64::from(size));
+    let Ok(g) = geometry(rate, channels, format) else { return -2; };
+    let frame = i64::from(g.align);
+    let n = g.size;
+    let body = observed.wrapping_sub(n as i64);
     if body <= 0 || body % frame != 0 { return 0; }
     if body > i64::from(u32::MAX) { return -1; }
-    let Some(header) = header else { return i64::from(size) };
-    let n = size as usize;
+    let Some(header) = header else { return n as i64 };
     if header.len() != n { return -1; }
     let declared = i64::from(u32::from_le_bytes([
         header[n - 4], header[n - 3], header[n - 2], header[n - 1],
     ]));
     // Open writers still have a zero data length. Closed writers carry a
     // final length excluding the RIFF pad; that pad participates in SHA-256.
-    if declared != 0 {
-        if declared % frame != 0 || body != declared + (declared & 1) { return -1; }
-        if reverb_wav_header(rate, channels, format, declared, &mut expected) == 0 { return -2; }
-    }
+    if declared != 0 && (declared % frame != 0 || body != declared + (declared & 1)) { return -1; }
+    let mut expected = [0; 58];
+    if reverb_wav_header(rate, channels, format, declared, &mut expected) == 0 { return -2; }
     if header != &expected[..n] { return -1; }
     if declared == 0 { body } else { declared }
 }

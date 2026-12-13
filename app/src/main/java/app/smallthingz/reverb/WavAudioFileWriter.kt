@@ -10,9 +10,10 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
 
-private object WavHeader {
+internal object WavHeader {
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun capacity(rate: Int, channels: Int, format: Int): Long
     external fun prefix(rate: Int, channels: Int, format: Int, observed: Long, header: ByteArray?): Long
     external fun encode(rate: Int, channels: Int, format: Int, bytes: Long): ByteArray?
 }
@@ -41,6 +42,7 @@ internal interface WavSeekableOutput : Closeable {
 
 private class ParcelWavSeekableOutput(
     private val stream: ParcelFileDescriptor.AutoCloseOutputStream,
+    val frameLimit: Long,
 ) : WavSeekableOutput {
     private val channel: FileChannel = stream.channel
 
@@ -67,15 +69,16 @@ internal inline fun <T> openAfterWavConfigurationValidation(
     sampleRate: Int,
     channelCount: Int,
     sampleFormat: PcmSampleFormat,
-    open: () -> T,
+    open: (Long) -> T,
 ): T {
-    require(sampleRate > 0) { "Invalid WAV sample rate: $sampleRate" }
-    require(channelCount in 1..2) { "Invalid WAV channel count: $channelCount" }
-    val blockAlign = channelCount.toLong() * sampleFormat.bytesPerSample.toLong()
-    require(blockAlign in 1..0xFFFFL) { "Invalid WAV block alignment: $blockAlign" }
-    val byteRate = sampleRate.toLong() * blockAlign
-    require(byteRate in 1..0xFFFF_FFFFL) { "Invalid WAV byte rate: $byteRate" }
-    return open()
+    val limit = WavHeader.capacity(sampleRate, channelCount, sampleFormat.storageCode.toInt())
+    when (limit) {
+        -1L -> throw IllegalArgumentException("Invalid WAV sample rate: $sampleRate")
+        -2L -> throw IllegalArgumentException("Invalid WAV channel count: $channelCount")
+        -3L -> throw IllegalArgumentException("Invalid WAV block alignment: ${channelCount.toLong() * sampleFormat.bytesPerSample}")
+        -4L -> throw IllegalArgumentException("Invalid WAV byte rate: ${sampleRate.toLong() * channelCount * sampleFormat.bytesPerSample}")
+    }
+    return open(limit)
 }
 
 internal fun openWavSeekableOutput(
@@ -88,13 +91,13 @@ internal fun openWavSeekableOutput(
     sampleRate = sampleRate,
     channelCount = channelCount,
     sampleFormat = sampleFormat,
-) {
+) { frameLimit ->
     val stream = openChildOrCloseOwner(
         openWritableParcelFileDescriptor(context, target),
     ) { descriptor ->
         ParcelFileDescriptor.AutoCloseOutputStream(descriptor)
     }
-    ParcelWavSeekableOutput(stream)
+    ParcelWavSeekableOutput(stream, frameLimit)
 }
 
 internal class WavAudioFileWriter internal constructor(
@@ -103,7 +106,7 @@ internal class WavAudioFileWriter internal constructor(
     private val channelCount: Int,
     private val sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
     private val output: WavSeekableOutput,
-    private val maximumFrameCount: Long = Long.MAX_VALUE,
+    maximumFrameCount: Long = Long.MAX_VALUE,
 ) : RecordingAudioWriter {
     constructor(
         context: Context,
@@ -117,6 +120,7 @@ internal class WavAudioFileWriter internal constructor(
     )
     private val frameBytes = channelCount * sampleFormat.bytesPerSample
     private val headerSize: Int
+    private val maxPayloadBytes: Long
     private val payloadDigest = MessageDigest.getInstance("SHA-256")
     private var finalizedPayloadDigest: ByteArray? = null
     private var payloadWriteFailure: Throwable? = null
@@ -136,6 +140,10 @@ internal class WavAudioFileWriter internal constructor(
     init {
         try {
             require(maximumFrameCount >= 0L)
+            val frames = (output as? ParcelWavSeekableOutput)?.frameLimit
+                ?: WavHeader.capacity(sampleRate, channelCount, sampleFormat.storageCode.toInt())
+            require(frames >= 0L) { "Required value was null." }
+            maxPayloadBytes = minOf(maximumFrameCount, frames) * frameBytes
             headerSize = writeHeader(dataSize = 0)
         } catch (error: Throwable) {
             throw requireNotNull(
@@ -162,7 +170,7 @@ internal class WavAudioFileWriter internal constructor(
             "WAV writes must contain complete frames: count=$count frameBytes=$frameBytes"
         }
         val nextDataSize = totalSampleBytesWritten + count.toLong()
-        if (nextDataSize / frameBytes > maximumFrameCount || paddedDataSize(nextDataSize) > maxPayloadBytes) {
+        if (nextDataSize > maxPayloadBytes) {
             throw IOException("WAV file exceeds RIFF size limit")
         }
         val buf = ByteBuffer.wrap(bytes, offset, count)
@@ -228,9 +236,6 @@ internal class WavAudioFileWriter internal constructor(
             if (output.write(buffer) <= 0) throw IOException(failure)
         }
     }
-
-    private val maxPayloadBytes: Long
-        get() = 0xFFFF_FFFFL - (headerSize.toLong() - 8L)
 
     private fun paddedDataSize(dataSize: Long): Long = dataSize + (dataSize and 1L)
 

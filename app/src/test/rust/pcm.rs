@@ -240,3 +240,58 @@ fn waveform_shape_matches_float_curve_and_saturates_non_finite_endpoints() {
     assert_eq!(pcm::shape(f32::INFINITY), 1.0);
     assert!(pcm::shape(f32::NAN).is_nan());
 }
+
+#[test]
+fn downsampled_pairs_match_single_frames_at_both_edges_and_odd_tail() {
+    let table: Vec<f32> = (0..=32768)
+        .map(|n| {
+            let x = std::f64::consts::PI * n as f64 / 1024.0;
+            if n == 0 { 1.0 } else { (x.sin() / x) as f32 }
+        })
+        .collect();
+    let mut data = [0u8; 1024 * 8];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i * 79 + i / 7) as u8;
+    }
+    for (step, before, offset) in [
+        (2, 0, f64::NAN),               // Export, integer phase.
+        (4, 0, 0.25),                   // Trimmed source grid.
+        (2, -1, 0.5),                   // WAV.
+        (4, -24000, 0.25),              // Decoded FLAC.
+        (2, -24000, 1.0 - 1.0e-13),     // Rounding can change the fraction.
+        (2, -1, 2.5),                   // Last sample clamps to the source edge.
+    ] {
+        let radius = (32.0 * step as f64 / 0.9).ceil() as i32;
+        let total = 1024 / step;
+        for (width, channels) in [(1, 1), (2, 2), (4, 2)] {
+            let stride = width * channels;
+            let render = |start: i32, count: i32| {
+                let center = |frame: i32| {
+                    let x = if offset.is_nan() { 0.0 } else { offset } + (frame * step) as f64;
+                    (x.floor() as i32).min(1023)
+                };
+                let low = (center(start) - radius).max(0);
+                let end = (center(start + count - 1) + radius + 1).min(1024);
+                let mut scratch = vec![0u64; (4 * radius + 516) as usize];
+                let mut output = vec![0; count as usize * 8];
+                let n = unsafe {
+                    data.as_ptr().add((low * stride) as usize).copy_to_nonoverlapping(
+                        scratch.as_mut_ptr().cast(), ((end - low) * stride) as usize,
+                    );
+                    pcm::reverb_pcm_tile(
+                        scratch.as_mut_ptr().cast(), 0, end - low, table.as_ptr(),
+                        output.as_mut_ptr(), width, channels, 4, 2, low.into(), start.into(),
+                        1024, total.into(), before, (step * (-before).max(1)) as f64, offset,
+                        radius, count,
+                    )
+                };
+                assert_eq!(n, count * 8);
+                output
+            };
+            for (start, count) in [(0, 7), (103, 18), (total - 19, 19)] {
+                let one: Vec<u8> = (start..start + count).flat_map(|i| render(i, 1)).collect();
+                assert_eq!(render(start, count), one, "{step}/{before}/{offset} {width}/{channels} at {start}");
+            }
+        }
+    }
+}

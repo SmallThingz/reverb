@@ -82,7 +82,7 @@ pub extern "system" fn export_size(_: Env, _: Object, flac: u8, format: i32) -> 
     let file = if flac != 0 { i64::MAX } else { i64::from(u32::MAX) + 8 };
     if format == 0 { return file; }
     let Some((width, _, header)) = crate::wav::layout(format) else { return 0 };
-    file - header as i64 - i64::from(width == 1)
+    crate::wav::payload_limit(file, width, header)
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exportFrames"]
@@ -446,7 +446,7 @@ mod tiles {
         retire as u8 | ((refresh as u8) << 1) | ((live as u8) << 2) | ((acknowledge as u8) << 3)
     }
 
-    const SIZE: usize = 361;
+    const SIZE: usize = 393;
     const fn table() -> [u8; SIZE] {
         let mut out = [0; SIZE];
         let mut i = 0;
@@ -499,6 +499,33 @@ mod tiles {
             i += 1;
         }
         out[356] = 49; // 49 source retries, then a single full refresh.
+
+        i = 0;
+        while i < 16 {
+            // A stale service teardown returns the current snapshot. A failed
+            // dispatch carrying an older generation cannot revoke a live owner.
+            let stop = i & 1 != 0;
+            let owner = i & 2 != 0;
+            let live = i & 4 != 0;
+            let superseded = i & 8 != 0;
+            out[361 + i] = match () {
+                _ if stop && !owner => 0, // keep current
+                _ if live && superseded => 1, // reject failed dispatch
+                _ if stop => 2, // retire owner, persist live counters
+                _ => 3, // fail closed, no duration authority
+            };
+
+            // Only a listener can take/release its own ticket. A stop refresh
+            // may use newer counters but never owns a listener's ticket.
+            let ticket = i & 1 != 0;
+            let terminal = i & 2 != 0;
+            let current = i & 8 != 0;
+            let start = !live && !ticket && !terminal;
+            let release = ticket && !terminal;
+            let apply = !live && current;
+            out[377 + i] = start as u8 | ((release as u8) << 1) | ((apply as u8) << 2);
+            i += 1;
+        }
         out
     }
 

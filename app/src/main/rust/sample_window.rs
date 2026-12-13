@@ -7,6 +7,57 @@ const SEC: i64 = 1000 * MS;
 const TIMED: i64 = 4;
 const HOLD: i64 = 60;
 
+// One transport word under the UI/audio admission lock. Only release writes
+// the timestamp, before publishing this word. A clocked read supersedes
+// unclocked backlog even if the entire read predates pointer down; only actual
+// admitted audio extends the deadline. Ownership of recorder cleanup is sticky.
+const fn controls() -> [u8; 200] {
+    const HELD: u8 = 1;
+    const RELEASED: u8 = 2;
+    const TIMING: u8 = 12; // unseen / unclocked / clocked / admitted
+    const DEFER: u8 = 16;
+    const APPLY: u8 = 32;
+    const SHORT: u8 = 64;
+    const DEADLINE: u8 = 128;
+    let mut table = [0; 200];
+    let mut i = 0;
+    while i < 192 {
+        let word = (i % 32) as u8;
+        let mode = word & 3;
+        let timing = word & TIMING;
+        table[i] = match i / 32 {
+            0 if mode == HELD => (word & !3) | RELEASED | APPLY | if timing != TIMING { SHORT } else { 0 },
+            1 if mode == HELD => (word & !3) | APPLY | DEADLINE,
+            2 if timing == 0 => word | 4 | APPLY,
+            3 if timing < 8 => (word & !TIMING) | 8 | APPLY,
+            4 => word | TIMING | APPLY | DEADLINE,
+            5 if timing != TIMING => word | DEFER | APPLY,
+            _ => word,
+        };
+        i += 1;
+    }
+    // StateFlow update rights: 1 active UI/PCM, 2 timer, 4 actual failure
+    // or analyzer publication, 8 cleanup success. Re-evaluated on CAS retries.
+    i = 0;
+    while i < 8 {
+        let complete = i & 1 != 0;
+        let cleanup = i & 2 != 0;
+        let blocked = i & 4 != 0; // cancelled or already failed
+        if !blocked {
+            table[192 + i] = 4 | ((!complete as u8) << 1)
+                | ((!complete && !cleanup) as u8) | ((cleanup as u8) << 3);
+        }
+        i += 1;
+    }
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_sampleControls"]
+pub unsafe extern "system" fn sample_controls(env: Env, _: Object) -> Object {
+    static CONTROLS: [u8; 200] = controls();
+    super::copy_policy(env, &CONTROLS)
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_sampleDeadline"]
 pub extern "system" fn deadline(_: Env, _: Object, press: i64, admitted: u8, held: u8) -> i64 {
     press.wrapping_add(

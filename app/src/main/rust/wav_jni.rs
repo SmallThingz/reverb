@@ -4,6 +4,13 @@ use crate::jni::{Env, Object, Value};
 use crate::wav::{interrupted_prefix, reverb_wav_header, scan};
 
 #[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_capacity(
+    _env: Env, _this: Object, rate: i32, channels: i32, format: i32,
+) -> i64 {
+    crate::wav::capacity(rate, channels, format)
+}
+
+#[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
     env: Env, _this: Object, rate: i32, channels: i32, format: i32, bytes: i64,
 ) -> Object {

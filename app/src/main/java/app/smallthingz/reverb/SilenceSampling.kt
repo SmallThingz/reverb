@@ -1,7 +1,6 @@
 package app.smallthingz.reverb
 
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,33 +26,48 @@ internal data class SilenceSampleState(
 
 /** UI signals control changes; only the audio owner touches the analyzer and PCM. */
 internal class SilenceSampleRequest(held: Boolean = false, private val startedAtNanos: Long = System.nanoTime()) {
-    private sealed interface Control {
-        data object Timed : Control
-        data object Held : Control
-        data class Released(val atNanos: Long) : Control
-    }
-
     val cancelled = AtomicBoolean(false)
     private val controlLock = Any()
-    private var audioAdmitted = false
-    private var unclockedPcmObserved = false
-    private var clockedPcmObserved = false
-    private val control = AtomicReference<Control>(if (held) Control.Held else Control.Timed)
+    // Writers hold controlLock. Only the winning release writes releasedAt,
+    // before the volatile state change; the audio owner may read it lock-free.
+    @Volatile private var control = if (held) HELD else TIMED
+    private var releasedAt = 0L
+    private val mode get() = control and 3
     private val mutableDeadline = MutableStateFlow(CapturePolicy.sampleDeadline(startedAtNanos, false, held))
     val deadlineNanos: StateFlow<Long> = mutableDeadline.asStateFlow()
     @Volatile private var controlWakeup: (() -> Unit)? = null
     private val mutableState = MutableStateFlow(SilenceSampleState(held = held))
     val state: StateFlow<SilenceSampleState> = mutableState.asStateFlow()
     private var analyzer: SilenceGateStream? = null
-    private var sourceFormat: Triple<Int, Int, PcmSampleFormat>? = null
+    private var sourceFormat: PcmSampleFormat? = null
+    private var sourceRate = 0
     private var heldAudio = held
-    private var recorderCleanupRequired = false // Audio owner only; active capture borrows its recorder.
     // Audio owner only. Rust plans disjoint drain, analyze and copy spans; PCM stays in
     // Android-owned arrays and no new packet buffers are allocated during a hold.
     private val window = LongArray(15)
     private var frameWidth = 1
     private var tail = ByteArray(0)
     private val peaks = FloatArray(SILENCE_GRAPH_BINS) { -120f }
+
+    private fun SilenceSampleState.permits(right: Int): Boolean {
+        val key = (if (complete) 1 else 0) or (if (awaitingRecorderCleanup) 2 else 0) or
+            (if (cancelled || error != null || this@SilenceSampleRequest.cancelled.get()) 4 else 0)
+        return policy[192 + key].toInt() and right != 0
+    }
+
+    /** The caller holds controlLock; notify the handler only after leaving it. */
+    private fun applyControl(event: Int, atNanos: Long = 0L): Boolean {
+        val previous = control
+        val plan = policy[event * 32 + previous].toInt()
+        if (plan and APPLY == 0) return false
+        if (event == LIFT) releasedAt = atNanos
+        val next = plan and 31
+        if (next != previous) control = next
+        if (plan and SHORT != 0) publishTooShort()
+        if (plan and DEADLINE != 0)
+            mutableDeadline.value = CapturePolicy.sampleDeadline(startedAtNanos, next and TIMING == TIMING, mode == HELD)
+        return true
+    }
 
     fun cancel() {
         cancelled.set(true)
@@ -63,7 +77,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
 
     fun fail(message: String, cause: Throwable? = null) {
         mutableState.update {
-            if (it.cancelled || cancelled.get() || it.error != null) it
+            if (!it.permits(PUBLISH)) it
             else it.copy(complete = false, error = message, errorCause = cause, awaitingRecorderCleanup = false)
         }
     }
@@ -71,34 +85,23 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     /** Late binding notifications cannot revoke completed PCM; recorder cleanup still uses fail. */
     fun failIfRunning(message: String) {
         mutableState.update {
-            if (it.complete || it.awaitingRecorderCleanup || it.cancelled || cancelled.get() || it.error != null) it
+            if (!it.permits(ACTIVE)) it
             else it.copy(error = message)
         }
     }
 
     /** PCM/control admission ends before an owned temporary recorder finishes cleanup. */
-    fun running(): Boolean {
-        val sample = mutableState.value
-        return !cancelled.get() && !sample.cancelled && !sample.complete &&
-            !sample.awaitingRecorderCleanup && sample.error == null
-    }
+    fun running(): Boolean = mutableState.value.permits(ACTIVE)
 
     /** The timeout still owns a request whose PCM is finished but cleanup is pending. */
-    fun awaitingResult(): Boolean {
-        val sample = mutableState.value
-        return !cancelled.get() && !sample.cancelled && !sample.complete && sample.error == null
-    }
+    fun awaitingResult(): Boolean = mutableState.value.permits(TIMER)
 
-    /** Audio-thread only, before this request's first PCM is admitted. */
-    fun deferCompletionUntilRecorderCleanup() {
-        check(!audioAdmitted)
-        recorderCleanupRequired = true
-    }
+    fun deferCompletionUntilRecorderCleanup() = synchronized(controlLock) { check(applyControl(OWN_RECORDER)) }
 
     /** Publish success only after the owning Service has successfully stopped and released input. */
     fun completeRecorderCleanup() {
         mutableState.update {
-            if (!it.awaitingRecorderCleanup || it.cancelled || cancelled.get() || it.error != null) it
+            if (!it.permits(CLEANUP)) it
             else it.copy(complete = true, awaitingRecorderCleanup = false)
         }
     }
@@ -108,7 +111,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
 
     /** Observed PCM without capture-clock proof is different from no PCM or a short hold. */
     fun captureTimingUnavailable(): Boolean = synchronized(controlLock) {
-        unclockedPcmObserved && !clockedPcmObserved && !audioAdmitted
+        control and TIMING == UNCLOCKED
     }
 
     fun timeoutFailureMessage(fallback: String): String = mutableState.value.error ?:
@@ -121,7 +124,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         if (remaining > 0L) return@synchronized remaining
         val message = timeoutFailureMessage(fallback)
         mutableState.update {
-            if (it.complete || it.cancelled || it.error != null || cancelled.get()) it
+            if (!it.permits(TIMER)) it
             else it.copy(error = message, awaitingRecorderCleanup = false)
         }
         0L
@@ -129,40 +132,24 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
 
     /** Capture the boundary here, before any delayed audio-handler callback. */
     fun finishHold(atNanos: Long = System.nanoTime()) {
-        val changed = synchronized(controlLock) {
-            if (!running() || !control.compareAndSet(Control.Held, Control.Released(atNanos))) false
-            else {
-                // No analyzer exists before the first accepted PCM. A stalled bind must not
-                // retain a released hold until the audio handler eventually becomes available.
-                if (!audioAdmitted) publishTooShort()
-                true
-            }
-        }
-        if (changed) controlWakeup?.invoke()
+        if (synchronized(controlLock) { running() && applyControl(LIFT, atNanos) }) controlWakeup?.invoke()
     }
 
     /** Reuse pointer-down audio for an ordinary tap without restarting capture. */
     fun useTimedSample() {
-        val changed = synchronized(controlLock) {
-            if (!running() || !control.compareAndSet(Control.Held, Control.Timed)) false
-            else {
-                mutableDeadline.value = CapturePolicy.sampleDeadline(startedAtNanos, audioAdmitted, false)
-                true
-            }
-        }
-        if (changed) controlWakeup?.invoke()
+        if (synchronized(controlLock) { running() && applyControl(TAP) }) controlWakeup?.invoke()
     }
 
     internal fun setControlWakeup(wakeup: () -> Unit) {
         controlWakeup = wakeup
-        if (control.get() !is Control.Held) wakeup()
+        if (mode != HELD) wakeup()
     }
 
     /** Audio-thread only, including the idle loop which owns that handler until terminal. */
     internal fun processPendingControl() {
         if (!running()) return
         applyTimedConversion()
-        if (control.get() is Control.Released) finishHeldAudio()
+        if (mode == RELEASED) finishHeldAudio()
     }
 
     /** Only capture-clock-proven audio may enter the calibration window. Ordinary recording is unaffected. */
@@ -179,7 +166,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         val usableTiming = beforePress >= 0
         if (count > 0) synchronized(controlLock) {
             if (!running()) return
-            if (usableTiming) clockedPcmObserved = true else unclockedPcmObserved = true
+            applyControl(if (usableTiming) CLOCKED_READ else UNCLOCKED_READ)
         }
         if (!usableTiming) {
             processPendingControl()
@@ -200,31 +187,19 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         require(rate > 0 && channels > 0)
         val frameBytes = Math.multiplyExact(channels, format.bytesPerSample)
         require(offset >= 0 && count >= 0 && offset <= bytes.size - count && count % frameBytes == 0)
-        val configuration = sourceFormat
-        if (configuration != null &&
-            (configuration.first != rate || configuration.second != channels || configuration.third != format)
-        ) {
+        if (sourceFormat != null && (sourceRate != rate || frameWidth != frameBytes || sourceFormat != format)) {
             fail("Audio input changed. Sample the room again.")
             return
         }
         applyTimedConversion()
         if (!running()) return
 
-        val released = control.get() as? Control.Released
+        val released = mode == RELEASED
         val plan = CapturePolicy.sampleWindow(window, PCM, rate, frameBytes, count, heldAudio,
-            released != null, released?.atNanos ?: 0L, readEndedAtNanos)
+            released, if (released) releasedAt else 0L, readEndedAtNanos)
         check(plan >= 0)
         if (plan and ADMIT != 0) {
-            val admitted = synchronized(controlLock) {
-                if (!running()) false else {
-                    audioAdmitted = true
-                    // Only actual usable PCM earns the longer sampling window. A stalled
-                    // microphone bind/start must fail promptly even while the button is held.
-                    mutableDeadline.value = CapturePolicy.sampleDeadline(startedAtNanos, true, control.get() is Control.Held)
-                    true
-                }
-            }
-            if (!admitted) return
+            if (!synchronized(controlLock) { running() && applyControl(ADMIT_AUDIO) }) return
             initialize(rate, channels, format)
         }
 
@@ -236,7 +211,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         if (window[COPY_WRAP] != 0L) bytes.copyInto(tail, 0, split, split + window[COPY_WRAP].toInt())
 
         when {
-            control.get() is Control.Released -> finishHeldAudio()
+            mode == RELEASED -> finishHeldAudio()
             plan and TIMEOUT != 0 -> fail("Sampling timed out. Try again.")
             plan and FINISH != 0 -> finishAnalyzing()
             plan and SHOW != 0 -> publish()
@@ -244,7 +219,8 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     }
 
     private fun initialize(rate: Int, channels: Int, format: PcmSampleFormat) {
-        sourceFormat = Triple(rate, channels, format)
+        sourceFormat = format
+        sourceRate = rate
         frameWidth = channels * format.bytesPerSample
         if (heldAudio) tail = ByteArray(window[TAIL_BYTES].toInt())
         analyzer = SilenceGateStream(rate, channels, format, SilenceGateConfig(), object : SilenceGateOutput {
@@ -257,7 +233,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     }
 
     private fun applyTimedConversion() {
-        if (!heldAudio || control.get() !is Control.Timed) return
+        if (!heldAudio || mode != TIMED) return
         heldAudio = false
         val plan = controlPlan(TO_TAP)
         if (plan and LATE_TAP != 0) {
@@ -271,7 +247,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     }
 
     private fun controlPlan(event: Int): Int =
-        CapturePolicy.sampleWindow(window, event, sourceFormat?.first ?: 0, frameWidth, 0,
+        CapturePolicy.sampleWindow(window, event, sourceRate, frameWidth, 0,
             heldAudio, false, 0, 0).also { check(it >= 0) }
 
     private fun drainTail() {
@@ -293,7 +269,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private fun publishTooShort() {
         val timingUnavailable = captureTimingUnavailable()
         mutableState.update {
-            if (it.cancelled || it.complete || it.error != null || cancelled.get()) it
+            if (!it.permits(TIMER)) it
             else if (timingUnavailable) it.copy(complete = false, error = SILENCE_SAMPLE_TIMING_UNAVAILABLE_MESSAGE)
             else it.copy(complete = false, error = "Hold a little longer, then release.", tooShort = true)
         }
@@ -305,16 +281,39 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     }
 
     private fun publish(complete: Boolean = false) {
-        val rate = sourceFormat?.first ?: 0
+        val rate = sourceRate
         val elapsed = window[ELAPSED]
         val progress = if (complete) 1f else Float.fromBits(window[PROGRESS].toInt())
-        val awaitingCleanup = complete && recorderCleanupRequired
+        val awaitingCleanup = complete && control and DEFER != 0
         val observation = SilenceSampleState(progress, rate, peaks.toList(), complete && !awaitingCleanup,
             held = heldAudio, elapsedMillis = elapsed, awaitingRecorderCleanup = awaitingCleanup)
-        mutableState.update { if (it.cancelled || it.error != null || cancelled.get()) it else observation }
+        mutableState.update { if (it.permits(PUBLISH)) observation else it }
     }
 
     private companion object {
+        private val policy = CapturePolicy.sampleControls()
+        const val TIMED = 0
+        const val HELD = 1
+        const val RELEASED = 2
+        const val TIMING = 12
+        const val UNCLOCKED = 4
+        const val DEFER = 16
+        const val APPLY = 32
+        const val SHORT = 64
+        const val DEADLINE = 128
+
+        const val LIFT = 0
+        const val TAP = 1
+        const val UNCLOCKED_READ = 2
+        const val CLOCKED_READ = 3
+        const val ADMIT_AUDIO = 4
+        const val OWN_RECORDER = 5
+
+        const val ACTIVE = 1
+        const val TIMER = 2
+        const val PUBLISH = 4
+        const val CLEANUP = 8
+
         // The native planner owns words 0..2. Android applies the following output spans.
         const val TAIL_BYTES = 3
         const val ANALYZE_FROM = 4

@@ -182,6 +182,22 @@ class WavAudioFileWriterTest {
         }
     }
 
+    @Test fun descriptorAdmissionUsesTheWriterAndExporterFrameLimit() {
+        for (format in PcmSampleFormat.entries) for (channels in 1..2) {
+            val limit = openAfterWavConfigurationValidation(48000, channels, format) { frames: Long -> frames }
+            val frame = channels * format.bytesPerSample
+            assertEquals(exportFrameLimit(ExportFormat.WAV, ExportCodec.PCM_16, 48000, channels, format), limit)
+            buildWavHeaderBytes(48000, channels, format, limit * frame)
+            assertThrows(IllegalArgumentException::class.java) {
+                buildWavHeaderBytes(48000, channels, format, (limit + 1) * frame)
+            }
+        }
+        val failure = assertThrows(IllegalArgumentException::class.java) {
+            openAfterWavConfigurationValidation(Int.MAX_VALUE, 2, PcmSampleFormat.PCM_FLOAT) { _: Long -> error("Descriptor opened") }
+        }
+        assertEquals("Invalid WAV byte rate: ${Int.MAX_VALUE.toLong() * 8}", failure.message)
+    }
+
     @Test
     fun invalidConfiguration_doesNotAcquireWritableOutput() {
         var opened = false
@@ -191,7 +207,7 @@ class WavAudioFileWriterTest {
                 sampleRate = 0,
                 channelCount = 1,
                 sampleFormat = PcmSampleFormat.PCM_16,
-            ) {
+            ) { _: Long ->
                 opened = true
                 Any()
             }
@@ -203,7 +219,7 @@ class WavAudioFileWriterTest {
                 sampleRate = 48_000,
                 channelCount = 3,
                 sampleFormat = PcmSampleFormat.PCM_16,
-            ) {
+            ) { _: Long ->
                 opened = true
                 Any()
             }

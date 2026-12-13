@@ -51,6 +51,7 @@ internal object LibraryRouter {
     external fun curveControls(previous: Int, hz: Int, next: Int, db: Int): Long
     external fun curveDrag(x: Float, y: Float, dx: Float, dy: Float, slop: Float,
         left: Float, top: Float, width: Float, height: Float): Long
+    external fun touchAxis(start: Float, end: Float, extent: Float, minimum: Float, outside: Boolean): Long
     external fun layout(slot: Int, width: Int, height: Int, density: Float, left: Int, top: Int, right: Int,
         bottom: Int, reserved: Int, childWidth: Int, childHeight: Int): Long
 }

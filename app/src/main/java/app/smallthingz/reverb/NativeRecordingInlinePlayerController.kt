@@ -90,6 +90,7 @@ internal class NativeRecordingInlinePlayerController(
     private val rowScope = CoroutineScope(parentScope.coroutineContext + Job(parentScope.coroutineContext[Job]))
     private val main = Handler(Looper.getMainLooper())
     private val positionObservation = Any()
+    private var observingPosition = false
     private var input = initial
     private val recordingId = initial.recording.id
     private var closed = false
@@ -107,8 +108,6 @@ internal class NativeRecordingInlinePlayerController(
 
     init {
         session.start()
-        // Source collectAsState on currentStateFlow is collected for the whole row lifetime.
-        rowScope.launch { lifecycleOwner.lifecycle.currentStateFlow.collect { invalidate() } }
         invalidate()
     }
 
@@ -141,7 +140,7 @@ internal class NativeRecordingInlinePlayerController(
         val revisionChanged = !sameNativeInlinePlayerRevision(session.recording, next.recording)
         if (revisionChanged) session.close() else session.checkPendingWaveformBinding(next)
         input = next
-        if (!next.screenActive) RecordingPlayback.observePosition(positionObservation, false)
+        if (!next.screenActive) observePosition(false)
         // A queued trim terminal may run before the coalesced presentation is delivered.
         activeTrimReceiver.get()?.setUiVisible(input.screenActive && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         if (revisionChanged) {
@@ -179,13 +178,17 @@ internal class NativeRecordingInlinePlayerController(
         if (!closed) session.preemptPreview()
     }
 
+    private fun observePosition(visible: Boolean) {
+        if (observingPosition == visible) return
+        observingPosition = visible
+        RecordingPlayback.observePosition(positionObservation, visible)
+    }
+
     private fun deliver() {
         val current = session
-        RecordingPlayback.observePosition(positionObservation,
-            input.screenActive && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         activeTrimReceiver.get()?.setUiVisible(input.screenActive && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         current.reconcileEffects()
-        if (!closed && session === current) publish(current.presentation())
+        if (!closed && session === current) publish(current.presentation(updateObservation = true))
     }
 
     override fun close() {
@@ -194,7 +197,7 @@ internal class NativeRecordingInlinePlayerController(
         session.revokePendingWaveformRead()
         val receiver = activeTrimReceiver.getAndSet(null)
         deliveryPosted = false
-        var failure = closePreservingPrimaryFailure(null) { RecordingPlayback.observePosition(positionObservation, false) }
+        var failure = closePreservingPrimaryFailure(null) { observePosition(false) }
         failure = closePreservingPrimaryFailure(failure) { receiver?.detachUi() }
         failure = closePreservingPrimaryFailure(failure) { input.callbacks.onBusyChange(false) }
         failure = closePreservingPrimaryFailure(failure, session::close)
@@ -263,9 +266,16 @@ internal class NativeRecordingInlinePlayerController(
                         startOrdinaryPlaybackIfNeeded()
                     }
                 }
-                Lifecycle.Event.ON_PAUSE -> { activeTrimReceiver.get()?.setUiVisible(false); pauseForLifecycle() }
+                Lifecycle.Event.ON_PAUSE -> {
+                    observePosition(false)
+                    activeTrimReceiver.get()?.setUiVisible(false)
+                    pauseForLifecycle()
+                }
                 else -> Unit
             }
+            // This observer follows every revision, including replacement while resumed.
+            // Coalesce its render with the playback collector, not another lifecycle coroutine.
+            if (!disposed) invalidate()
         }
         fun reportPlaybackCleanupFailure(error: Throwable) {
             Log.e("ReverbInlinePlayer", "Saved recording playback cleanup failed", error)
@@ -639,18 +649,34 @@ internal class NativeRecordingInlinePlayerController(
             if (trimMode) leaveTrimMode() else adoptOrdinaryState()
         }
 
+        private var sourcePlan = -1
+
+        // The recording identity never crosses JNI. Positions and clock anchors may change
+        // every tick, but the projection only depends on the discrete transport state.
+        private fun projectSource(playback: RecordingPlaybackState?, resumed: Boolean): Int {
+            val facts = (if (playback != null) 1 else 0) or (if (playback?.prepared == true) 2 else 0) or
+                (if (playback?.playing == true) 4 else 0) or (if (playback?.wantsPlayback == true) 8 else 0) or
+                (if (trimMode) 16 else 0) or (if (isScrubbing || playbackBookkeeping.fineSeekShuttleActive) 32 else 0) or
+                (if (input.screenActive) 64 else 0) or (if (resumed) 128 else 0)
+            if (sourcePlan ushr 8 != facts) sourcePlan = (facts shl 8) or LibraryRouter.route(0x504c0002, facts)
+            return sourcePlan
+        }
+
         private fun adoptOrdinaryState() {
             if (trimMode || disposed) return
             val playback = RecordingPlayback.state.value
-            val matching = playback.matches(recording)
-            prepared = !matching || playback.prepared
-            isPlaying = matching && recordingPlaybackPhase(playback.playing, playback.wantsPlayback).offersPause
-            if (matching && !isScrubbing && !playbackBookkeeping.fineSeekShuttleActive) {
+            val previous = sourcePlan
+            val plan = projectSource(playback.takeIf { it.matches(recording) },
+                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            prepared = plan and 1 != 0
+            isPlaying = plan and 2 != 0
+            if (plan and 8 != 0) {
                 currentPosition = playback.positionMillis
                 duration = playback.durationMillis.coerceAtLeast(1)
             }
+            // A new match or preparing -> playing can retain every numeric position.
+            if (previous != plan) invalidate()
         }
-
 
         fun start() {
             playbackBookkeeping.released = false
@@ -720,9 +746,19 @@ internal class NativeRecordingInlinePlayerController(
             deferredRead?.compareAndSet(WaveformReadAdmission.PENDING, WaveformReadAdmission.REVOKED)
         }
 
-        private fun mayReadWaveform(): Boolean = !closed && !disposed && input.waveformReadAllowed &&
-            (!deferredWaveform || (input.screenActive && ownsPlaybackRow() &&
-                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)))
+        private fun mayReadWaveform(): Boolean {
+            if (closed || disposed || !input.waveformReadAllowed) return false
+            var facts = 256
+            if (deferredWaveform) {
+                facts = facts or 512
+                if (input.screenActive) {
+                    facts = facts or 64
+                    if (ownsPlaybackRow()) facts = facts or 1024
+                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) facts = facts or 2048
+                }
+            }
+            return LibraryRouter.route(0x504c0002, facts) and 32 != 0
+        }
 
         fun startWaveformIfAllowed() {
             if (waveformStarted || !mayReadWaveform()) return
@@ -1037,15 +1073,16 @@ internal class NativeRecordingInlinePlayerController(
                 .also { lastFineSeek = it }
         }
 
-        fun presentation(): NativeInlinePlayerPresentation {
+        fun presentation(updateObservation: Boolean = false): NativeInlinePlayerPresentation {
             val playback = if (trimMode) null else RecordingPlayback.state.value.takeIf { it.matches(recording) }
-            val preparing = playback != null &&
-                recordingPlaybackPhase(playback.playing, playback.wantsPlayback) == RecordingPlaybackPhase.PREPARING
+            val resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            val source = projectSource(playback, resumed)
+            if (updateObservation) observePosition(source and 16 != 0)
             val facts = inlinePlayerFacts(prepared, trimMode, trimSaving, playbackBookkeeping.released,
-                input.screenActive, lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) or
+                input.screenActive, resumed) or
                 (if (isScrubbing) 64 else 0) or (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
                 (if (backActive) 256 else 0) or (if (trimPlaybackStarting) 512 else 0) or
-                (if (isPlaying) 1024 else 0) or (if (preparing) 2048 else 0) or
+                (if (isPlaying) 1024 else 0) or (if (source and 4 != 0) 2048 else 0) or
                 (if (!trimMode && RecordingPlayback.canScrub(recording)) 4096 else 0)
             // Keep continuous progress and the live clock out of the discrete cache.
             if (facts != lastPlayerFacts) {

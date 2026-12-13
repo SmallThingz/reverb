@@ -60,6 +60,10 @@ bits 0–1 and 2–3, Continue highlight and Back enabled in bits 4 and 5, and
 the interactive page + 1 in bits 6–7 (0 means no page). No permission events,
 Android callbacks, microphone or device access are exposed.
 
+`touch_axis(start, end, extent, minimum, outside)` clips one accessibility
+axis against its parent in layer coordinates. Pass 1 for outside if either
+axis lies wholly beyond the parent. Result: f32 start/end, high word first.
+
 `onboarding_page(facts)` uses bits 0–1 for the page and 2–11 for reset,
 controls enabled, interactive, compression available, compression selected,
 silence editor enabled, appearance changed, compression changed, silence
@@ -150,6 +154,11 @@ Back preview, trim starting, playing, ordinary preparing, ordinary scrub
 available. Bits 0–2 of the result enable trim controls, active display and
 preparing indicator. Bits 3–4 select no clock, trim clock or ordinary clock.
 Bits 5–7 set seek readiness, fine-seek enablement and the playing indicator.
+
+`player_source(facts)` accepts synthetic matched, prepared, playing, requested,
+trim, dragging, visible, resumed, waveform authorized, deferred, owned and
+started flags (bits 0–11). Bits 0–5 select ready, offer pause, preparing,
+adopt position, observe position and admit waveform. No file or timer APIs.
 
 `player_controls(facts)` uses the same low bits, with visibility including
 live row ownership, plus bits 13 and 14 for trim request and pending start.

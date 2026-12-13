@@ -72,6 +72,19 @@ internal class NativeLibraryPlayerLease(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
     }
 
+    private val currentOwner = library::isCurrentPlaybackOwner
+    private var commitBack: () -> Unit = {}
+
+    private fun callbacks(recording: RecordingEntity) = NativeInlinePlayerCallbacks(
+        onTrimRequestConsumed = { library.trimRequestConsumed(recordingId) },
+        onTrimSaved = { library.refresh(showSpinner = false) },
+        onTrimStateUncertain = { library.refresh(showSpinner = false) },
+        onWaveformCached = library::waveformCached,
+        onCollapse = library::collapse,
+        // Source callback captures this bound revision; accepted work never redirects its target.
+        onPlaybackFailed = { library.playbackFailed(recording, it) },
+        onBusyChange = { library.localBusy(recordingId, it, trimBusyLease) })
+
     override fun bind(recording: RecordingEntity, owner: InlinePlaybackRowOwner?, expanded: Boolean,
                       screenActive: Boolean, trimRequested: Boolean) =
         bind(recording, owner, expanded, screenActive, trimRequested, waveformReadAllowed = true)
@@ -80,18 +93,15 @@ internal class NativeLibraryPlayerLease(
                       screenActive: Boolean, trimRequested: Boolean, waveformReadAllowed: Boolean) {
         if (closed) return
         require(recording.id == recordingId)
-        val callbacks = NativeInlinePlayerCallbacks(
-            onTrimRequestConsumed = { library.trimRequestConsumed(recordingId) },
-            onTrimSaved = { library.refresh(showSpinner = false) },
-            onTrimStateUncertain = { library.refresh(showSpinner = false) },
-            onWaveformCached = library::waveformCached,
-            onCollapse = library::collapse,
-            // Source callback captures this bound revision; accepted work never redirects its target.
-            onPlaybackFailed = { library.playbackFailed(recording, it) },
-            onBusyChange = { library.localBusy(recordingId, it, trimBusyLease) })
-        val next = NativeInlinePlayerInput(recording, trimRequested,
-            screenActive && expanded && attached, owner,
-            library::isCurrentPlaybackOwner, callbacks, waveformReadAllowed)
+        // Even a stable binding must reach the controller: ownership and lifecycle
+        // can change without a new input object. Keep callbacks tied to the exact row.
+        val previous = input
+        val active = screenActive && expanded && attached
+        val next = if (previous != null && previous.recording === recording &&
+            previous.trimRequested == trimRequested && previous.screenActive == active &&
+            previous.playbackOwner === owner && previous.waveformReadAllowed == waveformReadAllowed) previous
+        else NativeInlinePlayerInput(recording, trimRequested, active, owner, currentOwner,
+            if (previous?.recording === recording) previous.callbacks else callbacks(recording), waveformReadAllowed)
         input = next
         motion.setPresentationActive(next.screenActive)
         val previousController = controller
@@ -104,11 +114,12 @@ internal class NativeLibraryPlayerLease(
         if (!backKeyInitialized || backOwner !== owner) {
             backKeyInitialized = true
             backOwner = owner
+            commitBack = { finishBack(owner) }
             back?.close()
             back = NativeLibraryPredictiveBack(backDispatcher, lifecycleOwner, scope, frames, ::backFrame)
                 .apply { animateCancellation = true }
         }
-        back?.bind(next.screenActive && owner != null) { finishBack(owner) }
+        back?.bind(next.screenActive && owner != null, commitBack)
         val currentController = controller
         if (previousController == null && currentController != null) {
             currentController.publishInitialPresentation()
@@ -161,6 +172,7 @@ internal class NativeLibraryPlayerLease(
         val previousController = controller
         back = null
         backOwner = null
+        commitBack = {}
         controller = null
         presentation = null
         input = null

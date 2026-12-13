@@ -216,6 +216,47 @@ const PLAYING: i32 = 1024;
 const PREPARING: i32 = 2048;
 const CAN_SCRUB: i32 = 4096;
 
+/// Match the service's recording before adopting its clock. A retained
+/// nonmatching expansion must never keep that service's 250ms timer running.
+/// Waveform permission is independent of playback: deferred restoration
+/// requires catalog proof and a started, visible owner. Explicit expansion
+/// can still read the verified file before the window resumes.
+pub fn source(facts: i32) -> i32 {
+    let matching = facts & (1 | 16) == 1;
+    let ready = !matching || facts & 2 != 0;
+    let pause = matching && facts & (4 | 8) != 0;
+    let preparing = matching && facts & (4 | 8) == 8;
+    let adopt = matching && facts & 32 == 0;
+    let observe = matching && facts & (64 | 128) == 64 | 128;
+    let deferred = facts & 512 != 0;
+    let owns_started_row = facts & (64 | 1024 | 2048) == 64 | 1024 | 2048;
+    let waveform = facts & 256 != 0 && (!deferred || owns_started_row);
+    i32::from(ready)
+        | (i32::from(pause) << 1)
+        | (i32::from(preparing) << 2)
+        | (i32::from(adopt) << 3)
+        | (i32::from(observe) << 4)
+        | (i32::from(waveform) << 5)
+}
+
+#[test]
+fn source_observes_only_the_current_foreground_transport() {
+    let visible = 64 | 128;
+    let playing = 1 | 2 | 4;
+    assert_eq!(source(visible), 1);
+    assert_eq!(source(playing | visible), 1 | 2 | 8 | 16);
+    assert_eq!(source(playing | visible | 32), 1 | 2 | 16);
+    assert_eq!(source(playing | visible | 16), 1);
+    assert_eq!(source(playing | 64), 1 | 2 | 8);
+    assert_eq!(source(1 | 8 | visible), 2 | 4 | 8 | 16);
+    let deferred = 256 | 512 | 64 | 1024 | 2048;
+    assert_eq!(source(256), 1 | 32);
+    assert_eq!(source(deferred), 1 | 32);
+    for gate in [256, 64, 1024, 2048] {
+        assert_eq!(source(deferred & !gate), 1);
+    }
+}
+
 /// Admission at input edges, not paint time. VISIBLE includes the current
 /// row check. An ordinary service can accept a command before preparing;
 /// trim and shuttle preview require an active local playback owner.

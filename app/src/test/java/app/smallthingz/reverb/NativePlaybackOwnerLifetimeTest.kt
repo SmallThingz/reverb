@@ -19,6 +19,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -141,6 +142,50 @@ class NativePlaybackOwnerLifetimeTest {
             settle(dispatcher)
             awaitPreviewShutdown(firstPreview)
             replacementPreview?.let(::awaitPreviewShutdown)
+        }
+    }
+
+    @Test fun onlyAnAttachedMatchingRowNeedsTheServiceClockAndPauseRetiresItImmediately() {
+        val app = RuntimeEnvironment.getApplication()
+        val lifecycle = TestLifecycle()
+        val dispatcher = OwnerDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val record = cachedRecording("match")
+        val callbacks = NativeInlinePlayerCallbacks({}, {}, {}, {}, {}, { fail("No media source expected") }, {})
+        val input = NativeInlinePlayerInput(record, false, true, null, { false }, callbacks)
+        val service = Robolectric.buildService(RecordingPlaybackService::class.java).create()
+        val renders = mutableListOf<NativeInlinePlayerPresentation>()
+        val owner = NativeRecordingInlinePlayerController(app, View(app), lifecycle, scope, input, renders::add)
+        fun publish(row: RecordingEntity, playing: Boolean) {
+            RecordingPlayback.publish(service.get(), RecordingPlaybackState(
+                recording = row, durationMillis = 2000, prepared = true, playing = playing, wantsPlayback = true))
+            settle(dispatcher)
+        }
+        try {
+            publish(cachedRecording("other"), true)
+            assertFalse(RecordingPlayback.positionObserved())
+            publish(record, false)
+            assertTrue(RecordingPlayback.positionObserved())
+            assertTrue(renders.last().state.preparing)
+            publish(record, true) // unchanged position; only the phase changed
+            assertFalse(renders.last().state.preparing)
+            lifecycle.lifecycle.currentState = Lifecycle.State.STARTED
+            assertFalse(RecordingPlayback.positionObserved())
+            lifecycle.lifecycle.currentState = Lifecycle.State.RESUMED
+            settle(dispatcher)
+            assertTrue(RecordingPlayback.positionObserved())
+            owner.bind(input.copy(screenActive = false))
+            assertFalse(RecordingPlayback.positionObserved())
+            owner.bind(input)
+            settle(dispatcher)
+            assertTrue(RecordingPlayback.positionObserved())
+            publish(cachedRecording("other"), true)
+            assertFalse(RecordingPlayback.positionObserved())
+        } finally {
+            owner.close()
+            scope.cancel()
+            settle(dispatcher)
+            service.destroy()
         }
     }
 

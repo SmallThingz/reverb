@@ -15,6 +15,8 @@ fun main() {
         println(LibraryRouter.duration(0x51540000, count, 8, flags))
     for (limit in intArrayOf(-1, 0, 59, 60, 120)) for (flags in 0..511)
         println(LibraryRouter.duration(0x51540001, 60, limit, flags or (limit.coerceAtLeast(1) shl 9)))
+    for (start in -99..100) for (outside in booleanArrayOf(false, true))
+        println(LibraryRouter.touchAxis(start.toFloat(), start + 48f, 96f, 48f, outside))
     for (slot in 0..10) for (width in intArrayOf(0, 199, 1081)) for (height in intArrayOf(0, 421, 2321))
         for (density in floatArrayOf(1f, 1.5f, 2.625f, 3.5f)) for (child in intArrayOf(-1, 0, 100, 201))
             println(LibraryRouter.layout(slot, width, height, density, 3, 91, 4, 89, 128, child, 95))
@@ -39,6 +41,7 @@ fun main() {
             for (request in floatArrayOf(-1f, .05f, 4f, duration))
                 println(LibraryRouter.seek(op, duration.toRawBits(), 1f.toRawBits(), 5f.toRawBits(),
                     request.toRawBits(), .05f.toRawBits()))
+    for (facts in 0..4095) println(LibraryRouter.route(0x504c0002, facts))
     for (facts in 0..511) println(LibraryRouter.route(0x504c0001,
         (facts and 63) or ((facts and 64) shl 1) or ((facts and 384) shl 6)))
     for (facts in 0..8191) println(LibraryRouter.route(0x504c0000, facts))
