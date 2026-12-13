@@ -111,3 +111,39 @@ fn native_rate_in_place_playback_handles_both_overlap_directions() {
         assert_eq!(pair, &expected.to_le_bytes());
     }
 }
+
+#[test]
+fn decoded_flac_keeps_rate_denominator_and_extends_last_frame() {
+    let mut scratch = [0u64; 516];
+    let mut out = [0u8; 2048];
+    unsafe {
+        let p = scratch.as_mut_ptr().cast::<u8>();
+        p.add(2)
+            .copy_from_nonoverlapping(16_000i16.to_le_bytes().as_ptr(), 2);
+        // Two decoded mono samples at 32 kHz, previewed at 48 kHz.
+        let n = pcm::reverb_pcm_tile(
+            p.cast(),
+            0,
+            2,
+            core::ptr::null(),
+            out.as_mut_ptr(),
+            2,
+            1,
+            2,
+            1,
+            0,
+            0,
+            2,
+            3,
+            -48_000,
+            32_000.0,
+            0.0,
+            0,
+            3,
+        );
+        assert_eq!(n, 6);
+    }
+    for (pair, code) in out.chunks_exact(2).zip([0i16, 10_667, 16_000]) {
+        assert_eq!(pair, &code.to_le_bytes());
+    }
+}

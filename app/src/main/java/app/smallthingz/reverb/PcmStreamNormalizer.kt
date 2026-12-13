@@ -7,10 +7,10 @@ import kotlin.math.floor
 internal object PcmTile {
     init { System.loadLibrary("reverb_file_move") }
 
-    // Saved WAV previews use the absolute source fraction, not a radius-relative export phase.
-    const val PREVIEW_PHASE = -1
     external fun playback(scratch: ByteBuffer, samples: Int, width: Int): Boolean
 
+    // before >= 0: export halo frames. before < 0: saved-preview denominator (-1 for
+    // WAV; -targetRate for FLAC). Preserve multiplication before division on the wire.
     external fun convert(
         scratch: ByteBuffer, kept: Int, size: Int, table: FloatArray?, output: ByteArray, offset: Int,
         width: Int, channels: Int, outWidth: Int, outChannels: Int, low: Long, first: Long,
@@ -111,7 +111,7 @@ internal object PcmStreamNormalizer {
         val tileFrames = minOf(256 / channels, (512 / step).toInt().coerceAtLeast(1))
         val scratch = segmentScratch.tileFor((radius * 4 + 516) * 8)
         val cursor = VerifiedFrames(readSegments, segmentScratch)
-        val kernel = if (radius == 0) null else PcmRateConverter.kernelTableForShuttle()
+        val kernel = if (radius == 0) null else pcmKernelTable
         val framesPerBatch = maximumOutputBatchBytes / outputFrameBytes
         val output = ByteArray(framesPerBatch * outputFrameBytes)
         val gridStart = outputGrid?.firstSourcePosition ?: Double.NaN

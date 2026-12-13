@@ -77,12 +77,10 @@ internal fun captureBlobTapAction(
     oneShotEnabled: Boolean,
     oneShotFull: Boolean,
     loopingEnabled: Boolean,
-): CaptureBlobTapAction = when {
-    isListening && activeBuffer == requested -> CaptureBlobTapAction.STOP
-    !canActivateCaptureBuffer(requested, oneShotEnabled, oneShotFull, loopingEnabled) -> CaptureBlobTapAction.NONE
-    isListening -> CaptureBlobTapAction.SWITCH
-    else -> CaptureBlobTapAction.START
-}
+): CaptureBlobTapAction = CaptureBlobTapAction.entries[
+    CapturePolicy.tap(requested.storageCode.toInt(), isListening, activeBuffer?.storageCode?.toInt() ?: -1,
+        oneShotEnabled, oneShotFull, loopingEnabled)
+]
 
 internal fun oppositeBufferSlot(bufferSlot: ReverbService.BufferSlot): ReverbService.BufferSlot =
     when (bufferSlot) {

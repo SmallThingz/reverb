@@ -34,3 +34,18 @@ JNIEXPORT jint JNICALL POLICY(order)(JNIEnv *env, jobject self, jintArray rates,
     (*env)->ReleaseIntArrayElements(env, rates, values, 0);
     return used;
 }
+
+extern jint reverb_capture_slot(jint, jint, jboolean, jboolean, jboolean);
+extern jint reverb_capture_tap(jint, jboolean, jint, jboolean, jboolean, jboolean);
+
+JNIEXPORT jint JNICALL POLICY(slot)(JNIEnv *env, jobject self, jint mode, jint preferred,
+        jboolean enabled, jboolean full, jboolean looping) {
+    (void)env; (void)self;
+    return reverb_capture_slot(mode, preferred, enabled, full, looping);
+}
+
+JNIEXPORT jint JNICALL POLICY(tap)(JNIEnv *env, jobject self, jint requested, jboolean listening,
+        jint active, jboolean enabled, jboolean full, jboolean looping) {
+    (void)env; (void)self;
+    return reverb_capture_tap(requested, listening, active, enabled, full, looping);
+}

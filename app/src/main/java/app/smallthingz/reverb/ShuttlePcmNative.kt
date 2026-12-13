@@ -35,7 +35,7 @@ internal object ShuttlePcmNative {
             inUse = true
             try {
                 if (handle == 0L) {
-                    handle = createScratchNative(PcmRateConverter.kernelTableForShuttle(), admissionCheckpoint)
+                    handle = createScratchNative(pcmKernelTable, admissionCheckpoint)
                 }
                 return action(handle)
             } finally {

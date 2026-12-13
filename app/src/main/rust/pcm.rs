@@ -80,11 +80,16 @@ pub unsafe extern "C" fn reverb_pcm_tile(
     let length = count * out_width * out_channels;
     let output = core::slice::from_raw_parts_mut(output, length as usize);
     let stride = (width * channels) as usize;
-    let preview = before == -1;
+    // Nonnegative values count export halo frames. Saved previews carry a negative
+    // phase denominator: WAV divides by one, FLAC divides by the requested rate.
+    let preview = before < 0;
+    let divisor = if preview { -(before as f64) } else { 1.0 };
     let position = |i: i64| {
         // Keep multiplication before division. Precomputing a reciprocal changes the phase.
         before.max(0) as f64
-            + if grid_start.is_nan() {
+            + if preview {
+                grid_start + i as f64 * step / divisor
+            } else if grid_start.is_nan() {
                 i as f64 * source_frames as f64 / target_frames as f64
             } else {
                 grid_start + i as f64 * step
@@ -138,7 +143,7 @@ pub unsafe extern "C" fn reverb_pcm_tile(
         scratch.add(capacity).cast::<f64>(),
         2 * radius as usize + 1,
     );
-    let cutoff = 0.9 / step;
+    let cutoff = 0.9 / (step / divisor);
     let mut previous = f64::NAN;
     let mut sum = 1.0;
     for (frame, dst) in output

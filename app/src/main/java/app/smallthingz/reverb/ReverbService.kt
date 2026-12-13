@@ -1013,19 +1013,17 @@ open class ReverbService : Service() {
             val generation = listeningCommandGeneration.get()
             val listening = isLogicalListeningState(state, durableListeningIntentEnabled)
             // A needed Stop never depends on a store availability probe or microphone permission.
-            val action = if (listening && activeBufferSlot == bufferSlot) {
-                CaptureBlobTapAction.STOP
-            } else {
-                val oneShotFull = commandOneShotFull(bufferSlot) ?: return@synchronized rejected()
-                captureBlobTapAction(
-                    requested = bufferSlot,
-                    isListening = listening,
-                    activeBuffer = activeBufferSlot,
-                    oneShotEnabled = oneShotBufferEnabled,
-                    oneShotFull = oneShotFull,
-                    loopingEnabled = loopingBufferEnabled,
-                )
-            }
+            val active = activeBufferSlot
+            val oneShotFull = if (listening && active == bufferSlot) false
+                else commandOneShotFull(bufferSlot) ?: return@synchronized rejected()
+            val action = captureBlobTapAction(
+                requested = bufferSlot,
+                isListening = listening,
+                activeBuffer = active,
+                oneShotEnabled = oneShotBufferEnabled,
+                oneShotFull = oneShotFull,
+                loopingEnabled = loopingBufferEnabled,
+            )
             // Resolve once under the existing durable authority lock. A failed commit is never
             // retried or reinterpreted as another toggle.
             val result = when (action) {
@@ -1401,16 +1399,9 @@ open class ReverbService : Service() {
     private fun resolveConfiguredCaptureBufferSlot(): BufferSlot {
         val oneShotFull = oneShotBufferEnabled && oneShotAudioChunkStore.isFull()
         val persisted = persistedCaptureBufferSlot()
-        return resolveAvailableCaptureBufferSlot(
-            preferred = persisted ?: defaultStartupBufferSlot(
-                oneShotEnabled = oneShotBufferEnabled,
-                oneShotFull = oneShotFull,
-                loopingEnabled = loopingBufferEnabled,
-            ),
-            oneShotEnabled = oneShotBufferEnabled,
-            oneShotFull = oneShotFull,
-            loopingEnabled = loopingBufferEnabled,
-        ) ?: (persisted ?: BufferSlot.ONE_SHOT)
+        return startupCaptureBufferSlot(
+            persisted, oneShotBufferEnabled, oneShotFull, loopingBufferEnabled,
+        )
     }
 
     private fun ensureActiveCaptureTargetOnAudioThread(): Boolean =
@@ -7046,49 +7037,34 @@ internal fun resolveAvailableCaptureBufferSlot(
     oneShotEnabled: Boolean,
     oneShotFull: Boolean,
     loopingEnabled: Boolean,
-): ReverbService.BufferSlot? = when (preferred) {
-    ReverbService.BufferSlot.ONE_SHOT -> when {
-        oneShotEnabled && !oneShotFull -> ReverbService.BufferSlot.ONE_SHOT
-        loopingEnabled -> ReverbService.BufferSlot.LOOPING
-        else -> null
-    }
-    ReverbService.BufferSlot.LOOPING -> when {
-        loopingEnabled -> ReverbService.BufferSlot.LOOPING
-        oneShotEnabled && !oneShotFull -> ReverbService.BufferSlot.ONE_SHOT
-        else -> null
-    }
-}
+): ReverbService.BufferSlot? = ReverbService.BufferSlot.fromStorageCode(
+    CapturePolicy.slot(CapturePolicy.AVAILABLE, preferred.storageCode.toInt(), oneShotEnabled, oneShotFull, loopingEnabled),
+)
 
 internal fun resolveCaptureBufferSlot(
     requested: ReverbService.BufferSlot,
     oneShotEnabled: Boolean,
     oneShotFull: Boolean,
     loopingEnabled: Boolean,
-): ReverbService.BufferSlot? {
-    return when (requested) {
-        ReverbService.BufferSlot.ONE_SHOT -> when {
-            oneShotEnabled && !oneShotFull -> ReverbService.BufferSlot.ONE_SHOT
-            oneShotEnabled && oneShotFull && loopingEnabled -> ReverbService.BufferSlot.LOOPING
-            else -> null
-        }
-        ReverbService.BufferSlot.LOOPING -> when {
-            loopingEnabled -> ReverbService.BufferSlot.LOOPING
-            else -> null
-        }
-    }
-}
+): ReverbService.BufferSlot? = ReverbService.BufferSlot.fromStorageCode(
+    CapturePolicy.slot(CapturePolicy.MANUAL, requested.storageCode.toInt(), oneShotEnabled, oneShotFull, loopingEnabled),
+)
+
+private fun startupCaptureBufferSlot(
+    persisted: ReverbService.BufferSlot?,
+    oneShotEnabled: Boolean,
+    oneShotFull: Boolean,
+    loopingEnabled: Boolean,
+): ReverbService.BufferSlot = checkNotNull(ReverbService.BufferSlot.fromStorageCode(
+    CapturePolicy.slot(CapturePolicy.STARTUP, (persisted ?: ReverbService.BufferSlot.ONE_SHOT).storageCode.toInt(),
+        oneShotEnabled, oneShotFull, loopingEnabled),
+))
 
 internal fun defaultStartupBufferSlot(
     oneShotEnabled: Boolean,
     oneShotFull: Boolean,
     loopingEnabled: Boolean,
-): ReverbService.BufferSlot {
-    return when {
-        oneShotEnabled && (!oneShotFull || !loopingEnabled) -> ReverbService.BufferSlot.ONE_SHOT
-        loopingEnabled -> ReverbService.BufferSlot.LOOPING
-        else -> ReverbService.BufferSlot.ONE_SHOT
-    }
-}
+): ReverbService.BufferSlot = startupCaptureBufferSlot(null, oneShotEnabled, oneShotFull, loopingEnabled)
 
 internal fun captureInputConfigurationChanged(
     previous: ReverbService.RecorderConfigurationSnapshot?,

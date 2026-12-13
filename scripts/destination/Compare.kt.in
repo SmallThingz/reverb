@@ -1,0 +1,29 @@
+
+fun main() {
+    val slots = ReverbService.BufferSlot.entries
+    val flags = listOf(false, true)
+    var cases = 0
+    for (enabled in flags) for (full in flags) for (loop in flags) {
+        val default = oracleDefault(enabled, full, loop)
+        check(defaultStartupBufferSlot(enabled, full, loop) == default)
+        cases++
+        for (persisted in slots + null) {
+            val configured = oracleAvailable(persisted ?: default, enabled, full, loop)
+                ?: persisted ?: ReverbService.BufferSlot.ONE_SHOT
+            check(startupCaptureBufferSlot(persisted, enabled, full, loop) == configured)
+            cases++
+        }
+        for (slot in slots) {
+            check(resolveAvailableCaptureBufferSlot(slot, enabled, full, loop) == oracleAvailable(slot, enabled, full, loop))
+            check(resolveCaptureBufferSlot(slot, enabled, full, loop) == oracleResolve(slot, enabled, full, loop))
+            check(canActivateCaptureBuffer(slot, enabled, full, loop) == oracleActivate(slot, enabled, full, loop))
+            cases += 3
+            for (active in slots + null) for (listening in flags) {
+                check(captureBlobTapAction(slot, listening, active, enabled, full, loop) ==
+                    oracleTap(slot, listening, active, enabled, full, loop))
+                cases++
+            }
+        }
+    }
+    println("PASS $cases destination and command decisions")
+}

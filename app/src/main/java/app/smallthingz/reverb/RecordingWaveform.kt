@@ -15,7 +15,6 @@ import java.util.Base64
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
-import kotlin.math.roundToInt
 
 
 // Version 2 replaces FLAC envelopes produced by the former single-probe sampler.
@@ -366,20 +365,8 @@ internal fun readWavPcm16Range(
     requireReadAt(channel, bytePosition, sourceBytes, sourceBytes.size)
     var startByte = 0
     var loaded = sourceBytes.size
-    val output = ByteArray(outputFrames * outputFrameBytes)
-
-    val scratch = ByteBuffer.allocateDirect((radius * 4 + 516) * 8)
-    val kernel = if (radius == 0) null else PcmRateConverter.kernelTableForShuttle()
-    val tile = minOf(256 / layout.channelCount, (512 / sourceStep).toInt().coerceAtLeast(1))
-    fun center(index: Int) = floor(sourceStartPosition + index * sourceStep).toInt().coerceIn(0, sourceFrames - 1)
-    var first = 0
-    while (first < outputFrames) {
-        checkPcmConversionNotInterrupted()
-        val count = minOf(tile, outputFrames - first)
-        val low = maxOf(0, center(first) - radius)
-        val high = minOf(sourceFrameCount, center(first + count - 1).toLong() + maxOf(radius, 1) + 1).toInt()
-        val from = low * layout.frameBytes
-        val until = high * layout.frameBytes
+    val output = previewPcm16(layout, sourceFrames, outputFrames, radius,
+        sourceStartPosition, sourceStep, 1) { scratch, from, until ->
         if (until > loaded) {
             val retained = loaded - from
             sourceBytes.copyInto(sourceBytes, 0, from - startByte, loaded - startByte)
@@ -388,18 +375,43 @@ internal fun readWavPcm16Range(
             loaded += n
             startByte = from
         }
-        scratch.clear()
         scratch.put(sourceBytes, from - startByte, until - from)
-        val written = PcmTile.convert(scratch, 0, high - low, kernel, output, first * outputFrameBytes,
-            layout.sampleFormat.bytesPerSample, layout.channelCount, 2, layout.channelCount,
-            low.toLong(), first.toLong(), sourceFrameCount, outputFrames.toLong(), PcmTile.PREVIEW_PHASE,
-            sourceStep, sourceStartPosition, radius, count)
-        if (written != count * outputFrameBytes) throw IOException("Invalid WAV preview tile")
-        first += count
     }
     // Truncation in the original lookahead must still fail even if no tap needed those bytes.
     if (loaded < byteCount) requireReadAt(channel, bytePosition + loaded, sourceBytes, byteCount - loaded)
     checkPcmConversionNotInterrupted()
+    return output
+}
+
+// WAV rounds the rate ratio first. FLAC instead multiplies by the native rate and
+// then divides by the output rate. Both containers share the bounded Rust PCM tile.
+private inline fun previewPcm16(
+    layout: WavPcmLayout, sourceFrames: Int, outputFrames: Int, radius: Int,
+    start: Double, numerator: Double, denominator: Int,
+    read: (ByteBuffer, Int, Int) -> Unit,
+): ByteArray {
+    val outputFrameBytes = layout.channelCount * 2
+    val output = ByteArray(outputFrames * outputFrameBytes)
+    val scratch = ByteBuffer.allocateDirect((radius * 4 + 516) * 8)
+    val kernel = if (radius == 0) null else pcmKernelTable
+    val tile = minOf(256 / layout.channelCount, (512 / (numerator / denominator)).toInt().coerceAtLeast(1))
+    var first = 0
+    while (first < outputFrames) {
+        checkPcmConversionNotInterrupted()
+        val count = minOf(tile, outputFrames - first)
+        val startCenter = floor(start + first * numerator / denominator).toInt().coerceIn(0, sourceFrames - 1)
+        val endCenter = floor(start + (first + count - 1) * numerator / denominator).toInt().coerceIn(0, sourceFrames - 1)
+        val low = maxOf(0, startCenter - radius)
+        val high = minOf(sourceFrames.toLong(), endCenter.toLong() + maxOf(radius, 1) + 1).toInt()
+        scratch.clear()
+        read(scratch, low * layout.frameBytes, high * layout.frameBytes)
+        val written = PcmTile.convert(scratch, 0, high - low, kernel, output, first * outputFrameBytes,
+            layout.sampleFormat.bytesPerSample, layout.channelCount, 2, layout.channelCount,
+            low.toLong(), first.toLong(), sourceFrames.toLong(), outputFrames.toLong(), -denominator,
+            numerator, start, radius, count)
+        if (written != count * outputFrameBytes) throw IOException("Invalid PCM preview tile")
+        first += count
+    }
     return output
 }
 
@@ -714,19 +726,15 @@ internal fun readFlacPcm16Range(
     val count = ceil((end - start) * targetRate).toLong()
     require(count in 1..(16L * 1024 * 1024 / frameBytes)) { "FLAC preview is too large" }
     val input = decoder.range(first, frameCount.toInt())
-    val output = ByteArray(count.toInt() * frameBytes)
-    fun sample(frame: Int, channel: Int): Float {
-        val offset = frame.coerceIn(0, frameCount.toInt() - 1) * frameBytes + channel * 2
-        return (((input[offset].toInt() and 255) or (input[offset + 1].toInt() shl 8)).toShort().toInt()).toFloat()
+    val offset = start * info.sampleRate - first
+    if (info.sampleRate == targetRate && offset == 0.0 && count == frameCount) {
+        checkPcmConversionNotInterrupted()
+        return input
     }
-    val converter = PcmRateConverter(frameCount.toInt(), sourceStep, ::sample)
-    repeat(count.toInt()) { i ->
-        val at = start * info.sampleRate - first + i.toDouble() * info.sampleRate / targetRate
-        repeat(info.channelCount) { channel ->
-            val value = converter.sample(at, channel).roundToInt().coerceIn(-32768, 32767)
-            val offset = i * frameBytes + channel * 2
-            output[offset] = value.toByte(); output[offset + 1] = (value shr 8).toByte()
-        }
+    val output = previewPcm16(info.pcmLayout, frameCount.toInt(), count.toInt(), radius,
+        offset, info.sampleRate.toDouble(), targetRate) { scratch, from, until ->
+        scratch.put(input, from, until - from)
     }
+    checkPcmConversionNotInterrupted()
     return output
 }

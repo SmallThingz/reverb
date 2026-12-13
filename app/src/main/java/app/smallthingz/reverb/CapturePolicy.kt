@@ -6,6 +6,11 @@ internal object CapturePolicy {
     external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
     external fun bufferBytes(minimum: Int): Int
     external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
+    const val MANUAL = 0
+    const val AVAILABLE = 1
+    const val STARTUP = 2
+    external fun slot(mode: Int, preferred: Int, enabled: Boolean, full: Boolean, looping: Boolean): Int
+    external fun tap(requested: Int, listening: Boolean, active: Int, enabled: Boolean, full: Boolean, looping: Boolean): Int
     external fun order(rates: IntArray, preference: Int): Int
 }
 
