@@ -29,40 +29,55 @@ class ReverbApplication : Application() {
         ReverbNotificationChannels.refreshExisting(this)
         QuickSaveTileOptions.refresh(this)
         Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            setRecoveryPriority()
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S_V2) {
                 // Serialize startup repair with accepted saves so an older read cannot win.
-                runCatching {
+                try {
                     withRetentionPersistenceLock { applyLaunchThemeMode(this, getConfiguredThemeMode(this)) }
-                }.onFailure { Log.w("ReverbTheme", "Unable to reconcile starting-window theme", it) }
+                } catch (failure: Throwable) {
+                    Log.w("ReverbTheme", "Unable to reconcile starting-window theme", failure)
+                }
             }
-            runCatching { DurableSaveCoordinator.get(this).hydrateStartup() }
-                .onFailure { Log.e("ReverbApplication", "Unable to recover pending saves", it) }
+            try {
+                DurableSaveCoordinator.get(this).hydrateStartup()
+            } catch (failure: Throwable) {
+                Log.e("ReverbApplication", "Unable to recover pending saves", failure)
+            }
         }, "reverb-save-recovery").apply { isDaemon = true }.start()
         Thread(
             {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
-                var captureRecovery = runCatching { RecordingIncidentStore.recoverPriorSessionIfNeeded(this) }
-                    .onFailure { Log.e("ReverbApplication", "Unable to recover prior recording incident", it) }
-                // ExitInfo can appear after startup. Keep retries finite and silent on empty reads;
-                // unresolved identities remain durable for later history reads and process starts.
-                for (attempt in 0..5) {
-                    captureRecovery = RecordingIncidentStore.retryStartupCaptureRecovery(this, captureRecovery)
-                        .onFailure {
-                            if (attempt == 5) Log.e("ReverbApplication", "Unable to recover pending capture exit evidence", it)
-                        }
-                    val pending = runCatching {
+                setRecoveryPriority()
+                var capture = startupCapture(this, RecordingMarkerWire.PROVE)
+                var pending = false
+                var pass = 0
+                while (true) {
+                    val plan = try {
+                        RecordingMarkerWire.startupPass(pass++, capture, pending)
+                    } catch (failure: LinkageError) {
+                        Log.e("ReverbApplication", "Incident retry planner unavailable", failure)
+                        break
+                    }
+                    if (plan == 0) break
+                    val delay = plan ushr 8
+                    if (delay != 0) Thread.sleep(delay.toLong())
+                    capture = startupCapture(this, plan)
+                    pending = try {
                         RecordingIncidentStore.recoverUnexpectedProcessExitAndMarkCurrent(this)
-                    }.getOrElse {
-                        if (attempt == 5) Log.e("ReverbApplication", "Unable to recover prior app-process incident", it)
+                    } catch (failure: Throwable) {
+                        if (plan and RecordingMarkerWire.FINAL != 0) {
+                            Log.e("ReverbApplication", "Unable to recover prior app-process incident", failure)
+                        }
                         true
                     }
-                    if ((!pending && !captureRecovery.getOrDefault(true)) || attempt == 5) break
-                    Thread.sleep(500L shl attempt)
                 }
             },
             "reverb-incident-recovery",
         ).apply { isDaemon = true }.start()
+    }
+
+    private fun setRecoveryPriority() {
+        try { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+        catch (_: Throwable) { /* Priority is advisory; always run recovery. */ }
     }
 
     override fun onTrimMemory(level: Int) {

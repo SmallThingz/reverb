@@ -35,14 +35,16 @@ internal fun bufferClearCancellationTerminal(
     cancelRequested: Boolean = false,
     serviceDestroying: Boolean = false,
 ): BufferClearPhase =
-    BufferClearPhase.entries[CapturePolicy.clearStatus(-1, cancelRequested, serviceDestroying, reportFailure)]
+    ClearPlan.phase(ClearPlan.read(ClearPlan.SAMPLE,
+        (if (cancelRequested) 1 else 0) or (if (reportFailure) 2 else 0), destroying = serviceDestroying))
 
 internal fun bufferClearTerminalAfterStepFailure(): BufferClearPhase = BufferClearPhase.FAILED
 
 internal fun bufferClearTeardownBeginsFailure(
     cancelRequested: Boolean,
     failureAlreadyRequested: Boolean,
-): Boolean = CapturePolicy.clearStatus(-2, cancelRequested, false, failureAlreadyRequested) != 0
+): Boolean = ClearPlan.read(ClearPlan.TEARDOWN,
+    (if (cancelRequested) 1 else 0) or (if (failureAlreadyRequested) 2 else 0)) and ClearPlan.ACK != 0
 
 internal fun bufferClearCanContinue(
     cancelRequested: Boolean,

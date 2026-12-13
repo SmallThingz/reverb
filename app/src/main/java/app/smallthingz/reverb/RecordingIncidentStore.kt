@@ -443,7 +443,6 @@ internal data class AppProcessRecoveryState(
 // Optional crash diagnostics favor recent exits, which Android may still expose. Four passes
 // of eight owners cover the whole retained queue. Armed capture has separate fail-closed storage.
 internal const val MAX_PENDING_APP_PROCESSES = 32
-private const val APP_EXIT_INSPECTIONS_PER_PASS = 8
 private val appExitAge = compareBy<PendingAppProcessExit>(
     { it.endedByMillis }, { it.marker.processStartedAtMillis }, { it.marker.pid },
 )
@@ -523,39 +522,24 @@ internal fun recoverAppProcessExits(
         cursor.nextIndex = 0
         return state
     }
-    var next = cursor.nextIndex % pending.size
-    val retired = mutableListOf<Int>()
-    repeat(minOf(pending.size, APP_EXIT_INSPECTIONS_PER_PASS)) {
-        val index = next
-        next = (next + 1) % pending.size
-        val exit = findExit(pending[index])
-        if (exit != null) {
-            if (unexpectedAppExitShouldCreateIncident(exit.exitReason, exit.exitStatus)) publishIncident(exit)
-            retired += index
-        }
+    val sweep = RecordingMarkerWire.processSweep(pending.size, cursor.nextIndex)
+    val next = sweep.toInt() and 63
+    var visits = sweep ushr 6
+    var retired = 0
+    while (visits != 0L) {
+        val index = (visits.toInt() and 63) - 1
+        visits = visits ushr 6
+        val exit = findExit(pending[index]) ?: continue
+        if (RecordingMarkerWire.unexpectedAppExit(exit.exitReason, exit.exitStatus)) publishIncident(exit)
+        retired = retired or (1 shl index)
     }
-    if (retired.isEmpty()) {
-        cursor.nextIndex = next
-        return state
+    val updated = if (retired == 0) state else {
+        val kept = ArrayList<PendingAppProcessExit>(pending.size - retired.countOneBits())
+        for (i in pending.indices) if (retired and (1 shl i) == 0) kept.add(pending[i])
+        state.copy(pending = kept).also(writeState)
     }
-    val updated = state.copy(pending = pending.filterIndexed { index, _ -> index !in retired })
-    writeState(updated)
-    cursor.nextIndex = next - retired.count { it < next }
+    cursor.nextIndex = next - (retired and ((1 shl next) - 1)).countOneBits()
     return updated
-}
-
-internal fun unexpectedAppExitShouldCreateIncident(reason: Int, status: Int): Boolean = when (reason) {
-    ApplicationExitInfo.REASON_CRASH,
-    ApplicationExitInfo.REASON_CRASH_NATIVE,
-    ApplicationExitInfo.REASON_ANR,
-    ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
-    EXIT_REASON_ANOMALY,
-    -> true
-    ApplicationExitInfo.REASON_SIGNALED -> when (status) {
-        4, 6, 7, 8, 11 -> true // SIGILL/ABRT/BUS/FPE/SEGV
-        else -> false
-    }
-    else -> false
 }
 
 internal fun unexpectedProcessExitAlreadyRecorded(
@@ -711,14 +695,6 @@ internal class PendingProcessIncidentRetries {
         pending.mapNotNull { if (it.root == root) it.incident else null }
 }
 
-internal enum class RecordingExitDisposition {
-    INCIDENT,
-    PENDING,
-}
-
-internal fun recordingExitDisposition(reason: Int?): RecordingExitDisposition =
-    if (reason == null) RecordingExitDisposition.PENDING else RecordingExitDisposition.INCIDENT
-
 /** Every observed exit, including UNKNOWN, must be durable before its pending owner retires. */
 internal fun resolvePendingCaptureExitEvidence(
     pending: List<PendingRecordingSession>,
@@ -726,19 +702,23 @@ internal fun resolvePendingCaptureExitEvidence(
     publishObservedIncident: (RecordingIncident) -> Unit,
     writeRemaining: (List<PendingRecordingSession>) -> Unit,
 ): Boolean {
-    val remaining = ArrayList<PendingRecordingSession>(pending.size)
-    var resolvedAny = false
-    pending.forEach { owner ->
+    var remaining: ArrayList<PendingRecordingSession>? = null
+    for (index in pending.indices) {
+        val owner = pending[index]
         val incident = findIncident(owner)
-        when (recordingExitDisposition(incident?.exitReason)) {
-            RecordingExitDisposition.PENDING -> remaining += owner
-            RecordingExitDisposition.INCIDENT -> {
-                publishObservedIncident(requireNotNull(incident))
-                resolvedAny = true
+        if (incident == null) {
+            remaining?.add(owner)
+        } else {
+            publishObservedIncident(incident)
+            // Missing ExitInfo is common during startup. Copy only on first retirement.
+            if (remaining == null) {
+                remaining = ArrayList(pending.size - 1)
+                for (prior in 0 until index) remaining.add(pending[prior])
             }
         }
     }
-    if (resolvedAny) writeRemaining(remaining)
+    if (remaining == null) return pending.isNotEmpty()
+    writeRemaining(remaining)
     return remaining.isNotEmpty()
 }
 
@@ -948,6 +928,25 @@ internal fun completeRecordingIncidentDowntimes(
     return updated ?: incidents
 }
 
+/** Never retain a Throwable across startup sleeps. A skipped lane does no I/O. */
+internal fun startupCapture(context: Context, plan: Int): Int {
+    try {
+        val pending = when (plan and 3) {
+            RecordingMarkerWire.PROVE -> RecordingIncidentStore.recoverPriorSessionIfNeeded(context)
+            RecordingMarkerWire.PENDING -> RecordingIncidentStore.retryPendingCaptureExitEvidence(context)
+            else -> return 0
+        }
+        return if (pending) 1 else 0
+    } catch (failure: Throwable) {
+        if (plan == RecordingMarkerWire.PROVE) {
+            Log.e("ReverbApplication", "Unable to recover prior recording incident", failure)
+        } else if (plan and RecordingMarkerWire.FINAL != 0) {
+            Log.e("ReverbApplication", "Unable to recover pending capture exit evidence", failure)
+        }
+        return -1
+    }
+}
+
 internal object RecordingIncidentStore {
     private var captureSessionPublicationEpoch = Any()
 
@@ -1137,16 +1136,6 @@ internal object RecordingIncidentStore {
     @Synchronized
     fun retryPendingCaptureExitEvidence(context: Context): Boolean =
         resolvePendingSessions(context.applicationContext)
-
-    /** One step of the existing startup retry budget; a settled-empty capture lane does no I/O. */
-    fun retryStartupCaptureRecovery(context: Context, previous: Result<Boolean>): Result<Boolean> {
-        if (!previous.getOrDefault(true)) return previous
-        return runCatching {
-            // A failed initial proof may still own an armed marker, not just a pending queue.
-            if (previous.isFailure) recoverPriorSessionIfNeeded(context)
-            else retryPendingCaptureExitEvidence(context)
-        }
-    }
 
     @Synchronized
     fun recoverPriorSessionIfNeeded(context: Context): Boolean {

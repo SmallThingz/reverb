@@ -15,6 +15,68 @@ class AppProcessExitRecoveryTest {
     private val first = AppProcessMarker(42, 100L)
     private val second = AppProcessMarker(43, 200L)
 
+    @Test fun startupPlanSeparatesProofQueueAndProcessOnlyRetries() {
+        // Failure and pending must both keep the worker alive, but only failure
+        // retries the full proof. The final pass logs without another sleep.
+        val delays = listOf(0, 500, 1_000, 2_000, 4_000, 8_000)
+        for (capture in -1..1) for (process in listOf(false, true)) {
+            for (pass in -1..7) {
+                val plan = RecordingMarkerWire.startupPass(pass, capture, process)
+                if (pass !in delays.indices || (pass > 0 && capture == 0 && !process)) {
+                    assertEquals(0, plan)
+                } else {
+                    val action = when (capture) {
+                        -1 -> RecordingMarkerWire.PROVE
+                        1 -> RecordingMarkerWire.PENDING
+                        else -> 0
+                    }
+                    assertNotEquals(0, plan)
+                    assertNotEquals(RecordingMarkerWire.PROVE, plan) // initial diagnostic only
+                    assertEquals(action, plan and 3)
+                    assertEquals(pass == 5, plan and RecordingMarkerWire.FINAL != 0)
+                    assertEquals(delays[pass], plan ushr 8)
+                }
+            }
+        }
+    }
+
+    @Test fun everyRotationAndRetirementMaskPreservesCursorAndSurvivors() {
+        val ordinary = exit(ApplicationExitInfo.REASON_EXIT_SELF)
+        for (count in 1..32) {
+            val owners = survivors.take(count)
+            val state = AppProcessRecoveryState(second, owners)
+            val visits = minOf(count, 8)
+            for (start in 0 until 32) for (mask in 0 until (1 shl visits)) {
+                val retired = mutableSetOf<Int>()
+                var index = start % count
+                var calls = 0
+                var writes = 0
+                cursor.nextIndex = start
+                val result = recoverAppProcessExits(state, second, { writes++ }, { owner ->
+                    assertSame(owners[index], owner)
+                    val found = mask and (1 shl calls++) != 0
+                    if (found) retired.add(index)
+                    index = (index + 1) % count
+                    if (found) ordinary else null
+                }, { fail("ordinary exit") }, cursor)
+                assertEquals(visits, calls)
+                assertEquals(if (mask == 0) 0 else 1, writes)
+                assertEquals(owners.filterIndexed { i, _ -> i !in retired }, result.pending)
+                assertEquals(index - retired.count { it < index }, cursor.nextIndex)
+            }
+        }
+    }
+
+    @Test fun wrappedRetirementWriteFailureDoesNotCommitCursor() {
+        val state = AppProcessRecoveryState(second, survivors)
+        cursor.nextIndex = 31
+        val failure = IOException("retire")
+        assertSame(failure, assertThrows(IOException::class.java) {
+            recoverAppProcessExits(state, second, { throw failure }, { exit() }, {}, cursor)
+        })
+        assertEquals(31, cursor.nextIndex)
+    }
+
     private fun exit(reason: Int = ApplicationExitInfo.REASON_CRASH_NATIVE) = RecordingIncident(
         occurredAtMillis = 150L,
         kind = RecordingIncidentKind.UNEXPECTED_ERROR,

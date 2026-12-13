@@ -13,6 +13,13 @@ internal object RecordingMarkerWire {
     ): Boolean
     external fun decode(bytes: ByteArray, hasBoot: Boolean, output: LongArray): Boolean
     external fun selectProcessOwners(block: ByteArray, rows: Int, output: LongArray, previous: Int): Int
+    // Capture result: -1 failed proof, 0 settled, 1 pending. Zero plan stops replay.
+    const val PENDING = 1
+    const val PROVE = 2
+    const val FINAL = 8
+    external fun startupPass(pass: Int, capture: Int, processPending: Boolean): Int
+    external fun processSweep(count: Int, cursor: Int): Long
+    external fun unexpectedAppExit(reason: Int, status: Int): Boolean
     const val SESSION = 1
     const val REFERENCE = 2
     const val EXACT = 4

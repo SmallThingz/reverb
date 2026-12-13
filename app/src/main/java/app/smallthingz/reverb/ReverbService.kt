@@ -651,7 +651,7 @@ open class ReverbService : Service() {
             publishCaptureIngress()
         }
         captureIo.closeAdmission()
-        if (cancelActiveBufferClearForTeardown()) {
+        if (requestBufferClearCancellation(ClearPlan.TEARDOWN)) {
             AppFeedbackCenter.post(getString(R.string.clear_buffer_failed) + " " + getString(R.string.failure_service_stopped), FeedbackTone.ERROR)
         }
         retentionMaintenanceState.clear()
@@ -2898,7 +2898,7 @@ open class ReverbService : Service() {
             Log.e(TAG, "Unable to switch foreground service to buffer-clear mode", error)
             if (hasDataSyncLifetime) return
             reportError(userFacingError(getString(R.string.clear_buffer_failed), error))
-            if (requestBufferClearCancellation(reportFailure = true) && !appUiForeground) {
+            if (requestBufferClearCancellation(ClearPlan.PLATFORM) && !appUiForeground) {
                 AppFeedbackCenter.post(actionableErrorMessage(this@ReverbService, getString(R.string.clear_buffer_failed), error), FeedbackTone.ERROR)
             }
         }
@@ -4842,14 +4842,16 @@ open class ReverbService : Service() {
 
     fun startClearBuffer(bufferSlot: BufferSlot = BufferSlot.LOOPING): Long? {
         val control = captureControlFence.snapshot()
+        val policy = ClearPlan // Load the immutable policy before taking the admission monitor.
         val operation = synchronized(bufferClearLock) {
             // Published state can conservatively reject the recording target. Ordered
             // preparation below owns authoritative eligibility and generation.
-            if (!CapturePolicy.clearStart(bufferClearAdmissionClosed, captureStoresReady, serviceDestroying,
+            if (!policy.start(bufferClearAdmissionClosed, captureStoresReady, serviceDestroying,
                     ::bufferClearExecutor.isInitialized, activeBufferClearOperation != null,
                     durableListeningIntentEnabled, activeBufferSlot == bufferSlot)) return@synchronized null
             BufferClearOperation(
                 id = nextBufferClearOperationId.getAndIncrement(),
+                admissionLock = bufferClearLock,
                 bufferSlot = bufferSlot,
                 tileClearToken = RecordingQuickTileStateCache.beginBufferClear(quickTileStateOwner, bufferSlot)
                     ?: return@synchronized null,
@@ -4864,7 +4866,7 @@ open class ReverbService : Service() {
         } ?: return null
 
         if (!ensureBufferClearForegroundLifetime(operation)) {
-            finishBufferClearOperation(
+            publishBufferClear(
                 operation = operation,
                 phase = BufferClearPhase.FAILED,
                 totalBytes = 0L,
@@ -4877,11 +4879,11 @@ open class ReverbService : Service() {
 
         val preparation = FutureTask<Long?> {
             synchronized(listeningIntentLock) {
-                if (operation.cancelRequested.get() || serviceDestroying || !captureStoresReady ||
+                if (operation.cancelRequested || serviceDestroying || !captureStoresReady ||
                     !bufferClearOperationIsCurrent(operation) || !captureControlFence.mayApply(control)
                 ) return@synchronized null
                 val generation = listeningCommandGeneration.get()
-                fun stillEligible(): Boolean = !operation.cancelRequested.get() && !serviceDestroying &&
+                fun stillEligible(): Boolean = !operation.cancelRequested && !serviceDestroying &&
                     captureStoresReady && bufferClearOperationIsCurrent(operation) &&
                     captureControlFence.mayApply(control) && clearBufferCommandMayExecute(
                         requestedBuffer = bufferSlot,
@@ -4925,7 +4927,7 @@ open class ReverbService : Service() {
                 bufferClearExecutor.execute { runBufferClear(operation, preparation) }
                 if (!postCaptureRunnable(preparation, onRejected = {
                     preparation.cancel(false)
-                    finishBufferClearOperation(operation, BufferClearPhase.FAILED, 0L, 0L, 0, 0)
+                    publishBufferClear(operation, BufferClearPhase.FAILED, 0L, 0L, 0, 0)
                 })) {
                     throw RejectedExecutionException("Buffer Clear preparation was rejected")
                 }
@@ -4933,7 +4935,7 @@ open class ReverbService : Service() {
             operation.id
         } catch (error: RejectedExecutionException) {
             preparation.cancel(false)
-            finishBufferClearOperation(
+            publishBufferClear(
                 operation = operation,
                 phase = BufferClearPhase.FAILED,
                 totalBytes = 0L,
@@ -4951,60 +4953,20 @@ open class ReverbService : Service() {
         }
     }
 
-    fun cancelBufferClear(operationId: Long): Boolean = requestBufferClearCancellation(
-        operationId = operationId,
-        reportFailure = false,
-        requireOpenAdmission = true,
-    )
+    fun cancelBufferClear(operationId: Long): Boolean =
+        requestBufferClearCancellation(ClearPlan.USER, operationId)
 
-    private fun requestBufferClearCancellation(
-        operationId: Long? = null,
-        reportFailure: Boolean,
-        requireOpenAdmission: Boolean = false,
-    ): Boolean = requestCurrentBufferClearCancellation(
-        admissionLock = bufferClearLock,
-        // onDestroy closes this short owner before waiting for the durability-held intent lock.
-        // Accepted user Cancel is neutral; a stale request after that boundary cannot relabel it.
-        admissionClosed = {
-            requireOpenAdmission && (bufferClearAdmissionClosed || !serviceCommandMayQueue(serviceDestroying))
-        },
-        currentOperation = { activeBufferClearOperation },
-        matches = { operation -> operationId == null || operation.id == operationId },
-        request = { operation ->
-            if (reportFailure) operation.cancellationReportsFailure.set(true)
-            operation.cancelRequested.set(true)
+    private fun requestBufferClearCancellation(event: Int, id: Long? = null): Boolean =
+        synchronized(bufferClearLock) {
+            val operation = activeBufferClearOperation ?: return@synchronized false
+            if (id != null && operation.id != id) return@synchronized false
+            val plan = operation.request(event, bufferClearAdmissionClosed, serviceDestroying)
+            if (plan == 0) return@synchronized false
             bufferClearStatus = bufferClearStatus
                 ?.takeIf { it.operationId == operation.id }
-                ?.copy(phase = BufferClearPhase.CANCELLING)
-        },
-    )
-
-    private fun cancelActiveBufferClearForTeardown(): Boolean = synchronized(bufferClearLock) {
-        val operation = activeBufferClearOperation ?: return@synchronized false
-        val reportFailure = bufferClearTeardownBeginsFailure(
-            cancelRequested = operation.cancelRequested.get(),
-            failureAlreadyRequested = operation.cancellationReportsFailure.get(),
-        )
-        if (reportFailure) operation.cancellationReportsFailure.set(true)
-        operation.cancelRequested.set(true)
-        bufferClearStatus = bufferClearStatus
-            ?.takeIf { it.operationId == operation.id }
-            ?.copy(phase = BufferClearPhase.CANCELLING)
-        reportFailure
-    }
-
-    private fun bufferClearCancellationPhase(operation: BufferClearOperation): BufferClearPhase {
-        // onDestroy publishes serviceDestroying before it can acquire bufferClearLock to mark
-        // this operation as a failed cancellation. Read the user-cancel bit first: observing
-        // teardown in that gap must still fail, while an already-requested user Cancel stays neutral.
-        val cancelRequested = operation.cancelRequested.get()
-        val reportFailure = operation.cancellationReportsFailure.get()
-        return bufferClearCancellationTerminal(
-            reportFailure = reportFailure,
-            cancelRequested = cancelRequested,
-            serviceDestroying = serviceDestroying,
-        )
-    }
+                ?.copy(phase = ClearPlan.phase(plan))
+            plan and ClearPlan.ACK != 0
+        }
 
     private fun runBufferClear(operation: BufferClearOperation, preparation: FutureTask<Long?>) {
         val store = chunkStore(operation.bufferSlot)
@@ -5017,7 +4979,7 @@ open class ReverbService : Service() {
         try {
             val outcome = CapturePolicy.runClear { code ->
                 when (CapturePolicy.ClearEffect.entries[code]) {
-                    CapturePolicy.ClearEffect.CURRENT -> !operation.cancelRequested.get() && !serviceDestroying
+                    CapturePolicy.ClearEffect.CURRENT -> !operation.cancelRequested && !serviceDestroying
                     CapturePolicy.ClearEffect.AWAIT -> try {
                         generation = preparation.get()
                         true
@@ -5033,12 +4995,12 @@ open class ReverbService : Service() {
                         }
                         totalBytes = initial?.filledBytes ?: 0L
                         totalChunks = initial?.chunkCount ?: 0
-                        updateBufferClearStatus(operation, BufferClearPhase.RUNNING,
+                        publishBufferClear(operation, BufferClearPhase.RUNNING,
                             totalBytes, totalBytes, totalChunks, totalChunks)
                         initial != null
                     }
                     CapturePolicy.ClearEffect.RETIRE -> synchronized(listeningIntentLock) {
-                        if (!bufferClearCanContinue(operation.cancelRequested.get(), serviceDestroying,
+                        if (!bufferClearCanContinue(operation.cancelRequested, serviceDestroying,
                                 operation.bufferSlot, activeBufferSlot, isListeningEnabled(),
                                 checkNotNull(generation), listeningCommandGeneration.get())) return@synchronized false
                         // Physical completion and its cache fence precede store close/handoff.
@@ -5050,7 +5012,7 @@ open class ReverbService : Service() {
                         true
                     }
                     CapturePolicy.ClearEffect.PUBLISH -> {
-                        updateBufferClearStatus(operation, BufferClearPhase.RUNNING,
+                        publishBufferClear(operation, BufferClearPhase.RUNNING,
                             totalBytes, step.remainingPayloadBytes, totalChunks, step.remainingChunkCount)
                         step.complete
                     }
@@ -5060,14 +5022,14 @@ open class ReverbService : Service() {
                 CapturePolicy.CLEAR_REJECTED -> return
                 CapturePolicy.CLEAR_CANCELLED -> finishCancelledBufferClear(operation, totalBytes, totalChunks)
                 CapturePolicy.CLEAR_COMPLETED ->
-                    finishBufferClearOperation(operation, BufferClearPhase.COMPLETED, totalBytes, 0L, totalChunks, 0)
+                    publishBufferClear(operation, BufferClearPhase.COMPLETED, totalBytes, 0L, totalChunks, 0)
                 else -> error("Clear worker unavailable")
             }
         } catch (error: Exception) {
             // Cancel/teardown flags are observed between retirement steps. Once a step has
             // started, an exception from that step is a storage failure even if cancellation
             // arrived while it was in flight; never relabel a failed destructive step as neutral.
-            finishBufferClearOperation(
+            publishBufferClear(
                 operation = operation,
                 phase = bufferClearTerminalAfterStepFailure(),
                 totalBytes = totalBytes,
@@ -5261,16 +5223,16 @@ open class ReverbService : Service() {
         operation: BufferClearOperation,
         totalBytes: Long,
         totalChunks: Int,
-    ) = finishBufferClearOperation(
+    ) = publishBufferClear(
         operation = operation,
-        phase = bufferClearCancellationPhase(operation),
+        phase = operation.cancellationTerminal { serviceDestroying },
         totalBytes = totalBytes,
         remainingBytes = currentBufferClearRemainingBytes(operation, totalBytes),
         totalChunks = totalChunks,
         remainingChunks = currentBufferClearRemainingChunks(operation, totalChunks),
     )
 
-    private fun updateBufferClearStatus(
+    private fun publishBufferClear(
         operation: BufferClearOperation,
         phase: BufferClearPhase,
         totalBytes: Long,
@@ -5278,33 +5240,17 @@ open class ReverbService : Service() {
         totalChunks: Int,
         remainingChunks: Int,
     ) {
-        synchronized(bufferClearLock) {
+        val plan = synchronized(bufferClearLock) {
             if (activeBufferClearOperation !== operation) return
+            val result = operation.publication(phase)
             bufferClearStatus = operation.status(
-                bufferClearProgressPhase(phase, operation.cancelRequested.get()),
-                totalBytes, remainingBytes, totalChunks, remainingChunks,
+                ClearPlan.phase(result), totalBytes, remainingBytes, totalChunks, remainingChunks,
             )
-        }
-    }
-
-    private fun finishBufferClearOperation(
-        operation: BufferClearOperation,
-        phase: BufferClearPhase,
-        totalBytes: Long,
-        remainingBytes: Long,
-        totalChunks: Int,
-        remainingChunks: Int,
-    ) {
-        val finished = synchronized(bufferClearLock) {
-            if (activeBufferClearOperation !== operation) return@synchronized false
-            bufferClearStatus = operation.status(
-                phase, totalBytes, remainingBytes, totalChunks, remainingChunks,
-            )
+            if (result and ClearPlan.RELEASE == 0) return
             activeBufferClearOperation = null
-            true
+            result
         }
-        if (!finished) return
-        if (phase != BufferClearPhase.COMPLETED) RecordingQuickTileStateCache.cancelBufferClear(operation.tileClearToken)
+        if (plan and ClearPlan.CANCEL_TILE != 0) RecordingQuickTileStateCache.cancelBufferClear(operation.tileClearToken)
         // Completed or partially cancelled Clear can remove a parked lease boundary. Recheck
         // even when no storage work remains so that its retention lifetime can settle.
         scheduleRetentionMaintenanceIfNeeded()
@@ -5485,7 +5431,7 @@ open class ReverbService : Service() {
             requestExportCancellation(
                 reportFailure = true,
             )
-            if (requestBufferClearCancellation(reportFailure = true) && !appUiForeground) {
+            if (requestBufferClearCancellation(ClearPlan.PLATFORM) && !appUiForeground) {
                 AppFeedbackCenter.post(getString(R.string.clear_buffer_failed) + " " + getString(R.string.failure_background_timeout), FeedbackTone.ERROR)
             }
             if (retentionMaintenanceWasActive) {
@@ -6179,13 +6125,12 @@ open class ReverbService : Service() {
         val flacCompression: Int = DEFAULT_FLAC_COMPRESSION,
     )
 
-    private data class BufferClearOperation(
-        val id: Long,
+    private class BufferClearOperation(
+        id: Long,
+        admissionLock: Any,
         val bufferSlot: BufferSlot,
         val tileClearToken: RecordingTileClearToken,
-        val cancelRequested: AtomicBoolean = AtomicBoolean(false),
-        val cancellationReportsFailure: AtomicBoolean = AtomicBoolean(false),
-    )
+    ) : BufferClearOwner(id, admissionLock)
 
     private class DurableSaveOwner(
         val id: Long,

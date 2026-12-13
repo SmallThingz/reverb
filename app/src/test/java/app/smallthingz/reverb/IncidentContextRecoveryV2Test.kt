@@ -719,13 +719,13 @@ class IncidentContextRecoveryV2Test {
 
     @Test fun settledCaptureLaneDoesNotRepeatAbsenceBarrierDuringStoppedOnlyRetries() = fixture { context, root ->
         val before = JournalHostIoShadow.directorySyncAttempts
-        var result = runCatching { RecordingIncidentStore.recoverPriorSessionIfNeeded(context) }
-        assertFalse(result.getOrThrow())
+        var result = startupCapture(context, RecordingMarkerWire.PROVE)
+        assertEquals(0, result)
         assertEquals(before + 1, JournalHostIoShadow.directorySyncAttempts)
         // Exercise all six possible passes while the independent stopped-app lane keeps retrying.
         repeat(6) {
-            result = RecordingIncidentStore.retryStartupCaptureRecovery(context, result)
-            assertFalse(result.getOrThrow())
+            result = startupCapture(context, RecordingMarkerWire.startupPass(it, result, true))
+            assertEquals(0, result)
             assertEquals(before + 1, JournalHostIoShadow.directorySyncAttempts)
         }
         assertTrue(root.list()!!.isEmpty())
@@ -735,7 +735,7 @@ class IncidentContextRecoveryV2Test {
         seed(root)
         val barriers = JournalHostIoShadow.directorySyncAttempts
         JournalHostIoShadow.failDirectorySyncs = 1
-        var result = runCatching { RecordingIncidentStore.recoverPriorSessionIfNeeded(context) }
+        val result = runCatching { RecordingIncidentStore.recoverPriorSessionIfNeeded(context) }
         val failure = result.exceptionOrNull()
         // Os.fsync propagates its exact ErrnoException; the directory barrier does not wrap it.
         assertTrue("Expected injected fsync EIO, got $failure", failure is ErrnoException)
@@ -746,8 +746,12 @@ class IncidentContextRecoveryV2Test {
         assertEquals(barriers + 1, JournalHostIoShadow.directorySyncAttempts)
         assertTrue(File(root, "recording-session.bin").exists())
         assertArrayEquals(priorSession, File(root, "recording-session.bin").readBytes())
-        result = RecordingIncidentStore.retryStartupCaptureRecovery(context, result)
-        assertTrue(result.getOrThrow())
+        JournalHostIoShadow.failDirectorySyncs = 1
+        val failed = startupCapture(context, RecordingMarkerWire.PROVE)
+        assertEquals(-1, failed)
+        assertArrayEquals(priorSession, File(root, "recording-session.bin").readBytes())
+        val retry = RecordingMarkerWire.startupPass(0, failed, false)
+        assertEquals(1, startupCapture(context, retry))
         assertFalse(File(root, "recording-session.bin").exists())
         assertTrue(File(root, "recording-incident-pending.bin").exists())
         assertEquals(1, wireRows(File(root, "recording-incidents.bin").readBytes()).count { wirePid(it) == 41 })
@@ -755,8 +759,12 @@ class IncidentContextRecoveryV2Test {
 
     @Test fun startupRetryEnrichesLateUserRequestedExitWhileHistoryObserverStaysAlive() = fixture { context, root ->
         seed(root)
-        var captureRecovery = runCatching { RecordingIncidentStore.recoverPriorSessionIfNeeded(context) }
-        assertTrue(captureRecovery.getOrThrow())
+        var captureRecovery = startupCapture(context, RecordingMarkerWire.PROVE)
+        var pass = 0
+        fun retry() = startupCapture(
+            context, RecordingMarkerWire.startupPass(pass++, captureRecovery, true),
+        )
+        assertEquals(1, captureRecovery)
         val pendingFile = File(root, "recording-incident-pending.bin")
         val pendingBefore = pendingFile.readBytes()
         runBlocking {
@@ -781,8 +789,8 @@ class IncidentContextRecoveryV2Test {
                     val identity = recordingIncidentPresentationKey(provisional)
                     val revision = RecordingIncidentStore.historyRevision.value
                     // Missing ExitInfo keeps only the capture lane pending, without revision churn.
-                    captureRecovery = RecordingIncidentStore.retryStartupCaptureRecovery(context, captureRecovery)
-                    assertTrue(captureRecovery.getOrThrow())
+                    captureRecovery = retry()
+                    assertEquals(1, captureRecovery)
                     assertFalse(RecordingIncidentStore.recoverUnexpectedProcessExitAndMarkCurrent(context))
                     assertEquals(revision, RecordingIncidentStore.historyRevision.value)
                     assertArrayEquals(pendingBefore, pendingFile.readBytes())
@@ -796,8 +804,8 @@ class IncidentContextRecoveryV2Test {
                             .setDescription("late-force-stop").build())
                     // The exact entry called by the existing startup retry loop publishes the revision.
                     // No capture start, acknowledgement, deletion, panel reopen or manual history read.
-                    captureRecovery = RecordingIncidentStore.retryStartupCaptureRecovery(context, captureRecovery)
-                    assertFalse(captureRecovery.getOrThrow())
+                    captureRecovery = retry()
+                    assertEquals(0, captureRecovery)
                     assertFalse(RecordingIncidentStore.recoverUnexpectedProcessExitAndMarkCurrent(context))
                     val enriched = readyCapture(ApplicationExitInfo.REASON_USER_REQUESTED)
                     assertTrue(observer.isActive)
@@ -810,8 +818,8 @@ class IncidentContextRecoveryV2Test {
                     assertFalse(File(root, "recording-session.bin").exists())
                     val settledRevision = RecordingIncidentStore.historyRevision.value
                     val settledHistory = File(root, "recording-incidents.bin").readBytes()
-                    captureRecovery = RecordingIncidentStore.retryStartupCaptureRecovery(context, captureRecovery)
-                    assertFalse(captureRecovery.getOrThrow())
+                    captureRecovery = retry()
+                    assertEquals(0, captureRecovery)
                     assertEquals(settledRevision, RecordingIncidentStore.historyRevision.value)
                     assertArrayEquals(settledHistory, File(root, "recording-incidents.bin").readBytes())
                     assertArrayEquals(sentinel, wireRows(settledHistory).single { wirePid(it) == 99 })

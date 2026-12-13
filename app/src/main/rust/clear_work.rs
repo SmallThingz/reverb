@@ -4,26 +4,6 @@
 use crate::jni::{Env, Object};
 use crate::recorder::predicate;
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearStart"]
-pub extern "system" fn start(
-    _: Env,
-    _: Object,
-    closed: u8,
-    ready: u8,
-    destroying: u8,
-    executor: u8,
-    occupied: u8,
-    enabled: u8,
-    same: u8,
-) -> u8 {
-    (closed == 0
-        && ready != 0
-        && destroying == 0
-        && executor != 0
-        && occupied == 0
-        && (enabled == 0 || same == 0)) as u8
-}
-
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearEligible"]
 pub extern "system" fn eligible(
     _: Env,
@@ -38,24 +18,65 @@ pub extern "system" fn eligible(
     (cancel == 0 && destroying == 0 && accepted == current && (enabled == 0 || same == 0)) as u8
 }
 
-// The cancellation request can race a sampled progress update. Terminal
-// success or failure of an already-started durable step is never relabelled.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearStatus"]
-pub extern "system" fn status(
-    _: Env,
-    _: Object,
-    phase: i32,
-    cancel: u8,
-    destroying: u8,
-    failure: u8,
-) -> i32 {
-    match phase {
-        -2 => (cancel == 0 && failure == 0) as i32, // teardown begins a failure
-        -1 if failure != 0 || (destroying != 0 && cancel == 0) => 5, // failed
-        -1 => 4,                                    // cancelled
-        0..=2 if cancel != 0 => 2,                  // cancelling
-        _ => phase,
+// BufferClearPhase 0..5 publish; 6 user, 7 platform, 8 teardown,
+// 9 sample terminal on the worker before acquiring publication ownership.
+// State columns: cancel, failure, admission closed, service destroying.
+// No JNI calls during progress publication, storage or cancellation.
+const fn clear_owner(event: usize, state: usize) -> u8 {
+    const CANCELLING: u8 = 3; // phase ordinal + 1; zero rejects
+    const CANCEL: u8 = 8;
+    const FAILURE: u8 = 16;
+    const ACK: u8 = 32;
+    const RELEASE: u8 = 64;
+    const CANCEL_TILE: u8 = 128;
+    let cancelled = state & 1 != 0;
+    let failed = state & 2 != 0;
+    let destroying = state & 8 != 0;
+    match event {
+        0..=2 if cancelled => CANCELLING,
+        0..=2 => event as u8 + 1,
+        3 => 4 | RELEASE, // completed retirement wins over concurrent cancellation
+        4 | 5 => (event as u8 + 1) | RELEASE | CANCEL_TILE,
+        6 if destroying || state & 4 != 0 => 0,
+        6 => CANCELLING | CANCEL | ACK | if failed { FAILURE } else { 0 },
+        7 => CANCELLING | CANCEL | FAILURE | ACK,
+        8 if !cancelled && !failed => CANCELLING | CANCEL | FAILURE | ACK,
+        8 => CANCELLING | CANCEL | if failed { FAILURE } else { 0 },
+        9 if failed || (destroying && !cancelled) => 6,
+        9 => 5,
+        _ => 0,
     }
+}
+
+const fn owner_table() -> [u8; 288] {
+    let mut table = [0; 288];
+    let mut i = 0;
+    while i < 160 {
+        table[i] = clear_owner(i / 16, i % 16);
+        i += 1;
+    }
+    // Service admission samples a snapshot, never destructive authority.
+    // The audio fence and every retirement still revalidate the generation.
+    i = 0;
+    while i < 128 {
+        let closed = i & 1 != 0;
+        let ready = i & 2 != 0;
+        let destroying = i & 4 != 0;
+        let executor = i & 8 != 0;
+        let occupied = i & 16 != 0;
+        let enabled = i & 32 != 0;
+        let same = i & 64 != 0;
+        table[160 + i] = (!closed && ready && !destroying && executor && !occupied
+            && (!enabled || !same)) as u8;
+        i += 1;
+    }
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearOwnerTable"]
+pub unsafe extern "system" fn owner(env: Env, _: Object) -> Object {
+    static TABLE: [u8; 288] = owner_table();
+    super::copy_policy(env, &TABLE)
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearProgress"]

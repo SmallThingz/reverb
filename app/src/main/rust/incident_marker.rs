@@ -173,3 +173,55 @@ extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_matchIncident
             occurred: right_occurred, observation: right_observation },
     )
 }
+
+// The first proof runs before pass zero. A failed proof can still own an armed
+// marker; a pending queue needs only ExitInfo. Even a settled capture must
+// allow the independent process marker to be published on pass zero.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_startupPass(
+    _: Env, _: Object, pass: i32, capture: i32, process_pending: u8,
+) -> i32 {
+    if !(0..=5).contains(&pass) || (pass > 0 && capture == 0 && process_pending == 0) {
+        return 0;
+    }
+    let delay = if pass == 0 { 0 } else { 500 << (pass - 1) };
+    let action = match capture {
+        0 => 0, // Skip the capture absence barrier.
+        1 => 1, // Inspect pending exits.
+        _ => 2, // Retry full marker proof.
+    };
+    // A nonzero process token distinguishes immediate process-only work from stop.
+    (delay << 8) | 4 | action | if pass == 5 { 8 } else { 0 }
+}
+
+// Six-bit fields: successor in the original queue, then up to eight ordered
+// 1-based slots. One call selects all slots without allocation. The adapter
+// commits the compacted cursor only after any retirement write succeeds.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_processSweep(
+    _: Env, _: Object, count: i32, cursor: i32,
+) -> i64 {
+    if !(1..=KEEP_OWNERS as i32).contains(&count) || cursor < 0 {
+        return 0;
+    }
+    let mut next = cursor % count;
+    let mut visits = 0;
+    for slot in 1..=count.min(8) {
+        visits |= i64::from(next + 1) << (6 * slot);
+        next = (next + 1) % count;
+    }
+    visits | i64::from(next)
+}
+
+// ApplicationExitInfo for an unarmed process only. Armed capture publishes
+// every observed interruption, including UNKNOWN and normal process exits.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_unexpectedAppExit(
+    _: Env, _: Object, reason: i32, status: i32,
+) -> u8 {
+    u8::from(match reason {
+        4..=7 | 18 => true, // crash, native crash, ANR, initialization failure, anomaly
+        2 => matches!(status, 4 | 6..=8 | 11), // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+        _ => false,
+    })
+}

@@ -128,6 +128,8 @@ class RecordingIncidentStoreTest {
         assertFalse(rollbackCalled)
     }
 
+    private val pendingOwner = PendingRecordingSession(ActiveRecordingSessionMarker(true, 41, 1, 2, 3, 4))
+
     @Test
     fun everyObservedProcessExitInterruptsAnArmedCapture() {
         listOf(
@@ -152,16 +154,59 @@ class RecordingIncidentStoreTest {
             EXIT_REASON_ANOMALY,
             999,
         ).forEach { reason ->
-            assertTrue(
-                "reason=$reason",
-                recordingExitDisposition(reason) == RecordingExitDisposition.INCIDENT,
-            )
+            val observed = RecordingIncident(occurredAtMillis = 10, exitReason = reason)
+            val effects = mutableListOf<String>()
+            assertFalse(resolvePendingCaptureExitEvidence(
+                listOf(pendingOwner), { observed },
+                { assertSame(observed, it); effects.add("publish") },
+                { assertTrue(it.isEmpty()); effects.add("retire") },
+            ))
+            assertEquals("reason=$reason", listOf("publish", "retire"), effects)
         }
     }
 
     @Test
     fun missingExitEvidenceStaysPendingInsteadOfPretendingTheStopWasExpected() {
-        assertTrue(recordingExitDisposition(null) == RecordingExitDisposition.PENDING)
+        assertTrue(resolvePendingCaptureExitEvidence(
+            listOf(pendingOwner), { null }, { error("missing incident") }, { error("unexpected write") },
+        ))
+    }
+
+    @Test fun captureSweepKeepsUnmatchedPrefixAndTailInOrder() {
+        val owners = List(MAX_PENDING_INCIDENT_SESSIONS) {
+            pendingOwner.copy(marker = pendingOwner.marker.copy(pid = it + 1))
+        }
+        for (first in owners.indices) {
+            val resolved = setOf(owners[first], owners.last())
+            val published = mutableListOf<Int>()
+            var writes = 0
+            assertTrue(resolvePendingCaptureExitEvidence(
+                owners,
+                { if (it in resolved) RecordingIncident(10L, pid = it.marker.pid) else null },
+                { published.add(it.pid) },
+                {
+                    writes++
+                    assertEquals(resolved.map { owner -> owner.marker.pid }, published)
+                    assertEquals(owners.filterNot { owner -> owner in resolved }, it)
+                },
+            ))
+            assertEquals(1, writes)
+        }
+    }
+
+    @Test fun processExitReasonsAndSignalsMatchPlatformCodes() {
+        for (reason in (-1..20) + listOf(Int.MIN_VALUE, Int.MAX_VALUE)) {
+            for (status in (-1..32) + listOf(Int.MIN_VALUE, Int.MAX_VALUE)) {
+                val expected = when (reason) {
+                    ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE,
+                    ApplicationExitInfo.REASON_ANR, ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
+                    EXIT_REASON_ANOMALY -> true
+                    ApplicationExitInfo.REASON_SIGNALED -> status in listOf(4, 6, 7, 8, 11)
+                    else -> false
+                }
+                assertEquals(expected, RecordingMarkerWire.unexpectedAppExit(reason, status))
+            }
+        }
     }
 
     @Test
@@ -566,16 +611,16 @@ class RecordingIncidentStoreTest {
 
     @Test
     fun genericProcessExitRecovery_recordsOnlyCrashLikeUnexpectedReasons() {
-        assertTrue(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_CRASH, 0))
-        assertTrue(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_CRASH_NATIVE, 0))
-        assertTrue(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_ANR, 0))
-        assertTrue(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_INITIALIZATION_FAILURE, 0))
-        assertTrue(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_SIGNALED, 11))
-        assertFalse(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_SIGNALED, 15))
-        assertFalse(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_LOW_MEMORY, 0))
-        assertFalse(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_USER_REQUESTED, 0))
-        assertFalse(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_USER_STOPPED, 0))
-        assertFalse(unexpectedAppExitShouldCreateIncident(ApplicationExitInfo.REASON_PACKAGE_UPDATED, 0))
+        assertTrue(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_CRASH, 0))
+        assertTrue(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_CRASH_NATIVE, 0))
+        assertTrue(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_ANR, 0))
+        assertTrue(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_INITIALIZATION_FAILURE, 0))
+        assertTrue(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_SIGNALED, 11))
+        assertFalse(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_SIGNALED, 15))
+        assertFalse(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_LOW_MEMORY, 0))
+        assertFalse(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_USER_REQUESTED, 0))
+        assertFalse(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_USER_STOPPED, 0))
+        assertFalse(RecordingMarkerWire.unexpectedAppExit(ApplicationExitInfo.REASON_PACKAGE_UPDATED, 0))
     }
 
     @Test

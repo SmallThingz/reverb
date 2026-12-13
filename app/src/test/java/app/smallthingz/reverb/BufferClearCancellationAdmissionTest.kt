@@ -13,6 +13,79 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BufferClearCancellationAdmissionTest {
+    @Test fun admissionAndAllPublicationRowsMatchTheOriginalRules() {
+        repeat(128) { bits ->
+            fun bit(index: Int) = bits and (1 shl index) != 0
+            val expected = !bit(0) && bit(1) && !bit(2) && bit(3) && !bit(4) && (!bit(5) || !bit(6))
+            assertEquals(expected, ClearPlan.start(bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6)))
+        }
+        for (flags in 0..15) for (event in 0..9) {
+            val cancel = flags and 1 != 0
+            val failure = flags and 2 != 0
+            val closed = flags and 4 != 0
+            val destroying = flags and 8 != 0
+            val plan = ClearPlan.read(event, flags and 3, closed, destroying)
+            if (event == ClearPlan.USER && (closed || destroying)) {
+                assertEquals(0, plan)
+                continue
+            }
+            val phase = when {
+                event == ClearPlan.SAMPLE -> if (failure || (!cancel && destroying))
+                    BufferClearPhase.FAILED else BufferClearPhase.CANCELLED
+                event >= ClearPlan.USER || event <= 2 && cancel -> BufferClearPhase.CANCELLING
+                else -> BufferClearPhase.entries[event]
+            }
+            assertEquals(phase, ClearPlan.phase(plan))
+            assertEquals(event in 3..5, plan and ClearPlan.RELEASE != 0)
+            assertEquals(event in 4..5, plan and ClearPlan.CANCEL_TILE != 0)
+            assertEquals(event in 6..7 || event == 8 && !cancel && !failure, plan and ClearPlan.ACK != 0)
+            if (event in 6..8) {
+                assertEquals(true, plan and 8 != 0)
+                assertEquals(failure || event == 7 || event == 8 && !cancel, plan and 16 != 0)
+            }
+        }
+    }
+
+    @Test fun platformEscalationCannotBeLostOrRewriteAnAlreadySampledResult() {
+        val lock = Any()
+        val operation = BufferClearOwner(43, lock)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            operation.request(ClearPlan.USER, false, false)
+            val sampled = operation.cancellationTerminal {
+                // The real worker has read both flags, but has not taken the publication lock.
+                worker.submit { operation.request(ClearPlan.PLATFORM, true, true) }.get(5, TimeUnit.SECONDS)
+                true
+            }
+            assertEquals(BufferClearPhase.CANCELLED, sampled)
+            assertEquals(BufferClearPhase.CANCELLED, ClearPlan.phase(operation.publication(sampled)))
+            assertEquals(BufferClearPhase.FAILED, operation.cancellationTerminal { false })
+            assertEquals(0, operation.request(ClearPlan.TEARDOWN, true, true) and ClearPlan.ACK)
+            assertTrue(operation.failureRequested)
+        } finally { worker.shutdownNow() }
+    }
+
+    @Test fun competingCancellationCannotDowngradeFailureOrReportTeardownTwice() {
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            repeat(128) {
+                val operation = BufferClearOwner(44, Any())
+                val go = CountDownLatch(1)
+                val user = pool.submit { go.await(); operation.request(ClearPlan.USER, false, false) }
+                val system = pool.submit { go.await(); operation.request(ClearPlan.PLATFORM, false, false) }
+                go.countDown()
+                user.get(5, TimeUnit.SECONDS)
+                system.get(5, TimeUnit.SECONDS)
+                assertTrue(operation.cancelRequested)
+                assertTrue(operation.failureRequested)
+                assertEquals(BufferClearPhase.FAILED, operation.cancellationTerminal { false })
+            }
+            val owner = BufferClearOwner(45, Any())
+            assertTrue(owner.request(ClearPlan.TEARDOWN, true, true) and ClearPlan.ACK != 0)
+            assertEquals(0, owner.request(ClearPlan.TEARDOWN, true, true) and ClearPlan.ACK)
+        } finally { pool.shutdownNow() }
+    }
+
     @Test
     fun cancelReturnsWhileDurableStepHoldsIntentLockAndPreventsNextStep() {
         assertEquals(BufferClearPhase.CANCELLED, cancelDuringDurableStep())
@@ -36,11 +109,11 @@ class BufferClearCancellationAdmissionTest {
         val replacement = owner.start(2L)
 
         assertFalse(owner.cancel(old.id))
-        assertFalse(old.cancelRequested.get())
-        assertFalse(replacement.cancelRequested.get())
+        assertFalse(old.cancelRequested)
+        assertFalse(replacement.cancelRequested)
         assertEquals(BufferClearPhase.RUNNING, owner.phase)
         assertTrue(owner.cancel(replacement.id))
-        assertTrue(replacement.cancelRequested.get())
+        assertTrue(replacement.cancelRequested)
     }
 
     @Test
@@ -51,7 +124,7 @@ class BufferClearCancellationAdmissionTest {
         owner.finish(operation, BufferClearPhase.COMPLETED)
 
         assertFalse(owner.cancel(operation.id))
-        assertFalse(operation.cancelRequested.get())
+        assertFalse(operation.cancelRequested)
         assertEquals(BufferClearPhase.COMPLETED, owner.phase)
     }
 
@@ -63,10 +136,10 @@ class BufferClearCancellationAdmissionTest {
         owner.closeAdmission()
 
         assertFalse(owner.cancel(operation.id))
-        assertFalse(operation.cancelRequested.get())
+        assertFalse(operation.cancelRequested)
         assertEquals(BufferClearPhase.RUNNING, owner.phase)
         assertTrue(bufferClearTeardownBeginsFailure(
-            cancelRequested = operation.cancelRequested.get(),
+            cancelRequested = operation.cancelRequested,
             failureAlreadyRequested = false,
         ))
     }
@@ -80,12 +153,12 @@ class BufferClearCancellationAdmissionTest {
 
         assertFalse(owner.cancel(operation.id))
         assertFalse(bufferClearTeardownBeginsFailure(
-            cancelRequested = operation.cancelRequested.get(),
+            cancelRequested = operation.cancelRequested,
             failureAlreadyRequested = false,
         ))
         assertEquals(BufferClearPhase.CANCELLED, bufferClearCancellationTerminal(
             reportFailure = false,
-            cancelRequested = operation.cancelRequested.get(),
+            cancelRequested = operation.cancelRequested,
             serviceDestroying = true,
         ))
     }
@@ -147,10 +220,7 @@ class BufferClearCancellationAdmissionTest {
                         synchronized(intentLock) {
                             if (mayContinue(operation)) attemptedSteps.incrementAndGet()
                         }
-                        bufferClearCancellationTerminal(
-                            reportFailure = false,
-                            cancelRequested = operation.cancelRequested.get(),
-                        )
+                        operation.cancellationTerminal { false }
                     }
                 } catch (_: IOException) {
                     bufferClearTerminalAfterStepFailure()
@@ -166,7 +236,7 @@ class BufferClearCancellationAdmissionTest {
             assertEquals(1L, releaseStep.count)
             assertEquals(0, finishedDurableSteps.get())
             assertFalse(worker.isDone)
-            assertTrue(operation.cancelRequested.get())
+            assertTrue(operation.cancelRequested)
             assertEquals(BufferClearPhase.CANCELLING, owner.phase)
             assertFalse(interrupted.get())
 
@@ -187,7 +257,7 @@ class BufferClearCancellationAdmissionTest {
     }
 
     private fun mayContinue(operation: Operation): Boolean = bufferClearCanContinue(
-        cancelRequested = operation.cancelRequested.get(),
+        cancelRequested = operation.cancelRequested,
         serviceDestroying = false,
         requestedBuffer = ReverbService.BufferSlot.LOOPING,
         activeBuffer = ReverbService.BufferSlot.ONE_SHOT,
@@ -196,9 +266,7 @@ class BufferClearCancellationAdmissionTest {
         currentGeneration = 7L,
     )
 
-    private class Operation(val id: Long) {
-        val cancelRequested = AtomicBoolean(false)
-    }
+    private class Operation(id: Long, lock: Any) : BufferClearOwner(id, lock)
 
     /** Injects the same short ownership monitor used by the Service, separate from worker storage. */
     private class ClearOwner {
@@ -210,35 +278,33 @@ class BufferClearCancellationAdmissionTest {
 
         fun start(id: Long): Operation = synchronized(admissionLock) {
             check(active == null && !closed)
-            Operation(id).also {
+            Operation(id, admissionLock).also {
                 active = it
                 phase = BufferClearPhase.RUNNING
             }
         }
 
-        fun cancel(id: Long): Boolean = requestCurrentBufferClearCancellation(
-            admissionLock = admissionLock,
-            admissionClosed = { closed },
-            currentOperation = { active },
-            matches = { it.id == id },
-            request = {
-                it.cancelRequested.set(true)
-                phase = BufferClearPhase.CANCELLING
-            },
-        )
+        fun cancel(id: Long): Boolean = synchronized(admissionLock) {
+            val owner = active?.takeIf { it.id == id } ?: return@synchronized false
+            val plan = owner.request(ClearPlan.USER, closed, false)
+            if (plan == 0) return@synchronized false
+            phase = ClearPlan.phase(plan)
+            plan and ClearPlan.ACK != 0
+        }
 
         fun closeAdmission() = synchronized(admissionLock) { closed = true }
 
         fun publishProgress(operation: Operation, sample: BufferClearPhase) = synchronized(admissionLock) {
             if (active === operation) {
-                phase = bufferClearProgressPhase(sample, operation.cancelRequested.get())
+                phase = ClearPlan.phase(operation.publication(sample))
             }
         }
 
         fun finish(operation: Operation, terminal: BufferClearPhase) = synchronized(admissionLock) {
             if (active === operation) {
-                phase = terminal
-                active = null
+                val plan = operation.publication(terminal)
+                phase = ClearPlan.phase(plan)
+                if (plan and ClearPlan.RELEASE != 0) active = null
             }
         }
     }

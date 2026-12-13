@@ -158,11 +158,9 @@ internal object CapturePolicy {
     external fun observationRetry(failed: Int): Long
     external fun observationEnd(wall: Long, start: Long, end: Long): Long
     external fun readStartNanos(first: Long, frame: Long, nanos: Long, rate: Int, end: Long, result: LongArray): Boolean
-    external fun clearStart(closed: Boolean, ready: Boolean, destroying: Boolean, executor: Boolean,
-        occupied: Boolean, enabled: Boolean, same: Boolean): Boolean
     external fun clearEligible(cancel: Boolean, destroying: Boolean, same: Boolean, enabled: Boolean,
         accepted: Long, current: Long): Boolean
-    external fun clearStatus(phase: Int, cancel: Boolean, destroying: Boolean, failure: Boolean): Int
+    external fun clearOwnerTable(): ByteArray
     external fun clearProgress(complete: Boolean, total: Long, left: Long, chunks: Int, remaining: Int): Float
     enum class ClearEffect { CURRENT, AWAIT, ADMITTED, SNAPSHOT, RETIRE, PUBLISH }
     const val CLEAR_CANCELLED = 1
