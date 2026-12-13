@@ -2274,8 +2274,9 @@ internal object RecordingIncidentStore {
     }
 
     private fun readPendingRecords(input: DataInputStream, version: Int): List<PendingRecordingSession> {
+        val wire = MarkerScratch()
         return readBoundedRecords(input, MAX_PENDING_INCIDENT_SESSIONS, "Pending recording incident") { records ->
-            val marker = readSessionMarker(records, hasBootCount = version >= 3)
+            val marker = readSessionMarker(records, hasBootCount = version >= 3, wire = wire)
             val resumedAtMillis = records.readLong()
             val endedByMillis = if (version == 1) 0L else records.readLong()
             if (endedByMillis < 0L) throw IOException("Invalid pending capture process-exit boundary")
@@ -2303,8 +2304,9 @@ internal object RecordingIncidentStore {
         output.writeInt(PENDING_MAGIC)
         output.writeByte(PENDING_FORMAT_VERSION)
         output.writeShort(sessions.size)
+        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
         sessions.forEach { session ->
-            writeSessionMarker(output, session.marker)
+            writeSessionMarker(output, session.marker, bytes)
             output.writeLong(session.resumedAtMillis)
             output.writeLong(session.endedByMillis)
         }
@@ -2319,33 +2321,33 @@ internal object RecordingIncidentStore {
         if (sessions.any { it.endedByMillis < 0L }) throw IOException("Invalid pending capture process-exit boundary")
     }
 
-    private fun readSessionMarker(input: DataInputStream, hasBootCount: Boolean) = ActiveRecordingSessionMarker(
-        armed = input.readBoolean(),
-        pid = input.readInt(),
-        processStartElapsedRealtimeMillis = input.readLong(),
-        armedAtMillis = input.readLong(),
-        armedElapsedRealtimeMillis = input.readLong(),
-        packageLastUpdateTimeMillis = input.readLong(),
-        bootCount = if (hasBootCount) input.readInt() else -1,
-    ).also { marker ->
-        if (marker.pid <= 0 || marker.processStartElapsedRealtimeMillis < 0L ||
-            marker.armedAtMillis <= 0L || marker.armedElapsedRealtimeMillis < 0L || marker.bootCount < -1
-        ) {
+    private class MarkerScratch {
+        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
+        val fields = LongArray(RecordingMarkerWire.FIELDS)
+    }
+
+    private fun readSessionMarker(input: DataInputStream, hasBootCount: Boolean, wire: MarkerScratch = MarkerScratch()): ActiveRecordingSessionMarker {
+        input.readFully(wire.bytes, 0, if (hasBootCount) RecordingMarkerWire.CURRENT else RecordingMarkerWire.LEGACY)
+        val fields = wire.fields
+        if (!RecordingMarkerWire.decode(wire.bytes, hasBootCount, fields)) {
             throw IOException("Invalid recording session marker")
         }
+        return ActiveRecordingSessionMarker(
+            armed = fields[0] != 0L, pid = fields[1].toInt(), processStartElapsedRealtimeMillis = fields[2],
+            armedAtMillis = fields[3], armedElapsedRealtimeMillis = fields[4], packageLastUpdateTimeMillis = fields[5],
+            bootCount = fields[6].toInt(),
+        )
     }
 
     private fun writeSessionMarker(
         output: DataOutputStream,
         marker: ActiveRecordingSessionMarker,
+        bytes: ByteArray = ByteArray(RecordingMarkerWire.CURRENT),
     ) {
-        output.writeBoolean(marker.armed)
-        output.writeInt(marker.pid)
-        output.writeLong(marker.processStartElapsedRealtimeMillis)
-        output.writeLong(marker.armedAtMillis)
-        output.writeLong(marker.armedElapsedRealtimeMillis)
-        output.writeLong(marker.packageLastUpdateTimeMillis)
-        output.writeInt(marker.bootCount)
+        if (!RecordingMarkerWire.encode(bytes, marker.armed, marker.pid, marker.processStartElapsedRealtimeMillis,
+                marker.armedAtMillis, marker.armedElapsedRealtimeMillis, marker.packageLastUpdateTimeMillis, marker.bootCount)
+        ) throw IOException("Unable to encode recording session marker")
+        output.write(bytes)
     }
 
     private fun readHistory(file: AtomicFile): List<RecordingIncident> {

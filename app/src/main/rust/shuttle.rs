@@ -105,3 +105,4 @@ mod library_jni;
 mod no_replace;
 mod capture_writer_jni;
 mod save_manifest;
+mod incident_marker;
