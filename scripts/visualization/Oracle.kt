@@ -1,4 +1,4 @@
-// Host-only DTOs. Compile with the actual production AudioVisualizationAnalyzer.kt.
+// Host-only DTOs. Compile with the test-only Kotlin AudioVisualizationAnalyzer.kt.
 package app.smallthingz.reverb
 
 import java.io.DataOutputStream

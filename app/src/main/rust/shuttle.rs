@@ -69,7 +69,5 @@ pub unsafe extern "C" fn reverb_shuttle_tile(
 
 mod library;
 
-#[cfg(feature = "visualization")]
 mod visualization;
-#[cfg(feature = "visualization")]
 mod visualization_ffi;

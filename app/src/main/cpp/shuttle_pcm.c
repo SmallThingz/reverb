@@ -20,12 +20,7 @@ _Static_assert(sizeof(intptr_t) <= sizeof(jlong), "Shuttle FIR handle must fit i
 #define SHUTTLE_TILE_FRAMES 128
 
 typedef struct {
-#ifdef REVERB_RUST_SHUTTLE
     int16_t pcm[(SHUTTLE_MAX_SOURCE_FRAMES + 2 * SHUTTLE_MAX_RADIUS) * SHUTTLE_MAX_CHANNELS];
-#else
-    uint8_t pcm[SHUTTLE_MAX_SOURCE_FRAMES * SHUTTLE_MAX_CHANNELS * 2];
-    double weights[SHUTTLE_MAX_RADIUS * 2 + 1];
-#endif
     float table[SHUTTLE_TABLE_COUNT];
     float output[SHUTTLE_OUTPUT_BLOCK_FRAMES * SHUTTLE_MAX_CHANNELS];
 } ShuttleScratch;
@@ -45,15 +40,11 @@ static int admitted(JNIEnv *env, jobject checkpoint, jmethodID run) {
     return !(*env)->ExceptionCheck(env);
 }
 
-#ifdef REVERB_RUST_SHUTTLE
 /* Geometry was checked at JNI admission. Rust owns the entire DSP tile, not JNI lifetimes. */
 extern void reverb_shuttle_tile(int16_t *pcm, const float *table, float *output,
         int source_frames, int channels, int reverse, int output_frames, double step,
         int radius, int first, int end);
 
-#else
-#include "shuttle_compat.h"
-#endif
 
 JNIEXPORT jlong JNICALL
 Java_app_smallthingz_reverb_ShuttlePcmNative_createScratchNative(
@@ -115,11 +106,7 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
     /* The Kotlin worker owns scratch exclusively. No array stays pinned across a callback. */
     ShuttleScratch *scratch = (ShuttleScratch *)(intptr_t)handle;
     int radius = source_step > 1.0 ? (int)ceil(32.0 * source_step / 0.9) : 0;
-#ifdef REVERB_RUST_SHUTTLE
     int16_t *pcm = scratch->pcm + radius * channels;
-#else
-    uint8_t *pcm = scratch->pcm;
-#endif
     (*env)->GetByteArrayRegion(env, input, (jsize)first_byte, byte_count, (jbyte *)pcm);
     if ((*env)->ExceptionCheck(env)) return NULL;
     jfloatArray result = NULL;
@@ -129,13 +116,8 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
         int end = first + SHUTTLE_TILE_FRAMES - first % SHUTTLE_TILE_FRAMES;
         if (end > block + SHUTTLE_OUTPUT_BLOCK_FRAMES) end = block + SHUTTLE_OUTPUT_BLOCK_FRAMES;
         if (end > sample_frames) end = sample_frames;
-#ifdef REVERB_RUST_SHUTTLE
         reverb_shuttle_tile(pcm, scratch->table, scratch->output + (first - block) * channels,
                 source_frames, channels, reverse, output_frames, source_step, radius, first, end);
-#else
-        compatibility_tile(scratch, source_frames, channels, reverse, output_frames,
-                           source_step, radius, first, end, block);
-#endif
         first = end;
         if (end == sample_frames && !admitted(env, checkpoint, run)) return NULL;
         if (end < sample_frames && end - block < SHUTTLE_OUTPUT_BLOCK_FRAMES) continue;

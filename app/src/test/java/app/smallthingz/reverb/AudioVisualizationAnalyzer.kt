@@ -470,19 +470,3 @@ internal class AudioVisualizationAnalyzer : VisualizationEngine {
         }
     }
 }
-
-internal interface VisualizationEngine {
-    fun reset()
-    fun analyze(
-        array: ByteArray,
-        offset: Int,
-        count: Int,
-        sampleFormat: PcmSampleFormat,
-        channelCount: Int,
-        sampleRate: Int,
-        silenceSuppressed: Boolean = false,
-        bufferSlot: ReverbService.BufferSlot? = null,
-        captureCommandGeneration: Long = Long.MIN_VALUE,
-        captureContinuityGeneration: Long = Long.MIN_VALUE,
-    ): ReverbService.VisualizationFrame
-}

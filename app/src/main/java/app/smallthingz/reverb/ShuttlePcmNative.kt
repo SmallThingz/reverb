@@ -2,22 +2,13 @@ package app.smallthingz.reverb
 
 import java.io.Closeable
 
-/** Shuttle-only FIR batching. Null preserves the Kotlin path when this ABI is unavailable. */
+/** Shuttle-only FIR batching. The Rust kernel is required. */
 internal object ShuttlePcmNative {
     // A 24 ms grain at 96 kHz and the 3x audible cap, plus independently rounded endpoints.
     internal const val MAX_SOURCE_FRAMES = 6_913
     // Runnable.run is an Android interface method, so shrinking cannot rename this JNI entry.
     private val admissionCheckpoint = Runnable { checkPcmConversionNotInterrupted() }
-    private val available: Boolean by lazy {
-        try {
-            System.loadLibrary("reverb_file_move")
-            true
-        } catch (_: LinkageError) {
-            false
-        } catch (_: SecurityException) {
-            false
-        }
-    }
+    init { System.loadLibrary("reverb_file_move") }
 
     private val workerScratch = ThreadLocal<Scratch>()
 
@@ -36,12 +27,11 @@ internal object ShuttlePcmNative {
 
     private class Scratch : Closeable {
         private var handle = 0L
-        private var inUse = false
+        var inUse = false
+            private set
 
-        inline fun render(action: (Long) -> FloatArray): FloatArray? {
-            // JNI invokes admission on this thread. A nested call can use Kotlin without
-            // overwriting the outer filter's PCM or weights.
-            if (inUse) return null
+        inline fun render(action: (Long) -> FloatArray): FloatArray {
+            check(!inUse) { "Nested shuttle scratch use" }
             inUse = true
             try {
                 if (handle == 0L) {
@@ -69,7 +59,7 @@ internal object ShuttlePcmNative {
         outputFrames: Int,
         sampleFrames: Int,
         sourceStep: Double,
-    ): FloatArray? {
+    ): FloatArray {
         require(channelCount in 1..2)
         require(firstSourceFrame >= 0 && sourceFrames > 0)
         require((firstSourceFrame.toLong() + sourceFrames) * channelCount * 2 <= input.size)
@@ -78,8 +68,9 @@ internal object ShuttlePcmNative {
         require(outputFrames == 1 || sourceStep == (sourceFrames - 1).toDouble() / (outputFrames - 1))
         checkPcmConversionNotInterrupted()
         // Short rounding geometries reach a step of six even though audible speed is capped at three.
-        if (sourceStep <= 1.0 || sourceFrames > MAX_SOURCE_FRAMES || sourceStep > 6.0 || !available) return null
-        val run = workerScratch.get()
+        require(sourceFrames <= MAX_SOURCE_FRAMES && sourceStep <= 6.0)
+        // Nested admission must not overwrite active scratch.
+        val run = workerScratch.get()?.takeUnless { it.inUse }
         val scratch = run ?: Scratch()
         val result = try {
             scratch.render { handle ->

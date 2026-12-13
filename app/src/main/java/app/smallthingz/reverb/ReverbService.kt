@@ -424,7 +424,7 @@ open class ReverbService : Service() {
     }
 
     // Audio-owner-only; lifetimes without a visualizer never allocate FFT scratch.
-    private var visualizationAnalyzer: VisualizationEngine? = null
+    private var visualizationAnalyzer: RustVisualization? = null
     private var visualizationAnalyzerEpoch: Long? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val capturePolicyNotificationRefreshQueued = AtomicBoolean(false)
@@ -5003,7 +5003,7 @@ open class ReverbService : Service() {
         // A packet for this registration may have reached the audio owner before this reset was posted.
         if (epoch != null && visualizationAnalyzerEpoch == epoch) return
         val analyzer = if (createAnalyzer) visualizationAnalyzerForAudioOwner() else visualizationAnalyzer
-        if (BuildConfig.RUST_VISUALIZATION && epoch == null && analyzer is RustVisualization) {
+        if (epoch == null) {
             // Drop both private direct buffers when the final lease goes away.
             visualizationAnalyzer = null
         } else {
@@ -5013,14 +5013,8 @@ open class ReverbService : Service() {
         visualizationAnalyzerEpoch = epoch
     }
 
-    private fun visualizationAnalyzerForAudioOwner(): VisualizationEngine =
-        visualizationAnalyzer ?: (if (BuildConfig.RUST_VISUALIZATION) {
-            try {
-                RustVisualization()
-            } catch (_: UnsatisfiedLinkError) {
-                AudioVisualizationAnalyzer()
-            }
-        } else AudioVisualizationAnalyzer()).also { visualizationAnalyzer = it }
+    private fun visualizationAnalyzerForAudioOwner(): RustVisualization =
+        visualizationAnalyzer ?: RustVisualization().also { visualizationAnalyzer = it }
 
     private fun publishVisualization(array: ByteArray, offset: Int, count: Int,
         slot: BufferSlot, read: CaptureReadIdentity) {
@@ -6589,7 +6583,7 @@ open class ReverbService : Service() {
         companion object {
             val EMPTY = VisualizationFrame(
                 activity = 0f,
-                bins = FloatArray(AudioVisualizationAnalyzer.OUTPUT_BINS),
+                bins = FloatArray(RustVisualization.OUTPUT_BINS),
             )
         }
     }

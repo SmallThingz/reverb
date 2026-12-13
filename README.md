@@ -39,6 +39,9 @@ Forked from `Echo`, now reworked and shipped as `Reverb`.
 
 ## 🛠️ Build
 
+All Android builds require the [pinned Rust compiler, rust-src and offline Cargo
+cache](docs/rust-shuttle.md) as well as the Android SDK and NDK. Prepare them first.
+
 ```bash
 python3 scripts/bootstrap-native-ui.py
 ./gradlew :app:assembleDebug

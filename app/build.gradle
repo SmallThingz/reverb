@@ -27,8 +27,13 @@ def releaseSigningReady =
         releaseKeyAlias &&
         releaseKeyPassword
 
-def reverbRust = providers.gradleProperty('reverbRust').orNull == 'true'
-def rustVisual = reverbRust && providers.gradleProperty('reverbRustVisualization').orNull == 'true'
+// JVM tests exercise the same Rust entry points as Android, without a runtime fallback.
+def hostJni = layout.buildDirectory.dir('host-jni')
+def buildHostJni = tasks.register('buildHostJni', Exec) {
+    workingDir rootProject.projectDir
+    environment 'JAVA_HOME', System.getProperty('java.home')
+    commandLine 'sh', 'scripts/build-host-jni.sh', hostJni.get().asFile.absolutePath
+}
 android {
     namespace = 'app.smallthingz.reverb'
     compileSdk = 37
@@ -48,17 +53,9 @@ android {
 
     defaultConfig{
         applicationId "app.smallthingz.reverb"
-        buildConfigField "boolean", "RUST_UI", reverbRust.toString()
-        buildConfigField "boolean", "RUST_VISUALIZATION", rustVisual.toString()
         minSdk = 28
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64', 'riscv64' }
         targetSdk = 37
-        externalNativeBuild {
-            cmake {
-                arguments "-DREVERB_RUST_VISUALIZATION=" + (rustVisual ? 'ON' : 'OFF')
-                arguments "-DREVERB_RUST_SHUTTLE=" + (reverbRust ? 'ON' : 'OFF')
-            }
-        }
         versionCode 11
         versionName "0.1.4"
     }
@@ -113,6 +110,8 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all {
+            dependsOn buildHostJni
+            systemProperty 'java.library.path', hostJni.get().asFile.absolutePath
             // Host I/O fixtures inspect owned file/channel descriptors on modular JDKs.
             jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED',
                 '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED'

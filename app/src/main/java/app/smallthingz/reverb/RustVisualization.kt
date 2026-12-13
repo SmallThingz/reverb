@@ -4,6 +4,8 @@ import java.nio.ByteBuffer
 
 /** Single audio owner only. Native memory lives exactly as long as its private buffers. */
 internal class RustVisualization : VisualizationEngine {
+    companion object { const val OUTPUT_BINS = 8 }
+
     init { System.loadLibrary("reverb_file_move") }
 
     private external fun stateBytes(): Int
@@ -38,7 +40,7 @@ internal class RustVisualization : VisualizationEngine {
         require(offset >= 0 && offset <= array.size - count)
         if (count > scratch.capacity()) scratch = ByteBuffer.allocateDirect(count)
         // The UI may retain published frames, so never reuse a published bin array.
-        val bins = FloatArray(AudioVisualizationAnalyzer.OUTPUT_BINS)
+        val bins = FloatArray(OUTPUT_BINS)
         val activity = try {
             read(storage, scratch, array, offset, count, width, channelCount, sampleRate,
                 initialize, pendingReset, bins)
@@ -51,4 +53,20 @@ internal class RustVisualization : VisualizationEngine {
         return ReverbService.VisualizationFrame(activity, bins, silenceSuppressed, bufferSlot,
             captureCommandGeneration, captureContinuityGeneration)
     }
+}
+
+internal interface VisualizationEngine {
+    fun reset()
+    fun analyze(
+        array: ByteArray,
+        offset: Int,
+        count: Int,
+        sampleFormat: PcmSampleFormat,
+        channelCount: Int,
+        sampleRate: Int,
+        silenceSuppressed: Boolean = false,
+        bufferSlot: ReverbService.BufferSlot? = null,
+        captureCommandGeneration: Long = Long.MIN_VALUE,
+        captureContinuityGeneration: Long = Long.MIN_VALUE,
+    ): ReverbService.VisualizationFrame
 }

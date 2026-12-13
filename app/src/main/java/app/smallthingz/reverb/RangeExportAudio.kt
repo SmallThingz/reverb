@@ -737,35 +737,19 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
         .coerceIn(1, inputFrames)
     val output = ByteArray(outputFrames * frameBytes)
 
-    fun readOriented(frame: Int, channel: Int): Float {
-        val logicalFrame = frame.coerceIn(0, inputFrames - 1)
-        val sourceFrame = if (reverse) inputFrames - 1 - logicalFrame else logicalFrame
-        return input.readPcm16(sourceFrame * channelCount + channel).toFloat()
-    }
     fun write(frame: Int, channel: Int, value: Float) = output.writePcm16(
         frame * channelCount + channel,
         value.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()),
     )
     val sourceStep = if (outputFrames == 1) speed.toDouble() else
         (inputFrames - 1).toDouble() / (outputFrames - 1)
-    ShuttlePcmNative.filter(input, 0, inputFrames, channelCount, reverse,
-        outputFrames, outputFrames, sourceStep)?.let { samples ->
-        for (frame in 0 until outputFrames) {
-            if ((frame and 127) == 0) checkPcmConversionNotInterrupted()
-            for (channel in 0 until channelCount) write(frame, channel, samples[frame * channelCount + channel])
-        }
-        checkPcmConversionNotInterrupted()
-        return output
-    }
-    // Preserve the integer midpoint and full-grain phase used by the native filter.
-    val converter = PcmRateConverter(inputFrames, sourceStep, ::readOriented)
+    val samples = ShuttlePcmNative.filter(input, 0, inputFrames, channelCount, reverse,
+        outputFrames, outputFrames, sourceStep)
     for (frame in 0 until outputFrames) {
-        val sourcePosition = if (outputFrames == 1) (inputFrames / 2).toDouble()
-            else frame.toDouble() * (inputFrames - 1) / (outputFrames - 1)
-        for (channel in 0 until channelCount) {
-            write(frame, channel, converter.sample(sourcePosition, channel))
-        }
+        if ((frame and 127) == 0) checkPcmConversionNotInterrupted()
+        for (channel in 0 until channelCount) write(frame, channel, samples[frame * channelCount + channel])
     }
+    checkPcmConversionNotInterrupted()
     return output
 }
 

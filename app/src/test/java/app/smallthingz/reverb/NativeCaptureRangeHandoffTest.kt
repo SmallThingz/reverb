@@ -139,10 +139,10 @@ class NativeCaptureRangeHandoffTest {
         repeat(4) {
             held.removeAt(0).run()
             assertTrue(read<Boolean>(recorder, "visualizationFaulted"))
-            assertNull(read<AudioVisualizationAnalyzer?>(recorder, "visualizationAnalyzer"))
+            assertNull(read<RustVisualization?>(recorder, "visualizationAnalyzer"))
         }
         held.removeAt(0).run()
-        val analyzer = checkNotNull(read<AudioVisualizationAnalyzer?>(recorder, "visualizationAnalyzer"))
+        checkNotNull(read<RustVisualization?>(recorder, "visualizationAnalyzer"))
         assertFalse(read<Boolean>(recorder, "visualizationFaulted"))
 
         acceptsPosts = false
@@ -155,11 +155,9 @@ class NativeCaptureRangeHandoffTest {
         recorder.clearVisualizationCallback(home)
         assertNull(mailbox.current())
         write(recorder, "visualizationFaulted", true)
-        write(analyzer, "smoothedActivity", .55f)
         held.single().run()
         assertFalse(read<Boolean>(recorder, "visualizationFaulted"))
-        assertSame(analyzer, read<AudioVisualizationAnalyzer?>(recorder, "visualizationAnalyzer"))
-        assertEquals(0f, read<Float>(analyzer, "smoothedActivity"), 0f)
+        assertNull(read<RustVisualization?>(recorder, "visualizationAnalyzer"))
     }
 
     @Test fun snapshotArrivalAndPredictiveCloseKeepThePreDetachSource() {

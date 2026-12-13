@@ -6,14 +6,14 @@ out=$(mktemp -d)
 echo "Raw results: $out"
 : "${JAVA_HOME:?set JAVA_HOME to a JDK}"
 git show "${REVERB_BASELINE:-142bae7419055ffc219f0336822dc866c1435549}:app/src/main/cpp/shuttle_pcm.c" > "$out/base.c"
-rustup run nightly-2025-09-18 cargo build --release --frozen \
+RUSTUP_AUTO_INSTALL=0 rustup run nightly-2025-09-18 cargo build --release --frozen \
     --target-dir "$out/cargo" --manifest-path app/src/main/rust/Cargo.toml
-for mode in base c rust; do
+for mode in base rust; do
     source=$PWD/app/src/main/cpp/shuttle_pcm.c
     args=()
     case "$mode" in
         base) source=$out/base.c ;;
-        rust) args=(-DREVERB_RUST_SHUTTLE "$out/cargo/release/libreverb_shuttle.a") ;;
+        rust) args=("$out/cargo/release/libreverb_shuttle.a") ;;
     esac
     "${CC:-clang}" -O3 -std=c11 -Wall -Wextra -Werror \
         -fno-fast-math -fno-associative-math -ffp-contract=off \
@@ -22,8 +22,8 @@ for mode in base c rust; do
 done
 cd "$out"
 for run in 1 2 3 4 5; do
-    modes="base c rust"
-    if ((run % 2 == 0)); then modes="rust c base"; fi
+    modes="base rust"
+    if ((run % 2 == 0)); then modes="rust base"; fi
     for mode in $modes; do
         "./$mode" "$mode.$run.bin" > "$mode.$run.txt"
         cmp base.1.bin "$mode.$run.bin"
@@ -42,7 +42,7 @@ def timings(mode):
     return {key: median(times) for key, times in values.items()}
 
 base = timings('base')
-for mode in ('c', 'rust'):
+for mode in ('rust',):
     groups = defaultdict(list)
     for key, us in timings(mode).items():
         channels, reverse, src, dst = key

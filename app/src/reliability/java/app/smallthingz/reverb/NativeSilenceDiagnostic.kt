@@ -72,7 +72,7 @@ internal fun verifyNativeSilenceDiagnostic(instrumentation: Instrumentation, rep
             check(!spectrum.invalidSamples) { "Non-finite microphone input" }
             spectrum.accumulateGraphPeaks(peaks)
         })
-    val visualizer = AudioVisualizationAnalyzer()
+    val visualizer = RustVisualization()
     val sums = DoubleArray(300 * channels.channelCount)
     val maxima = DoubleArray(sums.size)
     val counts = IntArray(300)

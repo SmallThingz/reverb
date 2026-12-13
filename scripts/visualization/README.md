@@ -1,15 +1,14 @@
 # Display analyzer parity probe
 
 The standalone Rust analyzer has no heap allocations and consumes a borrowed PCM
-slice. It is **not** selected by the production Android app. It does not alter
-recording or improve the background path. The existing Kotlin analyzer remains
-the oracle until device qualification.
+slice. It is required by the production Android app. It does not alter
+recording or improve the background path. The Kotlin analyzer is a test-only oracle.
 
 On Linux x86-64 with Rust 1.90+, a JDK and Kotlin 2.x:
 
     scripts/visualization/check.sh
 
-The Kotlin oracle compiles the actual AudioVisualizationAnalyzer.kt with minimal
+The Kotlin oracle compiles the test-only AudioVisualizationAnalyzer.kt with minimal
 host-only DTOs, generates deterministic synthetic PCM and expected outputs, and
 replays the 8 ms subset after warm-up. The Rust runner checks the raw bits of
 the activity value and all eight shape bins for **every** fixture. Cases include
@@ -40,11 +39,9 @@ single samples. The shell also compiles the Rust module in a no_std wrapper.
   UI frame freshness, recording during visualization failure, and detached idle
   CPU/RAM separately. Do not enable a backend solely on host timing.
 
-## Experimental JNI path (off by default)
+## Required JNI path
 
-Enable only for device qualification using both Gradle properties
-`-PreverbRust=true -PreverbRustVisualization=true`. This adds two JNI exports to
-the existing DSO. The private direct buffers contain aligned analyzer state and
+Two JNI exports in the existing DSO perform sizing and analysis. The private direct buffers contain aligned analyzer state and
 6 KiB of PCM scratch (grows for larger reads). Each admitted nonempty batch
 copies only the input region, clears the scratch after use and returns activity
 plus eight bins in one JNI call. No steady-state allocations beyond the existing

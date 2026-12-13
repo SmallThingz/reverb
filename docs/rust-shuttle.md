@@ -1,36 +1,51 @@
-# Android shuttle FIR
+# Required Android Rust build
 
-The default build, including F-Droid, needs no Rust compiler. The opt-in backend
-replaces only the PCM16 shuttle filter in the existing JNI library, not Android
-capture, file movement, playback lifecycle or web UI. Only one kernel is linked.
-The Kotlin fallback still handles unavailable libraries and unsupported geometry.
+Every app variant uses Rust for shuttle FIR, Library row gesture decisions and
+display analysis. There is no backend switch. Kotlin still owns Android Views,
+capture lifecycle, frame publication and the shared coefficient table. C
+validates JNI bounds and manages scratch and admission. The app loads one
+`libreverb_file_move.so` per ABI.
 
-RISC-V Android needs a source build of core. Explicitly provision the pinned
-compiler and its build-std cache first (Linux example):
+## Prerequisites
+
+Prepare JDK, SDK 37, NDK 29.0.14206865 and CMake 3.22.1. Explicitly provision
+Rust and the matching build-std cache **before** building, including for CI and
+F-Droid. The following optional provisioning commands require network access;
+alternatively restore the same prepopulated Rust toolchain and Cargo cache.
 
     rustup toolchain install nightly-2025-09-18 --profile minimal --component rust-src
-    cargo +nightly-2025-09-18 build --manifest-path app/src/main/rust/Cargo.toml --locked -Zbuild-std=core --release --target riscv64-linux-android --target-dir app/build/rust-prefetch
+    rustup run nightly-2025-09-18 cargo build --manifest-path app/src/main/rust/Cargo.toml --locked -Zbuild-std=core --release --target riscv64-linux-android --target-dir app/build/rust-prefetch
+
+With cached Gradle distribution and dependencies:
+
     python3 scripts/bootstrap-native-ui.py
-    ./gradlew -PreverbRust=true :app:assembleDebug
+    ./gradlew --offline :app:assembleDebug
 
-CMake uses frozen Cargo builds, no implicit toolchain install. The release static
-library has no third-party crate dependencies. C validates dimensions, owns
-the scratch buffer, calls admission every 128 frames and publishes 2305-frame
-blocks. Rust borrows raw PCM and output only during each tile. It extends edge
-samples once per grain to remove tap clamps. Float subtraction and tap order
-must match Kotlin; do not enable fast math.
+CMake runs the pinned compiler via rustup without auto-install and uses Cargo
+`--frozen`. Missing inputs are build failures. All five ABIs compile core from
+source because riscv64 Android lacks prebuilt standard libraries. The Android
+linker is supplied by the NDK. Do not enable fast math: tap order and float
+subtraction precision are part of PCM compatibility.
 
-Host checks with JDK headers under JAVA_HOME, Linux GCC/gcov and Clang:
+## Qualification
 
-    scripts/test_native_shuttle_host.sh --output-dir app/build/check-c
-    REVERB_RUST_SHUTTLE=1 scripts/test_native_shuttle_host.sh --output-dir app/build/check-rust
-    CC=clang scripts/benchmark_shuttle_host.sh
+Linux host checks require JAVA_HOME (JDK headers), Kotlin 2.x, GCC/gcov and
+rustup on PATH. Gradle unit tests build the Linux host JNI library too.
 
-The benchmark requires the baseline commit in local Git history. It compares
-all result bytes across five alternating process-CPU trials using mock JNI.
-Unity tests the low-level boundary only; production bypasses JNI there.
-The sanitizer harness instruments C, not the Rust archive. Before removing C,
-verify both packaged builds on Android, including five ABI ELF alignment/load,
-RangePreviewContinuityReliability raw float and PCM equivalence, cancellation,
-storage rename, release size and real-device preview CPU. Host timings say
-nothing about background recording power.
+    scripts/test-rust-jni.sh
+    scripts/visualization/check-jni.sh
+    scripts/test_native_shuttle_host.sh --output-dir app/build/check-rust
+    CC=gcc scripts/benchmark_shuttle_host.sh
+
+The first check exercises the production JNI boundary against 512 gesture
+cases and raw Kotlin scalar FIR values. The sanitizer covers C, not Rust.
+The benchmark compares five alternating trials byte-for-byte with a pre-Rust
+commit available in local Git history. The 6,913-source-frame, step ≤6 limit
+is for bounded shuttle grains, not the general file-rate converter. Unmodified
+forward playback still avoids filtering. Reverse and decimated grains use Rust.
+
+Host parity and ELF links do not qualify the APK. Test release shrinking, APK
+alignment, actual load and symbol resolution, UI gestures, visualization detach
+and reconnect, RangePreviewContinuityReliability, cancellation, storage rename
+and per-device CPU and memory before release. No background savings follow
+from a display or preview benchmark.

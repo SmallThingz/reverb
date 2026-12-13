@@ -53,7 +53,7 @@ class VisualizationFrameOwnershipTest {
     @Test fun queuedFrameCannotCrossSwitchStopRestartOrTeardown() {
         val mailbox = IdentityFrameMailbox<Any, ReverbService.VisualizationFrame>()
         val registration = requireNotNull(mailbox.register(Any()))
-        val analyzer = AudioVisualizationAnalyzer()
+        val analyzer = RustVisualization()
         val pcm = ByteArray(Short.SIZE_BYTES)
         fun analyze(command: Long, continuity: Long, slot: ReverbService.BufferSlot) = analyzer.analyze(
             pcm, 0, pcm.size, PcmSampleFormat.PCM_16, 1, 48_000,

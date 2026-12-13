@@ -102,11 +102,6 @@ internal fun alignedShuttleStartFrame(
     // retain their original source position instead of risking shifted or repeated attacks.
     val nativeSamples = ShuttlePcmNative.filter(window, best, grainFrames, channelCount, signedRate < 0f,
         outputFrames, overlap, sourceSpan / outputSpan)
-    val converter = if (nativeSamples != null) null else
-        PcmRateConverter(grainFrames, sourceSpan / outputSpan, PcmFrameSamples { frame, channel ->
-        val oriented = if (signedRate >= 0f) frame else grainFrames - 1 - frame
-        read(window, best + oriented, channel).toFloat()
-    })
     var aaL = 0.0; var bbL = 0.0; var abL = 0.0; var aSumL = 0.0; var bSumL = 0.0
     var aaR = 0.0; var bbR = 0.0; var abR = 0.0; var aSumR = 0.0; var bSumR = 0.0
     var aMinL = Double.POSITIVE_INFINITY; var aMaxL = Double.NEGATIVE_INFINITY
@@ -115,10 +110,9 @@ internal fun alignedShuttleStartFrame(
     var bMinR = Double.POSITIVE_INFINITY; var bMaxR = Double.NEGATIVE_INFINITY
     for (frame in 0 until overlap) {
         if ((frame and 127) == 0) checkPcmConversionNotInterrupted()
-        val position = frame.toDouble() * sourceSpan / outputSpan
         for (channel in 0 until channelCount) {
             val a = read(previousTail, frame, channel)
-            val b = (nativeSamples?.get(frame * channelCount + channel) ?: converter!!.sample(position, channel)).roundToInt()
+            val b = nativeSamples[frame * channelCount + channel].roundToInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toDouble()
             if (channel == 0) {
                 aaL += a * a; bbL += b * b; abL += a * b; aSumL += a; bSumL += b

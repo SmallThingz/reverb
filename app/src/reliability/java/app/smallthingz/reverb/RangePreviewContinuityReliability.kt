@@ -1412,8 +1412,12 @@ private fun qualifyNativeShuttlePcm(result: JSONObject) {
     var linearGates = 0
     for (channels in 1..2) for (reverse in listOf(false, true)) {
         val input = ByteArray(31 * channels * 2) { (it * 73).toByte() }
-        check(ShuttlePcmNative.filter(input, 0, 31, channels, reverse, 31, 31, 1.0) == null) {
-            "Unit-step shuttle must retain the Kotlin linear path"
+        val actual = ShuttlePcmNative.filter(input, 0, 31, channels, reverse, 31, 31, 1.0)
+        for (index in actual.indices) {
+            val frame = if (reverse) 30 - index / channels else index / channels
+            val offset = 2 * (frame * channels + index % channels)
+            val sample = (input[offset].toInt() and 255) or (input[offset + 1].toInt() shl 8)
+            check(actual[index] == sample.toFloat()) { "Unit-step shuttle changed PCM" }
         }
         linearGates++
     }
