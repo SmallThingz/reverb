@@ -65,3 +65,8 @@ pub extern "C" fn main_layers(facts: i32) -> i64 {
 pub extern "C" fn seek(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64 {
     reverb_ui::seek::project(op, duration, start, end, value, aux)
 }
+
+#[no_mangle]
+pub extern "C" fn player_chrome(facts: i32) -> i32 {
+    reverb_ui::seek::player(facts)
+}

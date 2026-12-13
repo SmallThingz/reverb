@@ -29,4 +29,5 @@ fun main() {
     for (event in 0..7) for (target in 0..2) for (duration in intArrayOf(0, 41, 50, 1000, Int.MAX_VALUE))
         for (value in intArrayOf(Int.MIN_VALUE, -1, 0, 17, 80, .5f.toRawBits(), Int.MAX_VALUE))
             println(LibraryRouter.seek(event * 4 + target, duration, 10, 75, value, 1f.toRawBits()))
+    for (facts in 0..8191) println(LibraryRouter.route(0x504c0000, facts))
 }

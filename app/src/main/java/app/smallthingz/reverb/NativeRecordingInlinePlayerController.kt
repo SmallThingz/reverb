@@ -1032,25 +1032,49 @@ internal class NativeRecordingInlinePlayerController(
             return presentationFineSeekKey
         }
 
-        fun presentation(): NativeInlinePlayerPresentation {
-            val displayActive = input.screenActive && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-            val enabled = displayActive &&
-                prepared && trimMode && !trimSaving && !playbackBookkeeping.released && !isScrubbing &&
-                !playbackBookkeeping.fineSeekShuttleActive && !backActive
-            val state = LibraryPlayerUiState(key, prepared, isPlaying, duration, currentPosition, trimMode, trimSaving,
-                trimStartMillis, trimEndMillis, fineSeekTarget, trimError, enabled, backActive, backProgress, backDirection,
-                preparing = trimPlaybackStarting || !trimMode && RecordingPlayback.state.value.let { playback ->
-                    playback.matches(recording) && recordingPlaybackPhase(playback.playing, playback.wantsPlayback) ==
-                        RecordingPlaybackPhase.PREPARING
-                },
-                playbackAnchor = if (isScrubbing || playbackBookkeeping.fineSeekShuttleActive) null
-                    else if (trimMode) trimClock
-                    else RecordingPlayback.state.value.takeIf { it.matches(recording) }?.playbackAnchor,
-                playbackDisplayActive = displayActive,
-                seekReady = if (trimMode) prepared else RecordingPlayback.canScrub(recording))
-            val fineSeek = SpringFineSeekBinding((prepared || !trimMode) && !trimSaving, isPlaying || trimPlaybackStarting, duration.toFloat() / 1000f,
-                currentFineSeekInteractionKey(), fineSeekTogglePlayback, fineSeekInteractionStart,
+        private var lastPlayerFacts = -1
+        private var playerChrome = 0
+        private var lastFineSeek: SpringFineSeekBinding? = null
+
+        private fun fineSeekBinding(): SpringFineSeekBinding {
+            val enabled = playerChrome and 64 != 0
+            val playing = playerChrome and 128 != 0
+            val seconds = duration.toFloat() / 1000f
+            val key = currentFineSeekInteractionKey()
+            val previous = lastFineSeek
+            if (previous != null && previous.enabled == enabled && previous.isPlaying == playing &&
+                previous.durationSeconds == seconds && previous.interactionKey == key) return previous
+            return SpringFineSeekBinding(enabled, playing, seconds, key, fineSeekTogglePlayback, fineSeekInteractionStart,
                 fineSeekBeginAdjust, fineSeekAdjust, fineSeekUpdateShuttle, fineSeekEndAdjust, fineSeekCancelAdjust)
+                .also { lastFineSeek = it }
+        }
+
+        fun presentation(): NativeInlinePlayerPresentation {
+            val playback = if (trimMode) null else RecordingPlayback.state.value.takeIf { it.matches(recording) }
+            val preparing = playback != null &&
+                recordingPlaybackPhase(playback.playing, playback.wantsPlayback) == RecordingPlaybackPhase.PREPARING
+            val facts = inlinePlayerFacts(prepared, trimMode, trimSaving, playbackBookkeeping.released,
+                input.screenActive, lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) or
+                (if (isScrubbing) 64 else 0) or (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
+                (if (backActive) 256 else 0) or (if (trimPlaybackStarting) 512 else 0) or
+                (if (isPlaying) 1024 else 0) or (if (preparing) 2048 else 0) or
+                (if (!trimMode && RecordingPlayback.canScrub(recording)) 4096 else 0)
+            // Keep continuous progress and the live clock out of the discrete cache.
+            if (facts != lastPlayerFacts) {
+                playerChrome = inlinePlayerChrome(facts)
+                lastPlayerFacts = facts
+            }
+            val state = LibraryPlayerUiState(key, prepared, isPlaying, duration, currentPosition, trimMode, trimSaving,
+                trimStartMillis, trimEndMillis, fineSeekTarget, trimError, playerChrome and 1 != 0, backActive,
+                backProgress, backDirection, preparing = playerChrome and 4 != 0,
+                playbackAnchor = when (playerChrome and 24) {
+                    8 -> trimClock
+                    16 -> playback?.playbackAnchor
+                    else -> null
+                },
+                playbackDisplayActive = playerChrome and 2 != 0,
+                seekReady = playerChrome and 32 != 0)
+            val fineSeek = fineSeekBinding()
             val previousWaveform = lastWaveform
             val detailAvailable = waveformPass == RangeWaveformPass.DETAIL
             if (previousWaveform == null || lastCoarse !== coarseWaveform || lastDetail !== detailWaveform ||

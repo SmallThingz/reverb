@@ -91,3 +91,10 @@ in milliseconds. Add 0 (playhead), 1 (start), or 2 (end) to the operation:
 accessible endpoint (value = raw f32 seconds, result = raw f64 milliseconds),
 28 pointer move (value/aux = raw f32 x/width). Read paired bounds high word
 first. A playhead move returns the cursor instead. No playback is available.
+
+`player_chrome(facts)` uses sample UI state, never actual audio. Bits 0–12:
+prepared, trim mode, saving, released, visible, resumed, scrubbing, shuttle,
+Back preview, trim starting, playing, ordinary preparing, ordinary scrub
+available. Bits 0–2 of the result enable trim controls, active display and
+preparing indicator. Bits 3–4 select no clock, trim clock or ordinary clock.
+Bits 5–7 set seek readiness, fine-seek enablement and the playing indicator.

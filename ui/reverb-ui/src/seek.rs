@@ -153,3 +153,54 @@ mod tests {
         );
     }
 }
+
+/// Projection of the active recording revision. For a real boundary callback,
+/// the host supplies live row ownership and window focus as the VISIBLE bit.
+pub fn player(facts: i32) -> i32 {
+    const PREPARED: i32 = 1;
+    const TRIM: i32 = 2;
+    const SAVING: i32 = 4;
+    const RELEASED: i32 = 8;
+    const VISIBLE: i32 = 16;
+    const RESUMED: i32 = 32;
+    const SCRUB: i32 = 64;
+    const SHUTTLE: i32 = 128;
+    const BACK: i32 = 256;
+    const STARTING: i32 = 512;
+    const PLAYING: i32 = 1024;
+    const PREPARING: i32 = 2048;
+    const CAN_SCRUB: i32 = 4096;
+    let active = facts & (VISIBLE | RESUMED) == VISIBLE | RESUMED;
+    let ready = facts & PREPARED != 0;
+    let trim = facts & TRIM != 0;
+    let dragging = facts & (SCRUB | SHUTTLE) != 0;
+    let fine = facts & SAVING == 0 && (ready || !trim);
+    let edit = active && trim && fine && !dragging && facts & (BACK | RELEASED) == 0;
+    let preparing = facts & STARTING != 0 || (!trim && facts & PREPARING != 0);
+    let clock = if dragging {
+        0
+    } else if trim {
+        8
+    } else {
+        16
+    };
+    let seek = if trim { ready } else { facts & CAN_SCRUB != 0 };
+    i32::from(edit)
+        | (i32::from(active) << 1)
+        | (i32::from(preparing) << 2)
+        | clock
+        | (i32::from(seek) << 5)
+        | (i32::from(fine) << 6)
+        | (i32::from(facts & (PLAYING | STARTING) != 0) << 7)
+}
+
+#[test]
+fn a_gesture_owns_the_clock_but_back_alone_only_blocks_trim_input() {
+    let ready = 1 | 2 | 16 | 32;
+    assert_eq!(player(ready), 1 | 2 | 8 | 32 | 64);
+    assert_eq!(player(ready | 64), 2 | 32 | 64);
+    assert_eq!(player(ready | 128), 2 | 32 | 64);
+    assert_eq!(player(ready | 256), 2 | 8 | 32 | 64);
+    assert_eq!(player(ready | 4), 2 | 8 | 32);
+    assert_eq!(player(2048 | 4096), 4 | 16 | 32 | 64);
+}
