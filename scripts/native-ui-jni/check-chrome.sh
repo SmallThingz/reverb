@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,player_chrome,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,player_chrome,player_controls,recording_menu,retention_amount,retention_form,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -62,6 +62,7 @@ for (let event = 0; event < 8; event++) for (let target = 0; target < 3; target+
     for (const duration of [0, 41, 50, 1000, 2147483647])
         for (const value of [-2147483648, -1, 0, 17, 80, 0x3f000000, 2147483647])
             console.log(exports.seek(event * 4 + target, duration, 10, 75, value, 0x3f800000).toString());
+for (let f = 0; f < 512; f++) console.log(exports.player_controls((f & 63) | ((f & 64) << 1) | ((f & 384) << 6)));
 for (let facts = 0; facts < 8192; facts++) console.log(exports.player_chrome(facts));
 for (const hz of [20, 21, 999, 19999, 20000]) for (let db = -96; db <= 0; db++)
     console.log(exports.curve_controls(hz === 20 ? 0 : 20, hz, hz === 20000 ? 0 : 20000, db).toString());

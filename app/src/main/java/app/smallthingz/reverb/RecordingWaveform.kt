@@ -445,7 +445,7 @@ internal fun readRecordingWaveformEnvelopeProgressive(
     recording: RecordingEntity,
     pass: RangeWaveformPass,
     cleanup: RecordingReadCleanup,
-    onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+    onBucket: WaveformBucketSink,
 ): FloatArray = withRecordingWavChannel(context, recording, cleanup) { channel ->
     if (channelHasFlac(channel)) {
         cleanup.use(FlacPcmDecoder(channel, cleanup), release = { it.close() }) { decoder ->
@@ -467,7 +467,7 @@ internal fun sampleWavWaveformEnvelopeProgressive(
     channel: FileChannel,
     layout: WavPcmLayout,
     pass: RangeWaveformPass,
-    onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+    onBucket: WaveformBucketSink,
 ): FloatArray {
     var probeBuffer: ByteBuffer? = null
     return samplePcmWaveformEnvelopeProgressive(layout, pass, { first, frames, scratch, offsetBytes ->
@@ -485,7 +485,7 @@ internal fun samplePcmWaveformEnvelopeProgressive(
     layout: WavPcmLayout,
     pass: RangeWaveformPass,
     readPcm: WaveformProbeReader,
-    onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+    onBucket: WaveformBucketSink,
 ): FloatArray {
     val buckets = pass.bucketCount
     val envelope = FloatArray(buckets)

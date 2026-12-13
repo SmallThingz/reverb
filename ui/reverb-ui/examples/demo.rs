@@ -2,6 +2,9 @@
 //! Android and this preview share page chrome, insets and English resources.
 #![forbid(unsafe_code)]
 
+#[path = "demo/app.rs"]
+mod app;
+
 use reverb_ui::{layout::Frame, onboarding};
 use std::fmt::Write;
 
@@ -25,7 +28,14 @@ fn text(name: &str) -> &'static str {
     value
 }
 
-const IDS: [&str; 4] = ["permissions", "buffers", "audio", "complete"];
+const IDS: [&str; 6] = [
+    "permissions",
+    "buffers",
+    "audio",
+    "home",
+    "library",
+    "settings",
+];
 
 fn model(page: usize, mic: bool, notifications: bool) -> i32 {
     // Storage already available, runtime notification permission required.
@@ -82,7 +92,7 @@ fn render() -> String {
     let origin = frame.slot(5, 86, 0, 0);
     let (x, y) = (origin >> 32, origin as i32);
     let mut html = format!("<!doctype html>
-        <html lang='en'><meta charset='utf-8'><title>Reverb · Setup preview</title>
+        <html lang='en'><meta charset='utf-8'><title>Reverb · UI preview</title>
         <meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>
         <meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">
         <style>:root{{--x:{x}px;--y:{y}px}}{STYLE}");
@@ -107,7 +117,8 @@ fn render() -> String {
     }
     write!(
         html,
-        ".primary{{{PRIMARY}}}.quiet{{{QUIET}}}</style><body><main>"
+        ".primary{{{PRIMARY}}}.quiet{{{QUIET}}}{}</style><body><main>",
+        app::STYLE
     )
     .unwrap();
     let pages = [
@@ -157,16 +168,8 @@ fn render() -> String {
         )
         .unwrap();
     }
-    write!(
-        html,
-        "<section id='complete' tabindex='-1' aria-labelledby='done'>
-        <article>{EQ}<h1 id='done'>Setup preview complete</h1>
-        <p>No audio was recorded or settings saved.</p></article>
-        <nav><a href='#audio'>{}</a><a class='primary' href='#permissions'>Review choices</a></nav>
-        </section></main><aside>Reverb preview · Simulated permissions only</aside></body></html>",
-        text("onboarding_back")
-    )
-    .unwrap();
+    html.push_str(&app::views());
+    html.push_str("</main><aside>Preview only · No recording</aside></body></html>");
     html
 }
 
@@ -185,10 +188,12 @@ const EQ: &str = "<svg viewBox='0 0 24 24' aria-hidden='true'><path d='M4 10V14M
 const PRIMARY: &str = "background:var(--accent);color:var(--on)";
 const QUIET: &str = "background:var(--field);color:var(--ink)";
 const STYLE: &str = r#"
-:root{color-scheme:light dark;--accent:#6750a4;--on:#fff;--marker:#eaddff;--glyph:#21005d;
- --bg:#fef7ff;--ink:#1d1b20;--muted:#49454f;--field:#ece6f0;--outline:#79747e;--dot:#cac4d0;--track:#e6e0e9}
-@media(prefers-color-scheme:dark){:root{--accent:#d0bcff;--on:#381e72;--marker:#4f378b;--glyph:#eaddff;
- --bg:#141218;--ink:#e6e0e9;--muted:#cac4d0;--field:#2b2930;--outline:#938f99;--dot:#49454f;--track:#36343b}}
+:root{color-scheme:light dark;--accent:light-dark(#6750a4,#d0bcff);--on:light-dark(#fff,#381e72);
+ --marker:light-dark(#eaddff,#4f378b);--glyph:light-dark(#21005d,#eaddff);--bg:light-dark(#fef7ff,#141218);
+ --ink:light-dark(#1d1b20,#e6e0e9);--muted:light-dark(#49454f,#cac4d0);--field:light-dark(#ece6f0,#2b2930);
+ --outline:light-dark(#79747e,#938f99);--dot:light-dark(#cac4d0,#49454f);--track:light-dark(#e6e0e9,#36343b)}
+:root:has(#dark:checked){color-scheme:dark}
+:root:has(#light:checked){color-scheme:light}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:400 .875rem/1.25rem Roboto,system-ui,sans-serif;
  letter-spacing:.0156rem;display:flex;flex-direction:column;align-items:center;height:100vh;height:100dvh;
@@ -255,14 +260,30 @@ mod tests {
         let page = render();
         for link in page.split("href='").skip(1) {
             let target = link.split('\'').next().unwrap().strip_prefix('#').unwrap();
-            assert!(IDS.contains(&target));
-            assert_eq!(page.matches(&format!("section id='{target}'")).count(), 1);
+            assert!(IDS.contains(&target) || target == "library-settings");
+            assert_eq!(page.matches(&format!(" id='{target}'")).count(), 1);
         }
+        assert_eq!(page.matches("<form").count(), 1);
+        assert!(page.contains("<form method='dialog' autocomplete='off'>"));
         for blocked in [
-            "<script", "<audio", "<form", "src=", "url(", "http://", "https://",
+            "<script", "<audio", " action=", "submit", "src=", "url(", "http://", "https://",
         ] {
             assert!(!page.contains(blocked));
         }
+    }
+
+    #[test]
+    fn sample_flows_reach_each_screen_without_audio_or_submission() {
+        let page = render();
+        for id in IDS {
+            assert!(page.contains(&format!("href='#{id}'")));
+        }
+        assert!(footer(2).contains("href='#home'"));
+        assert!(page.contains("aria-label='Trim start in seconds'"));
+        assert!(page.contains("max='221'"));
+        assert_eq!(page.matches("<details name='recording'>").count(), 8);
+        assert!(page.contains("form-action 'none'"));
+        assert!(!page.contains("type='file'"));
     }
 
     #[test]

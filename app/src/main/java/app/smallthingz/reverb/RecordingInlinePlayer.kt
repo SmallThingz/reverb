@@ -313,12 +313,27 @@ internal fun inlinePlaybackCallbackIsCurrent(
     samePlayer: Boolean,
 ): Boolean = !released && !disposed && samePlayer
 
+/** Discrete action checks only. Keep row identity and lifecycle references on Android. */
+internal object PlayerControl {
+    const val ORDINARY = 1
+    const val TRIM = 2
+    const val SHUTTLE = 4
+    const val ARM = 8
+    const val RETIRE = 16
+    const val AUTO_START = 32
+
+    fun allowed(facts: Int) = LibraryRouter.route(0x504c0001, facts)
+}
+
 internal fun inlinePlaybackShouldAutoStart(
     prepared: Boolean,
     initialAutoStartPending: Boolean,
     lifecycleResumed: Boolean,
     blocked: Boolean = false,
-): Boolean = prepared && initialAutoStartPending && lifecycleResumed && !blocked
+): Boolean = PlayerControl.allowed(
+    inlinePlayerFacts(prepared, false, false, false, !blocked, lifecycleResumed) or
+        (if (initialAutoStartPending) 16384 else 0)
+) and PlayerControl.AUTO_START != 0
 
 internal inline fun submitInlinePlaybackAutoStart(
     playback: InlinePlayerBookkeeping,

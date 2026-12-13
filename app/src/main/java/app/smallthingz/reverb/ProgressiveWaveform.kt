@@ -17,8 +17,13 @@ internal const val RANGE_WAVEFORM_SETTLED_ENVELOPE_FRACTION =
             RANGE_WAVEFORM_MAX_AMPLITUDE_MORPH_REDUCTION_FRACTION
         )
 
+// Avoid boxing an Integer and a Float on every probe publication.
+internal fun interface WaveformBucketSink {
+    operator fun invoke(index: Int, magnitude: Float): Boolean
+}
+
 internal suspend fun buildProgressiveWaveform(
-    readPass: (RangeWaveformPass, (Int, Float) -> Boolean) -> Unit,
+    readPass: (RangeWaveformPass, WaveformBucketSink) -> Unit,
     onPassStarted: (RangeWaveformPass) -> Unit = {},
     firstPass: RangeWaveformPass = RangeWaveformPass.COARSE,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,

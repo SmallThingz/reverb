@@ -90,6 +90,9 @@ internal object CapturePolicy {
         effect: java.util.function.IntPredicate): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
+    external fun quickTileRows(raw: String, history: Boolean): IntArray?
+    external fun quickTileSeconds(amount: Int, unit: Int): Int
+    external fun quickTileCurrent(expected: Long, actual: Long, live: Boolean, matches: Boolean, failed: Boolean): Boolean
     external fun saveStates(): ByteArray
     external fun foregroundTable(): ByteArray
     external fun retentionBytes(mode: Int, oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long,

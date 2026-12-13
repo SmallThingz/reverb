@@ -236,14 +236,9 @@ internal class NativeRecordingInlinePlayerController(
         private var lastCoarse = EmptyInlineWaveform.coarse
         private var lastDetail = EmptyInlineWaveform.detail
         // The revision key is fixed for this lifetime; position publications compare only live dependencies.
-        private var trimEffectInitialized = false
-        private var trimEffectRequested = false
-        private var trimEffectPrepared = false
-        private var trimEffectDuration = 0
+        private var trimEffectKey = -1L
         private var trimEffect: Job? = null
-        private var autoEffectInitialized = false
-        private var autoEffectScreenActive = false
-        private var autoEffectPrepared = false
+        private var autoEffectKey = -1
         private var autoEffectOwner: InlinePlaybackRowOwner? = null
         private var autoEffect: Job? = null
         private val fineSeekPreviewController = TimelineAudioPreviewController(
@@ -337,6 +332,15 @@ internal class NativeRecordingInlinePlayerController(
 
         fun ownsPlaybackRow(): Boolean = input.playbackOwner?.let(input.isCurrentPlaybackOwner) == true
 
+        private fun controls(owner: InlinePlaybackRowOwner? = input.playbackOwner): Int {
+            val visible = input.screenActive && owner != null && input.isCurrentPlaybackOwner(owner)
+            val resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            return PlayerControl.allowed(inlinePlayerFacts(prepared, trimMode, trimSaving,
+                playbackBookkeeping.released, visible, resumed) or
+                (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
+                (if (input.trimRequested) 8192 else 0))
+        }
+
         private fun cancelPendingTrimStart() {
             trimStartGeneration++
             if (trimMode && prepared) fineSeekPreviewController.stop()
@@ -348,9 +352,7 @@ internal class NativeRecordingInlinePlayerController(
 
         fun startCurrentRowPlayback(owner: InlinePlaybackRowOwner? = input.playbackOwner): Boolean {
             cancelPendingTrimStart()
-            if (disposed || !trimMode || trimSaving || playbackBookkeeping.released || !prepared ||
-                owner == null || !input.isCurrentPlaybackOwner(owner) || !input.screenActive ||
-                !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+            if (disposed || controls(owner) and PlayerControl.TRIM == 0) return false
             val generation = trimStartGeneration
             val start = currentPosition.coerceIn(trimStartMillis, trimEndMillis)
                 .takeIf { it < trimEndMillis } ?: trimPlaybackStartMillis()
@@ -401,8 +403,7 @@ internal class NativeRecordingInlinePlayerController(
             currentPosition = bounded
             if (trimMode) trimClock = stoppedTrimClock()
             if (!trimMode) {
-                val mayResume = resume && input.screenActive && ownsPlaybackRow() && !trimSaving &&
-                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                val mayResume = resume && controls() and PlayerControl.ORDINARY != 0
                 if (RecordingPlayback.state.value.matches(recording)) {
                     RecordingPlayback.seek(recording, bounded, mayResume)
                 } else if (mayResume) {
@@ -421,8 +422,7 @@ internal class NativeRecordingInlinePlayerController(
 
         fun toggleFineSeekPlayback() {
             if (!trimMode) {
-                if (trimSaving || !input.screenActive || !ownsPlaybackRow() ||
-                    !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+                if (controls() and PlayerControl.ORDINARY == 0) return
                 val playback = RecordingPlayback.state.value
                 if (playback.matches(recording) &&
                     recordingPlaybackPhase(playback.playing, playback.wantsPlayback).offersPause) RecordingPlayback.pause(recording)
@@ -433,8 +433,7 @@ internal class NativeRecordingInlinePlayerController(
             if ((trimPlaybackStarting || isPlaying) && fineSeekPreviewController.playbackActive) {
                 pauseInlinePlayback(); return
             }
-            if (!prepared || playbackBookkeeping.released || trimSaving || !input.screenActive || !ownsPlaybackRow() ||
-                !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+            if (controls() and PlayerControl.TRIM == 0) return
             seekTo(trimPlaybackStartMillis(), resume = true)
         }
 
@@ -481,9 +480,7 @@ internal class NativeRecordingInlinePlayerController(
             )
 
         fun beginInlineFineSeek(shuttleRate: Float) {
-            if (trimMode && !prepared || playbackBookkeeping.released || trimSaving || playbackBookkeeping.fineSeekShuttleActive ||
-                !input.screenActive || !ownsPlaybackRow() || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-            ) return
+            if (controls() and PlayerControl.SHUTTLE == 0) return
             if (!trimMode && !beginOrdinaryScrub()) return
             if (!trimMode) {
                 currentPosition = RecordingPlayback.state.value.playbackAnchor
@@ -708,10 +705,11 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun bindExpansion() {
-            if (!input.screenActive || !ownsPlaybackRow()) {
+            val actions = controls()
+            if (actions and PlayerControl.RETIRE != 0) {
                 playbackBookkeeping.retireExpansion(::pauseForLifecycle)
             } else {
-                playbackBookkeeping.initialAutoStartPending = !trimMode && !input.trimRequested && !trimSaving
+                playbackBookkeeping.initialAutoStartPending = actions and PlayerControl.ARM != 0
                 if (!playbackBookkeeping.initialAutoStartPending) input.playbackOwner?.consumeInitialAutoStart()
             }
         }
@@ -841,42 +839,33 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun reconcileEffects() {
-            val trimRequested = input.trimRequested
-            val trimPrepared = prepared
-            val trimDuration = duration
-            if (!trimEffectInitialized || trimEffectRequested != trimRequested ||
-                trimEffectPrepared != trimPrepared || trimEffectDuration != trimDuration
-            ) {
-                trimEffectInitialized = true
-                trimEffectRequested = trimRequested
-                trimEffectPrepared = trimPrepared
-                trimEffectDuration = trimDuration
+            val trimKey = (duration.toLong() shl 2) or (if (prepared) 2L else 0L) or
+                (if (input.trimRequested) 1L else 0L)
+            if (trimEffectKey != trimKey) {
+                trimEffectKey = trimKey
                 trimEffect?.cancel()
-                val requested = input.trimRequested
-                val consumed = input.callbacks.onTrimRequestConsumed
-                trimEffect = revisionScope.launch { if (requested && enterTrimMode()) consumed() }
+                trimEffect = if (input.trimRequested) {
+                    val consumed = input.callbacks.onTrimRequestConsumed
+                    revisionScope.launch { if (enterTrimMode()) consumed() }
+                } else null
             }
-            val screenActive = input.screenActive
-            val autoPrepared = prepared
-            val playbackOwner = input.playbackOwner
-            if (!autoEffectInitialized || autoEffectScreenActive != screenActive ||
-                autoEffectPrepared != autoPrepared || autoEffectOwner != playbackOwner
-            ) {
-                autoEffectInitialized = true
-                autoEffectScreenActive = screenActive
-                autoEffectPrepared = autoPrepared
-                autoEffectOwner = playbackOwner
-                autoEffect?.cancel()
-                val effectInput = input
-                val effectPrepared = prepared
-                autoEffect = revisionScope.launch {
-                    submitInlinePlaybackAutoStart(playbackBookkeeping, effectInput.playbackOwner,
-                        effectPrepared, lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
-                        !effectInput.screenActive || !ownsPlaybackRow() || effectInput.trimRequested || trimMode || trimSaving) {
-                        startOrdinaryPlaybackIfNeeded()
-                    }
+            // Immediate trim entry can synchronously change readiness and even rebind the row.
+            val source = input
+            val ready = prepared
+            val autoKey = (if (source.screenActive) 2 else 0) or (if (ready) 1 else 0)
+            if (autoEffectKey == autoKey && autoEffectOwner === source.playbackOwner) return
+            autoEffectKey = autoKey
+            autoEffectOwner = source.playbackOwner
+            autoEffect?.cancel()
+            // Lifetime keys are recorded even for blocked effects. Don't queue empty jobs,
+            // but still check live lifecycle and ownership when a real one runs.
+            autoEffect = if (ready && source.screenActive && !source.trimRequested && source.playbackOwner != null) {
+                revisionScope.launch {
+                    submitInlinePlaybackAutoStart(playbackBookkeeping, source.playbackOwner, ready,
+                        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+                        !ownsPlaybackRow() || trimMode || trimSaving) { startOrdinaryPlaybackIfNeeded() }
                 }
-            }
+            } else null
         }
 
         private var waveformTarget = InlineFineSeekTarget.PLAYHEAD

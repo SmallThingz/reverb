@@ -1,3 +1,4 @@
+use crate::utf16::{equal_ascii, number, utf16};
 use crate::jni::{Env, Object};
 use core::ops::Range;
 
@@ -18,51 +19,6 @@ struct Identity<'a> {
     size: i64,
     revision: i64,
     tag: Revision,
-}
-
-fn equal_ascii(chars: &[u16], ascii: &[u8]) -> bool {
-    chars
-        .iter()
-        .copied()
-        .eq(ascii.iter().map(|&b| u16::from(b)))
-}
-
-// Kotlin's numeric parser uses Character.digit(char, 10). Retain the BMP
-// decimal digits, including on legacy provider records containing them.
-fn digit(c: u16) -> Option<i64> {
-    if c < 128 {
-        return (48..=57).contains(&c).then(|| i64::from(c - 48));
-    }
-    const ZERO: &[u16] = &[
-        0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
-        0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
-        0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-        0xaa50, 0xabf0, 0xff10,
-    ];
-    let idx = ZERO.partition_point(|&zero| zero <= c).checked_sub(1)?;
-    let d = c - ZERO[idx];
-    (d < 10).then_some(i64::from(d))
-}
-
-fn number(chars: &[u16]) -> Option<i64> {
-    let (&first, rest) = chars.split_first()?;
-    let negative = first == 45;
-    let digits = if matches!(first, 43 | 45) {
-        rest
-    } else {
-        chars
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let value = digits.iter().try_fold(0_i64, |value, &c| {
-        value.checked_mul(10)?.checked_sub(digit(c)?)
-    })?;
-    if negative {
-        Some(value)
-    } else {
-        value.checked_neg()
-    }
 }
 
 fn blank(chars: &[u16]) -> bool {
@@ -193,34 +149,6 @@ fn document_id(chars: &[u16]) -> Option<Range<usize>> {
         .map(|part| part.len() + 1)
         .sum::<usize>();
     Some(start..start + i.id.len())
-}
-
-// Normal URIs use only the fixed stack buffer. Arbitrarily long legacy IDs
-// still compare exactly via GetStringChars, and borrowed data never escapes.
-unsafe fn utf16<T>(env: Env, string: Object, run: impl FnOnce(&[u16]) -> T) -> Option<T> {
-    if string.is_null() {
-        return None;
-    }
-    let j = &**env;
-    let len = (j.get_string_length)(env, string);
-    if len < 0 || len as usize > isize::MAX as usize / 2 {
-        return None;
-    }
-    if len == 0 {
-        return Some(run(&[]));
-    }
-    let mut stack = [0u16; 384];
-    if len as usize <= stack.len() {
-        (j.get_string_region)(env, string, 0, len, stack.as_mut_ptr());
-        return ((j.exception_check)(env) == 0).then(|| run(&stack[..len as usize]));
-    }
-    let chars = (j.get_string_chars)(env, string, core::ptr::null_mut());
-    if chars.is_null() {
-        return None;
-    }
-    let result = run(core::slice::from_raw_parts(chars, len as usize));
-    (j.release_string_chars)(env, string, chars);
-    Some(result)
 }
 
 #[no_mangle]

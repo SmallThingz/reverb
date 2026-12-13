@@ -77,9 +77,9 @@ abstract class QuickSaveTileService : TileService() {
         val generation = actionGeneration
         val save = {
             // Unlock delays cannot retarget a removed, edited or recycled option.
-            if (!destroyed && generation == actionGeneration &&
-                QuickSaveTileOptions.options.value?.find { it.slot == optionSlot } == tapped &&
-                QuickSaveTileOptions.error.value == null) {
+            if (CapturePolicy.quickTileCurrent(generation, actionGeneration, !destroyed,
+                QuickSaveTileOptions.options.value?.find { it.slot == optionSlot } == tapped,
+                QuickSaveTileOptions.error.value != null)) {
                 try {
                     requireServiceStarted {
                         startForegroundService(

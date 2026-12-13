@@ -2,8 +2,6 @@ package app.smallthingz.reverb
 
 import java.util.concurrent.atomic.AtomicLongArray
 
-private val quickSaveTileObservationIdPattern = Regex("[0-9a-f]{32}")
-
 /** Observations, not a public query of SystemUI's current tile list. */
 internal enum class QuickSaveTileAddedState { ADDED, NOT_ADDED, UNKNOWN }
 
@@ -13,8 +11,7 @@ internal data class QuickSaveTileAddedObservation(
     val state: QuickSaveTileAddedState,
 ) {
     init {
-        require(revision.matches(quickSaveTileObservationIdPattern))
-        require(lifetimeId.matches(quickSaveTileObservationIdPattern))
+        require(validQuickTileId(revision) && validQuickTileId(lifetimeId))
     }
 }
 
@@ -40,36 +37,28 @@ internal fun missingQuickSaveTileAddedHistory(definitionsPreviouslyStored: Boole
 
 internal fun decodeQuickSaveTileAddedStates(raw: String): QuickSaveTileAddedHistory {
     require(raw.length <= 1024) { "Quick-save tile observations exceed their limit" }
-    val lines = raw.split('\n')
-    require(lines.first() == "1" && lines.size <= QUICK_SAVE_TILE_COUNT + 1)
+    val rows = requireNotNull(CapturePolicy.quickTileRows(raw, true))
     val result = linkedMapOf<Int, QuickSaveTileAddedObservation>()
     val usedSlots = linkedSetOf<Int>()
-    for (line in lines.drop(1)) {
-        val fields = line.split('|')
-        require(fields.size == 2 || fields.size == 4)
-        val slot = fields[0].toInt()
-        require(slot in 0 until QUICK_SAVE_TILE_COUNT && usedSlots.add(slot))
-        if (fields.size == 2) {
-            require(fields[1] == "USED")
-        } else {
-            result[slot] = QuickSaveTileAddedObservation(fields[1], fields[2],
-                QuickSaveTileAddedState.valueOf(fields[3]))
-        }
+    for (i in rows.indices step QUICK_TILE_ROW) {
+        val slot = rows[i]
+        usedSlots.add(slot)
+        val start = rows[i + 1]
+        if (start != 0) result[slot] = QuickSaveTileAddedObservation(
+            raw.substring(start, start + 32), raw.substring(start + 33, start + 65),
+            QuickSaveTileAddedState.entries[rows[i + 2]])
     }
-    require(result.values.map { it.lifetimeId }.distinct().size == result.size)
-    require(result.values.map { it.revision }.distinct().size == result.size)
     return QuickSaveTileAddedHistory(result, usedSlots)
 }
 
-internal fun encodeQuickSaveTileAddedStates(history: QuickSaveTileAddedHistory): String {
-    val raw = (listOf("1") + history.usedSlots.sorted().map { slot ->
-        history.observations[slot]?.let { value ->
-            "$slot|${value.revision}|${value.lifetimeId}|${value.state.name}"
-        } ?: "$slot|USED"
-    }).joinToString("\n")
-    decodeQuickSaveTileAddedStates(raw)
-    return raw
-}
+internal fun encodeQuickSaveTileAddedStates(history: QuickSaveTileAddedHistory): String = buildString {
+    append('1')
+    for (slot in history.usedSlots.sorted()) {
+        append("\n$slot|")
+        val value = history.observations[slot]
+        if (value == null) append("USED") else append("${value.revision}|${value.lifetimeId}|${value.state.name}")
+    }
+}.also { requireNotNull(CapturePolicy.quickTileRows(it, true)) }
 
 /** Legacy definitions and mismatched metadata are unknown, never inferred absent. */
 internal fun reconcileQuickSaveTileAddedStates(
@@ -119,8 +108,8 @@ internal class QuickSaveTileObservationLifetimes {
         QuickSaveTileAddRequest(option, observationGenerations.get(option.slot))
 
     fun addRequestIsCurrent(request: QuickSaveTileAddRequest, options: List<QuickSaveTileOption>): Boolean =
-        request.observationGeneration == observationGenerations.get(request.option.slot) &&
-            options.find { it.slot == request.option.slot } == request.option
+        CapturePolicy.quickTileCurrent(request.observationGeneration, observationGenerations.get(request.option.slot),
+            true, options.find { it.slot == request.option.slot } == request.option, false)
 
     fun observationQueued(session: QuickSaveTileObservationSession) {
         if (session.generation == generations.get(session.slot)) {
@@ -153,9 +142,10 @@ internal class QuickSaveTileObservationLifetimes {
 
     fun resolve(session: QuickSaveTileObservationSession, options: List<QuickSaveTileOption>,
                 observations: Map<Int, QuickSaveTileAddedObservation>): QuickSaveTileOption? {
-        if (!session.bound || session.lifetimeId == null || session.generation != generations.get(session.slot)) return null
-        val option = options.find { it.slot == session.slot } ?: return null
         val observation = observations[session.slot] ?: return null
-        return option.takeIf { observation.revision == it.revision && observation.lifetimeId == session.lifetimeId }
+        return options.find { it.slot == session.slot }?.takeIf {
+            CapturePolicy.quickTileCurrent(session.generation, generations.get(session.slot), session.bound,
+                observation.revision == it.revision, observation.lifetimeId != session.lifetimeId)
+        }
     }
 }

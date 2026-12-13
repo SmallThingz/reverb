@@ -77,6 +77,11 @@ pub extern "C" fn seek(op: i32, duration: i32, start: i32, end: i32, value: i32,
 }
 
 #[no_mangle]
+pub extern "C" fn player_controls(facts: i32) -> i32 {
+    reverb_ui::seek::controls(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn player_chrome(facts: i32) -> i32 {
     reverb_ui::seek::player(facts)
 }

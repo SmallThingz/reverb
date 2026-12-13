@@ -209,18 +209,14 @@ internal fun quickTileStartedLifetimeMayStop(
     bufferClearActive: Boolean,
     settingsRuntimeActive: Boolean,
     retentionActive: Boolean,
-): Boolean = !serviceDestroying &&
-    !serviceHasPendingCaptureInitializationLifetime(
-        captureInitializationPending, listeningIntentEnabled, foregroundStartBlocked,
-        foregroundServiceTimedOut, persistenceFailureBlocked,
-    ) &&
-    // A paused retry intent is not foreground work. Still retain any input whose Stop tail
-    // has not yet moved it out of LISTENING, even if its durable intent was already disabled.
-    recorderState != ReverbService.STATE_LISTENING &&
-    !exportActive &&
-    !bufferClearActive &&
-    !settingsRuntimeActive &&
-    !retentionActive
+): Boolean = ForegroundPlan.settle(
+    serviceDestroying,
+    serviceHasPendingCaptureInitializationLifetime(captureInitializationPending, listeningIntentEnabled,
+        foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked),
+    // Stop may already have disabled intent while LISTENING still owns its input tail.
+    recorderState == ReverbService.STATE_LISTENING, exportActive, bufferClearActive,
+    settingsRuntimeActive || retentionActive,
+) == ForegroundPlan.Settlement.IDLE
 
 internal class IdentityOwnerRegistry<T : Any> {
     private val owners = ArrayList<T>()
@@ -2205,15 +2201,10 @@ open class ReverbService : Service() {
         if (token == null) {
             // Cold-start recovery can own the export slot before the notification action arrives.
             // Honor the foreground start without replacing that owner or an existing notification.
-            if (!serviceDestroying && !foregroundServiceTimedOut && foregroundServiceTypes == 0) {
-                try {
-                    promoteForeground(foregroundServiceTypesForWork(listening = false, exporting = true), exporting = true)
-                } catch (error: RuntimeException) {
-                    Log.w(TAG, "Unable to foreground rejected Quick Save", error)
-                    // The rejected action owns no work. Existing exports and recovery still
-                    // protect and settle their own lifetimes.
-                    refreshForegroundAfterWork(exportEnded = true)
-                }
+            promoteColdExportIfNeeded { error ->
+                Log.w(TAG, "Unable to foreground rejected Quick Save", error)
+                // Existing owners still protect and settle their own lifetimes.
+                refreshForegroundAfterWork(exportEnded = true)
             }
             notifyReceiverFailure(receiver, message)
             return
@@ -2843,46 +2834,45 @@ open class ReverbService : Service() {
         activeExportToken != null || durableSaveOwners.values.any { it.jobId == null }
     }
 
+    private fun healthyCaptureLifetime() = serviceHasHealthyListeningLifetime(
+        state, durableListeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked,
+    )
+
+    private fun foregroundAllows(effect: Int): Boolean {
+        return ForegroundPlan.allows(effect, serviceDestroying, foregroundServiceTimedOut,
+            foregroundServiceTypes == 0, foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0)
+    }
+
+    private inline fun promoteColdExportIfNeeded(onFailure: (RuntimeException) -> Unit) {
+        if (!foregroundAllows(ForegroundPlan.COLD_EXPORT)) return
+        try {
+            promoteForeground(foregroundServiceTypesForWork(listening = false, exporting = true), exporting = true)
+        } catch (error: RuntimeException) {
+            onFailure(error)
+        }
+    }
+
     private fun requestServiceStopWhenExportIdle() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { requestServiceStopWhenExportIdle() }
             return
         }
         if (serviceDestroying || captureCommands.isActive() || knownStopDrainOwner != null) return
-        // Durable mutations publish this volatile cache only at their accepted boundary.
-        // Idle observation must not acquire the filesystem-held intent monitor on main.
-        // A cold recompression can finish before audio initialization posts capture restoration.
-        // Its terminal cleanup must not release the started lifetime owned by that pending restore.
-        if (serviceHasPendingCaptureInitializationLifetime(
-                captureInitializationPending, durableListeningIntentEnabled, foregroundStartBlocked,
-                foregroundServiceTimedOut, persistenceFailureBlocked,
-            )
-        ) return
-        if (serviceHasHealthyListeningLifetime(
-                recorderState = state,
-                listeningIntentEnabled = durableListeningIntentEnabled,
-                foregroundStartBlocked = foregroundStartBlocked,
-                foregroundServiceTimedOut = foregroundServiceTimedOut,
-                persistenceFailureBlocked = persistenceFailureBlocked,
-            )
-        ) {
-            return
+        // Never acquire the intent I/O monitor on main. Stop at the first owner:
+        // even a cold recompression may finish before the pending restore.
+        val pending = serviceHasPendingCaptureInitializationLifetime(captureInitializationPending,
+            durableListeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked)
+        val capture = !pending && healthyCaptureLifetime()
+        val export = !pending && !capture && hasActiveExport()
+        val clear = !pending && !capture && !export && hasActiveBufferClear()
+        when (ForegroundPlan.settle(false, pending, capture, export, clear)) {
+            ForegroundPlan.Settlement.KEEP -> return
+            ForegroundPlan.Settlement.EXPORT -> ensureExportOnlyForegroundIfNeeded()
+            ForegroundPlan.Settlement.CLEAR -> ensureBufferClearOnlyForegroundIfNeeded()
+            ForegroundPlan.Settlement.IDLE -> settleIdleServiceLifetime(retentionMaintenanceState,
+                ::ensureRetentionMaintenanceOnlyForegroundIfNeeded, settingsRuntimeLifetime::isActive,
+                ::stopForegroundTracked, { stopSelf() })
         }
-        if (hasActiveExport()) {
-            ensureExportOnlyForegroundIfNeeded()
-            return
-        }
-        if (hasActiveBufferClear()) {
-            ensureBufferClearOnlyForegroundIfNeeded()
-            return
-        }
-        settleIdleServiceLifetime(
-            retention = retentionMaintenanceState,
-            protectRetention = ::ensureRetentionMaintenanceOnlyForegroundIfNeeded,
-            settingsActive = settingsRuntimeLifetime::isActive,
-            stopForeground = ::stopForegroundTracked,
-            stopService = { stopSelf() },
-        )
     }
 
     private fun ensureExportOnlyForegroundIfNeeded() {
@@ -2913,15 +2903,8 @@ open class ReverbService : Service() {
         val hasDataSyncLifetime = (foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0
         if (foregroundPublication.hasPublishedBufferClear(foregroundServiceTypes)) return
         try {
-            promoteForeground(
-                foregroundServiceTypesForWork(
-                    listening = false,
-                    exporting = false,
-                    clearing = true,
-                ),
-                exporting = false,
-                clearing = true,
-            )
+            promoteForeground(foregroundServiceTypesForWork(listening = false, exporting = false, clearing = true),
+                exporting = false, clearing = true)
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to switch foreground service to buffer-clear mode", error)
             if (hasDataSyncLifetime) return
@@ -2934,24 +2917,11 @@ open class ReverbService : Service() {
 
     private fun ensureRetentionMaintenanceOnlyForegroundIfNeeded(): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper())
-        if (
-            !retentionMaintenanceMayRun(
-                serviceDestroying = serviceDestroying,
-                foregroundServiceTimedOut = foregroundServiceTimedOut,
-            ) ||
-            !retentionMaintenanceState.isActive()
-        ) {
-            return false
-        }
+        if (!retentionMaintenanceMayRun(serviceDestroying, foregroundServiceTimedOut) ||
+            !retentionMaintenanceState.isActive()) return false
 
         val higherPriorityDataSyncOwner = hasActiveExport() || hasActiveBufferClear()
-        val healthyListeningLifetime = serviceHasHealthyListeningLifetime(
-            recorderState = state,
-            listeningIntentEnabled = durableListeningIntentEnabled,
-            foregroundStartBlocked = foregroundStartBlocked,
-            foregroundServiceTimedOut = foregroundServiceTimedOut,
-            persistenceFailureBlocked = persistenceFailureBlocked,
-        )
+        val healthyListeningLifetime = healthyCaptureLifetime()
         if (retentionMaintenanceHasProtectedLifetime(
                 healthyListeningLifetime = healthyListeningLifetime,
                 higherPriorityWorkActive = higherPriorityDataSyncOwner,
@@ -4309,13 +4279,7 @@ open class ReverbService : Service() {
     private fun runtimeCaptureStateOnAudioThread(commandGeneration: Long): RecordingTileCaptureState {
         check(audioHandler.looper == Looper.myLooper())
         val record = audioRecord ?: return RecordingTileCaptureState.UNAVAILABLE
-        val captureAllowed = !serviceDestroying && serviceHasHealthyListeningLifetime(
-            recorderState = state,
-            listeningIntentEnabled = durableListeningIntentEnabled,
-            foregroundStartBlocked = foregroundStartBlocked,
-            foregroundServiceTimedOut = foregroundServiceTimedOut,
-            persistenceFailureBlocked = persistenceFailureBlocked,
-        )
+        val captureAllowed = !serviceDestroying && healthyCaptureLifetime()
         if (!captureAllowed) return RecordingTileCaptureState.UNAVAILABLE
         val nativeInputRecording = runCatching {
             record.recordingState == AudioRecord.RECORDSTATE_RECORDING
@@ -4462,13 +4426,7 @@ open class ReverbService : Service() {
             val snapshot = buildRecordingTileSnapshotOnAudioThread()
             val acceptedCaptureBuffer = activeBufferSlot.takeIf {
                 snapshot.commandGeneration == listeningCommandGeneration.get() &&
-                    serviceHasHealthyListeningLifetime(
-                        recorderState = state,
-                        listeningIntentEnabled = durableListeningIntentEnabled,
-                        foregroundStartBlocked = foregroundStartBlocked,
-                        foregroundServiceTimedOut = foregroundServiceTimedOut,
-                        persistenceFailureBlocked = persistenceFailureBlocked,
-                    )
+                    healthyCaptureLifetime()
             }
             when (recordingTileQueuedClickAction(bufferSlot, snapshot, acceptedCaptureBuffer)) {
                 RecordingTileClickAction.START -> enableListening(
@@ -4496,27 +4454,11 @@ open class ReverbService : Service() {
         // Pending UI and Quick Settings commands own lifetime until their FIFO tail completes.
         // Observe already-published intent; this main-thread arbiter must not wait for Clear I/O.
         if (captureCommands.isActive() || knownStopDrainOwner != null) return
-        if (!quickTileStartedLifetimeMayStop(
-                serviceDestroying = serviceDestroying,
-                listeningIntentEnabled = durableListeningIntentEnabled,
-                recorderState = state,
-                captureInitializationPending = captureInitializationPending,
-                foregroundStartBlocked = foregroundStartBlocked,
-                foregroundServiceTimedOut = foregroundServiceTimedOut,
-                persistenceFailureBlocked = persistenceFailureBlocked,
-                exportActive = hasActiveExport(),
-                bufferClearActive = hasActiveBufferClear(),
-                settingsRuntimeActive = settingsRuntimeLifetime.isActive(),
-                retentionActive = retentionMaintenanceState.isActive(),
-            )
-        ) {
-            return
-        }
-        releaseStartedServiceIfCurrent(
-            startId = startId,
-            stopSelfResult = { stopSelfResult(it) },
-            stopForeground = { stopForegroundTracked() },
-        )
+        if (!quickTileStartedLifetimeMayStop(serviceDestroying, durableListeningIntentEnabled, state,
+                captureInitializationPending, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked,
+                hasActiveExport(), hasActiveBufferClear(), settingsRuntimeLifetime.isActive(), retentionMaintenanceState.isActive())
+        ) return
+        releaseStartedServiceIfCurrent(startId, ::stopSelfResult, ::stopForegroundTracked)
     }
 
     private fun confirmBootCaptureFromPacket(input: CaptureIoCoordinator.Input, packet: CapturePcmRing.Packet) {
@@ -5474,16 +5416,12 @@ open class ReverbService : Service() {
             return retainedCaptureStartMode()
         }
         if (intent?.action == ACTION_EXPORT_KEEPALIVE) {
-            if (!serviceDestroying && !foregroundServiceTimedOut && foregroundServiceTypes == 0) {
-                try {
-                    // Cold recovery owns its lifetime before asynchronous journal hydration.
-                    promoteForeground(foregroundServiceTypesForWork(listening = false, exporting = true), exporting = true)
-                } catch (error: RuntimeException) {
-                    durableWorkGeneration.incrementAndGet()
-                    foregroundServiceTimedOut = true
-                    Log.w(TAG, "Unable to foreground recovered saves", error)
-                    stopSelf()
-                }
+            // Cold recovery owns its lifetime before asynchronous journal hydration.
+            promoteColdExportIfNeeded { error ->
+                durableWorkGeneration.incrementAndGet()
+                foregroundServiceTimedOut = true
+                Log.w(TAG, "Unable to foreground recovered saves", error)
+                stopSelf()
             }
             if (!hasActiveExport()) requestServiceStopWhenExportIdle()
             return retainedCaptureStartMode()
@@ -5651,9 +5589,7 @@ open class ReverbService : Service() {
     @SuppressLint("MissingPermission") // The existing foreground notification retains the platform's visibility policy.
     private fun refreshCapturePolicyNotificationOnMain() {
         val publishedText = publishedRecordingNotificationText ?: return
-        if (serviceDestroying || foregroundServiceTimedOut ||
-            foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE == 0
-        ) return
+        if (!foregroundAllows(ForegroundPlan.MIC_STATUS)) return
         val recordingText = recordingNotificationText()
         if (publishedText == recordingText) return
         try {

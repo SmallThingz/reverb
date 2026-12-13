@@ -154,22 +154,59 @@ mod tests {
     }
 }
 
+const PREPARED: i32 = 1;
+const TRIM: i32 = 2;
+const SAVING: i32 = 4;
+const RELEASED: i32 = 8;
+const VISIBLE: i32 = 16;
+const RESUMED: i32 = 32;
+const SCRUB: i32 = 64;
+const SHUTTLE: i32 = 128;
+const BACK: i32 = 256;
+const STARTING: i32 = 512;
+const PLAYING: i32 = 1024;
+const PREPARING: i32 = 2048;
+const CAN_SCRUB: i32 = 4096;
+
+/// Admission at input edges, not paint time. VISIBLE includes the current
+/// row check. An ordinary service can accept a command before preparing;
+/// trim and shuttle preview require an active local playback owner.
+pub fn controls(facts: i32) -> i32 {
+    const REQUESTED: i32 = 1 << 13;
+    const PENDING: i32 = 1 << 14;
+    let active = facts & (VISIBLE | RESUMED | SAVING) == VISIBLE | RESUMED;
+    let ordinary = active && facts & TRIM == 0;
+    let trim = active && facts & (TRIM | PREPARED | RELEASED) == TRIM | PREPARED;
+    let shuttle = (ordinary || trim) && facts & (RELEASED | SHUTTLE) == 0;
+    // Bind can occur before RESUMED. Keep that grant until a later resume.
+    let arm = facts & (VISIBLE | TRIM | REQUESTED | SAVING) == VISIBLE;
+    let start = arm && facts & (PREPARED | RESUMED | PENDING) == PREPARED | RESUMED | PENDING;
+    i32::from(ordinary)
+        | (i32::from(trim) << 1)
+        | (i32::from(shuttle) << 2)
+        | (i32::from(arm) << 3)
+        | (i32::from(facts & VISIBLE == 0) << 4)
+        | (i32::from(start) << 5)
+}
+
+#[test]
+fn playback_grants_follow_the_visible_expansion_not_its_paint_state() {
+    let active = VISIBLE | RESUMED;
+    assert_eq!(controls(0), 16);
+    assert_eq!(controls(VISIBLE), 8);
+    assert_eq!(controls(active | RELEASED), 1 | 8);
+    assert_eq!(controls(active | TRIM), 0);
+    assert_eq!(controls(active | TRIM | PREPARED), 2 | 4);
+    assert_eq!(controls(active | TRIM | PREPARED | SHUTTLE), 2);
+    assert_eq!(controls(active | SAVING), 0);
+    let pending = active | PREPARED | 1 << 14;
+    assert_eq!(controls(pending), 1 | 4 | 8 | 32);
+    assert_eq!(controls(pending | 1 << 13), 1 | 4);
+}
+
 /// Projection of the active recording revision. For a real boundary callback,
 /// the host supplies live row ownership and window focus as the VISIBLE bit.
 pub fn player(facts: i32) -> i32 {
-    const PREPARED: i32 = 1;
-    const TRIM: i32 = 2;
-    const SAVING: i32 = 4;
-    const RELEASED: i32 = 8;
-    const VISIBLE: i32 = 16;
-    const RESUMED: i32 = 32;
-    const SCRUB: i32 = 64;
-    const SHUTTLE: i32 = 128;
-    const BACK: i32 = 256;
-    const STARTING: i32 = 512;
-    const PLAYING: i32 = 1024;
-    const PREPARING: i32 = 2048;
-    const CAN_SCRUB: i32 = 4096;
     let active = facts & (VISIBLE | RESUMED) == VISIBLE | RESUMED;
     let ready = facts & PREPARED != 0;
     let trim = facts & TRIM != 0;

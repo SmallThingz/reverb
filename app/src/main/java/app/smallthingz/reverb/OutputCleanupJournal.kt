@@ -877,61 +877,27 @@ internal fun retryPendingOutputCleanup(context: Context) {
             // legacy journal data outside Reverb's managed roots remains suppression-only.
             continue
         }
-        if (pendingFileOutputCleanupRequiresClaimReplay(record)) {
-            when (outputCleanupClaimState(record)) {
-                OutputCleanupClaimState.WAIT -> continue
-                OutputCleanupClaimState.NONE -> Unit
-                is OutputCleanupClaimState.REPLAY -> {
-                    if (deletePendingOutputAsset(context, record)) {
-                        removePendingOutputCleanupEntry(context, raw)
-                    }
-                    continue
+        val file = record.storageType == RecordingStorageType.FILE
+        val retired = OutputCleanupReplay.run(file, pendingFileOutputCleanupRequiresClaimReplay(record)) { operation ->
+            when (OutputCleanupReplay.Step.entries[operation]) {
+                OutputCleanupReplay.Step.CLAIM -> when (outputCleanupClaimState(record)) {
+                    OutputCleanupClaimState.NONE -> 0
+                    OutputCleanupClaimState.WAIT -> 1
+                    is OutputCleanupClaimState.REPLAY -> 2
                 }
+                OutputCleanupReplay.Step.OBSERVE -> outputCleanupAssetState(context, record.storageType, record.id).ordinal
+                OutputCleanupReplay.Step.VERIFY -> readStableOutputFingerprint(
+                    context, record.storageType, record.id, record.providerIdentity, forPendingCleanupDeletion = true,
+                )?.let {
+                    classifyPendingOutputCleanup(record, it.digest.byteCount, it.digest.sha256.toHexString(),
+                        it.fileKey, it.providerIdentity).ordinal
+                } ?: PendingOutputCleanupMatch.UNPROVEN.ordinal
+                OutputCleanupReplay.Step.CONFIRM_MISSING -> if (confirmMissingFileRecordingDurable(File(record.id))) 1 else 0
+                OutputCleanupReplay.Step.CONFIRM_PARENT -> if (confirmFileDirectoryStateDurable(File(record.id))) 1 else 0
+                OutputCleanupReplay.Step.DELETE -> if (deletePendingOutputAsset(context, record)) 1 else 0
             }
         }
-        when (outputCleanupAssetState(context, record.storageType, record.id)) {
-            OutputCleanupAssetState.MISSING -> {
-                if (record.storageType == RecordingStorageType.FILE &&
-                    !confirmMissingFileRecordingDurable(File(record.id))
-                ) {
-                    continue
-                }
-                removePendingOutputCleanupEntry(context, raw)
-                continue
-            }
-            OutputCleanupAssetState.UNAVAILABLE -> continue
-            OutputCleanupAssetState.PRESENT -> Unit
-        }
-        val fingerprint = readStableOutputFingerprint(context, record.storageType, record.id, record.providerIdentity,
-            forPendingCleanupDeletion = true) ?: continue
-        when (classifyPendingOutputCleanup(
-            record,
-            fingerprint.digest.byteCount,
-            fingerprint.digest.sha256.toHexString(),
-            fingerprint.fileKey,
-            fingerprint.providerIdentity,
-        )) {
-            PendingOutputCleanupMatch.UNPROVEN -> {
-                // Legacy provider cleanup records have content fingerprints but no stable
-                // object identity. Keep them suppressed, but never delete on that evidence.
-                continue
-            }
-            PendingOutputCleanupMatch.REPLACED -> {
-                // A different object/content now owns the path or URI. Abandon the stale
-                // cleanup intent so replacement data is neither deleted nor kept hidden.
-                if (record.storageType == RecordingStorageType.FILE &&
-                    !confirmFileDirectoryStateDurable(File(record.id))
-                ) {
-                    continue
-                }
-                removePendingOutputCleanupEntry(context, raw)
-                continue
-            }
-            PendingOutputCleanupMatch.EXACT -> Unit
-        }
-        if (deletePendingOutputAsset(context, record)) {
-            removePendingOutputCleanupEntry(context, raw)
-        }
+        if (retired) removePendingOutputCleanupEntry(context, raw)
     }
 }
 

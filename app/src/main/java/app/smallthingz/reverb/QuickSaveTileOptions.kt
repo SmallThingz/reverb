@@ -14,7 +14,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 internal const val QUICK_SAVE_TILE_COUNT = 8
-private val quickSaveTileRevisionPattern = Regex("[0-9a-f]{32}")
+internal const val QUICK_TILE_ROW = 5 // slot, revision offset (0 = USED), state or buffer, amount, unit
+internal fun validQuickTileId(id: String) = id.length == 32 && id.all { it in '0'..'9' || it in 'a'..'f' }
 
 internal enum class QuickSaveUnit(val seconds: Int, val symbol: String, val labelRes: Int) {
     SECONDS(1, "s", R.string.tile_seconds),
@@ -30,7 +31,7 @@ internal fun quickSaveUnitLabel(context: Context, unit: QuickSaveUnit, amount: I
     })
 
 internal fun quickSaveTileSeconds(amount: Int, unit: QuickSaveUnit): Int? =
-    (amount.toLong() * unit.seconds).takeIf { amount in 1..999 && it in 1L..86_400L }?.toInt()
+    CapturePolicy.quickTileSeconds(amount, unit.ordinal).takeIf { it != 0 }
 
 internal data class QuickSaveTileOption(
     val slot: Int,
@@ -41,10 +42,9 @@ internal data class QuickSaveTileOption(
 ) {
     init {
         require(slot in 0 until QUICK_SAVE_TILE_COUNT)
-        require(revision.matches(quickSaveTileRevisionPattern))
-        require(quickSaveTileSeconds(amount, unit) != null)
+        require(validQuickTileId(revision))
     }
-    val seconds: Int get() = requireNotNull(quickSaveTileSeconds(amount, unit))
+    val seconds: Int = requireNotNull(quickSaveTileSeconds(amount, unit))
     val iconText: String get() = amount.toString()
 }
 
@@ -52,29 +52,22 @@ internal data class QuickSaveTileOption(
 internal fun decodeQuickSaveTileOptions(raw: String?): List<QuickSaveTileOption> {
     if (raw == null) return emptyList()
     require(raw.length <= 1024) { "Quick-save tile settings exceed their limit" }
-    val lines = raw.split('\n')
-    require(lines.first() == "1" && lines.size <= QUICK_SAVE_TILE_COUNT + 1)
-    val result = lines.drop(1).map { line ->
-        val fields = line.split('|')
-        require(fields.size == 5)
-        QuickSaveTileOption(
-            fields[0].toInt(), fields[1],
-            requireNotNull(ReverbService.BufferSlot.fromStorageCode(fields[2].toInt())),
-            fields[3].toInt(), QuickSaveUnit.valueOf(fields[4]),
-        )
+    val rows = requireNotNull(CapturePolicy.quickTileRows(raw, false))
+    return List(rows.size / QUICK_TILE_ROW) { index ->
+        val i = index * QUICK_TILE_ROW
+        val start = rows[i + 1]
+        QuickSaveTileOption(rows[i], raw.substring(start, start + 32),
+            requireNotNull(ReverbService.BufferSlot.fromStorageCode(rows[i + 2])),
+            rows[i + 3], QuickSaveUnit.entries[rows[i + 4]])
     }
-    require(result.map { it.slot }.distinct().size == result.size)
-    require(result.map { it.revision }.distinct().size == result.size)
-    return result.sortedBy { it.slot }
 }
 
-internal fun encodeQuickSaveTileOptions(options: List<QuickSaveTileOption>): String {
-    val result = (listOf("1") + options.sortedBy { it.slot }.map {
-        "${it.slot}|${it.revision}|${it.buffer.storageCode}|${it.amount}|${it.unit.name}"
-    }).joinToString("\n")
-    decodeQuickSaveTileOptions(result)
-    return result
-}
+internal fun encodeQuickSaveTileOptions(options: List<QuickSaveTileOption>): String = buildString {
+    append('1')
+    for (o in options.sortedBy { it.slot }) {
+        append("\n${o.slot}|${o.revision}|${o.buffer.storageCode}|${o.amount}|${o.unit.name}")
+    }
+}.also { requireNotNull(CapturePolicy.quickTileRows(it, false)) }
 
 internal fun quickSaveTileClass(slot: Int): Class<out QuickSaveTileService> = when (slot) {
     0 -> LoopingQuickSaveTileService::class.java

@@ -883,7 +883,7 @@ private class PreviewWriteProgress(private val nowNanos: () -> Long) {
 
 internal fun ReverbService.TimelineSnapshot.readWaveformEnvelopeProgressive(
     pass: RangeWaveformPass,
-    onBucket: (bucketIndex: Int, magnitude: Float) -> Boolean,
+    onBucket: WaveformBucketSink,
 ): FloatArray {
     val duration = durationSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
     if (duration <= 0.0) return FloatArray(pass.bucketCount)

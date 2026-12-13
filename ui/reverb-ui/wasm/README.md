@@ -126,6 +126,12 @@ available. Bits 0–2 of the result enable trim controls, active display and
 preparing indicator. Bits 3–4 select no clock, trim clock or ordinary clock.
 Bits 5–7 set seek readiness, fine-seek enablement and the playing indicator.
 
+`player_controls(facts)` uses the same low bits, with visibility including
+live row ownership, plus bits 13 and 14 for trim request and pending start.
+Result bits 0–5 permit ordinary and trim playback, shuttle, arming the
+expansion, retiring it and consuming an initial start, respectively. This
+is an input model only. Use mock state, never an actual recording.
+
 `curve_controls(previous, hz, next, db)` takes neighbouring frequencies (0
 at an endpoint). Low bits 0–5: previous, next, lower Hz, higher Hz, raise
 cutoff, lower cutoff. The 16-bit fields at 16 and 32 give inclusive Hz limits.

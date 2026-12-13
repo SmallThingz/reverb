@@ -467,8 +467,8 @@ mod tiles {
 
 // Shared foreground owner and notification reducer. The first 64 entries plan
 // a publication. The next 32 decide whether an existing owner protects work.
-const fn foreground_table() -> [u8; 96] {
-    let mut table = [0; 96];
+const fn foreground_table() -> [u8; 176] {
+    let mut table = [0; 176];
     let mut i = 0;
     while i < 64 {
         let export = i & 1 != 0;
@@ -522,10 +522,31 @@ const fn foreground_table() -> [u8; 96] {
             protected as u8 | ((refresh_export as u8) << 1) | ((refresh_clear as u8) << 2);
         i += 1;
     }
+    // A command ticket cannot release another owner's started lifetime.
+    // Ordinary idle settlement instead promotes export before Clear, then
+    // rechecks retention and settings across the platform handoff.
+    i = 0;
+    while i < 64 {
+        let hold = i & 7 != 0; // teardown, pending initialization, capture
+        let export = i & 8 != 0;
+        let clear = i & 16 != 0;
+        let other = i & 32 != 0;
+        table[96 + i] = if hold { 0 } else if export { 1 } else if clear { 2 }
+            else if other { 0 } else { 3 };
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        let active = i & 3 == 0; // neither destroyed nor timed out
+        let idle = i & 4 != 0;
+        let microphone = i & 8 != 0;
+        table[160 + i] = (active && idle) as u8 | (((active && microphone) as u8) << 1);
+        i += 1;
+    }
     table
 }
 
-pub static REVERB_FOREGROUND: [u8; 96] = foreground_table();
+pub static REVERB_FOREGROUND: [u8; 176] = foreground_table();
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_slot"]
 pub extern "system" fn slot(

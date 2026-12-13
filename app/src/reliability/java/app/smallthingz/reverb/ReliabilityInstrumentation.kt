@@ -342,6 +342,9 @@ class ReliabilityInstrumentation : Instrumentation() {
             } else if (requestedTest == "capture_ingest_costs") {
                 executed++
                 verifyCaptureIngestCosts(targetContext, report)
+            } else if (requestedTest == "waveform_probe_costs") {
+                executed++
+                verifyWaveformProbeCosts(report)
             } else if (requestedTest == "capture_ingest_benchmark") {
                 executed++
                 verifyCaptureIngestBenchmark(targetContext, report)
