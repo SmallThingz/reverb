@@ -460,9 +460,6 @@ open class ReverbService : Service() {
     @Volatile private var bufferClearStatus: BufferClearStatus? = null
     private var activeBufferClearOperation: BufferClearOperation? = null
     private val settingsRuntimeLifetime = SettingsRuntimeLifetime()
-    // Queue ownership only; capture persistence never acquires this admission monitor.
-    private val settingsAdmissionLock = Any()
-    private var settingsAdmissionClosed = false
     private val captureControlFence = CaptureControlFence()
     private val retentionMaintenanceState = RetentionMaintenanceSchedulerState()
     // Store callbacks can run under a lease lock, even on the audio thread. Always
@@ -627,7 +624,7 @@ open class ReverbService : Service() {
         bootCaptureConfirmation?.close()
         bootCaptureConfirmation = null
         // Accepted Settings posts precede the terminal audio close; later callers cannot enqueue.
-        synchronized(settingsAdmissionLock) { settingsAdmissionClosed = true }
+        settingsRuntimeLifetime.closeAdmission()
         // Retire cheap export admission before taking any durability-held intent monitor.
         // Accepted buffered work has already queued both its worker and audio preparation.
         synchronized(exportStateLock) {
@@ -3105,12 +3102,13 @@ open class ReverbService : Service() {
         startedLifetimeAlreadyOwned: Boolean,
         retentionPublication: RetentionRecoveryPublication? = null,
     ): Boolean =
-        synchronized(settingsAdmissionLock) {
+        synchronized(settingsRuntimeLifetime) {
             // Returning true transfers this committed Settings reload out of the UI/bind lifetime.
             // A bound-only stopped recorder must become started before Activity teardown can unbind it.
-            if (settingsAdmissionClosed || !serviceCommandMayQueue(serviceDestroying)) return@synchronized false
-            settingsRuntimeLifetime.begin()
-            if (!startedLifetimeAlreadyOwned) {
+            if (!serviceCommandMayQueue(serviceDestroying)) return@synchronized false
+            val admission = settingsRuntimeLifetime.begin(startedLifetimeAlreadyOwned)
+            if (admission == SETTINGS_REFUSED) return@synchronized false
+            if (admission == SETTINGS_RETAIN) {
                 val started = try {
                     startService(
                         Intent(this, javaClass).setAction(ACTION_SETTINGS_RUNTIME_KEEPALIVE),
@@ -3120,7 +3118,7 @@ open class ReverbService : Service() {
                     false
                 }
                 if (!started) {
-                    settingsRuntimeLifetime.finish()
+                    settingsRuntimeLifetime.cancelStart()
                     return@synchronized false
                 }
             }

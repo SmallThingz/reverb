@@ -2,24 +2,32 @@ package app.smallthingz.reverb
 
 import java.util.concurrent.atomic.AtomicInteger
 
+internal const val SETTINGS_REFUSED = 0
+internal const val SETTINGS_RETAIN = 1
+internal const val SETTINGS_POST = 2
+
+/**
+ * Only admission and teardown share this monitor. The audio and rejection
+ * workers may reach terminal before post() returns; neither waits for admission.
+ */
 internal class SettingsRuntimeLifetime {
-    private val inFlight = AtomicInteger(0)
+    private val ledger = AtomicInteger()
 
-    fun begin() {
-        inFlight.incrementAndGet()
-    }
-
-    /** Returns true only when this completion released the last accepted runtime apply. */
-    fun finish(): Boolean {
+    private fun step(event: Int): Int {
         while (true) {
-            val current = inFlight.get()
-            check(current > 0) { "Settings runtime lifetime underflow" }
-            val next = current - 1
-            if (inFlight.compareAndSet(current, next)) return next == 0
+            val current = ledger.get()
+            val grant = CapturePolicy.settingsLifetime(current, event)
+            check(grant >= 0) { "Settings runtime lifetime underflow" }
+            if (ledger.compareAndSet(current, grant and -4)) return grant and 3
         }
     }
 
-    fun isActive(): Boolean = inFlight.get() > 0
+    fun begin(alreadyStarted: Boolean): Int = step(if (alreadyStarted) 2 else 1)
+
+    fun cancelStart() { step(3) }
+    fun finish(): Boolean = step(4) != 0
+    @Synchronized fun closeAdmission() { step(5) }
+    fun isActive(): Boolean = ledger.get() >= 8
 }
 
 // Only the policy is cached. Never cache a service observation or a command generation.

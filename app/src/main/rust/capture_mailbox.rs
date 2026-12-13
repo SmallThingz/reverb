@@ -334,6 +334,32 @@ unsafe extern "system" fn step(
     (*ptr).apply(op, a, b)
 }
 
+// Settings transfers ownership directly to its single mailbox terminal. Unlike
+// capture commands there is no extra FIFO tail. A declined keepalive rolls back
+// silently; a refused post after retention follows normal terminal settlement.
+// Bits 0..1 are one-shot effects, not persisted. Called inside a VM CAS loop.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_settingsLifetime"]
+extern "system" fn settings_lifetime(_: Env, _: Object, state: i32, event: i32) -> i32 {
+    const BINDER: i32 = 1;
+    const STARTED: i32 = 2;
+    const CANCEL: i32 = 3;
+    const TERMINAL: i32 = 4;
+    const CLOSE: i32 = 5;
+    const CLOSED: i32 = 4;
+    const OWNER: i32 = 8;
+    match event {
+        // Admission order: REJECT (0), RETAIN (1), POST (2).
+        BINDER | STARTED if state & CLOSED == 0 => state.checked_add(OWNER | event).unwrap_or(state),
+        BINDER | STARTED => state,
+        CANCEL | TERMINAL if state >= OWNER => {
+            let next = state - OWNER;
+            next | i32::from(event == TERMINAL && next < OWNER)
+        }
+        CLOSE => state | CLOSED,
+        _ => -1,
+    }
+}
+
 // Started-service command lifetime is independent of the bounded writer
 // mailbox: an admitted command can post a completion behind the Stop tail.
 // A service stores count and close bit; each VM completion carries just its

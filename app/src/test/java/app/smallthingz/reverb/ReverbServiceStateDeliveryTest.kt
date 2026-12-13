@@ -488,6 +488,85 @@ class ReverbServiceStateDeliveryTest {
     }
 
     @Test
+    fun settingsTerminalCanFinishOnWriterBeforeBinderReturns() = withFixture { f ->
+        val lifetime = f.settingsLifetime()
+        var dispatches = 0
+        val starts = f.installSettingsLifetime(dispatch = { drain ->
+            dispatches++
+            // Hold admission until the real writer runs. The terminal must never
+            // try to acquire the admission monitor or need a second FIFO hop.
+            if (dispatches == 1) {
+                f.onAudio {
+                    assertTrue(lifetime.isActive())
+                    drain.run()
+                    assertFalse(lifetime.isActive())
+                }
+            } else {
+                // The coordinator probes once more after each control. At
+                // that point this writer must already have settled Settings.
+                assertEquals(2, dispatches)
+                assertFalse(lifetime.isActive())
+                drain.run()
+            }
+            true
+        }) {
+            assertTrue(lifetime.isActive())
+            ComponentName(f.service, ReverbService::class.java)
+        }
+        assertTrue(f.service.applyUpdatedPreferences())
+        f.assertSettingsStarts(starts, 1)
+        assertEquals(2, dispatches)
+        assertFalse(lifetime.isActive())
+        f.pumpDelivery()
+        assertTrue(Shadow.extract<ShadowService>(f.service).isStoppedBySelf)
+    }
+
+    @Test
+    fun committedActionAlreadyHasAServiceOwnerAndDoesNotStartAgain() = withFixture { f ->
+        val starts = f.installSettingsLifetime { error("Unexpected second Settings start") }
+        val writer = f.pauseAudio()
+        writer.awaitEntered()
+        val intent = Intent(f.service, ReverbService::class.java).setAction(ReverbService.ACTION_APPLY_SETTINGS)
+        assertEquals(Service.START_NOT_STICKY, f.service.onStartCommand(intent, 0, 73))
+        assertTrue(f.settingsLifetime().isActive())
+        f.assertSettingsStarts(starts, 0)
+        writer.release()
+        writer.awaitFinished()
+        f.pumpDelivery()
+        assertFalse(f.settingsLifetime().isActive())
+        assertTrue(Shadow.extract<ShadowService>(f.service).isStoppedBySelf)
+    }
+
+    @Test
+    fun refusedSettingsPostSettlesInlineButDoesNotReleaseAnOlderOwner() = withFixture { f ->
+        val starts = f.installSettingsLifetime { ComponentName(f.service, ReverbService::class.java) }
+        f.withHeldCheckpointDispatch { io, drain ->
+            f.setField("captureStoresAdmitted", false)
+            assertTrue(f.service.applyUpdatedPreferences())
+            io.closeAdmission()
+            assertFalse(f.service.applyUpdatedPreferences())
+            f.assertSettingsStarts(starts, 2)
+            assertTrue(f.settingsLifetime().isActive())
+            ShadowLooper.idleMainLooper()
+            assertFalse(Shadow.extract<ShadowService>(f.service).isStoppedBySelf)
+            drain()
+            assertFalse(f.settingsLifetime().isActive())
+        }
+        f.pumpDelivery()
+        assertTrue(Shadow.extract<ShadowService>(f.service).isStoppedBySelf)
+    }
+
+    @Test
+    fun acceptedSettingsDispatchFailureTransfersItsTerminalToRejection() = withFixture { f ->
+        val starts = f.installSettingsLifetime { ComponentName(f.service, ReverbService::class.java) }
+        f.rejectAcceptedCheckpointDispatch { assertTrue(f.service.applyUpdatedPreferences()) }
+        f.assertSettingsStarts(starts, 1)
+        assertFalse(f.settingsLifetime().isActive())
+        f.pumpDelivery()
+        assertTrue(Shadow.extract<ShadowService>(f.service).isStoppedBySelf)
+    }
+
+    @Test
     fun nullSettingsStartRollsBackActualOwnerBeforeNewerKeepalive() = rejectedSettingsStart { null }
 
     @Test
@@ -500,7 +579,7 @@ class ReverbServiceStateDeliveryTest {
         val stopped = Shadow.extract<ShadowService>(fixture.service)
         assertFalse(stopped.isStoppedBySelf)
         assertEquals(0, stopped.stopSelfResultId)
-        val starts = fixture.installSettingsLifetime(response)
+        val starts = fixture.installSettingsLifetime(response = response)
         val writer = fixture.pauseAudio()
         writer.awaitEntered()
 
@@ -991,7 +1070,7 @@ class ReverbServiceStateDeliveryTest {
             check(settled.await(8, TimeUnit.SECONDS)) { "Checkpoint controls did not reach their FIFO sentinel" }
             onAudio { } // The sentinel's ticket retirement completes before this writer fence.
         }
-        fun rejectAcceptedCheckpointDispatch() {
+        fun rejectAcceptedCheckpointDispatch(action: () -> Unit = service::onLowMemory) {
             // A rejected coordinator quits its writer. Isolate that owner so the fixture's
             // healthy storage writer remains available for the next request and terminal cleanup.
             val rejectedWriter = HandlerThread("checkpoint-rejected-dispatch")
@@ -1011,7 +1090,7 @@ class ReverbServiceStateDeliveryTest {
                 setField("captureStoresAdmitted", true)
                 // CaptureIo.post returns ACCEPTED even when dispatch of that admitted ticket
                 // fails; its asynchronous rejected callback owns settlement, not !posted.
-                service.onLowMemory()
+                action()
                 assertEquals(1, dispatches.get())
             } catch (error: Throwable) {
                 failure = error
@@ -1077,7 +1156,13 @@ class ReverbServiceStateDeliveryTest {
             }
             drain()
         }
-        fun installSettingsLifetime(response: () -> ComponentName?): List<Intent> {
+        fun settingsLifetime() = ReverbService::class.java.getDeclaredField("settingsRuntimeLifetime")
+            .apply { isAccessible = true }.get(service) as SettingsRuntimeLifetime
+
+        fun installSettingsLifetime(
+            dispatch: (Runnable) -> Boolean = audio::post,
+            response: () -> ComponentName?,
+        ): List<Intent> {
             val starts = mutableListOf<Intent>()
             val prior = contextBase().get(service) as Context
             originalContext = prior
@@ -1093,6 +1178,7 @@ class ReverbServiceStateDeliveryTest {
                 onInputFailure = { _, error -> throw AssertionError("Unexpected input", error) },
                 onWriterFailure = { error -> throw AssertionError("Unexpected writer failure", error) },
                 onDispatchFailure = { error -> throw AssertionError("Unexpected dispatch failure", error) },
+                dispatchWriter = dispatch,
             ))
             return starts
         }
