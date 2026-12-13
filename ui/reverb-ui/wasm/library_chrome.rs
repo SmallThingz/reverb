@@ -59,3 +59,9 @@ pub extern "C" fn drag(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i6
 pub extern "C" fn main_layers(facts: i32) -> i64 {
     reverb_ui::layers::project(facts)
 }
+
+/// Synthetic waveform state only. No audio or playback APIs.
+#[no_mangle]
+pub extern "C" fn seek(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64 {
+    reverb_ui::seek::project(op, duration, start, end, value, aux)
+}

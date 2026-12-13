@@ -7,6 +7,7 @@ pub mod layers;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;
+pub mod seek;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Gesture {

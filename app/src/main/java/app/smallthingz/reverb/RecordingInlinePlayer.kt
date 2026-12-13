@@ -17,90 +17,49 @@ internal data class InlineFineSeekValues(
     val endMillis: Int,
 )
 
+/** Low bits match the stable playhead/start/end targets in reverb_ui::seek. */
+internal object InlineSeek {
+    const val ABSOLUTE = 0
+    const val STEP = 4
+    const val CURSOR = 8
+    const val HIT = 12
+    const val PREVIEW = 16
+    const val LIMITS = 20
+    const val PROGRESS = 24
+    const val MOVE = 28
+
+    fun project(op: Int, target: InlineFineSeekTarget, duration: Int = 0, start: Int = 0, end: Int = 0,
+        value: Int = 0, aux: Int = 0): Long =
+        LibraryRouter.seek(op or target.ordinal, duration, start, end, value, aux)
+
+    fun adjusted(values: InlineFineSeekValues, duration: Int, target: InlineFineSeekTarget,
+        value: Int, op: Int): InlineFineSeekValues {
+        val bounds = project(op, target, duration, values.startMillis, values.endMillis, value)
+        val cursor = project(CURSOR, target, duration, value = values.cursorMillis,
+            aux = if (target == InlineFineSeekTarget.PLAYHEAD) value else 0)
+        return InlineFineSeekValues(cursor.toInt(), (bounds shr 32).toInt(), bounds.toInt())
+    }
+}
+
 internal fun adjustInlineTrimTarget(
-    values: InlineFineSeekValues,
-    durationMillis: Int,
-    target: InlineFineSeekTarget,
-    requestedMillis: Int,
+    values: InlineFineSeekValues, durationMillis: Int, target: InlineFineSeekTarget, requestedMillis: Int,
 ): InlineFineSeekValues {
     require(target != InlineFineSeekTarget.PLAYHEAD)
-    val duration = durationMillis.coerceAtLeast(1)
-    val minimumRange = minOf(50, duration)
-    var start = values.startMillis.coerceIn(0, duration)
-    var end = values.endMillis.coerceIn(start, duration)
-    if (end - start < minimumRange) {
-        end = (start.toLong() + minimumRange).coerceAtMost(duration.toLong()).toInt()
-        start = (end - minimumRange).coerceAtLeast(0)
-    }
-    when (target) {
-        InlineFineSeekTarget.TRIM_START -> {
-            val requested = requestedMillis.coerceIn(0, (duration - minimumRange).coerceAtLeast(0))
-            if (requested > end - minimumRange) {
-                start = requested
-                end = (start + minimumRange).coerceAtMost(duration)
-            } else {
-                start = requested
-            }
-        }
-        InlineFineSeekTarget.TRIM_END -> {
-            val requested = requestedMillis.coerceIn(minimumRange.coerceAtMost(duration), duration)
-            if (requested < start + minimumRange) {
-                end = requested
-                start = (end - minimumRange).coerceAtLeast(0)
-            } else {
-                end = requested
-            }
-        }
-        InlineFineSeekTarget.PLAYHEAD -> error("Playhead is not a trim boundary")
-    }
-    return InlineFineSeekValues(
-        cursorMillis = values.cursorMillis.coerceIn(0, duration),
-        startMillis = start,
-        endMillis = end,
-    )
+    return InlineSeek.adjusted(values, durationMillis, target, requestedMillis, InlineSeek.ABSOLUTE)
 }
 
 internal fun adjustInlineFineSeekTarget(
-    values: InlineFineSeekValues,
-    durationMillis: Int,
-    target: InlineFineSeekTarget,
-    deltaMillis: Int,
-): InlineFineSeekValues {
-    val duration = durationMillis.coerceAtLeast(1)
-    val cursor = values.cursorMillis.coerceIn(0, duration)
-    if (target == InlineFineSeekTarget.PLAYHEAD) {
-        val requested = (cursor.toLong() + deltaMillis.toLong()).coerceIn(0L, duration.toLong()).toInt()
-        val start = values.startMillis.coerceIn(0, duration)
-        val end = values.endMillis.coerceIn(start, duration)
-        return InlineFineSeekValues(requested, start, end)
-    }
-    val current = when (target) {
-        InlineFineSeekTarget.TRIM_START -> values.startMillis
-        InlineFineSeekTarget.TRIM_END -> values.endMillis
-        InlineFineSeekTarget.PLAYHEAD -> cursor
-    }
-    val requested = (current.toLong() + deltaMillis.toLong())
-        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
-        .toInt()
-    return adjustInlineTrimTarget(values, duration, target, requested)
-}
+    values: InlineFineSeekValues, durationMillis: Int, target: InlineFineSeekTarget, deltaMillis: Int,
+): InlineFineSeekValues = InlineSeek.adjusted(values, durationMillis, target, deltaMillis, InlineSeek.STEP)
 
 internal fun inlineTrimGestureTarget(
-    pointerMillis: Int,
-    startMillis: Int,
-    endMillis: Int,
-    handleThresholdMillis: Int,
+    pointerMillis: Int, startMillis: Int, endMillis: Int, handleThresholdMillis: Int,
     activeBoundary: InlineFineSeekTarget,
 ): InlineFineSeekTarget {
     require(activeBoundary != InlineFineSeekTarget.PLAYHEAD)
-    val threshold = handleThresholdMillis.coerceAtLeast(0)
-    val startDistance = kotlin.math.abs(pointerMillis - startMillis)
-    val endDistance = kotlin.math.abs(pointerMillis - endMillis)
-    return when {
-        startDistance <= threshold && startDistance <= endDistance -> InlineFineSeekTarget.TRIM_START
-        endDistance <= threshold -> InlineFineSeekTarget.TRIM_END
-        else -> activeBoundary
-    }
+    val index = InlineSeek.project(InlineSeek.HIT, activeBoundary, 0, startMillis, endMillis,
+        pointerMillis, handleThresholdMillis)
+    return InlineFineSeekTarget.entries[index.toInt()]
 }
 
 internal data class InlinePlayerMediaSource(
@@ -197,11 +156,7 @@ internal fun inlineTrimPlaybackStartMillis(
     startMillis: Int,
     endMillis: Int,
     target: InlineFineSeekTarget,
-): Int = if (target == InlineFineSeekTarget.TRIM_END) {
-    (endMillis.toLong() - 3_000L).coerceAtLeast(startMillis.toLong()).toInt()
-} else {
-    startMillis
-}
+): Int = InlineSeek.project(InlineSeek.PREVIEW, target, start = startMillis, end = endMillis).toInt()
 
 internal class InlinePlayerBookkeeping {
     val seeks = InlinePlaybackSeekQueue()

@@ -12,11 +12,15 @@ internal fun inlineTrimBoundaryActionAllowed(
     gestureActive: Boolean,
 ): Boolean = prepared && trimMode && !saving && !released && visible && resumed && !gestureActive
 
-internal fun inlineTrimBoundaryLimits(durationMillis: Int, target: InlineFineSeekTarget): IntRange? =
-    smallthingz.ui.reverb.inlineTrimBoundaryLimits(durationMillis, target)
+internal fun inlineTrimBoundaryLimits(durationMillis: Int, target: InlineFineSeekTarget): IntRange? {
+    val limits = InlineSeek.project(InlineSeek.LIMITS, target, durationMillis)
+    return if (limits < 0) null else (limits shr 32).toInt()..limits.toInt()
+}
 
-internal fun inlineTrimBoundaryProgressMillis(seconds: Float, durationMillis: Int, target: InlineFineSeekTarget): Double? =
-    smallthingz.ui.reverb.inlineTrimBoundaryProgressMillis(seconds, durationMillis, target)
+internal fun inlineTrimBoundaryProgressMillis(seconds: Float, durationMillis: Int, target: InlineFineSeekTarget): Double? {
+    val bits = InlineSeek.project(InlineSeek.PROGRESS, target, durationMillis, value = seconds.toRawBits())
+    return if (bits < 0) null else Double.fromBits(bits)
+}
 
 /** Discrete input uses the same boundary policy as dragging, without borrowing a scrub owner. */
 internal fun runInlineTrimBoundaryAction(

@@ -907,27 +907,26 @@ internal class NativeRecordingInlinePlayerController(
             }
             isPlaying = false
             isScrubbing = true
-            val initialMillis = (duration.toFloat() * (x / width).coerceIn(0f, 1f)).toInt()
-            val threshold = if (trimMode) (duration.toFloat() * (24f * hostView.resources.displayMetrics.density) / width)
-                .roundToInt().coerceAtLeast(1) else 0
-            fineSeekTarget = if (trimMode) inlineTrimGestureTarget(initialMillis, trimStartMillis, trimEndMillis, threshold, fineSeekTarget)
-                else InlineFineSeekTarget.PLAYHEAD
+            fineSeekTarget = if (trimMode) {
+                val initial = InlineSeek.project(InlineSeek.MOVE, InlineFineSeekTarget.PLAYHEAD,
+                    duration, value = x.toRawBits(), aux = width.toRawBits()).toInt()
+                val threshold = (duration.toFloat() * (24f * hostView.resources.displayMetrics.density) / width)
+                    .roundToInt().coerceAtLeast(1)
+                inlineTrimGestureTarget(initial, trimStartMillis, trimEndMillis, threshold, fineSeekTarget)
+            } else InlineFineSeekTarget.PLAYHEAD
             waveformTarget = fineSeekTarget
             moveWaveform(x, width)
         }
         private fun moveWaveform(x: Float, width: Float) {
             if (!isScrubbing || !ordinaryScrubStillCurrent()) return
-            val fraction = (x / width).coerceIn(0f, 1f)
-            val millis = (duration.toFloat() * fraction).toInt().coerceIn(0, duration)
-            if (!trimMode || waveformTarget == InlineFineSeekTarget.PLAYHEAD) { currentPosition = millis; return }
-            val adjusted = adjustInlineTrimTarget(currentInlineFineSeekValues(), duration, waveformTarget, millis)
-            trimStartMillis = adjusted.startMillis
-            trimEndMillis = adjusted.endMillis
-            currentPosition = when (waveformTarget) {
-                InlineFineSeekTarget.TRIM_START -> adjusted.startMillis
-                InlineFineSeekTarget.TRIM_END -> adjusted.endMillis
-                InlineFineSeekTarget.PLAYHEAD -> currentPosition
-            }
+            // One scalar projection: no temporary input/output model per pointer move.
+            val target = if (trimMode) waveformTarget else InlineFineSeekTarget.PLAYHEAD
+            val result = InlineSeek.project(InlineSeek.MOVE, target, duration, trimStartMillis, trimEndMillis,
+                x.toRawBits(), width.toRawBits())
+            if (target == InlineFineSeekTarget.PLAYHEAD) { currentPosition = result.toInt(); return }
+            trimStartMillis = (result shr 32).toInt()
+            trimEndMillis = result.toInt()
+            currentPosition = if (target == InlineFineSeekTarget.TRIM_START) trimStartMillis else trimEndMillis
             trimError = null
         }
         private fun finishWaveform(normal: Boolean) {

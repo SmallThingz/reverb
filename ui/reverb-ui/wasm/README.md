@@ -83,3 +83,11 @@ Result bits 0–1: mount toolbar, Library above Home. Bits 2–3: feedback layer
 bottom inset. Bits 6–12 and 13–17: bottom and side padding in dp. Decode six
 3-bit slots each at bits 18 and 36 for paint and input order (back to front).
 Tokens: 0 end, 1 Settings, 2 Home, 3 feedback, 4 Library, 5 toolbar, 6 incidents.
+
+`seek(op, duration, start, end, value, aux)` accepts synthetic waveform state
+in milliseconds. Add 0 (playhead), 1 (start), or 2 (end) to the operation:
+0 absolute trim, 4 relative step, 8 cursor (value plus aux), 12 choose handle
+(value = pointer, aux = threshold), 16 preview position, 20 limits, 24 exact
+accessible endpoint (value = raw f32 seconds, result = raw f64 milliseconds),
+28 pointer move (value/aux = raw f32 x/width). Read paired bounds high word
+first. A playhead move returns the cursor instead. No playback is available.

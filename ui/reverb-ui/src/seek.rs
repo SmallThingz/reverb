@@ -1,0 +1,155 @@
+//! Inline waveform input, in milliseconds. Playback and file access remain
+//! platform-owned. No allocations on pointer movement. The same boundaries
+//! serve touch drags, fine seek and accessibility actions.
+const PLAYHEAD: i32 = 0;
+const START: i32 = 1;
+const END: i32 = 2;
+
+fn pair(start: i32, end: i32) -> i64 {
+    ((start as i64) << 32) | end as u32 as i64
+}
+
+fn bounds(duration: i32, target: i32) -> (i32, i32) {
+    let gap = duration.min(50);
+    match target {
+        START => (0, duration - gap),
+        END => (gap, duration),
+        _ => (0, duration),
+    }
+}
+
+fn adjust(duration: i32, start: i32, end: i32, target: i32, request: i32) -> i64 {
+    let start = start.clamp(0, duration);
+    let end = end.clamp(start, duration);
+    if target == PLAYHEAD {
+        return pair(start, end);
+    }
+    // Normalize malformed and collapsed drafts without overflowing i32::MAX.
+    let gap = duration.min(50);
+    let end = end.max(start.saturating_add(gap).min(duration));
+    let start = start.min(end - gap);
+    let (lo, hi) = bounds(duration, target);
+    let next = request.clamp(lo, hi);
+    if target == START {
+        pair(next, end.max(next + gap))
+    } else {
+        pair(start.min(next - gap), next)
+    }
+}
+
+fn hit(pointer: i32, start: i32, end: i32, threshold: i32, active: i32) -> i32 {
+    let threshold = threshold.max(0) as u32;
+    let first = pointer.abs_diff(start);
+    let last = pointer.abs_diff(end);
+    if first <= threshold && first <= last {
+        START
+    } else if last <= threshold {
+        END
+    } else {
+        active
+    }
+}
+
+/// The low two operation bits select playhead/start/end. Output is usually
+/// a (start, end) pair, high word first. The other return types are noted below.
+pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i32) -> i64 {
+    let target = op & 3;
+    let d = duration.max(1);
+    match op & !3 {
+        0 => adjust(d, start, end, target, value),
+        4 => {
+            let current = if target == START { start } else { end };
+            adjust(d, start, end, target, current.saturating_add(value))
+        }
+        8 => value.clamp(0, d).saturating_add(aux).clamp(0, d) as i64, // cursor + delta
+        12 => hit(value, start, end, aux, target) as i64,
+        16 => {
+            (if target == END {
+                end.saturating_sub(3000).max(start)
+            } else {
+                start
+            }) as i64
+        }
+        20 | 24 if duration <= 0 || target == PLAYHEAD => -1,
+        20 => {
+            let (lo, hi) = bounds(d, target);
+            pair(lo, hi)
+        }
+        24 => {
+            // Float accessibility endpoints must retain exact millisecond
+            // bounds even when they cannot represent every integer tick.
+            let seconds = f32::from_bits(value as u32);
+            if !seconds.is_finite() {
+                return -1;
+            }
+            let (lo, hi) = bounds(d, target);
+            let ms = if seconds <= lo as f32 / 1000.0 {
+                lo as f64
+            } else if seconds >= hi as f32 / 1000.0 {
+                hi as f64
+            } else {
+                seconds as f64 * 1000.0
+            };
+            ms.to_bits() as i64
+        }
+        28 => {
+            let x = f32::from_bits(value as u32);
+            let width = f32::from_bits(aux as u32);
+            let fraction = (x / width).clamp(0.0, 1.0);
+            let ms = ((duration as f32 * fraction) as i32).clamp(0, duration.max(0));
+            if target == PLAYHEAD {
+                ms as i64
+            } else {
+                adjust(d, start, end, target, ms)
+            }
+        }
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossing_a_boundary_pushes_the_other_without_overflow() {
+        assert_eq!(project(START, 900, 50, 200, 190, 0), pair(190, 240));
+        assert_eq!(project(END, 900, 50, 200, 60, 0), pair(10, 60));
+        assert_eq!(project(START, 41, 1, 40, 0, 0), pair(0, 41));
+        let last = i32::MAX;
+        assert_eq!(
+            project(4 | START, last, last, last, last, 0),
+            pair(last - 50, last)
+        );
+        assert_eq!(
+            project(4 | END, last, last, last, last, 0),
+            pair(last - 50, last)
+        );
+        assert_eq!(project(8, last, 0, 0, last, last), last as i64);
+    }
+
+    #[test]
+    fn handles_and_playhead_share_the_physical_projection() {
+        assert_eq!(hit(10, 0, 20, 10, END), START);
+        assert_eq!(hit(10, 0, 20, 9, END), END);
+        let at_half = |target| {
+            project(
+                28 | target,
+                400,
+                0,
+                200,
+                50f32.to_bits() as i32,
+                100f32.to_bits() as i32,
+            )
+        };
+        assert_eq!(at_half(START), pair(200, 250));
+        assert_eq!(at_half(END), pair(0, 200));
+        assert_eq!(at_half(PLAYHEAD), 200);
+        let last = i32::MAX;
+        let raw = ((last - 50) as f32 / 1000.0).to_bits() as i32;
+        assert_eq!(
+            f64::from_bits(project(24 | START, last, 0, 0, raw, 0) as u64),
+            (last - 50) as f64
+        );
+    }
+}
