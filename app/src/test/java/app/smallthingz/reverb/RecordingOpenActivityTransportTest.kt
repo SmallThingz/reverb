@@ -34,7 +34,7 @@ import org.robolectric.shadows.ShadowContentResolver
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class RecordingOpenActivityTransportTest {
-    private enum class Case { FOCUS, LEGACY, PAUSE, CHANGED, DESTROY }
+    private enum class Case { FOCUS, LEGACY, PAUSE, CHANGED, DESTROY, PAUSED_FAILURE, HELD_SUCCESS, HELD_FAILURE }
 
     @Test fun verifiedHandoffWaitsForFocusAndGrantsReadOnly() = runCase(Case.FOCUS)
     @Test fun legacyStorageNamePreservesDefaultsWithoutForwardingInboundGrants() = runCase(Case.LEGACY)
@@ -66,6 +66,10 @@ class RecordingOpenActivityTransportTest {
     @Test fun changedProviderReturnsToReverbWithoutGrant() = runCase(Case.CHANGED)
     @Test fun destroyCancelsVerificationWithoutLaunching() = runCase(Case.DESTROY)
 
+    @Test fun pauseDrainsHeldProofWithoutLaunching() = runCase(Case.HELD_SUCCESS)
+    @Test fun pauseDrainsHeldCauseWithoutNavigating() = runCase(Case.HELD_FAILURE)
+    @Test fun failedReadAfterPauseReportsOriginalCauseOnce() = runCase(Case.PAUSED_FAILURE)
+
     private fun runCase(case: Case) {
         val app = RuntimeEnvironment.getApplication()
         val oldIds = AppFeedbackCenter.events.value.map { it.id }.toSet()
@@ -73,7 +77,8 @@ class RecordingOpenActivityTransportTest {
         provider.attachInfo(app, ProviderInfo().apply { authority = "media" })
         ShadowContentResolver.registerProviderInternal("media", provider)
         val id = provider.uri.toString()
-        val generation = if (case == Case.CHANGED) GENERATION + 1 else GENERATION
+        val changed = case == Case.CHANGED || case == Case.PAUSED_FAILURE || case == Case.HELD_FAILURE
+        val generation = if (changed) GENERATION + 1 else GENERATION
         val recording = RecordingEntity(
             id, "notified.wav", "audio/wav", 1L, 1000L, SIZE, "PCM",
             RecordingStorageType.MEDIASTORE, MEDIA_STORE_DIRECTORY_ID,
@@ -99,7 +104,7 @@ class RecordingOpenActivityTransportTest {
             // Wait for the real main-thread handoff, not merely the end of the I/O query.
             val verification = activity.lifecycleScope.coroutineContext.job.children.single()
             assertNull(shadowOf(activity).nextStartedActivity)
-            if (case == Case.PAUSE || case == Case.DESTROY) {
+            if (case == Case.PAUSE || case == Case.DESTROY || case == Case.PAUSED_FAILURE) {
                 host.pause()
                 paused = true
             }
@@ -111,7 +116,10 @@ class RecordingOpenActivityTransportTest {
             assertNull(shadowOf(activity).nextStartedActivity)
             if (!paused) {
                 assertFalse(activity.isFinishing)
-                host.windowFocusChanged(true)
+                if (case == Case.HELD_SUCCESS || case == Case.HELD_FAILURE) {
+                    host.pause()
+                    paused = true
+                } else host.windowFocusChanged(true)
             }
             if (case != Case.DESTROY) until("terminal handoff") { activity.isFinishing }
             val opened = shadowOf(activity).nextStartedActivity
@@ -143,9 +151,21 @@ class RecordingOpenActivityTransportTest {
                     assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP, intent.flags)
                 }
-                Case.PAUSE, Case.DESTROY -> assertNull(opened)
+                Case.PAUSE, Case.DESTROY, Case.HELD_SUCCESS, Case.PAUSED_FAILURE, Case.HELD_FAILURE ->
+                    assertNull(opened)
+            }
+            if (case != Case.DESTROY) {
+                // Another focus event cannot replay a delivered or retired proof.
+                activity.onWindowFocusChanged(true)
             }
             assertNull(shadowOf(activity).nextStartedActivity)
+            val feedback = AppFeedbackCenter.events.value.filterNot { it.id in oldIds }
+            if (changed) {
+                val expected = actionableErrorMessage(activity, activity.getString(R.string.recording_open_unverified),
+                    IllegalStateException("Recording changed in provider: $id"))
+                assertEquals(expected, feedback.single().message)
+                assertEquals(FeedbackTone.ERROR, feedback.single().tone)
+            } else assertTrue(feedback.isEmpty())
         } finally {
             provider.release.countDown()
             if (!paused) host.pause()

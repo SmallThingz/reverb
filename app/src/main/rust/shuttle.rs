@@ -127,6 +127,7 @@ mod catalog;
 mod service_command;
 mod retention_scheduler;
 mod boot_receiver;
+mod recording_open;
 mod capture_policy;
 mod capture_ring_jni;
 mod capture_mailbox;

@@ -38,9 +38,20 @@ pub(crate) struct Table {
     pub call_int_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> i32,
     _slots_52_to_62: [*const c_void; 11],
     pub call_void_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
-    _slots_64_to_112: [*const c_void; 49],
+    _slots_64_to_93: [*const c_void; 30],
+    pub get_field_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
+    pub get_object_field: unsafe extern "system" fn(Env, Object, Object) -> Object,
+    _slots_96_to_99: [*const c_void; 4],
+    pub get_int_field: unsafe extern "system" fn(Env, Object, Object) -> i32,
+    _slots_101_to_103: [*const c_void; 3],
+    pub set_object_field: unsafe extern "system" fn(Env, Object, Object, Object),
+    _slots_105_to_108: [*const c_void; 4],
+    pub set_int_field: unsafe extern "system" fn(Env, Object, Object, i32),
+    _slots_110_to_112: [*const c_void; 3],
     pub get_static_method_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
-    _slots_114_to_142: [*const c_void; 29],
+    _slots_114_to_118: [*const c_void; 5],
+    pub call_static_boolean_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
+    _slots_120_to_142: [*const c_void; 23],
     pub call_static_void_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
     _slots_144_to_162: [*const c_void; 19],
     pub new_string: unsafe extern "system" fn(Env, *const u16, i32) -> Object,
@@ -104,7 +115,13 @@ const _: () = {
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
     assert!(offset_of!(Table, call_int_a) == 51 * pointer);
     assert!(offset_of!(Table, call_void_a) == 63 * pointer);
+    assert!(offset_of!(Table, get_field_id) == 94 * pointer);
+    assert!(offset_of!(Table, get_object_field) == 95 * pointer);
+    assert!(offset_of!(Table, get_int_field) == 100 * pointer);
+    assert!(offset_of!(Table, set_object_field) == 104 * pointer);
+    assert!(offset_of!(Table, set_int_field) == 109 * pointer);
     assert!(offset_of!(Table, get_static_method_id) == 113 * pointer);
+    assert!(offset_of!(Table, call_static_boolean_method_a) == 119 * pointer);
     assert!(offset_of!(Table, call_static_void_method_a) == 143 * pointer);
     assert!(offset_of!(Table, new_string) == 163 * pointer);
     assert!(offset_of!(Table, get_string_length) == 164 * pointer);
