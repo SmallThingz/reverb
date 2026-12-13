@@ -42,46 +42,51 @@ void __wrap_free(void *pointer) {
     frees++;
     __real_free(pointer);
 }
-static int fixture_open(const char *path, int flags) {
+/* Intercept the real Rust libc boundary, not a reimplementation of the transaction. */
+extern int __real_open(const char *, int, ...);
+extern int __real_fstatat(int, const char *, struct stat *, int);
+extern long __real_syscall(long, ...);
+extern int __real_close(int);
+int __wrap_open(const char *path, int flags, ...) {
     open_calls++;
     if (!actual_io && (strcmp(path, "/owned") != 0 ||
         flags != (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW))) boundary_errors++;
     if (!actual_io && open_error) { errno = open_error; return -1; }
-    return actual_io ? open(path, flags) : 42;
+    return actual_io ? __real_open(path, flags) : 42;
 }
-static int fixture_fstatat(int directory, const char *name, struct stat *info, int flags) {
+int __wrap_fstatat(int directory, const char *name, struct stat *info, int flags) {
     if (!actual_io && (directory != 42 || strcmp(name, "old.wav") != 0 ||
         flags != AT_SYMLINK_NOFOLLOW)) boundary_errors++;
-    if (actual_io) return fstatat(directory, name, info, flags);
+    if (actual_io) return __real_fstatat(directory, name, info, flags);
     if (stat_error) { errno = stat_error; return -1; }
     memset(info, 0, sizeof(*info)); info->st_mode = (nonregular ? S_IFLNK : S_IFREG) | 0600; return 0;
 }
-static long fixture_syscall(long number, int from_dir, const char *from, int to_dir,
-                            const char *to, unsigned int flags) {
+long __wrap_syscall(long number, ...) {
+    va_list args;
+    va_start(args, number);
+    int from_dir = va_arg(args, int);
+    const char *from = va_arg(args, const char *);
+    int to_dir = va_arg(args, int);
+    const char *to = va_arg(args, const char *);
+    unsigned int flags = va_arg(args, unsigned int);
+    va_end(args);
     move_calls++;
     if (!actual_io && (number != SYS_renameat2 || from_dir != 42 || to_dir != 42 ||
         strcmp(from, "old.wav") != 0 || strcmp(to, "new.wav") != 0 ||
         flags != RENAME_NOREPLACE)) boundary_errors++;
-    if (actual_io) return syscall(number, from_dir, from, to_dir, to, flags);
+    if (actual_io) return __real_syscall(number, from_dir, from, to_dir, to, flags);
     if (syscall_error) { errno = syscall_error; return -1; }
     return 0;
 }
-static int fixture_close(int descriptor) {
+int __wrap_close(int descriptor) {
     close_calls++;
     if (!actual_io && descriptor != 42) boundary_errors++;
-    if (actual_io) return close(descriptor);
+    if (actual_io) return __real_close(descriptor);
     if (close_error) { errno = close_error; return -1; }
     return 0;
 }
-#define open fixture_open
-#define fstatat fixture_fstatat
-#define syscall fixture_syscall
-#define close fixture_close
 #include PRODUCTION_SOURCE
-#undef open
-#undef fstatat
-#undef syscall
-#undef close
+
 
 extern jint JNICALL Java_app_smallthingz_reverb_NoReplaceMoveNative_renameNoReplace(
         JNIEnv *, jobject, jbyteArray, jbyteArray, jbyteArray);
@@ -212,11 +217,11 @@ int main(int argc, char **argv) {
 
     char source[4096];
     if (snprintf(source, sizeof(source), "%s/owned.wav", argv[1]) >= (int)sizeof(source)) return 2;
-    int fd = open(source, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    int fd = __real_open(source, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) { perror("fixture source"); return 2; }
     ssize_t written = write(fd, "synthetic", 9);
     int write_error = written != 9 ? (written < 0 ? errno : EIO) : 0;
-    int closed = close(fd);
+    int closed = __real_close(fd);
     int close_error_code = closed != 0 ? errno : 0;
     if (write_error || close_error_code) {
         fprintf(stderr, "fixture write errno=%d close errno=%d\n", write_error, close_error_code);

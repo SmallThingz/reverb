@@ -25,3 +25,9 @@ last two, read six 5-bit slots starting at bit 2. The low three bits of each
 slot are a label/glyph/action token: 1 rename, 2 info, 3 share, 4 trim,
 5 delete, 6 multi-select. The other two bits are enabled and destructive.
 Use synthetic demo rows only. Neither function can invoke recording actions.
+
+`settings_chrome(facts)` accepts synthetic dirty, saving, calibrating, tile open,
+pending duration, pending permission, editors enabled, loading toolbar Back,
+active, hydration blocked (bits 0–9). Result bits 0–3: Undo instead of Back,
+Done enabled, navigation enabled, intercept system Back. Keep the host callbacks
+local to the demo. This is not save authorization.

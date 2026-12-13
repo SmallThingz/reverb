@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 HARNESS_SOURCE="$REPO_ROOT/app/src/test/cpp/no_replace_jni_harness.c"
-NATIVE_SOURCE="$REPO_ROOT/app/src/main/cpp/no_replace_file_move.c"
+NATIVE_SOURCE="$REPO_ROOT/app/src/main/cpp/ndk_abi_checks.c"
 RUST_SOURCE="$REPO_ROOT/app/src/main/rust/no_replace.rs"
 OUTPUT_DIR="$REPO_ROOT/app/build/native-no-replace-host"
 if [ "$#" -eq 2 ] && [ "$1" = "--output-dir" ]; then
@@ -57,6 +57,7 @@ if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O0 -g --coverage \
     -fno-fast-math -fno-associative-math -ffp-contract=off \
     -I"$JAVA_ROOT/include" -I"$JAVA_ROOT/include/linux" \
     -DPRODUCTION_SOURCE="\"$NATIVE_SOURCE\"" "$HARNESS_SOURCE" \
+    -Wl,--wrap=open,--wrap=fstatat,--wrap=syscall,--wrap=close \
     "$OUTPUT_DIR/no_replace.o" -Wl,--wrap=malloc -Wl,--wrap=free -o "$OUTPUT_DIR/no-replace-jni-harness" > "$OUTPUT_DIR/compile.stdout" 2> "$OUTPUT_DIR/compile.stderr"; then
     COMPILE_STATUS=0
 else
@@ -93,7 +94,7 @@ else
     BINDING_STATUS=1
 fi
 cat "$OUTPUT_DIR/run.stdout"
-echo "Production-only counters: $OUTPUT_DIR/no_replace_file_move.c.gcov (separate from JVM coverage)"
+echo "C fixture counters only: $OUTPUT_DIR/no_replace_jni_harness.c.gcov (Rust is not gcov-instrumented)"
 if [ "$RUN_STATUS" -ne 0 ]; then exit "$RUN_STATUS"; fi
 if [ "$BINDING_STATUS" -ne 0 ]; then exit "$BINDING_STATUS"; fi
 exit "$GCOV_STATUS"

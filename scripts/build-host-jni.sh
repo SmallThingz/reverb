@@ -16,7 +16,7 @@ done <"$src/jni_rust_symbols"
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Os -Wall -Wextra -Werror -fPIC -shared -fno-fast-math -ffp-contract=off \
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
     -include "$src/jni_layout.h" \
-    "$src/no_replace_file_move.c" \
+    "$src/ndk_abi_checks.c" \
     "$out/cargo/release/libreverb_shuttle.a" \
     -Wl,--no-undefined -Wl,--version-script="$src/jni_exports.map" \
     "$@" -lm -o "$out/libreverb_file_move.so"

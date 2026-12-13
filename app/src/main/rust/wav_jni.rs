@@ -1,7 +1,7 @@
 //! WAV JNI using the typed shared VM table.
-use core::{ffi::c_void, ptr};
+use core::ptr;
 use crate::jni::{Env, Object, Value};
-use crate::wav::{reverb_wav_header, reverb_wav_scan};
+use crate::wav::{reverb_wav_header, scan};
 
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
@@ -20,37 +20,6 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
     output
 }
 
-struct Io {
-    env: Env,
-    source: Object,
-    transfer: Object,
-    scratch: Object,
-}
-
-extern "C" fn read(context: *mut c_void, mode: i32, offset: i64, count: i64, dst: *mut u8) -> bool {
-    // The Rust scanner calls only on this JVM thread while its bridge owns
-    // the local references. Dynamic stack borrows are never held across I/O.
-    unsafe {
-        if mode == 0 && !(0..=16).contains(&count) {
-            return false;
-        }
-        let io = &*context.cast::<Io>();
-        let table = &**io.env;
-        // Initialize the complete jvalue slots even for the final jint.
-        let mut args = [Value { long: offset }, Value { long: count }, Value { long: 0 }];
-        args[2].int = mode;
-        let ok = (table.call_boolean_a)(io.env, io.source, io.transfer, args.as_ptr());
-        if (table.exception_check)(io.env) != 0 || ok == 0 {
-            return false;
-        }
-        if mode == 0 {
-            (table.get_byte_region)(io.env, io.scratch, 0, count as i32, dst.cast());
-            return (table.exception_check)(io.env) == 0;
-        }
-        true
-    }
-}
-
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_WavReader_scan(
     env: Env, _this: Object, size: i64, source: Object, scratch: Object, output: Object,
@@ -64,11 +33,27 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_WavReader_scan(
     if transfer.is_null() {
         return 1;
     }
-    let mut io = Io { env, source, transfer, scratch };
-    let mut layout = [0; 7];
-    let status = reverb_wav_scan(size, read, (&mut io as *mut Io).cast(), &mut layout);
-    if status == 0 {
-        (table.set_long_region)(env, output, 0, layout.len() as i32, layout.as_ptr());
+    // Scanner calls synchronously on this JVM thread; local references never
+    // outlive the native invocation. No array is pinned across stream reads.
+    match scan(u64::try_from(size).ok(), |mode, offset, count, bytes| {
+        let mut args = [
+            Value { long: offset as i64 }, Value { long: count as i64 }, Value { long: 0 },
+        ];
+        args[2].int = mode;
+        let ok = (table.call_boolean_a)(env, source, transfer, args.as_ptr());
+        if (table.exception_check)(env) != 0 || ok == 0 {
+            return false;
+        }
+        if mode == 0 {
+            (table.get_byte_region)(env, scratch, 0, count as i32, bytes.as_mut_ptr().cast());
+            return (table.exception_check)(env) == 0;
+        }
+        true
+    }) {
+        Ok(layout) => {
+            (table.set_long_region)(env, output, 0, layout.len() as i32, layout.as_ptr());
+            0
+        }
+        Err(error) => error as i32,
     }
-    status
 }

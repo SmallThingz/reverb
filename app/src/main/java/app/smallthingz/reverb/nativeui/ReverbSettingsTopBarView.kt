@@ -18,27 +18,6 @@ import smallthingz.ui.input.phase.NativeViewPhasePointerNode
 import app.smallthingz.reverb.R
 import kotlinx.coroutines.CoroutineScope
 
-/**
- * Values projected by SettingsScreen's existing draft/save owner. Callbacks retain all original
- * branch ordering (tile editor, calibration, Undo, Back and actual persist); this View never saves.
- */
-internal data class SettingsTopBarBinding(
-    val hasUnsavedChanges: Boolean,
-    val settingsPersisting: Boolean,
-    val calibrationRunning: Boolean,
-    val quickTileEditorOpen: Boolean,
-    val notificationDurationPending: Boolean,
-    val onNavigation: () -> Unit,
-    val onDone: () -> Unit,
-    val backHint: Any? = null,
-    val autoStartPermissionPending: Boolean = false,
-    val navigationEnabled: Boolean = true,
-    val editorsEnabled: Boolean = true,
-) {
-    val doneEnabled get() = editorsEnabled && hasUnsavedChanges && !settingsPersisting && !calibrationRunning &&
-        !quickTileEditorOpen && !notificationDurationPending && !autoStartPermissionPending
-}
-
 /** Centered Settings title with the compact Reverb action slots and the existing input gate. */
 internal class ReverbSettingsTopBarView private constructor(
     context: Context,
@@ -63,10 +42,11 @@ internal class ReverbSettingsTopBarView private constructor(
         override fun cancel() = Unit
     }
 
-    fun bind(value: ReverbViewEnvironment, binding: SettingsTopBarBinding) {
+    fun bind(value: ReverbViewEnvironment, chrome: SettingsChrome,
+        onNavigation: () -> Unit, onDone: () -> Unit, hint: Any? = null) {
         bindTitledToolbar(value.textDensity.density, value.palette)
-        content.bind(value, binding)
-        backHint.bind(toolbarStyle, toolbarStyle.contentColor(value.palette), binding.backHint)
+        content.bind(value, chrome, onNavigation, onDone)
+        backHint.bind(toolbarStyle, toolbarStyle.contentColor(value.palette), hint)
         requestLayout()
     }
 
@@ -113,14 +93,15 @@ internal class ReverbSettingsTopBarView private constructor(
         val done: ReverbTopBarIconAction = ReverbTopBarIconAction(context, environment, inputRoot,
             ReverbIcon.Check, R.string.done, selectionWrapper = false, rolePresent = true),
     ) {
-        fun bind(value: ReverbViewEnvironment, state: SettingsTopBarBinding) {
+        fun bind(value: ReverbViewEnvironment, state: SettingsChrome,
+            onNavigation: () -> Unit, onDone: () -> Unit) {
             val style = ReverbDesign.appearance.toolbars
             value.bindParagraphStyle(title, style.centeredTitleRole, style.contentColor(value.palette))
             title.setText(context.getString(R.string.settings_title))
-            navigation.bindIcon(if (state.hasUnsavedChanges) ReverbIcon.Undo else ReverbIcon.Back,
-                context.getString(if (state.hasUnsavedChanges) R.string.undo else R.string.onboarding_back))
-            navigation.bind(value, state.navigationEnabled, NativeToolbarActionTone.MUTED, state.onNavigation)
-            done.bind(value, state.doneEnabled, NativeToolbarActionTone.MUTED, state.onDone)
+            navigation.bindIcon(if (state.undo) ReverbIcon.Undo else ReverbIcon.Back,
+                context.getString(if (state.undo) R.string.undo else R.string.onboarding_back))
+            navigation.bind(value, state.navigationEnabled, NativeToolbarActionTone.MUTED, onNavigation)
+            done.bind(value, state.doneEnabled, NativeToolbarActionTone.MUTED, onDone)
         }
     }
 }

@@ -33,8 +33,7 @@ fn available_frames(limit: i64, seconds: f64, rate: i32) -> i64 {
     ((target - retained + tolerance) as i64).max(0)
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_writer_available(
+pub(crate) fn reverb_writer_available(
     mode: i32,
     limit: i64,
     used: i64,
@@ -57,8 +56,7 @@ pub extern "C" fn reverb_writer_available(
     align(bytes, frame)
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
+pub(crate) fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i32) -> i64 {
     if frame <= 0 || rate <= 0 || limit <= 0 {
         return 0;
     }
@@ -72,8 +70,7 @@ pub extern "C" fn reverb_writer_limit(mode: i32, limit: i64, rate: i32, frame: i
     align((window / MIN_CHUNKS).max(frame).min(MAX_PAYLOAD), frame)
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_writer_trim(
+pub(crate) fn reverb_writer_trim(
     mode: i32,
     limit: i64,
     used: i64,
@@ -105,8 +102,7 @@ pub extern "C" fn reverb_writer_trim(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_writer_prefix(
+pub(crate) fn reverb_writer_prefix(
     start: i64,
     observed: i64,
     requested: i32,
@@ -121,8 +117,7 @@ pub extern "C" fn reverb_writer_prefix(
 /// A signed plan avoids allocating a result object per chunk. Inverting a byte
 /// count (including zero) orders sealing before any further writes or evictions.
 /// The 1 MiB chunk ceiling keeps every nonnegative count representable as i32.
-#[no_mangle]
-pub extern "C" fn reverb_writer_plan(
+pub(crate) fn reverb_writer_plan(
     remaining: i32,
     mode: i32,
     limit: i64,
@@ -193,8 +188,7 @@ fn generation(slot: &[u8]) -> i64 {
 }
 
 /// The JNI adapter borrows exactly one complete immutable header for this call.
-#[no_mangle]
-pub extern "C" fn reverb_writer_checkpoint(bytes: &[u8; 128]) -> i32 {
+pub(crate) fn reverb_writer_checkpoint(bytes: &[u8; 128]) -> i32 {
     if word(bytes, 0) != 0x52564348
         || word(bytes, 4) != 2
         || word(bytes, 12) != 128
@@ -215,8 +209,7 @@ pub extern "C" fn reverb_writer_checkpoint(bytes: &[u8; 128]) -> i32 {
 
 // Zero rejects before mutation admission. A corrupt ACTIVE prefix must
 // still encounter the durable pin guard before being classified as damaged.
-#[no_mangle]
-pub extern "C" fn reverb_writer_recover(
+pub(crate) fn reverb_writer_recover(
     actual: i64,
     frame: i32,
     finalized: i32,
@@ -303,8 +296,7 @@ fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64
 
 /// Safety: JNI lends one record-aligned block (at most 64 KiB), immutable
 /// until return. Missing previous/next IDs denote the first/non-final block.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_writer_index(
+pub(crate) unsafe fn reverb_writer_index(
     bytes: *const u8,
     size: i32,
     length: i32,
@@ -359,8 +351,7 @@ fn encode_index(
 }
 
 /// Safety: the JVM owns the initialized, exclusively borrowed block, up to 64 KiB.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_writer_encode(
+pub(crate) unsafe fn reverb_writer_encode(
     bytes: *mut u8,
     size: i32,
     first: i32,
@@ -421,8 +412,7 @@ fn snapshot_timeline(state: &mut [i64], rows: &mut [i64], rate: i64) {
 /// The tile carries input and selected prefixes across calls, never a pointer
 /// or file reference. Before/after rows remain available as filter context.
 /// Safety: JNI lends one exclusively borrowed, aligned LongArray of 'size' elements.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_writer_window(
+pub(crate) unsafe fn reverb_writer_window(
     data: *mut i64,
     size: i32,
     rows: i32,
@@ -584,8 +574,7 @@ fn one_shot_suffix(
 }
 
 /// Safety: JNI holds one exclusive, aligned catalog tile for this synchronous call.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_writer_suffix(
+pub(crate) unsafe fn reverb_writer_suffix(
     data: *mut i64,
     size: i32,
     remaining: i32,
@@ -603,8 +592,7 @@ pub unsafe extern "C" fn reverb_writer_suffix(
 
 // A live boundary cannot be shortened. Non-exact capture cleanup retires
 // whole sealed chunks; maintenance and explicit resize preserve the suffix.
-#[no_mangle]
-pub extern "C" fn reverb_writer_loop_cut(
+pub(crate) fn reverb_writer_loop_cut(
     mode: i32,
     limit: i64,
     used: i64,
@@ -647,8 +635,7 @@ pub extern "C" fn reverb_writer_loop_cut(
 /// Sort in place, returning the length of its live prefix. With an index only
 /// the unambiguous forward half-ring is live. Otherwise the first largest
 /// unsigned gap determines the cut, including ties across the zero boundary.
-#[no_mangle]
-pub unsafe extern "C" fn reverb_writer_order(ids: *mut u32, count: i32, next: i64) -> i32 {
+pub(crate) unsafe fn reverb_writer_order(ids: *mut u32, count: i32, next: i64) -> i32 {
     if count <= 0 || ids.is_null() || count as usize > isize::MAX as usize / 4 {
         return -1;
     }

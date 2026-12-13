@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(reverb_file_move LANGUAGES C)
-add_library(reverb_file_move SHARED no_replace_file_move.c)
+# This unit asserts SDK layout only; it contributes no runtime symbols.
+add_library(reverb_file_move SHARED ndk_abi_checks.c)
 target_link_libraries(reverb_file_move PRIVATE m)
 set_target_properties(reverb_file_move PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
 # Stable debug paths keep the linker-generated build ID independent of checkout location.

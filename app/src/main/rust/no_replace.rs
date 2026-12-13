@@ -1,9 +1,10 @@
 //! Same-parent, no-replace publication. The caller retains responsibility
 //! for stable object identity, digest, journal and parent directory sync.
 use crate::jni::{Env, Object};
-use core::ffi::{c_char, c_void, CStr};
+use core::ffi::{c_char, c_long, c_void, CStr};
+use core::mem::MaybeUninit;
 
-// Asserted against each NDK target's headers by no_replace_file_move.c.
+// Asserted against each NDK target's headers by ndk_abi_checks.c.
 const ENOMEM: i32 = 12;
 const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
@@ -12,13 +13,53 @@ const ENOSYS: i32 = 38;
 const EOPNOTSUPP: i32 = 95;
 const NAME_REJECTED: i32 = 65536;
 
+// NDK r29 cross-compiler probes (API 28, 35 on riscv64), checked again
+// against each SDK in ndk_abi_checks.c. Order: stat size, alignment,
+// st_mode offset, O_DIRECTORY, O_NOFOLLOW, SYS_renameat2.
+type Layout = (usize, usize, usize, i32, i32, c_long);
+#[cfg(all(target_arch = "arm", target_os = "android"))]
+const ABI: Layout = (104, 8, 16, 0x4000, 0x8000, 382);
+#[cfg(target_arch = "aarch64")]
+const ABI: Layout = (128, 8, 16, 0x4000, 0x8000, 276);
+#[cfg(all(target_arch = "x86", target_os = "android"))]
+const ABI: Layout = (96, 4, 16, 0x10000, 0x20000, 353);
+#[cfg(target_arch = "x86_64")]
+const ABI: Layout = (144, 8, 24, 0x10000, 0x20000, 316);
+#[cfg(target_arch = "riscv64")]
+const ABI: Layout = (128, 8, 16, 0x10000, 0x20000, 276);
+
+#[repr(C)]
+#[cfg_attr(not(target_arch = "x86"), repr(align(8)))]
+struct Stat {
+    prefix: [u8; ABI.2],
+    mode: u32, // Even on Android targets with 16-bit mode_t.
+    tail: [u8; ABI.0 - ABI.2 - 4],
+}
+const _: () = {
+    assert!(size_of::<Stat>() == ABI.0);
+    assert!(align_of::<Stat>() == ABI.1);
+    assert!(core::mem::offset_of!(Stat, mode) == ABI.2);
+};
+
+const OPEN_DIRECTORY: i32 = ABI.3 | ABI.4 | 0x80000; // read-only, nofollow, cloexec
+const AT_SYMLINK_NOFOLLOW: i32 = 256;
+const RENAME_NOREPLACE: u32 = 1;
+
 extern "C" {
     fn malloc(len: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
-    fn reverb_open_parent(parent: *const c_char) -> i32;
-    fn reverb_regular_at(fd: i32, name: *const c_char) -> i32;
-    fn reverb_rename_at(fd: i32, from: *const c_char, to: *const c_char) -> i32;
-    fn reverb_close_parent(fd: i32) -> i32;
+    fn open(parent: *const c_char, flags: i32, ...) -> i32;
+    fn fstatat(fd: i32, path: *const c_char, stat: *mut Stat, flags: i32) -> i32;
+    fn syscall(number: c_long, ...) -> c_long;
+    fn close(fd: i32) -> i32;
+    #[cfg_attr(target_os = "android", link_name = "__errno")]
+    #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
+    fn errno_location() -> *const i32;
+}
+
+fn errno() -> i32 {
+    // Read thread-local errno immediately after the failing libc call.
+    unsafe { *errno_location() }
 }
 
 fn before_close(error: i32) -> i32 {
@@ -38,27 +79,33 @@ fn publish(parent: &CStr, from: &CStr, to: &CStr) -> i32 {
     if parent.to_bytes().first() != Some(&b'/') || !basename(from) || !basename(to) {
         return EINVAL;
     }
-    // All strings remain live throughout. Open returns an owned descriptor
-    // or negative errno; the other platform calls return zero or positive errno.
-    let fd = unsafe { reverb_open_parent(parent.as_ptr()) };
+    // All paths remain live until the transaction returns. Only this descriptor
+    // is used; libc renameat2 starts at API 30, so keep the API 28 syscall.
+    let fd = unsafe { open(parent.as_ptr(), OPEN_DIRECTORY) };
     if fd < 0 {
-        return before_close(-fd);
+        return before_close(errno());
     }
-    let stat = unsafe { reverb_regular_at(fd, from.as_ptr()) };
-    let result = if stat != 0 {
-        before_close(stat)
-    } else {
+    let mut stat = MaybeUninit::<Stat>::uninit();
+    let result = if unsafe { fstatat(fd, from.as_ptr(), stat.as_mut_ptr(), AT_SYMLINK_NOFOLLOW) }
+        != 0
+    {
+        before_close(errno())
+    } else if unsafe { (*stat.as_ptr()).mode } & 0xf000 != 0x8000 {
+        // A successful fstatat initialized st_mode, but not necessarily padding.
+        EINVAL
+    } else if unsafe { syscall(ABI.5, fd, from.as_ptr(), fd, to.as_ptr(), RENAME_NOREPLACE) } != 0 {
         // Only this fixed-flag operation can admit the owned-copy protocol.
-        match unsafe { reverb_rename_at(fd, from.as_ptr(), to.as_ptr()) } {
+        match errno() {
             error @ (ENOSYS | EOPNOTSUPP | EINVAL) => -error,
             error => before_close(error),
         }
+    } else {
+        0
     };
     // Never retry close. A failed close after success is ambiguous; after
     // unsupported it blocks copying. Do not translate a close ENAMETOOLONG.
-    let close = unsafe { reverb_close_parent(fd) };
-    if result <= 0 && close != 0 {
-        close
+    if unsafe { close(fd) } != 0 && result <= 0 {
+        errno()
     } else {
         result
     }

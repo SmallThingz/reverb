@@ -1,7 +1,6 @@
 //! Canonical RIFF bytes for initial writes, finalization and interrupted-save proofs.
 //! Input format is PcmSampleFormat.storageCode (not the enum ordinal).
-#[no_mangle]
-pub extern "C" fn reverb_wav_header(
+pub(crate) fn reverb_wav_header(
     rate: i32,
     channels: i32,
     format: i32,
@@ -56,7 +55,7 @@ const EOF: i32 = 3;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScanError {
+pub(crate) enum ScanError {
     Read = 1,
     Short,
     NotWave,
@@ -82,7 +81,7 @@ fn u32_at(b: &[u8], n: usize) -> u64 {
     u64::from(u32::from_le_bytes([b[n], b[n + 1], b[n + 2], b[n + 3]]))
 }
 
-fn scan(
+pub(crate) fn scan(
     file_size: Option<u64>, io: impl FnMut(i32, u64, u64, &mut [u8; 16]) -> bool,
 ) -> Result<[i64; 7], ScanError> {
     use ScanError::*;
@@ -160,18 +159,4 @@ fn validate_format(rate: u64, channels: u64, width: u64, stride: u64, byte_rate:
     if stride != channels * width { return Err(ScanError::Alignment); }
     if rate * stride != byte_rate { return Err(ScanError::ByteRate); }
     Ok(())
-}
-
-type Source = extern "C" fn(*mut core::ffi::c_void, i32, i64, i64, *mut u8) -> bool;
-
-#[no_mangle]
-pub extern "C" fn reverb_wav_scan(
-    size: i64, source: Source, context: *mut core::ffi::c_void, out: &mut [i64; 7],
-) -> i32 {
-    match scan(u64::try_from(size).ok(), |mode, offset, count, bytes| {
-        source(context, mode, offset as i64, count as i64, bytes.as_mut_ptr())
-    }) {
-        Ok(layout) => { *out = layout; 0 }
-        Err(error) => error as i32,
-    }
 }

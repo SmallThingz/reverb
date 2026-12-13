@@ -19,7 +19,7 @@ import app.smallthingz.reverb.nativeui.ReverbAppTopBarView
 import app.smallthingz.reverb.nativeui.ReverbLibraryToolbarView
 import app.smallthingz.reverb.nativeui.ReverbSettingsTopBarView
 import app.smallthingz.reverb.nativeui.ReverbViewEnvironment
-import app.smallthingz.reverb.nativeui.SettingsTopBarBinding
+import app.smallthingz.reverb.nativeui.SettingsChrome
 import app.smallthingz.reverb.nativeui.incidentTexts
 import smallthingz.ui.components.NativeModalWindowRuntime
 import smallthingz.ui.common.mergedButtonGroup
@@ -101,9 +101,10 @@ private fun checkToolbarCase(
     val home = compact(false)
     val library = compact(true)
     val settings = ReverbSettingsTopBarView(context, environment, runtime.scope) { root }
-    val settingsBinding = SettingsTopBarBinding(false, false, false, false, false,
+    fun bindSettings(changed: Boolean) = settings.bind(environment,
+        SettingsChrome.project(changed, false, false, false, false, false, true, false, true, false),
         { calls += "settings-back" }, { calls += "done" })
-    settings.bind(environment, settingsBinding)
+    bindSettings(false)
     settings.setRemainingWindowInsets(NativeTopBarInsets(safe.left, safe.top, safe.right))
     val librarySelection = ReverbLibraryToolbarView(context, environment, root).apply {
         setActionInsets(safe.left, safe.right)
@@ -231,7 +232,7 @@ private fun checkToolbarCase(
         click(library, action(library, context.getString(R.string.back)), "library-back")
         click(settings, settings.navigation, "settings-back")
         click(settings, settings.done, null)
-        settings.bind(environment, settingsBinding.copy(hasUnsavedChanges = true))
+        bindSettings(true)
         click(settings, settings.done, "done")
         click(libraryBar, libraryShare, "share")
         click(libraryBar, libraryDelete, "delete")

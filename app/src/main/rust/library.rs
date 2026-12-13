@@ -3,6 +3,9 @@ use reverb_ui::{Action::*, Gesture::*, Row};
 
 #[no_mangle]
 pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
+    if gesture == 0x5354_0000 {
+        return reverb_ui::settings_chrome(flags);
+    }
     if gesture == 0x4c4d_0000 {
         return reverb_ui::recording_menu::project(flags);
     }

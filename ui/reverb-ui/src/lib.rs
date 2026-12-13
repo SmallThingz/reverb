@@ -527,3 +527,14 @@ pub mod recording_menu {
         word as i32
     }
 }
+
+/// Settings toolbar and system Back. The owner supplies live hydration admission;
+/// this cannot authorize a save, discard a draft or navigate.
+pub fn settings_chrome(facts: i32) -> i32 {
+    // Low five: dirty, persisting, calibrating, tile open, pending duration.
+    let undo = facts & 1;
+    let done = facts & 127 == 65; // dirty + editors; neither a pending owner nor permission
+    let navigation = facts & (64 | 128) != 0; // editors or loading toolbar Back
+    let intercept = facts & 512 != 0 || (facts & 256 != 0 && facts & 31 != 0);
+    undo | (done as i32) << 1 | (navigation as i32) << 2 | (intercept as i32) << 3
+}

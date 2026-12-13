@@ -145,26 +145,25 @@ internal class NativeSettingsScreenContent(
         val loadingBack=hydrationBackAllowed
         if(!editorsEnabled||!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))dismissAudioChoices()
         // Clean loading keeps Main's predictive Back. Pending restored work waits for hydration.
-        editorBack.isEnabled=(owner.ownsHydrationBack&&!owner.canNavigateWhileHydrating(state.activation))||
-            state.active&&(state.hasUnsavedChanges||state.persisting||
-            owner.quickTileEditorState.editorOpen||owner.calibration.running||
-            owner.notificationDurationInteraction.pending)
+        val chrome=SettingsChrome.project(state.hasUnsavedChanges,state.persisting,
+            owner.calibration.running,owner.quickTileEditorState.editorOpen,
+            owner.notificationDurationInteraction.pending,owner.autoStartPermissionPending,
+            editorsEnabled,loadingBack,state.active,
+            owner.ownsHydrationBack&&!owner.canNavigateWhileHydrating(state.activation),lastTopBar?.chrome)
+        editorBack.isEnabled=chrome.interceptBack
         val focusBuffer=input.focusRetention
         if(!focusKeyInitialized||previousFocusBuffer!=focusBuffer) {
             focusKeyInitialized=true
             previousFocusBuffer=focusBuffer
             if(input.focusRetention!=null)pendingRetentionFocus=true
         }
-        val bar=TopBarValues(state.activation,state.hasUnsavedChanges,state.persisting,
-            owner.calibration.running,owner.quickTileEditorState.editorOpen,
-            owner.notificationDurationInteraction.pending,owner.backHint,environment,
-            owner.autoStartPermissionPending,editorsEnabled,editorsEnabled||loadingBack)
-        if(lastTopBar!=bar) {
-            lastTopBar=bar
-            topBar.bind(environment,SettingsTopBarBinding(bar.changed,bar.persisting,bar.calibrating,
-                bar.tileOpen,bar.durationPending,{owner.navigationAction(bar.activation)},{owner.done(bar.activation)},
-                bar.backHint,bar.autoStartPermissionPending,bar.navigationEnabled,bar.editorsEnabled))
-        }
+        val last=lastTopBar
+        val activation=state.activation
+        val hint=owner.backHint
+        val rebind=last==null||last.activation!=activation||last.backHint!=hint||last.environment!=environment
+        if(rebind||last?.chrome!==chrome) lastTopBar=TopBarValues(activation,chrome,hint,environment)
+        if(rebind||last?.chrome?.toolbarKey!=chrome.toolbarKey)
+            topBar.bind(environment,chrome,{owner.navigationAction(activation)},{owner.done(activation)},hint)
         val insets = NativeTopBarInsets(input.insets.left,input.insets.top,input.insets.right)
         topBar.setRemainingWindowInsets(insets)
         bindSettingsSurface(environment, insets, input.insets.bottom, inputAllowed = editorsEnabled,
@@ -249,8 +248,6 @@ internal class NativeSettingsScreenContent(
         val allFilesAllowed:Boolean,val audioReadAllowed:Boolean,val autoStartChoice:AutoStartChoice,
         val environment:ReverbViewEnvironment,
         val focus:ReverbService.BufferSlot?)
-    private data class TopBarValues(val activation:Any,val changed:Boolean,val persisting:Boolean,
-        val calibrating:Boolean,val tileOpen:Boolean,val durationPending:Boolean,val backHint:Any?,
-        val environment:ReverbViewEnvironment,val autoStartPermissionPending:Boolean,
-        val editorsEnabled:Boolean,val navigationEnabled:Boolean)
+    private class TopBarValues(val activation:Any,val chrome:SettingsChrome,
+        val backHint:Any?,val environment:ReverbViewEnvironment)
 }
