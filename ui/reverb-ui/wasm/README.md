@@ -38,6 +38,24 @@ slot are a label/glyph/action token: 1 rename, 2 info, 3 share, 4 trim,
 5 delete, 6 multi-select. The other two bits are enabled and destructive.
 Use synthetic demo rows only. Neither function can invoke recording actions.
 
+`settings_actions(facts)` reuses the six low Settings chrome bits, with bit 6
+for a pending directory selection. The low three result bits choose leave,
+reset hint, close editor, cancel measurement, or confirm/Undo (0–4). Bits
+3–6 report commit blocked, dirty submit, owner preflight, and clean loading
+Back. The host must additionally check live tokens, focus and restoration.
+
+`settings_picker(word)` uses bits 0–3 for active panel, outstanding launcher,
+retired request and non-null result, plus an event shifted by four: restore,
+open, close, begin, retire, callback without/with value, take before/after
+hydration (0–8). Keep only low four bits of the result. Bits 4–8 mean
+admit callback, selection pending, launch, store, consume. No URI enters Wasm.
+
+`settings_reconcile(facts)` expects initial presentation (0), changes to owner,
+active, ready, saving, edit, calibration revision, audio input, directory and
+hydrated (1–9), current active/ready, old and new dirty, current hydrated
+(10–14). Bits 0–6 reset confirmation, cancel measurement, clear measurement,
+release focus, refresh path, clear errors and update Move availability.
+
 `settings_sections(facts)` uses bits 0–12: interaction ready, saving, auto-start
 loaded/enabled/pending/unavailable, restart access missing, FLAC, 16-bit PCM,
 battery restricted, notifications blocked, movable files, commit blocked.
@@ -242,3 +260,13 @@ cancel a reveal, reset scroll on open, reconcile, retheme and remeasure.
 player, blocked, fresh waveform proof, active and trim requested. Output bits
 0–7: Info, rename, hidden by modal, expanded, enabled, waveform permitted,
 preview on attachment, trim requested. This is UI state, not a playback API.
+
+`incident(event, facts, value)` takes synthetic codes only. Event 0 uses
+kind 1–3 (shutdown, error, observation) and bits 2–7 for pending recovery,
+policy silencing, live observation, known session, tombstone and capacity.
+Value is elapsed milliseconds or -1. Low 54 bits return seconds; bits 54–56,
+57–58, 59–60 and 61–62 select summary, duration, identity and row admission.
+Event 1 uses current status (0 loading, 1 ready, 2 unavailable), empty bit 2,
+and update in bits 3–4 (read, start, fail, succeed). Output status is followed
+by mutation, empty-state and replace-history bits. Event 2 projects the next
+retry delay, in milliseconds. No actual storage, mutation or timer is exposed.

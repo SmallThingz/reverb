@@ -61,9 +61,19 @@ internal class IncidentHistoryController(
             combine(access.revisions, timeZone, ::Pair).distinctUntilChanged().collectLatest { (_, zone) ->
                 publish(state.loadStarted(), onStateChanged)
                 var retryDelayMillis = DURABLE_UI_RETRY_INITIAL_MILLIS
-                while (!loadIncidents(zone, onStateChanged)) {
-                    waitBeforeRetry(retryDelayMillis)
-                    retryDelayMillis = nextDurableUiRetryDelayMillis(retryDelayMillis)
+                while (true) {
+                    val loaded = try {
+                        access.readHistory(zone)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        publish(state.loadFailed(), onStateChanged)
+                        waitBeforeRetry(retryDelayMillis)
+                        retryDelayMillis = nextDurableUiRetryDelayMillis(retryDelayMillis)
+                        continue
+                    }
+                    publish(state.loadSucceeded(loaded), onStateChanged)
+                    break
                 }
             }
         } finally {
@@ -77,28 +87,12 @@ internal class IncidentHistoryController(
     }
 
     fun delete(incident: RecordingIncident) {
-        deleteOccurrences(listOf(incident))
+        if (state.canMutate) access.deleteInBackground(listOf(incident))
     }
 
     fun deleteOccurrences(incidents: List<RecordingIncident>) {
         if (!state.canMutate || incidents.isEmpty()) return
         access.deleteInBackground(incidents)
-    }
-
-    private suspend fun loadIncidents(
-        zone: ZoneId,
-        onStateChanged: (IncidentHistoryUiState) -> Unit,
-    ): Boolean {
-        val loaded = try {
-            access.readHistory(zone)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            publish(state.loadFailed(), onStateChanged)
-            return false
-        }
-        publish(state.loadSucceeded(loaded), onStateChanged)
-        return true
     }
 
     private fun publish(next: IncidentHistoryUiState, onStateChanged: (IncidentHistoryUiState) -> Unit) {

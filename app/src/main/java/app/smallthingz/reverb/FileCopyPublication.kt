@@ -37,6 +37,9 @@ internal data class FileCopyPublication(
     val createdIdentity: String = "",
     val targetIdentity: String = "",
 ) {
+    private val plan = FileCopyWire.plan(phase.code, purpose.code)
+    fun permits(flag: Int): Boolean = plan and flag != 0
+
     // Process-only diagnostic ownership: excluded from wire format, equality and copy fields.
     internal var recoveryIncidentOwner: FileCopyRecoveryIncidentOwner? = null
 
@@ -62,9 +65,26 @@ internal fun encodeFileCopyPublication(record: FileCopyPublication): String = li
     record.phase.code.toString(), encodeFileCopyField(record.createdIdentity), encodeFileCopyField(record.targetIdentity),
 ).joinToString("|")
 
-private object FileCopyWire {
+internal object FileCopyWire {
     init { System.loadLibrary("reverb_file_move") }
+    const val PENDING = 1
+    const val HIDE_SOURCE = 2
+    const val CATALOG_TARGET = 4
+    const val ACK = 8
+    const val RECOVER = 16
+    const val RESTORE_CLAIM = 32
+    const val RESERVATION = 1
+    const val CREATED = 2
+    const val VERIFIED = 3
+    const val INTERRUPTED = 4
+    const val CHANGED = 5
+    const val INCOMPLETE = 6
+    const val FORCE = 7
+    const val UNCHANGED = 8
     external fun scan(raw: String): IntArray?
+    external fun plan(phase: Int, purpose: Int): Int
+    external fun recovery(phase: Int, observed: Boolean, matches: Boolean, complete: Boolean): Int
+    external fun incident(state: Int, retire: Boolean, report: Boolean): Int
 }
 
 internal fun decodeFileCopyPublication(raw: String): FileCopyPublication? = runCatching {
@@ -124,7 +144,9 @@ internal object FileCopyPublications {
             ) throw IOException("FILE copy publication is outside managed storage")
             record
         }.sortedBy { it.token }.also { records ->
-            if (records.map { it.token }.toSet().size != records.size) throw IOException("Duplicate FILE copy transaction")
+            for (i in 1 until records.size) if (records[i - 1].token == records[i].token) {
+                throw IOException("Duplicate FILE copy transaction")
+            }
         }.onEach(recoveryIncidents::bind)
     }
 
@@ -153,9 +175,10 @@ internal object FileCopyPublications {
             throw IOException("FILE copy transaction changed")
         }
         if (next != null) {
-            if (decodeFileCopyPublication(encodeFileCopyPublication(next)) != next) throw IOException("Invalid FILE copy transaction")
+            val encoded = encodeFileCopyPublication(next)
+            if (decodeFileCopyPublication(encoded) != next) throw IOException("Invalid FILE copy transaction")
             if (updated.any { decodeFileCopyPublication(it)?.token == next.token }) throw IOException("Duplicate FILE copy transaction")
-            updated += encodeFileCopyPublication(next)
+            updated += encoded
         }
         if (updated == current) return false
         if (!preferences.commitDurableStringSetReplacement(PrefKey.FILE_COPY_PUBLICATIONS, current, updated)) {
@@ -189,7 +212,7 @@ internal object FileCopyPublications {
             }
             val result = commit()
             acknowledge.forEach { record ->
-                if (record.phase == FileCopyPhase.VERIFIED) {
+                if (record.permits(FileCopyWire.ACK)) {
                     replaceLocked(context, record, record.copy(phase = FileCopyPhase.CATALOGED))
                 }
             }
@@ -207,7 +230,7 @@ internal object FileCopyPublications {
 }
 
 internal fun pendingFileCopyCandidateIds(snapshot: FileCopyPublicationSnapshot): Set<String> =
-    snapshot.records.filter { it.phase < FileCopyPhase.VERIFIED }.mapTo(HashSet()) { it.targetId }
+    snapshot.records.mapNotNullTo(HashSet()) { if (it.permits(FileCopyWire.PENDING)) it.targetId else null }
 
 internal fun fileCopySourceIdsToHide(
     records: List<FileCopyPublication>,
@@ -220,7 +243,7 @@ internal fun fileCopySourceIdsToHide(
     copies: List<FileCopyPublication>,
 ): Set<String> {
     if (copies.isEmpty()) return emptySet()
-    val renames = copies.filter { it.purpose == FileCopyPurpose.RENAME && it.phase >= FileCopyPhase.VERIFIED }
+    val renames = copies.filter { it.permits(FileCopyWire.HIDE_SOURCE) }
     if (renames.isEmpty()) return emptySet()
 
     val identities = HashMap<String, String?>()
@@ -262,8 +285,8 @@ internal fun fileCopyPublicationForTarget(
     var match: FileCopyPublication? = null
     for (index in snapshot.records.indices) {
         val candidate = snapshot.records[index]
-        if (candidate.purpose == FileCopyPurpose.CLAIM_RESTORE || candidate.targetId != target.id ||
-            candidate.targetIdentity != target.fileIdentity || candidate.phase < FileCopyPhase.VERIFIED
+        if (!candidate.permits(FileCopyWire.CATALOG_TARGET) || candidate.targetId != target.id ||
+            candidate.targetIdentity != target.fileIdentity
         ) continue
         if (match != null) throw IOException("Conflicting FILE copy publication receipts")
         match = candidate
@@ -398,48 +421,47 @@ internal fun recoverFileCopyPublication(
     if (related.isEmpty()) return null
     if (related.size != 1) throw FileCopyRecoveryRequired("Conflicting FILE publication attempts")
     var record = related.single()
-    // RESERVED owns suppression, not a completed output tied to the requested name.
-    if (record.phase != FileCopyPhase.RESERVED &&
-        record.requestedName != requestedName && File(record.targetId).name != requestedName) {
-        throw FileCopyRecoveryRequired("An earlier FILE publication needs recovery")
-    }
     val target = File(record.targetId)
-    if (record.phase == FileCopyPhase.RESERVED && io.state(target) == StoragePathState.MISSING) {
-        io.forceDirectory(requireNotNull(target.parentFile))
-        store.replace(record, null)
-        return null
+    val access = FileCopyWire.recovery(record.phase.code, observed = false,
+        matches = record.requestedName == requestedName || target.name == requestedName, complete = false)
+    val current = when (access) {
+        FileCopyWire.RESERVATION -> {
+            if (io.state(target) == StoragePathState.MISSING || io.isRegularFile(target) == false) {
+                io.forceDirectory(requireNotNull(target.parentFile))
+                store.replace(record, null)
+                return null
+            }
+            io.fingerprint(target)
+        }
+        FileCopyWire.CREATED -> io.fingerprint(target)
+        FileCopyWire.VERIFIED -> io.verifiedFingerprint(target)
+        else -> throw FileCopyRecoveryRequired("An earlier FILE publication needs recovery")
+    } ?: throw FileCopyRecoveryRequired("Copied publication is absent or unavailable; source is retained")
+    val matches = when (access) {
+        FileCopyWire.CREATED -> sameFileObjectAcrossRename(record.createdIdentity, current.fileKey.orEmpty())
+        FileCopyWire.VERIFIED -> record.matchesTarget(current)
+        else -> false
     }
-    if (record.phase == FileCopyPhase.RESERVED && io.isRegularFile(target) == false) {
-        io.forceDirectory(requireNotNull(target.parentFile))
-        store.replace(record, null)
-        return null
-    }
-    val current = (if (record.phase >= FileCopyPhase.VERIFIED) io.verifiedFingerprint(target) else io.fingerprint(target))
-        ?: throw FileCopyRecoveryRequired("Copied publication is absent or unavailable; source is retained")
-    when (record.phase) {
-        FileCopyPhase.RESERVED -> {
-            val failure = FileCopyRecoveryRequired("Interrupted file creation preserved; retry will choose another name")
+    val complete = access == FileCopyWire.CREATED && matches &&
+        copyDigestMatches(record.sourceFingerprint().digest, current.digest)
+    when (val effect = FileCopyWire.recovery(record.phase.code, observed = true, matches, complete)) {
+        FileCopyWire.INTERRUPTED, FileCopyWire.INCOMPLETE -> {
+            val failure = FileCopyRecoveryRequired(if (effect == FileCopyWire.INTERRUPTED)
+                "Interrupted file creation preserved; retry will choose another name"
+                else "Incomplete copied publication preserved; retry will choose another name")
             store.preserveIncomplete(record, current, failure)
             throw failure
         }
-        FileCopyPhase.CREATED -> {
-            if (!sameFileObjectAcrossRename(record.createdIdentity, current.fileKey.orEmpty())) {
-                throw FileCopyRecoveryRequired("Copied publication changed; both files are preserved")
-            }
-            if (!copyDigestMatches(record.sourceFingerprint().digest, current.digest)) {
-                val failure = FileCopyRecoveryRequired("Incomplete copied publication preserved; retry will choose another name")
-                store.preserveIncomplete(record, current, failure)
-                throw failure
-            }
+        FileCopyWire.CHANGED -> throw FileCopyRecoveryRequired("Copied publication changed; both files are preserved")
+        FileCopyWire.FORCE -> {
             io.forceFile(target, current)
             io.forceDirectory(requireNotNull(target.parentFile))
             val verified = record.copy(phase = FileCopyPhase.VERIFIED, targetIdentity = requireNotNull(current.fileKey))
             store.replace(record, verified)
             record = verified
         }
-        FileCopyPhase.VERIFIED, FileCopyPhase.CATALOGED -> {
-            if (!record.matchesTarget(current)) throw FileCopyRecoveryRequired("Verified copied publication changed")
-        }
+        FileCopyWire.UNCHANGED -> Unit
+        else -> throw FileCopyRecoveryRequired("Verified copied publication changed")
     }
     return record
 }

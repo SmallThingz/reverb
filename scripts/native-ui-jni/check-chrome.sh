@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_binding,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -33,6 +33,9 @@ for (let flags = 0; flags < 32; flags++) for (const sample of [-1, 0, .3, .7, 1,
 for (let flags = 0; flags < 64; flags++) console.log(exports.recording_menu(flags));
 for (let flags = 0; flags < 1024; flags++) console.log(exports.settings_chrome(flags));
 for (let flags = 0; flags < 8192; flags++) console.log(exports.settings_sections(flags));
+for (let flags = 0; flags < 128; flags++) console.log(exports.settings_actions(flags));
+for (let flags = 0; flags < 144; flags++) console.log(exports.settings_picker(flags));
+for (let flags = 0; flags < 32768; flags++) console.log(exports.settings_reconcile(flags));
 for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_chrome(flags));
 for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_page(flags));
 for (let pager = 0; pager < 2048; pager++) console.log(exports.onboarding_chrome((pager << 12) | 5));
@@ -108,6 +111,10 @@ for (let saved = 0n; saved < 16n; saved++) {
             console.log(exports.main_surfaces(state, (bits & 15) | ((bits & 48) << 4)));
     }
 }
+for (let flags = 0; flags < 256; flags++) for (const elapsed of [-1n, 0n, 1n, 1001n, 9223372036854775807n])
+    console.log(exports.incident(0, flags, elapsed).toString());
+for (let flags = 0; flags < 32; flags++) console.log(exports.incident(1, flags, 0n).toString());
+for (const delay of [500n, 1000n, 16000n, 30000n]) console.log(exports.incident(2, 0, delay).toString());
 for (let flags = 0; flags < 256; flags++) console.log(exports.library_host(flags));
 for (let flags = 0; flags < 512; flags++) console.log(exports.library_binding(flags));
 for (let flags = 0; flags < 8192; flags++) {

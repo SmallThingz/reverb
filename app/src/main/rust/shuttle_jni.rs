@@ -226,3 +226,21 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_grainStep
     }
     flags
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_pressure(
+    env: Env, _this: Object, state: Object, rate: i32, event: i32,
+    now: i64, age: i64, queued: i64, sample: i64,
+) -> u8 {
+    if state.is_null() || ((**env).get_array_length)(env, state) != 6 {
+        throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle pressure history");
+        return 0;
+    }
+    crate::jni::critical(env, state, true, |ptr| {
+        let ptr = ptr.cast::<[i64; 6]>();
+        let mut history = ptr.read_unaligned();
+        let changed = crate::grain::pressure(&mut history, rate, event, now, age, queued, sample);
+        ptr.write_unaligned(history);
+        changed as u8
+    }).unwrap_or(0)
+}

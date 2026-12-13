@@ -9,12 +9,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal const val DURABLE_UI_RETRY_INITIAL_MILLIS = 500L
-private const val DURABLE_UI_RETRY_MAX_MILLIS = 30_000L
 
 private val committedDurableUiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 internal fun nextDurableUiRetryDelayMillis(currentMillis: Long): Long =
-    (currentMillis * 2L).coerceAtMost(DURABLE_UI_RETRY_MAX_MILLIS)
+    LibraryRouter.incident(2, 0, currentMillis)
 
 /** A false-only platform result carries no invented cause. Cancellation keeps coroutine semantics. */
 internal data class DurableUiAttemptResult(val succeeded: Boolean, val failure: Exception? = null)

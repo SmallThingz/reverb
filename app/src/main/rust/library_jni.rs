@@ -18,6 +18,18 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_save(keyed: u8, index: i32, off
     reverb_library_save(i32::from(keyed), index, offset, actual_index, actual_offset));
 route!(Java_app_smallthingz_reverb_LibraryRouter_reveal(begin: u8, hits: u8, current: u8, suppressed: u8) -> i32,
     reverb_library_reveal(begin, hits, current, suppressed));
+route!(Java_app_smallthingz_reverb_LibraryRouter_incident(event: i32, facts: i32, value: i64) -> i64,
+    reverb_ui::incidents::project(event, facts, value));
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_incidentLabel(
+    env: Env, _: Object, mode: i32, code: i32, status: i32,
+) -> Object {
+    let label = reverb_ui::incidents::label(mode, code, status);
+    let text = label.text();
+    ((**env).new_string)(env, text.as_ptr(), text.len() as i32)
+}
+
 route!(Java_app_smallthingz_reverb_LibraryRouter_homeSnapshot(connection: i64, current: i64,
     generation: i64, latest: i64, facts: i32) -> i32,
     reverb_ui::home::snapshot(connection, current, generation, latest, facts));

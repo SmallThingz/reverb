@@ -120,3 +120,66 @@ fn publication(text: &[u16]) -> Option<[i32; 14]> {
 unsafe extern "system" fn inspect(env: Env, _: Object, raw: Object) -> Object {
     read(env, raw, publication)
 }
+
+// Immutable plan per receipt. These bits restrict presentation and replay;
+// none grant authority to mutate the filesystem without the pinned proof.
+#[export_name = "Java_app_smallthingz_reverb_FileCopyWire_plan"]
+extern "system" fn plan(_: Env, _: Object, phase: i32, purpose: i32) -> i32 {
+    const PENDING: i32 = 1;
+    const HIDE_SOURCE: i32 = 2;
+    const CATALOG_TARGET: i32 = 4;
+    const ACK: i32 = 8;
+    const RECOVER: i32 = 16;
+    const RESTORE_CLAIM: i32 = 32;
+    let mut flags = if phase < 3 { PENDING | RECOVER } else { 0 };
+    if phase == 3 {
+        flags |= ACK;
+    }
+    match purpose {
+        3 => flags | RECOVER | RESTORE_CLAIM,
+        2 if phase >= 3 => flags | HIDE_SOURCE | CATALOG_TARGET,
+        1 if phase >= 3 => flags | CATALOG_TARGET,
+        _ => flags,
+    }
+}
+
+// First decide which IO is permitted. A reserved candidate does not own a
+// completed name yet. Once opened, preserve the distinction between a
+// changed inode and an incomplete copy of the exact created inode.
+#[export_name = "Java_app_smallthingz_reverb_FileCopyWire_recovery"]
+extern "system" fn recovery(
+    _: Env,
+    _: Object,
+    phase: i32,
+    observed: u8,
+    matches: u8,
+    complete: u8,
+) -> i32 {
+    match (phase, observed != 0) {
+        (1, false) => 1,                    // inspect unverified reservation
+        (_, false) if matches == 0 => 0,    // different requested name
+        (2, false) => 2,                    // created: read fresh fingerprint
+        (3 | 4, false) => 3,                // verified: validate pinned fingerprint
+        (1, true) => 4,                     // interruption during create
+        (2, true) if matches == 0 => 5,     // replacement
+        (2, true) if complete == 0 => 6,    // incomplete bytes
+        (2, true) => 7,                     // force file and directory before verification
+        (3 | 4, true) if matches != 0 => 8, // unchanged
+        _ => 9,                             // no proof
+    }
+}
+
+// Each request owns one incident until durable retirement, including stale
+// snapshots of the same token. The owner monitor linearizes both callbacks.
+#[export_name = "Java_app_smallthingz_reverb_FileCopyWire_incident"]
+extern "system" fn incident(_: Env, _: Object, state: i32, retire: u8, report: u8) -> i32 {
+    let first = state == 0 && report != 0;
+    let next = if retire != 0 {
+        2
+    } else if first {
+        1
+    } else {
+        state
+    };
+    next | if first { 4 } else { 0 }
+}

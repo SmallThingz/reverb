@@ -48,15 +48,14 @@ internal fun incidentContentActions(context: Context, controller: IncidentHistor
     )
 
 private fun copyIncident(context: Context, row: IncidentPresentation) {
-    val text = buildList {
-        add(row.date)
-        add(row.summaryAt(context, SystemClock.elapsedRealtime()))
-        row.ended?.let { add(context.getString(R.string.incident_occurrence_end, it)) }
-        if (row.cause.isNotEmpty()) add(row.cause)
-        if (row.runtime.isNotEmpty()) add(row.runtime)
-        if (row.age.isNotEmpty()) add(row.age)
-        row.description?.let(::add)
-    }.joinToString("\n")
+    val text = buildString {
+        append(row.date).append('\n').append(row.summaryAt(context, SystemClock.elapsedRealtime()))
+        row.ended?.let { append('\n').append(context.getString(R.string.incident_occurrence_end, it)) }
+        if (row.cause.isNotEmpty()) append('\n').append(row.cause)
+        if (row.runtime.isNotEmpty()) append('\n').append(row.runtime)
+        if (row.age.isNotEmpty()) append('\n').append(row.age)
+        row.description?.let { append('\n').append(it) }
+    }
     context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
         ClipData.newPlainText(context.getString(R.string.incident_copy_label), text))
     AppFeedbackCenter.post(context.getString(R.string.incident_copied), FeedbackTone.SUCCESS)

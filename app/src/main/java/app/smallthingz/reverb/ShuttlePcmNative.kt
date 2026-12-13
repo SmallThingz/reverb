@@ -56,6 +56,10 @@ internal object ShuttlePcmNative {
         interval: LongArray,
     ): Int
 
+    external fun pressure(
+        state: LongArray, sampleRate: Int, event: Int, now: Long, age: Long, queued: Long, sample: Long,
+    ): Boolean
+
     external fun unityStep(
         sampleRate: Int, reverse: Boolean, anchored: Boolean, previous: Long,
         target: Long, lower: Long, upper: Long, extraLookaheadFrames: Int,
@@ -139,7 +143,11 @@ internal object ShuttlePcmNative {
         }
         // Packing is fused into each tile. Preserve the separate publication checks after
         // releasing scratch, including reentrant admission and the terminal cancellation gate.
-        for (frame in 0 until outputFrames step 128) checkPcmConversionNotInterrupted()
+        var frame = 0
+        while (frame < outputFrames) {
+            checkPcmConversionNotInterrupted()
+            frame += 128
+        }
         checkPcmConversionNotInterrupted()
         return output
     }

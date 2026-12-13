@@ -39,6 +39,8 @@ internal object LibraryRouter {
     external fun waveformEncode(values: FloatArray): String?
     external fun waveformDecode(data: String, overview: FloatArray?): FloatArray?
     external fun waveformCoarse(values: FloatArray): FloatArray
+    external fun incident(event: Int, facts: Int, value: Long): Long
+    external fun incidentLabel(mode: Int, code: Int, status: Int): String
     external fun homeSnapshot(connection: Long, current: Long, generation: Long, latest: Long, facts: Int): Int
     external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
     external fun duration(event: Int, value: Int, maximum: Int, flags: Int): Int

@@ -30,6 +30,21 @@ pub extern "C" fn recording_menu(facts: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn settings_actions(facts: i32) -> i32 {
+    reverb_ui::settings::actions(facts)
+}
+
+#[no_mangle]
+pub extern "C" fn settings_picker(facts: i32) -> i32 {
+    reverb_ui::settings::picker(facts)
+}
+
+#[no_mangle]
+pub extern "C" fn settings_reconcile(facts: i32) -> i32 {
+    reverb_ui::settings::reconcile(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn settings_sections(facts: i32) -> i32 {
     reverb_ui::settings::sections(facts)
 }
@@ -181,4 +196,9 @@ pub extern "C" fn library_host(facts: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn library_binding(facts: i32) -> i32 {
     reverb_ui::library_rows::binding(facts)
+}
+
+#[no_mangle]
+pub extern "C" fn incident(event: i32, facts: i32, value: i64) -> i64 {
+    reverb_ui::incidents::project(event, facts, value)
 }

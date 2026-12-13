@@ -90,3 +90,51 @@ pub fn plan(
     }
     (flags, [anchor, start, end, completed])
 }
+
+/// One worker's two independent physical-track pressure histories. Clearing
+/// transport measurements never reverses a physical adaptation already made.
+/// Layout: grain flags, added lookahead, unity flags, previous underruns,
+/// previous slow render, previous observed low-queue underrun.
+pub fn pressure(
+    state: &mut [i64; 6], rate: i32, event: i32, now: i64, age: i64, queued: i64, sample: i64,
+) -> bool {
+    const DISABLED: i64 = 1;
+    const OBSERVED: i64 = 1;
+    const PRESSURE: i64 = 2;
+    let [grain, extra, unity, underruns, slow_at, low_at] = state;
+    let frames = |ms: i64| (i64::from(rate) * ms + 500).div_euclid(1000);
+    let repeated = |flags: i64, last| {
+        flags & PRESSURE != 0 && (0..=250_000_000).contains(&now.wrapping_sub(last))
+    };
+    let fresh = (0..=24_000_000).contains(&age);
+    let scarce = (0..=frames(4)).contains(&queued);
+    match event {
+        0 => *unity = 0,
+        1 if *grain & DISABLED == 0 => {
+            if !fresh { *grain = 0; }
+            else if scarce && sample >= 16_000_000 {
+                let disable = repeated(*grain, *slow_at);
+                *slow_at = now;
+                *grain = if disable { DISABLED } else { PRESSURE };
+                return disable;
+            }
+        }
+        2 if *extra == 0 => {
+            if !fresh { *unity = 0; }
+            else {
+                let increased = *unity & OBSERVED != 0 && sample > *underruns;
+                *underruns = sample;
+                *unity |= OBSERVED;
+                if increased && scarce {
+                    let expand = repeated(*unity, *low_at);
+                    *low_at = now;
+                    *unity |= PRESSURE;
+                    if expand { *extra = frames(8); }
+                    return expand;
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}

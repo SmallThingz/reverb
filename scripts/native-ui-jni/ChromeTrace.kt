@@ -8,6 +8,9 @@ fun main() {
     for (flags in 0..63) println(LibraryRouter.route(0x4c4d0000, flags))
     for (flags in 0..1023) println(LibraryRouter.route(0x53540000, flags))
     for (flags in 0..8191) println(LibraryRouter.route(0x53540001, flags))
+    for (flags in 0..127) println(LibraryRouter.route(0x53540002, flags))
+    for (flags in 0..143) println(LibraryRouter.route(0x53540003, flags))
+    for (flags in 0..32767) println(LibraryRouter.route(0x53540004, flags))
     for (flags in 0..4095) println(LibraryRouter.route(0x4f430000, flags))
     for (flags in 0..4095) println(LibraryRouter.route(0x4f430001, flags))
     for (pager in 0..2047) println(LibraryRouter.route(0x4f430000, (pager shl 12) or 5))
@@ -77,6 +80,10 @@ fun main() {
             }
         }
     }
+    for (flags in 0..255) for (elapsed in longArrayOf(-1L, 0L, 1L, 1001L, Long.MAX_VALUE))
+        println(LibraryRouter.incident(0, flags, elapsed))
+    for (flags in 0..31) println(LibraryRouter.incident(1, flags, 0L))
+    for (delay in longArrayOf(500L, 1000L, 16000L, 30000L)) println(LibraryRouter.incident(2, 0, delay))
     for (facts in 0..255) println(LibraryRouter.route(0x4c530003, facts))
     for (facts in 0..511) println(LibraryRouter.route(0x4c530004, facts))
     for (facts in 0..8191) {

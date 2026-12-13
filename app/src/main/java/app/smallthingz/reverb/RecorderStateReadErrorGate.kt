@@ -1,46 +1,40 @@
 package app.smallthingz.reverb
 
-/**
- * Coalesces one continuously failing background state read without hiding a new failure or recovery.
- * Confined to the recorder's audio thread; explicit user-action failures do not pass through this gate.
- */
+/** Audio-thread only. Explicit user-action failures never pass through this gate. */
 internal class RecorderStateReadErrorGate {
-    private data class CauseSignature(val type: String, val message: String?)
-    private var lastFailure: List<CauseSignature>? = null
+    // Lazily allocated once per failure episode. Keep only descriptions, not Throwables or
+    // stacks. Stage the next eight pairs separately in case a malformed cause getter throws.
+    private var descriptions: Array<String?>? = null
+    private var depth = 0
 
     fun shouldReportFailure(error: Throwable): Boolean {
-        // Bound malformed/cyclic cause chains and retain only their descriptive values, not stack traces.
-        val previous = lastFailure
-        var replacement: ArrayList<CauseSignature>? = null
+        val pairs = descriptions ?: arrayOfNulls<String>(32).also { descriptions = it }
         var cause: Throwable? = error
-        var index = 0
-        while (cause != null && index < 8) {
-            val type = cause.javaClass.name
-            val message = cause.message
-            val old = previous?.getOrNull(index)
-            if (replacement == null && (old == null || old.type != type || old.message != message)) {
-                replacement = ArrayList(8)
-                if (previous != null) {
-                    for (prefix in 0 until index) replacement.add(previous[prefix])
-                }
+        var equal = 0
+        var end = 0
+        try {
+            while (cause != null && end < 16) {
+                val type = cause.javaClass.name
+                val message = cause.message
+                if (type == pairs[end] && message == pairs[end + 1]) equal = equal or (1 shl (end / 2))
+                pairs[16 + end++] = type
+                pairs[16 + end++] = message
+                if (end < 16) cause = cause.cause
             }
-            replacement?.add(CauseSignature(type, message))
-            index++
-            if (index < 8) cause = cause.cause
+            val start = ServiceWire.failureSuffix(depth, end / 2, equal)
+            if (start < 0) return false
+            pairs.copyInto(pairs, start, 16 + start, 16 + end)
+            if (end < depth * 2) pairs.fill(null, end, depth * 2)
+            depth = end / 2
+            return true
+        } finally {
+            pairs.fill(null, 16, 16 + end)
         }
-        if (replacement == null) {
-            if (previous != null && previous.size == index) return false
-            // A shorter chain is a new failure even when every retained prefix still matches.
-            replacement = ArrayList(index)
-            if (previous != null) {
-                for (prefix in 0 until index) replacement.add(previous[prefix])
-            }
-        }
-        lastFailure = replacement
-        return true
     }
 
     fun readSucceeded() {
-        lastFailure = null
+        if (descriptions == null) return
+        descriptions = null
+        depth = 0
     }
 }

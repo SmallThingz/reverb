@@ -197,9 +197,7 @@ internal class NativeSettingsOwner(
         val current = state
         // Saved drafts and directory results may still be waiting behind the durable read.
         return ownsHydrationBack && current.activation === renderedActivation &&
-            !current.persisting && !current.hasUnsavedChanges && !quickTileEditorState.editorOpen &&
-            !notificationDurationInteraction.pending && !calibration.running &&
-            !draft.directoryPicker.hasPendingSelection && (current.hydrated || draft.saveDraft().isEmpty())
+            actionPlan() and 64 != 0 && (current.hydrated || draft.saveDraft().isEmpty())
     }
 
     fun canUseHydrationToolbarBack(renderedActivation: Any = state.activation): Boolean =
@@ -242,7 +240,7 @@ internal class NativeSettingsOwner(
     }
 
     private fun currentSaveAdmission(): SettingsSaveAdmission? {
-        if (!acceptsInput() || quickTileEditorState.editorOpen || notificationDurationInteraction.pending) return null
+        if (!acceptsInput() || actionPlan() and 32 == 0) return null
         val current = state
         return settingsSaveAdmission(
             active = isPanelActive() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -254,9 +252,24 @@ internal class NativeSettingsOwner(
         )
     }
 
-    val settingsCommitBlocked: Boolean
-        get() = state.persisting || calibration.running || quickTileEditorState.editorOpen ||
-            notificationDurationInteraction.pending || autoStartPermissionRequest != null
+    // Sample current facts, not the last rendered toolbar. No JNI work on repeated
+    // calibration ticks, and the immutable activation token is always checked locally.
+    private var lastFacts = -1
+    private var lastActions = 0
+    private fun actionPlan(): Int {
+        val current = state
+        val facts = (if (current.hasUnsavedChanges) 1 else 0) or (if (current.persisting) 2 else 0) or
+            (if (calibration.running) 4 else 0) or (if (quickTileEditorState.editorOpen) 8 else 0) or
+            (if (notificationDurationInteraction.pending) 16 else 0) or (if (autoStartPermissionPending) 32 else 0) or
+            (if (draft.directoryPicker.hasPendingSelection) 64 else 0)
+        if (facts != lastFacts) {
+            lastActions = LibraryRouter.route(0x53540002, facts)
+            lastFacts = facts
+        }
+        return lastActions
+    }
+
+    val settingsCommitBlocked: Boolean get() = actionPlan() and 8 != 0
 
     suspend fun persistSettings(): Boolean {
         if (settingsCommitBlocked) return false
@@ -299,8 +312,7 @@ internal class NativeSettingsOwner(
     }
 
     fun done(renderedActivation: Any) {
-        val current = state
-        if (!acceptsInput(renderedActivation) || !current.hasUnsavedChanges || settingsCommitBlocked) return
+        if (!acceptsInput(renderedActivation) || actionPlan() and 16 == 0) return
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             runSettingsSaveContinuation(
                 submittedOwner = renderedActivation,
@@ -314,45 +326,35 @@ internal class NativeSettingsOwner(
         }
     }
 
-    fun navigateBack(renderedActivation: Any) {
-        if (!acceptsInput(renderedActivation)) {
-            if (canNavigateWhileHydrating(renderedActivation)) leaveSettings()
+    fun navigateBack(renderedActivation: Any) = navigate(renderedActivation, toolbar = false)
+    fun navigationAction(renderedActivation: Any) = navigate(renderedActivation, toolbar = true)
+
+    private fun navigate(owner: Any, toolbar: Boolean) {
+        if (!acceptsInput(owner)) {
+            if (if (toolbar) canUseHydrationToolbarBack(owner) else canNavigateWhileHydrating(owner)) leaveSettings()
             return
         }
-        when {
-            state.persisting || notificationDurationInteraction.pending -> resetBackConfirmation()
-            quickTileEditorState.editorOpen -> {
-                resetBackConfirmation(); quickTileEditorState.closeEditor(); notifyChanged()
+        when (actionPlan() and 7) {
+            0 -> leaveSettings()
+            1 -> resetBackConfirmation()
+            2 -> { resetBackConfirmation(); quickTileEditorState.closeEditor(); notifyChanged() }
+            3 -> { resetBackConfirmation(); calibration.cancel() }
+            // Explicit Undo stays in Settings and never arms system-Back confirmation.
+            4 -> if (toolbar) undo()
+            else if (backConfirmation.confirm(SystemClock.uptimeMillis(), state.editRevision)) {
+                undo()
+                leaveSettings()
+            } else {
+                backHint = Any()
+                notifyChanged()
+                view.announceForAccessibility(context.getString(R.string.settings_back_discard_hint))
             }
-            calibration.running -> { resetBackConfirmation(); calibration.cancel() }
-            state.hasUnsavedChanges -> {
-                if (backConfirmation.confirm(SystemClock.uptimeMillis(), state.editRevision)) {
-                    undo()
-                    leaveSettings()
-                } else {
-                    backHint = Any()
-                    notifyChanged()
-                    view.announceForAccessibility(context.getString(R.string.settings_back_discard_hint))
-                }
-            }
-            else -> leaveSettings()
         }
     }
 
     private fun leaveSettings() {
         releaseInputFocus()
         onBack()
-    }
-
-    /** The visible Undo action is explicit; it never arms the system-Back confirmation. */
-    fun navigationAction(renderedActivation: Any) {
-        if (!acceptsInput(renderedActivation)) {
-            if (canUseHydrationToolbarBack(renderedActivation)) leaveSettings()
-            return
-        }
-        if (state.hasUnsavedChanges && !state.persisting &&
-            !quickTileEditorState.editorOpen && !calibration.running && !notificationDurationInteraction.pending
-        ) undo() else navigateBack(renderedActivation)
     }
 
     private fun resetBackConfirmation() {
@@ -718,30 +720,34 @@ internal class NativeSettingsOwner(
         try {
             val old = previousPresentation
             previousPresentation = current
-            if (old == null || old.activation !== current.activation || old.editRevision != current.editRevision ||
-                old.persisting != current.persisting || !current.hasUnsavedChanges || !current.active)
-                resetBackConfirmation()
-            if (old == null || old.active != current.active || old.interactionReady != current.interactionReady ||
-                old.persisting != current.persisting || old.editRevision != current.editRevision ||
-                old.calibrationResetRevision != current.calibrationResetRevision) calibration.cancel()
-            if (old == null || old.displayed.snapshot.silenceCalibrationInput() !=
-                current.displayed.snapshot.silenceCalibrationInput() ||
-                old.calibrationResetRevision != current.calibrationResetRevision) calibration.cancel(clearMeasurement = true)
-            if (old == null || old.active != current.active || old.interactionReady != current.interactionReady) {
-                if (!current.active || !current.interactionReady) releaseInputFocus()
+            val now = current.displayed.snapshot
+            var changes = if (old == null) 1 else 0
+            if (old != null) {
+                val before = old.displayed.snapshot
+                if (old.activation !== current.activation) changes = changes or 2
+                if (old.active != current.active) changes = changes or 4
+                if (old.interactionReady != current.interactionReady) changes = changes or 8
+                if (old.persisting != current.persisting) changes = changes or 16
+                if (old.editRevision != current.editRevision) changes = changes or 32
+                if (old.calibrationResetRevision != current.calibrationResetRevision) changes = changes or 64
+                if (before !== now && before.silenceCalibrationInput() != now.silenceCalibrationInput()) changes = changes or 128
+                if (before.exportDirectoryUri != now.exportDirectoryUri) changes = changes or 256
+                if (old.hydrated != current.hydrated) changes = changes or 512
+                if (old.hasUnsavedChanges) changes = changes or 4096
             }
-            if (current.hydrated && (old == null ||
-                old.displayed.snapshot.exportDirectoryUri != current.displayed.snapshot.exportDirectoryUri ||
-                old.hydrated != current.hydrated)) {
-                exportPathText = describeOutputDirectory(context, current.displayed.snapshot.exportDirectoryUri?.let(Uri::parse))
-            }
-            if (old != null && old.hasUnsavedChanges && !current.hasUnsavedChanges &&
-                old.calibrationResetRevision != current.calibrationResetRevision) errors = NativeSettingsRetentionErrors()
+            if (current.active) changes = changes or 1024
+            if (current.interactionReady) changes = changes or 2048
+            if (current.hasUnsavedChanges) changes = changes or 8192
+            if (current.hydrated) changes = changes or 16384
+            val effects = LibraryRouter.route(0x53540004, changes)
+            if (effects and 1 != 0) resetBackConfirmation()
+            if (effects and 2 != 0) calibration.cancel()
+            if (effects and 4 != 0) calibration.cancel(clearMeasurement = true)
+            if (effects and 8 != 0) releaseInputFocus()
+            if (effects and 16 != 0) exportPathText = describeOutputDirectory(context, now.exportDirectoryUri?.let(Uri::parse))
+            if (effects and 32 != 0) errors = NativeSettingsRetentionErrors()
             serviceBinding.bind(current.active, current.persisting)
-            if (old == null || old.active != current.active || old.interactionReady != current.interactionReady ||
-                old.displayed.snapshot.exportDirectoryUri != current.displayed.snapshot.exportDirectoryUri) {
-                refreshMoveAvailability()
-            }
+            if (effects and 64 != 0) refreshMoveAvailability()
             restartHydrationEffect(current.active, current.persisting)
         } finally {
             draftReconciliationDepth--
@@ -756,6 +762,10 @@ internal class NativeSettingsOwner(
         hydrationActive = active
         hydrationPersisting = persisting
         hydrationJob?.cancel()
+        if (!active || persisting) {
+            hydrationJob = null
+            return
+        }
         val next = scope.launch(start = CoroutineStart.LAZY) {
             var retryDelayMillis = DURABLE_UI_RETRY_INITIAL_MILLIS
             var failureReported = false

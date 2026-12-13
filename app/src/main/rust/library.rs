@@ -45,6 +45,15 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture & !255 == 0x4f50_0000 {
         return reverb_ui::onboarding::advance(gesture & 255, flags);
     }
+    if gesture == 0x5354_0002 {
+        return reverb_ui::settings::actions(flags);
+    }
+    if gesture == 0x5354_0003 {
+        return reverb_ui::settings::picker(flags);
+    }
+    if gesture == 0x5354_0004 {
+        return reverb_ui::settings::reconcile(flags);
+    }
     if gesture == 0x5354_0001 {
         return reverb_ui::settings::sections(flags);
     }

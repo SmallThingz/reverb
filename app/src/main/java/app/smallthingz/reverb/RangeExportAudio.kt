@@ -66,7 +66,6 @@ private const val SHUTTLE_UNITY_WINDOW_GUARD_SECONDS = 0.004
 private const val SHUTTLE_UNITY_EDGE_SECONDS = 0.002
 private const val SHUTTLE_TAIL_WAIT_NANOS = 20_000_000L
 private const val SHUTTLE_RENDER_DEADLINE_NANOS = 16_000_000L
-private const val SHUTTLE_PRESSURE_WINDOW_NANOS = 250_000_000L
 private const val SHUTTLE_MAX_SOURCE_RATE = 4_096f
 private const val SHUTTLE_MIN_AUDIBLE_SPEED = 1f
 private const val SHUTTLE_MAX_AUDIBLE_SPEED = 3f
@@ -248,53 +247,23 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
 }
 
 /** One physical track retains its bounded recovery choices across transport resets. */
-internal class ShuttleRenderBudget(sampleRate: Int) {
-    private val lowWaterFrames = (SHUTTLE_UNITY_WINDOW_GUARD_SECONDS * sampleRate).roundToLong()
-    private val extraFrames = (SHUTTLE_CROSSFADE_SECONDS * sampleRate).roundToInt()
-    private var lastGrainPressure: Long? = null
-    private var lastUnityPressure: Long? = null
-    private var previousUnderruns: Int? = null
-    var phaseAlignmentEnabled = true
-        private set
-    var extraUnityLookaheadFrames = 0
-        private set
+internal class ShuttleRenderBudget(private val sampleRate: Int) {
+    // Rust owns the six primitive fields; the worker only reads hot-path flags.
+    private val state = LongArray(6)
+    val phaseAlignmentEnabled: Boolean get() = state[0] and 1L == 0L
+    val extraUnityLookaheadFrames: Int get() = state[1].toInt()
 
-    fun observeGrainRender(nowNanos: Long, commandAgeNanos: Long, queuedFrames: Long, renderNanos: Long): Boolean {
-        if (!phaseAlignmentEnabled) return false
-        if (!fresh(commandAgeNanos)) {
-            lastGrainPressure = null
-            return false
-        }
-        if (queuedFrames !in 0L..lowWaterFrames || renderNanos < SHUTTLE_RENDER_DEADLINE_NANOS) return false
-        phaseAlignmentEnabled = !repeatPressure(lastGrainPressure, nowNanos)
-        lastGrainPressure = nowNanos
-        return !phaseAlignmentEnabled
-    }
+    fun observeGrainRender(nowNanos: Long, commandAgeNanos: Long, queuedFrames: Long, renderNanos: Long): Boolean =
+        phaseAlignmentEnabled && ShuttlePcmNative.pressure(
+            state, sampleRate, 1, nowNanos, commandAgeNanos, queuedFrames, renderNanos)
 
-    fun observeUnity(nowNanos: Long, commandAgeNanos: Long, queuedFrames: Long, underrunCount: Int): Boolean {
-        if (extraUnityLookaheadFrames != 0) return false
-        if (!fresh(commandAgeNanos)) {
-            discardUnityPressure()
-            return false
-        }
-        val previous = previousUnderruns
-        previousUnderruns = underrunCount
-        if (previous == null || underrunCount <= previous || queuedFrames !in 0L..lowWaterFrames) return false
-        val increase = repeatPressure(lastUnityPressure, nowNanos)
-        lastUnityPressure = nowNanos
-        if (increase) extraUnityLookaheadFrames = extraFrames
-        return increase
-    }
+    fun observeUnity(nowNanos: Long, commandAgeNanos: Long, queuedFrames: Long, underrunCount: Int): Boolean =
+        extraUnityLookaheadFrames == 0 && ShuttlePcmNative.pressure(
+            state, sampleRate, 2, nowNanos, commandAgeNanos, queuedFrames, underrunCount.toLong())
 
     fun discardUnityPressure() {
-        lastUnityPressure = null
-        previousUnderruns = null
+        if (state[2] != 0L) ShuttlePcmNative.pressure(state, sampleRate, 0, 0, 0, 0, 0)
     }
-
-    private fun fresh(commandAgeNanos: Long): Boolean = commandAgeNanos in 0L..SHUTTLE_UNITY_PROJECTION_NANOS
-
-    private fun repeatPressure(previous: Long?, now: Long): Boolean =
-        previous != null && now - previous in 0L..SHUTTLE_PRESSURE_WINDOW_NANOS
 }
 
 private fun firstFullShuttleFrame(seconds: Double, sampleRate: Int): Long {

@@ -6,20 +6,16 @@ import java.io.File
 
 /** A stale snapshot keeps this small retired owner, never a process-global token tombstone. */
 internal class FileCopyRecoveryIncidentOwner {
-    private var reported = false
-    private var retired = false
+    private var state = 0
 
-    @Synchronized fun claim(): Boolean {
-        if (reported || retired) return false
-        reported = true
-        return true
+    @Synchronized private fun advance(retire: Boolean, report: Boolean): Boolean {
+        val next = FileCopyWire.incident(state, retire, report)
+        state = next and 3
+        return next and 4 != 0
     }
 
-    @Synchronized fun retire(withIncident: Boolean): Boolean {
-        val report = withIncident && !reported && !retired
-        retired = true
-        return report
-    }
+    fun claim(): Boolean = advance(retire = false, report = true)
+    fun retire(withIncident: Boolean): Boolean = advance(retire = true, report = withIncident)
 }
 
 /** Accessed under the FILE-copy journal mutex; members exist only for live journal tokens. */
@@ -58,10 +54,10 @@ internal fun reportFileCopyRecoveryIncident(context: Context, record: FileCopyPu
 internal fun recoverPendingFileCopyPublications(context: Context) {
     for (record in FileCopyPublications.snapshot(context).records) {
         if (FileCopyPublications.sourceIsActive(record.sourceId)) continue
-        if (record.phase >= FileCopyPhase.VERIFIED && record.purpose != FileCopyPurpose.CLAIM_RESTORE) continue
+        if (!record.permits(FileCopyWire.RECOVER)) continue
         try {
             FileCopyPublications.withSource(File(record.sourceId)) {
-                if (record.purpose == FileCopyPurpose.CLAIM_RESTORE) {
+                if (record.permits(FileCopyWire.RESTORE_CLAIM)) {
                     // Already under the source owner: do not recursively acquire it through the move adapter.
                     resumeDeletionClaimCopyOwned(ContextFileCopyPublicationStore(context), DefaultFileCopyPublicationIo,
                         record, ::retireCopiedDeletionClaim)

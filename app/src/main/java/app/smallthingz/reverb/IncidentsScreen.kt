@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import android.app.ActivityManager
-import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.res.Resources
 import smallthingz.ui.reverb.ReverbIncidentDay
@@ -31,75 +29,50 @@ internal fun recordingIncidentDowntimeMillis(incident: RecordingIncident): Long?
         (resumed - incident.occurredAtMillis).coerceAtLeast(0L)
     }
 
-internal fun recordingExitReasonLabel(reason: Int): String = when (reason) {
-    ApplicationExitInfo.REASON_UNKNOWN -> "Unknown process exit"
-    ApplicationExitInfo.REASON_EXIT_SELF -> "Process exited"
-    EXIT_REASON_ANOMALY -> "Anomaly"
-    ApplicationExitInfo.REASON_ANR -> "ANR"
-    ApplicationExitInfo.REASON_CRASH -> "Crash"
-    ApplicationExitInfo.REASON_CRASH_NATIVE -> "Native crash"
-    ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "Dependency died"
-    ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "Resource limit"
-    ApplicationExitInfo.REASON_FREEZER -> "Freezer"
-    ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "Initialization failure"
-    ApplicationExitInfo.REASON_LOW_MEMORY -> "Low memory"
-    EXIT_REASON_MEMORY_LIMITER -> "Memory limiter"
-    ApplicationExitInfo.REASON_SIGNALED -> "Signaled"
-    ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "Permission change"
-    ApplicationExitInfo.REASON_USER_REQUESTED -> "User requested stop"
-    ApplicationExitInfo.REASON_USER_STOPPED -> "User stopped"
-    ApplicationExitInfo.REASON_OTHER -> "System stop"
-    ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "Package state change"
-    ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "Package updated"
-    else -> "Process exit $reason"
+internal fun recordingExitReasonLabel(reason: Int): String = LibraryRouter.incidentLabel(0, reason, 0)
+
+/** The host supplies only elapsed time and presentation facts, never identifiers or messages. */
+@JvmInline private value class OccurrencePlan(private val bits: Long) {
+    val seconds get() = bits and ((1L shl 54) - 1)
+    val summary get() = (bits ushr 54).toInt() and 7
+    val duration get() = (bits ushr 57).toInt() and 3
+    val identity get() = (bits ushr 59).toInt() and 3
+    val admission get() = (bits ushr 61).toInt()
+}
+
+private fun RecordingIncident.plan(full: Boolean = false, stop: Boolean = false): OccurrencePlan {
+    val facts = (if (stop) 1 else kind.storageCode.toInt()) or
+        (if (recoveryPending) 4 else 0) or
+        (if (description == CaptureInputObservationReason.POLICY_SILENCED.description) 8 else 0) or
+        (if (ongoingPolicyDuration != null) 16 else 0) or (if (recordingIncidentHasSessionIdentity(this)) 32 else 0) or
+        (if (deleted) 64 else 0) or (if (full) 128 else 0)
+    return OccurrencePlan(LibraryRouter.incident(0, facts, recordingIncidentDowntimeMillis(this) ?: -1L))
+}
+
+private fun OccurrencePlan.summaryAt(time: String, formattedDuration: String? = null): String = when (summary) {
+    0 -> "Stopped at $time for " + (if (seconds == 0L) formatDurationInput(1)
+        else formattedDuration ?: formatDurationInput(seconds))
+    1 -> "Stopped at $time for …"
+    2 -> "Stopped at $time for ?"
+    3 -> "Unexpected error at $time"
+    4 -> "Microphone input issue at $time"
+    5 -> "Microphone input issue at $time · duration unknown"
+    else -> "Microphone input issue at $time for ${formattedDuration ?: formatDurationInput(seconds)}"
 }
 
 internal fun formatIncidentStopSummary(
     incident: RecordingIncident,
     clockFormatter: DateTimeFormatter = incidentClockFormatter(),
     zone: ZoneId = ZoneId.systemDefault(),
-): String {
-    val stoppedAt = clockFormatter.format(
-        Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone),
-    )
-    val duration = recordingIncidentDowntimeMillis(incident)?.let { millis ->
-        val seconds = (millis / 1_000L + if (millis % 1_000L == 0L) 0L else 1L)
-            .coerceAtLeast(1L)
-        formatDurationInput(seconds)
-    } ?: if (incident.recoveryPending) {
-        "…"
-    } else {
-        "?"
-    }
-    return "Stopped at $stoppedAt for $duration"
-}
+): String = incident.plan(stop = true).summaryAt(
+    clockFormatter.format(Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone)))
 
 internal fun formatIncidentSummary(
     incident: RecordingIncident,
     clockFormatter: DateTimeFormatter = incidentClockFormatter(),
     zone: ZoneId = ZoneId.systemDefault(),
-): String = when (incident.kind) {
-    RecordingIncidentKind.UNEXPECTED_SHUTDOWN -> formatIncidentStopSummary(incident, clockFormatter, zone)
-    RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION -> {
-        val occurredAt = clockFormatter.format(Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone))
-        val summary = "Microphone input issue at $occurredAt"
-        when {
-            incident.description != CaptureInputObservationReason.POLICY_SILENCED.description -> summary
-            incident.ongoingPolicyDuration != null -> summary
-            else -> {
-                val duration = recordingIncidentDowntimeMillis(incident)
-                if (duration == null) "$summary · duration unknown"
-                else "$summary for ${formatDurationInput(duration / 1000L + if (duration % 1000L == 0L) 0L else 1L)}"
-            }
-        }
-    }
-    RecordingIncidentKind.UNEXPECTED_ERROR -> {
-        val occurredAt = clockFormatter.format(
-            Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone),
-        )
-        "Unexpected error at $occurredAt"
-    }
-}
+): String = incident.plan().summaryAt(
+    clockFormatter.format(Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone)))
 
 private fun formatIncidentMemory(kb: Long): String {
     if (kb < 0L) return ""
@@ -108,52 +81,33 @@ private fun formatIncidentMemory(kb: Long): String {
     return if (mib >= 100.0) "${mib.roundToLong()} MiB" else String.format(Locale.getDefault(), "%.1f MiB", mib)
 }
 
-private fun incidentImportanceLabel(importance: Int): String? = when (importance) {
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "Foreground"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "Foreground service"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "Visible"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> "Perceptible"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "Service"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING -> "Sleeping"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_CANT_SAVE_STATE -> "Unsavable"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "Cached"
-    500 -> "Empty"
-    ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE -> "Gone"
-    else -> importance.takeIf { it != Int.MIN_VALUE }?.let { "Importance $it" }
-}
-
-private fun signalLabel(signal: Int): String = when (signal) {
-    1 -> "SIGHUP (1)"
-    2 -> "SIGINT (2)"
-    3 -> "SIGQUIT (3)"
-    6 -> "SIGABRT (6)"
-    9 -> "SIGKILL (9)"
-    11 -> "SIGSEGV (11)"
-    15 -> "SIGTERM (15)"
-    else -> "signal $signal"
-}
-
-private fun incidentCauseLine(incident: RecordingIncident): String = buildList {
-    if (incident.kind == RecordingIncidentKind.UNEXPECTED_ERROR) add("App error")
-    if (incident.exitReason != 0) add(recordingExitReasonLabel(incident.exitReason))
-    if (incident.exitStatus != Int.MIN_VALUE) {
-        add(if (incident.exitReason == ApplicationExitInfo.REASON_SIGNALED) signalLabel(incident.exitStatus) else "status ${incident.exitStatus}")
+private fun incidentCauseLine(incident: RecordingIncident): String {
+    val cause = LibraryRouter.incidentLabel(if (incident.kind == RecordingIncidentKind.UNEXPECTED_ERROR) 3 else 2,
+        incident.exitReason, incident.exitStatus)
+    return when {
+        incident.pid <= 0 -> cause
+        cause.isEmpty() -> "PID ${incident.pid}"
+        else -> "$cause · PID ${incident.pid}"
     }
-    if (incident.pid > 0) add("PID ${incident.pid}")
-}.joinToString(" · ")
+}
 
-private fun incidentRuntimeLine(incident: RecordingIncident): String = buildList {
-    incidentImportanceLabel(incident.importance)?.let(::add)
-    if (incident.rssKb >= 0L) add("RSS ${formatIncidentMemory(incident.rssKb)}")
-    if (incident.pssKb > 0L) add("PSS ${formatIncidentMemory(incident.pssKb)}")
-}.joinToString(" · ")
+private fun StringBuilder.detail(label: String, text: String) {
+    if (isNotEmpty()) append(" · ")
+    append(label).append(text)
+}
 
-private fun incidentAgeLine(incident: RecordingIncident, processAge: String?): String = buildList {
-    processAge?.let { add("process $it") }
+private fun incidentRuntimeLine(incident: RecordingIncident): String = buildString {
+    if (incident.importance != Int.MIN_VALUE) append(LibraryRouter.incidentLabel(1, incident.importance, 0))
+    if (incident.rssKb >= 0L) detail("RSS ", formatIncidentMemory(incident.rssKb))
+    if (incident.pssKb > 0L) detail("PSS ", formatIncidentMemory(incident.pssKb))
+}
+
+private fun incidentAgeLine(incident: RecordingIncident, processAge: String?): String = buildString {
+    if (processAge != null) detail("process ", processAge)
     if (incident.captureArmedAtMillis > 0L && incident.occurredAtMillis >= incident.captureArmedAtMillis) {
-        add("capture ${formatDurationInput((incident.occurredAtMillis - incident.captureArmedAtMillis) / 1000L)}")
+        detail("capture ", formatDurationInput((incident.occurredAtMillis - incident.captureArmedAtMillis) / 1000L))
     }
-}.joinToString(" · ")
+}
 
 // Prepared off the UI thread once per durable revision, not when a lazy row enters composition.
 internal data class IncidentPresentation(
@@ -231,35 +185,44 @@ internal class IncidentHistoryPresentation(
     }
 }
 
-internal enum class IncidentHistoryLoadStatus { LOADING, READY, UNAVAILABLE }
+internal enum class IncidentHistoryLoadStatus(val code: Int, val native: ReverbIncidentLoadStatus) {
+    LOADING(0, ReverbIncidentLoadStatus.LOADING),
+    READY(1, ReverbIncidentLoadStatus.READY),
+    UNAVAILABLE(2, ReverbIncidentLoadStatus.UNAVAILABLE),
+}
 
 internal data class IncidentHistoryUiState(
     val history: IncidentHistoryPresentation = IncidentHistoryPresentation(emptyList()),
     val status: IncidentHistoryLoadStatus = IncidentHistoryLoadStatus.LOADING,
 ) {
-    val canMutate: Boolean get() = status == IncidentHistoryLoadStatus.READY
-    val showEmptyHistory: Boolean get() = canMutate && history.rows.isEmpty()
-    val nativeHistory = ReverbIncidentHistory(history.days, when (status) {
-        IncidentHistoryLoadStatus.LOADING -> ReverbIncidentLoadStatus.LOADING
-        IncidentHistoryLoadStatus.READY -> ReverbIncidentLoadStatus.READY
-        IncidentHistoryLoadStatus.UNAVAILABLE -> ReverbIncidentLoadStatus.UNAVAILABLE
-    }, history.rows)
+    private val admission = LibraryRouter.incident(1, status.code or (if (history.rows.isEmpty()) 4 else 0), 0L).toInt()
+    val canMutate: Boolean get() = admission and 4 != 0
+    val showEmptyHistory: Boolean get() = admission and 8 != 0
+    val nativeHistory = ReverbIncidentHistory(history.days, status.native, history.rows)
 
-    fun loadStarted(): IncidentHistoryUiState = copy(status = IncidentHistoryLoadStatus.LOADING)
-    fun loadFailed(): IncidentHistoryUiState = copy(status = IncidentHistoryLoadStatus.UNAVAILABLE)
-    fun loadSucceeded(loaded: IncidentHistoryPresentation): IncidentHistoryUiState =
-        IncidentHistoryUiState(loaded, IncidentHistoryLoadStatus.READY)
+    private fun transition(event: Int, loaded: IncidentHistoryPresentation = history): IncidentHistoryUiState {
+        val plan = LibraryRouter.incident(1, status.code or (event shl 3), 0L).toInt()
+        val next = IncidentHistoryLoadStatus.entries[plan and 3]
+        val rows = if (plan and 16 != 0) loaded else history
+        return if (next == status && rows === history) this else IncidentHistoryUiState(rows, next)
+    }
+    fun loadStarted() = transition(1)
+    fun loadFailed() = transition(2)
+    fun loadSucceeded(loaded: IncidentHistoryPresentation) = transition(3, loaded)
 }
 
-internal fun recordingIncidentPresentationKey(incident: RecordingIncident): String {
+internal fun recordingIncidentPresentationKey(incident: RecordingIncident): String =
+    incident.plan().key(incident)
+
+private fun OccurrencePlan.key(incident: RecordingIncident): String {
     val kind = incident.kind.storageCode
     // Learning a missing process identity may remount a legacy row; a known identity must still
     // distinguish separate process lifetimes that reused a PID and capture-arm timestamp.
     val processStart = incident.processStartedAtMillis.takeIf { it > 0L } ?: 0L
-    if (incident.kind == RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION) {
+    if (identity == 2) {
         return "$kind:observation:${incident.pid}:$processStart:${incident.observationId}"
     }
-    return if (recordingIncidentHasSessionIdentity(incident)) {
+    return if (identity == 1) {
         // Occurrence can move when Android enriches a provisional capture interruption. The
         // session identity survives that update and distinguishes equal-time capture incidents.
         "$kind:session:${incident.pid}:${incident.captureArmedAtMillis}:$processStart"
@@ -277,28 +240,31 @@ internal fun prepareIncidentHistory(
 ): IncidentHistoryPresentation {
     // Reject ambiguous visible rows on the history-read path, before a keyed adapter can
     // redirect their actions. Tombstones remain store-owned and never enter presentation.
-    val visible = ArrayList<RecordingIncident>(minOf(incidents.size, MAX_VISIBLE_RECORDING_INCIDENTS))
+    class Visible(val incident: RecordingIncident, val key: String, val plan: OccurrencePlan)
+    val visible = ArrayList<Visible>(minOf(incidents.size, MAX_VISIBLE_RECORDING_INCIDENTS))
     val keys = HashSet<String>()
     for (incident in incidents) {
-        if (incident.deleted) continue
-        if (visible.size >= MAX_VISIBLE_RECORDING_INCIDENTS) {
-            throw IOException("Recording incident presentation exceeds its visible capacity")
+        val plan = incident.plan(visible.size >= MAX_VISIBLE_RECORDING_INCIDENTS)
+        when (plan.admission) {
+            1 -> continue
+            2 -> throw IOException("Recording incident presentation exceeds its visible capacity")
         }
-        if (!keys.add(recordingIncidentPresentationKey(incident))) {
-            throw IOException("Duplicate recording incident presentation identity")
-        }
-        visible.add(incident)
+        val key = plan.key(incident)
+        if (!keys.add(key)) throw IOException("Duplicate recording incident presentation identity")
+        visible.add(Visible(incident, key, plan))
     }
+    // Reuse each validated key for tie ordering and rendering. Never reformat
+    // an identity inside the sort comparator or construct a second sorted list.
+    visible.sortWith(compareByDescending<Visible> { it.incident.occurredAtMillis }.thenBy { it.key })
     val dateFormatter = incidentDateFormatter(locale)
     val clockFormatter = incidentClockFormatter(locale)
     fun formatDateTime(millis: Long): String {
         val instant = Instant.ofEpochMilli(millis).atZone(zone)
         return "${dateFormatter.format(instant)} · ${clockFormatter.format(instant)}"
     }
-    val newestFirst = visible.sortedWith(compareByDescending<RecordingIncident> { it.occurredAtMillis }
-        .thenBy(::recordingIncidentPresentationKey))
     val ongoingPattern = resources?.getString(R.string.incident_occurrence_ongoing) ?: "Ongoing · %s"
-    return IncidentHistoryPresentation(newestFirst.map { incident ->
+    return IncidentHistoryPresentation(visible.map { row ->
+        val incident = row.incident
         val localStart = Instant.ofEpochMilli(incident.occurredAtMillis).atZone(zone)
         val date = dateFormatter.format(localStart)
         val startTime = clockFormatter.format(localStart)
@@ -306,20 +272,18 @@ internal fun prepareIncidentHistory(
             .takeIf { it > 0L && it <= incident.occurredAtMillis }
             ?.let { formatDurationInput((incident.occurredAtMillis - it) / 1_000L) }
         val ended = incident.resumedAtMillis.takeIf { it > 0L }?.let(::formatDateTime)
-        val duration = when {
-            incident.kind == RecordingIncidentKind.UNEXPECTED_ERROR -> formatDurationInput(0)
-            incident.recoveryPending ->
-                resources?.getString(R.string.incident_occurrence_pending_recovery) ?: "Awaiting capture resume"
-            else -> recordingIncidentDowntimeMillis(incident)?.let { millis ->
-                formatDurationInput(millis / 1_000L + if (millis % 1_000L == 0L) 0L else 1L)
-            } ?: (resources?.getString(R.string.incident_duration_unknown) ?: "Unknown")
+        val duration = when (row.plan.duration) {
+            0 -> formatDurationInput(row.plan.seconds)
+            1 -> resources?.getString(R.string.incident_occurrence_pending_recovery) ?: "Awaiting capture resume"
+            2 -> resources?.getString(R.string.incident_duration_unknown) ?: "Unknown"
+            else -> formatDurationInput(0)
         }
         val cause = incidentCauseLine(incident)
         IncidentPresentation(
             incident = incident,
-            key = recordingIncidentPresentationKey(incident),
+            key = row.key,
             date = date,
-            stopSummary = formatIncidentSummary(incident, clockFormatter, zone),
+            stopSummary = row.plan.summaryAt(startTime, duration),
             cause = cause,
             runtime = incidentRuntimeLine(incident),
             age = incidentAgeLine(incident, processAge),
@@ -330,11 +294,11 @@ internal fun prepareIncidentHistory(
             startLabel = startTime,
             durationLabel = duration,
             timeLabel = formatReverbIncidentTime(resources, startTime, duration),
-            processLabel = buildList {
-                add(incident.pid.takeIf { it > 0 }?.let { "PID $it" }
-                    ?: (resources?.getString(R.string.incident_pid_unknown) ?: "PID unknown"))
-                processAge?.let { add(resources?.getString(R.string.incident_process_age, it) ?: "Process $it") }
-            }.joinToString(" · "),
+            processLabel = buildString {
+                if (incident.pid > 0) append("PID ").append(incident.pid)
+                else append(resources?.getString(R.string.incident_pid_unknown) ?: "PID unknown")
+                processAge?.let { detail("", resources?.getString(R.string.incident_process_age, it) ?: "Process $it") }
+            },
             liveEnd = incident.ongoingPolicyDuration?.let {
                 LiveIncidentEnd(it, ongoingPattern, locale, startTime, resources)
             },

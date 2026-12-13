@@ -5,6 +5,7 @@
 pub mod curve;
 pub mod gesture;
 pub mod home;
+pub mod incidents;
 pub mod layers;
 pub mod library_rows;
 pub mod layout;
@@ -395,6 +396,114 @@ pub mod duration {
 /// Retained Settings screen. Android keeps the actual draft, owner identities
 /// and durable transaction. Actions project gates once, never on frame reads.
 pub mod settings {
+    /// Low six input bits match settings_chrome, plus directory selection.
+    /// Lower three output bits resolve system Back; only Confirm changes to
+    /// immediate Undo for the toolbar. A permission review blocks commits,
+    /// never Back. The current save must still pass its own preflight.
+    pub fn actions(facts: i32) -> i32 {
+        let dirty = facts & 1 != 0;
+        let blocked = facts & 62 != 0;
+        let back = if facts & (2 | 16) != 0 { 1 } // writing or wheel in flight
+            else if facts & 8 != 0 { 2 } // close tile editor
+            else if facts & 4 != 0 { 3 } // cancel calibration
+            else if dirty { 4 } // confirm or undo
+            else { 0 };
+        back | (i32::from(blocked) << 3)
+            | (i32::from(dirty && !blocked) << 4)
+            | (i32::from(facts & (8 | 16) == 0) << 5)
+            | (i32::from(facts & (31 | 64) == 0) << 6)
+    }
+
+    /// The launcher stays occupied across retirement until the old callback.
+    /// A single host-owned String slot carries the already validated result.
+    pub fn picker(word: i32) -> i32 {
+        const PANEL: i32 = 1;
+        const WAITING: i32 = 2;
+        const RETIRED: i32 = 4;
+        const VALUE: i32 = 8;
+        let mut state = word & 15;
+        let accepts = |s: i32| s & 7 == PANEL | WAITING;
+        match word >> 4 {
+            1 => state |= PANEL,
+            2 | 4 => {
+                state &= PANEL | WAITING;
+                if word >> 4 == 2 { state &= !PANEL; }
+                if state & WAITING != 0 { state |= RETIRED; }
+            }
+            3 if state & (PANEL | WAITING | VALUE) == PANEL => state = PANEL | WAITING | 64,
+            5 | 6 if state & WAITING != 0 => {
+                let store = accepts(state) && word >> 4 == 6;
+                state &= PANEL;
+                if store { state |= VALUE | 128; }
+            }
+            8 if state & (PANEL | VALUE) == PANEL | VALUE => state = (state & !VALUE) | 256,
+            _ => {}
+        }
+        state | (i32::from(accepts(state)) << 4)
+            | (i32::from(accepts(state) || state & VALUE != 0) << 5)
+    }
+
+    /// Map changes of the live presentation to ordered native effects.
+    /// Previous identities are compared at their source, never sent across JNI.
+    pub fn reconcile(facts: i32) -> i32 {
+        let has = |mask| facts & mask != 0;
+        let lifetime = has(1 | 4 | 8);
+        let reset = has(64);
+        let dirty = has(8192);
+        i32::from(has(1 | 2 | 16 | 32) || !dirty || !has(1024))
+            | (i32::from(lifetime || has(16 | 32) || reset) << 1)
+            | (i32::from(has(1 | 128) || reset) << 2)
+            | (i32::from(lifetime && (!has(1024) || !has(2048))) << 3)
+            | (i32::from(has(16384) && has(1 | 256 | 512)) << 4)
+            | (i32::from(has(4096) && !dirty && reset) << 5)
+            | (i32::from(lifetime || has(256)) << 6)
+    }
+
+    #[test]
+    fn pending_edits_back_and_admission_have_different_owners() {
+        for facts in 0..128 {
+            let policy = actions(facts);
+            let dirty = facts & 1 != 0;
+            let saving = facts & 2 != 0;
+            let measuring = facts & 4 != 0;
+            let tile = facts & 8 != 0;
+            let wheel = facts & 16 != 0;
+            let permission = facts & 32 != 0;
+            let blocked = saving || measuring || tile || wheel || permission;
+            assert_eq!(policy & 8 != 0, blocked);
+            assert_eq!(policy & 16 != 0, dirty && !blocked);
+            assert_eq!(policy & 32 != 0, !tile && !wheel);
+            assert_eq!(policy & 64 != 0, !(saving || wheel || tile || measuring || dirty || facts & 64 != 0));
+            assert_eq!(policy & 7, if saving || wheel { 1 } else if tile { 2 }
+                else if measuring { 3 } else if dirty { 4 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn retired_picker_drains_old_callback_before_accepting_another_request() {
+        let step = |state, event| picker((state & 15) | (event << 4));
+        let waiting = step(1, 3);
+        assert_eq!(waiting, 3 | 16 | 32 | 64);
+        let reopened = step(step(waiting, 2), 1);
+        assert_eq!(step(reopened, 3), 7);
+        assert_eq!(step(reopened, 6), 1);
+        let pending = step(waiting, 6);
+        assert_eq!(pending, 9 | 32 | 128);
+        assert_eq!(step(pending, 7), 9 | 32);
+        assert_eq!(step(step(pending, 5), 8), 1 | 256);
+        assert_eq!(step(step(pending, 8), 8), 1);
+    }
+
+    #[test]
+    fn reconciliation_leaves_stable_edits_and_unchanged_directory_alone() {
+        let steady = 1024 | 2048 | 4096 | 8192 | 16384;
+        assert_eq!(reconcile(steady), 0);
+        assert_eq!(reconcile(steady | 32), 3);
+        assert_eq!(reconcile(steady | 256), 16 | 64);
+        assert_eq!(reconcile(steady & !8192 | 64), 1 | 2 | 4 | 32);
+        assert_eq!(reconcile(1), 1 | 2 | 4 | 8 | 64);
+    }
+
     /// Recording, storage and warning rows share a discrete projection.
     /// The owner still checks all real input and permission requests.
     pub fn sections(facts: i32) -> i32 {
@@ -709,7 +818,7 @@ pub mod recording_menu {
 pub fn settings_chrome(facts: i32) -> i32 {
     // Low five: dirty, persisting, calibrating, tile open, pending duration.
     let undo = facts & 1;
-    let done = facts & 127 == 65; // dirty + editors; neither a pending owner nor permission
+    let done = facts & 64 != 0 && settings::actions(facts) & 16 != 0;
     let navigation = facts & (64 | 128) != 0; // editors or loading toolbar Back
     let intercept = facts & 512 != 0 || (facts & 256 != 0 && facts & 31 != 0);
     undo | (done as i32) << 1 | (navigation as i32) << 2 | (intercept as i32) << 3
