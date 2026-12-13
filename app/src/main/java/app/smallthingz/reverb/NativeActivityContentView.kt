@@ -57,6 +57,7 @@ internal class NativeActivityContentView(
     private var playbackRequest: RecordingPlaybackRequest? = null
     private var playbackRequestFinished: (() -> Unit)? = null
     private var onboarding: NativeOnboardingScreenView? = null
+    private val startupLayout = ReverbSlotLayout()
     private var loading: ReverbIncidentLoadingView? = null
     private var feedback: NativeAppFeedbackHostView? = null
     private var denied: ReverbPermissionDeniedDialog? = null
@@ -261,9 +262,11 @@ internal class NativeActivityContentView(
         val height = MeasureSpec.getSize(h)
         main?.measure(activityExact(width), activityExact(height))
         onboarding?.measure(activityExact(width), activityExact(height))
-        loading?.let { ReverbOnboardingScreenLayout.measureLoading(it, width, height, environment.textDensity.density) }
-        feedback?.let {
-            ReverbOnboardingScreenLayout.measureFeedback(it, width, height, environment.textDensity.density, safeDrawing())
+        if (loading != null || feedback != null) {
+            val safe = safeDrawing()
+            startupLayout.frame(width, height, environment.textDensity.density, safe.left, safe.top, safe.right, safe.bottom)
+            startupLayout.measure(ReverbSlotLayout.LOADING, loading)
+            startupLayout.measure(ReverbSlotLayout.FEEDBACK, feedback)
         }
         setMeasuredDimension(width, height)
     }
@@ -271,10 +274,8 @@ internal class NativeActivityContentView(
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         main?.layout(0, 0, width, height)
         onboarding?.layout(0, 0, width, height)
-        loading?.let { ReverbOnboardingScreenLayout.layoutLoading(it, width, height) }
-        feedback?.let {
-            ReverbOnboardingScreenLayout.layoutFeedback(it, width, height, environment.textDensity.density, safeDrawing())
-        }
+        startupLayout.place(ReverbSlotLayout.LOADING, loading)
+        startupLayout.place(ReverbSlotLayout.FEEDBACK, feedback)
     }
 
     private fun feedbackOcclusion(): List<Rect> = ReverbOnboardingScreenLayout.feedbackOcclusion(this, textGeometry, feedback)

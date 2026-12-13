@@ -16,6 +16,7 @@ import smallthingz.ui.reverb.ReverbRecordingSpotlight
 import android.view.View
 import android.view.ViewGroup
 import smallthingz.ui.reverb.ReverbLibraryLayout
+import app.smallthingz.reverb.ReverbSlotLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.OnBackPressedDispatcher
 import smallthingz.ui.runtime.MonotonicFrameClock
@@ -96,6 +97,7 @@ internal class ReverbLibraryScreenContent(
     private var inlinePointerActive = initial.owner.active
     var inlinePointerRevision = 0L
         private set
+    private val screenLayout = ReverbSlotLayout()
     private val toolbar = ReverbLibraryToolbarView(context, environment, inputRoot)
     private val body = Body(context)
     private var status: ReverbLibraryStatusView? = null
@@ -615,13 +617,17 @@ internal class ReverbLibraryScreenContent(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
         val height = MeasureSpec.getSize(heightMeasureSpec)
-        ReverbLibraryLayout.measureScreen(toolbar, body, width, height, input.scaffoldInsets, environment.textDensity.density)
+        val safe = input.scaffoldInsets
+        screenLayout.frame(width, height, environment.textDensity.density, safe.left, 0, safe.right, safe.bottom)
+        screenLayout.measure(ReverbSlotLayout.HEADER, toolbar)
+        screenLayout.measure(ReverbSlotLayout.LIBRARY, body, toolbar.measuredHeight)
         spotlight?.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
         setMeasuredDimension(width, height)
     }
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        ReverbLibraryLayout.layoutScreen(toolbar, body, width, height, input.scaffoldInsets)
+        screenLayout.place(ReverbSlotLayout.HEADER, toolbar)
+        screenLayout.place(ReverbSlotLayout.LIBRARY, body, toolbar.measuredHeight)
         spotlight?.layout(0, 0, width, height)
         spotlight?.invalidate()
         startInlineEditing()
@@ -671,17 +677,23 @@ internal class ReverbLibraryScreenContent(
         failure?.let { throw it }
     }
     private inner class Body(context: Context) : ViewGroup(context) {
+        private val bodyLayout = ReverbSlotLayout()
         init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO; clipChildren = false }
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val width = MeasureSpec.getSize(widthMeasureSpec)
             val height = MeasureSpec.getSize(heightMeasureSpec)
             val content = if (listVisible) list else status
-            ReverbLibraryLayout.measureBody(content, refreshIndicator, undo, width, height, environment.textDensity.density)
+            bodyLayout.frame(width, height, environment.textDensity.density)
+            bodyLayout.measure(ReverbSlotLayout.FULL, content)
+            bodyLayout.measure(ReverbSlotLayout.REFRESH, refreshIndicator)
+            bodyLayout.measure(ReverbSlotLayout.UNDO, undo)
             setMeasuredDimension(width, height)
         }
         override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
             val content = if (listVisible) list else status
-            ReverbLibraryLayout.layoutBody(content, refreshIndicator, undo, width, height, environment.textDensity.density)
+            bodyLayout.place(ReverbSlotLayout.FULL, content)
+            bodyLayout.place(ReverbSlotLayout.REFRESH, refreshIndicator)
+            bodyLayout.place(ReverbSlotLayout.UNDO, undo)
         }
     }
 }

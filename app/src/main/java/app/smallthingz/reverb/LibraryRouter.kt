@@ -37,4 +37,6 @@ internal object LibraryRouter {
     external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
     external fun duration(event: Int, value: Int, maximum: Int, flags: Int): Int
     external fun draft(state: Int, event: Int, dirty: Boolean, edited: Boolean, outputChanged: Boolean): Int
+    external fun layout(slot: Int, width: Int, height: Int, density: Float, left: Int, top: Int, right: Int,
+        bottom: Int, reserved: Int, childWidth: Int, childHeight: Int): Long
 }

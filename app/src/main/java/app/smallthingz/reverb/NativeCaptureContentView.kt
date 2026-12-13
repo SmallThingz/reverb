@@ -21,7 +21,6 @@ import androidx.lifecycle.LifecycleOwner
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.nativeui.*
 import kotlinx.coroutines.CoroutineScope
-import smallthingz.ui.reverb.home.ReverbCaptureLayout
 
 /**
  * CaptureScreen's released Box: exactly one normal/range body plus the retained save-status overlay.
@@ -45,6 +44,7 @@ internal class NativeCaptureContentView(
 ) : ViewGroup(context), AutoCloseable {
     private var current = owner.state.value
     private var closed = false
+    private val captureLayout = ReverbSlotLayout()
     private var normal: ReverbHomeBodyOwner? = null
     private var rangeOwner: NativeRangeExportOwner? = null
     private var rangeView: ReverbRangeExportContent? = null
@@ -201,14 +201,17 @@ internal class NativeCaptureContentView(
 
     override fun onMeasure(w: Int, h: Int) {
         val width = MeasureSpec.getSize(w); val height = MeasureSpec.getSize(h)
-        ReverbCaptureLayout.measure(width, height, environment.textDensity.density,
-            normal?.view, rangeView, transient.statusCard)
+        captureLayout.frame(width, height, environment.textDensity.density)
+        captureLayout.measure(ReverbSlotLayout.FULL, normal?.view)
+        captureLayout.measure(ReverbSlotLayout.RANGE, rangeView)
+        captureLayout.measure(ReverbSlotLayout.SAVE_CUE, transient.statusCard)
         setMeasuredDimension(width, height)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        ReverbCaptureLayout.layout(width, height, environment.textDensity.density,
-            normal?.view, rangeView, transient.statusCard)
+        captureLayout.place(ReverbSlotLayout.FULL, normal?.view)
+        captureLayout.place(ReverbSlotLayout.RANGE, rangeView)
+        captureLayout.place(ReverbSlotLayout.SAVE_CUE, transient.statusCard)
     }
 
     override fun onAttachedToWindow() {

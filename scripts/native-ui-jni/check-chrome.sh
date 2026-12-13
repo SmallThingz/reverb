@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "library_chrome,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "layout,library_chrome,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -35,6 +35,9 @@ for (const count of [-1, 0, 7, 8]) for (let flags = 0; flags < 256; flags++)
     console.log(exports.tile_section(count, 8, flags));
 for (const limit of [-1, 0, 59, 60, 120]) for (let flags = 0; flags < 512; flags++)
     console.log(exports.tile_editor(60, limit, flags | (Math.max(1, limit) << 9)));
+for (let slot = 0; slot <= 10; slot++) for (const width of [0, 199, 1081]) for (const height of [0, 421, 2321])
+    for (const density of [1, 1.5, 2.625, 3.5]) for (const child of [-1, 0, 100, 201])
+        console.log(exports.layout(slot, width, height, density, 3, 91, 4, 89, 128, child, 95).toString());
 JS
 cmp "$d/android.txt" "$d/wasm.txt"
 printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"

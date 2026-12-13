@@ -51,3 +51,14 @@ gesture, message present, shortened duration confirmation. Shift the quantized
 wheel maximum left 9. Result bits 0–8: controls enabled, show wheel, enable
 wheel, enable Save, enable Cancel, loading, unavailable, reduce duration,
 Save anyway. Use synthetic values only; neither function creates a tile.
+
+`layout(slot, width, height, density, left, top, right, bottom, reserved, childWidth, childHeight)`
+is the same two-pass physical-pixel geometry Android uses. Supply safe insets
+and use a negative child width to measure. Split the returned i64 into high
+(width) and low (height) words; their top two bits indicate fixed (01) or
+maximum (10) extent. Supply the measured size to get signed x and y instead.
+Slot numbers 0–10: full, range editor, save cue, spinner, first-run feedback,
+onboarding page, footer, library header, library body, refresh and undo.
+Use the measured footer height as reserved for page and footer placement;
+use the header height for library body measurement and placement. Pass zero
+for other reservations. Native text and paint stay with the rendering host.

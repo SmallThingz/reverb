@@ -22,3 +22,7 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_duration(event: i32, value: i32
     reverb_settings_duration(event, value, maximum, flags));
 route!(Java_app_smallthingz_reverb_LibraryRouter_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32,
     reverb_settings_draft(state, event, dirty, edited, output_changed));
+route!(Java_app_smallthingz_reverb_LibraryRouter_layout(slot: i32, width: i32, height: i32, density: f32,
+    left: i32, top: i32, right: i32, bottom: i32, reserved: i32, child_width: i32, child_height: i32) -> i64,
+    reverb_ui::layout::Frame { width, height, density, left, top, right, bottom }
+        .slot(slot, reserved, child_width, child_height));

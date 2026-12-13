@@ -39,3 +39,13 @@ pub extern "C" fn tile_section(count: i32, limit: i32, facts: i32) -> i32 {
 pub extern "C" fn tile_editor(seconds: i32, maximum: i32, facts: i32) -> i32 {
     reverb_ui::quick_tiles::editor(seconds, maximum, facts)
 }
+
+#[no_mangle]
+pub extern "C" fn layout(
+    slot: i32, width: i32, height: i32, density: f32,
+    left: i32, top: i32, right: i32, bottom: i32,
+    reserved: i32, child_width: i32, child_height: i32,
+) -> i64 {
+    reverb_ui::layout::Frame { width, height, density, left, top, right, bottom }
+        .slot(slot, reserved, child_width, child_height)
+}

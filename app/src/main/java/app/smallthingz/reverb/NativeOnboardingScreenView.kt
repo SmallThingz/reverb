@@ -106,7 +106,7 @@ internal class NativeOnboardingScreenView private constructor(
     private var chrome = 0
     private var contentLaidOut = false
     private var safeDrawing = Rect()
-    private val screenLayout = ReverbOnboardingScreenLayout(density)
+    private val screenLayout = ReverbSlotLayout()
     private var inputScope: CoroutineScope? = null
     private var inputJob: Job? = null
     private var backFrameJob: Job? = null
@@ -469,12 +469,16 @@ internal class NativeOnboardingScreenView private constructor(
         check(MeasureSpec.getMode(w) == MeasureSpec.EXACTLY && MeasureSpec.getMode(h) == MeasureSpec.EXACTLY)
         val width = MeasureSpec.getSize(w)
         val height = MeasureSpec.getSize(h)
-        screenLayout.measure(width, height, safeDrawing, pageArea, footer)
+        screenLayout.frame(width, height, density.density,
+            safeDrawing.left, safeDrawing.top, safeDrawing.right, safeDrawing.bottom)
+        screenLayout.measure(ReverbSlotLayout.FOOTER, footer)
+        screenLayout.measure(ReverbSlotLayout.PAGE, pageArea, footer.measuredHeight)
         setMeasuredDimension(width, height)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        screenLayout.layout(pageArea, footer)
+        screenLayout.place(ReverbSlotLayout.PAGE, pageArea, footer.measuredHeight)
+        screenLayout.place(ReverbSlotLayout.FOOTER, footer, footer.measuredHeight)
         // View sets its first isLaidOut flag after this callback returns; our children are already
         // laid out here. Publish readiness now, without waiting for an unrelated second layout.
         contentLaidOut = true
