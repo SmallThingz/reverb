@@ -69,9 +69,46 @@ pub fn host(facts: i32) -> i32 {
     4 | i32::from(cancel_reveal) | (i32::from(reset_scroll) << 1) | (facts & 24)
 }
 
+/// Presentation of one bound holder. Info wins modal precedence while the
+/// old rename or player is being detached. Only the automatic player needs
+/// fresh waveform proof; collapsing leases immediately lose preview access.
+pub fn binding(facts: i32) -> i32 {
+    let info = facts & 3 == 3;
+    let rename = facts & 12 == 12;
+    let hidden = if facts & 1 != 0 {
+        !info
+    } else {
+        facts & 4 != 0 && !rename
+    };
+    let player = facts & 16 != 0;
+    let expanded = info || player;
+    let enabled = facts & 32 == 0 && !rename && !hidden;
+    let waveform = !player || facts & 64 != 0;
+    let preview = expanded && facts & 128 != 0;
+    i32::from(info)
+        | (i32::from(rename) << 1)
+        | (i32::from(hidden) << 2)
+        | (i32::from(expanded) << 3)
+        | (i32::from(enabled) << 4)
+        | (i32::from(waveform) << 5)
+        | (i32::from(preview) << 6)
+        | ((facts & 256) >> 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_actions_preview_and_waveform_proof_have_separate_lifetimes() {
+        assert_eq!(binding(0), 16 | 32);
+        assert_eq!(binding(3 | 128), 1 | 8 | 16 | 32 | 64);
+        assert_eq!(binding(12 | 128), 2 | 32);
+        assert_eq!(binding(1 | 12), 2 | 4 | 32);
+        assert_eq!(binding(16 | 128 | 256), 8 | 16 | 64 | 128);
+        assert_eq!(binding(16 | 32 | 64), 8 | 32);
+        assert_eq!(binding(128 | 256), 16 | 32 | 128);
+    }
 
     #[test]
     fn retained_library_only_republishes_when_needed() {

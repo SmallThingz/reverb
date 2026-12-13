@@ -91,3 +91,18 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_candidate
         ))
     }).flatten().unwrap_or(-1)
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_publishGrain(
+    env: Env, _this: Object, data: Object, previous: Object, channels: i32, rate: i32, isolated: u8,
+) -> i32 {
+    if data.is_null() || previous.is_null() || ((**env).is_same_object)(env, data, previous) != 0 {
+        return 0;
+    }
+    let bytes = ((**env).get_array_length)(env, data);
+    let held = ((**env).get_array_length)(env, previous);
+    critical(env, data, true, |pcm| {
+        let blend = |tail| pcm::publish_grain(pcm, bytes, tail, held, channels, rate, isolated != 0);
+        if held == 0 { blend(null_mut()) } else { critical(env, previous, true, blend).unwrap_or(0) }
+    }).unwrap_or(0)
+}

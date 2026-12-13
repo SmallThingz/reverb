@@ -25,7 +25,24 @@ internal data class NativeLibraryRowState<Owner : Any>(
     val playingRecording: RecordingEntity? = null,
     val waveformReadAllowed: Boolean = true,
 ) {
-    fun waveformReadAllowedFor(recordingId: String) = waveformReadAllowed || expandedRecordingId != recordingId
+    /** Only visible or prefetched holders need a projection. Never send a recording ID. */
+    fun bindingFor(id: String) = LibraryRowPlan(LibraryRouter.route(0x4c530004,
+        (if (infoRecordingId != null) 1 else 0) or (if (infoRecordingId == id) 2 else 0) or
+        (if (renameRecordingId != null) 4 else 0) or (if (renameRecordingId == id) 8 else 0) or
+        (if (expandedRecordingId == id) 16 else 0) or (if (id in blockedIds) 32 else 0) or
+        (if (waveformReadAllowed) 64 else 0) or (if (screenActive) 128 else 0) or
+        (if (trimRequestRecordingId == id) 256 else 0)))
+}
+
+@JvmInline internal value class LibraryRowPlan(private val bits: Int) {
+    val info get() = bits and 1 != 0
+    val rename get() = bits and 2 != 0
+    val modalHidden get() = bits and 4 != 0
+    val expanded get() = bits and 8 != 0
+    val enabled get() = bits and 16 != 0
+    val waveform get() = bits and 32 != 0
+    val preview get() = bits and 64 != 0
+    val trim get() = bits and 128 != 0
 }
 
 internal data class NativeLibraryListUpdate(

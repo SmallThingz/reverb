@@ -114,6 +114,14 @@ finish channel). Bits 2–3 cancel, ignore or settle. Bit 6 retires on disable.
 Event 6 holds Settings/Library fractions in the high/low words. Flags 0–2
 select Settings, Library or initial pose sampling; a/b give delta and height.
 
+Event 7 owns interrupted Incidents progress. Pass the previous state, the
+sub-event in flags and settled/Back fractions in a/b. Bind (0–3: requested
+open and Back-enabled bits), start (4), commit (5), finish (6), abort (7)
+return state with captured pose in the high word. Bits 0–3 are open, enabled,
+active and committed; 4–6 request reset, revoke or retarget. Read-only 8
+returns the painted fraction in the high word and overlay/header admission
+in bits 0 and 1. Never feed a read-only result back as state.
+
 `activity(facts)` uses bits 0–9: onboarding, loaded page, denied, restart
 invitation, mounted main, mounted pager, shown pager, attached, unchanged
 environment and mounted feedback. Low bits 0–1 return Main, loading,
@@ -229,3 +237,8 @@ This can only restore a row, never initiate playback.
 changed environment, changed insets, unpublished input, transient presentation
 and pending reveal bits. Zero retains the tree untouched; result bits 0–4
 cancel a reveal, reset scroll on open, reconcile, retheme and remeasure.
+
+`library_binding(facts)` takes Info shown/here, rename shown/here, open
+player, blocked, fresh waveform proof, active and trim requested. Output bits
+0–7: Info, rename, hidden by modal, expanded, enabled, waveform permitted,
+preview on attachment, trim requested. This is UI state, not a playback API.

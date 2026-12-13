@@ -23,9 +23,38 @@ internal object ShuttlePcmNative {
         check(edges(pcm, previous, channels, edgeFrames, mode)) { "Invalid shuttle PCM edges" }
     }
 
+    /** Both arrays transfer to the worker. Only the prefix preceding the returned
+     * tail may be written. A changed overlap size requires one new tail. */
+    fun prepareGrain(
+        pcm: ByteArray, previous: ByteArray, channels: Int, sampleRate: Int, isolated: Boolean,
+    ): ByteArray {
+        val body = publishGrain(pcm, previous, channels, sampleRate, isolated)
+        check(body in 1..pcm.size) { "Invalid shuttle grain" }
+        return if (previous.size == pcm.size - body) previous else pcm.copyOfRange(body, pcm.size)
+    }
+
+    private external fun publishGrain(
+        pcm: ByteArray, previous: ByteArray, channels: Int, sampleRate: Int, isolated: Boolean,
+    ): Int
+
     private external fun edges(
         pcm: ByteArray, previous: ByteArray?, channels: Int, edge: Int, mode: Int,
     ): Boolean
+
+    const val WAIT = 1
+    const val FRESH = 2
+    const val RESET = 4
+    const val FINISH = 8
+    const val SHORT_WAIT = 16
+    const val BOUNDARY = 32
+    const val ISOLATE = 64
+
+    // Positions are full-precision seconds; NaN represents an absent anchor.
+    external fun grainStep(
+        target: Double, lower: Double, upper: Double, rate: Float, pitch: Float, continuous: Boolean,
+        age: Long, sinceWrite: Long, primed: Boolean, previous: Double, handoff: Double, settled: Double,
+        interval: LongArray,
+    ): Int
 
     external fun unityStep(
         sampleRate: Int, reverse: Boolean, anchored: Boolean, previous: Long,
@@ -96,11 +125,14 @@ internal object ShuttlePcmNative {
             outputFrames, overlap, sourceStep, admissionCheckpoint, tail)
     }
 
+    fun packet(input: ByteArray, returned: ByteArray?, size: Int): ByteArray =
+        if (returned !== input && returned?.size == size) returned else ByteArray(size)
+
     fun render(
         input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int, reverse: Boolean,
-        outputFrames: Int, sourceStep: Double,
+        outputFrames: Int, sourceStep: Double, returned: ByteArray? = null,
     ): ByteArray {
-        val output = ByteArray(outputFrames * channelCount * 2)
+        val output = packet(input, returned, outputFrames * channelCount * 2)
         runFilter(input, firstSourceFrame, sourceFrames, channelCount, outputFrames, outputFrames, sourceStep) { handle ->
             filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
                 outputFrames, outputFrames, sourceStep, admissionCheckpoint, output)

@@ -184,6 +184,65 @@ fn reveal(poses: i64, routes: i32, delta: f32, height: f32) -> i64 {
     )
 }
 
+/// Incidents captures a partially open panel rather than treating every
+/// gesture as a dismissal from 100%. State high word is that captured pose;
+/// low nibble is open, Back permitted, gesture active, dismissal committed.
+fn incident(state: i64, event: i32, settled: f32, progress: f32) -> i64 {
+    const OPEN: i64 = 1;
+    const ALLOW: i64 = 2;
+    const ACTIVE: i64 = 4;
+    const COMMITTED: i64 = 8;
+    const RESET: i64 = 16;
+    const REVOKE: i64 = 32;
+    const RETARGET: i64 = 64;
+
+    let mut bits = state & 15;
+    let origin = f32::from_bits((state >> 32) as u32);
+    match event {
+        0..=3 => {
+            let requested = if event == 3 {
+                OPEN | ALLOW
+            } else {
+                event as i64 & OPEN
+            };
+            let changed = requested ^ bits;
+            bits = (bits & (ACTIVE | COMMITTED)) | requested;
+            if changed & OPEN != 0 {
+                bits |= RETARGET;
+            }
+            if changed & ALLOW != 0 {
+                if requested & ALLOW != 0 {
+                    bits &= !COMMITTED;
+                    if bits & ACTIVE == 0 {
+                        bits |= RESET;
+                    }
+                } else if bits & COMMITTED == 0 {
+                    // Continue closing or reopening from the interrupted pose.
+                    bits = (bits & !ACTIVE) | REVOKE | RESET | RETARGET;
+                }
+            }
+        }
+        4 => return pack(settled.clamp(0.0, 1.0), (bits | ACTIVE) & !COMMITTED),
+        5 => bits |= COMMITTED,
+        6 => bits &= !ACTIVE,
+        7 => bits &= !(ACTIVE | COMMITTED),
+        8 => {
+            let pose = if bits & ACTIVE != 0 {
+                origin * (1.0 - progress.clamp(0.0, 1.0))
+            } else if bits & (COMMITTED | OPEN) == COMMITTED {
+                0.0
+            } else {
+                settled.clamp(0.0, 1.0)
+            };
+            let visible = bits & OPEN != 0 || settled > 0.0;
+            let input = bits == (OPEN | ALLOW) && settled == 1.0;
+            return pack(pose, i64::from(visible) | (i64::from(input) << 1));
+        }
+        _ => {}
+    }
+    pack(origin, bits)
+}
+
 pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
     match event {
         0 => down(a, b),
@@ -193,6 +252,7 @@ pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
         4 => panel(state, flags, a, b),
         5 => back(flags),
         6 => reveal(state, flags, a, b),
+        7 => incident(state, flags, a, b),
         _ => 0,
     }
 }
@@ -200,6 +260,24 @@ pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incidents_keep_the_actual_return_pose_and_gate_actions_until_settled() {
+        let open = incident(0, 3, 0.0, 0.0);
+        assert_eq!(open, 3 | 16 | 64);
+        assert_eq!(incident(open, 8, 1.0, 0.0), pack(1.0, 3));
+        let start = incident(open, 4, 0.5, 0.0);
+        assert_eq!(incident(start, 8, 0.5, 0.5), pack(0.25, 1));
+        let disabled = incident(start, 1, 0.0, 0.0);
+        assert_eq!(disabled & 255, 1 | 16 | 32 | 64);
+        let committed = incident(start, 5, 0.0, 0.0);
+        let close = incident(committed, 0, 0.0, 0.0);
+        assert_eq!(close & 255, 4 | 8 | 64);
+        assert_eq!(incident(close, 8, 0.0, 1.0), 0);
+        let finished = incident(close, 6, 0.0, 0.0);
+        assert_eq!(incident(finished, 8, 0.5, 0.0), pack(0.0, 1));
+        assert_eq!(incident(finished, 3, 0.0, 0.0) & 255, open);
+    }
 
     #[test]
     fn drag_bursts_share_one_frame_until_cancelled_or_replaced() {

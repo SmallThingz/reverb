@@ -2100,104 +2100,74 @@ internal fun visibleCatalogRecordings(
         recording.missingSinceMillis == null
 }
 
-// Preserve existing opaque identity equality, but admit legacy birth normalization only
-// when both unequal identities have the complete numeric stat shape.
+internal object CatalogWire {
+    init { System.loadLibrary("reverb_file_move") }
+    const val SAME_ASSET = 1
+    const val SAME_ACTION = 2
+    const val KEEP_METADATA = 4
+    const val KEEP_SEEN = 8
+    external fun reconcile(file: Boolean, before: Boolean, after: Boolean,
+        proof: Boolean, sameMetadata: Boolean, missing: Boolean): Int
+    const val CATALOG = 0
+    const val PATH = 1
+    const val RENAME = 2
+    const val DESCRIPTOR = 3
+    external fun compare(mode: Int, previous: String, current: String): Int
+}
+
+// Opaque equality remains valid. For non-ASCII decimal fields the running
+// Android version must also recognize every number in the native stat layout.
 internal fun recordingFileCatalogIdentityMatches(previous: String, current: String): Boolean =
-    previous.isNotBlank() && current.isNotBlank() &&
-        (previous == current ||
-            (deletionClaimIdentityHasPinnedDescriptorAuthority(previous) &&
-                deletionClaimIdentityHasPinnedDescriptorAuthority(current) &&
-                fileIdentityMatches(previous, current)))
-
-internal fun sameRecordingActionTarget(
-    previous: RecordingEntity,
-    current: RecordingEntity,
-): Boolean {
-    if (previous.id != current.id || previous.storageType != current.storageType) return false
-    val previousIdentity = previous.fileIdentity
-    val currentIdentity = current.fileIdentity
-    if (previousIdentity.isNotBlank() || currentIdentity.isNotBlank()) {
-        if (previousIdentity.isBlank() || currentIdentity.isBlank()) return false
-        return when (previous.storageType) {
-            RecordingStorageType.FILE -> recordingFileCatalogIdentityMatches(previousIdentity, currentIdentity)
-            RecordingStorageType.DOCUMENT,
-            RecordingStorageType.MEDIASTORE,
-            -> providerRecordingIdentityMatches(previousIdentity, currentIdentity)
-        }
+    if (previous == current) previous.isNotBlank()
+    else when (CatalogWire.compare(CatalogWire.CATALOG, previous, current)) {
+        1 -> true
+        -1 -> deletionClaimIdentityHasPinnedDescriptorAuthority(previous) &&
+            deletionClaimIdentityHasPinnedDescriptorAuthority(current)
+        else -> false
     }
-    // Legacy/provider rows without a stable identity may still be displayed, but never carry a
-    // selection across a material metadata change that could indicate ID reuse.
-    return previous.sizeBytes == current.sizeBytes &&
-        previous.durationMillis == current.durationMillis &&
-        previous.startedAtMillis == current.startedAtMillis
+
+private fun catalogRelationship(previous: RecordingEntity, current: RecordingEntity): Int {
+    if (previous.id != current.id || previous.storageType != current.storageType) return 0
+    val file = current.storageType == RecordingStorageType.FILE
+    val before = previous.fileIdentity.isNotBlank()
+    val after = current.fileIdentity.isNotBlank()
+    val proof = before && after && if (file) recordingFileCatalogIdentityMatches(previous.fileIdentity, current.fileIdentity)
+        else providerRecordingIdentityMatches(previous.fileIdentity, current.fileIdentity)
+    return CatalogWire.reconcile(file, before, after, proof,
+        previous.sizeBytes == current.sizeBytes && previous.durationMillis == current.durationMillis &&
+            previous.startedAtMillis == current.startedAtMillis, previous.missingSinceMillis != null)
 }
 
-internal fun observedRecordingIsSameAsset(
-    existing: RecordingEntity,
-    observed: RecordingEntity,
-): Boolean {
-    if (existing.id != observed.id || existing.storageType != observed.storageType) return false
-    val existingIdentity = existing.fileIdentity
-    val observedIdentity = observed.fileIdentity
-    return when (observed.storageType) {
-        RecordingStorageType.FILE -> {
-            // FILE reads/destructive actions independently pin and verify the inode. A blank
-            // observation can therefore preserve a known identity across a transient stat failure.
-            existingIdentity.isBlank() || observedIdentity.isBlank() ||
-                recordingFileCatalogIdentityMatches(existingIdentity, observedIdentity)
-        }
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> when {
-            existingIdentity.isBlank() -> true // One-time identity bootstrap / legacy row.
-            observedIdentity.isBlank() -> false // Existing provider identity can no longer be proven.
-            else -> providerRecordingIdentityMatches(existingIdentity, observedIdentity)
-        }
-    }
-}
+internal fun sameRecordingActionTarget(previous: RecordingEntity, current: RecordingEntity): Boolean =
+    catalogRelationship(previous, current) and CatalogWire.SAME_ACTION != 0
+
+internal fun observedRecordingIsSameAsset(existing: RecordingEntity, observed: RecordingEntity): Boolean =
+    catalogRelationship(existing, observed) and CatalogWire.SAME_ASSET != 0
 
 internal fun mergeObservedRecording(
     existing: RecordingEntity?,
     observed: RecordingEntity,
     nowMillis: Long,
 ): RecordingEntity {
-    val sameAsset = existing?.let { observedRecordingIsSameAsset(it, observed) } ?: false
-    val observedStorageType = observed.storageType
-    val providerIdentityUnproven = existing != null &&
-        existing.id == observed.id && existing.storageType == observed.storageType &&
-        (observedStorageType == RecordingStorageType.DOCUMENT ||
-            observedStorageType == RecordingStorageType.MEDIASTORE) &&
-        existing.fileIdentity.isNotBlank() && observed.fileIdentity.isBlank()
-    val metadataFallback = existing?.takeIf { sameAsset || providerIdentityUnproven }
-    val waveformFallback = existing?.takeIf { current -> sameRecordingActionTarget(current, observed) }
+    val relationship = existing?.let { catalogRelationship(it, observed) } ?: 0
+    val fallback = existing?.takeIf { relationship and CatalogWire.KEEP_METADATA != 0 }
+    val waveform = existing?.takeIf { relationship and CatalogWire.SAME_ACTION != 0 &&
+        it.waveformRevision.isNotEmpty() && it.waveformData.isNotEmpty() }
     val merged = observed.copy(
-        mimeType = observed.mimeType.takeIf { it.isNotBlank() } ?: metadataFallback?.mimeType.orEmpty(),
-        durationMillis = observed.durationMillis.takeIf { it > 0L } ?: metadataFallback?.durationMillis ?: 0L,
-        sizeBytes = observed.sizeBytes.takeIf { it > 0L } ?: metadataFallback?.sizeBytes ?: 0L,
-        codecSummary = observed.codecSummary.takeIf { it.isNotBlank() } ?: metadataFallback?.codecSummary.orEmpty(),
-        fileIdentity = when {
-            observed.fileIdentity.isNotBlank() -> observed.fileIdentity
-            sameAsset || providerIdentityUnproven -> metadataFallback?.fileIdentity.orEmpty()
-            else -> ""
-        },
-        createdAtMillis = metadataFallback?.createdAtMillis ?: observed.createdAtMillis,
-        lastSeenAtMillis = if (existing == null || existing.missingSinceMillis != null ||
-            (!sameAsset && !providerIdentityUnproven)
-        ) {
-            nowMillis
-        } else {
-            existing.lastSeenAtMillis
-        },
+        mimeType = observed.mimeType.ifBlank { fallback?.mimeType.orEmpty() },
+        durationMillis = observed.durationMillis.takeIf { it > 0L } ?: fallback?.durationMillis ?: 0L,
+        sizeBytes = observed.sizeBytes.takeIf { it > 0L } ?: fallback?.sizeBytes ?: 0L,
+        codecSummary = observed.codecSummary.ifBlank { fallback?.codecSummary.orEmpty() },
+        fileIdentity = observed.fileIdentity.ifBlank { fallback?.fileIdentity.orEmpty() },
+        createdAtMillis = fallback?.createdAtMillis ?: observed.createdAtMillis,
+        lastSeenAtMillis = if (relationship and CatalogWire.KEEP_SEEN != 0) checkNotNull(existing).lastSeenAtMillis else nowMillis,
         missingSinceMillis = null,
+        waveformData = waveform?.waveformData.orEmpty(),
+        waveformRevision = waveform?.waveformRevision.orEmpty(),
     )
-    val revision = recordingWaveformRevision(merged)
-    val preserveWaveform = revision.isNotBlank() &&
-        waveformFallback?.waveformRevision == revision &&
-        isValidRecordingWaveformData(waveformFallback.waveformData)
-    return merged.copy(
-        waveformData = if (preserveWaveform) waveformFallback.waveformData else "",
-        waveformRevision = if (preserveWaveform) revision else "",
-    )
+    // Metadata-only scans need neither a revision String nor a second entity.
+    return if (waveform == null || isValidRecordingWaveformCache(merged, waveform.waveformData, waveform.waveformRevision)) merged
+        else merged.copy(waveformData = "", waveformRevision = "")
 }
 
 internal fun markRecordingPresent(

@@ -93,6 +93,7 @@ unsafe fn shuttle_tile(
 }
 
 mod shuttle_jni;
+mod grain;
 mod silence;
 mod library;
 
@@ -107,6 +108,8 @@ mod phase;
 mod playback;
 mod consent;
 mod deletion_wire;
+mod journal_wire;
+mod catalog;
 mod retention_scheduler;
 mod capture_policy;
 mod capture_ring_jni;

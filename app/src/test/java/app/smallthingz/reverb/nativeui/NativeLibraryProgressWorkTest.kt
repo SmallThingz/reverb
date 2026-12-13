@@ -399,7 +399,8 @@ class NativeLibraryProgressWorkTest {
             assertTrue("Unrelated cached row must not fully bind for playback", f.work.binds.isEmpty())
             adapter.onViewAttachedToWindow(holders[0])
             assertEquals(1, f.work.binds.size)
-            assertTrue((Fixture.get(checkNotNull(Fixture.get(holders[0], "binding")), "row") as LibraryRecordingRow).isPlaying)
+            fun playing(index: Int) = (Fixture.get(holders[index].itemView, "row") as LibraryRecordingRow).isPlaying
+            assertTrue(playing(0))
             f.work.binds.clear()
             f.view.submit(f.presentation.list.copy(playingRecording = targets[1]))
             adapter.onViewAttachedToWindow(holders[2])
@@ -407,8 +408,13 @@ class NativeLibraryProgressWorkTest {
             adapter.onViewAttachedToWindow(holders[0])
             adapter.onViewAttachedToWindow(holders[1])
             assertEquals(2, f.work.binds.size)
-            assertFalse((Fixture.get(checkNotNull(Fixture.get(holders[0], "binding")), "row") as LibraryRecordingRow).isPlaying)
-            assertTrue((Fixture.get(checkNotNull(Fixture.get(holders[1], "binding")), "row") as LibraryRecordingRow).isPlaying)
+            assertFalse(playing(0))
+            assertTrue(playing(1))
+            holders.forEach { holder ->
+                assertTrue("A visible holder reuses the catalog entry", f.entries().any {
+                    it === Fixture.get(holder, "binding")
+                })
+            }
             assertEquals(diffs, f.work.diffs)
             assertEquals(created, f.work.created)
         } finally { holders.forEach(adapter::onViewRecycled) }

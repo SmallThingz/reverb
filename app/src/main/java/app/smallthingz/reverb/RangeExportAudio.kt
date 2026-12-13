@@ -59,7 +59,6 @@ private const val SHUTTLE_GRAIN_EDGE_SECONDS = 0.002
 private const val SHUTTLE_SOURCE_HOP_SECONDS = SHUTTLE_GRAIN_OUTPUT_SECONDS - SHUTTLE_CROSSFADE_SECONDS
 private const val SHUTTLE_MAX_TARGET_ERROR_SECONDS = SHUTTLE_SOURCE_HOP_SECONDS * 4.0
 private const val SHUTTLE_UNITY_RATE_TOLERANCE = 0.0001f
-private const val SHUTTLE_CROSSFADE_NANOS = 8_000_000L
 private const val SHUTTLE_SOURCE_HOP_NANOS = 16_000_000L
 private const val SHUTTLE_UNITY_PROJECTION_NANOS = 24_000_000L
 private const val SHUTTLE_UNITY_WINDOW_SECONDS = 0.040
@@ -96,46 +95,6 @@ private const val RANGE_WAVEFORM_COARSE_FRAMES_PER_PROBE = 20
 private const val RANGE_WAVEFORM_DETAIL_PROBES = 3
 private const val RANGE_WAVEFORM_DETAIL_FRAMES_PER_PROBE = 16
 
-internal fun shuttleSourceRequiresReanchor(
-    previousAnchorSeconds: Double?,
-    targetAnchorSeconds: Double,
-    signedRate: Float,
-): Boolean {
-    val previous = previousAnchorSeconds?.takeIf { it.isFinite() } ?: return false
-    if (!targetAnchorSeconds.isFinite() || !signedRate.isFinite() || signedRate == 0f) {
-        return false
-    }
-    val direction = if (signedRate >= 0f) 1.0 else -1.0
-    return (targetAnchorSeconds - previous) * direction > SHUTTLE_MAX_TARGET_ERROR_SECONDS
-}
-
-internal fun nextShuttleSourceAnchorSeconds(
-    previousAnchorSeconds: Double?,
-    targetAnchorSeconds: Double,
-    signedRate: Float,
-): Double? {
-    if (!targetAnchorSeconds.isFinite() || !signedRate.isFinite()) return null
-    val magnitude = abs(signedRate)
-    if (magnitude == 0f) return null
-    val previous = previousAnchorSeconds?.takeIf { it.isFinite() } ?: return targetAnchorSeconds
-    val direction = if (signedRate >= 0f) 1.0 else -1.0
-    val distanceTowardTarget = (targetAnchorSeconds - previous) * direction
-    // Below one output hop, replaying another grain would loop mostly the same waveform.
-    // Wait for meaningful source movement instead of replaying the previous waveform.
-    if (distanceTowardTarget + 1e-9 < SHUTTLE_SOURCE_HOP_SECONDS) return null
-    // A smooth head must not become an audible history lesson on long timelines. If the
-    // gesture target gets more than four output hops away, re-anchor at the current target;
-    // the caller fades out/in across that discontinuity instead of letting latency grow unbounded.
-    if (shuttleSourceRequiresReanchor(previous, targetAnchorSeconds, signedRate)) return targetAnchorSeconds
-    // Otherwise converge in bounded source hops. The command rate is actual source-time per
-    // wall-clock second, so it can be much larger than the audible pitch ceiling. Slow motion
-    // waits for one meaningful hop and then jumps to the live target instead of replaying an
-    // almost-identical grain.
-    val maxAdvance = SHUTTLE_SOURCE_HOP_SECONDS * maxOf(1f, magnitude).toDouble()
-    val advance = minOf(distanceTowardTarget, maxAdvance)
-    return previous + direction * advance
-}
-
 /** Work in absolute output frames so adjacent blocks do not independently round a source hop. */
 internal data class ShuttleUnityBlock(
     val firstFrame: Long,
@@ -152,9 +111,12 @@ internal fun shuttleUsesUnityStream(sourceSecondsPerWallSecond: Float): Boolean 
     abs(abs(sourceSecondsPerWallSecond) - 1f) <= SHUTTLE_UNITY_RATE_TOLERANCE
 
 /** The two source hops can join while their difference still fits within the audible overlap. */
-internal fun shuttleUsesContinuousGrains(rate: Float): Boolean {
+internal fun shuttleUsesContinuousGrains(rate: Float): Boolean =
+    shuttleUsesContinuousGrains(rate, shuttleAudibleSpeed(rate))
+
+private fun shuttleUsesContinuousGrains(rate: Float, speed: Float): Boolean {
     if (!rate.isFinite()) return false
-    val pitch = shuttleAudibleSpeed(rate).toDouble()
+    val pitch = speed.toDouble()
     val hopDifference = abs(abs(rate).toDouble() - pitch) * SHUTTLE_SOURCE_HOP_SECONDS
     return hopDifference <= pitch * SHUTTLE_CROSSFADE_SECONDS
 }
@@ -177,29 +139,6 @@ internal class ShuttleUnityMode {
         unitySinceNanos = null
         return true
     }
-}
-
-private fun shuttleSourceOverlapSeconds(rate: Float): Double =
-    SHUTTLE_CROSSFADE_SECONDS * shuttleAudibleSpeed(rate)
-
-/** At slow rates, sample the gesture only once one source overlap of new material is available. */
-internal fun nextContinuousShuttleGrainAnchorSeconds(previous: Double?, target: Double, rate: Float): Double? {
-    if (previous == null) return target
-    val magnitude = abs(rate.toDouble())
-    val direction = if (rate < 0f) -1.0 else 1.0
-    val sourceHop = maxOf(SHUTTLE_SOURCE_HOP_SECONDS * magnitude, shuttleSourceOverlapSeconds(rate))
-    val directedAdvance = (target - previous) * direction
-    val requiredAdvance = sourceHop - SHUTTLE_CROSSFADE_SECONDS * magnitude
-    return if (directedAdvance + 1e-9 >= requiredAdvance) previous + direction * sourceHop else null
-}
-
-internal fun sparseShuttleWaitExceedsOverlap(previous: Double?, target: Double, rate: Float): Boolean {
-    if (previous == null) return false
-    val direction = if (rate < 0f) -1.0 else 1.0
-    val progress = ((target - previous) * direction).coerceAtLeast(0.0)
-    // The scheduler may render one overlap ahead. Settle only if even with that
-    // lead, the next meaningfully different source still needs another overlap.
-    return shuttleSourceOverlapSeconds(rate) - progress > 2.0 * SHUTTLE_CROSSFADE_SECONDS * abs(rate.toDouble())
 }
 
 /** Only project the last observed gesture briefly. A stalled UI cannot drive open-loop audio. */
@@ -607,6 +546,20 @@ internal fun sliceShuttlePcm16(
     input.copyOfRange(first * stride, end * stride)
 }
 
+/** Private to one transport. No packet is available during a render, a partial
+ * write or a handoff. The tail has separate ownership and is never recycled here. */
+internal class ShuttleGrainSlot {
+    private var ready: ByteArray? = null
+    fun take(): ByteArray? = ready.also { ready = null }
+    fun clear() { ready = null }
+
+    inline fun publish(pcm: ByteArray, count: Int, recycle: Boolean, write: (ByteArray, Int) -> Unit) {
+        ready = null
+        write(pcm, count)
+        if (recycle) ready = pcm
+    }
+}
+
 /** Render directly from the immutable, phase-aligned source window. */
 internal fun renderShuttlePcm16(
     input: ByteArray,
@@ -621,14 +574,16 @@ internal fun renderShuttlePcm16(
     selectedEndSeconds: Double = rangeEndSeconds,
     onSourceSlice: ((Int, Int) -> Unit)? = null,
     maximumContinuousShiftFrames: Int? = null,
+    returned: ByteArray? = null,
 ): ByteArray = selectShuttlePcm16(
     input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds, sampleRate, channelCount,
     previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice, maximumContinuousShiftFrames,
 ) { first, end, stride ->
     // Rust copies only the admitted region into worker-owned FIR scratch.
     // Forward passthrough must still detach its output from the source cache.
-    filteredShuttlePcm16(input, first, end - first, signedRate, channelCount)
-        ?: input.copyOfRange(first * stride, end * stride)
+    val owned = returned?.takeUnless { it === previousTail }
+    filteredShuttlePcm16(input, first, end - first, signedRate, channelCount, owned)
+        ?: input.copyInto(ShuttlePcmNative.packet(input, owned, (end - first) * stride), 0, first * stride, end * stride)
 }
 
 private fun copyShuttleEdges(input: ByteArray, channels: Int, edge: Int, mode: Int): ByteArray {
@@ -651,6 +606,7 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
 
 private fun filteredShuttlePcm16(
     input: ByteArray, firstFrame: Int, inputFrames: Int, signedRate: Float, channelCount: Int,
+    returned: ByteArray? = null,
 ): ByteArray? {
     if (inputFrames <= 0 || !signedRate.isFinite()) return ByteArray(0)
     val speed = shuttleAudibleSpeed(signedRate)
@@ -661,7 +617,7 @@ private fun filteredShuttlePcm16(
         .coerceIn(1, inputFrames)
     val sourceStep = if (outputFrames == 1) speed.toDouble() else
         (inputFrames - 1).toDouble() / (outputFrames - 1)
-    return ShuttlePcmNative.render(input, firstFrame, inputFrames, channelCount, reverse, outputFrames, sourceStep)
+    return ShuttlePcmNative.render(input, firstFrame, inputFrames, channelCount, reverse, outputFrames, sourceStep, returned)
 }
 
 /** The input is signed source seconds per wall second. The direction never affects pitch. */
@@ -733,54 +689,6 @@ private inline fun <T> createShuttleTrackWithFallback(
 
 internal fun shuttleSourceGrainSeconds(signedRate: Float): Double =
     SHUTTLE_GRAIN_OUTPUT_SECONDS * shuttleAudibleSpeed(signedRate).toDouble()
-
-internal data class ShuttleCrossfadeResult(
-    val output: ByteArray,
-    val tail: ByteArray,
-)
-
-internal fun shuttleOverlapFrames(grainFrames: Int, canonicalOverlapFrames: Int): Int =
-    minOf(canonicalOverlapFrames.coerceAtLeast(0), grainFrames.coerceAtLeast(0) / 3)
-
-internal fun shuttleWaitFinishesPendingTail(signedRate: Float): Boolean =
-    abs(signedRate) < SHUTTLE_MIN_AUDIBLE_SPEED
-
-internal fun shuttleAnchorAfterGrain(
-    anchorSeconds: Double,
-    startSeconds: Double,
-    endSeconds: Double,
-    durationSeconds: Double,
-    signedRate: Float,
-): Double = when {
-    signedRate >= 0f && endSeconds >= durationSeconds -> durationSeconds
-    signedRate < 0f && startSeconds <= 0.0 -> 0.0
-    else -> anchorSeconds
-}
-
-internal fun crossfadeShuttlePcm16(
-    previousTail: ByteArray?,
-    current: ByteArray,
-    overlapFrames: Int,
-    channelCount: Int = 1,
-    entranceFrames: Int = overlapFrames,
-): ShuttleCrossfadeResult {
-    val frameBytes = pcm16FrameBytes(channelCount)
-    val currentFrames = current.size / frameBytes
-    if (currentFrames <= 0) return ShuttleCrossfadeResult(ByteArray(0), previousTail ?: ByteArray(0))
-    val requestedOverlap = overlapFrames.coerceAtLeast(0)
-    val tailFrames = minOf(requestedOverlap, currentFrames)
-    val bodyFrames = currentFrames - tailFrames
-    val previousFrames = (previousTail?.size ?: 0) / frameBytes
-    val output = current.copyOf(bodyFrames * frameBytes)
-    val edge = if (previousFrames == 0) entranceFrames else requestedOverlap
-    if (edge > 0) ShuttlePcmNative.process(output, channelCount, edge, ShuttlePcmNative.BLEND, previousTail)
-    val tail = if (tailFrames > 0) {
-        current.copyOfRange(bodyFrames * frameBytes, currentFrames * frameBytes)
-    } else {
-        ByteArray(0)
-    }
-    return ShuttleCrossfadeResult(output, tail)
-}
 
 internal data class ProgressiveWaveformSnapshot(
     val values: FloatArray,
@@ -1613,10 +1521,9 @@ internal class TimelineAudioPreviewController(
                     if (shuttleCommand.get()?.transportEpoch != transportEpoch) throw ShuttleTransportChanged
                 }
                 var transportPrimed = false
-            val overlapFrames = (SHUTTLE_CROSSFADE_SECONDS * shuttleSampleRate.toDouble())
-                .roundToInt()
-                .coerceAtLeast(1)
             val grainEdgeFrames = (SHUTTLE_GRAIN_EDGE_SECONDS * shuttleSampleRate).roundToInt()
+            val grainInterval = LongArray(4)
+            val grainSlot = ShuttleGrainSlot()
             var previousTail = ByteArray(0)
             var previousAnchorSeconds: Double? = null
             var grainTailAnchorSeconds: Double? = null
@@ -1648,15 +1555,15 @@ internal class TimelineAudioPreviewController(
                 }
             }
 
-            fun write(bytes: ByteArray) {
-                if (bytes.isEmpty()) return
+            fun write(bytes: ByteArray, count: Int = bytes.size) {
+                if (count == 0) return
                 var offset = 0
-                while (offset < bytes.size) {
+                while (offset < count) {
                     checkTransportCurrent()
                     val written = timeShuttleStage(if (startedCallbackSent) 0L else token, { PreviewShuttleStage.FIRST_WRITE }) {
                         quietOwner(shuttleTrack).write(transportEpoch) {
                             checkTransportCurrent()
-                            shuttleTrack.write(bytes, offset, bytes.size - offset,
+                            shuttleTrack.write(bytes, offset, count - offset,
                                 if (transportPrimed) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
                         }
                     } ?: run { checkTransportCurrent(); throw PreviewCancelled() }
@@ -1701,6 +1608,7 @@ internal class TimelineAudioPreviewController(
             }
 
             fun finishPendingTail() {
+                grainSlot.clear()
                 grainTailAnchorSeconds = null
                 grainTailEndSeconds = null
                 if (previousTail.isEmpty()) return
@@ -1784,6 +1692,7 @@ internal class TimelineAudioPreviewController(
                                 renderedGrainSourceFrames = end - first
                             },
                             maximumContinuousShiftFrames = continuousShift,
+                            returned = grainSlot.take(),
                         )
                     }
                 }
@@ -1807,7 +1716,8 @@ internal class TimelineAudioPreviewController(
                 if (command.transportEpoch != transportEpoch) throw ShuttleTransportChanged
                 val rate = command.rate
                 val magnitude = abs(rate)
-                val continuousGrains = shuttleUsesContinuousGrains(rate)
+                val pitch = shuttleAudibleSpeed(rate)
+                val continuousGrains = shuttleUsesContinuousGrains(rate, pitch)
                 val useUnityStream = unityMode.usesUnityStream(rate, command.observedNanos, continuousGrains)
                 // The gesture already has a dead zone. Any reported nonzero rate can
                 // audition once, then sparse playback waits for actual source movement.
@@ -1847,6 +1757,7 @@ internal class TimelineAudioPreviewController(
                 if (useUnityStream) {
                     val now = shuttleNowNanos()
                     val cursor = unityCursor ?: ShuttleUnityCursor(shuttleSampleRate, direction < 0).also {
+                        grainSlot.clear()
                         val pendingOrigin = grainTailAnchorSeconds
                         if (pendingOrigin != null && previousTail.isNotEmpty()) {
                             it.continueAt(pendingOrigin)
@@ -1924,7 +1835,7 @@ internal class TimelineAudioPreviewController(
                             }
                         }
                     }
-                    renderer.writePacket(unityTail, packet, shuttleNowNanos(), ::write)
+                    renderer.writePacket(unityTail, packet, shuttleNowNanos()) { write(it) }
                     val physicalEnd = if (direction > 0) upper >= source.durationSeconds else lower <= 0.0
                     if (block.reachesBoundary && physicalEnd) write(unityTail.finish())
                     continue
@@ -1947,64 +1858,34 @@ internal class TimelineAudioPreviewController(
                     unityPcm = null
                     budget.discardUnityPressure()
                 }
-                val sparseGrains = magnitude < 1f && !continuousGrains
-                val cadencedGrains = continuousGrains || sparseGrains
                 val now = shuttleNowNanos()
-                val fresh = now - command.observedNanos in 0L until SHUTTLE_UNITY_PROJECTION_NANOS
-                val projected = if (cadencedGrains && fresh) {
-                    shuttleUnityTargetSeconds(target, rate, command.observedNanos, now).coerceIn(lower, upper)
-                } else target
-                if (fresh && handoffAnchor == null && shuttleSourceRequiresReanchor(previousAnchorSeconds, projected, rate)) {
-                    // A distant target is unrelated waveform phase. Fade the old tail before
-                    // re-anchoring instead of crossfading two far-apart regions into chorus.
+                val plan = ShuttlePcmNative.grainStep(target, lower, upper, rate, pitch, continuousGrains,
+                    now - command.observedNanos, lastGrainWriteNanos?.let { now - it } ?: -1L,
+                    transportPrimed, previousAnchorSeconds ?: Double.NaN, handoffAnchor ?: Double.NaN,
+                    settledGrainEdge ?: Double.NaN, grainInterval)
+                if (plan and ShuttlePcmNative.RESET != 0) {
                     finishPendingTail()
                     previousAnchorSeconds = null
                     settledGrainEdge = null
                 }
-
-                val transitionAnchor = handoffAnchor
-                val settledEdge = settledGrainEdge
-                val atSettledBoundary = settledEdge != null &&
-                    (if (direction > 0) settledEdge >= upper else settledEdge <= lower)
-                val anchor = when {
-                    // Opening a decoder or track can outlast the projection window. The
-                    // active gesture can still prime once at its last observed position.
-                    atSettledBoundary || (!fresh && transportPrimed) -> null
-                    transitionAnchor != null -> transitionAnchor.coerceIn(lower, upper)
-                    settledEdge != null -> {
-                        val lead = if (cadencedGrains) SHUTTLE_CROSSFADE_SECONDS * magnitude else 0.0
-                        settledEdge.takeIf { (it - projected) * direction <= lead }
-                    }
-                    cadencedGrains -> nextContinuousShuttleGrainAnchorSeconds(previousAnchorSeconds, projected, rate)
-                        ?.coerceIn(lower, upper)
-                    else -> nextShuttleSourceAnchorSeconds(previousAnchorSeconds, target, rate)
-                }
-                if (anchor == null) {
-                    val sparseWait = sparseGrains &&
-                        lastGrainWriteNanos?.let { now - it >= SHUTTLE_CROSSFADE_NANOS } == true &&
-                        sparseShuttleWaitExceedsOverlap(previousAnchorSeconds, projected, rate)
-                    if ((!fresh || sparseWait) && previousTail.isNotEmpty()) {
+                if (plan and ShuttlePcmNative.WAIT != 0) {
+                    if (plan and ShuttlePcmNative.FINISH != 0 && previousTail.isNotEmpty()) {
                         settledGrainEdge = grainTailEndSeconds?.coerceIn(lower, upper)
                         finishPendingTail()
-                        // An already submitted overlap never provides input for the next grain.
                     }
+                    val fresh = plan and ShuttlePcmNative.FRESH != 0
                     if (onShuttleTargetWait != null && (lastReportedWait !== command || lastWaitWasFresh != fresh)) {
                         lastReportedWait = command
                         lastWaitWasFresh = fresh
                         onShuttleTargetWait.invoke(rate)
                     }
-                    Thread.sleep(if (cadencedGrains && fresh) 2L else 8L)
+                    Thread.sleep(if (plan and ShuttlePcmNative.SHORT_WAIT != 0) 2L else 8L)
                     continue
                 }
-
-                val sourceDuration = shuttleSourceGrainSeconds(rate)
-                val preserveAnchor = handoffAnchor != null || settledEdge != null ||
-                    cadencedGrains && previousAnchorSeconds != null
-                val start = if (rate >= 0f) {
-                    if (preserveAnchor) anchor else minOf(anchor, upper - sourceDuration).coerceAtLeast(lower)
-                } else (anchor - sourceDuration).coerceAtLeast(lower)
-                val end = if (rate >= 0f) (start + sourceDuration).coerceAtMost(upper)
-                    else if (preserveAnchor) anchor else maxOf(anchor, lower + sourceDuration).coerceAtMost(upper)
+                val anchor = Double.fromBits(grainInterval[0])
+                val start = Double.fromBits(grainInterval[1])
+                val end = Double.fromBits(grainInterval[2])
+                val completedAnchor = Double.fromBits(grainInterval[3])
                 if (end <= start) {
                     finishPendingTail()
                     previousAnchorSeconds = null
@@ -2023,46 +1904,33 @@ internal class TimelineAudioPreviewController(
                 }
                 settledGrainEdge = null
                 val acceleratedFrames = accelerated.size / frameBytes
-                val completedAnchor = shuttleAnchorAfterGrain(
-                    anchor - lower, start - lower, end - lower, upper - lower, rate,
-                ) + lower
                 if (acceleratedFrames <= 2) {
                     finishPendingTail()
-                    write(windowShuttlePcm16(accelerated, acceleratedFrames / 2, channelCount))
+                    ShuttlePcmNative.prepareGrain(accelerated, previousTail, channelCount, shuttleSampleRate, isolated = true)
+                    write(accelerated)
                     previousAnchorSeconds = completedAnchor
                     continue
                 }
-                // Keep the output overlap bounded when a boundary truncates a sped-up grain.
-                // Full grains still use the canonical 8 ms overlap; tiny edge grains reserve
-                // at most one third of their frames so they cannot disappear into the tail.
-                val grainOverlapFrames = shuttleOverlapFrames(acceleratedFrames, overlapFrames)
                 val sourceStep = (renderedGrainSourceFrames - 1).toDouble() / (acceleratedFrames - 1)
                 val renderedEnd = renderedGrainFirstSeconds + direction * acceleratedFrames * sourceStep / shuttleSampleRate
-                val endsAtBoundary = completedAnchor != anchor || rate >= 0f && end >= upper || rate < 0f && start <= lower
-                val sparseOverlapWouldArriveLate = sparseGrains &&
-                    sparseShuttleWaitExceedsOverlap(anchor, projected + rate * SHUTTLE_CROSSFADE_SECONDS, rate)
-                val isolated = previousTail.isEmpty() && (!fresh || endsAtBoundary || sparseOverlapWouldArriveLate)
+                val endsAtBoundary = plan and ShuttlePcmNative.BOUNDARY != 0
+                val isolated = previousTail.isEmpty() && plan and ShuttlePcmNative.ISOLATE != 0
+                previousTail = ShuttlePcmNative.prepareGrain(accelerated, previousTail, channelCount, shuttleSampleRate, isolated)
                 if (isolated) {
                     // A sparse grain with no overlap due before its body drains should
                     // reach the sink in one packet, including its short terminal taper.
                     previousAnchorSeconds = completedAnchor
                     settledGrainEdge = renderedEnd.coerceIn(lower, upper)
-                    write(windowShuttlePcm16(accelerated, minOf(grainEdgeFrames, grainOverlapFrames), channelCount))
+                    write(accelerated)
                     continue
                 }
-                val blended = crossfadeShuttlePcm16(
-                    previousTail,
-                    accelerated,
-                    grainOverlapFrames,
-                    channelCount,
-                    entranceFrames = minOf(grainEdgeFrames, grainOverlapFrames),
-                )
-                previousTail = blended.tail
+                val bodyBytes = accelerated.size - previousTail.size
                 grainTailAnchorSeconds = renderedGrainFirstSeconds +
-                    direction * (blended.output.size / frameBytes) * sourceStep / shuttleSampleRate
+                    direction * (bodyBytes / frameBytes) * sourceStep / shuttleSampleRate
                 grainTailEndSeconds = renderedEnd
                 previousAnchorSeconds = completedAnchor
-                write(blended.output)
+                val recycle = transportPrimed && handoffAnchor == null && !endsAtBoundary
+                grainSlot.publish(accelerated, bodyBytes, recycle, ::write)
                 lastGrainWriteNanos = shuttleNowNanos()
                 if (endsAtBoundary) {
                     // Later expansion starts at the already submitted endpoint. Repeated

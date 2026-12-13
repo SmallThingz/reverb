@@ -177,3 +177,8 @@ pub extern "C" fn library_reopen(facts: i32) -> i32 {
 pub extern "C" fn library_host(facts: i32) -> i32 {
     reverb_ui::library_rows::host(facts)
 }
+
+#[no_mangle]
+pub extern "C" fn library_binding(facts: i32) -> i32 {
+    reverb_ui::library_rows::binding(facts)
+}

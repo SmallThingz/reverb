@@ -2166,46 +2166,29 @@ private fun buildStatFileIdentity(
     birthNanos: Long,
 ): String = "stat:$dev:$ino:$ctimeSeconds:$ctimeNanos:$birthNanos"
 
-internal fun fileIdentityMatches(storedIdentity: String, currentIdentity: String): Boolean {
-    if (storedIdentity.isBlank() || currentIdentity.isBlank()) return false
-    if (storedIdentity == currentIdentity) return true
-    val stored = storedIdentity.split(':')
-    val current = currentIdentity.split(':')
-    // Older Android identities included the optional NIO creation-time fallback. Accept
-    // migration to unknown birth only for the exact same device/inode/ctime revision;
-    // never make an old deletion/recovery claim valid after any actual file mutation.
-    return stored.size == 6 && current.size == 6 && stored[0] == "stat" && current[0] == "stat" &&
-        stored[1] == current[1] && stored[2] == current[2] &&
-        stored[3] == current[3] && stored[4] == current[4] &&
-        stored[5].toLongOrNull() != null && current[5].toLongOrNull() != null &&
-        (stored[5] == "0" || current[5] == "0")
-}
-
-internal fun sameFileObjectAcrossRename(before: String, after: String): Boolean {
-    if (before.isBlank() || after.isBlank()) return false
-    val beforeParts = before.split(':')
-    val afterParts = after.split(':')
-    return when {
-        beforeParts.size == 6 && afterParts.size == 6 && beforeParts[0] == "stat" && afterParts[0] == "stat" -> {
-            val sameBase = beforeParts[1] == afterParts[1] && beforeParts[2] == afterParts[2]
-            val beforeBirth = beforeParts[5].toLongOrNull() ?: 0L
-            val afterBirth = afterParts[5].toLongOrNull() ?: 0L
-            sameBase && (beforeBirth == 0L || afterBirth == 0L || beforeBirth == afterBirth)
-        }
-        beforeParts.size == 3 && afterParts.size == 3 && beforeParts[0] == "nio" && afterParts[0] == "nio" ->
-            beforeParts[1] == afterParts[1] && beforeParts[2] == afterParts[2]
+internal fun fileIdentityMatches(storedIdentity: String, currentIdentity: String): Boolean =
+    if (storedIdentity == currentIdentity) storedIdentity.isNotBlank()
+    else when (CatalogWire.compare(CatalogWire.PATH, storedIdentity, currentIdentity)) {
+        1 -> true
+        // Native processing already proved exact device, inode, ctime and a literal unknown birth.
+        -1 -> storedIdentity.substringAfterLast(':').toLongOrNull() != null &&
+            currentIdentity.substringAfterLast(':').toLongOrNull() != null
         else -> false
     }
-}
 
-internal fun fileDescriptorIdentityMatches(storedIdentity: String, descriptorIdentity: String): Boolean {
-    val stored = storedIdentity.split(':')
-    val descriptor = descriptorIdentity.split(':')
-    return stored.size == 6 && descriptor.size == 5 &&
-        stored[0] == "stat" && descriptor[0] == "statfd" &&
-        stored[1] == descriptor[1] && stored[2] == descriptor[2] &&
-        stored[3] == descriptor[3] && stored[4] == descriptor[4]
-}
+internal fun sameFileObjectAcrossRename(before: String, after: String): Boolean =
+    when (CatalogWire.compare(CatalogWire.RENAME, before, after)) {
+        1 -> true
+        -1 -> {
+            val first = before.substringAfterLast(':').toLongOrNull() ?: 0L
+            val second = after.substringAfterLast(':').toLongOrNull() ?: 0L
+            first == 0L || second == 0L || first == second
+        }
+        else -> false
+    }
+
+internal fun fileDescriptorIdentityMatches(storedIdentity: String, descriptorIdentity: String): Boolean =
+    CatalogWire.compare(CatalogWire.DESCRIPTOR, storedIdentity, descriptorIdentity) == 1
 
 internal fun scannedFileRecordingIdentityRemainsCurrent(
     beforePathIdentity: String,

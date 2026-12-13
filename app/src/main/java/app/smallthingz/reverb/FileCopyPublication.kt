@@ -62,27 +62,33 @@ internal fun encodeFileCopyPublication(record: FileCopyPublication): String = li
     record.phase.code.toString(), encodeFileCopyField(record.createdIdentity), encodeFileCopyField(record.targetIdentity),
 ).joinToString("|")
 
+private object FileCopyWire {
+    init { System.loadLibrary("reverb_file_move") }
+    external fun scan(raw: String): IntArray?
+}
+
 internal fun decodeFileCopyPublication(raw: String): FileCopyPublication? = runCatching {
-    val fields = raw.split('|')
-    if (fields.size != 12 || fields[0] != "v1") return null
+    // Native validation proves the canonical envelope and Base64 padding bits.
+    // Keep Android's strict UTF-8 decoder and path/descriptor authority separate.
+    val ends = FileCopyWire.scan(raw) ?: return null
+    fun field(index: Int) = raw.substring(ends[index - 1] + 1, ends[index])
+    val decoder = Base64.getUrlDecoder()
+    val utf8 = Charsets.UTF_8.newDecoder()
     fun decode(index: Int): String {
-        val bytes = Base64.getUrlDecoder().decode(fields[index])
-        val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-        require(encodeFileCopyField(text) == fields[index])
-        return text
+        val encoded = field(index)
+        if (encoded.isEmpty()) return ""
+        return utf8.decode(java.nio.ByteBuffer.wrap(decoder.decode(encoded))).toString()
     }
-    val token = UUID.fromString(fields[1]).toString().takeIf { it == fields[1] } ?: return null
-    val purpose = FileCopyPurpose.entries.singleOrNull { it.code.toString() == fields[2] } ?: return null
+    val token = field(1)
+    val purpose = FileCopyPurpose.entries.single { it.code == raw[ends[1] + 1] - '0' }
     val source = File(decode(3))
     val requestedName = decode(4)
     val target = File(decode(5))
     val sourceIdentity = decode(6)
-    val bytes = fields[7].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+    val bytes = (ends[12].toLong() shl 32) or (ends[13].toLong() and 0xffffffffL)
     val claimRestore = purpose == FileCopyPurpose.CLAIM_RESTORE
-    if (bytes == 0L && !claimRestore) return null
-    if (bytes.toString() != fields[7]) return null
-    val hash = fields[8].takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } } ?: return null
-    val phase = FileCopyPhase.entries.singleOrNull { it.code.toString() == fields[9] } ?: return null
+    val hash = field(8)
+    val phase = FileCopyPhase.entries.single { it.code == raw[ends[8] + 1] - '0' }
     val created = decode(10)
     val published = decode(11)
     if (!source.isAbsolute || !target.isAbsolute || source == target || source.parentFile != target.parentFile ||
@@ -92,9 +98,7 @@ internal fun decodeFileCopyPublication(raw: String): FileCopyPublication? = runC
         (claimRestore && (!isDeletionClaimFileName(source.name) || isDeletionClaimFileName(target.name))) ||
         sourceIdentity.isBlank() || (phase >= FileCopyPhase.CREATED && created.isBlank()) ||
         (phase >= FileCopyPhase.VERIFIED && published.isBlank()) ||
-        (phase >= FileCopyPhase.VERIFIED && !sameFileObjectAcrossRename(created, published)) ||
-        (phase == FileCopyPhase.RESERVED && (created.isNotEmpty() || published.isNotEmpty())) ||
-        (phase == FileCopyPhase.CREATED && published.isNotEmpty())
+        (phase >= FileCopyPhase.VERIFIED && !sameFileObjectAcrossRename(created, published))
     ) return null
     FileCopyPublication(token, purpose, source.path, requestedName, target.path, sourceIdentity,
         bytes, hash, phase, created, published)

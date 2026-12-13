@@ -363,6 +363,9 @@ fn scale(frame: &mut [[u8; 2]], gain: f32) {
     }
 }
 
+const WINDOW: i32 = 8;
+const BLEND: i32 = 10;
+
 /// Safety: JNI lends one exclusive PCM16 packet and an optional disjoint prior tail.
 /// Both are little-endian, unaligned; a partial final frame is never processed.
 pub(super) unsafe fn reverb_pcm_edges(
@@ -386,9 +389,7 @@ pub(super) unsafe fn reverb_pcm_edges(
     const ENTER: i32 = 1;
     const EXIT: i32 = 2;
     const REVERSE: i32 = 4;
-    const WINDOW: i32 = 8;
     const RELEASE: i32 = 9;
-    const BLEND: i32 = 10;
     let ch = channels as usize;
     let frames = bytes as usize / (2 * ch);
     let samples = core::slice::from_raw_parts_mut(pcm.cast::<[u8; 2]>(), frames * ch);
@@ -471,4 +472,38 @@ pub(super) unsafe fn reverb_pcm_edges(
         _ => return 0,
     }
     1
+}
+
+/// Safety: current and prior are exclusive, disjoint, whole-frame PCM16
+/// packets owned by one worker. Return the exact byte prefix for AudioTrack.
+/// Reuse a same-sized tail only after its final contribution to the blend.
+pub(super) unsafe fn publish_grain(
+    pcm: *mut u8, bytes: i32, prior: *mut u8, held: i32,
+    channels: i32, rate: i32, isolated: bool,
+) -> i32 {
+    if !(1..=2).contains(&channels) || !(1..=192_000).contains(&rate)
+        || pcm.is_null() || (held > 0 && (prior.is_null() || pcm == prior))
+    { return 0; }
+    let stride = 2 * channels;
+    if !(stride..=6913 * stride).contains(&bytes) || bytes % stride != 0
+        || !(0..=6913 * stride).contains(&held) || held % stride != 0
+    { return 0; }
+    let frames = bytes / stride;
+    let ms = |n: i32| (rate * n + 500) / 1000;
+    // An 8 ms tail, capped at one third of a truncated grain. An isolated
+    // packet instead gets both tapers and is sent in full, even at 1–2 frames.
+    let keep = ms(8).max(1).min(frames / 3);
+    let edge = ms(2).min(keep);
+    if isolated || frames <= 2 {
+        if held != 0 { return 0; }
+        let taper = if frames <= 2 { frames / 2 } else { edge };
+        return bytes * reverb_pcm_edges(pcm, bytes, prior, held, channels, taper, WINDOW);
+    }
+    let body = bytes - keep * stride;
+    let overlap = if held == 0 { edge } else { keep };
+    if reverb_pcm_edges(pcm, body, prior, held, channels, overlap, BLEND) == 0 { return 0; }
+    if held == bytes - body {
+        pcm.add(body as usize).copy_to_nonoverlapping(prior, held as usize);
+    }
+    body
 }

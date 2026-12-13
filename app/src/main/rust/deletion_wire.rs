@@ -2,7 +2,8 @@
 //! deletion: platform UUID, storage-id, digest and live proof checks remain
 //! mandatory. A torn file hint is only for preserving a claim.
 use crate::jni::{Env, Object};
-use crate::utf16::{equal_ascii, number, utf16};
+use crate::journal_wire::{envelope, read};
+use crate::utf16::{equal_ascii, number};
 
 const FILE: i32 = 1;
 
@@ -64,60 +65,50 @@ fn scan(text: &[u16], torn: bool) -> Option<[i32; 15]> {
     if torn && columns == 5 {
         return None;
     }
-    let mut out = [0; 15];
-    let mut fields = text.split(|&c| c == 124);
-    let mut start = 0;
-    for i in 0..if torn { 6 } else { columns } {
-        let field = fields.next()?;
-        out[i] = (start + field.len()) as i32;
-        start += field.len() + 1;
-        if torn && i != 5 {
-            continue;
-        }
-        match i {
-            2 => {
-                let size = decimal(field)?;
-                out[13] = (size >> 32) as i32;
-                out[14] = size as i32;
+    envelope(
+        text,
+        if torn { 6 } else { columns },
+        torn,
+        |i, field, out| {
+            if torn && i != 5 {
+                return Some(());
             }
-            3 if field.len() != 64
-                || !field
-                    .iter()
-                    .all(|c| matches!(c, 48..=57 | 65..=70 | 97..=102)) =>
-            {
-                return None
-            }
-            4 if !matches!(field, [48] | [49]) => return None,
-            5 => {
-                out[11] = if *version == 50 {
-                    if !equal_ascii(field, b"FILE") {
+            match i {
+                2 => {
+                    let size = decimal(field)?;
+                    out[13] = (size >> 32) as i32;
+                    out[14] = size as i32;
+                }
+                3 if field.len() != 64
+                    || !field
+                        .iter()
+                        .all(|c| matches!(c, 48..=57 | 65..=70 | 97..=102)) =>
+                {
+                    return None
+                }
+                4 if !matches!(field, [48] | [49]) => return None,
+                5 => {
+                    out[11] = if *version == 50 {
+                        if !equal_ascii(field, b"FILE") {
+                            return None;
+                        }
+                        FILE
+                    } else {
+                        storage(field)?
+                    };
+                    if (torn || columns != 11) && out[11] > FILE {
                         return None;
                     }
-                    FILE
-                } else {
-                    storage(field)?
-                };
-                if (torn || columns != 11) && out[11] > FILE {
-                    return None;
                 }
+                8 => out[12] = storage(field)?,
+                _ => (),
             }
-            8 => out[12] = storage(field)?,
-            _ => (),
-        }
-    }
-    (torn || fields.next().is_none()).then_some(out)
+            Some(())
+        },
+    )
 }
 
 #[export_name = "Java_app_smallthingz_reverb_DeletionWire_scan"]
 unsafe extern "system" fn inspect(env: Env, _: Object, raw: Object, torn: u8) -> Object {
-    let Some(fields) = utf16(env, raw, |text| scan(text, torn != 0)).flatten() else {
-        return core::ptr::null_mut();
-    };
-    let j = &**env;
-    let count = fields.len() as i32;
-    let result = (j.new_int_array)(env, count);
-    if !result.is_null() {
-        (j.set_int_region)(env, result, 0, count, fields.as_ptr());
-    }
-    result
+    read(env, raw, |text| scan(text, torn != 0))
 }

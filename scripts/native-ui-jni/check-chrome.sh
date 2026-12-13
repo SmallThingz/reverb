@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_binding,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -69,6 +69,9 @@ for (let mode = 0n; mode <= 1n; mode++) for (let flags = 0; flags < 32; flags++)
 for (let flags = 0; flags < 256; flags++) console.log(exports.drag(5, 0n, flags, 0, 0).toString());
 for (let route = 0; route < 8; route++) for (let delta = -50; delta <= 50; delta++)
     console.log(exports.drag(6, 0x3e8000003f000000n, route, delta, 100).toString());
+for (let flags = 0n; flags < 16n; flags++) for (let event = 0; event <= 8; event++)
+    for (const pose of [0, .2, .5, 1])
+        console.log(exports.drag(7, 0x3f40000000000000n | flags, event, pose, .3).toString());
 for (let facts = 0; facts < 1024; facts++) console.log(exports.activity(facts));
 for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
 for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target++)
@@ -106,6 +109,7 @@ for (let saved = 0n; saved < 16n; saved++) {
     }
 }
 for (let flags = 0; flags < 256; flags++) console.log(exports.library_host(flags));
+for (let flags = 0; flags < 512; flags++) console.log(exports.library_binding(flags));
 for (let flags = 0; flags < 8192; flags++) {
     console.log(exports.library_delta(flags));
     console.log(exports.library_reopen(flags));

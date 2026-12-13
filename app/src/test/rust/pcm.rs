@@ -295,3 +295,21 @@ fn downsampled_pairs_match_single_frames_at_both_edges_and_odd_tail() {
         }
     }
 }
+
+#[test]
+fn grain_publishes_only_the_body_and_reuses_an_exact_sized_tail() {
+    let mut samples = [0u8; 24];
+    samples[16..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut tail = [0x4fu8; 8];
+    unsafe {
+        let bytes = pcm::publish_grain(samples.as_mut_ptr(), 24, tail.as_mut_ptr(), 8, 2, 48_000, false);
+        assert_eq!(bytes, 16);
+        assert_ne!(&samples[..4], &[0; 4]);
+        assert_eq!(&samples[8..16], &[0; 8]);
+        assert_eq!(&tail, &samples[16..]);
+        let saved = samples;
+        assert_eq!(pcm::publish_grain(samples.as_mut_ptr(), 23, tail.as_mut_ptr(), 8, 2, 48_000, false), 0);
+        assert_eq!(pcm::publish_grain(samples.as_mut_ptr(), 24, samples.as_mut_ptr(), 8, 2, 48_000, false), 0);
+        assert_eq!(samples, saved);
+    }
+}

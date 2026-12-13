@@ -207,3 +207,22 @@ extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_unityStep(
     let span = if backwards { -length } else { length };
     ((span as i32) << 1) | i32::from(fresh)
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_grainStep(
+    env: Env, _this: Object, target: f64, lower: f64, upper: f64, rate: f32, pitch: f32,
+    continuous: u8, age: i64, since_write: i64, primed: u8,
+    previous: f64, handoff: f64, settled: f64, reply: Object,
+) -> i32 {
+    let (flags, interval) = crate::grain::plan(target, lower, upper, rate, pitch,
+        continuous != 0, age, since_write, primed != 0, previous, handoff, settled);
+    if flags & crate::grain::WAIT == 0 {
+        if reply.is_null() || ((**env).get_array_length)(env, reply) != 4 {
+            throw(env, c"java/lang/IllegalArgumentException", c"Invalid shuttle admission reply");
+            return crate::grain::WAIT;
+        }
+        let bits = interval.map(|v| v.to_bits() as i64);
+        ((**env).set_long_region)(env, reply, 0, 4, bits.as_ptr());
+    }
+    flags
+}

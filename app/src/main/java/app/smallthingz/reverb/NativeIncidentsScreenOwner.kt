@@ -8,7 +8,7 @@ import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.OnBackPressedDispatcher
 import androidx.core.content.ContextCompat
-import smallthingz.ui.animation.core.Animatable
+import smallthingz.ui.animation.core.animate
 import smallthingz.ui.animation.core.FastOutSlowInEasing
 import smallthingz.ui.animation.core.tween
 import smallthingz.ui.runtime.MonotonicFrameClock
@@ -46,24 +46,29 @@ internal class NativeIncidentsScreenOwner(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(parentScope.coroutineContext + Job(parentScope.coroutineContext[Job]))
     init { requireNotNull(scope.coroutineContext[MonotonicFrameClock]) { "Incidents requires its window frame clock" } }
-    private var open = initiallyOpen
-    private var allowBack = initiallyOpen
+    // Rust owns the interrupted pose, navigation and input gates. Tokens and
+    // frame subscriptions stay with this Android window.
+    private var motion = if (initiallyOpen) 3L else 0L
+    private val open get() = motion and 1L != 0L
+    private val allowBack get() = motion and 2L != 0L
+    private val gestureActive get() = motion and 4L != 0L
+    private var gestureProgress = 0f
+    private var gestureGeneration = 0L
+    private var cancellationJob: Job? = null
     private var closed = false
     private var renderer: NativeIncidentsRenderer? = null
     private var rendererToken: Any? = null
     private var backRegistration: OnBackPressedCallback? = null
     private var events: Channel<BackEventCompat>? = null
     private var gestureJob: Job? = null
-    private val back = IncidentsPredictiveBackMotionState()
     private val panel = NativeIncidentPanelMotion(initiallyOpen, scope, ::publishMotion)
     private var lastAlert: Boolean? = null
     val state get() = history.state
-    /** Header effects resume at the fully open pose after predictive cancellation settles. */
-    val nonBackInputAllowed get() = !closed && open && allowBack &&
-        !back.gestureActive && !back.commitCompleted && panel.progress == 1f
-    val overlayVisible get() = open || panel.progress > 0f
-    val openProgress get() = incidentsPanelOpenProgress(panel.progress, back.gestureActive,
-        back.progress.value, back.commitCompleted, open, back.startOpenProgress)
+    private fun project(event: Int) = LibraryRouter.drag(7, motion, event, panel.progress, gestureProgress)
+    private var presentation = project(8)
+    val nonBackInputAllowed get() = !closed && presentation and 2L != 0L
+    val overlayVisible get() = presentation and 1L != 0L
+    val openProgress get() = Float.fromBits((presentation ushr 32).toInt())
 
     init {
         scope.launch {
@@ -120,25 +125,15 @@ internal class NativeIncidentsScreenOwner(
         if (closed) return
         this.onBackRequested = onBackRequested
         this.onAlertChanged = onAlertChanged
-        val changedOpen = this.open != open
-        val wasEnabled = this.allowBack
-        this.open = open
-        this.allowBack = allowBack && open
-        if (wasEnabled != this.allowBack) {
-            if (this.allowBack) {
-                back.commitCompleted = false
-                if (!back.gestureActive) scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    back.progress.snapTo(0f); publishMotion()
-                }
-            } else if (!back.commitCompleted) {
-                back.abandonGesture { interrupted -> panel.resumeAfterBack(interrupted, open) }
-                retireGesture()
-                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    back.progress.snapTo(0f); publishMotion()
-                }
-            }
+        val interrupted = if (gestureActive) openProgress else null
+        val plan = project((if (open) 1 else 0) or (if (allowBack) 2 else 0))
+        motion = plan
+        if (plan and 32L != 0L) {
+            revokeGesture()
+            if (interrupted != null) panel.snapTo(interrupted)
         }
-        if (changedOpen) panel.settleTo(open)
+        if (plan and 16L != 0L) gestureProgress = 0f
+        if (plan and 64L != 0L) panel.settleTo(this.open)
         backRegistration?.isEnabled = this.allowBack
         publishMotion()
     }
@@ -186,80 +181,99 @@ internal class NativeIncidentsScreenOwner(
 
     private fun startGesture() {
         if (!allowBack || closed) return
-        val interrupted = if (back.gestureActive)
-            back.startOpenProgress * predictiveBackOpenProgress(back.progress.value) else null
-        val generation = back.claimGesture()
-        // Claim first so the old cancelled stream cannot schedule a return for this new owner.
-        retireGesture()
-        back.commitCompleted = false
+        val interrupted = if (gestureActive) openProgress else null
+        revokeGesture()
+        val generation = gestureGeneration
+        panel.beginBack(interrupted)
+        gestureProgress = 0f
+        motion = project(4)
         val channel = Channel<BackEventCompat>(Channel.BUFFERED)
         events = channel
-        gestureJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // Claim before a synchronous renderer can replace or cancel this gesture.
+            val owner = coroutineContext[Job]
+            gestureJob = owner
             var committed = false
-            var cancellationScheduled = false
+            var returning = false
             try {
-                back.startOpenProgress = panel.beginBack(interrupted).coerceIn(0f, 1f)
-                back.progress.snapTo(0f)
-                back.gestureActive = true
                 publishMotion()
                 for (event in channel) {
-                    back.swipeEdge = event.swipeEdge
-                    back.progress.snapTo(event.progress.coerceIn(0f, 1f))
+                    gestureProgress = event.progress.coerceIn(0f, 1f)
                     publishMotion()
                 }
-                continuePredictiveBackCommit(back.progress.value,
-                    animateToEnd = { duration ->
-                        if (duration == 0) { back.progress.snapTo(1f); publishMotion() }
-                        else back.progress.animateTo(1f, tween(duration, easing = FastOutSlowInEasing)) {
-                            publishMotion()
-                        }
-                    },
+                continuePredictiveBackCommit(gestureProgress,
+                    animateToEnd = { duration -> animateBack(generation, 1f, duration) },
                     onBack = {
-                        if (back.generation == generation && allowBack && !closed) {
+                        if (generation == gestureGeneration && allowBack && !closed) {
                             committed = true
-                            back.commitCompleted = true
+                            motion = project(5)
                             panel.snapTo(0f)
-                            // MainScreen's callback mutates saved navigation only after visual terminal.
                             onBackRequested()
                         }
                     })
             } catch (cancelled: CancellationException) {
-                if (back.generation == generation && allowBack && scope.isActive && !closed) {
-                    cancellationScheduled = true
-                    back.cancellationJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (generation == gestureGeneration && allowBack && scope.isActive && !closed) {
+                    returning = true
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        cancellationJob = coroutineContext[Job]
                         try {
-                            back.progress.animateTo(0f, tween(160, easing = FastOutSlowInEasing)) { publishMotion() }
+                            animateBack(generation, 0f, 160)
                         } finally {
-                            if (back.generation == generation) {
-                                back.gestureActive = false
-                                back.swipeEdge = BackEventCompat.EDGE_NONE
-                                if (allowBack && scope.isActive && !closed) panel.settleTo(open)
-                                publishMotion()
-                            }
+                            if (generation == gestureGeneration) cancellationJob = null
+                            finishGesture(generation, false)
                         }
                     }
                 }
                 throw cancelled
             } finally {
+                if (gestureJob === owner) gestureJob = null
                 if (events === channel) events = null
-                if (back.generation == generation && !cancellationScheduled) {
-                    if (!committed) back.commitCompleted = false
-                    back.gestureActive = false
-                    back.swipeEdge = BackEventCompat.EDGE_NONE
-                    if (!committed && allowBack && scope.isActive && !closed) panel.settleTo(open)
-                    publishMotion()
-                }
+                if (!returning) finishGesture(generation, committed)
             }
         }
     }
 
-    private fun retireGesture() {
-        events?.cancel()
-        events = null
-        gestureJob?.cancel()
-        gestureJob = null
+    private suspend fun animateBack(generation: Long, target: Float, duration: Int) {
+        if (duration == 0) {
+            gestureProgress = target
+            publishMotion()
+        } else animate(gestureProgress, target, animationSpec = tween(duration, easing = FastOutSlowInEasing)) { value, _ ->
+            if (generation == gestureGeneration) {
+                gestureProgress = value
+                publishMotion()
+            }
+        }
     }
-    private fun publishMotion() { if (!closed) renderer?.panelChanged(overlayVisible, openProgress) }
+
+    private fun finishGesture(generation: Long, committed: Boolean) {
+        if (generation != gestureGeneration) return
+        motion = project(if (committed) 6 else 7)
+        if (!committed && allowBack && scope.isActive && !closed) panel.settleTo(open)
+        publishMotion()
+    }
+
+    private fun revokeGesture() {
+        ++gestureGeneration
+        cancellationJob?.cancel()
+        cancellationJob = null
+        retireGesture()
+    }
+
+    private fun retireGesture() {
+        val channel = events
+        val job = gestureJob
+        events = null
+        gestureJob = null
+        channel?.cancel()
+        job?.cancel()
+    }
+    private fun publishMotion() {
+        if (closed) return
+        val next = project(8)
+        if (next == presentation) return
+        presentation = next
+        renderer?.panelChanged(overlayVisible, openProgress)
+    }
 
     override fun close() {
         if (closed) return
@@ -268,8 +282,7 @@ internal class NativeIncidentsScreenOwner(
         rendererToken = null
         backRegistration?.remove()
         backRegistration = null
-        retireGesture()
-        back.cancellationJob?.cancel()
+        revokeGesture()
         scope.cancel()
     }
 }
@@ -282,7 +295,6 @@ private class NativeIncidentPanelMotion(
 ) {
     var progress = if (initiallyOpen) 1f else 0f
         private set
-    private val animation = Animatable(progress)
     private var settling: Job? = null
     private var target: Float? = null
     private var generation = 0L
@@ -298,13 +310,9 @@ private class NativeIncidentPanelMotion(
         progress = value.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: progress
         changed()
     }
-    fun beginBack(interrupted: Float?): Float {
-        if (interrupted != null) snapTo(interrupted)
-        return stop()
-    }
-    fun resumeAfterBack(interrupted: Float?, open: Boolean) {
-        if (interrupted != null) snapTo(interrupted)
-        settleTo(open)
+    fun beginBack(interrupted: Float?) {
+        stop()
+        if (interrupted != null) progress = interrupted
     }
     fun settleTo(open: Boolean) {
         val end = if (open) 1f else 0f
@@ -314,8 +322,7 @@ private class NativeIncidentPanelMotion(
         target = end
         val owner = generation
         settling = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            animation.snapTo(start)
-            animation.animateTo(end, tween(220)) {
+            animate(start, end, animationSpec = tween(220)) { value, _ ->
                 if (generation == owner) { progress = value; changed() }
             }
         }

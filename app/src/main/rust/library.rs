@@ -21,6 +21,9 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x4c53_0003 {
         return reverb_ui::library_rows::host(flags);
     }
+    if gesture == 0x4c53_0004 {
+        return reverb_ui::library_rows::binding(flags);
+    }
     if gesture == 0x4c53_0000 {
         return reverb_ui::library_chrome::pending(flags);
     }

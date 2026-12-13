@@ -151,7 +151,6 @@ internal class ReverbLibraryListView(
             invalidateRecordingFormatting()
         }
     }
-    private val currentActions = actions
     private val rowUpdates = NativeLibraryListUpdates<InlinePlaybackRowOwner>()
     private var pendingPosition = NativePendingListPosition(NativeListSavedPosition(0, 0))
     private val expansionReveal = LibraryExpansionReveal()
@@ -218,13 +217,14 @@ internal class ReverbLibraryListView(
     }
     val scrollView: ReverbLibraryRecyclerView get() = list
     private val guardedActions = LibraryRecordingRowActions(
-        activate = { id -> if (admit(id)) currentActions.activate?.invoke(id) },
-        longClick = { id -> if (admit(id)) currentActions.longClick?.invoke(id) },
-        pointerLongClick = { id, origin ->
-            if (admit(id)) currentActions.pointerLongClick?.invoke(id, origin)
+        activate = actions.activate?.let { click -> { id -> if (admit(id)) click(id) } },
+        longClick = actions.longClick?.let { click -> { id -> if (admit(id)) click(id) } },
+        pointerLongClick = actions.pointerLongClick?.takeIf { actions.longClick != null }?.let { click ->
+            { id, origin -> if (admit(id)) click(id, origin) }
         },
-        leadingLongClick = { id -> if (admit(id)) (currentActions.leadingLongClick ?: currentActions.longClick)?.invoke(id) },
+        leadingLongClick = actions.leadingLongClick?.let { click -> { id -> if (admit(id)) click(id) } },
     )
+    private val infoActions = LibraryRecordingRowActions(guardedActions.activate, null, null)
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -472,14 +472,6 @@ internal class ReverbLibraryListView(
         val pendingSave: PendingSave? = null,
         val retryFailedSaves: Boolean = false,
         val edges: NativeGroupEdges? = null,
-        val row: LibraryRecordingRow? = null,
-        val expandedOwner: InlinePlaybackRowOwner? = null,
-        val waveformReadAllowed: Boolean = true,
-        val trimRequested: Boolean = false,
-        val screenActive: Boolean = false,
-        val info: Boolean = false,
-        val rename: Boolean = false,
-        val modalHidden: Boolean = false,
         val footer: Boolean = false,
     ) {
         // Set once while building the ID index. Position is not content for DiffUtil or copies.
@@ -608,52 +600,10 @@ internal class ReverbLibraryListView(
                 }
             })
 
-        private fun presentation(entry: Entry, previous: LibraryRecordingRow? = null): Entry {
-            val recording = checkNotNull(entry.recording)
-            val state = checkNotNull(rowUpdates.current)
-            val info = state.infoRecordingId == recording.id
-            val rename = state.renameRecordingId == recording.id
-            val modalId = state.infoRecordingId ?: state.renameRecordingId
-            val expanded = info || state.expandedRecordingId == recording.id
-            return entry.copy(row = LibraryRecordingRow(
-                recordingId = recording.id,
-                title = recording.displayName,
-                subtitle = previous?.subtitle ?: (formatSavedRecordingDuration(context, recording.durationMillis) +
-                    " \u2022 " + formatShortFileSize(recording.sizeBytes)),
-                timestamp = previous?.timestamp ?: formatRecordingStartTimestamp(context, recording.startedAtMillis),
-                selected = recording.id in state.selectedIds,
-                selectionActive = state.selectionActive,
-                interactionsEnabled = recording.id !in state.blockedIds && !rename &&
-                    (modalId == null || modalId == recording.id),
-                edges = checkNotNull(entry.edges),
-                expanded = expanded,
-                isPlaying = state.playingRecording?.let { samePlaybackRecording(it, recording) } == true,
-                activationLabel = if (info) context.getString(R.string.recording_details_hide) else null,
-            ), expandedOwner = state.expandedOwner?.takeIf { expanded },
-                waveformReadAllowed = state.waveformReadAllowedFor(recording.id),
-                trimRequested = state.trimRequestRecordingId == recording.id,
-                screenActive = state.screenActive, info = info, rename = rename,
-                modalHidden = modalId != null && modalId != recording.id)
-        }
-
         private fun refresh(holder: RecordingHolder) {
-            val binding = holder.binding ?: return
-            val id = binding.recording?.id ?: return
+            val id = holder.binding?.recording?.id ?: return
             val entry = recordingsById[id] ?: return holder.retire()
-            val state = checkNotNull(rowUpdates.current)
-            if (holder.boundRevision != rowUpdates.bindingRevision ||
-                holder.boundFormattingRevision != formattingRevision ||
-                binding.waveformReadAllowed != state.waveformReadAllowedFor(id) ||
-                binding.row?.isPlaying != (state.playingRecording?.let {
-                    samePlaybackRecording(it, checkNotNull(entry.recording))
-                } == true)) {
-                // Transient updates can reuse the text already owned by this holder. Full catalog
-                // binds and changes to Android's formatting inputs sample fresh text.
-                val previous = binding.takeIf {
-                    holder.boundFormattingRevision == formattingRevision && it.recording === entry.recording
-                }?.row
-                holder.bind(presentation(entry, previous))
-            }
+            holder.bind(entry, refresh = true)
         }
 
         fun rebindAll() { notifyItemRangeChanged(0, itemCount) }
@@ -702,7 +652,7 @@ internal class ReverbLibraryListView(
                     setPresentationActive(rowUpdates.current?.screenActive == true)
                     nodesChanged = bindRow(entry.pendingSave, environment, entry.edges, formattingRevision)
                 }
-            } else if (holder is RecordingHolder) holder.bind(presentation(entry)) else {
+            } else if (holder is RecordingHolder) holder.bind(entry) else {
                 (holder.itemView as ReverbLibraryHeaderView).apply {
                     setEnvironment(environment)
                     bind(checkNotNull(entry.header), entry.isCompactHeader(position))
@@ -738,67 +688,85 @@ internal class ReverbLibraryListView(
     private inner class RecordingHolder(val row: ReverbLibraryRecordingRow) : RecyclerView.ViewHolder(row) {
         var binding: Entry? = null
             private set
-        var boundRevision = -1L
-            private set
-        var boundFormattingRevision = -1L
-            private set
+        // Transient presentation belongs only to a mounted holder, not every catalog entry.
+        private var model: LibraryRecordingRow? = null
+        private var plan = LibraryRowPlan(0)
+        private var owner: InlinePlaybackRowOwner? = null
+        private var boundRevision = -1L
+        private var boundFormattingRevision = -1L
         private var expansion: LibraryInlineExpansionLease? = null
         private var expansionToken: Any? = null
         private var attached = false
         init { row.parentInterestedInDown = { true } }
 
-        fun bind(entry: Entry) {
-            workObserver?.rowBound(entry.key)
-            val previousRecording = binding?.recording
+        fun bind(entry: Entry, refresh: Boolean = false) {
             val recording = checkNotNull(entry.recording)
+            val state = checkNotNull(rowUpdates.current)
+            val next = state.bindingFor(recording.id)
+            val playing = state.playingRecording?.let { samePlaybackRecording(it, recording) } == true
+            val sameFormat = refresh && boundFormattingRevision == formattingRevision
+            if (sameFormat && boundRevision == rowUpdates.bindingRevision && plan == next &&
+                model?.isPlaying == playing) return
+            val previousRecording = binding?.recording
+            val previous = model.takeIf { sameFormat && previousRecording === recording }
+            val value = LibraryRecordingRow(
+                recordingId = recording.id,
+                title = recording.displayName,
+                subtitle = previous?.subtitle ?: (formatSavedRecordingDuration(context, recording.durationMillis) +
+                    " \u2022 " + formatShortFileSize(recording.sizeBytes)),
+                timestamp = previous?.timestamp ?: formatRecordingStartTimestamp(context, recording.startedAtMillis),
+                selected = recording.id in state.selectedIds,
+                selectionActive = state.selectionActive,
+                interactionsEnabled = next.enabled,
+                edges = checkNotNull(entry.edges),
+                expanded = next.expanded,
+                isPlaying = playing,
+                activationLabel = if (next.info) context.getString(R.string.recording_details_hide) else null,
+            )
+            workObserver?.rowBound(entry.key)
             if (binding?.key != entry.key ||
                 (previousRecording != null && previousRecording !== recording &&
                     !sameRecordingActionTarget(previousRecording, recording))) {
                 // A reused catalog ID must not carry a held gesture into a different asset.
                 retire()
             }
-            if (expansion != null && entry.row?.expanded == true && binding?.info != entry.info) releaseExpansion()
+            if (expansion != null && next.expanded && plan.info != next.info) releaseExpansion()
             binding = entry
+            plan = next
+            owner = state.expandedOwner.takeIf { next.expanded }
+            model = value
             boundRevision = rowUpdates.bindingRevision
             boundFormattingRevision = formattingRevision
             row.setEnvironment(environment)
-            val model = checkNotNull(entry.row)
-            row.importantForAccessibility = if (entry.modalHidden) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            row.importantForAccessibility = if (next.modalHidden) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 else View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            row.setHeaderView(if (entry.rename) inlineHost.renameHeader(model.recordingId) else null)
-            row.bind(model, guardedActions.copy(
-                activate = guardedActions.activate.takeIf { currentActions.activate != null },
-                longClick = guardedActions.longClick.takeIf { currentActions.longClick != null && !entry.info },
-                pointerLongClick = guardedActions.pointerLongClick.takeIf {
-                    currentActions.pointerLongClick != null && currentActions.longClick != null && !entry.info },
-                leadingLongClick = guardedActions.leadingLongClick.takeIf {
-                    currentActions.leadingLongClick != null && !entry.info }))
-            if (model.expanded && expansion == null) {
+            row.setHeaderView(if (next.rename) inlineHost.renameHeader(recording.id) else null)
+            row.bind(value, if (next.info) infoActions else guardedActions)
+            if (next.expanded && expansion == null) {
                 val token = Any()
                 expansionToken = token
                 row.onExpansionExit = {
-                    if (expansionToken === token && binding?.row?.expanded == false) releaseExpansion()
+                    if (expansionToken === token && model?.expanded == false) releaseExpansion()
                 }
-                val lease = if (entry.info) inlineHost.createInfo(context, model.recordingId)
-                    else inlineHost.create(context, model.recordingId)
+                val lease = if (next.info) inlineHost.createInfo(context, recording.id)
+                    else inlineHost.create(context, recording.id)
                 expansion = lease
                 row.setExpansionView(lease.view)
                 lease.setPresentationAttached(attached)
             }
-            expansion?.apply {
-                setEnvironment(environment)
-                bind(checkNotNull(entry.recording), entry.expandedOwner, model.expanded,
-                    entry.screenActive && model.expanded && attached, entry.trimRequested, entry.waveformReadAllowed)
-            }
+            expansion?.setEnvironment(environment)
+            bindExpansion()
         }
 
         fun presentationAttached(value: Boolean) {
             attached = value
             expansion?.setPresentationAttached(value)
-            val entry = binding ?: return
-            expansion?.bind(checkNotNull(entry.recording), entry.expandedOwner,
-                entry.row?.expanded == true, entry.screenActive && entry.row?.expanded == true && value,
-                entry.trimRequested, entry.waveformReadAllowed)
+            bindExpansion()
+        }
+
+        private fun bindExpansion() {
+            val recording = binding?.recording ?: return
+            expansion?.bind(recording, owner, plan.expanded, plan.preview && attached, plan.trim, plan.waveform)
         }
 
         private fun releaseExpansion() {
@@ -813,6 +781,8 @@ internal class ReverbLibraryListView(
         fun retire() {
             row.setHeaderView(null)
             binding = null
+            owner = null
+            model = null
             boundRevision = -1L
             boundFormattingRevision = -1L
             val failure = closePreservingPrimaryFailure(null, ::releaseExpansion)
