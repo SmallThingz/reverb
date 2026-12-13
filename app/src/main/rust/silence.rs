@@ -378,8 +378,7 @@ fn decode(bytes: &[u8]) -> f64 {
 
 // An f64 arena contains packed results followed by shared channel scratch.
 // The last two slots cache Hann width and gain across full/partial windows.
-#[no_mangle]
-extern "C" fn reverb_silence_words(n: i32, channels: i32) -> i32 {
+fn reverb_silence_words(n: i32, channels: i32) -> i32 {
     if !(512..=8192).contains(&n) || !(n as u32).is_power_of_two() || !(1..=2).contains(&channels) {
         return 0;
     }
@@ -387,10 +386,9 @@ extern "C" fn reverb_silence_words(n: i32, channels: i32) -> i32 {
     2 * channels * bins + 4 * channels + 7 + 6 * n + 2 * bins + 2 + GATE_WORDS as i32
 }
 
-/// Safety: C establishes the geometry, alignment, capacity and disjointness.
+/// Safety: JNI adapter establishes the geometry, alignment, capacity and disjointness.
 /// One exclusive, zero-initialized arena per analyzer, reused at fixed geometry.
-#[no_mangle]
-unsafe extern "C" fn reverb_silence_analyze(
+unsafe fn reverb_silence_analyze(
     storage: *mut f64,
     pcm: *mut u8,
     n: i32,
@@ -796,9 +794,8 @@ fn min_power(points: &[i32]) -> f64 {
         .map_or(f64::INFINITY, |db| power(db as f64))
 }
 
-/// Safety: the C adapter checks aligned arena capacity, dimensions and curve length.
-#[no_mangle]
-unsafe extern "C" fn reverb_silence_config(
+/// Safety: the JNI adapter checks aligned arena capacity, dimensions and curve length.
+unsafe fn reverb_silence_config(
     data: *mut f64,
     n: i32,
     ch: i32,
@@ -836,8 +833,7 @@ unsafe extern "C" fn reverb_silence_config(
 
 // Diagnostics can ask about custom thresholds, independently of the live clock.
 // A negative len requests a boundary mask instead of classification.
-#[no_mangle]
-unsafe extern "C" fn reverb_silence_probe(
+unsafe fn reverb_silence_probe(
     data: *const f64,
     n: i32,
     ch: i32,
@@ -875,8 +871,7 @@ unsafe extern "C" fn reverb_silence_probe(
 
 // Fit 11 logarithmic control points from the 96 observed buckets. Adjacent
 // knots cover overlapping buckets; an entirely unmeasured interval uses -56 dB.
-#[no_mangle]
-extern "C" fn reverb_silence_calibrate(
+fn reverb_silence_calibrate(
     peaks: &[f32; 96],
     hz: &[i32; 11],
     limit: i32,
@@ -902,4 +897,197 @@ extern "C" fn reverb_silence_calibrate(
         let v = (measured + clearance).clamp(-96., -6.) as f64;
         *db = unsafe { ceil(-v - 0.5) } as i32 * -1;
     }
+}
+
+// JNI uses the caller's fixed direct scratch, never a pinned Java array for FFT work.
+use crate::jni::{Env, Object};
+use core::ptr::{null, null_mut};
+
+#[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_scratchBytes"]
+pub extern "system" fn scratch_bytes(_: Env, _: Object, n: i32, ch: i32) -> i32 {
+    reverb_silence_words(n, ch) * 8
+}
+
+// Sizes come from reverb_silence_words: <= 8192 frames, two channels, four-byte PCM.
+unsafe fn workspace(env: Env, scratch: Object, words: i32, extra: i32) -> Option<*mut f64> {
+    let j = &**env;
+    if words == 0
+        || scratch.is_null()
+        || (j.direct_capacity)(env, scratch) < i64::from(words * 8 + extra)
+    {
+        return None;
+    }
+    let p = (j.direct_address)(env, scratch).cast::<f64>();
+    (!p.is_null() && p.is_aligned()).then_some(p)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_analyzeNative"]
+pub unsafe extern "system" fn analyze_native(
+    env: Env,
+    _: Object,
+    scratch: Object,
+    bytes: Object,
+    frames: i32,
+    n: i32,
+    ch: i32,
+    width: i32,
+    rate: i32,
+    observe: i32,
+    hop: i32,
+) -> i32 {
+    let words = reverb_silence_words(n, ch);
+    if words == 0 || !(1..=n).contains(&frames) || !matches!(width, 1 | 2 | 4) || bytes.is_null() {
+        return -1;
+    }
+    let count = frames * ch * width;
+    let used = if hop < 0 { n * ch * width } else { count };
+    let Some(data) = workspace(env, scratch, words, used) else {
+        return -1;
+    };
+    let j = &**env;
+    if (j.get_array_length)(env, bytes) < count {
+        return -1;
+    }
+    let pcm = data.add(words as usize).cast::<u8>();
+    (j.get_byte_region)(env, bytes, 0, count, pcm.cast());
+    if (j.exception_check)(env) != 0 {
+        return -1;
+    }
+    let status = reverb_silence_analyze(data, pcm, n, ch, width, frames, rate, observe, hop);
+    pcm.write_bytes(0, used as usize);
+    status
+}
+
+unsafe fn read_curve(env: Env, points: Object, curve: &mut [i32; 32]) -> i32 {
+    if points.is_null() {
+        return 0;
+    }
+    let j = &**env;
+    let len = (j.get_array_length)(env, points);
+    if !(4..=32).contains(&len) || len % 2 != 0 {
+        return -1;
+    }
+    (j.get_int_region)(env, points, 0, len, curve.as_mut_ptr());
+    if (j.exception_check)(env) != 0 {
+        -1
+    } else {
+        len
+    }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_configureNative"]
+pub unsafe extern "system" fn configure_native(
+    env: Env,
+    _: Object,
+    scratch: Object,
+    n: i32,
+    ch: i32,
+    rate: i32,
+    enabled: u8,
+    points: Object,
+) -> i32 {
+    let p = workspace(env, scratch, reverb_silence_words(n, ch), 0);
+    let mut curve = [0; 32];
+    let len = read_curve(env, points, &mut curve);
+    let Some(p) = p else { return -1 };
+    if len <= 0 {
+        return -1;
+    }
+    reverb_silence_config(p, n, ch, rate, enabled.into(), curve.as_ptr(), len)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_probeNative"]
+pub unsafe extern "system" fn probe_native(
+    env: Env,
+    _: Object,
+    scratch: Object,
+    n: i32,
+    ch: i32,
+    rate: i32,
+    frames: i32,
+    invalid: u8,
+    thresholds: Object,
+    points: Object,
+    scale: f64,
+    start: u8,
+) -> i32 {
+    let Some(p) = workspace(env, scratch, reverb_silence_words(n, ch), 0) else {
+        return -1;
+    };
+    if thresholds.is_null() {
+        return reverb_silence_probe(
+            p,
+            n,
+            ch,
+            rate,
+            frames,
+            invalid.into(),
+            null(),
+            null(),
+            if start != 0 { -1 } else { -2 },
+            scale,
+        );
+    }
+    let j = &**env;
+    let mut curve = [0; 32];
+    let len = read_curve(env, points, &mut curve);
+    if len < 0 || (j.get_array_length)(env, thresholds) != n / 2 + 1 {
+        return -1;
+    }
+    // Only the diagnostic classification borrows the read-only threshold array.
+    let values = (j.get_double_elements)(env, thresholds, null_mut());
+    if values.is_null() {
+        return -1;
+    }
+    let result = reverb_silence_probe(
+        p,
+        n,
+        ch,
+        rate,
+        frames,
+        invalid.into(),
+        values,
+        curve.as_ptr(),
+        len,
+        scale,
+    );
+    const JNI_ABORT: i32 = 2;
+    (j.release_double_elements)(env, thresholds, values, JNI_ABORT);
+    result
+}
+
+#[export_name = "Java_app_smallthingz_reverb_SilenceSpectrum_calibrateNative"]
+pub unsafe extern "system" fn calibrate_native(
+    env: Env,
+    _: Object,
+    peaks: Object,
+    knots: Object,
+    limit: i32,
+    clearance: f32,
+) -> Object {
+    let j = &**env;
+    if peaks.is_null()
+        || knots.is_null()
+        || (j.get_array_length)(env, peaks) != 96
+        || (j.get_array_length)(env, knots) != 11
+    {
+        return null_mut();
+    }
+    let mut input = [0.0; 96];
+    let mut hz = [0; 11];
+    let mut db = [0; 11];
+    (j.get_float_region)(env, peaks, 0, 96, input.as_mut_ptr());
+    if (j.exception_check)(env) != 0 {
+        return null_mut();
+    }
+    (j.get_int_region)(env, knots, 0, 11, hz.as_mut_ptr());
+    if (j.exception_check)(env) != 0 {
+        return null_mut();
+    }
+    reverb_silence_calibrate(&input, &hz, limit, clearance, &mut db);
+    let result = (j.new_int_array)(env, 11);
+    if !result.is_null() {
+        (j.set_int_region)(env, result, 0, 11, db.as_ptr());
+    }
+    result
 }

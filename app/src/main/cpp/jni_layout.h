@@ -19,13 +19,18 @@ JNI_SLOT(CallBooleanMethodA, 39);
 JNI_SLOT(CallVoidMethodA, 63);
 JNI_SLOT(GetArrayLength, 171);
 JNI_SLOT(NewByteArray, 176);
+JNI_SLOT(NewIntArray, 179);
 JNI_SLOT(NewFloatArray, 181);
 JNI_SLOT(GetIntArrayElements, 187);
+JNI_SLOT(GetDoubleArrayElements, 190);
 JNI_SLOT(ReleaseIntArrayElements, 195);
+JNI_SLOT(ReleaseDoubleArrayElements, 198);
 JNI_SLOT(GetByteArrayRegion, 200);
+JNI_SLOT(GetIntArrayRegion, 203);
 JNI_SLOT(GetLongArrayRegion, 204);
 JNI_SLOT(GetFloatArrayRegion, 205);
 JNI_SLOT(SetByteArrayRegion, 208);
+JNI_SLOT(SetIntArrayRegion, 211);
 JNI_SLOT(SetLongArrayRegion, 212);
 JNI_SLOT(SetFloatArrayRegion, 213);
 JNI_SLOT(GetPrimitiveArrayCritical, 222);
@@ -34,6 +39,6 @@ JNI_SLOT(ExceptionCheck, 228);
 JNI_SLOT(GetDirectBufferAddress, 230);
 JNI_SLOT(GetDirectBufferCapacity, 231);
 _Static_assert(sizeof(jvalue) == sizeof(jlong) && _Alignof(jvalue) == _Alignof(jlong), "jvalue");
-_Static_assert(sizeof(jboolean) == 1 && sizeof(jint) == 4 && sizeof(jlong) == 8, "JNI scalar widths");
+_Static_assert(sizeof(jboolean) == 1 && sizeof(jint) == 4 && sizeof(jlong) == 8 && sizeof(jdouble) == 8, "JNI scalar widths");
 #undef JNI_SLOT
 #undef JNI_TABLE

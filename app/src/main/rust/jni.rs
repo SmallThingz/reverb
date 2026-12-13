@@ -32,20 +32,28 @@ pub(crate) struct Table {
     pub get_array_length: unsafe extern "system" fn(Env, Object) -> i32,
     _slots_172_to_175: [*const c_void; 4],
     pub new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
-    _slots_177_to_180: [*const c_void; 4],
+    _slots_177_to_178: [*const c_void; 2],
+    pub new_int_array: unsafe extern "system" fn(Env, i32) -> Object,
+    _slot_180: *const c_void,
     pub new_float_array: unsafe extern "system" fn(Env, i32) -> Object,
     _slots_182_to_186: [*const c_void; 5],
     pub get_int_elements: unsafe extern "system" fn(Env, Object, *mut u8) -> *mut i32,
-    _slots_188_to_194: [*const c_void; 7],
+    _slots_188_to_189: [*const c_void; 2],
+    pub get_double_elements: unsafe extern "system" fn(Env, Object, *mut u8) -> *mut f64,
+    _slots_191_to_194: [*const c_void; 4],
     pub release_int_elements: unsafe extern "system" fn(Env, Object, *mut i32, i32),
-    _slots_196_to_199: [*const c_void; 4],
+    _slots_196_to_197: [*const c_void; 2],
+    pub release_double_elements: unsafe extern "system" fn(Env, Object, *mut f64, i32),
+    _slot_199: *const c_void,
     pub get_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i8),
-    _slots_201_to_203: [*const c_void; 3],
+    _slots_201_to_202: [*const c_void; 2],
+    pub get_int_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i32),
     pub get_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i64),
     pub get_float_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut f32),
     _slots_206_to_207: [*const c_void; 2],
     pub set_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i8),
-    _slots_209_to_211: [*const c_void; 3],
+    _slots_209_to_210: [*const c_void; 2],
+    pub set_int_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i32),
     pub set_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i64),
     pub set_float_region: unsafe extern "system" fn(Env, Object, i32, i32, *const f32),
     _slots_214_to_221: [*const c_void; 8],
@@ -70,13 +78,18 @@ const _: () = {
     assert!(offset_of!(Table, call_void_a) == 63 * pointer);
     assert!(offset_of!(Table, get_array_length) == 171 * pointer);
     assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
+    assert!(offset_of!(Table, new_int_array) == 179 * pointer);
     assert!(offset_of!(Table, new_float_array) == 181 * pointer);
     assert!(offset_of!(Table, get_int_elements) == 187 * pointer);
+    assert!(offset_of!(Table, get_double_elements) == 190 * pointer);
     assert!(offset_of!(Table, release_int_elements) == 195 * pointer);
+    assert!(offset_of!(Table, release_double_elements) == 198 * pointer);
     assert!(offset_of!(Table, get_byte_region) == 200 * pointer);
+    assert!(offset_of!(Table, get_int_region) == 203 * pointer);
     assert!(offset_of!(Table, get_long_region) == 204 * pointer);
     assert!(offset_of!(Table, get_float_region) == 205 * pointer);
     assert!(offset_of!(Table, set_byte_region) == 208 * pointer);
+    assert!(offset_of!(Table, set_int_region) == 211 * pointer);
     assert!(offset_of!(Table, set_long_region) == 212 * pointer);
     assert!(offset_of!(Table, set_float_region) == 213 * pointer);
     assert!(offset_of!(Table, get_critical) == 222 * pointer);
