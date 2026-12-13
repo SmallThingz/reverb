@@ -407,14 +407,14 @@ internal fun verifyNativeLibraryInlineCurrent(i: Instrumentation, report: String
             // pinned asset. This is a controlled read-result boundary, not a storage rename.
             val refreshed = last.copy(displayName = "Metadata enrichment.wav")
             check(sameRecordingActionTarget(last, refreshed))
-            main { screen().owner.reconcileTransientRecordings(mapOf(last.id to last), mapOf(last.id to refreshed)) }
+            main { screen().owner.reconcileTransientRecordings(listOf(last), LibraryTargets(listOf(refreshed), emptySet())) }
             current.await(i, "same-asset metadata reconciliation") {
                 screen().currentState()?.renameRecording?.displayName == refreshed.displayName
             }
             main {
                 check(editor() === initial && initial.text.toString() == draft) { "Metadata refresh erased the edited draft" }
                 check(initial.selectionStart == draft.length - 6 && initial.selectionEnd == draft.length && initial.isFocused)
-                screen().owner.reconcileTransientRecordings(mapOf(last.id to refreshed), mapOf(last.id to last))
+                screen().owner.reconcileTransientRecordings(listOf(refreshed), LibraryTargets(listOf(last), emptySet()))
             }
             current.await(i, "original metadata restored without replacing draft") {
                 screen().currentState()?.renameRecording?.displayName == last.displayName

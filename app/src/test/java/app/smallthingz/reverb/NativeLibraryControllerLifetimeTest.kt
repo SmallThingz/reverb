@@ -35,6 +35,17 @@ class NativeLibraryControllerLifetimeTest {
     private val writable = foreign.copy(id = "content://media/external/audio/media/2", fileIdentity = "two")
     private val file = foreign.copy(id = "/synthetic/local.wav", storageType = RecordingStorageType.FILE)
 
+    @Test fun everyRefreshIndexKeepsLastDuplicateAndCanResolveNewTransientOwners() {
+        val rows = List(40) { file.copy(id = "clip-$it") } + listOf(foreign, writable, foreign.copy(fileIdentity = "new"))
+        val all = rows.mapTo(mutableSetOf()) { it.id }
+        val subset = setOf(foreign.id, "clip-7", "missing")
+        val expected = rows.associateBy { it.id }
+        for (owners in listOf(emptySet(), subset, all)) {
+            val index = LibraryTargets(rows, owners, setOf(writable.id))
+            for (id in all + "missing") assertSame(expected[id], index[id])
+        }
+    }
+
     private fun partition(batch: List<RecordingEntity>): RecordingDeletionPlan {
         val (prompt, undo) = batch.partition { it == foreign }
         return RecordingDeletionPlan(undo, prompt.map {

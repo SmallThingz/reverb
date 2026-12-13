@@ -386,15 +386,15 @@ internal class NativeLibraryController(
         val visible = if (visibleDirty || lastVisible == null) {
             visibleDirty = false
             // One snapshot pass. Acknowledgement still sees rows hidden by active jobs.
-            val identities = LinkedHashMap<String, String>(recordings.size)
             val rows = ArrayList<RecordingEntity>(recordings.size)
-            for (row in recordings) {
-                if (row.id in pendingDeletions) continue
-                identities[row.id] = row.fileIdentity
-                if (pendingOutputIdentities.isEmpty() || !recordingOwnedByPendingSave(row, pendingOutputIdentities))
-                    rows.add(row)
+            visibleRecordingIdentities = buildMap(recordings.size) {
+                for (row in recordings) {
+                    if (row.id in pendingDeletions) continue
+                    put(row.id, row.fileIdentity)
+                    if (pendingOutputIdentities.isEmpty() || !recordingOwnedByPendingSave(row, pendingOutputIdentities))
+                        rows.add(row)
+                }
             }
-            visibleRecordingIdentities = identities
             rows
         } else checkNotNull(lastVisible)
         if (visible != lastVisible) {
@@ -439,20 +439,26 @@ internal class NativeLibraryController(
             val callback = input.callbacks.onExpandedRecordingActiveChange
             expandedEffect = scope.launch { callback(expandedId != null) }
         }
+        val plan = LibraryRouter.route(0x4c530006,
+            (if (hasLoaded) 1 else 0) or (if (saveJobsReadiness.loaded) 2 else 0) or
+            (if (loadFailed) 4 else 0) or (if (saveJobsReadiness.recoveryFailure != null) 8 else 0) or
+            (if (deletionState.acceptsDeletions) 16 else 0) or (if (checkingDeletionConsent) 32 else 0) or
+            (if (awaitingDeletionPrompt) 64 else 0) or
+            (if (automaticPlaybackOwner != null && expandedRecordingOwner === automaticPlaybackOwner) 128 else 0) or
+            (if (waveformCatalogReady) 256 else 0))
         publish(NativeLibraryPresentation(
             list = LibraryNativeListState(lastListItems, selection, selected,
                 activeMutationRecordingIds, localTrimBusyIds, expandedRecordingOwner,
                 trimRequestRecordingId, input.active, infoRecording?.id, renameRecording?.id, playingRecording,
-                waveformReadAllowed = automaticPlaybackOwner == null ||
-                    expandedRecordingOwner !== automaticPlaybackOwner || waveformCatalogReady),
+                waveformReadAllowed = plan and 8 != 0),
             recordings = visible,
-            hasLoaded = hasLoaded && saveJobsReadiness.loaded,
-            loadFailed = loadFailed || saveJobsReadiness.recoveryFailure != null,
+            hasLoaded = plan and 1 != 0,
+            loadFailed = plan and 2 != 0,
             isRefreshing = isRefreshing,
             selectedCount = selection.size,
             selectionHasBusyMutation = if (selection.size < activeMutationRecordingIds.size)
                 selection.any { it in activeMutationRecordingIds } else activeMutationRecordingIds.any { it in selection },
-            acceptsDeletions = deletionState.acceptsDeletions && !checkingDeletionConsent && !awaitingDeletionPrompt,
+            acceptsDeletions = plan and 4 != 0,
             undo = undoNotice,
             menuRecording = contextMenuRecordingId?.let { id -> visible.firstOrNull { it.id == id } },
             renameRecording = renameRecording,
@@ -689,66 +695,36 @@ internal class NativeLibraryController(
         syncSelectionActive()
     }
 
-    fun reconcileSelection(currentById: Map<String, RecordingEntity>) {
-        selectedIds.keys.toList().forEach { id ->
-            val previous = selectedIds[id]
-            val updated = currentById[id]
-            if (previous == null || updated == null || !sameRecordingActionTarget(previous, updated)) {
-                selectedIds.remove(id)
-            } else if (previous != updated) {
-                selectedIds[id] = updated
-            }
-        }
-        syncSelectionActive()
-    }
-
-    // Only selection or deletion needs a full ID index. Transient owners need a
-    // bounded number of lookups; lastOrNull preserves associateBy's duplicate rule.
     private fun reconcileCatalog(
         previousRows: List<RecordingEntity>?,
         rows: List<RecordingEntity>,
-        index: Map<String, RecordingEntity>? = null,
+        current: LibraryTargets = LibraryTargets(rows, selectedIds.keys),
     ) {
-        val byId = index ?: if (selectedIds.isEmpty()) null else rows.associateBy { it.id }
-        reconcileSelection(byId.orEmpty())
-        if (previousRows == null) return
+        selectedIds.reconcile(current)
+        syncSelectionActive()
+        if (previousRows != null) reconcileTransientRecordings(previousRows, current)
+    }
+
+    fun reconcileTransientRecordings(previousRows: List<RecordingEntity>, current: LibraryTargets) {
         if (contextMenuRecordingId == null && renameRecording == null && infoRecording == null && expandedRecordingOwner == null) {
             setExpandedRecording(null, cancelRestore = false)
             return
         }
-        reconcileTransient(
-            { id -> previousRows.lastOrNull { it.id == id } },
-            { id -> if (byId != null) byId[id] else rows.lastOrNull { it.id == id } },
-        )
-    }
-
-    fun reconcileTransientRecordings(
-        previousById: Map<String, RecordingEntity>,
-        storedById: Map<String, RecordingEntity>,
-    ) = reconcileTransient(previousById::get, storedById::get)
-
-    private fun reconcileTransient(
-        old: (String) -> RecordingEntity?,
-        stored: (String) -> RecordingEntity?,
-    ) {
-        fun retainId(id: String?): String? {
+        fun retained(id: String?): String? {
             id ?: return null
-            val previous = old(id) ?: return null
-            val current = stored(id) ?: return null
-            return id.takeIf { sameRecordingActionTarget(previous, current) }
+            val old = previousRows.lastOrNull { it.id == id } ?: return null
+            val next = current[id] ?: return null
+            return id.takeIf { sameRecordingActionTarget(old, next) }
         }
+        fun updated(old: RecordingEntity?): RecordingEntity? =
+            old?.let { current[it.id]?.takeIf { next -> sameRecordingActionTarget(old, next) } }
 
-        contextMenuRecordingId = retainId(contextMenuRecordingId)
-        renameRecording = renameRecording?.let { previous ->
-            stored(previous.id)?.takeIf { current -> sameRecordingActionTarget(previous, current) }
-        }
-        infoRecording = infoRecording?.let { previous ->
-            stored(previous.id)?.takeIf { current -> sameRecordingActionTarget(previous, current) }
-        }
-
-        val retainedExpandedId = retainId(expandedRecordingOwner?.recordingId)
-        setExpandedRecording(retainedExpandedId, cancelRestore = false)
-        trimRequestRecordingId = retainId(trimRequestRecordingId)?.takeIf { it == retainedExpandedId }
+        contextMenuRecordingId = retained(contextMenuRecordingId)
+        renameRecording = updated(renameRecording)
+        infoRecording = updated(infoRecording)
+        val expanded = retained(expandedRecordingOwner?.recordingId)
+        setExpandedRecording(expanded, cancelRestore = false)
+        trimRequestRecordingId = retained(trimRequestRecordingId)?.takeIf { it == expanded }
     }
 
     private fun pendingSaveSectionChanged() {
@@ -841,7 +817,7 @@ internal class NativeLibraryController(
                 waveformCatalogReady = true
                 if (openingPlayback != null || automaticPlaybackOwner != null) invalidate()
                 hasLoaded = true
-                val storedById = stored.associateBy { it.id }
+                val storedById = LibraryTargets(stored, selectedIds.keys, pendingDeletions.keys)
                 reconcileCatalog(previous, stored, storedById)
                 if (deletionState.committedInBackground) {
                     // deleteInBackground owns failure reporting through the process feedback
@@ -1287,6 +1263,29 @@ internal class NativeLibraryController(
     }
 
     private class ObservedRecordingMap(private val changed: () -> Unit) : LinkedHashMap<String, RecordingEntity>() {
+        // Iterator edits bypass overridden put/remove. Invalidate the frozen
+        // selection once, before its synchronous owner callback, even on failure.
+        fun reconcile(current: LibraryTargets) {
+            if (isEmpty()) return
+            var dirty = false
+            try {
+                val cursor = entries.iterator()
+                while (cursor.hasNext()) {
+                    val entry = cursor.next()
+                    val next = current[entry.key]
+                    if (next == null || !sameRecordingActionTarget(entry.value, next)) {
+                        cursor.remove()
+                        dirty = true
+                    } else if (entry.value != next) {
+                        entry.setValue(next)
+                        dirty = true
+                    }
+                }
+            } finally {
+                if (dirty) changed()
+            }
+        }
+
         override fun put(key: String, value: RecordingEntity): RecordingEntity? {
             val previous = super.put(key, value)
             if (previous != value) changed()
@@ -1304,3 +1303,37 @@ internal fun libraryRecordingsAfterRename(
     original: RecordingEntity,
     renamed: RecordingEntity,
 ): List<RecordingEntity> = recordings.map { if (sameRecordingActionTarget(it, original)) renamed else it }
+
+
+/** Immutable, refresh-local lookup. A missing selected row is remembered as
+ * null; menu/player IDs and any owners added reentrantly can still scan the
+ * full source. Duplicate IDs always use the last row, like associateBy. */
+internal class LibraryTargets(
+    private val rows: List<RecordingEntity>,
+    selection: Set<String>,
+    pending: Set<String> = emptySet(),
+) {
+    private val index: Map<String, RecordingEntity?>?
+    private val sparse: Boolean
+
+    init {
+        val count = (selection.size.toLong() + pending.size).coerceAtMost(65535).toInt()
+        val counts = (rows.size.coerceAtMost(65535) shl 16) or count
+        val mode = LibraryRouter.route(0x4c530005, counts)
+        sparse = mode == 1
+        index = when (mode) {
+            1 -> buildMap(count) {
+                for (id in selection) put(id, null)
+                for (id in pending) put(id, null)
+                for (row in rows) if (containsKey(row.id)) put(row.id, row)
+            }
+            2 -> buildMap(rows.size) { for (row in rows) put(row.id, row) }
+            else -> null
+        }
+    }
+
+    operator fun get(id: String): RecordingEntity? {
+        if (index != null && (!sparse || index.containsKey(id))) return index[id]
+        return rows.lastOrNull { it.id == id }
+    }
+}

@@ -95,9 +95,59 @@ pub fn binding(facts: i32) -> i32 {
         | ((facts & 256) >> 1)
 }
 
+/// Catalog lookups are ephemeral. Avoid an index for a bounded number of
+/// owners; index only requested IDs for sparse multiselect, all IDs for
+/// dense selections. Packed counts saturate at 65,535; only cost changes.
+pub fn lookup(counts: i32) -> i32 {
+    let rows = (counts as u32) >> 16;
+    let owners = counts as u32 & 0xffff;
+    if rows == 0 || owners <= 2 {
+        0
+    } else if owners * 2 < rows {
+        1
+    } else {
+        2
+    }
+}
+
+/// A visible catalog is not "ready" until the jobs have also loaded.
+/// A process prompt blocks the trash button but must not block waveform
+/// proof or make an unopened player visible.
+pub fn publication(facts: i32) -> i32 {
+    let loaded = facts & 3 == 3;
+    let failed = facts & 12 != 0;
+    let trash = facts & 112 == 16;
+    let waveform = facts & 384 != 128;
+    i32::from(loaded)
+        | (i32::from(failed) << 1)
+        | (i32::from(trash) << 2)
+        | (i32::from(waveform) << 3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_catalog_sized_lookup_for_a_sparse_selection() {
+        assert_eq!(lookup(512 << 16), 0);
+        assert_eq!(lookup(512 << 16 | 2), 0);
+        assert_eq!(lookup(512 << 16 | 3), 1);
+        assert_eq!(lookup(512 << 16 | 256), 2);
+        assert_eq!(lookup(-1), 2);
+        assert_eq!(lookup(-65536 | 1024), 1);
+    }
+
+    #[test]
+    fn playback_proof_is_independent_of_catalog_readiness_and_consent() {
+        for facts in 0..512 {
+            let plan = publication(facts);
+            assert_eq!(plan & 1 != 0, facts & 1 != 0 && facts & 2 != 0);
+            assert_eq!(plan & 2 != 0, facts & 4 != 0 || facts & 8 != 0);
+            assert_eq!(plan & 4 != 0, facts & 16 != 0 && facts & 96 == 0);
+            assert_eq!(plan & 8 != 0, facts & 128 == 0 || facts & 256 != 0);
+        }
+    }
 
     #[test]
     fn modal_actions_preview_and_waveform_proof_have_separate_lifetimes() {

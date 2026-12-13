@@ -263,6 +263,14 @@ changed environment, changed insets, unpublished input, transient presentation
 and pending reveal bits. Zero retains the tree untouched; result bits 0–4
 cancel a reveal, reset scroll on open, reconcile, retheme and remeasure.
 
+`library_lookup(counts)` takes catalog size and lookup owners in the high
+and low 16 bits, each capped at 65535. Results 0–2 choose a direct scan,
+sparse or full index. IDs and deletion authority never cross this boundary.
+
+`library_publication(facts)` takes catalog and job loaded, catalog and job
+failed, trash permitted, consent check, prompt, automatic player open,
+waveform proof. Bits 0–3 return ready, failed, trash and waveform enabled.
+
 `library_binding(facts)` takes Info shown/here, rename shown/here, open
 player, blocked, fresh waveform proof, active and trim requested. Output bits
 0–7: Info, rename, hidden by modal, expanded, enabled, waveform permitted,

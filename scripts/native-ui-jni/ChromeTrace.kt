@@ -87,6 +87,9 @@ fun main() {
     for (delay in longArrayOf(500L, 1000L, 16000L, 30000L)) println(LibraryRouter.incident(2, 0, delay))
     for (facts in 0..255) println(LibraryRouter.route(0x4c530003, facts))
     for (facts in 0..511) println(LibraryRouter.route(0x4c530004, facts))
+    for (facts in 0..511) println(LibraryRouter.route(0x4c530006, facts))
+    for (rows in intArrayOf(0, 1, 5, 512, 65535)) for (owners in intArrayOf(0, 1, 2, 3, 255, 256, 65535))
+        println(LibraryRouter.route(0x4c530005, (rows shl 16) or owners))
     for (facts in 0..8191) {
         println(LibraryRouter.route(0x4c530001, facts))
         println(LibraryRouter.route(0x4c530002, facts))

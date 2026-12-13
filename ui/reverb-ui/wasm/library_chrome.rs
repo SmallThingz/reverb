@@ -199,6 +199,16 @@ pub extern "C" fn library_host(facts: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn library_lookup(counts: i32) -> i32 {
+    reverb_ui::library_rows::lookup(counts)
+}
+
+#[no_mangle]
+pub extern "C" fn library_publication(facts: i32) -> i32 {
+    reverb_ui::library_rows::publication(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn library_binding(facts: i32) -> i32 {
     reverb_ui::library_rows::binding(facts)
 }

@@ -7,11 +7,13 @@ const SAME_ASSET: i32 = 1;
 const SAME_ACTION: i32 = 2;
 const KEEP_METADATA: i32 = 4;
 const KEEP_SEEN: i32 = 8;
+const CHECK_WAVEFORM: i32 = 16;
+const REUSE_ROW: i32 = 32;
 
 // Rows already share id and storage. A provider's identity comparison includes
 // native document proofs, so the platform supplies that result exactly once.
-#[export_name = "Java_app_smallthingz_reverb_CatalogWire_reconcile"]
-extern "system" fn reconcile(
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_project"]
+extern "system" fn project(
     _: Env,
     _: Object,
     file: u8,
@@ -20,6 +22,9 @@ extern "system" fn reconcile(
     proof: u8,
     metadata: u8,
     missing: u8,
+    same_row: u8,
+    waveform: u8,
+    revision: u8,
 ) -> i32 {
     let mut policy = match (old != 0, new != 0) {
         (true, true) if proof != 0 => SAME_ASSET | SAME_ACTION | KEEP_METADATA,
@@ -29,10 +34,30 @@ extern "system" fn reconcile(
         (true, false) if file != 0 => SAME_ASSET | KEEP_METADATA, // transient stat failure
         (true, false) => KEEP_METADATA,           // provider cannot prove the previous revision
     };
+    if policy & SAME_ACTION != 0 && waveform != 0 && revision != 0 {
+        policy |= CHECK_WAVEFORM;
+    }
     if missing == 0 && policy & KEEP_METADATA != 0 {
         policy |= KEEP_SEEN;
+        // The platform scan may hand back the same immutable row. A partial
+        // cache still needs clearing and a complete one still needs validation.
+        if same_row != 0 && ((waveform == 0 && revision == 0) || policy & CHECK_WAVEFORM != 0) {
+            policy |= REUSE_ROW;
+        }
     }
     policy
+}
+
+// Absence records its first observation only. Unavailability never edits the
+// catalog or admits a waveform/identity check as though the row were present.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_observe"]
+extern "system" fn observe(_: Env, _: Object, present: u8, missing: u8, was_missing: u8) -> i32 {
+    match (present != 0, missing != 0, was_missing != 0) {
+        (true, false, false) => 1,
+        (true, false, true) => 2,
+        (false, true, false) => 3,
+        _ => 0,
+    }
 }
 
 // Preserve field spelling (including leading signs and zeroes). Path, catalog,

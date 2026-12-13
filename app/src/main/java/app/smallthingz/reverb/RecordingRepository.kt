@@ -1260,27 +1260,11 @@ object RecordingRepository {
         val hiddenSources = fileCopySourceIdsToHide(existingById, scanned, copies)
         val imported = if (hiddenSources.isEmpty()) scanned else scanned.filterNot { it.id in hiddenSources }
         val nowMillis = System.currentTimeMillis()
-        val importedIds = HashSet<String>(imported.size)
-        val updates = ArrayList<RecordingEntity>()
         // Publish proof only after this entire directory reconciliation succeeds.
         val directoryWaveformRevisions = observedWaveformRevisions?.let { mutableMapOf<String, String>() }
-        imported.forEach { observed ->
-            val merged = mergeObservedRecording(existingById[observed.id], observed, nowMillis)
-            importedIds += merged.id
-            if (existingById[merged.id] != merged) updates += merged
-            if (observed.fileIdentity.isNotBlank()) {
-                recordObservedWaveformRevision(merged, directoryWaveformRevisions)
-            }
-        }
-
-        existing.asSequence()
-            .filter { it.id !in importedIds && it.id !in hiddenSources }
-            .forEach { recording ->
-                // Never convert a scan gap into catalog deletion. Provider visibility,
-                // removable storage, and persisted permissions can all recover later.
-                val updated = reconcileRecordingAssetState(context, recording, nowMillis, directoryWaveformRevisions)
-                if (updated != recording) updates += updated
-            }
+        val updates = catalogDirectoryUpdates(existingById, existing, imported, hiddenSources, nowMillis,
+            onObserved = { recordObservedWaveformRevision(it, directoryWaveformRevisions) },
+            onGap = { reconcileRecordingAssetState(context, it, nowMillis, directoryWaveformRevisions) })
 
         if (publication != null) {
             FileCopyPublications.catalogCommit(context, publication, copies) {
@@ -1308,12 +1292,8 @@ object RecordingRepository {
         recording: RecordingEntity,
         nowMillis: Long,
         observedWaveformRevisions: MutableMap<String, String>?,
-    ): RecordingEntity = when (selectedRecordingAssetState(context, recording)) {
-        RecordingAssetState.PRESENT -> markRecordingPresent(recording, nowMillis).also {
-            recordObservedWaveformRevision(it, observedWaveformRevisions)
-        }
-        RecordingAssetState.MISSING -> markRecordingMissing(recording, nowMillis)
-        RecordingAssetState.UNAVAILABLE -> recording
+    ): RecordingEntity = observedCatalogState(recording, selectedRecordingAssetState(context, recording), nowMillis) {
+        recordObservedWaveformRevision(it, observedWaveformRevisions)
     }
 
     private suspend fun updateMissingStatesLocked(
@@ -1469,14 +1449,8 @@ internal fun scanForMovableRecording(
         if (mutationIsActive(recording.id)) continue
         if (recording.directoryId == targetDirectoryId) continue
         var movable = false
-        val updated = when (assetState(recording)) {
-            RecordingAssetState.PRESENT -> {
-                val present = markRecordingPresent(recording, nowMillis)
-                movable = destructiveIdentityMatches(present)
-                present
-            }
-            RecordingAssetState.MISSING -> markRecordingMissing(recording, nowMillis)
-            RecordingAssetState.UNAVAILABLE -> recording
+        val updated = observedCatalogState(recording, assetState(recording), nowMillis) {
+            movable = destructiveIdentityMatches(it)
         }
         if (updated != recording) collectUpdate(updated)
         // This is only availability; full reconciliation and actual Move retain their own checks.
@@ -2113,6 +2087,12 @@ internal object CatalogWire {
     const val SAME_ACTION = 2
     const val KEEP_METADATA = 4
     const val KEEP_SEEN = 8
+    const val CHECK_WAVEFORM = 16
+    const val REUSE_ROW = 32
+    const val PRESENT = 1
+    const val RESTORED = 2
+    const val NEWLY_MISSING = 3
+    external fun observe(present: Boolean, missing: Boolean, previouslyMissing: Boolean): Int
     external fun hex(bytes: ByteArray, offset: Int, count: Int): String
     external fun digest(expected: String, bytes: ByteArray): Int
     external fun pinned(raw: String): Int
@@ -2121,8 +2101,9 @@ internal object CatalogWire {
         created: Long, seen: Long, missing: Long): Boolean
     external fun storage(code: Int, legacy: String?): Int
     external fun outside(count: Int): String?
-    external fun reconcile(file: Boolean, before: Boolean, after: Boolean,
-        proof: Boolean, sameMetadata: Boolean, missing: Boolean): Int
+    external fun project(file: Boolean, before: Boolean, after: Boolean,
+        proof: Boolean, sameMetadata: Boolean, missing: Boolean,
+        sameRow: Boolean, waveform: Boolean, revision: Boolean): Int
     const val CATALOG = 0
     const val PATH = 1
     const val RENAME = 2
@@ -2148,9 +2129,10 @@ private fun catalogRelationship(previous: RecordingEntity, current: RecordingEnt
     val after = current.fileIdentity.isNotBlank()
     val proof = before && after && if (file) recordingFileCatalogIdentityMatches(previous.fileIdentity, current.fileIdentity)
         else providerRecordingIdentityMatches(previous.fileIdentity, current.fileIdentity)
-    return CatalogWire.reconcile(file, before, after, proof,
+    return CatalogWire.project(file, before, after, proof,
         previous.sizeBytes == current.sizeBytes && previous.durationMillis == current.durationMillis &&
-            previous.startedAtMillis == current.startedAtMillis, previous.missingSinceMillis != null)
+            previous.startedAtMillis == current.startedAtMillis, previous.missingSinceMillis != null,
+        previous === current, previous.waveformData.isNotEmpty(), previous.waveformRevision.isNotEmpty())
 }
 
 internal fun sameRecordingActionTarget(previous: RecordingEntity, current: RecordingEntity): Boolean =
@@ -2166,12 +2148,11 @@ internal fun mergeObservedRecording(
 ): RecordingEntity {
     val relationship = existing?.let { catalogRelationship(it, observed) } ?: 0
     val fallback = existing?.takeIf { relationship and CatalogWire.KEEP_METADATA != 0 }
-    val waveform = existing?.takeIf { relationship and CatalogWire.SAME_ACTION != 0 &&
-        it.waveformRevision.isNotEmpty() && it.waveformData.isNotEmpty() }
-    val merged = observed.copy(
+    val waveform = existing?.takeIf { relationship and CatalogWire.CHECK_WAVEFORM != 0 }
+    val merged = if (relationship and CatalogWire.REUSE_ROW != 0) observed else observed.copy(
         mimeType = observed.mimeType.ifBlank { fallback?.mimeType.orEmpty() },
-        durationMillis = observed.durationMillis.takeIf { it > 0L } ?: fallback?.durationMillis ?: 0L,
-        sizeBytes = observed.sizeBytes.takeIf { it > 0L } ?: fallback?.sizeBytes ?: 0L,
+        durationMillis = if (observed.durationMillis > 0L) observed.durationMillis else fallback?.durationMillis ?: 0L,
+        sizeBytes = if (observed.sizeBytes > 0L) observed.sizeBytes else fallback?.sizeBytes ?: 0L,
         codecSummary = observed.codecSummary.ifBlank { fallback?.codecSummary.orEmpty() },
         fileIdentity = observed.fileIdentity.ifBlank { fallback?.fileIdentity.orEmpty() },
         createdAtMillis = fallback?.createdAtMillis ?: observed.createdAtMillis,
@@ -2185,27 +2166,48 @@ internal fun mergeObservedRecording(
         else merged.copy(waveformData = "", waveformRevision = "")
 }
 
-internal fun markRecordingPresent(
-    recording: RecordingEntity,
+/** The scan has finished borrowing the owner index. Reuse it to track remaining
+ * probes, but only after every duplicate import has seen the same original row. */
+internal inline fun catalogDirectoryUpdates(
+    known: MutableMap<String, RecordingEntity>,
+    existing: List<RecordingEntity>,
+    imported: List<RecordingEntity>,
+    hidden: Set<String>,
     nowMillis: Long,
-): RecordingEntity {
-    return if (recording.missingSinceMillis == null) {
-        recording
-    } else {
-        recording.copy(
-            lastSeenAtMillis = nowMillis,
-            missingSinceMillis = null,
-        )
+    onObserved: (RecordingEntity) -> Unit,
+    onGap: (RecordingEntity) -> RecordingEntity,
+): List<RecordingEntity> {
+    val updates = ArrayList<RecordingEntity>()
+    for (observed in imported) {
+        val previous = known[observed.id]
+        val merged = mergeObservedRecording(previous, observed, nowMillis)
+        if (previous != merged) updates += merged
+        if (observed.fileIdentity.isNotBlank()) onObserved(merged)
     }
+    if (known.isEmpty()) return updates
+    for (observed in imported) known.remove(observed.id)
+    // A scan gap triggers a fresh observation in original order, never a deletion.
+    if (known.isNotEmpty()) for (row in existing) {
+        if (row.id !in known || row.id in hidden) continue
+        val updated = onGap(row)
+        if (updated != row) updates += updated
+    }
+    return updates
 }
 
-internal fun markRecordingMissing(
-    recording: RecordingEntity,
-    nowMillis: Long,
-): RecordingEntity {
-    return if (recording.missingSinceMillis != null) {
-        recording
-    } else {
-        recording.copy(missingSinceMillis = nowMillis)
-    }
+private inline fun observedCatalogState(
+    row: RecordingEntity, state: RecordingAssetState, nowMillis: Long,
+    onPresent: (RecordingEntity) -> Unit,
+): RecordingEntity = when (CatalogWire.observe(state == RecordingAssetState.PRESENT,
+    state == RecordingAssetState.MISSING, row.missingSinceMillis != null)) {
+    CatalogWire.PRESENT -> row.also(onPresent)
+    CatalogWire.RESTORED -> row.copy(lastSeenAtMillis = nowMillis, missingSinceMillis = null).also(onPresent)
+    CatalogWire.NEWLY_MISSING -> row.copy(missingSinceMillis = nowMillis)
+    else -> row
 }
+
+internal fun markRecordingPresent(recording: RecordingEntity, nowMillis: Long): RecordingEntity =
+    observedCatalogState(recording, RecordingAssetState.PRESENT, nowMillis) {}
+
+internal fun markRecordingMissing(recording: RecordingEntity, nowMillis: Long): RecordingEntity =
+    observedCatalogState(recording, RecordingAssetState.MISSING, nowMillis) {}
