@@ -108,6 +108,30 @@ class RecordingFrameCopyTest {
         }
     }
 
+    @Test fun wavTrimAdmissionChoosesNearestFramesBeforeReadingOrPublishing() {
+        val pcm = ByteArray(883 * 4) { (it * 73).toByte() }
+        val layout = WavPcmLayout(44_117, 2, PcmSampleFormat.PCM_16, 0, pcm.size.toLong())
+        withSource(pcm) { source ->
+            source.inputStream().channel.use { channel ->
+                for ((until, end) in listOf(19L to 838, 20L to 883)) {
+                    // 7ms rounds to 309, not 308. The displayed EOF includes the last frame.
+                    val writer = Writer()
+                    val count = (end - 309).toLong()
+                    assertThrows(RecordingOutputCapacityException::class.java) {
+                        layout.admitted(ExportFormat.WAV, WavReader.WAV_TRIM, 7L, until, count - 1)
+                    }
+                    val plan = layout.admitted(ExportFormat.WAV, WavReader.WAV_TRIM, 7L, until, null)
+                    assertEquals(RecordingConversionPlan(309, count, PcmSampleFormat.PCM_16), plan)
+                    copyRecordingFrames(channel, layout, false, plan, writer)
+                    assertArrayEquals(pcm.copyOfRange(309 * 4, end * 4), writer.bytes.toByteArray())
+                    assertEquals(listOf("write:" + count * 4, "close"), writer.events)
+                    assertTrue(channel.isOpen)
+                }
+            }
+            assertArrayEquals(pcm, source.readBytes())
+        }
+    }
+
     @Test fun actualCopyPreservesSelectedBytesAcrossBufferBoundaryAndFormats() {
         for (format in PcmSampleFormat.entries) for (channels in 1..2) {
             val frameBytes = format.bytesPerSample * channels

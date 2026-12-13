@@ -553,9 +553,15 @@ pub(super) fn next_run(
     };
     let boundary = whole.checked_add(round)?;
     if seal_budget > 0 {
+        // A fresh seal is also a complete emission plan: [cut, boundary)
+        // on the original grid. Never issue that receipt from carried phase.
+        let fresh = *cursor == [0; 8];
         *cursor = [0; 8];
         cursor[7] = (boundary - seal_budget).max(0);
-        return Some(0);
+        if !fresh { return Some(0); }
+        // Negative identifies a complete receipt, even for zero output or zero cut.
+        cursor[0] = !cursor[7];
+        return Some(boundary);
     }
     let first = (cut - prior).max(0);
     *cursor = [first, duration.to_bits() as i64, boundary, whole, rate, rem, carry.to_bits() as i64, cut];

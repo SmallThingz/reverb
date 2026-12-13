@@ -78,3 +78,23 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_WavReader_scan(
         Err(error) => error as i32,
     }
 }
+
+#[export_name = "Java_app_smallthingz_reverb_WavReader_admit"]
+pub unsafe extern "system" fn admit(
+    env: Env, this: Object, rate: i32, source: i64, mode: i32, start: i64, end: i64,
+    channels: i32, output: i32, flac: u8, custom: u8, limit: i64, out: Object,
+) -> i32 {
+    let j = &**env;
+    if out.is_null() || (j.get_array_length)(env, out) != 2 { return 1; }
+    let limit = if custom != 0 { limit } else {
+        crate::capture_policy::export_frames(env, this, flac, 1, rate, channels, output)
+    };
+    let (status, result) = match crate::wav::admit(rate, source, mode, start, end, limit) {
+        Ok(range) => (0, range),
+        Err(2) => (2, [limit.wrapping_mul(1000) / i64::from(rate), 0]),
+        Err(_) => return 1,
+    };
+    (j.set_long_region)(env, out, 0, 2, result.as_ptr());
+    if (j.exception_check)(env) != 0 { return 1; }
+    status
+}

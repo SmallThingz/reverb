@@ -11,6 +11,15 @@ internal data class WavStreamStructure(val durationMillis: Long, val byteCount: 
 internal object WavReader {
     init { System.loadLibrary("reverb_file_move") }
 
+    const val EXACT = 0
+    const val TAIL = 1
+    const val TIMED = 2
+    const val DISPLAYED = 3
+    const val WAV_TRIM = 4
+
+    external fun admit(rate: Int, source: Long, mode: Int, start: Long, end: Long,
+        channels: Int, output: Int, flac: Boolean, custom: Boolean, limit: Long, selected: LongArray): Int
+
     fun layout(channel: FileChannel): WavPcmLayout {
         val size = channel.size()
         val io = WavReadIo(channel = channel)

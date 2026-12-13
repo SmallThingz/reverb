@@ -37,22 +37,35 @@ internal data class FrozenPcmRange(
         // A private cursor per read, never cached on the range. Rust owns phase,
         // the newest-frame cut and the source duration. No descriptor crosses JNI.
         val cursor = LongArray(8)
-        fun nextRun(first: Int, frames: Long, sealBudget: Long = 0L): Long {
-            val rate = segments[first].record.sampleRate
-            require(frames >= 0L && rate > 0)
-            val count = PcmTile.nextRun(cursor, frames, rate, targetSampleRate, sealBudget)
-            if (count < 0L) throw ArithmeticException("long overflow")
-            return count
-        }
-        if (maximumOutputFrames != Long.MAX_VALUE) {
-            forEachContinuousRun { first, end, frames ->
-                nextRun(first, frames, if (end == segments.size) maximumOutputFrames else 0L)
-            }
-        }
         var totalOutputBytes = 0L
         val segmentScratch = (consumer as? PcmOutputWindow)?.scratch ?: PcmNormalizer.SegmentScratch()
-        forEachContinuousRun { first, end, frames ->
-            val targetFrames = nextRun(first, frames)
+        var measuring = maximumOutputFrames != Long.MAX_VALUE
+        var first = 0
+        while (first < segments.size) {
+            checkPcmConversionNotInterrupted()
+            var end = first + 1
+            var frames = segments[first].frameCount
+            while (end < segments.size && segmentsAreContinuous(segments[end - 1], segments[end])) {
+                if ((end and 255) == 0) checkPcmConversionNotInterrupted()
+                frames = Math.addExact(frames, segments[end].frameCount)
+                end++
+            }
+            val rate = segments[first].record.sampleRate
+            require(frames >= 0L && rate > 0)
+            val seal = if (measuring && end == segments.size) maximumOutputFrames else 0L
+            val targetFrames = PcmTile.nextRun(cursor, frames, rate, targetSampleRate, seal)
+            if (targetFrames < 0L) throw ArithmeticException("long overflow")
+            if (measuring) {
+                if (seal == 0L) { first = end; continue }
+                measuring = false
+                if (first != 0) { first = 0; continue }
+                // A single run needs no replay. Retain the second pass's
+                // admission checks without rereading immutable descriptors.
+                for (index in segments.indices step 256) checkPcmConversionNotInterrupted()
+                // A legacy rewind returns zero for every seal, including nonempty audio.
+                check(cursor[0] < 0L) { "Missing PCM seal receipt" }
+                cursor[0] = cursor[0].inv()
+            }
             if (targetFrames > 0L) {
                 totalOutputBytes += PcmStreamNormalizer.normalize(
                     segments.subList(first, end), targetFrames, cursor[0],
@@ -64,26 +77,11 @@ internal data class FrozenPcmRange(
                     frozenSourceFrames = frames,
                 )
             }
+            first = end
         }
         val outputDuration = if (maximumOutputFrames == Long.MAX_VALUE) Double.fromBits(cursor[1])
             else totalOutputBytes.toDouble() / outputFrameBytes / targetSampleRate
         return ReadResult(totalOutputBytes, outputDuration)
-    }
-
-    private inline fun forEachContinuousRun(visit: (Int, Int, Long) -> Unit) {
-        var first = 0
-        while (first < segments.size) {
-            checkPcmConversionNotInterrupted()
-            var end = first + 1
-            var frames = segments[first].frameCount
-            while (end < segments.size && segmentsAreContinuous(segments[end - 1], segments[end])) {
-                if ((end and 255) == 0) checkPcmConversionNotInterrupted()
-                frames = Math.addExact(frames, segments[end].frameCount)
-                end++
-            }
-            visit(first, end, frames)
-            first = end
-        }
     }
 
     private fun segmentsAreContinuous(previous: Segment, next: Segment): Boolean =

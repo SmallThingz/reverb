@@ -34,3 +34,35 @@ fn limits_are_checked_before_narrowing() {
     assert_eq!(encode(536_870_911, 2, 3, 0, out), 58);
     assert_eq!(encode(536_870_912, 2, 3, 0, out), 0);
 }
+
+#[test]
+fn admission_separates_wav_trim_from_literal_and_displayed_conversion() {
+    // At 44117 Hz, 20ms is displayed EOF, but the literal cut omits a frame.
+    let select = |mode, end, cap| wav::admit(44_117, 883, mode, 7, end, cap);
+    assert_eq!(select(0, 19, 19), Ok([7, 19])); // exact first and count
+    assert_eq!(select(1, 0, 575), Ok([308, 575])); // open tail
+    assert_eq!(select(2, 20, 574), Ok([308, 574])); // literal milliseconds
+    assert_eq!(select(3, 20, 574), Err(2)); // one frame over capacity
+    assert_eq!(select(3, 20, 575), Ok([308, 575])); // floor, displayed
+    assert_eq!(select(4, 20, 574), Ok([309, 574])); // nearest, displayed
+    assert_eq!(select(4, 19, 574), Ok([309, 529])); // nearest, interior
+    assert_eq!(wav::cut(-1, 500, 0, true, false), 0);
+    assert_eq!(wav::cut(1, 500, 0, true, false), 1);
+}
+
+#[test]
+fn admission_rejects_invalid_geometry_before_budget_without_overflow() {
+    let top = i64::MAX;
+    assert_eq!(wav::admit(48_000, top, 0, top - 1, 1, 1), Ok([top - 1, 1]));
+    assert_eq!(wav::admit(48_000, top, 0, top, 1, 0), Err(1));
+    assert_eq!(wav::admit(48_000, top, 1, top, 0, 1), Ok([top - 1, 1]));
+    assert_eq!(wav::admit(48_000, 1, 4, 0, 1, 1), Ok([0, 1]));
+    assert_eq!(wav::admit(48_000, 1, 4, 0, 1, 0), Err(2));
+    for mode in -1..=5 {
+        assert_eq!(wav::admit(0, 100, mode, 0, 1, 1), Err(1));
+        assert_eq!(wav::admit(48_000, 0, mode, 0, 1, 1), Err(1));
+        assert_eq!(wav::admit(48_000, 100, mode, -1, 1, 1), Err(1));
+        assert_eq!(wav::admit(48_000, 100, mode, 0, 1, -1), Err(1));
+        if mode != 1 { assert_eq!(wav::admit(48_000, 100, mode, 0, 0, 0), Err(1)); }
+    }
+}

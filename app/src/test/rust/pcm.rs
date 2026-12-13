@@ -348,3 +348,36 @@ fn frozen_budget_skips_old_runs_without_rephasing_the_first_kept_run() {
         assert_eq!(cursor[1], duration.to_bits() as i64);
     }
 }
+
+#[test]
+fn fresh_seal_equals_replayed_cut_on_the_original_grid() {
+    for (frames, rate, target) in [
+        (0, 48000, 8000), (1, 16000, 8000), (7, 44117, 48000),
+        (1027, 44100, 44100), ((1 << 55) + 1, 2, 1), (i64::MAX, i32::MAX, i32::MAX),
+    ] {
+        let boundary = pcm::next_run(&mut [0; 8], frames, rate, target, 0).unwrap();
+        for budget in [1, 17, 300, i64::MAX - 1] {
+            let mut cursor = [0; 8];
+            assert_eq!(pcm::next_run(&mut cursor, frames, rate, target, budget), Some(boundary));
+            let cut = (boundary - budget).max(0);
+            assert_eq!(cursor, [!cut, 0, 0, 0, 0, 0, 0, cut]);
+            assert_eq!(pcm::next_run(&mut cursor, frames, rate, target, 0), Some(boundary));
+            assert_eq!(cursor[0], cut);
+        }
+    }
+}
+
+#[test]
+fn stale_or_invalid_phase_cannot_issue_a_whole_run_receipt() {
+    let mut cursor = [0; 8];
+    assert_eq!(pcm::next_run(&mut cursor, 9, 8_000, 8_000, 2), Some(9));
+    assert_eq!(pcm::next_run(&mut cursor, 9, 8_000, 8_000, 2), Some(0));
+    assert_eq!(cursor, [0, 0, 0, 0, 0, 0, 0, 7]);
+    for (slot, value) in [(2, -1), (3, -1), (4, -1), (5, 1), (6, f64::NAN.to_bits() as i64), (7, -1)] {
+        let mut invalid = [0; 8];
+        invalid[slot] = value;
+        let saved = invalid;
+        assert_eq!(pcm::next_run(&mut invalid, 9, 8000, 8000, 3), None);
+        assert_eq!(invalid, saved);
+    }
+}

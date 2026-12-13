@@ -42,48 +42,38 @@ internal data class RecordingConversionPlan(
     val sampleFormat: PcmSampleFormat,
 )
 
-/** Source geometry is known before any output, writer or decoder is acquired. */
+// Only the selected plan crosses back into the writer. Status 2 carries
+// the rejection duration, never an admitted interval.
+internal fun WavPcmLayout.admitted(
+    format: ExportFormat, mode: Int, start: Long, end: Long, limit: Long?,
+): RecordingConversionPlan {
+    val flac = format == ExportFormat.FLAC
+    val output = if (flac) PcmSampleFormat.PCM_16 else sampleFormat
+    val selected = LongArray(2)
+    when (WavReader.admit(sampleRate, frameCount, mode, start, end, channelCount,
+        output.storageCode.toInt(), flac, limit != null, limit ?: 0L, selected)) {
+        0 -> return RecordingConversionPlan(selected[0], selected[1], output)
+        2 -> throw RecordingOutputCapacityException(format, selected[0])
+        else -> throw IllegalArgumentException("Failed requirement.")
+    }
+}
+
 internal inline fun <T> withAdmittedRecordingConversion(
-    layout: WavPcmLayout,
-    format: ExportFormat,
-    startMillis: Long,
-    endMillis: Long?,
-    maximumOutputFrames: Long = exportFrameLimit(
-        format, ExportCodec.PCM_16, layout.sampleRate, layout.channelCount,
-        if (format == ExportFormat.FLAC) PcmSampleFormat.PCM_16 else layout.sampleFormat,
-    ),
+    layout: WavPcmLayout, format: ExportFormat, startMillis: Long, endMillis: Long?,
+    maximumOutputFrames: Long? = null,
     useDisplayedEnd: Boolean = false,
     convert: (RecordingConversionPlan) -> T,
 ): T {
-    require(startMillis >= 0L && (endMillis == null || endMillis > startMillis))
-    require(layout.sampleRate > 0 && layout.frameCount > 0L && maximumOutputFrames >= 0L)
-    val first = recordingFrameAtMillis(startMillis, layout.sampleRate, RecordingFrameRounding.FLOOR)
-        .coerceIn(0L, layout.frameCount - 1L)
-    val end = endMillis?.let {
-        if (useDisplayedEnd) recordingTrimEndFrame(it, layout.sampleRate, layout.frameCount, RecordingFrameRounding.FLOOR)
-        else recordingFrameAtMillis(it, layout.sampleRate, RecordingFrameRounding.FLOOR)
+    val mode = when {
+        endMillis == null -> WavReader.TAIL
+        useDisplayedEnd -> WavReader.DISPLAYED
+        else -> WavReader.TIMED
     }
-        ?.coerceIn(first + 1L, layout.frameCount) ?: layout.frameCount
-    return withAdmittedRecordingFrameRange(layout, format, first, end - first, maximumOutputFrames, convert)
+    return convert(layout.admitted(format, mode, startMillis, endMillis ?: 0L, maximumOutputFrames))
 }
 
-/** Callers retain their own frame rounding; capacity is checked before acquiring any output. */
 internal inline fun <T> withAdmittedRecordingFrameRange(
-    layout: WavPcmLayout,
-    format: ExportFormat,
-    firstFrame: Long,
-    frameCount: Long,
-    maximumOutputFrames: Long = exportFrameLimit(
-        format, ExportCodec.PCM_16, layout.sampleRate, layout.channelCount,
-        if (format == ExportFormat.FLAC) PcmSampleFormat.PCM_16 else layout.sampleFormat,
-    ),
+    layout: WavPcmLayout, format: ExportFormat, firstFrame: Long, frameCount: Long,
+    maximumOutputFrames: Long? = null,
     convert: (RecordingConversionPlan) -> T,
-): T {
-    require(layout.sampleRate > 0 && layout.frameCount > 0L && maximumOutputFrames >= 0L)
-    require(firstFrame >= 0L && frameCount > 0L && firstFrame <= layout.frameCount - frameCount)
-    if (frameCount > maximumOutputFrames) {
-        throw RecordingOutputCapacityException(format, maximumOutputFrames * 1000L / layout.sampleRate)
-    }
-    return convert(RecordingConversionPlan(firstFrame, frameCount,
-        if (format == ExportFormat.FLAC) PcmSampleFormat.PCM_16 else layout.sampleFormat))
-}
+): T = convert(layout.admitted(format, WavReader.EXACT, firstFrame, frameCount, maximumOutputFrames))

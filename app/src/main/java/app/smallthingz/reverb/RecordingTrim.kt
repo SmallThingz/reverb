@@ -115,27 +115,23 @@ private fun writeTrimmedRecordingCopy(
     if (startMillis < 0 || endMillis <= startMillis) throw IOException("Invalid trim range")
     val trimmedWav = withRecordingWavChannelIdentityGuard(context, recording, RecordingReadCleanup.Propagate) { source, sourceStillCurrent ->
         val layout = readWavTrimLayoutOrNull(source) ?: return@withRecordingWavChannelIdentityGuard null
-        val startFrame = recordingFrameAtMillis(startMillis.toLong(), layout.sampleRate, RecordingFrameRounding.NEAREST)
-            .coerceIn(0L, layout.frameCount - 1L)
-        val endFrame = recordingTrimEndFrame(endMillis.toLong(), layout.sampleRate, layout.frameCount, RecordingFrameRounding.NEAREST)
-            .coerceIn(startFrame + 1L, layout.frameCount)
-        val selectedFrames = endFrame - startFrame
-        if (selectedFrames <= 0L) throw IOException("Trim range contains no audio")
-
-        withAdmittedRecordingFrameRange(layout, ExportFormat.WAV, startFrame, selectedFrames) { plan ->
-            writeVerifiedRecordingFrameCopy(context, source, layout, false, plan,
-                "${trimmedRecordingBaseName(recording.displayName)}.wav",
-                recordingTimestampWithOffset(recording.startedAtMillis, startFrame * 1000L / layout.sampleRate),
-                ExportFormat.WAV, 0, emptyAudioError = "Trim produced no audio") { output, fingerprint ->
-                val stagingId = output.id
-                val published = publishVerifiedTrimAfterSourceValidation(
-                    sourceStillCurrent, { putVerifiedExportStaging(context, output, fingerprint) }, output.id,
-                ) { finalizeOutputTarget(context, output, fingerprint) }
-                if (!removeVerifiedExportStaging(context, output.storageType, stagingId, fingerprint)) {
-                    Log.w(TRIM_TAG, "Unable to clear verified trim recovery marker: $stagingId")
-                }
-                published
+        // Preserve the WAV selector's empty-range failure before output admission.
+        if (layout.frameCount == 0L) throw IllegalArgumentException(
+            "Cannot coerce value to an empty range: maximum -1 is less than minimum 0.")
+        val plan = layout.admitted(ExportFormat.WAV, WavReader.WAV_TRIM,
+            startMillis.toLong(), endMillis.toLong(), limit = null)
+        writeVerifiedRecordingFrameCopy(context, source, layout, false, plan,
+            "${trimmedRecordingBaseName(recording.displayName)}.wav",
+            recordingTimestampWithOffset(recording.startedAtMillis, plan.firstFrame * 1000L / layout.sampleRate),
+            ExportFormat.WAV, 0, emptyAudioError = "Trim produced no audio") { output, fingerprint ->
+            val stagingId = output.id
+            val published = publishVerifiedTrimAfterSourceValidation(
+                sourceStillCurrent, { putVerifiedExportStaging(context, output, fingerprint) }, output.id,
+            ) { finalizeOutputTarget(context, output, fingerprint) }
+            if (!removeVerifiedExportStaging(context, output.storageType, stagingId, fingerprint)) {
+                Log.w(TRIM_TAG, "Unable to clear verified trim recovery marker: $stagingId")
             }
+            published
         }
     }
     // Close the detection descriptor before conversion reacquires and revalidates the

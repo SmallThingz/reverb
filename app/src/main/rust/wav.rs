@@ -216,3 +216,46 @@ fn validate_format(rate: u64, channels: u64, width: u64, stride: u64, byte_rate:
     if rate * stride != byte_rate { return Err(ScanError::ByteRate); }
     Ok(())
 }
+
+// A displayed trim endpoint, unlike a literal conversion time, owns the
+// fractional tail. Keep the UI's operation order and one-millisecond minimum.
+fn displayed(rate: i32, source: i64) -> i64 {
+    ((source as f64 / f64::from(rate) * 1000.0) as i64).max(1)
+}
+
+pub(crate) fn cut(ms: i64, rate: i32, source: i64, nearest: bool, eof: bool) -> i64 {
+    if eof && ms == displayed(rate, source) { return source; }
+    let value = ms as f64 * f64::from(rate) / 1000.0;
+    let base = value as i64;
+    if !nearest { return base; }
+    // Math.round ties toward +infinity; adding 0.5 first can lose a bit.
+    let delta = value - base as f64;
+    base.saturating_add(i64::from(delta >= 0.5) - i64::from(delta < -0.5))
+}
+
+// Return [first, count]. Only a save forces a nonempty interval;
+// preview can stay empty. The exact mode takes a count, not an end.
+pub(crate) fn admit(
+    rate: i32, source: i64, mode: i32, start: i64, end: i64, limit: i64,
+) -> Result<[i64; 2], i32> {
+    const EXACT: i32 = 0;
+    const TAIL: i32 = 1;
+    const TIMED: i32 = 2;
+    const DISPLAYED: i32 = 3;
+    const WAV_TRIM: i32 = 4;
+    if rate <= 0 || source <= 0 || limit < 0 || start < 0 { return Err(1); }
+    let (first, count) = match mode {
+        EXACT if end > 0 && start <= source - end => (start, end),
+        TAIL | TIMED | DISPLAYED | WAV_TRIM if mode == TAIL || end > start => {
+            let nearest = mode == WAV_TRIM;
+            let first = cut(start, rate, source, nearest, false).min(source - 1);
+            let last = if mode == TAIL { source } else {
+                cut(end, rate, source, nearest, matches!(mode, DISPLAYED | WAV_TRIM)).clamp(first + 1, source)
+            };
+            (first, last - first)
+        }
+        _ => return Err(1),
+    };
+    if count > limit { return Err(2); }
+    Ok([first, count])
+}
