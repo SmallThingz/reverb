@@ -83,6 +83,20 @@ fn home_view() -> String {
     )
 }
 
+// Match Android's transport clock, including hours on longer samples.
+fn clock(seconds: u32) -> String {
+    if seconds < 3600 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+}
+
 fn waveform(seconds: u32, trim: bool) -> String {
     // The mock range ends at the sample's end. Allow only the start to
     // move, using the same minimum-gap rule as a real trim boundary.
@@ -101,13 +115,14 @@ fn waveform(seconds: u32, trim: bool) -> String {
         )
     };
     let disabled = if player & 32 == 0 { "disabled" } else { "" };
+    // Range labels include tenths; synthetic endpoints are whole seconds.
+    let tenths = if trim { ".0" } else { "" };
     format!(
         "<div class='wave'><input type='range' aria-label='{label} in seconds'
         min='0' max='{max}' value='{}' {disabled}></div>
-        <small class='times'>0:00<span>{}:{:02}</span></small>",
+        <small class='times'>0:00{tenths}<span>{}{tenths}</span></small>",
         seconds / 2,
-        seconds / 60,
-        seconds % 60
+        clock(seconds)
     )
 }
 
@@ -218,12 +233,7 @@ fn settings_view() -> String {
         html.push_str(&exits(&icon(CHECK), text("done")));
     }
     let (minutes, sizes) = estimates();
-    let time = format!(
-        "{}:{:02}:{:02}",
-        TIME_SECONDS / 3600,
-        TIME_SECONDS / 60 % 60,
-        TIME_SECONDS % 60
-    );
+    let time = clock(TIME_SECONDS as u32);
     write!(
         html,
         "</header><article>
@@ -397,6 +407,15 @@ select{display:block;font:400 .935rem/1.4rem system-ui;color:var(--ink);width:10
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_axes_match_playback_and_range_clocks() {
+        assert_eq!(clock(2), "0:02");
+        assert_eq!(clock(3599), "59:59");
+        assert_eq!(clock(3600), "1:00:00");
+        assert!(waveform(6047, false).contains("0:00<span>1:40:47</span>"));
+        assert!(waveform(222, true).contains("0:00.0<span>3:42.0</span>"));
+    }
 
     #[test]
     fn both_buffers_offer_native_estimates_for_every_sample_layout() {
