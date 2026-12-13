@@ -336,4 +336,48 @@ class RecordingTileCaptureTransitionTest {
         assertNull(controller.nextRefresh(newHandoff, current.copy(listening = false, commandGeneration = 4L), 4L))
         assertNull(controller.pending)
     }
+
+    @Test
+    fun onlyAnEarlyWakeReturnsTheReservedRefreshWithoutRefundingAttempts() {
+        val controller = RecordingTileHandoffController()
+        val handoff = beginObservedHandoff(controller)
+        val live = snapshot(2L)
+        val pending = snapshot(1L)
+        fun publish(value: RecordingTileSnapshot, request: Boolean = true) =
+            controller.publication(value, 2L, request)
+        assertEquals(0, publish(live, request = false))
+        assertEquals(TilePolicy.SCHEDULE_SOURCE, publish(live))
+        assertEquals(RecordingTileHandoffRefresh.SOURCE_RETRY, controller.nextRefresh(handoff, live, 2L))
+        assertEquals(0, publish(pending))
+        assertEquals(2, publish(live)) // already scheduled, no full refresh
+        assertNull(controller.nextRefresh(handoff, pending, 2L))
+        assertNull(controller.nextRefresh(handoff, pending, 2L))
+        assertEquals(1, handoff.sourceRefreshAttempts)
+        assertEquals(TilePolicy.SCHEDULE_SOURCE, publish(live))
+        repeat(48) {
+            assertEquals(RecordingTileHandoffRefresh.SOURCE_RETRY, controller.nextRefresh(handoff, live, 2L))
+        }
+        assertEquals(RecordingTileHandoffRefresh.FULL_REFRESH, controller.nextRefresh(handoff, live, 2L))
+        assertEquals(50, handoff.sourceRefreshAttempts)
+        assertNull(controller.pending)
+    }
+
+    @Test
+    fun aReservedWakeCannotSpendAReplacementsBudgetOrRestoreAnAcknowledgedMarker() {
+        val controller = RecordingTileHandoffController()
+        val observation = controller.beginObservation(source)
+        val live = snapshot(2L)
+        val first = beginObservedHandoff(controller)
+        assertEquals(TilePolicy.SCHEDULE_SOURCE, controller.publication(live, 2L, true))
+        assertEquals(target, controller.acknowledgeSource(observation, live))
+        assertNull(controller.nextRefresh(first, live, 2L))
+        val second = beginObservedHandoff(controller)
+        assertEquals(TilePolicy.SCHEDULE_SOURCE, controller.publication(live, 2L, true))
+        assertNull(controller.nextRefresh(first, live, 2L))
+        assertEquals(0, second.sourceRefreshAttempts)
+        assertEquals(2, controller.publication(live, 2L, true))
+        assertEquals(0, controller.publication(live.copy(commandGeneration = 3L), 3L, false))
+        assertNull(controller.pending)
+        assertNull(controller.nextRefresh(second, live, 2L))
+    }
 }

@@ -48,7 +48,11 @@ private fun Boolean.bit(mask: Int) = if (this) mask else 0
 // One immutable Rust table for both threads. Only equality facts cross the
 // policy boundary: generations stay full-width and Android retains all owners.
 internal object TilePolicy {
-    private val table = CapturePolicy.recordingTiles()
+    private val table = CapturePolicy.recordingTiles().also {
+        check(it.size == 477) {
+            "Recording tile ABI mismatch: expected 477 bytes, got ${it.size}; rebuild Kotlin and Rust together"
+        }
+    }
     fun get(offset: Int, key: Int): Int = table[offset + key].toInt()
 
     fun projection(
@@ -73,7 +77,7 @@ internal object TilePolicy {
 
     enum class Stop { KEEP, REJECT, RETIRE, FALLBACK }
     fun stop(retiring: Boolean, owner: Boolean, live: Boolean, superseded: Boolean): Stop =
-        Stop.entries[get(361, retiring.bit(1) or owner.bit(2) or live.bit(4) or superseded.bit(8))]
+        Stop.entries[get(357, retiring.bit(1) or owner.bit(2) or live.bit(4) or superseded.bit(8))]
 
     const val COLD = 0
     const val LIVE = 1
@@ -86,12 +90,11 @@ internal object TilePolicy {
     const val READ = 8
     const val MERGE = 16
     const val FORCE = 32
-    fun hydration(phase: Int, event: Int): Int = get(377, phase or event)
+    fun hydration(phase: Int, event: Int): Int = get(373, phase or event)
 
-    fun retry(removed: Boolean, attempts: Int): RecordingTileHandoffRefresh {
-        val last = attempts >= get(356, 0)
-        return RecordingTileHandoffRefresh.entries[get(357, removed.bit(1) or last.bit(2))]
-    }
+    const val SCHEDULE_SOURCE = 1
+    const val RELEASE_MARKER = 8
+    const val FIRST_WAKE_EFFECT = 3
 }
 
 internal enum class RecordingTileUiState {
@@ -304,8 +307,17 @@ internal class RecordingTileHandoff(
     private val cacheGenerationAtStart: Long,
     private val commandGeneration: Long,
 ) {
-    var sourceRefreshScheduled = false
-    var sourceRefreshAttempts = 0
+    // One lock-confined word: bit 0 reserves the publication wake, higher bits
+    // count attempts. The Rust table owns all changes, including early wake-up.
+    private var refresh = 0
+    val sourceRefreshAttempts: Int get() = refresh ushr 1
+
+    fun step(snapshot: RecordingTileSnapshot, cacheGeneration: Long, event: Int): Int {
+        val action = TilePolicy.get(413, event or ((decision(snapshot, cacheGeneration) and 3) shl 2) or
+            ((refresh and 1) shl 4) or (sourceRefreshAttempts >= TilePolicy.get(356, 0)).bit(32))
+        refresh += action shr 4 // signed high nibble
+        return action and 15
+    }
 
     private fun decision(snapshot: RecordingTileSnapshot, cacheGeneration: Long = cacheGenerationAtStart) =
         TilePolicy.get(256,
@@ -328,11 +340,10 @@ internal class RecordingTileHandoff(
         bufferSlot == source && decision(snapshot) and 8 != 0
 }
 
-internal enum class RecordingTilePresence { UNKNOWN, PRESENT, REMOVED }
-
 /** A token has no Service reference; a replacement incarnation revokes every older callback. */
 internal class RecordingTileObservation internal constructor(val bufferSlot: ReverbService.BufferSlot) {
-    internal var presence = RecordingTilePresence.UNKNOWN
+    // Unknown and present both lack proof of removal. Destruction retains that proof.
+    internal var removed = false
     internal var active = true
 }
 
@@ -353,13 +364,13 @@ internal class RecordingTileHandoffController {
 
     fun observePresent(observation: RecordingTileObservation): Boolean {
         if (!isCurrent(observation)) return false
-        observation.presence = RecordingTilePresence.PRESENT
+        observation.removed = false
         return true
     }
 
     fun observeRemoved(observation: RecordingTileObservation): RecordingTileHandoff? {
         if (!isCurrent(observation)) return null
-        observation.presence = RecordingTilePresence.REMOVED
+        observation.removed = true
         return pending?.takeIf { it.source == observation.bufferSlot }
     }
 
@@ -369,7 +380,7 @@ internal class RecordingTileHandoffController {
     }
 
     fun sourceWasRemoved(bufferSlot: ReverbService.BufferSlot): Boolean =
-        observations[bufferSlot]?.presence == RecordingTilePresence.REMOVED
+        observations[bufferSlot]?.removed == true
 
     fun begin(source: ReverbService.BufferSlot, target: ReverbService.BufferSlot,
               cacheGeneration: Long, commandGeneration: Long) {
@@ -377,14 +388,15 @@ internal class RecordingTileHandoffController {
         pending = RecordingTileHandoff(source, target, ++nextGeneration, cacheGeneration, commandGeneration)
     }
 
-    fun awaitingRefresh(snapshot: RecordingTileSnapshot, cacheGeneration: Long): RecordingTileHandoff? {
-        val handoff = pending ?: return null
-        if (handoff.shouldRetireFor(snapshot, cacheGeneration)) {
-            pending = null
-            return null
-        }
-        return handoff.takeIf { it.awaitsSourceRefresh(snapshot, cacheGeneration) }
+    private fun step(handoff: RecordingTileHandoff, snapshot: RecordingTileSnapshot,
+                     cacheGeneration: Long, event: Int): Int {
+        val action = handoff.step(snapshot, cacheGeneration, event)
+        if (action and TilePolicy.RELEASE_MARKER != 0) pending = null
+        return action and 7
     }
+
+    fun publication(snapshot: RecordingTileSnapshot, cacheGeneration: Long, request: Boolean): Int =
+        pending?.let { step(it, snapshot, cacheGeneration, request.bit(1)) } ?: 0
 
     fun acknowledgeSource(observation: RecordingTileObservation, snapshot: RecordingTileSnapshot): ReverbService.BufferSlot? {
         if (!isCurrent(observation)) return null
@@ -397,16 +409,8 @@ internal class RecordingTileHandoffController {
     fun nextRefresh(expected: RecordingTileHandoff, snapshot: RecordingTileSnapshot,
                     cacheGeneration: Long): RecordingTileHandoffRefresh? {
         if (pending !== expected) return null
-        val handoff = awaitingRefresh(snapshot, cacheGeneration) ?: run {
-            // Removal can arrive before capture adoption. A later live target publication
-            // must still be able to schedule this marker if the current wake-up cannot.
-            if (pending === expected) expected.sourceRefreshScheduled = false
-            return null
-        }
-        val action = TilePolicy.retry(sourceWasRemoved(handoff.source), handoff.sourceRefreshAttempts)
-        if (action != RecordingTileHandoffRefresh.TARGET_ONLY) handoff.sourceRefreshAttempts++
-        if (action != RecordingTileHandoffRefresh.SOURCE_RETRY) pending = null
-        return action
+        val action = step(expected, snapshot, cacheGeneration, 2 or sourceWasRemoved(expected.source).bit(1))
+        return if (action == 0) null else RecordingTileHandoffRefresh.entries[action - TilePolicy.FIRST_WAKE_EFFECT]
     }
 }
 
@@ -790,7 +794,7 @@ internal object RecordingQuickTiles {
             listeningServices.remove(service)
             handoffs.observeRemoved(observation)
         } ?: return
-        retryHandoffSourceRefresh(service.applicationContext, handoff)
+        retryHandoffSourceRefresh(service.applicationContext, handoff, null)
     }
 
     fun endObservation(service: RecordingTileService, observation: RecordingTileObservation) {
@@ -848,14 +852,21 @@ internal object RecordingQuickTiles {
         requestRefresh(context = service, only = targetToRefresh)
     }
 
+    // Only a posted retry retains the application context and exact marker.
+    // Reuse it for this chain; independent wakes still validate at delivery.
+    private class SourceWake(private val context: Context, private val handoff: RecordingTileHandoff) : Runnable {
+        override fun run() = retryHandoffSourceRefresh(context, handoff, this)
+    }
+
     private fun retryHandoffSourceRefresh(
         context: Context,
         handoff: RecordingTileHandoff,
+        wake: SourceWake?,
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             // Lifecycle observations are main-thread events. A queued refresh must re-read them,
             // not carry a removed-source decision across a new incarnation/add/listen callback.
-            mainHandler.post { retryHandoffSourceRefresh(context, handoff) }
+            mainHandler.post(wake ?: SourceWake(context, handoff))
             return
         }
         when (synchronized(listeningServices) {
@@ -876,10 +887,7 @@ internal object RecordingQuickTiles {
             RecordingTileHandoffRefresh.SOURCE_RETRY -> Unit
         }
         requestRefresh(context, only = handoff.source)
-        mainHandler.postDelayed(
-            { retryHandoffSourceRefresh(context, handoff) },
-            HANDOFF_SOURCE_REFRESH_RETRY_MILLIS,
-        )
+        mainHandler.postDelayed(wake ?: SourceWake(context, handoff), HANDOFF_SOURCE_REFRESH_RETRY_MILLIS)
     }
 
     internal fun refreshCachedSnapshot(
@@ -887,28 +895,23 @@ internal object RecordingQuickTiles {
         requestSystemRefresh: Boolean,
         periodicRefresh: Boolean = false,
     ) {
-        var requestFullRefresh = requestSystemRefresh
-        var handoffToRefresh: RecordingTileHandoff? = null
+        val requestFullRefresh: Boolean
+        val handoffToRefresh: RecordingTileHandoff?
         synchronized(listeningServices) {
             // Lock order is handoff registry -> cache. Cache writers dispatch only after
             // releasing stateLock, so a delayed hydration is a wake-up, never old authority.
-            RecordingQuickTileStateCache.withCurrentSnapshot { current, cacheGeneration ->
-                val handoff = handoffs.awaitingRefresh(current, cacheGeneration)
-                if (requestSystemRefresh && handoff != null) {
-                    requestFullRefresh = false
-                    if (!handoff.sourceRefreshScheduled) {
-                        handoff.sourceRefreshScheduled = true
-                        handoffToRefresh = handoff
-                    }
-                }
+            val action = RecordingQuickTileStateCache.withCurrentSnapshot { current, cacheGeneration ->
+                handoffs.publication(current, cacheGeneration, requestSystemRefresh)
             }
+            requestFullRefresh = requestSystemRefresh && action == 0
+            handoffToRefresh = if (action == TilePolicy.SCHEDULE_SOURCE) handoffs.pending else null
         }
         when {
             Looper.myLooper() == Looper.getMainLooper() -> connectedRefresh.run()
             periodicRefresh && !requestSystemRefresh -> periodicConnectedRefresh.schedule()
             else -> mainHandler.post(connectedRefresh)
         }
-        handoffToRefresh?.let { retryHandoffSourceRefresh(context.applicationContext, it) }
+        handoffToRefresh?.let { retryHandoffSourceRefresh(context.applicationContext, it, null) }
         if (requestFullRefresh) requestRefresh(context)
     }
 

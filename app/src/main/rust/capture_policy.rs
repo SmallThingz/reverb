@@ -499,7 +499,39 @@ mod tiles {
         }
     }
 
-    const SIZE: usize = 377 + 40;
+    // Handoff wake ledger. Events: periodic publication, requested publication,
+    // timer, confirmed removal. Low three bits select the effect, bit 3 consumes
+    // the exact marker. The signed high nibble advances its packed retry word.
+    const fn refresh(i: usize) -> u8 {
+        const SCHEDULE: u8 = 1;
+        const JOIN: u8 = 2;
+        const SOURCE: u8 = 3;
+        const TARGET: u8 = 4;
+        const FULL: u8 = 5;
+        const RETIRE: u8 = 8;
+        const RESERVE: u8 = 16;
+        const ATTEMPT: u8 = 32;
+        let event = i & 3;
+        let retire = i & 4 != 0;
+        let ready = i & 8 != 0;
+        let reserved = i & 16 != 0;
+        let exhausted = i & 32 != 0;
+        match event {
+            _ if retire => RETIRE,
+            // A premature wake returns its reservation. A mere publication
+            // never does: the outstanding retry can still observe adoption.
+            2 | 3 if !ready && reserved => RESERVE.wrapping_neg(),
+            _ if !ready => 0,
+            1 if reserved => JOIN,
+            1 => RESERVE | SCHEDULE,
+            3 => RETIRE | TARGET, // removal wins even at the retry limit
+            2 if exhausted => ATTEMPT | RETIRE | FULL,
+            2 => ATTEMPT | SOURCE,
+            _ => 0,
+        }
+    }
+
+    const SIZE: usize = 413 + 64;
     const fn table() -> [u8; SIZE] {
         let mut out = [0; SIZE];
         let mut i = 0;
@@ -545,10 +577,6 @@ mod tiles {
             let stopped = i & 1 != 0;
             let identical = i & 2 != 0;
             out[352 + i] = (stopped || !identical) as u8;
-            // Removed sources unblock the target without another SystemUI wake.
-            let removed = i & 1 != 0;
-            let exhausted = i & 2 != 0;
-            out[357 + i] = if removed { 1 } else if exhausted { 2 } else { 0 };
             i += 1;
         }
         out[356] = 49; // 49 source retries, then a single full refresh.
@@ -561,7 +589,7 @@ mod tiles {
             let owner = i & 2 != 0;
             let live = i & 4 != 0;
             let superseded = i & 8 != 0;
-            out[361 + i] = match () {
+            out[357 + i] = match () {
                 _ if stop && !owner => 0, // keep current
                 _ if live && superseded => 1, // reject failed dispatch
                 _ if stop => 2, // retire owner, persist live counters
@@ -571,7 +599,12 @@ mod tiles {
         }
         i = 0;
         while i < 40 {
-            out[377 + i] = read_phase(i);
+            out[373 + i] = read_phase(i);
+            i += 1;
+        }
+        i = 0;
+        while i < 64 {
+            out[413 + i] = refresh(i);
             i += 1;
         }
         out
