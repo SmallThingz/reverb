@@ -75,11 +75,18 @@ internal object TilePolicy {
     fun stop(retiring: Boolean, owner: Boolean, live: Boolean, superseded: Boolean): Stop =
         Stop.entries[get(361, retiring.bit(1) or owner.bit(2) or live.bit(4) or superseded.bit(8))]
 
-    const val CLAIM = 1
-    const val RELEASE = 2
-    const val APPLY = 4
-    fun hydration(ticket: Boolean, afterStop: Boolean, live: Boolean, current: Boolean): Int =
-        get(377, ticket.bit(1) or afterStop.bit(2) or live.bit(4) or current.bit(8))
+    const val COLD = 0
+    const val LIVE = 1
+    const val TERMINAL = 2
+    const val LISTEN = 0
+    const val FAILED = 8
+    const val TRUSTED = 16
+    const val UNKNOWN = 24
+    const val DISCARD = 32
+    const val READ = 8
+    const val MERGE = 16
+    const val FORCE = 32
+    fun hydration(phase: Int, event: Int): Int = get(377, phase or event)
 
     fun retry(removed: Boolean, attempts: Int): RecordingTileHandoffRefresh {
         val last = attempts >= get(356, 0)
@@ -177,6 +184,12 @@ internal fun stoppedRecordingTileSnapshot(
     live: RecordingTileSnapshot?,
 ): RecordingTileSnapshot {
     val durations = live?.takeIf { it.durationCountersKnown } ?: persisted
+    // A replay after a successful duration write usually already has the correct
+    // counters. Reuse it without losing signed zero or noncanonical float bits.
+    if (!persisted.listening && !persisted.captureGenerationPending &&
+        persisted.durationCountersKnown == durations.durationCountersKnown &&
+        persisted.oneShotSeconds.toRawBits() == durations.oneShotSeconds.toRawBits() &&
+        persisted.loopingSeconds.toRawBits() == durations.loopingSeconds.toRawBits()) return persisted
     return persisted.copy(
         listening = false,
         captureGenerationPending = false,
@@ -417,8 +430,15 @@ internal object RecordingQuickTileStateCache {
     @Volatile
     private var cachedSnapshot: RecordingTileSnapshot? = null
     private var stateGeneration = 0L
-    private var hydrationGeneration: Long? = null
-    private var runtimeAuthoritative = false
+    private var readPhase = TilePolicy.COLD
+
+    // Under stateLock. Each generation change installs or releases its own phase;
+    // a stale worker can neither publish nor retire a replacement's claim.
+    private fun readStep(event: Int): Int {
+        val plan = TilePolicy.hydration(readPhase, event)
+        readPhase = plan and 7
+        return plan
+    }
 
     private var runtimeOwner: Any? = null
     private var runtimeOwnerStopped = false
@@ -433,7 +453,7 @@ internal object RecordingQuickTileStateCache {
             runtimeOwnerStopped = false
             cachedSnapshot = failClosedRecordingTileSnapshot(cachedSnapshot)
             stateGeneration++
-            runtimeAuthoritative = false
+            readPhase = TilePolicy.COLD
         }
     }
 
@@ -454,7 +474,7 @@ internal object RecordingQuickTileStateCache {
                     expectedGeneration == null || expectedGeneration == completedClearGeneration)) return false
             cachedSnapshot = applyPendingClears(snapshot, durationsObserved)
             stateGeneration++
-            runtimeAuthoritative = true
+            readPhase = TilePolicy.LIVE
             return true
         }
     }
@@ -544,9 +564,8 @@ internal object RecordingQuickTileStateCache {
         val appContext = context.applicationContext
         val stopped: RecordingTileSnapshot
         val expectedGeneration: Long
-        val plan: TilePolicy.Stop
         synchronized(stateLock) {
-            plan = TilePolicy.stop(stoppedOwner != null, stoppedOwner === runtimeOwner, runtimeAuthoritative,
+            val plan = TilePolicy.stop(stoppedOwner != null, stoppedOwner === runtimeOwner, readPhase == TilePolicy.LIVE,
                 publicationAtStart != null && stateGeneration != publicationAtStart)
             when (plan) {
                 TilePolicy.Stop.KEEP -> return readNonBlocking()
@@ -557,15 +576,10 @@ internal object RecordingQuickTileStateCache {
             stopped = failClosedRecordingTileSnapshot(cachedSnapshot)
             cachedSnapshot = stopped
             stateGeneration++
-            runtimeAuthoritative = false
+            readPhase = TilePolicy.TERMINAL
             expectedGeneration = stateGeneration
         }
-        persistedReadExecutor.execute {
-            // Duration cache is convenience state. Keep the latest live counters, but resolve
-            // enabled/full/destination from durable settings off UI/audio threads.
-            if (plan == TilePolicy.Stop.RETIRE) persistOwnedDurations(appContext, stoppedOwner)
-            hydrate(appContext, expectedGeneration, stopped, afterStop = true)
-        }
+        scheduleRead(appContext, expectedGeneration, stopped, stoppedOwner)
         return stopped
     }
 
@@ -574,27 +588,52 @@ internal object RecordingQuickTileStateCache {
         val expectedGeneration: Long
         val expectedSnapshot: RecordingTileSnapshot?
         synchronized(stateLock) {
+            if (readStep(TilePolicy.LISTEN) and TilePolicy.READ == 0) return
             expectedGeneration = stateGeneration
-            if (TilePolicy.hydration(hydrationGeneration == expectedGeneration, false,
-                    runtimeAuthoritative, false) and TilePolicy.CLAIM == 0) return
             expectedSnapshot = cachedSnapshot
-            hydrationGeneration = expectedGeneration
         }
-        persistedReadExecutor.execute { hydrate(appContext, expectedGeneration, expectedSnapshot, afterStop = false) }
+        scheduleRead(appContext, expectedGeneration, expectedSnapshot, null)
     }
 
-    private fun hydrate(context: Context, generation: Long, expected: RecordingTileSnapshot?, afterStop: Boolean) {
-        val persisted = runCatching { readPersisted(context) }.getOrNull()
+    private fun scheduleRead(
+        context: Context, generation: Long, expected: RecordingTileSnapshot?, stoppedOwner: Any?,
+    ) {
+        try {
+            persistedReadExecutor.execute {
+                // A Clear may invalidate the read, but not the duty to persist the
+                // owner's latest counters. The cache remains usable on write failure.
+                if (stoppedOwner != null) runCatching { persistOwnedDurations(context, stoppedOwner) }
+                hydrate(context, generation, expected)
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            synchronized(stateLock) {
+                if (tileHydrationCanApply(generation, stateGeneration, expected, cachedSnapshot)) {
+                    readStep(TilePolicy.DISCARD)
+                }
+            }
+        }
+    }
+
+    private fun hydrate(context: Context, generation: Long, expected: RecordingTileSnapshot?) {
+        fun current() = tileHydrationCanApply(generation, stateGeneration, expected, cachedSnapshot)
+        synchronized(stateLock) { if (!current()) return }
+        val persisted = runCatching { readPersisted(context) }.getOrNull() ?: run {
+            synchronized(stateLock) {
+                if (!current() || readStep(TilePolicy.FAILED) and TilePolicy.READ == 0) return
+            }
+            // One joined listener, one attempt on this same worker; never retry in a loop.
+            runCatching { readPersisted(context) }.getOrNull()
+        }
         synchronized(stateLock) {
-            val plan = TilePolicy.hydration(hydrationGeneration == generation, afterStop, runtimeAuthoritative,
-                tileHydrationCanApply(generation, stateGeneration, expected, cachedSnapshot))
-            if (plan and TilePolicy.RELEASE != 0) hydrationGeneration = null
-            if (persisted == null || plan and TilePolicy.APPLY == 0) return
-            val fallback = if (afterStop) stoppedRecordingTileSnapshot(persisted, expected) else persisted
+            if (!current()) return
+            if (persisted == null) {
+                readStep(TilePolicy.DISCARD)
+                return
+            }
+            val plan = readStep(if (expected?.durationCountersKnown == true) TilePolicy.TRUSTED else TilePolicy.UNKNOWN)
+            val fallback = if (plan and TilePolicy.MERGE != 0) stoppedRecordingTileSnapshot(persisted, expected) else persisted
             val hydrated = applyPendingClears(fallback)
-            // An unchanged listening-session replay must not wake SystemUI, which can request
-            // another listening session immediately. Stop still publishes its terminal generation.
-            if (!TilePolicy.publishFallback(afterStop, cachedSnapshot == hydrated)) return
+            if (!TilePolicy.publishFallback(plan and TilePolicy.FORCE != 0, cachedSnapshot == hydrated)) return
             cachedSnapshot = hydrated
             stateGeneration++
         }
@@ -660,6 +699,7 @@ internal object RecordingQuickTileStateCache {
             pendingClears[bufferSlot] = token
             cachedSnapshot = applyPendingClears(cachedSnapshot ?: failClosedRecordingTileSnapshot())
             stateGeneration++
+            readStep(TilePolicy.DISCARD)
             // A terminal correction does not reclaim runtime authority after Service teardown.
             // Pending clears also mask any persisted read admitted before this write completes.
         }

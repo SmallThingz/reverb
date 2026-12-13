@@ -15,53 +15,54 @@ internal class NativeSettingsServiceBinding(
 ) : AutoCloseable {
     var service: ReverbService? = null
         private set
-    private var generation = 0L
-    private var owned = false
-    private var closed = false
+    // settings_subscriptions: active | saving << 1, or terminal 4.
+    private var key = 0
+    private var readEffect = 0
     private var boundConnection: ServiceConnection? = null
     private val observer = LifecycleEventObserver { _, event ->
         when (event) {
-            Lifecycle.Event.ON_START -> bindIfNeeded()
-            Lifecycle.Event.ON_STOP -> unbindCurrentConnection()
+            Lifecycle.Event.ON_START -> step(5)
+            Lifecycle.Event.ON_STOP -> step(6)
             else -> Unit
         }
     }
 
     init { lifecycle.addObserver(observer) }
 
+    /** Run the service effect now; the owner applies the read effect after Move refresh. */
     fun bind(active: Boolean, persisting: Boolean) {
-        val next = settingsShouldOwnServiceBinding(active, persisting)
-        if (closed || next == owned) return
-        // DisposableEffect(shouldOwnServiceBinding) releases the old connection first.
-        unbindCurrentConnection()
-        owned = next
-        bindIfNeeded()
+        val next = (if (active) 1 else 0) or (if (persisting) 2 else 0)
+        if (next != key) step(next)
     }
 
-    private fun unbindCurrentConnection() {
-        val current = boundConnection ?: return
-        boundConnection = null
-        generation++
-        service = null
-        runCatching { context.unbindService(current) }
+    // The newest effect wins if Android synchronously reenters the draft during bind.
+    fun takeReadEffect() = readEffect.also { if (it != 0) readEffect = 0 }
+
+    private fun step(event: Int) {
+        val plan = LibraryRouter.route(0x53540005, key or (event shl 3) or
+            (if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) 64 else 0) or
+            (if (boundConnection != null) 128 else 0))
+        key = plan and 7
+        if (plan >= 32) readEffect = plan ushr 5
+        if (event == 4) lifecycle.removeObserver(observer)
+        if (plan and 8 != 0) {
+            val current = checkNotNull(boundConnection)
+            boundConnection = null
+            service = null
+            runCatching { context.unbindService(current) }
+        }
+        if (plan and 16 != 0) connect()
     }
 
-    private fun bindIfNeeded() {
-        if (closed || !owned || boundConnection != null ||
-            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-        val bindingGeneration = ++generation
+    private fun connect() {
+        // A fresh object per attempt is the generation token. Retire it before unbind.
         val candidate = object : ServiceConnection {
-            private fun isCurrent(): Boolean = settingsServiceBindingCallbackIsCurrent(
-                callbackGeneration = bindingGeneration,
-                currentGeneration = generation,
-                bindingOwned = boundConnection === this,
-            )
             override fun onServiceConnected(className: ComponentName, binder: IBinder) {
-                if (!isCurrent()) return
+                if (boundConnection !== this) return
                 service = (binder as? ReverbService.BackgroundRecorderBinder)?.service
             }
             override fun onServiceDisconnected(name: ComponentName) {
-                if (!isCurrent()) return
+                if (boundConnection !== this) return
                 service = null
             }
         }
@@ -71,15 +72,11 @@ internal class NativeSettingsServiceBinding(
         }.getOrDefault(false)
         if (!bound && boundConnection === candidate) {
             boundConnection = null
-            generation++
             service = null
         }
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        lifecycle.removeObserver(observer)
-        unbindCurrentConnection()
+        if (key != 4) step(4)
     }
 }

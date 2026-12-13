@@ -17,13 +17,33 @@ class TileCacheAuthorityTest {
         }
     }
 
-    @Test fun stopHydrationCannotClaimOrReleaseTheOrdinaryListenerTicket() {
-        val flags = listOf(false, true)
-        for (ticket in flags) for (stop in flags) for (live in flags) for (current in flags) {
-            val plan = TilePolicy.hydration(ticket, stop, live, current)
-            assertEquals(!stop && !live && !ticket, plan and TilePolicy.CLAIM != 0)
-            assertEquals(!stop && ticket, plan and TilePolicy.RELEASE != 0)
-            assertEquals(!live && current, plan and TilePolicy.APPLY != 0)
-        }
+    @Test fun alreadyCurrentFallbackNeedsNoCopyButSignedZeroIsRetained() {
+        val persisted = failClosedRecordingTileSnapshot().copy(durationCountersKnown = true)
+        assertSame(persisted, stoppedRecordingTileSnapshot(persisted, persisted.copy(listening = true)))
+        val live = persisted.copy(oneShotSeconds = -0f)
+        assertEquals((-0f).toRawBits(), stoppedRecordingTileSnapshot(persisted, live).oneShotSeconds.toRawBits())
+    }
+
+    @Test fun oneReadPerGenerationAndAtMostOneJoinedRetry() = with(TilePolicy) {
+        val listener = hydration(COLD, LISTEN)
+        assertTrue(listener and READ != 0)
+        assertEquals(0, hydration(listener and 7, LISTEN) and READ)
+        assertEquals(COLD, hydration(listener and 7, FAILED))
+        assertEquals(COLD, hydration(listener and 7, TRUSTED))
+        assertEquals(LIVE, hydration(LIVE, LISTEN))
+        assertEquals(LIVE, hydration(LIVE, DISCARD))
+
+        val joined = hydration(TERMINAL, LISTEN)
+        assertEquals(0, joined and READ)
+        assertEquals(joined, hydration(joined, LISTEN))
+        assertEquals(TERMINAL or READ, hydration(joined, FAILED))
+        val stopped = hydration(TERMINAL, FAILED)
+        assertEquals(stopped, hydration(joined, DISCARD))
+        assertEquals(COLD or FORCE, hydration(joined, UNKNOWN))
+        assertEquals(stopped or FORCE or MERGE, hydration(joined, TRUSTED))
+        val refresh = hydration(stopped, LISTEN)
+        assertTrue(refresh and READ != 0)
+        assertEquals(stopped or MERGE, hydration(refresh and 7, TRUSTED))
+        assertEquals(COLD, hydration(refresh and 7, UNKNOWN))
     }
 }

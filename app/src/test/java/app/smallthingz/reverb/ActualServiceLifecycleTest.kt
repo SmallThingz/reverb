@@ -2153,8 +2153,8 @@ class ActualServiceLifecycleTest {
         worker.submit {}.get(8, TimeUnit.SECONDS)
     }
 
-    private val tileFields = listOf("cachedSnapshot", "stateGeneration", "hydrationGeneration",
-        "runtimeAuthoritative", "runtimeOwner", "runtimeOwnerStopped", "oneShotFullRuntimeGeneration",
+    private val tileFields = listOf("cachedSnapshot", "stateGeneration", "readPhase",
+        "runtimeOwner", "runtimeOwnerStopped", "oneShotFullRuntimeGeneration",
         "latestRuntimeOneShotFull", "completedClearGeneration", "oneShotClearGeneration")
 
     private fun tileField(name: String) = RecordingQuickTileStateCache::class.java.getDeclaredField(name)

@@ -214,8 +214,8 @@ class RecordingTileStartBoundaryTest {
         drainTileWorker()
     }
 
-    private val cacheNames = listOf("cachedSnapshot", "stateGeneration", "hydrationGeneration",
-        "runtimeAuthoritative", "runtimeOwner", "runtimeOwnerStopped", "oneShotFullRuntimeGeneration",
+    private val cacheNames = listOf("cachedSnapshot", "stateGeneration", "readPhase",
+        "runtimeOwner", "runtimeOwnerStopped", "oneShotFullRuntimeGeneration",
         "latestRuntimeOneShotFull", "completedClearGeneration", "oneShotClearGeneration")
     private fun cacheField(name: String) = RecordingQuickTileStateCache::class.java.getDeclaredField(name)
         .apply { isAccessible = true }

@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import android.app.Activity
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -20,6 +21,7 @@ import app.smallthingz.reverb.nativeui.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -137,14 +139,131 @@ class NativeSettingsPublicationOwnerTest {
             .apply { isAccessible = true }.getInt(f.owner))
     }
 
+    @Test fun subscriptionWireMatchesReleasedServiceAndReadKeys() {
+        for (word in 0..255) {
+            val old = word and 7
+            val event = (word shr 3) and 7
+            val started = word and 64 != 0
+            val bound = word and 128 != 0
+            val plan = LibraryRouter.route(0x53540005, word)
+            if (old >= 4 || event == 7 || event == old) {
+                assertEquals(old, plan)
+                continue
+            }
+            val next = if (event in 5..6) old else event
+            fun owns(key: Int) = settingsShouldOwnServiceBinding(key and 1 != 0, key and 2 != 0)
+            fun reads(key: Int) = key and 1 != 0 && key and 2 == 0
+            assertEquals(next, plan and 7)
+            assertEquals(bound && (event == 6 || !owns(next)), plan and 8 != 0)
+            assertEquals(!bound && started && owns(next) && (event == 5 || !owns(old)), plan and 16 != 0)
+            assertEquals(reads(old) && !reads(next), plan and 32 != 0)
+            assertEquals(!reads(old) && reads(next), plan and 64 != 0)
+        }
+    }
+
+    @Test fun savingKeepsOnlyTheServiceAcrossHideAndStopsRejectOldCallbacks() = Fixture().use { f ->
+        val component = ComponentName(f.context, ReverbService::class.java)
+        val service = Robolectric.buildService(ReverbService::class.java).get() // Never started.
+        val binder = service.BackgroundRecorderBinder()
+        val first = f.context.connections.single()
+        val read = checkNotNull(f.read)
+        val wheel = f.wheel()
+        assertTrue(f.setProgress(wheel, 31))
+        assertSame(read, f.read)
+        val save = checkNotNull(f.owner.draft.beginPersistence())
+        assertTrue(read.isCancelled)
+        assertNull(f.read)
+        f.panelActive = false
+        f.owner.setActive(false)
+        assertFalse(f.setProgress(wheel, 99))
+        assertSame(first, f.context.connections.single())
+        first.onServiceConnected(component, binder)
+        assertSame(service, f.binding.service)
+        f.lifecycle.currentState = Lifecycle.State.CREATED
+        assertTrue(f.context.connections.isEmpty())
+        assertNull(f.binding.service)
+        f.lifecycle.currentState = Lifecycle.State.RESUMED
+        val second = f.context.connections.single()
+        assertNotSame(first, second)
+        first.onServiceConnected(component, binder)
+        assertNull(f.binding.service)
+        second.onServiceConnected(component, binder)
+        first.onServiceDisconnected(component)
+        assertSame(service, f.binding.service)
+        assertNull(f.read)
+        f.owner.draft.finishPersistence(save)
+        assertTrue(f.context.connections.isEmpty())
+        assertNull(f.binding.service)
+        second.onServiceConnected(component, binder)
+        assertNull(f.binding.service)
+        assertNull(f.read)
+        f.panelActive = true
+        f.owner.setActive(true)
+        val reopened = checkNotNull(f.read)
+        f.hydrate()
+        assertTrue(f.setProgress(f.wheel(), 32))
+        f.retire()
+        assertTrue(reopened.isCancelled)
+        assertEquals(f.context.binds, f.context.unbinds)
+    }
+
+    @Test fun rejectedBindRetriesOnlyOnStartOrFreshAcquisitionWithoutRestartingRead() = Fixture().use { f ->
+        f.context.reject = true
+        f.lifecycle.currentState = Lifecycle.State.CREATED
+        f.lifecycle.currentState = Lifecycle.State.RESUMED
+        val rejected = checkNotNull(f.context.rejected)
+        val service = Robolectric.buildService(ReverbService::class.java).get()
+        val component = ComponentName(f.context, ReverbService::class.java)
+        rejected.onServiceConnected(component, service.BackgroundRecorderBinder())
+        assertNull(f.binding.service)
+        f.context.reject = false
+        assertTrue(f.setProgress(f.wheel(), 31))
+        val save = checkNotNull(f.owner.draft.beginPersistence())
+        f.owner.draft.finishPersistence(save)
+        assertTrue(f.context.connections.isEmpty())
+        val read = checkNotNull(f.read)
+        f.lifecycle.currentState = Lifecycle.State.CREATED
+        f.lifecycle.currentState = Lifecycle.State.RESUMED
+        assertSame(read, f.read)
+        assertNotSame(rejected, f.context.connections.single())
+        f.retire()
+        assertEquals(f.context.binds, f.context.unbinds)
+    }
+
+    @Test fun synchronousHideDuringBindCannotResurrectTheRetiredRead() = Fixture().use { f ->
+        f.panelActive = false
+        f.owner.setActive(false)
+        f.context.onBound = {
+            f.panelActive = false
+            f.owner.setActive(false)
+        }
+        f.panelActive = true
+        f.owner.setActive(true)
+        assertFalse(f.owner.state.active)
+        assertTrue(f.context.connections.isEmpty())
+        assertNull(f.read)
+        f.context.onBound = null
+        f.panelActive = true
+        f.owner.setActive(true)
+        assertEquals(1, f.context.connections.size)
+        assertNotNull(f.read)
+        f.hydrate()
+        assertTrue(f.setProgress(f.wheel(), 31))
+    }
+
     private class CountingContext(base: Context) : ContextWrapper(base) {
         val connections = mutableSetOf<ServiceConnection>()
+        var onBound: (() -> Unit)? = null
+        var reject = false
+        var rejected: ServiceConnection? = null
         var binds = 0
         var unbinds = 0
         override fun bindService(service: Intent, connection: ServiceConnection, flags: Int): Boolean {
             assertEquals(0, flags) // Settings must never auto-create the recording Service.
+            if (reject) { rejected = connection; return false }
             assertTrue(connections.add(connection))
             binds++
+            onBound?.invoke()
             return true
         }
         override fun unbindService(connection: ServiceConnection) {
@@ -176,6 +295,10 @@ class NativeSettingsPublicationOwnerTest {
         val owner = NativeSettingsOwner(context, root, lifecycle, scope, true,
             isPanelActive = { panelActive }, onThemePreview = {}, releaseInputFocus = {},
             launchDirectory = { error("Unexpected directory launch") }, onBack = {})
+        val binding get() = NativeSettingsOwner::class.java.getDeclaredField("serviceBinding")
+            .apply { isAccessible = true }.get(owner) as NativeSettingsServiceBinding
+        val read get() = NativeSettingsOwner::class.java.getDeclaredField("hydrationJob")
+            .apply { isAccessible = true }.get(owner) as Job?
         private lateinit var section: NativeSettingsSection
         init {
             hydrate()

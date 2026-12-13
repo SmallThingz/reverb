@@ -51,9 +51,6 @@ internal class NativeSettingsOwner(
     private val backConfirmation = SettingsBackConfirmation()
     var backHint: Any? = null
         private set
-    private var hydrationEffectInitialized = false
-    private var hydrationActive = false
-    private var hydrationPersisting = false
     private var hydrationJob: Job? = null
     // An unrelated successful save does not change this baseline, even after its UI tail.
     private var malformedSilence: DurablePreferenceValueSnapshot? = null
@@ -748,7 +745,12 @@ internal class NativeSettingsOwner(
             if (effects and 32 != 0) errors = NativeSettingsRetentionErrors()
             serviceBinding.bind(current.active, current.persisting)
             if (effects and 64 != 0) refreshMoveAvailability()
-            restartHydrationEffect(current.active, current.persisting)
+            val read = serviceBinding.takeReadEffect()
+            if (read != 0) {
+                hydrationJob?.cancel()
+                hydrationJob = null
+                if (read == 2) startHydration()
+            }
         } finally {
             draftReconciliationDepth--
         }
@@ -756,16 +758,7 @@ internal class NativeSettingsOwner(
         // start() is the only direct caller and publishes after this method returns as well.
     }
 
-    private fun restartHydrationEffect(active: Boolean, persisting: Boolean) {
-        if (hydrationEffectInitialized && hydrationActive == active && hydrationPersisting == persisting) return
-        hydrationEffectInitialized = true
-        hydrationActive = active
-        hydrationPersisting = persisting
-        hydrationJob?.cancel()
-        if (!active || persisting) {
-            hydrationJob = null
-            return
-        }
+    private fun startHydration() {
         val next = scope.launch(start = CoroutineStart.LAZY) {
             var retryDelayMillis = DURABLE_UI_RETRY_INITIAL_MILLIS
             var failureReported = false

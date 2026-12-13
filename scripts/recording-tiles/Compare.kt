@@ -46,5 +46,6 @@ fun main() {
             transitions++
         }
     }
+    verifyCacheReads()
     println("PASS $states capture states, $projections tile projections and commands, $transitions handoffs")
 }

@@ -1,6 +1,47 @@
 //! Scalar-only UI ABI. The JVM owns row identities and executes the returned action.
 use reverb_ui::{Action::*, Gesture::*, Row};
 
+// Android Settings has two subscriptions with different lifetimes. Only the
+// panel key survives an event; connection identity and the Job stay in Android.
+// Keys 0..3 = active | saving << 1. STOP suspends the service, not a pending
+// read. A failed bind retries on START or a fresh acquisition, never an edit.
+fn settings_subscriptions(word: i32) -> i32 {
+    const CLOSE: i32 = 4;
+    const START: i32 = 5;
+    const STOP: i32 = 6;
+    const RELEASE: i32 = 8;
+    const BIND: i32 = 16;
+    const END_READ: i32 = 32;
+    const BEGIN_READ: i32 = 64;
+
+    let old = word & 7;
+    let event = (word >> 3) & 7;
+    let started = word & 64 != 0;
+    let bound = word & 128 != 0;
+    if old >= CLOSE || old == event || event > STOP {
+        return old;
+    }
+    let next = if event < START { event } else { old };
+    let service = if event == STOP || next == 0 || next == CLOSE {
+        if bound {
+            RELEASE
+        } else {
+            0
+        }
+    } else if !bound && started && (old == 0 || event == START) {
+        BIND
+    } else {
+        0
+    };
+    let read = match (old, next) {
+        (1, 1) => 0,
+        (1, _) => END_READ,
+        (_, 1) => BEGIN_READ,
+        _ => 0,
+    };
+    next | service | read
+}
+
 #[no_mangle]
 pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x4143_0000 {
@@ -74,6 +115,9 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     }
     if gesture == 0x5354_0004 {
         return reverb_ui::settings::reconcile(flags);
+    }
+    if gesture == 0x5354_0005 {
+        return settings_subscriptions(flags);
     }
     if gesture == 0x5354_0001 {
         return reverb_ui::settings::sections(flags);

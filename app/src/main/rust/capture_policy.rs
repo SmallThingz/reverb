@@ -464,7 +464,42 @@ mod tiles {
         retire as u8 | ((refresh as u8) << 1) | ((live as u8) << 2) | ((acknowledge as u8) << 3)
     }
 
-    const SIZE: usize = 393;
+    // A publication owns one read phase. A Stop reserves its read *before*
+    // releasing the cache lock, even if the listener reaches the executor first.
+    // Low 3 bits are the next phase; higher bits are one-shot effects.
+    const fn read_phase(i: usize) -> u8 {
+        const COLD: u8 = 0;
+        const LIVE: u8 = 1;
+        const TERMINAL: u8 = 2;
+        const JOINED: u8 = 3;
+        const LISTENER: u8 = 4;
+        const STOPPED: u8 = 5;
+        const REFRESH: u8 = 6;
+        const READ: u8 = 8;
+        const MERGE: u8 = 16;
+        const FORCE: u8 = 32;
+        let phase = (i & 7) as u8;
+        match (i & !7, phase) {
+            (0, COLD) => LISTENER | READ,
+            (0, STOPPED) => REFRESH | READ,
+            (0, TERMINAL) => JOINED,
+            (0, _) => phase,
+            // A waiting listener earns one fallback attempt if the Stop read fails.
+            (8, JOINED) => TERMINAL | READ,
+            // Completion with trusted counters keeps them through later listening
+            // sessions. Cold settings never acquire live duration authority.
+            (16, TERMINAL | JOINED) => STOPPED | MERGE | FORCE,
+            (16, REFRESH) => STOPPED | MERGE,
+            (24, TERMINAL | JOINED) => COLD | FORCE,
+            (24, REFRESH) => COLD,
+            // Failure, Clear or queue rejection releases this generation's claim.
+            (_, TERMINAL | JOINED | REFRESH | STOPPED) => STOPPED,
+            (_, LIVE) => LIVE,
+            _ => COLD,
+        }
+    }
+
+    const SIZE: usize = 377 + 40;
     const fn table() -> [u8; SIZE] {
         let mut out = [0; SIZE];
         let mut i = 0;
@@ -532,16 +567,11 @@ mod tiles {
                 _ if stop => 2, // retire owner, persist live counters
                 _ => 3, // fail closed, no duration authority
             };
-
-            // Only a listener can take/release its own ticket. A stop refresh
-            // may use newer counters but never owns a listener's ticket.
-            let ticket = i & 1 != 0;
-            let terminal = i & 2 != 0;
-            let current = i & 8 != 0;
-            let start = !live && !ticket && !terminal;
-            let release = ticket && !terminal;
-            let apply = !live && current;
-            out[377 + i] = start as u8 | ((release as u8) << 1) | ((apply as u8) << 2);
+            i += 1;
+        }
+        i = 0;
+        while i < 40 {
+            out[377 + i] = read_phase(i);
             i += 1;
         }
         out

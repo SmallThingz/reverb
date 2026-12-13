@@ -14,7 +14,7 @@ internal fun verifyTileHydrationConverges(context: Context) {
     fun drain() { worker.submit {}.get(15, TimeUnit.SECONDS) }
     drain()
     val lock = requireNotNull(field("stateLock").get(cache))
-    val names = listOf("cachedSnapshot", "stateGeneration", "hydrationGeneration", "runtimeAuthoritative",
+    val names = listOf("cachedSnapshot", "stateGeneration", "readPhase",
         "runtimeOwner", "runtimeOwnerStopped")
     @Suppress("UNCHECKED_CAST")
     val pendingClears = field("pendingClears").get(cache) as MutableMap<ReverbService.BufferSlot, RecordingTileClearToken>
@@ -31,8 +31,7 @@ internal fun verifyTileHydrationConverges(context: Context) {
         synchronized(lock) {
             field("cachedSnapshot").set(cache, persisted)
             field("stateGeneration").setLong(cache, 100L)
-            field("hydrationGeneration").set(cache, null)
-            field("runtimeAuthoritative").setBoolean(cache, false)
+            field("readPhase").setInt(cache, TilePolicy.COLD)
         }
         repeat(24) {
             cache.hydratePersistedAsync(context)
