@@ -29,7 +29,6 @@ find_program(RUSTUP rustup REQUIRED)
 get_filename_component(src "${CMAKE_CURRENT_SOURCE_DIR}/../rust" REALPATH)
 get_filename_component(ui "${src}/../../../../ui/reverb-ui" REALPATH)
 target_sources(reverb_file_move PRIVATE silence.c)
-target_sources(reverb_file_move PRIVATE library_route.c visualization.c)
 target_sources(reverb_file_move PRIVATE capture_policy.c)
 target_sources(reverb_file_move PRIVATE capture_writer.c)
 target_sources(reverb_file_move PRIVATE pcm.c)
@@ -50,14 +49,17 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/retention_scheduler.rs"
         "${src}/capture_policy.rs"
         "${src}/capture_writer.rs"
-        "${src}/wav.rs" "${src}/wav_jni.rs"
+        "${src}/wav.rs" "${src}/wav_jni.rs" "${src}/jni.rs" "${src}/library_jni.rs"
         "${src}/pcm.rs"
         "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")
-target_link_options(reverb_file_move PRIVATE
-    "-Wl,--version-script=${jni_map}"
-    "-Wl,-u,Java_app_smallthingz_reverb_WavHeader_encode"
-    "-Wl,-u,Java_app_smallthingz_reverb_WavReader_scan")
+target_link_options(reverb_file_move PRIVATE "-Wl,--version-script=${jni_map}")
+set(jni_roots "${CMAKE_CURRENT_SOURCE_DIR}/jni_rust_symbols")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${jni_roots}")
+file(STRINGS "${jni_roots}" rust_jni_symbols)
+foreach(symbol IN LISTS rust_jni_symbols)
+    target_link_options(reverb_file_move PRIVATE "-Wl,-u,${symbol}")
+endforeach()

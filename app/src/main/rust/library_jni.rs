@@ -1,0 +1,24 @@
+//! Android supplies platform state to the same scalar UI policy used by the web.
+use crate::{jni::{Env, Object}, library::*};
+
+macro_rules! route {
+    ($entry:ident ($($arg:ident: $ty:ty),*) -> $out:ty, $call:expr) => {
+        #[no_mangle]
+        extern "system" fn $entry(_env: Env, _this: Object, $($arg: $ty),*) -> $out { $call }
+    };
+}
+
+route!(Java_app_smallthingz_reverb_LibraryRouter_route(gesture: i32, flags: i32) -> i32,
+    reverb_library_route(gesture, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_placement(count: i32, keyed: u8, index: i32) -> i32,
+    reverb_library_placement(count, i32::from(keyed), index));
+route!(Java_app_smallthingz_reverb_LibraryRouter_save(keyed: u8, index: i32, offset: i32, actual_index: i32, actual_offset: i32) -> i64,
+    reverb_library_save(i32::from(keyed), index, offset, actual_index, actual_offset));
+route!(Java_app_smallthingz_reverb_LibraryRouter_reveal(begin: u8, hits: u8, current: u8, suppressed: u8) -> i32,
+    reverb_library_reveal(begin, hits, current, suppressed));
+route!(Java_app_smallthingz_reverb_LibraryRouter_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64,
+    reverb_main_navigate(state, event, target, a, b));
+route!(Java_app_smallthingz_reverb_LibraryRouter_duration(event: i32, value: i32, maximum: i32, flags: i32) -> i32,
+    reverb_settings_duration(event, value, maximum, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32,
+    reverb_settings_draft(state, event, dirty, edited, output_changed));

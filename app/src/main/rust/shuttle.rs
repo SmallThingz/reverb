@@ -79,3 +79,5 @@ mod retention_scheduler;
 mod capture_policy;
 mod capture_writer;
 mod wav_jni;
+mod jni;
+mod library_jni;

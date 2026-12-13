@@ -1,49 +1,7 @@
-//! Only the JNI 1.2 slots used by WAV I/O. The C compiler verifies the ABI
-//! against each selected SDK's jni.h, including on the host (jni_layout.h).
-use core::{ffi::{c_char, c_void}, ptr};
+//! WAV JNI using the typed shared VM table.
+use core::{ffi::c_void, ptr};
+use crate::jni::{Env, Object, Value};
 use crate::wav::{reverb_wav_header, reverb_wav_scan};
-
-type Object = *mut c_void;
-type Env = *mut *const Table;
-
-#[repr(C)]
-union Value {
-    long: i64,
-    int: i32,
-}
-
-#[repr(C)]
-struct Table {
-    _up_to_31: [*const c_void; 31],
-    get_object_class: unsafe extern "system" fn(Env, Object) -> Object,
-    _slot_32: *const c_void,
-    get_method_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
-    _slots_34_to_38: [*const c_void; 5],
-    call_boolean_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
-    _slots_40_to_175: [*const c_void; 136],
-    new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
-    _slots_177_to_199: [*const c_void; 23],
-    get_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut i8),
-    _slots_201_to_207: [*const c_void; 7],
-    set_byte_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i8),
-    _slots_209_to_211: [*const c_void; 3],
-    set_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i64),
-    _slots_213_to_227: [*const c_void; 15],
-    exception_check: unsafe extern "system" fn(Env) -> u8,
-}
-
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    let pointer = size_of::<*const c_void>();
-    assert!(offset_of!(Table, get_object_class) == 31 * pointer);
-    assert!(offset_of!(Table, get_method_id) == 33 * pointer);
-    assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
-    assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
-    assert!(offset_of!(Table, get_byte_region) == 200 * pointer);
-    assert!(offset_of!(Table, set_byte_region) == 208 * pointer);
-    assert!(offset_of!(Table, set_long_region) == 212 * pointer);
-    assert!(offset_of!(Table, exception_check) == 228 * pointer);
-};
 
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_WavHeader_encode(
