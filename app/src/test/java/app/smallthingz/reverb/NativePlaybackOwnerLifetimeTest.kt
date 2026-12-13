@@ -189,6 +189,68 @@ class NativePlaybackOwnerLifetimeTest {
         }
     }
 
+    @Test fun inlineExpansionKeepsOneGrantAndRetainedSeeksStayWithTheService() {
+        val app = RuntimeEnvironment.getApplication()
+        val lifecycle = TestLifecycle()
+        val dispatcher = OwnerDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val row = cachedRecording("retained")
+        val service = Robolectric.buildService(RecordingPlaybackService::class.java).create()
+        val renders = mutableListOf<NativeInlinePlayerPresentation>()
+        val callbacks = NativeInlinePlayerCallbacks({}, {}, {}, {}, {}, { fail("Unexpected media failure") }, {})
+        var expansion = InlinePlaybackRowOwner(row.id)
+        val input = NativeInlinePlayerInput(row, false, true, expansion, { it === expansion }, callbacks)
+        val matching = RecordingPlaybackState(recording = row, durationMillis = 2_000, prepared = true,
+            positionMillis = 100, generation = 17)
+        RecordingPlayback.publish(service.get(), matching)
+        val owner = NativeRecordingInlinePlayerController(app, View(app), lifecycle, scope, input, renders::add)
+        try {
+            settle(dispatcher)
+            assertFalse(expansion.consumeInitialAutoStart())
+            assertSame(matching, RecordingPlayback.state.value)
+            lifecycle.lifecycle.currentState = Lifecycle.State.STARTED
+            expansion = InlinePlaybackRowOwner(row.id)
+            owner.bind(input.copy(playbackOwner = expansion))
+            settle(dispatcher)
+            lifecycle.lifecycle.currentState = Lifecycle.State.RESUMED
+            settle(dispatcher)
+            assertFalse(expansion.consumeInitialAutoStart())
+            assertSame(matching, RecordingPlayback.state.value)
+
+            // The retained cursor has no physical player. The Service facade is
+            // the only seek owner, even if the row is rebound or the drag cancels.
+            RecordingPlayback.publish(service.get(), matching.copy(prepared = false))
+            settle(dispatcher)
+            assertTrue(RecordingPlayback.canScrub(row))
+            val controls = renders.last().actions
+            controls.waveformBegin(10f, 100f)
+            controls.waveformMove(75f, 100f)
+            controls.waveformFinish(true)
+            settle(dispatcher)
+            assertEquals(1_500, RecordingPlayback.state.value.positionMillis)
+            assertEquals(1_500, renders.last().state.positionMillis)
+            assertEquals(1L, RecordingPlayback.state.value.transportIntentRevision)
+            controls.waveformBegin(25f, 100f)
+            controls.waveformFinish(false)
+            settle(dispatcher)
+            assertEquals(500, RecordingPlayback.state.value.positionMillis)
+            assertEquals(2L, RecordingPlayback.state.value.transportIntentRevision)
+            assertFalse(RecordingPlayback.state.value.wantsPlayback)
+
+            controls.waveformBegin(90f, 100f)
+            RecordingPlayback.seek(row, 275, false)
+            controls.waveformFinish(true)
+            settle(dispatcher)
+            assertEquals(275, renders.last().state.positionMillis)
+            assertEquals(3L, RecordingPlayback.state.value.transportIntentRevision)
+        } finally {
+            owner.close()
+            scope.cancel()
+            settle(dispatcher)
+            service.destroy()
+        }
+    }
+
     private fun cachedRecording(identity: String): RecordingEntity {
         val recording = RecordingEntity("/fixture/cached.wav", "cached.wav", "audio/wav", 1L, 2_000L,
             192_044L, "PCM", RecordingStorageType.FILE, "/fixture", identity,

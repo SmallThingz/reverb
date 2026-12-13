@@ -390,13 +390,26 @@ fn encode_index(
     for i in (0..rows).rev() {
         let src = i * 40;
         let dst = header + i * INDEX_ROW;
-        let codes = word(bytes, src + 4);
-        let checksum = word(bytes, src + 36);
-        bytes.copy_within(src..src + 36, dst);
-        bytes[dst + 4..dst + 8].copy_from_slice(&(codes & 255).to_le_bytes());
-        bytes[dst + 36..dst + 40].copy_from_slice(&((codes >> 8) & 255).to_le_bytes());
-        bytes[dst + 40..dst + 44].copy_from_slice(&(codes >> 16).to_le_bytes());
-        bytes[dst + 44..dst + 48].copy_from_slice(&checksum.to_le_bytes());
+        // Snapshot the packed fields before borrowing a possibly overlapping wire row.
+        // Emit each field once; the packed codes word is never a wire state.
+        let packed = &bytes[src..src + 40];
+        let id = word(packed, 0);
+        let codes = word(packed, 4);
+        let created = signed_long(packed, 8);
+        let payload = signed_long(packed, 16);
+        let frames = signed_long(packed, 24);
+        let rate = word(packed, 32);
+        let checksum = word(packed, 36);
+        let row = &mut bytes[dst..dst + INDEX_ROW];
+        row[..4].copy_from_slice(&id.to_le_bytes());
+        row[4..8].copy_from_slice(&(codes & 255).to_le_bytes());
+        row[8..16].copy_from_slice(&created.to_le_bytes());
+        row[16..24].copy_from_slice(&payload.to_le_bytes());
+        row[24..32].copy_from_slice(&frames.to_le_bytes());
+        row[32..36].copy_from_slice(&rate.to_le_bytes());
+        row[36..40].copy_from_slice(&((codes >> 8) & 255).to_le_bytes());
+        row[40..44].copy_from_slice(&(codes >> 16).to_le_bytes());
+        row[44..48].copy_from_slice(&checksum.to_le_bytes());
     }
     if first == 0 {
         bytes[0..4].copy_from_slice(&INDEX_MAGIC.to_le_bytes());

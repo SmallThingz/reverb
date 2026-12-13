@@ -84,21 +84,7 @@ internal class NativeWindowTextAccessibilityOwner(
         contentRoot: ViewGroup,
         contentClips: NativeTextSemanticsClipPolicy,
         sourceNode: (View) -> NativeSourceAccessibilityNode,
-    ): AutoCloseable = bar.bindAccessibility(cursor, geometry(
-        NativeTextSemanticsClipPolicy { view ->
-            if (view.isWithin(contentRoot)) contentClips.localClip(view) else hostClips.localClip(view)
-        }), sourceNode)
-
-    /** The progress leaf expands its own semantic bounds before this shared ancestor clip policy. */
-    fun bindSettingsProgress(
-        progress: NativeDeterminateLinearProgress,
-        contentRoot: ViewGroup,
-        contentClips: NativeTextSemanticsClipPolicy,
-        exposed: () -> Boolean,
-    ): AutoCloseable = progress.bindAccessibility(geometry(
-        NativeTextSemanticsClipPolicy { view ->
-            if (view.isWithin(contentRoot)) contentClips.localClip(view) else hostClips.localClip(view)
-        }), exposed)
+    ): AutoCloseable = bar.bindAccessibility(cursor, contentGeometry(contentRoot, contentClips), sourceNode)
 
     /** Exact two-button footer; content clip is the source Surface layer, not its rounded ink. */
     fun bindFooter(footer: OnboardingFooterView, sourceNode: ((View) -> NativeSourceAccessibilityNode)? = null,

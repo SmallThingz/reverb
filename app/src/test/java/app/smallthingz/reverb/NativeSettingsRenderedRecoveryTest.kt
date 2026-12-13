@@ -64,6 +64,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import smallthingz.ui.MotionDurationScale
 import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeCircularProgress
+import smallthingz.ui.components.NativeDeterminateLinearProgress
 import smallthingz.ui.components.NativeSegmentedChoice
 import smallthingz.ui.components.NativeThemeMode
 import smallthingz.ui.components.NativeThemeSelector
@@ -71,6 +72,7 @@ import smallthingz.ui.geometry.Offset
 import smallthingz.ui.input.phase.NativeViewPointerHitLayout
 import smallthingz.ui.input.phase.NativeWindowPointerCoordinates
 import smallthingz.ui.input.phase.PhasePointerRoot
+import smallthingz.ui.reverb.settings.ReverbSettingsActionView
 import smallthingz.ui.runtime.MonotonicFrameClock
 import smallthingz.ui.scroll.NativeVerticalNestedHost
 import smallthingz.ui.scroll.NativeVerticalScrollSource
@@ -184,6 +186,42 @@ class NativeSettingsRenderedRecoveryTest {
             f.assertLoading(retained = false)
             assertTrue(f.navigation.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             assertEquals(1, f.navigations)
+        }
+    }
+
+    @Test fun calibrationKeepsSamplingAndFractionalRangeOnTheSameAction() = runBlocking {
+        withFixture { f ->
+            f.open()
+            val state = f.owner.state
+            val config = decodeSilenceGate(state.displayed.snapshot.silenceGate)
+            f.owner.silenceChanged(state.activation, config, state.editRevision, config.copy(enabled = true))
+            f.showSection(SettingsSectionKey.RECORDING)
+            val skip = descendants(f.screen).filterIsInstance<SettingsSilenceView>().single()
+            val button = checkNotNull(skip.calibrationPointerNode).view as ReverbSettingsActionView
+            val action = button.getChildAt(0)
+            val viewport = checkNotNull(f.screen.listViewport)
+            val target = Rect(0, 0, action.width, action.height)
+            viewport.offsetDescendantRectToMyCoords(action, target)
+            viewport.scrollBy(0, target.top - viewport.height / 4)
+            f.render()
+            f.assertPlaced(action)
+            val actions = f.node(action).actionList.map { it.id }
+            assertTrue(AccessibilityNodeInfo.ACTION_CLICK in actions)
+
+            // Drive only the mounted control, never the microphone.
+            suspend fun verify(progress: Float?, running: Boolean, description: String?) {
+                button.bindProgress(progress, running)
+                f.render()
+                assertFalse(descendants(f.screen).any { it is NativeDeterminateLinearProgress })
+                val info = f.node(action)
+                assertTrue(info.isVisibleToUser && info.isScreenReaderFocusable)
+                assertEquals(actions, info.actionList.map { it.id })
+                assertEquals(description, info.stateDescription?.toString())
+                assertEquals(progress, info.rangeInfo?.current)
+            }
+            verify(null, true, f.context.getString(R.string.silence_sampling))
+            verify(.375f, true, "38%")
+            verify(null, false, null)
         }
     }
 

@@ -138,11 +138,11 @@ internal class NativeRecordingInlinePlayerController(
             session.start()
         } else {
             if (previous.playbackOwner !== next.playbackOwner) {
-                session.playbackBookkeeping.retireExpansion(session::pauseForLifecycle)
+                session.retireExpansion()
                 session.bindExpansion()
             }
             if (previous.screenActive != next.screenActive) {
-                session.playbackBookkeeping.revokeResume()
+                session.revokeResume()
                 if (!next.screenActive) session.pauseForLifecycle()
             }
         }
@@ -200,7 +200,13 @@ internal class NativeRecordingInlinePlayerController(
         private var waveformStarted = false
         private var deferredRead: AtomicReference<WaveformReadAdmission>? = null
         val key = revisionKey(recording)
-        val playbackBookkeeping = InlinePlayerBookkeeping()
+        // Only RecordingPlaybackService issues asynchronous MediaPlayer seeks.
+        // This revision owns the gesture and the expansion grant, not a second queue.
+        private val fineSeekPosition = InlineFineSeekPosition()
+        private var resumeAfterScrub = false
+        private var released = false
+        private var fineSeekShuttleActive = false
+        private var initialAutoStartPending = true
         private val revisionScope = CoroutineScope(rowScope.coroutineContext + Job(rowScope.coroutineContext[Job]))
         private var disposed = false
         private var prepared = false
@@ -267,10 +273,8 @@ internal class NativeRecordingInlinePlayerController(
                 Lifecycle.Event.ON_STOP -> revokePendingWaveformRead()
                 Lifecycle.Event.ON_RESUME -> {
                     activeTrimReceiver.get()?.setUiVisible(input.screenActive)
-                    submitInlinePlaybackAutoStart(playbackBookkeeping, input.playbackOwner, prepared, true,
-                        trimSaving || input.trimRequested || trimMode || !input.screenActive || !ownsPlaybackRow()) {
-                        startOrdinaryPlaybackIfNeeded()
-                    }
+                    tryAutoStart(input.playbackOwner, prepared, true,
+                        trimSaving || input.trimRequested || trimMode || !input.screenActive || !ownsPlaybackRow())
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     observePosition(false)
@@ -299,13 +303,12 @@ internal class NativeRecordingInlinePlayerController(
         fun releasePlayer() {
             finishOrdinaryScrub()
             cancelPendingTrimStart()
-            if (playbackBookkeeping.released) return
-            playbackBookkeeping.released = true
-            playbackBookkeeping.revokeResume()
+            if (released) return
+            released = true
+            revokeResume()
             fineSeekPreviewController.stopShuttle()
-            playbackBookkeeping.fineSeekShuttleActive = false
+            fineSeekShuttleActive = false
             isScrubbing = false
-            playbackBookkeeping.seeks.cancel()
             fineSeekPreviewController.stop()
             prepared = false
             isPlaying = false
@@ -323,11 +326,25 @@ internal class NativeRecordingInlinePlayerController(
 
         fun pauseForLifecycle() {
             // Normal playback belongs to the service; only the gesture/editor belongs to this row.
-            if (trimMode || isScrubbing || playbackBookkeeping.fineSeekShuttleActive) pauseInlinePlayback()
+            if (trimMode || isScrubbing || fineSeekShuttleActive) pauseInlinePlayback()
             finishOrdinaryScrub()
         }
 
-        private fun startOrdinaryPlaybackIfNeeded() {
+        fun retireExpansion() {
+            initialAutoStartPending = false
+            revokeResume()
+            pauseForLifecycle()
+        }
+
+        fun revokeResume() {
+            fineSeekPosition.reset()
+            resumeAfterScrub = false
+        }
+
+        private fun tryAutoStart(owner: InlinePlaybackRowOwner?, ready: Boolean, resumed: Boolean, blocked: Boolean) {
+            if (!inlinePlaybackShouldAutoStart(ready, initialAutoStartPending, resumed, blocked)) return
+            if (owner?.consumeInitialAutoStart() != true) return
+            initialAutoStartPending = false
             if (!trimMode && !RecordingPlayback.state.value.matches(recording)) {
                 RecordingPlayback.play(appContext, recording)
             }
@@ -340,9 +357,9 @@ internal class NativeRecordingInlinePlayerController(
                 currentPosition = trimClock?.positionAt(SystemClock.elapsedRealtime()) ?: currentPosition
             }
             cancelPendingTrimStart()
-            playbackBookkeeping.revokeResume()
+            revokeResume()
             fineSeekPreviewController.stopShuttle()
-            playbackBookkeeping.fineSeekShuttleActive = false
+            fineSeekShuttleActive = false
             isScrubbing = false
             runCatching { pauseStartedMediaPlayer() }
             finishOrdinaryScrub()
@@ -356,8 +373,8 @@ internal class NativeRecordingInlinePlayerController(
             val visible = input.screenActive && owner != null && input.isCurrentPlaybackOwner(owner)
             val resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             return PlayerControl.allowed(inlinePlayerFacts(prepared, trimMode, trimSaving,
-                playbackBookkeeping.released, visible, resumed) or
-                (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
+                released, visible, resumed) or
+                (if (fineSeekShuttleActive) 128 else 0) or
                 (if (input.trimRequested) 8192 else 0))
         }
 
@@ -418,7 +435,7 @@ internal class NativeRecordingInlinePlayerController(
 
         fun seekTo(positionMillis: Int, resume: Boolean = false) {
             cancelPendingTrimStart()
-            playbackBookkeeping.fineSeekPosition.reset()
+            fineSeekPosition.reset()
             val bounded = positionMillis.coerceIn(0, duration.coerceAtLeast(1))
             currentPosition = bounded
             if (trimMode) trimClock = stoppedTrimClock()
@@ -431,7 +448,7 @@ internal class NativeRecordingInlinePlayerController(
                 }
                 return
             }
-            if (!prepared || playbackBookkeeping.released) return
+            if (!prepared || released) return
             isPlaying = false
             if (resume) startCurrentRowPlayback()
         }
@@ -474,11 +491,11 @@ internal class NativeRecordingInlinePlayerController(
             prepared = prepared,
             trimMode = trimMode,
             saving = trimSaving,
-            released = playbackBookkeeping.released,
+            released = released,
             visible = input.screenActive && ownsPlaybackRow() && hostView.isAttachedToWindow &&
                 hostView.isShown && hostView.hasWindowFocus(),
             resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
-            gestureActive = isScrubbing || playbackBookkeeping.fineSeekShuttleActive || backActive,
+            gestureActive = isScrubbing || fineSeekShuttleActive || backActive,
         )
 
         fun editTrimBoundary(target: InlineFineSeekTarget, requestedMillis: Double): Boolean =
@@ -507,19 +524,16 @@ internal class NativeRecordingInlinePlayerController(
                     ?.positionAt(SystemClock.elapsedRealtime()) ?: if (ordinaryScrubAuthority?.key?.retainedIdle == true)
                     RecordingPlayback.state.value.positionMillis else currentPosition
             }
-            playbackBookkeeping.fineSeekPosition.reset()
-            val resumeAfterScrub = if (trimMode) {
-                isPlaying || trimPlaybackStarting || playbackBookkeeping.seeks.resume
-            } else ordinaryScrubAuthority?.resumePlayback == true
+            fineSeekPosition.reset()
+            val resume = if (trimMode) isPlaying || trimPlaybackStarting else ordinaryScrubAuthority?.resumePlayback == true
             cancelPendingTrimStart()
-            playbackBookkeeping.resumeAfterScrub = resumeAfterScrub
-            playbackBookkeeping.revokeSeekResume()
+            resumeAfterScrub = resume
             val scrubOwner = input.playbackOwner
             // MediaPlayer cannot reverse and repeated seekTo() calls produce silence/stutter.
             // Keep it sounding until the first AudioTrack grain is ready, then hand off. This avoids
             // a silent source-open gap while keeping logical playback state unchanged for release.
             isScrubbing = true
-            playbackBookkeeping.fineSeekShuttleActive = true
+            fineSeekShuttleActive = true
             fineSeekPreviewController.startRecordingShuttle(
                 context = appContext,
                 recording = recording,
@@ -531,16 +545,16 @@ internal class NativeRecordingInlinePlayerController(
                 onStarted = {
                     if (!trimMode && !ordinaryScrubStillCurrent()) {
                         fineSeekPreviewController.stopShuttle()
-                    } else if (!trimMode && playbackBookkeeping.fineSeekShuttleActive && playbackBookkeeping.resumeAfterScrub) {
+                    } else if (!trimMode && fineSeekShuttleActive && resumeAfterScrub) {
                         runCatching { pauseStartedMediaPlayer(forGesture = true) }
                     }
                 },
                 onFailureAfterStart = {
                     if (inlineShuttleFailureShouldResume(
-                            shuttleActive = playbackBookkeeping.fineSeekShuttleActive &&
+                            shuttleActive = fineSeekShuttleActive &&
                                 input.screenActive && scrubOwner != null &&
-                                input.isCurrentPlaybackOwner(scrubOwner) && !playbackBookkeeping.seeks.pending,
-                            resumeAfterScrub = playbackBookkeeping.resumeAfterScrub,
+                                input.isCurrentPlaybackOwner(scrubOwner),
+                            resumeAfterScrub = resumeAfterScrub,
                             lifecycleResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
                         )
                     ) {
@@ -559,10 +573,10 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun applyInlineFineSeek(deltaSeconds: Float) {
-            if (!isScrubbing || !playbackBookkeeping.fineSeekShuttleActive || !ordinaryScrubStillCurrent()) return
+            if (!isScrubbing || !fineSeekShuttleActive || !ordinaryScrubStillCurrent()) return
             if (trimMode && !prepared || !deltaSeconds.isFinite() || duration <= 0) return
             val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
-            playbackBookkeeping.fineSeekPosition.advance(target, currentPosition, trimStartMillis,
+            fineSeekPosition.advance(target, currentPosition, trimStartMillis,
                 trimEndMillis, duration, deltaSeconds) { cursor, start, end ->
                 trimStartMillis = start
                 trimEndMillis = end
@@ -575,10 +589,10 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun updateInlineFineSeekShuttle(shuttleRate: Float, pendingDeltaSeconds: Float) {
-            if (!isScrubbing || !playbackBookkeeping.fineSeekShuttleActive || !ordinaryScrubStillCurrent() || duration <= 0) return
+            if (!isScrubbing || !fineSeekShuttleActive || !ordinaryScrubStillCurrent() || duration <= 0) return
             val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
             fineSeekPreviewController.updateShuttle(
-                atSeconds = playbackBookkeeping.fineSeekPosition.project(target, fineSeekTargetMillis(),
+                atSeconds = fineSeekPosition.project(target, fineSeekTargetMillis(),
                     duration, pendingDeltaSeconds, commit = false) / 1_000.0,
                 rate = shuttleRate,
                 fromSeconds = if (trimMode) trimStartMillis / 1_000.0 else 0.0,
@@ -587,10 +601,10 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun finishInlineSeek() {
-            playbackBookkeeping.fineSeekPosition.reset()
+            fineSeekPosition.reset()
             isScrubbing = false
-            val shouldResume = playbackBookkeeping.resumeAfterScrub
-            playbackBookkeeping.resumeAfterScrub = false
+            val shouldResume = resumeAfterScrub
+            resumeAfterScrub = false
             if (!ordinaryScrubStillCurrent()) {
                 finishOrdinaryScrub()
                 adoptOrdinaryState()
@@ -605,9 +619,9 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun endInlineFineSeek() {
-            if (!isScrubbing && !playbackBookkeeping.fineSeekShuttleActive) return
+            if (!isScrubbing && !fineSeekShuttleActive) return
             fineSeekPreviewController.stopShuttle()
-            playbackBookkeeping.fineSeekShuttleActive = false
+            fineSeekShuttleActive = false
             finishInlineSeek()
         }
 
@@ -617,7 +631,7 @@ internal class NativeRecordingInlinePlayerController(
             if (trimMode) return true
             if (!canEnterInlineTrim(duration)) return false
             input.playbackOwner?.consumeInitialAutoStart()
-            playbackBookkeeping.initialAutoStartPending = false
+            initialAutoStartPending = false
             RecordingPlayback.pauseCurrent()
             if (isPlaying) {
                 runCatching { pauseStartedMediaPlayer() }
@@ -640,16 +654,16 @@ internal class NativeRecordingInlinePlayerController(
             releasePlayer()
             trimMode = false
             trimError = null
-            playbackBookkeeping.released = false
+            released = false
             adoptOrdinaryState()
         }
 
         fun preemptPreview() {
             // Retire gesture authority before a new transport command can publish playing state.
             // Accepted trim work and its terminal receiver remain owned by the outer controller.
-            playbackBookkeeping.revokeResume()
+            revokeResume()
             fineSeekPreviewController.stopShuttle()
-            playbackBookkeeping.fineSeekShuttleActive = false
+            fineSeekShuttleActive = false
             isScrubbing = false
             finishOrdinaryScrub()
             if (trimMode) leaveTrimMode() else adoptOrdinaryState()
@@ -662,7 +676,7 @@ internal class NativeRecordingInlinePlayerController(
         private fun projectSource(playback: RecordingPlaybackState?, resumed: Boolean): Int {
             val facts = (if (playback != null) 1 else 0) or (if (playback?.prepared == true) 2 else 0) or
                 (if (playback?.playing == true) 4 else 0) or (if (playback?.wantsPlayback == true) 8 else 0) or
-                (if (trimMode) 16 else 0) or (if (isScrubbing || playbackBookkeeping.fineSeekShuttleActive) 32 else 0) or
+                (if (trimMode) 16 else 0) or (if (isScrubbing || fineSeekShuttleActive) 32 else 0) or
                 (if (input.screenActive) 64 else 0) or (if (resumed) 128 else 0)
             if (sourcePlan ushr 8 != facts) sourcePlan = (facts shl 8) or LibraryRouter.route(0x504c0002, facts)
             return sourcePlan
@@ -685,8 +699,8 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun start() {
-            playbackBookkeeping.released = false
-            playbackBookkeeping.initialAutoStartPending = true
+            released = false
+            initialAutoStartPending = true
             adoptOrdinaryState()
             lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
             bindExpansion()
@@ -696,9 +710,9 @@ internal class NativeRecordingInlinePlayerController(
                         if (trimSaving) pauseInlinePlayback() else leaveTrimMode()
                     }
                     if (!trimMode && ordinaryScrubAuthority != null && !ordinaryScrubStillCurrent()) {
-                        playbackBookkeeping.revokeResume()
+                        revokeResume()
                         fineSeekPreviewController.stopShuttle()
-                        playbackBookkeeping.fineSeekShuttleActive = false
+                        fineSeekShuttleActive = false
                         isScrubbing = false
                         finishOrdinaryScrub()
                     }
@@ -709,11 +723,11 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         private fun startTrimPlayer() {
-            playbackBookkeeping.released = false
+            released = false
             fineSeekPreviewController.prepareRecording(
                 appContext, recording,
                 onPrepared = { sourceDuration ->
-                    if (!disposed && trimMode && !playbackBookkeeping.released) {
+                    if (!disposed && trimMode && !released) {
                         val previousDuration = duration
                         duration = sourceDuration
                         if (trimEndMillis >= previousDuration - 1) trimEndMillis = duration
@@ -722,7 +736,7 @@ internal class NativeRecordingInlinePlayerController(
                     }
                 },
                 onError = { error ->
-                    if (!disposed && trimMode && !playbackBookkeeping.released) {
+                    if (!disposed && trimMode && !released) {
                         releasePlayer()
                         input.callbacks.onPlaybackFailed(error)
                     }
@@ -734,10 +748,10 @@ internal class NativeRecordingInlinePlayerController(
         fun bindExpansion() {
             val actions = controls()
             if (actions and PlayerControl.RETIRE != 0) {
-                playbackBookkeeping.retireExpansion(::pauseForLifecycle)
+                retireExpansion()
             } else {
-                playbackBookkeeping.initialAutoStartPending = actions and PlayerControl.ARM != 0
-                if (!playbackBookkeeping.initialAutoStartPending) input.playbackOwner?.consumeInitialAutoStart()
+                initialAutoStartPending = actions and PlayerControl.ARM != 0
+                if (!initialAutoStartPending) input.playbackOwner?.consumeInitialAutoStart()
             }
         }
 
@@ -898,9 +912,9 @@ internal class NativeRecordingInlinePlayerController(
             // but still check live lifecycle and ownership when a real one runs.
             autoEffect = if (ready && source.screenActive && !source.trimRequested && source.playbackOwner != null) {
                 revisionScope.launch {
-                    submitInlinePlaybackAutoStart(playbackBookkeeping, source.playbackOwner, ready,
+                    tryAutoStart(source.playbackOwner, ready,
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
-                        !ownsPlaybackRow() || trimMode || trimSaving) { startOrdinaryPlaybackIfNeeded() }
+                        !ownsPlaybackRow() || trimMode || trimSaving)
                 }
             } else null
         }
@@ -925,13 +939,10 @@ internal class NativeRecordingInlinePlayerController(
 
         private fun beginWaveform(x: Float, width: Float) {
             if (!trimMode && !beginOrdinaryScrub()) return
-            playbackBookkeeping.fineSeekPosition.reset()
-            val resumeAfterScrub = if (trimMode) {
-                isPlaying || trimPlaybackStarting || playbackBookkeeping.seeks.resume
-            } else ordinaryScrubAuthority?.resumePlayback == true
+            fineSeekPosition.reset()
+            val resume = if (trimMode) isPlaying || trimPlaybackStarting else ordinaryScrubAuthority?.resumePlayback == true
             cancelPendingTrimStart()
-            playbackBookkeeping.resumeAfterScrub = resumeAfterScrub
-            playbackBookkeeping.revokeSeekResume()
+            resumeAfterScrub = resume
             if (if (trimMode) isPlaying else ordinaryScrubAuthority?.resumePlayback == true) {
                 runCatching { pauseStartedMediaPlayer(forGesture = true) }
             }
@@ -961,7 +972,7 @@ internal class NativeRecordingInlinePlayerController(
         }
         private fun finishWaveform(normal: Boolean) {
             if (!isScrubbing) return
-            if (!normal) playbackBookkeeping.revokeResume()
+            if (!normal) revokeResume()
             finishInlineSeek()
         }
 
@@ -1071,9 +1082,9 @@ internal class NativeRecordingInlinePlayerController(
             val resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             val source = projectSource(playback, resumed)
             if (updateObservation) observePosition(source and 16 != 0)
-            val facts = inlinePlayerFacts(prepared, trimMode, trimSaving, playbackBookkeeping.released,
+            val facts = inlinePlayerFacts(prepared, trimMode, trimSaving, released,
                 input.screenActive, resumed) or
-                (if (isScrubbing) 64 else 0) or (if (playbackBookkeeping.fineSeekShuttleActive) 128 else 0) or
+                (if (isScrubbing) 64 else 0) or (if (fineSeekShuttleActive) 128 else 0) or
                 (if (backActive) 256 else 0) or (if (trimPlaybackStarting) 512 else 0) or
                 (if (isPlaying) 1024 else 0) or (if (source and 4 != 0) 2048 else 0) or
                 (if (!trimMode && RecordingPlayback.canScrub(recording)) 4096 else 0) or
@@ -1122,8 +1133,8 @@ internal class NativeRecordingInlinePlayerController(
             failure = closePreservingPrimaryFailure(failure, fineSeekPreviewController::close)
             failure = closePreservingPrimaryFailure(failure, ::releasePlayer)
             failure = closePreservingPrimaryFailure(failure) { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
-            failure = closePreservingPrimaryFailure(failure) { playbackBookkeeping.retireExpansion(::pauseForLifecycle) }
-            failure = closePreservingPrimaryFailure(failure, playbackBookkeeping::revokeResume)
+            failure = closePreservingPrimaryFailure(failure) { retireExpansion() }
+            failure = closePreservingPrimaryFailure(failure, ::revokeResume)
             closePreservingPrimaryFailure(failure) { revisionScope.cancel() }?.let { throw it }
         }
     }

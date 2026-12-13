@@ -1,12 +1,9 @@
 package app.smallthingz.reverb.nativeui
 
-import smallthingz.ui.components.NativeDeterminateLinearProgress
 import smallthingz.ui.text.view.NativeSourceAccessibilityNode
 import smallthingz.ui.text.view.NativeTextSemanticsClipPolicy
 import android.view.View
-import android.view.ViewGroup
 import smallthingz.ui.scroll.NativeWindowScrollAccessibilityEvents
-import java.util.IdentityHashMap
 
 /** Finite Settings leases on Main's existing cursor; no second accessibility window owner. */
 internal class NativeSettingsAccessibilityBinding(
@@ -27,10 +24,10 @@ internal class NativeSettingsAccessibilityBinding(
     private var sections:NativePageTextAccessibilityOwner?=null
     private var listViewport:ReverbLibraryRecyclerView?=null
     private var listScroll:NativeLibraryRecyclerAccessibility?=null
-    private val progress=IdentityHashMap<NativeDeterminateLinearProgress,AutoCloseable>()
     private var closed=false
     fun refresh() {
         if(closed)return
+        // Calibration exposes progress on the merged button itself, not on a second leaf.
         val next=content.sectionContent
         if(sectionView!==next) {
             sections?.close()
@@ -46,15 +43,6 @@ internal class NativeSettingsAccessibilityBinding(
             listViewport=nextViewport
             listScroll=nextViewport?.let {NativeLibraryRecyclerAccessibility(it,availableNode,scrollEvents,admitChildren)}
         }
-        val present=IdentityHashMap<NativeDeterminateLinearProgress,Boolean>()
-        fun visit(view:View) {
-            if(view is NativeDeterminateLinearProgress)present[view]=true
-            if(view is ViewGroup)for(index in 0 until view.childCount)visit(view.getChildAt(index))
-        }
-        next?.let(::visit)
-        progress.keys.filter {!present.containsKey(it)}.forEach {progress.remove(it)?.close()}
-        for(view in present.keys)if(!progress.containsKey(view))progress[view]=
-            window.bindSettingsProgress(view,content,clips) {content.inputAllowed&&!sourceNode(view).hidden}
     }
     override fun close() {
         if(closed)return
@@ -65,7 +53,6 @@ internal class NativeSettingsAccessibilityBinding(
         }}
         release(topBar::close);release {sections?.close()};sections=null;sectionView=null
         release {listScroll?.close()};listScroll=null;listViewport=null
-        progress.values.forEach {release(it::close)};progress.clear()
         failure?.let {throw it}
     }
 }
