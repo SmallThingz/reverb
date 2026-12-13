@@ -4,7 +4,6 @@ import smallthingz.ui.input.phase.NativePointerLayerShape
 import smallthingz.ui.components.NativeCaptureControlSurface
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.reverb.ReverbMainLayout
-import smallthingz.ui.reverb.ReverbMainFeedbackLayer
 import smallthingz.ui.scroll.NativeVerticalNestedHost
 import smallthingz.ui.scroll.NativeVerticalScrollSource
 import smallthingz.ui.input.phase.NativeClickPhaseHost
@@ -133,11 +132,9 @@ internal class NativeMainScreenView private constructor(
     private var orderedSettings: View? = null
     private var orderedLibrary: View? = null
     private var orderedLibraryToolbar: View? = null
-    private var orderedLibraryAboveHome = false
-    private var orderedLibraryInlineModal = false
+    private var orderedTokens = 0L
     private var orderedLibraryBackdrop = false
     private var libraryInlineModal = false
-    private var orderedFeedbackLayer: ReverbMainFeedbackLayer? = null
     private var lastSaveFeedbackVisible: Boolean? = null
     private var measuredFeedbackBottom = Int.MIN_VALUE
     private var captureRestorationAvailable = true
@@ -319,7 +316,7 @@ internal class NativeMainScreenView private constructor(
                 library?.bind(libraryInput(), environment)
                 home.bindShell(homeNavigation(), hasIncidentAlert, homeInsets())
                 bindCaptureBranch()
-                feedback.bind(navigation.feedbackPlacement(libraryMotion.panelProgress).deliveryAllowed, environment)
+                feedback.bind(navigation.feedbackPlacement(layerPlan()).deliveryAllowed, environment)
                 bindAbout()
                 applyMotion(bindToolbar = true)
             } while (renderAgain && !closed)
@@ -589,17 +586,19 @@ internal class NativeMainScreenView private constructor(
         } else { about?.dismiss(); about = null }
     }
 
+    private fun layerPlan() = navigation.layers(libraryMotion.panelProgress, libraryMotion.backPreviewActive,
+        settings != null, libraryLayer != null, library?.inlineModalActive == true,
+        library?.inlineBackdropVisible == true)
+
     private fun applyMotion(bindToolbar: Boolean) {
         val backIncidentProgress = libraryTopBarCloseMotion.progress(libraryMotion.panelProgress,
             navigation.showLibrary, libraryMotion.backPreviewActive)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)
-        home.topBar.setIncidentsSuppressed(navigation.showLibrary || libraryMotion.panelProgress > 0f)
+        val plan = layerPlan()
+        home.topBar.setIncidentsSuppressed(plan.aboveHome)
         libraryLayer?.bind(environment, visualInsets.top, libraryMotion.panelProgress, navigation.showLibrary)
         // Keep the preview's terminal glyph until the navigation owner accepts Home.
-        val toolbarVisible = !navigation.showSettings &&
-            (libraryMotion.panelProgress > 0f || (navigation.showLibrary && libraryMotion.backPreviewActive)) &&
-            !navigation.librarySelectionActive
-        if (toolbarVisible) {
+        if (plan.toolbar) {
             val created = libraryToolbar == null
             val toolbar = libraryToolbar ?: ReverbAppTopBarView(context, environment, this).also {
                 libraryToolbar = it; addView(it)
@@ -619,40 +618,44 @@ internal class NativeMainScreenView private constructor(
             removeView(old)
             retireShellLayouts(old)
         }
-        val placement = navigation.feedbackPlacement(libraryMotion.panelProgress)
-        updateDrawOrder(placement.layer)
+        val placement = navigation.feedbackPlacement(plan)
+        updateDrawOrder(plan)
         updateSurfaceAdmission()
         val bottom = ReverbMainLayout.feedbackBottomPx(placement, navigationBottom, environment.textDensity.density)
         if (bottom != measuredFeedbackBottom) { measuredFeedbackBottom = bottom; requestLayout() }
         invalidate()
     }
 
-    private fun updateDrawOrder(feedbackLayer: ReverbMainFeedbackLayer) {
-        val libraryAboveHome = navigation.showLibrary || libraryMotion.panelProgress > 0f
-        val inlineModal = library?.inlineModalActive == true
-        val backdrop = library?.inlineBackdropVisible == true
-        // Home, feedback and incidents are fixed identities; only these child/order keys can change.
-        if (drawOrder.isNotEmpty() && orderedSettings === settings && orderedLibrary === libraryLayer &&
-            orderedLibraryToolbar === libraryToolbar && orderedLibraryAboveHome == libraryAboveHome &&
-            orderedFeedbackLayer == feedbackLayer && orderedLibraryInlineModal == inlineModal &&
-            orderedLibraryBackdrop == backdrop) return
-        val order = ReverbMainLayout.drawOrder<View>(settings, home, feedback, libraryLayer, libraryToolbar,
-            incidents, libraryAboveHome, feedbackLayer)
-        val withBackdrop = if (!backdrop || libraryLayer == null || libraryToolbar == null) order
-            else order.toMutableList().apply {
-                remove(checkNotNull(libraryToolbar))
-                add(indexOf(checkNotNull(libraryLayer)), checkNotNull(libraryToolbar))
-            }
-        drawOrder = withBackdrop
-        // A retiring backdrop is paint only. Restore toolbar hit order at the logical dismissal.
-        inputOrder = if (inlineModal) withBackdrop else order
-        orderedLibraryBackdrop = backdrop
-        orderedLibraryInlineModal = inlineModal
+    private fun updateDrawOrder(plan: MainLayerPlan) {
+        orderedLibraryBackdrop = library?.inlineBackdropVisible == true
+        val tokens = plan.bits ushr 18
+        if (orderedTokens == tokens && orderedSettings === settings && orderedLibrary === libraryLayer &&
+            orderedLibraryToolbar === libraryToolbar) return
+        drawOrder = decodeOrder(plan.paint)
+        inputOrder = if (plan.paint == plan.input) drawOrder else decodeOrder(plan.input)
+        orderedTokens = tokens
         orderedSettings = settings
         orderedLibrary = libraryLayer
         orderedLibraryToolbar = libraryToolbar
-        orderedLibraryAboveHome = libraryAboveHome
-        orderedFeedbackLayer = feedbackLayer
+    }
+
+    private fun decodeOrder(word: Int): List<View> {
+        var row = word
+        val result = ArrayList<View>(6)
+        while (row != 0) {
+            val child = when (row and 7) {
+                1 -> settings
+                2 -> home
+                3 -> feedback
+                4 -> libraryLayer
+                5 -> libraryToolbar
+                6 -> incidents
+                else -> error("Unknown main layer")
+            }
+            if (child != null) result.add(child)
+            row = row ushr 3
+        }
+        return result
     }
 
     override fun getChildDrawingOrder(childCount: Int, drawingPosition: Int): Int =
@@ -715,7 +718,7 @@ internal class NativeMainScreenView private constructor(
         libraryPanel?.measure(fullW, fullH)
         incidents.measure(fullW, fullH)
         libraryToolbar?.measure(fullW, atMost(height))
-        val placement = navigation.feedbackPlacement(libraryMotion.panelProgress)
+        val placement = navigation.feedbackPlacement(layerPlan())
         ReverbMainLayout.measureFeedback(feedback, width, height, placement, navigationBottom,
             environment.textDensity.density)
         setMeasuredDimension(width, height)
@@ -729,7 +732,7 @@ internal class NativeMainScreenView private constructor(
         libraryPanel?.layout(0, 0, width, height)
         incidents.layout(0, 0, width, height)
         libraryToolbar?.let { it.layout(0, 0, width, it.measuredHeight) }
-        val placement = navigation.feedbackPlacement(libraryMotion.panelProgress)
+        val placement = navigation.feedbackPlacement(layerPlan())
         ReverbMainLayout.layoutFeedback(feedback, width, height, placement, navigationBottom,
             environment.textDensity.density)
         ReverbMainLayout.applySettingsMotion(home, settings, height, settingsMotion.panelProgress, navigation.showSettings)

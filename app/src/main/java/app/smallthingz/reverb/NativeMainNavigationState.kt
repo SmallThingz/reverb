@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-import smallthingz.ui.reverb.ReverbMainLayout
+import smallthingz.ui.reverb.ReverbMainFeedbackLayer
 
 /** Exactly the five released rememberSaveable fields; motion/selection/retention stay transient. */
 internal data class NativeMainSavedNavigation(
@@ -14,6 +14,23 @@ internal data class NativeMainSavedNavigation(
 internal enum class NativeMainPanel { SETTINGS, LIBRARY }
 
 internal typealias NativeMainFeedbackPlacement = smallthingz.ui.reverb.ReverbMainFeedbackPlacement
+
+/** No Android references cross the boundary. See reverb_ui::layers. */
+@JvmInline internal value class MainLayerPlan(val bits: Long) {
+    val toolbar get() = bits and 1L != 0L
+    val aboveHome get() = bits and 2L != 0L
+    val paint get() = (bits ushr 18).toInt() and 0x3ffff
+    val input get() = (bits ushr 36).toInt()
+    fun placement() = NativeMainFeedbackPlacement(
+        bits and 16L != 0L,
+        when ((bits.toInt() ushr 2) and 3) {
+            1 -> ReverbMainFeedbackLayer.LIBRARY
+            2 -> ReverbMainFeedbackLayer.INCIDENTS
+            else -> ReverbMainFeedbackLayer.SCREEN
+        },
+        (bits.toInt() ushr 13) and 31, (bits.toInt() ushr 6) and 127, bits and 32L != 0L,
+    )
+}
 
 // Wire flags and events in reverb_ui::main_screen. Never saved as a packed word.
 private const val SETTINGS = 1
@@ -143,12 +160,35 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
     fun saveFeedbackVisible(settingsSettledProgress: Float, librarySettledProgress: Float): Boolean =
         homeGesturesEnabled && dragTarget == null && settingsSettledProgress == 0f && librarySettledProgress == 0f
 
-    fun feedbackPlacement(libraryPanelProgress: Float): NativeMainFeedbackPlacement {
-        return ReverbMainLayout.feedbackPlacement(
-            libraryVisible = showLibrary || libraryPanelProgress > 0f,
-            incidentsVisible = incidentsOverlayVisible,
-            settingsVisible = showSettings,
-            deliveryAllowed = has(DELIVERY),
-        )
+    // A normal motion frame changes neither membership nor placement. Cache
+    // the discrete projection, never the fractional progress or View handles.
+    private var layerFacts = -1
+    private var layerPlan = MainLayerPlan(0L)
+    private var placementKey = -1
+    private lateinit var placement: NativeMainFeedbackPlacement
+
+    fun layers(libraryProgress: Float, preview: Boolean = false, hasSettings: Boolean = false,
+        hasLibrary: Boolean = false, modal: Boolean = false, backdrop: Boolean = false): MainLayerPlan {
+        val facts = (state.toInt() and (SETTINGS or LIBRARY)) or
+            (if (incidentsOverlayVisible) 4 else 0) or (if (has(DELIVERY)) 8 else 0) or
+            (if (librarySelectionActive) 16 else 0) or (if (libraryProgress > 0f) 32 else 0) or
+            (if (preview) 64 else 0) or (if (hasSettings) 128 else 0) or
+            (if (hasLibrary) 256 else 0) or (if (modal) 512 else 0) or (if (backdrop) 1024 else 0)
+        if (facts != layerFacts) {
+            layerPlan = MainLayerPlan(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
+            layerFacts = facts
+        }
+        return layerPlan
     }
+
+    fun feedbackPlacement(plan: MainLayerPlan): NativeMainFeedbackPlacement {
+        val key = plan.bits.toInt() and 0x3fffc
+        if (placementKey != key) {
+            placement = plan.placement()
+            placementKey = key
+        }
+        return placement
+    }
+
+    fun feedbackPlacement(libraryPanelProgress: Float) = feedbackPlacement(layers(libraryPanelProgress))
 }

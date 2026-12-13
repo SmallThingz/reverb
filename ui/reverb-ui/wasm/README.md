@@ -73,3 +73,13 @@ consumption, pointer transfer or dismissal. Event 2 takes the threshold in
 flags and the held distance and delta in a/b; high/low words give raw float
 bits for total distance and visible offset. Event 3 re-anchors predictive
 Back with the raw float bits of progress in flags and held/anchor in a/b.
+
+`main_layers(facts)` projects the retained shell, not continuous motion. Bits
+0–10 are Settings shown, Library shown, incidents overlay, feedback permitted,
+selection active, positive Library reveal, predictive Back preview, Settings
+retained, Library retained, inline modal, and backdrop still painted.
+Result bits 0–1: mount toolbar, Library above Home. Bits 2–3: feedback layer
+(screen, library, incidents); bits 4–5: delivery allowed, include navigation
+bottom inset. Bits 6–12 and 13–17: bottom and side padding in dp. Decode six
+3-bit slots each at bits 18 and 36 for paint and input order (back to front).
+Tokens: 0 end, 1 Settings, 2 Home, 3 feedback, 4 Library, 5 toolbar, 6 incidents.

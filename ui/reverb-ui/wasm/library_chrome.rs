@@ -54,3 +54,8 @@ pub extern "C" fn layout(
 pub extern "C" fn drag(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
     reverb_ui::gesture::step(event, state, flags, a, b)
 }
+
+#[no_mangle]
+pub extern "C" fn main_layers(facts: i32) -> i64 {
+    reverb_ui::layers::project(facts)
+}

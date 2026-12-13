@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod gesture;
+pub mod layers;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;

@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "drag,layout,library_chrome,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "drag,layout,library_chrome,main_layers,onboarding_chrome,recording_menu,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -54,6 +54,7 @@ for (let raw = 0; raw <= 100; raw++) {
     rawBits.setFloat32(0, raw / 100);
     console.log(exports.drag(3, 0n, rawBits.getInt32(0), 0.25, 0.4).toString());
 }
+for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
 JS
 cmp "$d/android.txt" "$d/wasm.txt"
 printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"

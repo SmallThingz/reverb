@@ -25,4 +25,5 @@ fun main() {
     }
     for (delta in -200..600) println(LibraryRouter.drag(2, 0L, 80, 120f, delta.toFloat()))
     for (raw in 0..100) println(LibraryRouter.drag(3, 0L, (raw / 100f).toRawBits(), .25f, .4f))
+    for (facts in 0..2047) println(LibraryRouter.navigate(0L, 0x4c590000, facts, 0f, 0f))
 }
