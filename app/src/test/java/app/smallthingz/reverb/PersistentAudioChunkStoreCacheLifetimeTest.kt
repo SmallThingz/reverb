@@ -18,6 +18,70 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], application = Application::class, shadows = [JournalHostIoShadow::class])
 class PersistentAudioChunkStoreCacheLifetimeTest {
     @Test
+    fun lastUiOwnerDropsStartupOnlyHeadersWithoutChangingLivePcmOrReopen() = withFixture { f ->
+        f.seed()
+        val store = f.open()
+        val service = ReverbService()
+        val first = Any()
+        val second = Any()
+        val old = cache()
+        val header = requireNotNull(cached(f.chunk(0)))
+        service.setAppUiForeground(first, true)
+        service.setAppUiForeground(second, true)
+        listening(service, ready = true)
+        service.setAppUiForeground(first, false)
+        assertSame(header, cached(f.chunk(0)))
+        service.setAppUiForeground(second, false)
+        assertNotSame(old, cache())
+        assertNull(cached(f.chunk(0)))
+        assertNull(cached(f.chunk(1)))
+        val generation = epoch()
+        service.onUnbind(android.content.Intent())
+        assertEquals(generation, epoch())
+
+        val suffix = byteArrayOf(5, 7, 1, 3)
+        assertEquals(suffix.size, store.append(suffix, 0, suffix.size))
+        store.sealActiveChunk()
+        val expected = f.parts[0] + f.parts[1] + suffix
+        assertArrayEquals(expected, readPcm(store))
+        assertNull(cached(f.chunk(0)))
+        store.close()
+        assertArrayEquals(expected, readPcm(f.open()))
+        assertNotSame(header, requireNotNull(cached(f.chunk(0))))
+    }
+
+    @Test
+    fun headlessAdmissionDropsLateRecoveryAfterEarlyTrimOnlyOnce() = withFixture { f ->
+        f.seed()
+        val service = ReverbService()
+        listening(service, ready = false)
+        PersistentAudioChunkStore.trimChunkHeaderCache()
+        val store = f.open()
+        service.onUnbind(android.content.Intent())
+        assertNotNull(cached(f.chunk(0)))
+        val admission = ReverbService::class.java.getDeclaredMethod("trimBackgroundCaptureHeaders")
+            .apply { isAccessible = true }
+        listening(service, ready = true)
+        admission.invoke(service)
+        assertNull(cached(f.chunk(0)))
+        assertNull(cached(f.chunk(1)))
+        val generation = epoch()
+        admission.invoke(service)
+        assertEquals(generation, epoch())
+        assertArrayEquals(f.parts[0] + f.parts[1], readPcm(store))
+    }
+
+    private fun listening(service: ReverbService, ready: Boolean) {
+        ReverbService::class.java.getDeclaredField("state").apply { isAccessible = true }
+            .setInt(service, ReverbService.STATE_LISTENING)
+        ReverbService::class.java.getDeclaredField("captureStoresReady").apply { isAccessible = true }
+            .setBoolean(service, ready)
+    }
+
+    private fun epoch() = PersistentAudioChunkStore::class.java.getDeclaredField("chunkHeaderCacheEpoch")
+        .apply { isAccessible = true }.getLong(null)
+
+    @Test
     fun recoveredClearEvictsOnlyRetiredHeaderAndReopenReusesSurvivor() = withFixture { f ->
         f.seed()
         val store = f.open()

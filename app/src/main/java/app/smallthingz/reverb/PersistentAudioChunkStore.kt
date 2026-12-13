@@ -4136,6 +4136,13 @@ internal class PersistentAudioChunkStore internal constructor(
         // retirement proofs do not depend on this map. Drop the table in one
         // step, including its path and header backing objects; a read that was
         // already in flight cannot repopulate the retired generation.
+        // Post-recovery signals can overlap (last owner, unbind, input restart).
+        // An empty generation needs no second trim. Memory pressure still fences
+        // in-flight readers even when no header has reached the table yet.
+        internal fun dropRecoveredHeaders() = synchronized(chunkHeaderCacheLock) {
+            if (chunkHeaderCache.isNotEmpty()) trimChunkHeaderCache()
+        }
+
         internal fun trimChunkHeaderCache() = synchronized(chunkHeaderCacheLock) {
             chunkHeaderCacheEpoch++
             if (chunkHeaderCache.isNotEmpty()) chunkHeaderCache = emptyChunkHeaderCache()

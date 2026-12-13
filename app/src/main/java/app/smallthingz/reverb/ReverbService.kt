@@ -772,6 +772,7 @@ open class ReverbService : Service() {
 
     override fun onUnbind(intent: Intent): Boolean {
         appUiForegroundOwners.clear()
+        trimBackgroundCaptureHeaders()
         clearAllVisualizationCallbacks()
         return true
     }
@@ -1724,7 +1725,7 @@ open class ReverbService : Service() {
                 }
                 return
             }
-            CapturePolicy.OPEN_INPUT -> Unit
+            CapturePolicy.OPEN_INPUT -> trimBackgroundCaptureHeaders()
             else -> return
         }
         launchAudioInput(generation, continuousRestart)
@@ -4669,6 +4670,14 @@ open class ReverbService : Service() {
         )
     }
 
+    // Both configure calls join their startup readers before readiness. A headless
+    // start may have no UI-hidden callback, or it may have arrived mid-recovery.
+    private fun trimBackgroundCaptureHeaders() {
+        if (captureStoresReady && state == STATE_LISTENING && !serviceDestroying && !appUiForeground) {
+            PersistentAudioChunkStore.dropRecoveredHeaders()
+        }
+    }
+
     fun setAppUiForeground(owner: Any, foreground: Boolean) {
         val shouldRetry = synchronized(appUiForegroundOwners) {
             if (!serviceOwnerRegistrationMayApply(serviceDestroying, foreground)) return
@@ -4676,6 +4685,7 @@ open class ReverbService : Service() {
             val nowForeground = appUiForegroundOwners.update(owner, foreground)
             !wasForeground && nowForeground && !serviceDestroying
         }
+        if (!foreground) trimBackgroundCaptureHeaders()
         if (shouldRetry) {
             // A bind may have been created while keyguard/occlusion prevented microphone-FGS
             // eligibility. The existing binding survives that transition, so foregrounding the

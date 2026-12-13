@@ -371,13 +371,60 @@ fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
     }
 }
 
-fn decode(bytes: &[u8]) -> f64 {
-    match bytes {
-        [a] => (*a as f64 - 128.) / 128.,
-        [a, b] => i16::from_ne_bytes([*a, *b]) as f64 / 32768.,
-        [a, b, c, d] => f32::from_ne_bytes([*a, *b, *c, *d]) as f64,
-        _ => 0.,
+// Native-order integer PCM has no invalid values. Even 8192 signed extrema
+// fit i32, and all partial sums scaled by 2^-15 or 2^-7 are exact in f64.
+pub(super) fn decode_lane(
+    pcm: &[u8],
+    width: usize,
+    channels: usize,
+    lane: usize,
+    samples: &mut [f64],
+    invalid: &mut i32,
+) -> (f64, bool) {
+    if width == 2 {
+        let mut total = 0i32;
+        let mut bits = 0i16;
+        let codes = pcm.as_chunks::<2>().0;
+        for (dst, &bytes) in samples
+            .iter_mut()
+            .zip(codes[lane..].iter().step_by(channels))
+        {
+            let code = i16::from_ne_bytes(bytes);
+            *dst = code as f64 / 32768.;
+            total += i32::from(code);
+            bits |= code;
+        }
+        return (total as f64 / 32768., bits == 0);
     }
+    if width == 1 {
+        let mut total = 0i32;
+        let mut bits = 0i32;
+        for (dst, &byte) in samples.iter_mut().zip(pcm[lane..].iter().step_by(channels)) {
+            let code = i32::from(byte) - 128;
+            *dst = code as f64 / 128.;
+            total += code;
+            bits |= code;
+        }
+        return (total as f64 / 128., bits == 0);
+    }
+    let mut zero = true;
+    let mut sum = 0.;
+    let floats = pcm.as_chunks::<4>().0;
+    for (dst, &bytes) in samples
+        .iter_mut()
+        .zip(floats[lane..].iter().step_by(channels))
+    {
+        let x = f32::from_ne_bytes(bytes) as f64;
+        if x.is_finite() {
+            *dst = x;
+            sum += x;
+            zero &= x == 0.;
+        } else {
+            *invalid = 1;
+            *dst = 0.;
+        }
+    }
+    (sum, zero)
 }
 
 // An f64 arena contains packed results followed by shared channel scratch.
@@ -492,21 +539,18 @@ unsafe fn reverb_silence_analyze(
     fp.fill(0.);
     stats.fill(0.);
     for c in 0..ch {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut sum, mut first, mut left, mut right) = (0., 0., 0., 0.);
-        let mid = m / 2;
-        let mut zero = true;
-        for (i, frame) in pcm.chunks_exact(w * ch).enumerate() {
-            let x = decode(&frame[c * w..(c + 1) * w]);
-            let v = if x.is_finite() {
-                x
-            } else {
-                invalid = 1;
-                0.
-            };
-            samples[i] = v;
-            zero &= v == 0.;
-            if observe != 0 {
+        let samples = &mut samples[..m];
+        let (sum, zero) = decode_lane(pcm, w, ch, c, samples, &mut invalid);
+        if m < n / 2 {
+            for &v in samples.iter() {
+                stats[0] = stats[0].max(v * v);
+            }
+        }
+        if observe != 0 {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut first, mut left, mut right) = (0., 0., 0.);
+            let mid = m / 2;
+            for (i, &v) in samples.iter().enumerate() {
                 lo = lo.min(v);
                 hi = hi.max(v);
                 if i < mid {
@@ -516,12 +560,6 @@ unsafe fn reverb_silence_analyze(
                     right += v * v
                 }
             }
-            if m < n / 2 {
-                stats[0] = stats[0].max(v * v)
-            }
-            sum += v;
-        }
-        if observe != 0 {
             let amp = (hi - lo) / 2.;
             stats[1 + c] = amp * amp;
             let dc = sum / m as f64;
@@ -547,7 +585,7 @@ unsafe fn reverb_silence_analyze(
             rate,
             pad,
             weights,
-            samples: &samples[..m],
+            samples,
             gain,
             shift: n as f64 / (span - 1) as f64,
             rc: cos(angle),
