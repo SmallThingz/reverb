@@ -16,7 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class NativeQuickTilesInputs(
+internal class NativeQuickTilesInputs(
     val active: Boolean,
     val interactionReady: Boolean,
     val durationSubmissionAllowed: Boolean,
@@ -36,6 +36,24 @@ private fun NativeQuickTilesInputs.facts(lifecycle: Lifecycle, idle: Boolean): I
     val createEnabled get() = bits and 8 != 0
     val loading get() = bits and 16 != 0
     val applyFirst get() = bits and 32 != 0
+    fun showPin(slot: Int) = bits and (256 shl slot) != 0
+    fun showAdd(slot: Int) = bits and (65536 shl slot) != 0
+}
+
+// Match observations to the rendered revision, not the latest option for a reused slot.
+// Two bits per slot: 0 absent, otherwise the durable observation ordinal plus one.
+// The top byte records which revisions match; stale observations cannot hide Setup.
+internal fun tileObservationFacts(options: List<QuickSaveTileOption>,
+    observations: Map<Int, QuickSaveTileAddedObservation>): Int {
+    var facts = 0
+    for (index in options.indices) {
+        val option = options[index]
+        val observed = observations[option.slot]
+        val state = observed?.state ?: QuickSaveTileAddedState.UNKNOWN
+        facts = facts or ((state.ordinal + 1) shl (8 + 2 * option.slot))
+        if (observed?.revision == option.revision) facts = facts or (1 shl (24 + option.slot))
+    }
+    return facts
 }
 
 @JvmInline internal value class TileEditorChrome(val bits: Int) {
@@ -82,12 +100,12 @@ internal class NativeQuickSettingsTilesOwner(
     val observations get() = QuickSaveTileOptions.addedStates.value
     // Project once per bind, not once per tile. Re-read before an action:
     // a stale render is never permission to edit a replacement draft.
-    fun chrome(count: Int = options?.size ?: -1): TileSectionChrome {
+    fun chrome(count: Int = options?.size ?: -1, rows: Int = 0): TileSectionChrome {
         val current = quickSettingsTileActionRevision(inputs.editRevision, readSheetActionRevision()) != null
         val flags = inputs.facts(lifecycle, editorState.pinning == null && !editorState.mutationInProgress) or
             (if (inputs.active) 16 else 0) or (if (current) 32 else 0) or
             (if (editorState.editorOpen) 64 else 0) or (if (failure != null) 128 else 0)
-        return TileSectionChrome(LibraryRouter.duration(TILES, count, QUICK_SAVE_TILE_COUNT, flags))
+        return TileSectionChrome(LibraryRouter.duration(TILES, count, QUICK_SAVE_TILE_COUNT, flags or rows))
     }
 
     /** Install only after the renderer exists; callbacks read this owner, never copy its state. */
@@ -114,9 +132,9 @@ internal class NativeQuickSettingsTilesOwner(
         check(attached)
         inputs = next
         reconcileInline()
-        val key = next.active to next.interactionReady
-        if (refreshKey != key) {
-            refreshKey = key
+        val previous = refreshKey
+        if (previous == null || previous.first != next.active || previous.second != next.interactionReady) {
+            refreshKey = next.active to next.interactionReady
             if (next.active && next.interactionReady) QuickSaveTileOptions.refresh(context)
         }
         inline?.bind(next)
@@ -245,7 +263,8 @@ internal class NativeQuickTileInlineOwner(
     private var attached = true
     private var inputs = initial
     private var loadJob: Job? = null
-    private var loadKey: LoadKey? = null
+    private var loadLifecycle: Lifecycle.State? = null
+    private var loadRetry = 0L
     private var retry = 0L
     val capacityLoad = TileCapacityLoad()
     val durationInteraction = NotificationDurationInteractionState()
@@ -253,8 +272,6 @@ internal class NativeQuickTileInlineOwner(
         private set
     var shortened: TileCapacity? = null
         private set
-    private data class LoadKey(val ready: Boolean, val allowed: Boolean, val revision: Long,
-        val lifecycle: Lifecycle.State, val retry: Long)
     val renderedRevision get() = inputs.editRevision
     val capacityReady get() = capacityLoad.ready(inputs.editRevision) != null
 
@@ -276,11 +293,15 @@ internal class NativeQuickTileInlineOwner(
 
     fun bind(next: NativeQuickTilesInputs) {
         if (!attached) return
+        val previous = inputs
         inputs = next
-        val key = LoadKey(next.interactionReady, next.durationSubmissionAllowed,
-            next.editRevision, lifecycle.currentState, retry)
-        if (loadKey == key) return
-        loadKey = key
+        val state = lifecycle.currentState
+        if (loadLifecycle == state && loadRetry == retry &&
+            previous.interactionReady == next.interactionReady &&
+            previous.durationSubmissionAllowed == next.durationSubmissionAllowed &&
+            previous.editRevision == next.editRevision) return
+        loadLifecycle = state
+        loadRetry = retry
         loadJob?.cancel()
         val request = capacityLoad.begin(draftAdmission())
         shortened = null

@@ -6,13 +6,13 @@ import app.smallthingz.reverb.NativeQuickSettingsTilesOwner
 import app.smallthingz.reverb.NativeQuickTileInlineOwner
 import app.smallthingz.reverb.NativeQuickTilesInputs
 import app.smallthingz.reverb.QUICK_SAVE_TILE_COUNT
-import app.smallthingz.reverb.QuickSaveTileAddedState
+import app.smallthingz.reverb.TileSectionChrome
 import app.smallthingz.reverb.QuickSaveTileOption
 import app.smallthingz.reverb.QuickSettingsTileDeleteTarget
 import app.smallthingz.reverb.R
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.formatDurationInput
-import app.smallthingz.reverb.quickSaveTileAddedState
+import app.smallthingz.reverb.tileObservationFacts
 import app.smallthingz.reverb.quickSaveTileBitmap
 import smallthingz.ui.components.NativeInlineContentMorph
 import smallthingz.ui.common.SegmentOption
@@ -132,14 +132,14 @@ internal class SettingsQuickTilesView(
     private fun renderOnce() {
         bindListAppearance(environment)
         val options = owner.options
-        val chrome = owner.chrome(options?.size ?: -1)
         val items = options.orEmpty()
+        val chrome = owner.chrome(options?.size ?: -1, tileObservationFacts(items, owner.observations))
         rowViews.retain(items)
-        val children = mutableListOf<View>()
-        for (option in items) {
+        val children = ArrayList<View>(items.size + 1)
+        for (index in items.indices) {
+            val option = items[index]
             val row = rowViews.getOrCreate(option)
-            row.bind(option, quickSaveTileAddedState(option, owner.observations),
-                chrome.rowsEnabled, environment)
+            row.bind(option, chrome, environment)
             children += row
         }
         if (chrome.loading) {
@@ -190,24 +190,29 @@ private class QuickTileOptionRow(
     private val remove: ReverbStandardIconButtonView = ReverbStandardIconButtonView(context, environment, inputRoot),
 ) : NativeQuickTileRowView(context, environment, quickSaveTileBitmap(option.buffer, option.amount, option.unit, recipe = environment.appearance.quickTiles), pin, remove) {
     private var iconRecipe = environment.appearance.quickTiles
+    private var durationText = formatDurationInput(option.seconds)
+    private val onPin = { add(this.option) }
+    private val onDelete = { delete(this.option) }
 
-    fun bind(option: QuickSaveTileOption, added: QuickSaveTileAddedState, enabled: Boolean,
-             next: ReverbViewEnvironment) {
+    fun bind(option: QuickSaveTileOption, chrome: TileSectionChrome, next: ReverbViewEnvironment) {
         val recipe = next.appearance.quickTiles
         if (this.option != option || iconRecipe.glyphStroke != recipe.glyphStroke) {
             iconRecipe = recipe
             bindIcon(quickSaveTileBitmap(option.buffer, option.amount, option.unit, recipe = recipe))
         }
+        if (this.option.seconds != option.seconds) durationText = formatDurationInput(option.seconds)
         this.option = option
-        val showPin = added != QuickSaveTileAddedState.ADDED
+        val enabled = chrome.rowsEnabled
+        val showPin = chrome.showPin(option.slot)
+        val add = chrome.showAdd(option.slot)
         bindRow(next, context.getString(if (option.buffer == BufferSlot.LOOPING)
-            R.string.buffer_loop else R.string.buffer_one_shot), formatDurationInput(option.seconds), showPin)
+            R.string.buffer_loop else R.string.buffer_one_shot), durationText, showPin)
         val content = next.appearance.quickTiles.actionInk(next.palette.onSurface, enabled)
-        if (showPin) pin.bind(next, if (added == QuickSaveTileAddedState.NOT_ADDED) ReverbIcon.Add else ReverbIcon.Settings,
-            context.getString(if (added == QuickSaveTileAddedState.NOT_ADDED)
-                R.string.tiles_ui_add else R.string.tiles_ui_setup), enabled, content, content) { add(this.option) }
+        if (showPin) pin.bind(next, if (add) ReverbIcon.Add else ReverbIcon.Settings,
+            context.getString(if (add) R.string.tiles_ui_add else R.string.tiles_ui_setup),
+            enabled, content, content, onPin)
         remove.bind(next, ReverbIcon.Delete, context.getString(R.string.tiles_ui_delete),
-            enabled, content, content) { delete(this.option) }
+            enabled, content, content, onDelete)
         requestLayout()
     }
 }

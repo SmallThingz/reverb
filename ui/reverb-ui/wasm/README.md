@@ -94,6 +94,10 @@ share bits 0–3: interaction ready, resumed, idle, duration editing allowed.
 Use -1 for an unloaded count or maximum. Section bits 4–7: active, current
 revision, editor open, load failed. Result bits 0–5: retry enabled, rows
 enabled, show creation, creation enabled, loading, prompt to apply changes.
+Section bits 8–23 optionally supply eight two-bit observations in slot order:
+absent, added, not added, unknown. Bits 24–31 mark matching revisions. Result
+bits 8–15 show pin actions, bits 16–23 use Add rather than Setup. A mismatched
+revision always shows Setup for a present slot. These are not action approvals.
 For the editor, bits 4–8: interactive (not exiting), capacity fresh, pending
 gesture, message present, shortened duration confirmation. Shift the quantized
 wheel maximum left 9. Result bits 0–8: controls enabled, show wheel, enable

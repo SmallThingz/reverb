@@ -20,7 +20,26 @@ pub fn section(count: i32, limit: i32, facts: i32) -> i32 {
     let interactive = facts & LIVE == LIVE;
     let rows = interactive && facts & (OPEN | FAILED) == 0;
     let create = facts & FAILED == 0 && (0..limit).contains(&count);
-    bit(interactive, 0)
+    // Project up to eight revision-qualified pin controls in this same bind.
+    // The host keeps the actual button identities and revalidates on activation.
+    const ADDED: i32 = 1;
+    const NOT_ADDED: i32 = 2;
+    let mut pins = 0;
+    let mut observations = (facts >> 8) & 0xffff;
+    let mut slot = 0;
+    while observations != 0 {
+        let state = observations & 3;
+        let current = facts & (1 << (24 + slot)) != 0;
+        if state != 0 && !(current && state == ADDED) {
+            pins |= 1 << (8 + slot);
+            if current && state == NOT_ADDED {
+                pins |= 1 << (16 + slot);
+            }
+        }
+        observations >>= 2;
+        slot += 1;
+    }
+    pins | bit(interactive, 0)
         | bit(rows, 1)
         | bit(create, 2)
         | bit(create && rows && facts & ALLOWED != 0, 3)
@@ -72,6 +91,15 @@ pub fn review(seconds: i32, maximum: i32, retained: i32, confirmed: bool) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycled_slots_never_suppress_setup_or_claim_add() {
+        // Slot 0 previously added, slot 7 previously absent. No other options.
+        let stale = 63 | (1 << 8) | (2 << 22);
+        assert_eq!(section(2, 8, stale), 15 | (0x81 << 8));
+        let current = stale | (0x81u32 << 24) as i32;
+        assert_eq!(section(2, 8, current), 15 | (0x80 << 8) | (0x80 << 16));
+    }
 
     #[test]
     fn stale_capacity_and_retiring_editor_are_visible_but_inert() {

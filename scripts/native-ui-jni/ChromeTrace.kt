@@ -16,6 +16,8 @@ fun main() {
     for (pager in 0..2047) println(LibraryRouter.route(0x4f430000, (pager shl 12) or 5))
     for (count in intArrayOf(-1, 0, 7, 8)) for (flags in 0..255)
         println(LibraryRouter.duration(0x51540000, count, 8, flags))
+    for (slot in 0..7) for (facts in 0..2047) println(LibraryRouter.duration(0x51540000, 8, 8,
+        (facts and 255) or ((facts and 768) shl (2 * slot)) or ((facts and 1024) shl (14 + slot))))
     for (limit in intArrayOf(-1, 0, 59, 60, 120)) for (flags in 0..511)
         println(LibraryRouter.duration(0x51540001, 60, limit, flags or (limit.coerceAtLeast(1) shl 9)))
     for (start in -99..100) for (outside in booleanArrayOf(false, true))

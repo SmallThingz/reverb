@@ -8,8 +8,11 @@ import java.util.zip.CRC32
  * reader before every contributing chunk passes CRC and admission checks.
  * Other consumers still receive one verified borrowed slice at a time.
  */
-internal class PcmOutputWindow(expectedBytes: Int, private val fixed: Boolean = false) :
-    PersistentAudioChunkStore.Consumer {
+internal class PcmOutputWindow(
+    expectedBytes: Int,
+    val scratch: PcmNormalizer.SegmentScratch = PcmNormalizer.SegmentScratch(),
+    private val fixed: Boolean = false,
+) : PersistentAudioChunkStore.Consumer {
     private var bytes = ByteArray(expectedBytes)
     var position = 0
         private set
@@ -41,7 +44,7 @@ internal object PcmNormalizer {
     const val DEFAULT_OUTPUT_BATCH_BYTES = 64 * 1024
     private const val CRC_SCRATCH_BYTES = 64 * 1024
 
-    /** Retains the largest slice requested by one synchronous stream normalization. */
+    /** Retains capacity for serial reads by one owner. No cursor or CRC proof is retained. */
     internal class SegmentScratch {
         // These can be live simultaneously. Never alias the CRC gap with the
         // selected source, nor either with an incomplete converted batch.

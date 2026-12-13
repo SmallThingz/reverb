@@ -41,6 +41,8 @@ for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_page(f
 for (let pager = 0; pager < 2048; pager++) console.log(exports.onboarding_chrome((pager << 12) | 5));
 for (const count of [-1, 0, 7, 8]) for (let flags = 0; flags < 256; flags++)
     console.log(exports.tile_section(count, 8, flags));
+for (let slot = 0; slot < 8; slot++) for (let facts = 0; facts < 2048; facts++)
+    console.log(exports.tile_section(8, 8, (facts & 255) | ((facts & 768) << (2 * slot)) | ((facts & 1024) << (14 + slot))));
 for (const limit of [-1, 0, 59, 60, 120]) for (let flags = 0; flags < 512; flags++)
     console.log(exports.tile_editor(60, limit, flags | (Math.max(1, limit) << 9)));
 for (let start = -99; start <= 100; start++) for (const outside of [0, 1])

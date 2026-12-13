@@ -58,13 +58,18 @@ class PreviewAudioTrackBoundaryTest {
             assertArrayEquals(pcm.copyOfRange(0, 46_080), read(0, 11_520))
         }
 
-    @Test fun reusedUnityScratchRetainsNeitherCrcProofNorReturnedPcm() =
+    @Test fun sharedTimelineScratchRetainsNeitherCrcProofNorReturnedPcm() =
         withUnityRefillSnapshot { snapshot, _ ->
             val scratch = PcmNormalizer.SegmentScratch()
             fun read(end: Double, reuse: PcmNormalizer.SegmentScratch) = checkNotNull(
                 readTimelineUnityPcm16(snapshot, 0.0, end, 0.0, .250, 48_000, 2, reuse) {})
+            fun grain(reuse: PcmNormalizer.SegmentScratch) = checkNotNull(
+                readTimelineShuttlePcm16(snapshot, .020, .060, 48_000, 2, reuse) {})
+            val reference = grain(PcmNormalizer.SegmentScratch())
             val first = read(.120, scratch)
             val expected = first.copyOf()
+            val middle = grain(scratch)
+            assertArrayEquals(reference, middle)
             val short = read(.040, PcmNormalizer.SegmentScratch())
             assertArrayEquals(short, read(.040, scratch))
             // Damage the unselected suffix, not the returned slice. A reused CRC gap
@@ -77,6 +82,7 @@ class PreviewAudioTrackBoundaryTest {
                 try {
                     file.seek(at)
                     file.write(value xor 1)
+                    assertThrows(java.io.IOException::class.java) { grain(scratch) }
                     assertThrows(java.io.IOException::class.java) { read(.040, scratch) }
                 } finally {
                     file.seek(at)
@@ -84,7 +90,32 @@ class PreviewAudioTrackBoundaryTest {
                 }
             }
             assertArrayEquals(short, read(.040, scratch))
+            assertArrayEquals(reference, grain(scratch))
             assertArrayEquals(expected, first)
+            assertArrayEquals(reference, middle)
+        }
+
+    @Test fun warmGrainRefillAllocatesTheOwnedOutputButNotAnotherSourceOrCrcBuffer() =
+        withUnityRefillSnapshot { snapshot, _ ->
+            val bean = checkNotNull(ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java))
+            assertTrue(bean.isThreadAllocatedMemoryEnabled)
+            val scratch = PcmNormalizer.SegmentScratch()
+            for (rate in intArrayOf(96_000, 48_000)) {
+                fun read() = checkNotNull(readTimelineShuttlePcm16(snapshot, .020, .140, rate, 2, scratch) {})
+                val expected = read()
+                repeat(32) { assertArrayEquals(expected, read()) }
+                val count = 64
+                var allocated = 0L
+                repeat(count) {
+                    val before = bean.currentThreadAllocatedBytes
+                    val pcm = read()
+                    allocated += bean.currentThreadAllocatedBytes - before
+                    assertArrayEquals(expected, pcm)
+                }
+                println("Grain refill at $rate Hz: ${allocated / count} bytes/read; output=${expected.size}")
+                // The unselected suffix alone exceeds 40 KiB even after outward frame rounding.
+                assertTrue("Per-read scratch allocated", allocated <= count * (expected.size + 8_192L))
+            }
         }
 
     @Test fun timelineUnityRefillAllocationScalesWithoutASecondOwnedOutputCopy() =

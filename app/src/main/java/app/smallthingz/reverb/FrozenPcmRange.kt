@@ -47,7 +47,7 @@ internal data class FrozenPcmRange(
         var cumulativeDuration = 0.0
         var cumulativeTargetFrames = 0L
         val emission = TargetFrameAccumulator(targetSampleRate)
-        val segmentScratch = PcmNormalizer.SegmentScratch()
+        val segmentScratch = (consumer as? PcmOutputWindow)?.scratch ?: PcmNormalizer.SegmentScratch()
         forEachContinuousRun { first, end, frames ->
             val rate = segments[first].record.sampleRate
             cumulativeDuration += frames.toDouble() / rate
