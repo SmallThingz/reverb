@@ -29,6 +29,7 @@ find_program(RUSTUP rustup REQUIRED)
 get_filename_component(src "${CMAKE_CURRENT_SOURCE_DIR}/../rust" REALPATH)
 get_filename_component(ui "${src}/../../../../ui/reverb-ui" REALPATH)
 target_sources(reverb_file_move PRIVATE library_route.c visualization.c)
+target_sources(reverb_file_move PRIVATE capture_writer.c)
 target_sources(reverb_file_move PRIVATE wav.c)
 set(cargo_dir "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(lib "${cargo_dir}/${triple}/release/libreverb_shuttle.a")
@@ -40,6 +41,7 @@ add_custom_command(OUTPUT "${lib}"
         --release --target "${triple}" --target-dir "${cargo_dir}"
     WORKING_DIRECTORY "${src}"
     DEPENDS "${src}/visualization.rs" "${src}/visualization_ffi.rs" "${src}/Cargo.toml" "${src}/Cargo.lock" "${src}/shuttle.rs" "${src}/library.rs"
+        "${src}/capture_writer.rs"
         "${src}/wav.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")

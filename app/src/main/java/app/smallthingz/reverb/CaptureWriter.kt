@@ -1,0 +1,23 @@
+package app.smallthingz.reverb
+
+/** Synchronous Rust chunk writer. Keep the same descriptor for writes, syncs and recovery. */
+internal object CaptureWriter {
+    const val SIZE = 0
+    const val TIME = 1
+    const val LOOPING = 2
+
+    init {
+        System.loadLibrary("reverb_file_move")
+    }
+
+    external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
+    external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
+    external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
+    external fun prefix(start: Long, observed: Long, requested: Int, frame: Int): Int
+
+    /** Zero: stop. Positive: write count. Negative: write the inverted count and seal. */
+    external fun plan(
+        count: Int, mode: Int, retention: Long, used: Long, seconds: Double,
+        rate: Int, frame: Int, payload: Long,
+    ): Int
+}

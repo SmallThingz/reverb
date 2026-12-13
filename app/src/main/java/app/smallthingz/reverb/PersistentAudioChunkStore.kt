@@ -82,55 +82,22 @@ internal fun oneShotWritableBytes(
     retainedDurationSeconds: Double,
     sampleRate: Int,
     frameBytes: Int,
-): Long {
-    if (retentionValue <= 0L || sampleRate <= 0 || frameBytes <= 0) return 0L
-    val remaining = when (retentionMode) {
-        RetentionMode.SIZE -> (retentionValue - retainedPayloadBytes).coerceAtLeast(0L)
-        RetentionMode.TIME -> {
-            val targetFrames = retentionValue.toDouble() * sampleRate.toDouble()
-            val retainedFrames = retainedDurationSeconds.coerceAtLeast(0.0) * sampleRate.toDouble()
-            val rawRemainingFrames = targetFrames - retainedFrames
-            // Summing durations from chunks with different sample rates necessarily uses
-            // floating point. Recover only the tiny error band around an integer frame;
-            // the 0.25-frame cap prevents the tolerance from extending retention.
-            val roundingTolerance = minOf(
-                0.25,
-                8.0 * (Math.ulp(targetFrames) + Math.ulp(retainedFrames)),
-            )
-            val remainingFrames = floor((rawRemainingFrames + roundingTolerance).coerceAtLeast(0.0)).toLong()
-            if (remainingFrames > Long.MAX_VALUE / frameBytes.toLong()) Long.MAX_VALUE
-            else remainingFrames * frameBytes.toLong()
-        }
-    }
-    return remaining - remaining % frameBytes.toLong()
-}
+): Long = CaptureWriter.available(retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes,
+    retainedDurationSeconds, sampleRate, frameBytes)
 
 internal fun oneShotRetainedChunkBytes(
     retentionValue: Long,
     retainedBeforeChunk: Long,
     chunkPayloadBytes: Long,
     frameBytes: Int,
-): Long {
-    if (retentionValue <= retainedBeforeChunk || chunkPayloadBytes <= 0L || frameBytes <= 0) return 0L
-    val available = minOf(retentionValue - retainedBeforeChunk, chunkPayloadBytes)
-    return available - available % frameBytes.toLong()
-}
+): Long = CaptureWriter.trim(CaptureWriter.SIZE, retentionValue, retainedBeforeChunk, 0.0,
+    chunkPayloadBytes, 0, frameBytes)
 
 internal fun loopingDropChunkBytesForSize(
     excessBytes: Long,
     chunkPayloadBytes: Long,
     frameBytes: Int,
-): Long {
-    if (excessBytes <= 0L || chunkPayloadBytes <= 0L || frameBytes <= 0) return 0L
-    val frame = frameBytes.toLong()
-    // Bound before rounding up. Rounding an unbounded Long.MAX_VALUE excess to a whole frame
-    // can overflow the multiplication and turn a positive trim into a negative byte count.
-    val wholeChunkBytes = chunkPayloadBytes - chunkPayloadBytes % frame
-    if (wholeChunkBytes <= 0L) return 0L
-    val boundedExcess = minOf(excessBytes, wholeChunkBytes)
-    val dropFrames = (boundedExcess - 1L) / frame + 1L
-    return dropFrames * frame
-}
+): Long = CaptureWriter.trim(CaptureWriter.LOOPING, excessBytes, 0L, 0.0, chunkPayloadBytes, 0, frameBytes)
 
 internal fun oneShotRetainedChunkBytesForTime(
     retentionSeconds: Long,
@@ -138,20 +105,8 @@ internal fun oneShotRetainedChunkBytesForTime(
     chunkSampleFrames: Long,
     sampleRate: Int,
     frameBytes: Int,
-): Long {
-    if (retentionSeconds <= 0L || chunkSampleFrames <= 0L || sampleRate <= 0 || frameBytes <= 0) return 0L
-    val targetFrames = retentionSeconds.toDouble() * sampleRate.toDouble()
-    val retainedFrames = retainedDurationBeforeChunk.coerceAtLeast(0.0) * sampleRate.toDouble()
-    val rawRemainingFrames = targetFrames - retainedFrames
-    if (rawRemainingFrames <= 0.0) return 0L
-    val roundingTolerance = minOf(
-        0.25,
-        8.0 * (Math.ulp(targetFrames) + Math.ulp(retainedFrames)),
-    )
-    val keepFrames = floor(rawRemainingFrames + roundingTolerance).toLong()
-        .coerceIn(0L, chunkSampleFrames)
-    return keepFrames * frameBytes.toLong()
-}
+): Long = CaptureWriter.trim(CaptureWriter.TIME, retentionSeconds, 0L, retainedDurationBeforeChunk,
+    chunkSampleFrames, sampleRate, frameBytes)
 
 private fun forceAudioStoreDirectoryDurable(directory: File) = forceRecordingDirectoryDurable(directory)
 
@@ -399,6 +354,8 @@ internal class PersistentAudioChunkStore internal constructor(
     // Retention reads run under the store monitor and consume each block before reading the next.
     private var retentionReadBuffer: ByteArray? = null
     private var activePayloadCrc = CRC32()
+    private val writerMode: Int get() = retentionMode.storageCode.toInt() or
+        (if (overwriteOldest) CaptureWriter.LOOPING else 0)
     private var activeDurablePayloadBytes = 0L
     private var activeAppendBoundaryFailure: IOException? = null
     private var terminalStorageFailure: IOException? = null
@@ -564,11 +521,9 @@ internal class PersistentAudioChunkStore internal constructor(
         var remaining = count
         try {
             while (remaining > 0) {
-                val storeAvailable = writableBytesLocked(frameBytes)
-                if (storeAvailable <= 0L) break
-
                 var record = activeRecord
                 if (record == null) {
+                    if (writableBytesLocked(frameBytes) <= 0L) break
                     val firstFrame = (sourceOffset - offset) / frameBytes
                     val chunkStartMillis = chunkStartMillisAtFrame?.invoke(firstFrame)?.also {
                         require(it >= 0L) { "Recording timestamp must be non-negative" }
@@ -579,68 +534,21 @@ internal class PersistentAudioChunkStore internal constructor(
                     if (record == null) break
                 }
 
-                val limit = chunkPayloadLimitLocked(frameBytes)
-                if (limit <= 0L) break
-                val available = limit - record.payloadBytes
-                if (available <= 0L) {
-                    finalizeActiveLocked(continuingCapture = true)
-                    cleanupRetentionAfterCaptureLocked()
-                    continue
+                val plan = CaptureWriter.plan(remaining, writerMode, retentionValue, retainedPayloadBytes,
+                    retainedDurationSeconds, configuredSampleRate, frameBytes, record.payloadBytes)
+                if (plan == 0) break
+                val alignedWriteCount = if (plan < 0) plan.inv() else plan
+                if (alignedWriteCount > 0) {
+                    writeActivePayloadLocked(record, array, sourceOffset, alignedWriteCount, frameBytes)
                 }
-
-                val writeCount = minOf(remaining.toLong(), available, storeAvailable).toInt()
-                val alignedWriteCount = writeCount - writeCount % frameBytes
-                if (alignedWriteCount <= 0) {
-                    finalizeActiveLocked(continuingCapture = true)
-                    cleanupRetentionAfterCaptureLocked()
-                    continue
-                }
-
-                val access = requireNotNull(activeAccess)
-                val writeStart = record.payloadOffsetBytes + record.payloadBytes
-                val physicalLength = access.length()
-                if (physicalLength != writeStart) {
-                    throw markActiveAppendBoundaryFailureLocked(
-                        IOException(
-                            "Active chunk length no longer matches tracked payload: " +
-                                "expected=$writeStart actual=$physicalLength",
-                        ),
-                    )
-                }
-                access.seek(writeStart)
-                try {
-                    access.write(array, sourceOffset, alignedWriteCount)
-                } catch (error: IOException) {
-                    recoverPartialAppendAfterFailureLocked(
-                        record = record,
-                        access = access,
-                        array = array,
-                        sourceOffset = sourceOffset,
-                        requestedBytes = alignedWriteCount,
-                        frameBytes = frameBytes,
-                    )?.let { recoveryError ->
-                        if (recoveryError !== error) error.addSuppressed(recoveryError)
-                    }
-                    throw error
-                }
-                commitAppendedFramesLocked(
-                    record = record,
-                    array = array,
-                    sourceOffset = sourceOffset,
-                    count = alignedWriteCount,
-                    frameBytes = frameBytes,
-                )
-
                 sourceOffset += alignedWriteCount
                 remaining -= alignedWriteCount
 
                 // Finalize a full replacement before evicting anything it displaced. For a
                 // partial active chunk, force its payload durable before retiring an older
                 // chunk so sudden power loss cannot lose both the old and replacement audio.
-                if (record.payloadBytes >= limit) {
-                    finalizeActiveLocked(continuingCapture = true)
-                }
-                if (overwriteOldest) {
+                if (plan < 0) finalizeActiveLocked(continuingCapture = true)
+                if (overwriteOldest || alignedWriteCount == 0) {
                     cleanupRetentionAfterCaptureLocked()
                 }
             }
@@ -649,6 +557,29 @@ internal class PersistentAudioChunkStore internal constructor(
             throw error
         }
         return count - remaining
+    }
+
+    /** Apply the native decision to the existing descriptor. Never reopen a path or pin PCM over I/O. */
+    private fun writeActivePayloadLocked(
+        record: ChunkRecord, array: ByteArray, offset: Int, count: Int, frameBytes: Int,
+    ) {
+        val access = requireNotNull(activeAccess)
+        val start = record.payloadOffsetBytes + record.payloadBytes
+        val length = access.length()
+        if (length != start) {
+            throw markActiveAppendBoundaryFailureLocked(IOException(
+                "Active chunk length no longer matches tracked payload: expected=$start actual=$length",
+            ))
+        }
+        access.seek(start)
+        try {
+            access.write(array, offset, count)
+        } catch (error: IOException) {
+            recoverPartialAppendAfterFailureLocked(record, access, array, offset, count, frameBytes)
+                ?.let { if (it !== error) error.addSuppressed(it) }
+            throw error
+        }
+        commitAppendedFramesLocked(record, array, offset, count, frameBytes)
     }
 
     private fun commitAppendedFramesLocked(
@@ -686,8 +617,8 @@ internal class PersistentAudioChunkStore internal constructor(
                 IOException("Unable to inspect active chunk after failed append", error),
             )
         }
-        val observedBytes = observedEnd - writeStart
-        if (observedBytes !in 0L..requestedBytes.toLong()) {
+        val completeBytes = CaptureWriter.prefix(writeStart, observedEnd, requestedBytes, frameBytes)
+        if (completeBytes < 0) {
             return markActiveAppendBoundaryFailureLocked(
                 IOException(
                     "Active chunk position is outside failed append bounds: " +
@@ -696,13 +627,12 @@ internal class PersistentAudioChunkStore internal constructor(
             )
         }
 
-        val completeBytes = observedBytes - observedBytes % frameBytes.toLong()
-        if (completeBytes > 0L) {
+        if (completeBytes > 0) {
             commitAppendedFramesLocked(
                 record = record,
                 array = array,
                 sourceOffset = sourceOffset,
-                count = completeBytes.toInt(),
+                count = completeBytes,
                 frameBytes = frameBytes,
             )
         }
@@ -3913,29 +3843,8 @@ internal class PersistentAudioChunkStore internal constructor(
         return frameBytes.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt() ?: 0
     }
 
-    private fun chunkPayloadLimitLocked(frameBytes: Int): Long {
-        if (frameBytes <= 0 || retentionValue <= 0L) return 0L
-        val retentionBound = when (retentionMode) {
-            RetentionMode.SIZE -> retentionValue
-            RetentionMode.TIME -> {
-                val bytesPerSecond = configuredSampleRate.toLong() * frameBytes.toLong()
-                if (bytesPerSecond <= 0L) 0L
-                else if (retentionValue > Long.MAX_VALUE / bytesPerSecond) Long.MAX_VALUE
-                else retentionValue * bytesPerSecond
-            }
-        }
-        // Retention evicts whole immutable chunks. If a small retention window were
-        // represented by one chunk, the first frame of the next chunk would evict
-        // essentially the entire history. Keep several chunks inside small windows so
-        // rollover only drops a small fraction of the requested retention at a time.
-        val retentionGranularityBound = if (retentionBound == Long.MAX_VALUE) {
-            Long.MAX_VALUE
-        } else {
-            (retentionBound / MIN_CHUNKS_PER_RETENTION).coerceAtLeast(frameBytes.toLong())
-        }
-        val rawLimit = minOf(CHUNK_PAYLOAD_BYTES.toLong(), retentionGranularityBound)
-        return (rawLimit / frameBytes.toLong()) * frameBytes.toLong()
-    }
+    private fun chunkPayloadLimitLocked(frameBytes: Int): Long =
+        CaptureWriter.limit(writerMode, retentionValue, configuredSampleRate, frameBytes)
 
     private fun totalPayloadBytesLocked(): Long {
         return retainedPayloadBytes
@@ -4378,7 +4287,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val CHUNK_SLOT_BYTES = 40
         private const val CHUNK_SLOT_CRC_OFFSET = 32
         private const val CHUNK_PAYLOAD_BYTES = 1024 * 1024
-        private const val MIN_CHUNKS_PER_RETENTION = 16L
         private const val MAX_CHANNEL_COUNT = 2
         private const val UINT32_HALF_RANGE = 0x8000_0000L
         private const val MAX_RETIREMENT_TOMBSTONE_BYTES = 256

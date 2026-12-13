@@ -18,7 +18,7 @@ for mode in base rust; do
     "${CC:-clang}" -O3 -std=c11 -Wall -Wextra -Werror \
         -fno-fast-math -fno-associative-math -ffp-contract=off \
         -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -DPRODUCTION_SOURCE="\"$source\"" \
-        app/src/test/cpp/shuttle_jni_bench.c "${args[@]}" -Wl,--wrap=malloc -lm -o "$out/$mode"
+        app/src/test/cpp/shuttle_jni_bench.c "${args[@]}" -Wl,--gc-sections -Wl,--wrap=malloc -lm -o "$out/$mode"
 done
 cd "$out"
 for run in 1 2 3 4 5; do
