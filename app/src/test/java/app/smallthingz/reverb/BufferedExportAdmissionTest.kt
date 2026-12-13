@@ -173,13 +173,17 @@ class BufferedExportAdmissionTest {
     }
 
     @Test fun everyBufferedStateAndEventPreservesFirstErrorAndSingleOwner() {
-        for (phase in 0..4) for (event in 0..4) {
+        for (phase in 0..5) for (event in 0..5) {
             val word = SavePolicy.buffered(phase, event)
-            val retired = phase == 4
+            val claimed = phase == 5
+            val retired = phase == 4 || claimed
             val prepared = phase == 1 || phase == 3
             val failed = phase == 2 || phase == 3
             val next = when {
-                retired || event == 4 || event == 3 && !failed -> 4
+                claimed && event == 5 -> 4
+                retired -> phase
+                event == 4 -> 4
+                event == 3 && !failed -> 5
                 event == 1 && !prepared -> phase + 1
                 event == 2 && !failed -> phase + 2
                 else -> phase
@@ -188,11 +192,69 @@ class BufferedExportAdmissionTest {
                 0, 1 -> if (retired) 0 else 1
                 2 -> if (retired || failed) 0 else 1
                 3 -> if (retired) 4 else if (failed) 3 else 2
-                else -> if (prepared) 2 else 0
+                4 -> if (prepared) 2 else 0
+                else -> if (claimed) 2 else 0
             }
             assertEquals(next, word and 7)
             assertEquals(effect, word ushr 3)
         }
+    }
+
+    @Test fun cancellationAndDuplicateWorkerCloseDoNotWaitBehindLeaseCleanup() {
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closes = AtomicInteger()
+        val unclaimed = AtomicInteger()
+        val errors = mutableListOf<Exception>()
+        val cleanup = IOException("cleanup")
+        lateinit var closeAgain: () -> Unit
+        val lease = Closeable {
+            closes.incrementAndGet()
+            closing.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            throw cleanup
+        }
+        val work = createBufferedExportWork(
+            AtomicBoolean(), {}, { lease }, { unclaimed.incrementAndGet() }, { errors.add(it) },
+            { error("Unexpected empty") }, { throw it },
+        ) { _, close ->
+            closeAgain = close
+            close()
+        }
+        withWorkers(work, threads = 2, unblock = { release.countDown() }) { workers ->
+            work.queuePreparation { it.run(); true }
+            val worker = workers.submit(work.task)
+            assertTrue(closing.await(5, TimeUnit.SECONDS))
+            workers.await(workers.submit(Runnable {
+                assertTrue(work.task.cancel(false))
+                closeAgain()
+            }))
+            assertEquals(1, closes.get())
+            release.countDown()
+            workers.await(worker)
+            closeAgain()
+            assertEquals(0, unclaimed.get())
+            assertEquals(1, closes.get())
+            assertEquals(listOf(cleanup), errors)
+        }
+    }
+
+    @Test fun postClaimValidationFailureStillClosesTheClaimedLeaseOnWorker() {
+        val failure = IOException("claim superseded")
+        val checks = AtomicInteger()
+        val closes = AtomicInteger()
+        val caller = Thread.currentThread()
+        val failures = mutableListOf<Exception>()
+        val work = createBufferedExportWork(
+            AtomicBoolean(), { if (checks.incrementAndGet() == 3) throw failure },
+            { Closeable { check(Thread.currentThread() !== caller); closes.incrementAndGet() } },
+            { error("Claimed lease transferred to cancellation") }, { throw it },
+            { error("Unexpected empty") }, { failures.add(it) }, { _, _ -> error("Unexpected export") },
+        )
+        work.queuePreparation { it.run(); true }
+        runWorker(work)
+        assertEquals(1, closes.get())
+        assertSame(failure, failures.single())
     }
 
     @Test fun cancelledPreparedLeaseOnlyTransfersToOffMainCleanup() {

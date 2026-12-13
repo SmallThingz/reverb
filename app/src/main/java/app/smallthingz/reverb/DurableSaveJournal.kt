@@ -15,6 +15,8 @@ internal object SaveSegmentWire {
     const val PIN = 2
     const val CHUNK = 3
     const val SOURCE = 4
+    external fun output(stage: Int, target: Boolean, staged: Boolean, published: Boolean, bytes: Long): Int
+    external fun access(stage: Int, action: Int, creation: Boolean, target: Boolean, proof: Boolean): Boolean
     external fun validName(name: String, kind: Int): Boolean
     external fun validProof(name: String, identity: String, offset: Long, bytes: Long,
         directoryLength: Int, storeLength: Int): Boolean
@@ -92,7 +94,13 @@ internal class DurableSaveJournal(
         const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
         private const val MAGIC = 0x5256534A
         private const val VERSION = 2
+        private const val READ_INTERRUPTED_PINS = 0
+        private const val PRESERVE_WRITING = 1
+        private const val RETIRE_TERMINAL = 2
     }
+
+    private fun DurableSaveRecord.admits(action: Int) =
+        SaveSegmentWire.access(stage.code, action, creationName.isNotEmpty(), output != null, fingerprint != null)
 
     fun directory(id: String): File {
         SaveSegmentWire.requireOwner(id, "Invalid save identity")
@@ -173,7 +181,7 @@ internal class DurableSaveJournal(
 
     /** Keep the pre-retry manifest as evidence, outside the live job and pin indexes. */
     fun preserveWritingManifest(record: DurableSaveRecord) {
-        require(record.stage == DurableSaveStage.WRITING && record.fingerprint == null && record.output != null)
+        require(record.admits(PRESERVE_WRITING))
         val directory = directory(record.id)
         val manifest = File(directory, "manifest")
         val payload = readManifestBytes(directory, "manifest")
@@ -217,21 +225,21 @@ internal class DurableSaveJournal(
         val directories = rootEntries()
         if (!fileIdentityMatches(rootIdentity, resolveDirectoryIdentity(root))) throw IOException("Save journal root changed")
         val failures = linkedMapOf<String, String>()
-        directories.forEach { directory ->
+        for (directory in directories) {
             try {
-            if (directory(directory.name) != directory) throw IOException("Invalid save journal child")
-            val directoryIdentity = requireDirectory(directory)
-            val empty = Files.newDirectoryStream(directory.toPath()).use { !it.iterator().hasNext() }
-            if (empty) {
-                if (!fileIdentityMatches(directoryIdentity, resolveDirectoryIdentity(directory))) {
-                    throw IOException("Empty save directory changed before retirement")
+                if (directory(directory.name) != directory) throw IOException("Invalid save journal child")
+                val directoryIdentity = requireDirectory(directory)
+                val empty = Files.newDirectoryStream(directory.toPath()).use { !it.iterator().hasNext() }
+                if (empty) {
+                    if (!fileIdentityMatches(directoryIdentity, resolveDirectoryIdentity(directory))) {
+                        throw IOException("Empty save directory changed before retirement")
+                    }
+                    Files.delete(directory.toPath())
+                    directorySync(root)
+                    continue
                 }
-                Files.delete(directory.toPath())
-                directorySync(root)
-                return@forEach
-            }
-            recoverPublication(directory)
-            onRecord(read(directory))
+                recoverPublication(directory)
+                onRecord(read(directory))
             } catch (error: Exception) {
                 failures[directory.name] = error.message ?: "Save journal unavailable"
                 try { onFailure(directory.name, error) }
@@ -243,12 +251,15 @@ internal class DurableSaveJournal(
                 }
             }
         }
-        val presentIds = rootEntries().mapTo(linkedSetOf()) { it.name }
+        val presentIds = linkedSetOf<String>()
+        for (child in rootEntries()) presentIds.add(child.name)
         directorySync(root)
         if (!fileIdentityMatches(rootIdentity, resolveDirectoryIdentity(root))) throw IOException("Save journal root changed")
-        val initialIds = directories.mapTo(HashSet()) { it.name }
-        (presentIds - initialIds).forEach { failures[it] = "Save journal membership changed during recovery" }
-        return Recovery(failures.filterKeys { it in presentIds }, presentIds)
+        val initialIds = HashSet<String>()
+        for (child in directories) initialIds.add(child.name)
+        for (id in presentIds) if (id !in initialIds) failures[id] = "Save journal membership changed during recovery"
+        failures.keys.retainAll(presentIds)
+        return Recovery(failures, presentIds)
     }
 
     fun read(id: String): DurableSaveRecord {
@@ -266,8 +277,7 @@ internal class DurableSaveJournal(
         val temporary = File(directory, "manifest.new")
         if (storagePathState(temporary) != StoragePathState.MISSING) return null
         val record = read(directory)
-        if (record.stage !in setOf(DurableSaveStage.PINNING, DurableSaveStage.CANCELLED) ||
-            record.creationName.isNotEmpty() ||
+        if (!record.admits(READ_INTERRUPTED_PINS) ||
             storagePathState(temporary) != StoragePathState.MISSING ||
             !fileIdentityMatches(rootIdentity, resolveDirectoryIdentity(root)) ||
             !fileIdentityMatches(directoryIdentity, resolveDirectoryIdentity(directory))) return null
@@ -360,21 +370,21 @@ internal class DurableSaveJournal(
         retireMetadata(record)
     }
 
-    fun releasePins(record: DurableSaveRecord) {
-        if (record.stage !in setOf(DurableSaveStage.COMPLETE, DurableSaveStage.CANCELLED)) {
-            throw IOException("Save has no terminal cleanup authority")
-        }
+    // Each effect needs its own fresh read. A previous pin release is not metadata authority.
+    private fun terminalDirectory(record: DurableSaveRecord): File {
+        if (!record.admits(RETIRE_TERMINAL)) throw IOException("Save has no terminal cleanup authority")
         val directory = directory(record.id)
         requireTerminalOwnership(record, read(directory))
+        return directory
+    }
+
+    fun releasePins(record: DurableSaveRecord) {
+        val directory = terminalDirectory(record)
         DurablePcmPins.release(directory, record.source.objects)
     }
 
     fun retireMetadata(record: DurableSaveRecord) {
-        if (record.stage !in setOf(DurableSaveStage.COMPLETE, DurableSaveStage.CANCELLED)) {
-            throw IOException("Save has no terminal cleanup authority")
-        }
-        val directory = directory(record.id)
-        requireTerminalOwnership(record, read(directory))
+        val directory = terminalDirectory(record)
         if (record.source.objects.any { DurablePcmPins.hasReference(directory, it) }) {
             throw IOException("Save source pins remain owned")
         }
@@ -518,19 +528,20 @@ internal class DurableSaveJournal(
                     if (version >= 2) input.text().also { if (it.isNotEmpty()) DurablePcmPins.checkedSourcePath(it) } else "",
                     if (version >= 2) input.text() else "", if (version >= 2) input.text() else "")
             }
-            if (proofs.any { it.sourcePath.isNotEmpty() &&
-                    (it.sourceDirectoryIdentity.isBlank() || it.storeDirectoryIdentity.isBlank()) }) {
+            for (p in proofs) if (p.sourcePath.isNotEmpty() &&
+                (p.sourceDirectoryIdentity.isBlank() || p.storeDirectoryIdentity.isBlank()))
                 throw IOException("Save source directory proof missing")
-            }
             val originalPaths = HashSet<String>()
-            if (proofs.any { it.sourcePath.isNotEmpty() && !originalPaths.add(it.sourcePath) }) {
-                throw IOException("Duplicate referenced PCM object")
+            val proofByName = HashMap<String, DurablePcmPins.ObjectProof>(count * 4 / 3 + 1)
+            for (p in proofs) {
+                if (p.sourcePath.isNotEmpty() && !originalPaths.add(p.sourcePath))
+                    throw IOException("Duplicate referenced PCM object")
+                proofByName[p.name] = p
             }
-            val proofByName = proofs.associateBy { it.name }
-            if (proofByName.size != proofs.size) throw IOException("Duplicate save source")
-            val segmentGroups = listOf(encodedRange.segments, encodedRange.leadingContext, encodedRange.trailingContext)
-            if (segmentGroups.any { group -> group.any { it.record.file.name !in proofByName } }) {
-                throw IOException("Unowned save source")
+            if (proofByName.size != count) throw IOException("Duplicate save source")
+            val segmentGroups = arrayOf(encodedRange.segments, encodedRange.leadingContext, encodedRange.trailingContext)
+            for (group in segmentGroups) for (segment in group) {
+                if (segment.record.file.name !in proofByName) throw IOException("Unowned save source")
             }
             val recordsByName = HashMap<String, PersistentAudioChunkStore.ChunkRecord>()
             for (group in segmentGroups) {
@@ -568,21 +579,15 @@ internal class DurableSaveJournal(
                 StableOutputFingerprint(CopyDigest(size, digest), input.text().takeIf(String::isNotEmpty), input.text().takeIf(String::isNotEmpty))
             } else null
             if (input.read() != -1) throw IOException("Trailing save manifest data")
-            when (stage) {
-                DurableSaveStage.PINNING, DurableSaveStage.QUEUED, DurableSaveStage.CANCELLED ->
-                    if (target != null || fingerprint != null) throw IOException("Unmaterialized save has output authority")
-                DurableSaveStage.WRITING ->
-                    if (target != null && !target.staging) throw IOException("Partial save references a published asset")
-                DurableSaveStage.VERIFIED, DurableSaveStage.PUBLISHING ->
-                    if (target == null || !target.staging || fingerprint == null || fingerprint.digest.byteCount <= 0L) {
-                        throw IOException("Verified save is missing staging authority")
-                    }
-                DurableSaveStage.PUBLISHED, DurableSaveStage.COMPLETE ->
-                    if (target == null || target.staging || target.publishedIdentity.isBlank() ||
-                        fingerprint == null || fingerprint.digest.byteCount <= 0L) {
-                        throw IOException("Published save is missing output authority")
-                    }
-                DurableSaveStage.FAILED -> Unit
+            // A decoded size is nonnegative. Only an absent proof uses -1.
+            when (SaveSegmentWire.output(stage.code, target != null, target?.staging == true,
+                !target?.publishedIdentity.isNullOrBlank(), fingerprint?.digest?.byteCount ?: -1L)) {
+                0 -> Unit
+                1 -> throw IOException("Unmaterialized save has output authority")
+                2 -> throw IOException("Partial save references a published asset")
+                3 -> throw IOException("Verified save is missing staging authority")
+                4 -> throw IOException("Published save is missing output authority")
+                else -> throw IOException("Unknown durable save stage")
             }
             fun rebind(segments: List<PersistentAudioChunkStore.Segment>): List<PersistentAudioChunkStore.Segment> {
                 val rebound = if (materialize) ArrayList<PersistentAudioChunkStore.Segment>(segments.size) else null

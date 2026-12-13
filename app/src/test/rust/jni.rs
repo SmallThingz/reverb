@@ -101,3 +101,41 @@ fn cleanup_size_has_no_platform_fallback_or_signed_narrowing() {
         assert!(parse("1", "1", &sha.replace('0', "g"), staging).is_none());
     }
 }
+
+#[path = "../../main/rust/save_manifest.rs"]
+mod save_manifest;
+
+#[test]
+fn manifest_receipts_cannot_promote_unpublished_or_empty_output() {
+    for stage in -1..=10 {
+        for flags in 0u8..8 {
+            let (target, staged, published) = (flags & 1, flags >> 1 & 1, flags >> 2);
+            for bytes in [-2, -1, 0, 1, i64::MAX] {
+                let result = save_manifest::output(null_mut(), null_mut(), stage, target, staged, published, bytes);
+                let accepted = match stage {
+                    1 | 2 | 9 => target == 0 && bytes == -1,
+                    3 => target == 0 || staged != 0,
+                    4 | 5 => target != 0 && staged != 0 && bytes > 0,
+                    6 | 7 => target != 0 && staged == 0 && published != 0 && bytes > 0,
+                    8 => true,
+                    _ => false,
+                };
+                assert_eq!(result == 0, accepted && bytes >= -1, "{stage}/{flags}/{bytes}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reading_an_interrupted_plan_and_retiring_it_are_different_grants() {
+    for stage in -1..=10 {
+        for flags in 0u8..8 {
+            let (creation, target, proof) = (flags & 1, flags >> 1 & 1, flags >> 2);
+            let allowed = |action| save_manifest::access(null_mut(), null_mut(), stage, action, creation, target, proof) != 0;
+            assert_eq!(allowed(0), [1, 9].contains(&stage) && creation == 0);
+            assert_eq!(allowed(1), stage == 3 && target != 0 && proof == 0);
+            assert_eq!(allowed(2), [7, 9].contains(&stage));
+            assert!(!allowed(-1) && !allowed(3));
+        }
+    }
+}

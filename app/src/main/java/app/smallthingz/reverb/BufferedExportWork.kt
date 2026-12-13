@@ -54,7 +54,9 @@ private const val INTERRUPTED = 4
 
 /** One monitor for the Rust phase and its two JVM references. Never signal,
  * acquire, close, or invoke a receiver while this monitor is held. */
-private class BufferedHandoff<C : Closeable> {
+private class BufferedHandoff<C : Closeable>(
+    private val onReleaseFailure: (Exception) -> Unit,
+) : () -> Unit {
     private val policy = SavePolicy // Load the immutable table before accepting work.
     private var phase = 0
     private var prepared: C? = null
@@ -76,7 +78,7 @@ private class BufferedHandoff<C : Closeable> {
         if (step(2) == ACCEPT) failure = error
     }
     @Synchronized fun claim(): C? = when (step(3)) {
-        TAKE -> detach()
+        TAKE -> prepared
         THROW_FIRST -> throw checkNotNull(failure)
         INTERRUPTED -> throw InterruptedIOException("Buffered export preparation retired")
         else -> error("Invalid buffered claim")
@@ -84,6 +86,13 @@ private class BufferedHandoff<C : Closeable> {
     @Synchronized fun retire(): C? {
         failure = null
         return if (step(4) == TAKE) detach() else null
+    }
+
+    // This is the close callback given to export. Cancellation may retire the
+    // preparation at any time but only the worker receives this authority.
+    override fun invoke() {
+        val owned = synchronized(this) { if (step(5) == TAKE) detach() else null } ?: return
+        runCleanupReportingException(owned::close, onReleaseFailure)
     }
 
     private fun detach(): C? = prepared.also { prepared = null }
@@ -99,7 +108,7 @@ internal fun <C : Closeable> createBufferedExportWork(
     onFailure: (Exception) -> Unit,
     export: (child: C, closeChildOnce: () -> Unit) -> Unit,
 ): BufferedExportWork {
-    val handoff = BufferedHandoff<C>()
+    val handoff = BufferedHandoff<C>(onReleaseFailure)
     val ready = CountDownLatch(1)
 
     fun retire() {
@@ -116,26 +125,17 @@ internal fun <C : Closeable> createBufferedExportWork(
 
     val task = object : FutureTask<Unit>(Callable {
         started.set(true)
-        var child: C? = null
-        val childReleased = AtomicBoolean()
-        fun closeChildOnce() {
-            val owned = child ?: return
-            if (childReleased.compareAndSet(false, true)) {
-                runCleanupReportingException(owned::close, onReleaseFailure)
-            }
-        }
         try {
             beforeAcquire()
             ready.await()
-            child = handoff.claim()
+            val owned = handoff.claim()
             beforeAcquire()
-            val owned = child
-            if (owned == null) onEmpty() else export(owned, ::closeChildOnce)
+            if (owned == null) onEmpty() else export(owned, handoff)
         } catch (error: Exception) {
             onFailure(error)
         } finally {
             retire()
-            closeChildOnce()
+            handoff()
             Thread.interrupted()
         }
         Unit

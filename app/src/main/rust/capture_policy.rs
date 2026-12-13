@@ -726,24 +726,30 @@ pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
 // Buffered preparation has one producer and one worker. A callback may reject
 // before or after acquisition; failure owns delivery, not the prepared lease.
 // Leave an unclaimed lease attached until retire (even on a throwing receiver).
-// Low three bits: prepared (including empty), first failure, terminal. Upper
-// bits: effect on the host references, never a native lease or Throwable.
-const SAVE_BYTES: usize = 324 + 5 * 5;
+// 0..=3: prepared (including empty) | first failure << 1. The worker
+// retains exclusive close authority after claim, even across FutureTask.done.
+// Only its explicit close or finally may release that reference; detach first
+// so reentrant/late close attempts cannot retry a failed cleanup.
+const BUFFERED_WIDTH: usize = 6;
+const SAVE_BYTES: usize = 324 + BUFFERED_WIDTH * BUFFERED_WIDTH;
 const fn buffered_step(state: usize, event: usize) -> u8 {
     const PREPARED: usize = 1;
     const FAILED: usize = 2;
     const TERMINAL: usize = 4;
+    const CLAIMED: usize = 5;
     const ACCEPT: usize = 1 << 3;
     const TAKE: usize = 2 << 3;
     const THROW_FIRST: usize = 3 << 3;
     const INTERRUPTED: usize = 4 << 3;
     let step = match event {
-        0 if state != TERMINAL => state | ACCEPT, // begin acquisition
-        1 if state != TERMINAL => state | PREPARED | ACCEPT, // offer
+        5 if state == CLAIMED => TERMINAL | TAKE, // worker close
+        3 if state >= TERMINAL => state | INTERRUPTED,
+        _ if state >= TERMINAL => state,
+        0 => state | ACCEPT, // begin acquisition
+        1 => state | PREPARED | ACCEPT, // offer
         2 if state < FAILED => state | FAILED | ACCEPT, // first failure
-        3 if state == TERMINAL => TERMINAL | INTERRUPTED,
         3 if state & FAILED != 0 => state | THROW_FIRST,
-        3 => TERMINAL | TAKE, // worker now owns close
+        3 => CLAIMED | TAKE,
         4 if state & PREPARED != 0 => TERMINAL | TAKE, // release off caller
         4 => TERMINAL,
         _ => state,
@@ -828,8 +834,8 @@ const fn save_states() -> [u8; SAVE_BYTES] {
         i += 1;
     }
     i = 0;
-    while i < 25 {
-        table[324 + i] = buffered_step(i / 5, i % 5);
+    while i < BUFFERED_WIDTH * BUFFERED_WIDTH {
+        table[324 + i] = buffered_step(i / BUFFERED_WIDTH, i % BUFFERED_WIDTH);
         i += 1;
     }
     table
