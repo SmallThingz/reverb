@@ -385,7 +385,7 @@ internal class NativeOnboardingScreenOwner(
     }
 
     /**
-     * Called only after the renderer's existing navigation.mayFinish test on settled page2.
+     * Called only after the Rust footer admission on settled page 2.
      * Permission readiness changes highlighting only: do not impose another permission gate here.
      * Accepted durable work stays owned by processOnboardingFinish after this owner is disposed.
      */

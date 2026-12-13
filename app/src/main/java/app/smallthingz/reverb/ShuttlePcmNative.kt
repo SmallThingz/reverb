@@ -74,8 +74,8 @@ internal object ShuttlePcmNative {
     ): Int
 
     external fun candidate(
-        window: ByteArray, tail: ByteArray, channels: Int, nominal: Int, first: Int, last: Int,
-        grain: Int, outputs: Int, overlap: Int, reverse: Boolean, stride: Int,
+        window: ByteArray, tail: ByteArray, channels: Int, nominal: Int, lower: Int, upper: Int,
+        grain: Int, outputs: Int, overlap: Int, reverse: Boolean, sampleRate: Int, limit: Int,
     ): Int
 
     private val workerScratch = ThreadLocal<Scratch>()

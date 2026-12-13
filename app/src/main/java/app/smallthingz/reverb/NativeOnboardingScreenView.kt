@@ -205,10 +205,7 @@ internal class NativeOnboardingScreenView private constructor(
             accessibility.geometry, { userScrollEnabled }, accessibility::pagerNode, scrollEvents)
         viewport.sourceAccessibility = pagerAccessibility
         viewport.accessibilityDelegate = pagerAccessibility
-        footerActions = footer.connect(
-            { navigate((pager.settledPage - 1).coerceAtLeast(0)) },
-            ::continueOrFinish,
-        )
+        footerActions = footer.connect({ footerClick(true) }, { footerClick(false) })
         footerText = footer.bindTextAccessibility(windowText, accessibility) { child ->
             !closed && accessibility.node(child).present
         }
@@ -372,18 +369,15 @@ internal class NativeOnboardingScreenView private constructor(
         }
     }
 
-    private fun navigate(target: Int) {
-        if (!navigation.mayNavigate()) return
+    private fun footerClick(previous: Boolean) {
+        val target = navigation.footer(previous, pager.settledPage, pager.targetPage,
+            pager.isScrollInProgress, backMotion.active)
+        if (target == 3) return onFinish()
+        if (target !in 0..2) return
         val owner = navigation.begin() // Acquired before coroutine dispatch, like the released callback.
         val job = scope.launch { pager.animateScrollToPage(target) }
         job.invokeOnCompletion { navigation.complete(owner); if (!closed) publishState() }
         navigation.attachCancellation(owner) { job.cancel() }
-    }
-
-    private fun continueOrFinish() {
-        val current = minOf(pager.settledPage, pager.targetPage)
-        if (current < 2) navigate(current + 1)
-        else if (navigation.mayFinish(pager.settledPage == 2, pager.isScrollInProgress, backMotion.active)) onFinish()
     }
 
     private fun beginBack() {

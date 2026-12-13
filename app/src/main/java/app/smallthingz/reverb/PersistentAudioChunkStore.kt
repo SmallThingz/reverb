@@ -985,7 +985,11 @@ internal class PersistentAudioChunkStore internal constructor(
             previous.record.sampleFormat == next.record.sampleFormat
 
     fun syncActivePayloadToDisk(): Long {
-        val snapshot = synchronized(this) {
+        // Each active lifetime installs a fresh record. Keep its exact owner and
+        // capture the watermark once; appends can continue during the force.
+        val owner: ChunkRecord
+        val watermark: Long
+        synchronized(this) {
             if (closed) return 0L
             ensureLoadedLocked()
             activeAppendBoundaryFailure?.let { failure ->
@@ -994,47 +998,32 @@ internal class PersistentAudioChunkStore internal constructor(
             // Gap chunks already have forced FINALIZED headers. The index orders
             // chunk files on restart, and does not certify any active payload bytes.
             if (captureGapIndexPending) writeIndexLocked()
-            val record = activeRecord ?: return 0L
-            if (record.payloadBytes <= activeDurablePayloadBytes) return 0L
-            ActivePayloadSyncSnapshot(
-                identity = RetiredChunkIdentity(
-                    id = record.id,
-                    createdAtMillis = record.createdAtMillis,
-                    sampleRate = record.sampleRate,
-                    channelCount = record.channelCount,
-                    sampleFormat = record.sampleFormat,
-                ),
-                file = record.file,
-                payloadBytes = record.payloadBytes,
-            )
+            owner = activeRecord ?: return 0L
+            watermark = owner.payloadBytes
+            if (watermark <= activeDurablePayloadBytes) return 0L
         }
 
         try {
             // WRITE without CREATE cannot resurrect a chunk that was finalized and
             // retired after the snapshot, while force(true) flushes its file data/metadata.
-            FileChannel.open(snapshot.file.toPath(), StandardOpenOption.WRITE).use { channel ->
+            FileChannel.open(owner.file.toPath(), SYNC_EXISTING).use { channel ->
                 channel.force(true)
             }
         } catch (error: NoSuchFileException) {
             synchronized(this) {
                 // Only a superseded snapshot can disappear through retirement. A missing
                 // still-current active chunk is storage loss, not a completed sync.
-                val record = activeRecord
-                if (record != null && snapshot.identity.matches(record)) throw error
+                if (activeRecord === owner) throw error
             }
             return 0L
         }
 
         synchronized(this) {
-            val record = activeRecord
-            if (record != null && snapshot.identity.matches(record)) {
-                activeDurablePayloadBytes = maxOf(
-                    activeDurablePayloadBytes,
-                    minOf(snapshot.payloadBytes, record.payloadBytes),
-                )
+            if (activeRecord === owner) {
+                activeDurablePayloadBytes = maxOf(activeDurablePayloadBytes, minOf(watermark, owner.payloadBytes))
             }
         }
-        return snapshot.payloadBytes
+        return watermark
     }
 
     @Synchronized
@@ -4109,13 +4098,8 @@ internal class PersistentAudioChunkStore internal constructor(
         directorySync(directory)
     }
 
-    private data class ActivePayloadSyncSnapshot(
-        val identity: RetiredChunkIdentity,
-        val file: File,
-        val payloadBytes: Long,
-    )
-
     companion object {
+        private val SYNC_EXISTING = setOf(StandardOpenOption.WRITE)
         private const val WINDOW_LIVE = 0
         private const val WINDOW_NESTED = 1
         private const val WINDOW_FULL = 2

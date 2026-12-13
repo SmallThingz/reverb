@@ -39,6 +39,36 @@ class PersistentAudioChunkStoreMissingPathTest {
     }
 
     @Test
+    fun equalMetadataAfterIdReuseCannotInheritAnEarlierSync() = withStore { store, _ ->
+        val original = activeRecord(store)
+        replaceActiveFile(store, BoundaryFile(original.file, beforePath = {
+            assertFalse(Thread.holdsLock(store))
+            store.clear()
+            // Model a wrapped numeric id and a repeated wall clock, using real file creation.
+            store.javaClass.getDeclaredField("nextChunkId").apply { isAccessible = true }
+                .setInt(store, original.id.toInt())
+            assertEquals(32, store.appendCapturedAt(ByteArray(32), 0, 32, original.createdAtMillis))
+            assertEquals(original.id, activeRecord(store).id)
+            assertEquals(original.createdAtMillis, activeRecord(store).createdAtMillis)
+        }))
+        assertEquals(64L, store.syncActivePayloadToDisk())
+        assertEquals(0L, durableBytes(store))
+        assertEquals(32L, store.syncActivePayloadToDisk())
+    }
+
+    @Test
+    fun appendDuringForceKeepsLaterBytesDirty() = withStore { store, _ ->
+        replaceActiveFile(store, BoundaryFile(activeFile(store), beforePath = {
+            assertFalse(Thread.holdsLock(store))
+            assertEquals(32, store.append(ByteArray(32), 0, 32))
+        }))
+        assertEquals(64L, store.syncActivePayloadToDisk())
+        assertEquals(64L, durableBytes(store))
+        assertEquals(96L, store.syncActivePayloadToDisk())
+        assertEquals(0L, store.syncActivePayloadToDisk())
+    }
+
+    @Test
     fun missingStillCurrentActiveChunkIsAnErrorAndIsNotRecreated() = withStore { store, _ ->
         val file = activeFile(store)
         replaceActiveFile(store, BoundaryFile(file, beforePath = { Files.delete(file.toPath()) }))

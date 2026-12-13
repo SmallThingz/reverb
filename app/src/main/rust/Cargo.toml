@@ -7,6 +7,28 @@ publish = false
 [lib]
 path = "shuttle.rs"
 crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[[test]]
+name = "grain"
+path = "../../test/rust/grain.rs"
+
+[[test]]
+name = "jni"
+path = "../../test/rust/jni.rs"
+
+[[test]]
+name = "pcm"
+path = "../../test/rust/pcm.rs"
+
+[[test]]
+name = "phase"
+path = "../../test/rust/phase.rs"
+
+[[test]]
+name = "wav"
+path = "../../test/rust/wav.rs"
 
 [profile.release]
 opt-level = "s"

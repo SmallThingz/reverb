@@ -79,17 +79,25 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_edges(
 #[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_candidate(
     env: Env, _this: Object, window: Object, tail: Object, channels: i32, nominal: i32,
-    first: i32, last: i32, grain: i32, outputs: i32, overlap: i32, reverse: u8, stride: i32,
+    lower: i32, upper: i32, grain: i32, outputs: i32, overlap: i32, reverse: u8, hz: i32, limit: i32,
 ) -> i32 {
     if window.is_null() || tail.is_null() { return -1; }
+    // Clip the four-millisecond search to the edited span, not the backing cache.
+    let (radius, stride) = match hz {
+        44_100 => (176, 4), 48_000 => (192, 4), 96_000 => (384, 8), _ => return -1,
+    };
+    let radius = radius.min(limit.max(0));
+    let first = lower.max(nominal.saturating_sub(radius));
+    let last = upper.saturating_sub(grain).min(nominal.saturating_add(radius));
     let bytes = ((**env).get_array_length)(env, window);
     let prior = ((**env).get_array_length)(env, tail);
-    critical(env, window, false, |src| {
+    let best = critical(env, window, false, |src| {
         critical(env, tail, false, |prev| phase::reverb_phase_candidate(
             src, bytes, prev, prior, channels, nominal, first, last,
             grain, outputs, overlap, reverse.into(), stride,
         ))
-    }).flatten().unwrap_or(-1)
+    }).flatten().unwrap_or(-1);
+    if (first..=last).contains(&best) { best } else { -1 }
 }
 
 #[no_mangle]

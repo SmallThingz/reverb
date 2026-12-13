@@ -40,6 +40,6 @@ internal fun nativeNavigation(): NavigationContract {
         override fun endPredictiveBack(target: OnboardingBackTarget) = state.endPredictiveBack(target)
         override fun mayNavigate() = state.mayNavigate()
         override fun mayFinish(onLastPage: Boolean, scrolling: Boolean, predictiveBack: Boolean) =
-            state.mayFinish(onLastPage, scrolling, predictiveBack)
+            state.footer(false, if (onLastPage) 2 else 1, 2, scrolling, predictiveBack) == 3
     }
 }

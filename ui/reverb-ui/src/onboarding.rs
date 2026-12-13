@@ -145,6 +145,25 @@ pub fn chrome(facts: i32) -> i32 {
     page | (footer << 2) | ((highlight as i32) << 4) | ((back as i32) << 5) | (visible << 6)
 }
 
+/// Click-time action: -1 ignore, 0..=2 navigate, 3 finish. A pinned Back
+/// owns the pager. A pending button only blocks Finish, not another button.
+pub fn footer(facts: i32) -> i32 {
+    let settled = facts & 3;
+    let target = (facts >> 2) & 3;
+    let current = settled.min(target);
+    if facts & 128 != 0 || settled == 3 || target == 3 {
+        -1
+    } else if facts & 16 != 0 {
+        (settled - 1).max(0)
+    } else if current < 2 {
+        current + 1
+    } else if facts & (32 | 64 | 256) == 0 {
+        3
+    } else {
+        -1
+    }
+}
+
 /// Per-page presentation delta. A preview keeps the checked values and colors,
 /// but cannot receive input. Progress updates retain the text/geometry leases:
 /// Android's progress view updates the live state description itself.

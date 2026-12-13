@@ -188,11 +188,27 @@ class ShuttlePhaseAlignmentTest {
                 window[frame * 2] = value.toByte()
                 window[frame * 2 + 1] = (value shr 8).toByte()
             }
-            fun align(tailStart: Int, lower: Int = 0, upper: Int = window.size / 2): Int {
+            fun align(tailStart: Int, lower: Int = 0, upper: Int = window.size / 2,
+                      limit: Int = Int.MAX_VALUE): Int {
                 val tail = window.copyOfRange(tailStart * 2, (tailStart + overlap) * 2)
                 return alignedShuttleStartFrame(window, 1, nominal, grain, tail, 1f, hz, true,
                     selectedFirstFrame = lower, selectedEndFrame = upper,
-                    maximumContinuousShiftFrames = Int.MAX_VALUE)
+                    maximumContinuousShiftFrames = limit)
+            }
+            // Original worker geometry: search endpoints are inclusive, while the
+            // selected end is exclusive. Each matching tail lies exactly at an endpoint.
+            for (limit in listOf(1, radius / 2 + 1, radius, radius + 1)) {
+                val shift = minOf(radius, limit)
+                for (sign in listOf(-1, 1)) {
+                    val edge = nominal + sign * shift
+                    assertEquals(edge, align(edge, limit = limit))
+                    assertEquals(nominal, align(edge + sign, limit = limit))
+                    val lower = minOf(edge, nominal)
+                    val upper = maxOf(edge, nominal) + grain
+                    assertEquals(edge, align(edge, lower, upper, limit))
+                    assertEquals(nominal, if (sign < 0) align(edge, lower + 1, upper, limit)
+                        else align(edge, lower, upper - 1, limit))
+                }
             }
             assertEquals("Reachable retained phase at $hz", candidate, align(candidate))
             assertEquals("Selected lower frame at $hz", nominal, align(candidate, lower = candidate + 1))

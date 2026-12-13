@@ -32,19 +32,14 @@ internal fun alignedShuttleStartFrame(
     checkPcmConversionNotInterrupted()
     val outputFrames = (grainFrames / speed).roundToInt().coerceIn(1, grainFrames)
     val overlap = minOf(previousTail.size / frameBytes, outputFrames / 3)
-    if (overlap < 16 || outputFrames < 2) return nominalStart
-    val radius = minOf((sampleRate * .004).roundToInt(), maximumContinuousShiftFrames ?: Int.MAX_VALUE)
-    if (radius <= 0) return nominalStart
-    val first = maxOf(selectedFirstFrame, nominalStart - radius)
-    val last = minOf(selectedEndFrame - grainFrames, nominalStart + radius)
-    if (first == last) return nominalStart
-    val sourceSpan = (grainFrames - 1).toDouble()
-    val outputSpan = (outputFrames - 1).toDouble()
+    if (overlap < 16) return nominalStart
+    val limit = maximumContinuousShiftFrames ?: Int.MAX_VALUE
+    if (limit <= 0 || selectedEndFrame - selectedFirstFrame == grainFrames) return nominalStart
     val best = ShuttlePcmNative.candidate(window, previousTail, channelCount, nominalStart,
-        first, last, grainFrames, outputFrames, overlap, signedRate < 0f, (sampleRate / 12_000.0).roundToInt())
-    check(best in first..last) { "Invalid shuttle phase candidate" }
+        selectedFirstFrame, selectedEndFrame, grainFrames, outputFrames, overlap, signedRate < 0f, sampleRate, limit)
+    check(best >= 0) { "Invalid shuttle phase candidate" }
     if (best == nominalStart) return nominalStart
     // Only accept the candidate after verifying both rendered channels in Rust.
     return if (ShuttlePcmNative.coherent(window, best, grainFrames, channelCount, signedRate < 0f,
-            outputFrames, overlap, sourceSpan / outputSpan, previousTail)) best else nominalStart
+            outputFrames, overlap, (grainFrames - 1).toDouble() / (outputFrames - 1), previousTail)) best else nominalStart
 }
