@@ -55,7 +55,6 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val WRITER_FAILED = 20
         private const val TAKE = 21
         private const val KICK_READ = 22
-        private const val ENTER_READ = 23
         private const val RETRY_READ = 24
         private const val REVOKE = 25
         private const val RETIRE = 26
@@ -267,7 +266,6 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     @Synchronized fun exhaustionFailure() = if (terminal() == Terminal.EXHAUSTED) exhaustion else null
     @Synchronized fun canScheduleRead(): Boolean = flag(10)
     @Synchronized fun claimReadKick(pending: Boolean): Boolean = step(KICK_READ, if (pending) 1 else 0) == 1L
-    @Synchronized fun enterRead() = step(ENTER_READ) == 1L
     @Synchronized fun claimReadRetryMillis(): Long {
         val result = step(RETRY_READ)
         check(result >= 0) { "Native acknowledgement left its lease owned" }

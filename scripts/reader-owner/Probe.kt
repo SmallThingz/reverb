@@ -52,14 +52,23 @@ fun main() {
     with(Trial()) {
         val input = start()
         input.handler.step()
-        // Drain the preceding packet after readPosted clears but before the next
-        // reservation. A second writer-owned post could preempt the 20 ms retry.
+        // Drain the preceding packet before the next reservation. A second
+        // writer-owned post could preempt the 20 ms retry.
         beforeReserve = { writer.drain() }
         input.record.count = 0
         input.handler.step()
         writer.drain()
         check(input.handler.queue.size == 1 && input.handler.delay == if (baseline) 0L else 20L)
         println("empty race: next delay=" + input.handler.delay)
+    }
+    if (!baseline) with(Trial()) {
+        val input = start()
+        beforeReserve = { io.resumeInput() }
+        input.record.count = 0
+        input.handler.step()
+        writer.drain()
+        check(input.handler.queue.size == 1 && input.handler.delay == 20L)
+        println("kick during admission: one retry at " + input.handler.delay + " ms")
     }
     for (race in listOf(false, true)) with(Trial()) {
         probes = 0

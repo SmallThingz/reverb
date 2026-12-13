@@ -28,6 +28,7 @@ internal class CaptureIoCoordinator(
         val releaseGeneration: Long,
         val continuityGeneration: Long,
         val storage: Storage,
+        // The admission callback must reserve or stop this exact ring.
         internal val admit: (CapturePcmRing) -> CapturePcmRing.Lease?,
         internal val mayComplete: (CapturePcmRing.Lease) -> Boolean,
         internal val captureClockRequested: () -> Boolean,
@@ -218,7 +219,7 @@ internal class CaptureIoCoordinator(
 
     private fun readOnce(current: Input) {
         val ring = current.storage.ring
-        if (!ring.enterRead() || input !== current) return
+        if (input !== current) return
         val lease = try { synchronized(current.lifecycleLock) {
             if (input !== current) null else current.admit(ring)
         } } catch (error: Throwable) {

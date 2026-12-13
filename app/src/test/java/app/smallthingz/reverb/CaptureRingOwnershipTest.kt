@@ -14,25 +14,25 @@ class CaptureRingOwnershipTest {
     @Test fun startupControlAndRetryOwnExactlyOneReadPost() {
         val ring = ring()
         assertFalse(ring.claimReadKick(pending = true))
-        assertFalse(ring.enterRead())
+        assertFalse(ring.readPosted())
         assertTrue(ring.claimReadKick(pending = false))
         assertFalse(ring.claimReadKick(pending = false))
-        assertTrue(ring.enterRead())
-        assertFalse(ring.enterRead())
+        assertTrue(ring.readPosted())
         val source = ByteBuffer.allocateDirect(8)
         val lease = ring.reserve(identity, 8)!!
+        assertFalse(ring.readPosted())
         assertThrows(IllegalStateException::class.java) { ring.claimReadRetryMillis() }
         assertFalse(ring.complete(lease, source, 0, 0, null, 0))
         assertEquals(20L, ring.claimReadRetryMillis())
         assertEquals(-1L, ring.claimReadRetryMillis())
         assertFalse(ring.claimReadKick(pending = false))
         assertTrue(ring.readPosted())
-        assertTrue(ring.enterRead())
         val pause = ring.reserveFence(true)
+        assertNull(ring.reserve(identity, 8))
+        assertFalse(ring.readPosted())
         assertEquals(-1L, ring.claimReadRetryMillis())
         ring.completeFence(pause)
         assertTrue(ring.claimReadKick(pending = true))
-        assertTrue(ring.enterRead())
         assertTrue(ring.complete(ring.reserve(identity, 8)!!, source, 6, 0, null, 0))
         assertEquals(0L, ring.claimReadRetryMillis())
         ring.inputFailed()
@@ -51,7 +51,6 @@ class CaptureRingOwnershipTest {
         val ring = ring()
         assertFalse(ring.retireInput(matchingRecord = false))
         assertTrue(ring.claimReadKick(pending = false))
-        assertTrue(ring.enterRead())
         val read = ring.reserve(identity, 8)!!
         assertThrows(IllegalStateException::class.java) { ring.retireInput(matchingRecord = true) }
         ring.revokeInput()
@@ -62,7 +61,7 @@ class CaptureRingOwnershipTest {
         val next = ring()
         assertTrue(next.claimReadKick(pending = false))
         assertTrue(next.retireInput(matchingRecord = true))
-        assertFalse(next.enterRead())
+        assertFalse(next.readPosted())
         assertFalse(next.claimReadKick(pending = false))
     }
 

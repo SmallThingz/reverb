@@ -26,7 +26,6 @@ const WRITER_FAILED: i32 = 20;
 // Production writer claims its scratch and packet in one transition.
 const TAKE: i32 = 21;
 const KICK_READ: i32 = 22;
-const ENTER_READ: i32 = 23;
 const RETRY_READ: i32 = 24;
 const REVOKE: i32 = 25;
 const RETIRE: i32 = 26;
@@ -210,6 +209,12 @@ impl Ring {
     }
 
     fn reserve(&mut self, request: i64, frame: i64, output: &mut [i64; 13]) -> i64 {
+        // Consume the Handler token at admission, not before the lifecycle
+        // and ingress locks. An intervening kick cannot preempt an empty retry.
+        // Standalone FIFO clients do not opt into scheduling until KICK_READ.
+        if self.started && !core::mem::take(&mut self.read_posted) {
+            return 0;
+        }
         if self.retired || self.terminal != Terminal::Open || self.paused != 0 {
             return 0;
         }
@@ -508,11 +513,6 @@ impl Ring {
             }
             KICK_READ => self.claim_read(false, a != 0),
             RETRY_READ => self.claim_read(true, false),
-            ENTER_READ => {
-                let claimed = self.read_posted && !self.retired;
-                self.read_posted = false;
-                claimed as i64
-            }
             RETIRE => {
                 if !self.externally_released {
                     if a == 0 { return 0; }
@@ -532,6 +532,7 @@ impl Ring {
             READ_POSTED => self.read_posted as i64,
             PROCESSED_FRAMES => self.processed_frames,
             STOP | REVOKE => {
+                self.read_posted = false;
                 self.externally_released |= op == REVOKE;
                 let preserve = op == STOP && a != 0;
                 if self.terminal == Terminal::Open

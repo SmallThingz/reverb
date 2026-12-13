@@ -32,7 +32,7 @@ enum CaptureOp {
     INPUT_FAILED=19, WRITER_FAILED=20,
     TAKE=21, /* POLL and TRANSFER together, same arguments/result as POLL */
     KICK_READ=22, /* pending controls -> posted */
-    ENTER_READ=23, /* consumes a posted read */
+    /* A scheduled RESERVE consumes its pending post, including on refusal. */
     RETRY_READ=24, /* denied=0, otherwise delay (ms) + 1 */
     REVOKE=25, RETIRE=26, /* forced release; retire with a != 0 for matching input */
     CLAIM_FAILURE=27, READ_POSTED=28, PROCESSED_FRAMES=29
